@@ -82,6 +82,10 @@ class ProviderModel:
         return ProviderTimeout(self.timeout, self.service['label']+' · '+self.name, phase)
 
     def _payload(self, messages, stream=False, max_tokens=None, response_format=None):
+        # The local visual observer can request a schema bounded by the actual number of tiles.
+        schema = response_format if isinstance(response_format, dict) else None
+        if schema:
+            response_format = 'json_object'
         service = self.service
         if service['protocol'] == 'gemini':
             system, contents = [], []
@@ -129,7 +133,7 @@ class ProviderModel:
                 body['enable_thinking'] = False
                 if self.route == 'vision' and response_format == 'json_object':
                     from jshi.vision.model import observation_format
-                    body['response_format'] = observation_format()
+                    body['response_format'] = schema or observation_format()
             elif service.get('thinking_style')=='qwen':
                 body['enable_thinking']=self.effort not in {'off','minimal'}
                 if body['enable_thinking']:

@@ -1,0 +1,208 @@
+import asyncio
+import pytest
+from io import BytesIO
+from time import time
+
+from PIL import Image
+
+from jshi.app.voice import VoiceConversation
+from jshi.subject.wakeups import WakeQueue
+from jshi.vision.config import VisionConfig
+from jshi.vision.contact import ContactContinuity, contact_context
+from jshi.vision.store import VisionStore
+from jshi.voice.jev import VoiceJEV
+from tests.test_voice import FakeCloud, process
+
+
+def test_contact_requires_evidence_and_deduplicates():
+    continuity = ContactContinuity()
+    scope = ('stone', 'camera', 'session')
+    person = [{'class': 'person', 'track': 4}]
+    def observe(second, cue, detections=person, previous=True):
+        return continuity.observe(scope, second, cue, detections, previous)
+    assert not observe(1, '近距离相遇', previous=False)
+    assert observe(3, '近距离相遇')
+    assert not observe(4, '近距离相遇')
+    assert not observe(7, '看向镜头')
+    assert not observe(9, '看向镜头')
+    assert observe(11, '看向镜头')
+    assert not observe(12, '看向镜头')
+    assert not observe(15, '看向镜头', [])
+    uncertain = observe(19, '看向镜头', [])
+    assert '待核对' in uncertain
+    assert not observe(20, '无明确招呼')
+    assert observe(21, '朝镜头微笑', [])
+    assert not observe(22, '朝镜头微笑', [])
+    assert not observe(29, '朝镜头微笑', [])
+    assert observe(34, '朝镜头微笑', [])
+
+
+def test_greeting_priority_and_expiry():
+    now = [10.]
+    wakes = WakeQueue(clock=lambda: now[0])
+    wakes.note_activity()
+    wakes.offer('perception', 'generic', '现场观察')
+    wakes.offer('visual_contact', 'wave', '挥手', snapshot='original', ttl=3.)
+    assert [signal.snapshot for signal in wakes.claim()] == ['original']
+    wakes.offer('visual_contact', 'other', '微笑', snapshot='next', ttl=3.)
+    now[0] += 13.
+    assert not wakes.claim(allow_timer=False)
+
+
+@pytest.mark.parametrize(('cue', 'avatar', 'action'), [
+    ('朝镜头挥手', False, ''), ('朝镜头微笑', True, '屏幕微笑'),
+    ('朝镜头挥手', True, '屏幕点头'),
+])
+def test_live_greeting_reaches_delivery_without_main(process, tmp_path, cue, avatar, action):
+    config = VisionConfig(jev_field_mode='both')
+    store = VisionStore(tmp_path/'vision', config)
+    from types import SimpleNamespace
+    process.vision = SimpleNamespace(store=store, config=config)
+    store.set_capture('stone', 'session')
+    photo = BytesIO()
+    Image.new('RGB', (32, 32)).save(photo, 'JPEG')
+    frame = store.add_frame('stone', photo.getvalue(), time(), 'camera', capture_id='session')
+    snap = store.publish('stone', frame, '面向镜头，举手挥动。', reason='periodic_refresh', model='test',
+                         field={'initiative': cue, 'contact': cue, 'next_check': '', 'possible_next': ''})
+    assert store.field_history('stone')[0]['initiative'] == cue
+    assert store.contact_is_live('stone', snap['id'])
+    async def run():
+        messages = []
+        async def send(message):
+            messages.append(message)
+        import json
+        from jshi.models import ModelResponse
+        requests = []
+        class GateModel:
+            name = 'test-scene'
+            def generate(self, request):
+                requests.append(json.loads(request.input_text))
+                assert not request.input_parts and '举手挥动' in request.input_text
+                if len(requests) == 1:
+                    store.record_place('stone', frame, '书房', '地点名称', '书房', 'manual-place:'+frame)
+                    return ModelResponse(model=self.name, text=json.dumps({'route':'speak','expression':'旧标注下的回答'}))
+                answer = {'route': 'act', 'expression': action} if action else {'route': 'speak', 'expression': '我在这儿。'}
+                return ModelResponse(model=self.name, text=json.dumps(answer))
+        c = VoiceConversation(process, 'stone', FakeCloud(), send, scene_idle_s=60, jev=VoiceJEV(GateModel(), fallback_models=[]))
+
+        try:
+            c.screen_avatar = avatar
+            c.wakeups.offer('visual_contact', 'wave', contact_context(cue), snapshot=snap['id'], ttl=12.)
+            for _ in range(100):
+                if any(x['type'] == 'jev_reply' for x in messages):
+                    break
+                await asyncio.sleep(.03)
+            replies = [x for x in messages if x['type'] == 'jev_reply']
+            assert len(replies) == 1 and replies[0]['text'] == ('' if action else '我在这儿。')
+            assert len(requests) == 2 and '面向镜头，举手挥动。' in requests[0]['视觉场与新图']['场的描述']
+            assert '书房' in requests[1]['视觉场与新图']['场的描述']
+            if action:
+                assert any(m.get('actions') == [action] for m in messages)
+            assert replies[0]['main_called'] is False
+            assert not c.last_debug['input']['parts']
+            assert c.last_debug['input']['visual_snapshot_id'] == snap['id']
+        finally:
+            await c.close()
+    asyncio.run(run())
+    store.set_capture('stone', 'new-session')
+    assert not store.contact_is_live('stone', snap['id'])
+
+
+def test_face_presence_enters_only_contemporaneous_voice_candidates(process, tmp_path):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from jshi.core.envelope import SceneUtterance, SpeakerEvidence
+    from jshi.voice.jev import BatchDecision
+    from jshi.recognition import ObjectProfile
+    process.profiles.create(ObjectProfile('lin-id','小林',status='confirmed'))
+    process.profiles.create(ObjectProfile('chen-id','小陈',status='confirmed'))
+    config = replace(VisionConfig(), face_enabled=True)
+    store = VisionStore(tmp_path/'vision', config)
+    process.vision = SimpleNamespace(store=store, config=config)
+    store.set_capture('stone', 's')
+    photo = BytesIO()
+    Image.new('RGB', (32, 32)).save(photo, 'JPEG')
+    at = time()-4
+    room = store.add_frame('stone', photo.getvalue(), at-3, 'camera', capture_id='s')
+    store.publish('stone', room, '教室里有人面向前排说话。', model='test')
+    frame = store.add_frame('stone', photo.getvalue(), at, 'camera', capture_id='s')
+    store.add_evidence('stone', frame, [{'module':'face', 'frame':frame, 'observed_at':at, 'status':'completed',
+        'result':{'faces':[{'object_id':'lux-id', 'certainty':'tentative', 'box':[.1,.2,.2,.4]},
+                           {'object_id':'lin-id', 'box':[.7,.2,.9,.5]}]}}])
+    # By the time ASR returns, the camera has moved on. Neither the latest
+    # image nor the last completed scene is the face sample aligned to speech.
+    store.add_frame('stone', photo.getvalue(), at+3, 'camera', capture_id='s')
+    candidates = []
+    class Gate(VoiceJEV):
+        def decide_batch(self, subject_id, batch, context, delivery, **kwargs):
+            candidates.extend([row['candidates'] for row in batch])
+            return BatchDecision('ignore', '记录观察', (), '', False)
+    async def run():
+        async def send(message): pass
+        c = VoiceConversation(process, 'stone', FakeCloud(), send, jev=Gate())
+        try:
+            speaker = SpeakerEvidence('anon')
+            c.candidate_cache['first'] = [{'object_id':'chen-id','source':'voiceprint','score':.25}]
+            u = SceneUtterance('我来了', speaker, 0, 1000, input_id='first',
+                               recorded_start_at_ms=at*1000-300, recorded_end_at_ms=at*1000, received_at_ms=at*1000)
+            await c._judge((u,), speaker, False)
+            await c._judge((replace(u, input_id='old', recorded_start_at_ms=at*1000-10000,
+                                    recorded_end_at_ms=at*1000-9000),), speaker, False)
+            await c._judge((replace(u,input_id='overlap',overlap=True),),speaker,True)
+        finally:
+            await c.close()
+    asyncio.run(run())
+    visible = [x for x in candidates[0] if x['source']=='visual_presence']
+    assert {x['names'][0] for x in visible} == {'lux','小林'}
+    assert all('录音中点' in x['applicability'] for x in visible)
+    assert all(('画面左侧' if 'lux' in x['names'] else '画面右侧') in x['applicability'] for x in visible)
+    assert any(x['source']=='voiceprint' and '小陈' in x['names'] for x in candidates[0])
+    assert not any(x['source']=='visual_presence' for other in candidates[1:] for x in other)
+
+
+def test_scene_question_survives_wait_and_clears_after_answer(process, tmp_path):
+    import json
+    from types import SimpleNamespace
+    from jshi.core.envelope import InputEnvelope, SpeakerEvidence
+    from jshi.models import ModelResponse
+    from tests.test_vision import image
+
+    store = VisionStore(tmp_path/'vision', VisionConfig())
+    store.set_capture('stone', 'walk')
+    process.vision = SimpleNamespace(store=store, config=store.config)
+    requests = []
+    class Gate:
+        def generate(self, request):
+            requests.append(json.loads(request.input_text))
+            answer = [
+                ('quiet', '', '他指的是哪条路？'),
+                ('speak', '你指左边这条吗？', '等对方说明方向'),
+                ('quiet', '', ''),
+                ('quiet', '', ''),
+            ][len(requests)-1]
+            return ModelResponse(text=json.dumps(dict(zip(('route','expression','pending'),answer))), model='test')
+
+    async def run():
+        async def send(message): pass
+        c = VoiceConversation(process, 'stone', FakeCloud(), send, jev=VoiceJEV(Gate(), fallback_models=[]))
+        from unittest.mock import AsyncMock
+        c._direct_reply = AsyncMock()
+        try:
+            start = time()-5
+            for i, desc in enumerate(('有人抬手指路','对方停下等回应','对方转进左巷','继续沿左巷走')):
+                frame = store.add_frame('stone',image(),start+i,'browser',capture_id='walk')
+                snap = store.publish('stone',frame,desc,model='test')
+                if i == 2:
+                    c.interaction_feedback.played('spoken',0,'你指左边这条吗？',['visitor'])
+                    c.interaction_feedback.incoming('answer','visitor','对，左边。',directed=True)
+                env = InputEnvelope(c.session_id,'initiative',(),SpeakerEvidence('environment'),
+                                    visual_snapshot_id=snap['id'])
+                await c._respond(env,c.epoch)
+            c._direct_reply.assert_awaited_once()
+            assert '上次仍待弄清' not in requests[0]
+            assert requests[1]['上次仍待弄清'] == '他指的是哪条路？'
+            assert requests[2]['近期已播问题与随后回应'][-1]['随后收到的原话'] == '对，左边。'
+            assert '上次仍待弄清' not in requests[3] and c.pending_visual_question is None
+        finally:
+            await c.close()
+    asyncio.run(run())

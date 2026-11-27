@@ -42,8 +42,9 @@ def parse_scene_updates(value):
     return tuple(result)
 
 
-def render_update(row):
-    return ('【主认知认识更新·非人物原话】范围：' + row['scope'] +
+def render_update(row, *, source='main_cognition'):
+    header = '【视觉标注更新·非人物原话】' if source == 'visual_annotation' else '【主认知认识更新·非人物原话】'
+    return (header + '范围：' + row['scope'] +
             '\n当前理解：' + row['understanding'] + '\n依据：' + row['basis'])
 
 
@@ -65,14 +66,14 @@ def shared_update_context(events, now_ms, *, limit=3, cap=1500):
         updates = parse_scene_updates([event.get('update')])
         if not updates:
             continue
-        rows.append((at if valid_time else None, updates[0]))
+        rows.append((at if valid_time else None, updates[0], event.get('source')))
     rows.sort(key=lambda pair: (pair[0] is not None, pair[0] or 0), reverse=True)
     selected, size = [], 0
-    for at, update in rows:
+    for at, update, source in rows:
         age = int(max(0, now_ms-at)/1000) if at is not None else None
         stamp = ('更新时间未知' if age is None else f'{age}秒前更新' if age < 60
                  else f'{age//60}分钟前更新' if age < 3600 else f'{age//3600}小时前更新')
-        text = stamp + '\n' + render_update(update)
+        text = stamp + '\n' + render_update(update, source=source)
         if size + len(text) > cap:
             continue
         selected.append(text)

@@ -1,11 +1,14 @@
 """SQLite transactions keep snapshots and compressed media references atomic."""
 from contextlib import contextmanager, closing
+from collections import deque
+from . import labels
 from .scene import retain_view, encoded_view, place_experience, layout_signature
 from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
 import sqlite3
+from threading import Lock
 from time import time
 from uuid import uuid4
 
@@ -35,6 +38,10 @@ class VisionStore:
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / "vision.sqlite3"
         self.config = config
+        self._status_lock = Lock()
+        self._observation_states = {}
+        self._briefs = {}
+        self.profiles = None
         with self.db() as c:
             c.execute('pragma auto_vacuum=full')
             c.executescript('''
@@ -42,9 +49,24 @@ class VisionStore:
                 create table if not exists visual_views(subject text not null,frame text not null,
                     target text not null,region text not null,asset text not null,
                     primary key(subject,frame,target,region));
+                create table if not exists archive_captions(subject text,kind text,owner text,photo text,caption text,
+                    primary key(subject,kind,owner,photo));
+                create table if not exists archive_reviews(subject text,kind text,owner text,digest text,review text,
+                    primary key(subject,kind,owner));
+                create table if not exists archive_tiers(subject text, kind text, owner text, tier text,
+                    primary key(subject,kind,owner));
+                create table if not exists place_views(subject text, place text, signature text, frame text,
+                    primary key(subject,place,signature));
+                create index if not exists place_view_frame on place_views(frame);
+                create table if not exists encounter_photos(subject text, person text, event text, snapshot text,
+                    primary key(subject,person,event,snapshot));
                 create table if not exists place_facts(subject text not null,place text not null,
                     feature text not null,observation text not null,frame text not null,capture text not null,
                     captured real not null,basis text not null,primary key(subject,place,feature,basis));
+                create table if not exists place_labels(seq integer primary key,subject text not null,
+                    frame text not null,place text not null,basis text not null,recorded real not null);
+                create index if not exists place_label_frame on place_labels(subject,frame,seq);
+                create index if not exists place_label_subject on place_labels(subject,seq);
                 create table if not exists evidence(frame text not null, module text not null, data text not null,
                     primary key(frame,module));
                 create table if not exists media_sources(subject text not null, source_id text not null,
@@ -55,10 +77,14 @@ class VisionStore:
                     captured real not null, completed real not null, description text not null,
                     detections text not null, reason text not null, model text not null, described_at real not null,
                     description_frame text not null);
+                create table if not exists jev_field_preferences(subject text primary key, mode text not null);
                 create table if not exists live_capture(subject text primary key, capture_id text not null);
                 create table if not exists current(subject text primary key, snapshot text not null);
                 create table if not exists completed_current(subject text primary key, snapshot text not null);
                 create table if not exists sample_current(subject text primary key, frame text not null);
+                create table if not exists field_selections(frame text primary key, stream text not null,
+                    captured real not null, seq integer not null, start_seq integer not null, members text not null);
+                create index if not exists selections_by_stream on field_selections(stream,captured,seq);
                 create table if not exists archives(frame text primary key);
                 create table if not exists bindings(subject text not null, source_id text not null,
                     snapshot text not null, retain_photo integer not null, primary key(subject,source_id));
@@ -70,14 +96,23 @@ class VisionStore:
                 create table if not exists calls(at real not null, subject text not null);
                 create table if not exists inflight(frame text primary key);
                 create table if not exists envelopes(frame text primary key, metadata text not null);
+                create index if not exists snapshot_by_frame on snapshots(subject,frame,completed desc);
                 create index if not exists frames_subject_time on frames(subject,captured);
             ''')
+            c.execute('begin immediate')
+            if 'field_record' not in {r[1] for r in c.execute('pragma table_info(snapshots)')}:
+                c.execute("alter table snapshots add column field_record text")
             if 'source' not in {r[1] for r in c.execute('pragma table_info(place_facts)')}:
                 c.execute("alter table place_facts add column source text not null default ''")
             if 'layout' not in {r[1] for r in c.execute('pragma table_info(place_facts)')}:
                 c.execute("alter table place_facts add column layout text not null default '[]'")
             c.execute('create index if not exists place_by_visit on place_facts(subject,capture,source,captured)')
             c.execute('create index if not exists place_by_name on place_facts(subject,place,captured)')
+            c.execute("""create view if not exists active_place_facts as
+                select p.*, p.rowid as fact_order from place_facts p where p.place=coalesce(
+                    (select l.place from place_labels l where l.subject=p.subject and l.frame=p.frame order by seq desc limit 1),
+                    (select f.place from place_facts f where f.subject=p.subject and f.frame=p.frame order by f.rowid desc limit 1))""")
+            c.execute('create index if not exists place_by_frame on place_facts(subject,frame)')
             columns = {r[1] for r in c.execute('pragma table_info(snapshots)')}
             if 'change_degree' not in columns:
                 c.execute("alter table snapshots add column change_degree text not null default 'unknown'")
@@ -97,8 +132,43 @@ class VisionStore:
                         row['completed'],row['description'],'[]','restored_observation','',row['described_at'],row['description_frame']))
                 c.execute('insert into completed_current values(?,?)', (row['subject'], sid))
 
+            if not c.execute("select 1 from sqlite_master where type='table' and name='focus_bindings'").fetchone():
+                c.execute("""create table focus_bindings(
+                    subject text, frame text, target text, region text, binding text,
+                    primary key(subject,frame,target,region,binding))""")
+                # Old focus assets did not record which exposure selected each region.
+                # Preserve them for all previously linked focus exposures to the frame.
+                c.execute("""insert or ignore into focus_bindings
+                    select v.subject,v.frame,v.target,v.region,b.source_id
+                    from visual_views v join snapshots s on s.subject=v.subject and s.frame=v.frame
+                    join bindings b on b.subject=s.subject and b.snapshot=s.id
+                    where v.target!='' and substr(b.source_id,-length(':focus:'||v.frame))=':focus:'||v.frame""")
+            if 'source_asset' not in {r[1] for r in c.execute('pragma table_info(frames)')}:
+                c.execute('alter table frames add column source_asset text')
+                # A legacy frame that already points at its overview may have lost pixels.
+                c.execute("""update frames set source_asset=asset where not exists
+                    (select 1 from visual_views v where v.frame=frames.id and v.target='' and v.asset=frames.asset)""")
             if 'capture_id' not in {r[1] for r in c.execute('pragma table_info(frames)')}:
                 c.execute("alter table frames add column capture_id text not null default ''")
+            if 'field_stream' not in {r[1] for r in c.execute('pragma table_info(frames)')}:
+                c.execute("alter table frames add column field_stream text not null default ''")
+                # Restore uninterrupted source runs in older data. Standalone photos
+                # each own a stream even when their source labels are identical.
+                c.execute("""with previous as (
+                    select id,subject,captured,rowid as seq,source,capture_id,
+                      lag(source) over w as prev_source,lag(capture_id) over w as prev_capture
+                    from frames window w as (partition by subject order by captured,rowid)),
+                  runs as (select *,sum(case when source=prev_source and capture_id=prev_capture
+                    and capture_id!='' and source!='photo' then 0 else 1 end)
+                    over(partition by subject order by captured,seq) as run from previous),
+                  streams as (select id,first_value(id) over(
+                    partition by subject,run order by captured,seq) as stream from runs)
+                  update frames set field_stream=(select stream from streams where streams.id=frames.id)""")
+            c.execute('create index if not exists frames_field_time on frames(field_stream,captured)')
+            if 'sample_ready' not in {r[1] for r in c.execute('pragma table_info(frames)')}:
+                c.execute('alter table frames add column sample_ready integer not null default 1')
+            if 'users' not in {r[1] for r in c.execute('pragma table_info(inflight)')}:
+                c.execute('alter table inflight add column users integer not null default 1')
 
     def set_capture(self, subject, capture_id):
         """Switch the live view atomically. Historical frames and bindings keep their IDs."""
@@ -111,6 +181,8 @@ class VisionStore:
             c.execute('delete from current where subject=?', (subject,))
             c.execute('delete from completed_current where subject=?', (subject,))
             c.execute('delete from sample_current where subject=?', (subject,))
+        with self._status_lock:
+            self._briefs.pop(subject,None)
 
     @staticmethod
     def _capture_matches(c, subject, capture_id):
@@ -123,12 +195,46 @@ class VisionStore:
         with self.db() as c:
             return self._capture_matches(c, subject, capture_id)
 
+    def contact_is_live(self, subject, snapshot):
+        with self.db() as c:
+            return bool(c.execute("""select 1 from snapshots s join frames f on f.id=s.frame
+                join live_capture l on l.subject=s.subject and l.capture_id=f.capture_id
+                join sample_current u on u.subject=s.subject join frames last on last.id=u.frame
+                where s.subject=? and s.id=? and s.frame=s.description_frame and last.source=f.source
+                and f.source!='photo' and last.capture_id=f.capture_id and s.captured>=?""",(subject,snapshot,time()-12)).fetchone())
+
+    def live_people_samples(self, subject, snapshot_id, anchor):
+        """Face measurements for speech can arrive before the visual description."""
+        from .evidence import visible_people
+        with self.db() as c:
+            c.execute('begin')
+            # The camera can be several frames ahead by the end of speech recognition.
+            # Include intermediate samples, bounded by this input's frozen capture.
+            now = time()
+            rows = c.execute("""select f.id as frame,f.captured from frames f
+                join live_capture l on l.subject=f.subject and l.capture_id=f.capture_id
+                join sample_current u on u.subject=f.subject join frames latest on latest.id=u.frame
+                join frames bound on bound.id=coalesce(nullif(?,''),(select frame from snapshots
+                    where subject=? and id=? and frame=description_frame))
+                where f.subject=? and bound.subject=f.subject and f.source!='photo' and f.sample_ready=1
+                and f.field_stream=bound.field_stream and latest.field_stream=bound.field_stream
+                and f.captured between ? and ? and (f.captured,f.rowid)<=(bound.captured,bound.rowid)
+                order by f.captured desc,f.rowid desc""",
+                (anchor,subject,snapshot_id,subject,now-12,now)).fetchall()
+            result = []
+            for row in rows:
+                sample = dict(row)
+                sample['analysis'] = labels.frame_evidence(c, subject, sample['frame'])
+                result.append((sample['captured'], visible_people(sample)))
+            return result
+
     def frame_is_live(self, subject, frame, capture_id):
         with self.db() as c:
             return bool(c.execute("""select 1 from frames f
                 join sample_current u on u.subject=f.subject join frames latest on latest.id=u.frame
                 where f.subject=? and f.id=? and f.capture_id=? and latest.capture_id=f.capture_id
-                and latest.source=f.source""", (subject, frame, capture_id)).fetchone())
+                and latest.source=f.source and (f.capture_id='' or latest.field_stream=f.field_stream)""",
+                (subject, frame, capture_id)).fetchone())
 
     @contextmanager
     def db(self):
@@ -140,22 +246,29 @@ class VisionStore:
         from PIL import Image, ImageOps
         if not data or len(data) > self.config.max_image_bytes:
             raise ValueError("image exceeds upload limit")
-        with Image.open(BytesIO(data)) as original:
-            if original.width * original.height > 24_000_000:
-                raise ValueError("image dimensions exceed limit")
-            image = ImageOps.exif_transpose(original).convert("RGB")
-            image.thumbnail((1600, 1600))
-            out = BytesIO()
-            image.save(out, "JPEG", quality=82)
+        try:
+            with Image.open(BytesIO(data)) as original:
+                if original.width * original.height > 24_000_000:
+                    raise ValueError("image dimensions exceed limit")
+                image = ImageOps.exif_transpose(original).convert("RGB")
+                image.thumbnail((1600, 1600))
+                out = BytesIO()
+                image.save(out, "JPEG", quality=82)
+        except OSError as exc:
+            raise ValueError("invalid image data") from exc
         return out.getvalue()
 
     def add_frame(self, subject, data, captured, source="visual", *, capture_id="", source_time=None, clock_offset=0, clock_uncertainty=0):
+        return self.add_prepared_frame(subject, self.prepare_image(data), captured, source, capture_id=capture_id,
+                                       source_time=source_time, clock_offset=clock_offset, clock_uncertainty=clock_uncertainty)
+
+    def add_prepared_frame(self, subject, encoded, captured, source, *, capture_id="", source_time=None,
+                           clock_offset=0, clock_uncertainty=0, live_sample=False, defer_current=False):
         if not subject or not source or not isinstance(captured, (int, float)):
             raise ValueError("invalid visual envelope")
         import math
         if not math.isfinite(captured) or captured <= 0 or captured > time() + 60:
             raise ValueError("invalid capture time")
-        encoded = self.prepare_image(data)
         asset = sha256(encoded).hexdigest()
         frame = uuid4().hex
         from dataclasses import asdict
@@ -166,19 +279,35 @@ class VisionStore:
             c.execute('begin immediate')
             if not self._capture_matches(c, subject, capture_id):
                 return None
+            previous = c.execute("""select f.source,f.capture_id,f.captured,f.field_stream from sample_current u
+                    join frames f on f.id=u.frame where u.subject=?""",(subject,)).fetchone()
+            if live_sample and previous and previous['capture_id'] == capture_id and previous['captured'] >= captured:
+                return None
+            same_view = (previous and capture_id and source!='photo' and previous['capture_id']==capture_id
+                         and previous['source']==source and previous['captured']<=captured)
+            stream = previous['field_stream'] if same_view else frame
             c.execute("insert or ignore into assets values(?,?,?)", (asset, encoded, len(encoded)))
-            c.execute("insert into frames(id,subject,source,captured,received,asset,capture_id) values(?,?,?,?,?,?,?)", (frame, subject, source, captured, time(), asset, capture_id))
+            c.execute("""insert into frames(id,subject,source,captured,received,asset,capture_id,source_asset,field_stream,sample_ready)
+                      values(?,?,?,?,?,?,?,?,?,?)""", (frame,subject,source,captured,time(),asset,capture_id,asset,stream,int(not defer_current)))
+            if live_sample or defer_current:
+                c.execute('insert into inflight(frame) values(?)', (frame,))
             c.execute('insert into envelopes values(?,?)', (frame,json.dumps(asdict(envelope))))
-            c.execute('''insert into sample_current values(?,?) on conflict(subject) do update set frame=excluded.frame
-                where (select captured from frames where id=excluded.frame) >=
-                      (select captured from frames where id=sample_current.frame)''', (subject, frame))
-            # A newly selected lens or attachment starts with its own observation.
-            for table in ('current', 'completed_current'):
-                c.execute(f"""delete from {table} where subject=? and snapshot in (
-                    select s.id from snapshots s join frames f on f.id=s.frame
-                    join sample_current u on u.subject=s.subject join frames newest on newest.id=u.frame
-                    where s.subject=? and f.source != newest.source)""", (subject, subject))
+            if not defer_current:
+                self._select_sample(c,subject,frame)
         return frame
+
+    @staticmethod
+    def _select_sample(c, subject, frame):
+        c.execute('''insert into sample_current values(?,?) on conflict(subject) do update set frame=excluded.frame
+            where (select captured from frames where id=excluded.frame) >=
+                  (select captured from frames where id=sample_current.frame)''', (subject, frame))
+        # A newly selected lens or attachment starts with its own observation.
+        for table in ('current', 'completed_current'):
+            c.execute(f"""delete from {table} where subject=? and snapshot in (
+                select s.id from snapshots s join frames f on f.id=s.frame
+                join sample_current u on u.subject=s.subject join frames newest on newest.id=u.frame
+                where s.subject=? and (f.source != newest.source or
+                    (f.capture_id!='' and f.field_stream!=newest.field_stream)))""", (subject, subject))
 
     def image(self, frame, subject):
         with self.db() as c:
@@ -187,6 +316,14 @@ class VisionStore:
         if row is None:
             raise KeyError("photo unavailable")
         return bytes(row[0])
+
+    def focus_detail(self, subject, frame, box):
+        with self.db() as c:
+            row = c.execute("""select a.data,f.captured from frames f join assets a on a.id=f.source_asset
+                where f.id=? and f.subject=? and f.asset=f.source_asset""", (frame, subject)).fetchone()
+        if not row:
+            raise KeyError('该帧的清晰像素已释放')
+        return encoded_view(row['data'], box), row['captured']
 
     def memory_view(self, subject, frame, target='', region=None):
         with self.db() as c:
@@ -200,10 +337,22 @@ class VisionStore:
         return encoded_view(self.image(frame, subject), side=self.config.overview_side)  # pre-migration retained photo
 
     def focus_targets(self, subject, frame):
-        with self.db() as c:
-            return [(r[0], json.loads(r[1])) for r in c.execute(
-                "select target,region from visual_views where subject=? and frame=? and target!='' order by target,region",
-                (subject, frame))]
+        return self.focus_targets_many(subject, (frame,)).get(frame, [])
+
+    def focus_targets_many(self, subject, frames):
+        frames = tuple(dict.fromkeys(frames))
+        result = {}
+        if frames:
+            with self.db() as c:
+                for start in range(0, len(frames), 400):
+                    batch = frames[start:start + 400]
+                    slots = ','.join('?' for _ in batch)
+                    rows = c.execute(f"""select frame,target,region from visual_views
+                        where subject=? and target!='' and frame in ({slots})
+                        order by frame,target,region""", (subject, *batch))
+                    for frame, target, region in rows:
+                        result.setdefault(frame, []).append((target, json.loads(region)))
+        return result
 
     def prior_observation(self, subject, frame):
         with self.db() as c:
@@ -227,44 +376,131 @@ class VisionStore:
                             (subject,snapshot)).fetchone()
             if not row or row[0]!=row[1]:
                 return False
+            binding = source_id + ':focus:' + row[0]
+            existing = c.execute('select retain_photo,snapshot from bindings where subject=? and source_id=?',
+                                 (subject, binding)).fetchone()
+            if existing and (not existing[0] or existing[1] != snapshot):
+                return False
             if not retain_view(c, subject, row[0], '', None, self.config):
                 return False
-            if not retain_view(c, subject, row[0], target, box, self.config):
-                c.rollback()
-                return False
+            saved = retain_view(c, subject, row[0], target, box, self.config)
             c.execute("insert or ignore into bindings values(?,?,?,1)",
-                      (subject,source_id+':focus:'+row[0],snapshot))
+                      (subject,binding,snapshot))
+            if saved:
+                c.execute('insert or ignore into focus_bindings values(?,?,?,?,?)',
+                          (subject, row[0], target, json.dumps(box, separators=(',', ':')), binding))
             c.execute('insert or ignore into media_sources values(?,?,?)',(subject,source_id,snapshot))
-            return True
+            return saved
+
+    def archive_catalog(self, subject):
+        with self.db() as c:
+            tiers = {(r[0],r[1]): r[2] for r in c.execute(
+                'select kind,owner,tier from archive_tiers where subject=?', (subject,))}
+            places = [r[0] for r in c.execute('select distinct place from active_place_facts where subject=? order by place', (subject,))]
+        return tiers, places
+
+    def important_person(self, subject, person):
+        with self.db() as c:
+            return bool(c.execute("""select 1 from archive_tiers where subject=?
+                and kind='person' and owner=? and tier='important'""",(subject,person)).fetchone())
+
+    def set_archive_tier(self, subject, kind, owner, tier):
+        if kind not in ('person','place') or not owner or tier not in ('ordinary','important'):
+            raise ValueError('档案或档位无效')
+        with self.db() as c:
+            c.execute('insert or replace into archive_tiers values(?,?,?,?)',(subject,kind,owner,tier))
+
+    def archive_frames(self, subject, kind, owner):
+        with self.db() as c:
+            if kind == 'place':
+                # Recover a representative from older place facts while its pixels still exist.
+                if not c.execute('select 1 from place_views where subject=? and place=?',(subject,owner)).fetchone():
+                    c.execute('begin immediate')
+                    fact = c.execute("""select p.frame,p.feature,p.layout from active_place_facts p join frames f
+                        on f.id=p.frame and f.subject=p.subject where p.subject=? and p.place=?
+                        order by p.captured limit 1""",(subject,owner)).fetchone()
+                    if fact:
+                        self._retain_place(c,subject,owner,fact['frame'],fact['layout'] if fact['layout']!='[]' else fact['feature'])
+                return [r[0] for r in c.execute("""select distinct p.frame from place_views p join frames f
+                    on f.id=p.frame where p.subject=? and p.place=? order by f.captured""",(subject,owner))]
+            return [r[0] for r in c.execute("""select distinct s.description_frame from encounter_photos p
+                join events e on e.subject=p.subject and e.event_id=p.event and e.snapshot=p.snapshot
+                join snapshots s on s.id=e.snapshot where p.subject=? and p.person=? and e.retain_photo=1
+                order by s.captured desc""",(subject,owner))]
+
+    def _retain_place(self, c, subject, place, frame, signature):
+        old = c.execute("""select v.signature, f.captured from place_views v join frames f on f.id=v.frame
+            where v.subject=? and v.place=? order by f.captured""",(subject,place)).fetchall()
+        at = c.execute('select captured from frames where subject=? and id=?',(subject,frame)).fetchone()
+        if not at:
+            return
+        if old:
+            important = c.execute("select 1 from archive_tiers where subject=? and kind='place' and owner=? and tier='important'",
+                                  (subject,place)).fetchone()
+            if not important or any(row['signature']==signature for row in old):
+                # Preserve the first photo and a later visit even if the layout remains similar.
+                if at[0]-old[-1]['captured'] < 86400:
+                    return
+                signature = '@recent-visit'
+        if retain_view(c, subject, frame, '', None, self.config):
+            c.execute("""insert into place_views values(?,?,?,?) on conflict(subject,place,signature)
+                do update set frame=excluded.frame""", (subject,place,signature,frame))
 
     def record_place(self, subject, frame, place, feature, observation, basis, detections=()):
         with self.db() as c:
+            c.execute('begin immediate')
+            if not c.execute('select 1 from frames where id=? and subject=?', (frame,subject)).fetchone():
+                raise KeyError('照片不可用')
+            previous = c.execute('select place from active_place_facts where subject=? and frame=? limit 1',
+                                 (subject,frame)).fetchone()
+            if previous is None or previous[0] != place:
+                c.execute('insert into place_labels(subject,frame,place,basis,recorded) values(?,?,?,?,?)',
+                          (subject,frame,place,basis,time()))
+                c.execute('delete from place_views where subject=? and frame=? and place!=?',(subject,frame,place))
             c.execute("""insert or ignore into place_facts
                 select subject,?,?,?,id,capture_id,captured,?,source,? from frames
                 where subject=? and id=?""", (place,feature,observation,basis,json.dumps(layout_signature(detections)),subject,frame))
+            layout = layout_signature(detections)
+            self._retain_place(c, subject, place, frame, json.dumps(layout) if layout else feature)
 
-    def add_evidence(self, subject, frame, rows):
-        self.frame(frame, subject)
+            return c.execute('select max(seq) from place_labels where subject=? and frame=?',
+                             (subject,frame)).fetchone()[0]
+
+    def add_evidence(self, subject, frame, rows, *, publish_sample=False):
         with self.db() as c:
+            c.execute('begin immediate')
+            sample = c.execute('select capture_id from frames where id=? and subject=?',(frame,subject)).fetchone()
+            if not sample:
+                raise KeyError('photo unavailable')
+            if publish_sample and not self._capture_matches(c,subject,sample['capture_id']):
+                return False
             for row in rows:
                 if row['frame'] != frame:
                     raise ValueError('evidence belongs to another frame')
                 c.execute('insert or replace into evidence values(?,?,?)',
                           (frame, row['module'], json.dumps(row, ensure_ascii=False)))
+            if publish_sample:
+                c.execute('update frames set sample_ready=1 where id=?',(frame,))
+                self._select_sample(c,subject,frame)
+            return True
+
+    def annotation_revision(self, subject):
+        with self.db() as c:
+            return labels.annotation_revision(c, subject)
 
     def evidence(self, frame, subject):
         self.frame(frame, subject)
         with self.db() as c:
-            return [json.loads(r[0]) for r in c.execute('select data from evidence where frame=? order by module', (frame,))]
+            return labels.frame_evidence(c, subject, frame)
 
     def frame(self, frame, subject):
         with self.db() as c:
-            row = c.execute("select id,source,captured,received,asset from frames where id=? and subject=?", (frame, subject)).fetchone()
+            row = c.execute("select id,source,captured,received,asset,capture_id from frames where id=? and subject=?", (frame, subject)).fetchone()
         if row is None:
             raise KeyError("photo unavailable")
         return dict(row)
 
-    def publish(self, subject, frame, description, detections=(), reason="", model="", *, described_at=None, make_current=True, change_degree='unknown', change_reason=''):
+    def publish(self, subject, frame, description, detections=(), reason="", model="", *, described_at=None, make_current=True, change_degree='unknown', change_reason='', field=None, reviewed_views=None):
         if not description.strip():
             raise ValueError("empty environment description")
         if change_degree not in ('unknown', 'none', 'low', 'medium', 'high'):
@@ -272,15 +508,15 @@ class VisionStore:
         sid = uuid4().hex
         with self.db() as c:
             c.execute('begin immediate')
-            f = c.execute("select captured,source,capture_id from frames where id=? and subject=?", (frame, subject)).fetchone()
+            f = c.execute("select captured,source,capture_id,field_stream from frames where id=? and subject=?", (frame, subject)).fetchone()
             if f is None:
                 raise KeyError("photo unavailable")
             if make_current:
                 if not self._capture_matches(c, subject, f['capture_id']):
                     return None
-                selected = c.execute("""select f.source from sample_current u join frames f on f.id=u.frame
+                selected = c.execute("""select f.source,f.field_stream from sample_current u join frames f on f.id=u.frame
                     where u.subject=?""", (subject,)).fetchone()
-                if selected and selected[0] != f['source']:
+                if selected and (selected[0] != f['source'] or (f['capture_id'] and selected[1] != f['field_stream'])):
                     return None
             description_frame = frame
             described_at = f[0] if described_at is None else described_at
@@ -306,10 +542,19 @@ class VisionStore:
                       (sid, subject, frame, f[0], time(), description.strip(), json.dumps(detections, ensure_ascii=False), reason, model,
                        described_at, description_frame))
             c.execute('update snapshots set change_degree=?,change_reason=? where id=?', (change_degree, change_reason, sid))
+            if field is not None:
+                c.execute('update snapshots set field_record=? where id=?',
+                          (json.dumps(field, ensure_ascii=False), completed_sid))
             if make_current:
+                experience = place_experience(c, subject, frame, detections)
+                if experience.get('status') == 'consistent' and experience.get('layout'):
+                    self._retain_place(c, subject, experience['place'], frame, json.dumps(experience['layout']))
                 c.execute("insert or replace into current values(?,?)", (subject, sid))
                 if model != 'local':
                     c.execute('insert or replace into completed_current values(?,?)', (subject, completed_sid))
+                    if reason not in ('observation_result','recall_image','main_image','sample','local_detection'):
+                        from .field import update_selection
+                        update_selection(c, subject, description_frame, self.config, reviewed_views)
         return self.snapshot(sid, subject)
 
     def snapshot(self, sid, subject):
@@ -322,13 +567,103 @@ class VisionStore:
     @staticmethod
     def _snapshot_row(c, row):
         result = dict(row)
+        field = result.pop('field_record', None)
+        if field:
+            result['field'] = json.loads(field)
         result['image_available'] = bool(c.execute("select 1 from frames where id=? and subject=?", (row['frame'], row['subject'])).fetchone())
         result['detections'] = json.loads(result['detections'])
-        result['analysis'] = [json.loads(r[0]) for r in c.execute('select data from evidence where frame=? order by module', (row['frame'],))]
+        result['analysis'] = labels.frame_evidence(c, row['subject'], row['frame'])
         result['environment_experience'] = place_experience(c,row['subject'],row['frame'],result['detections'])
         envelope = c.execute('select metadata from envelopes where frame=?', (result['frame'],)).fetchone()
         result['envelope'] = json.loads(envelope[0]) if envelope else None
         return result
+
+    def recent_field(self, subject, *, anchor_frame=None, label=None, include_anchor=True):
+        from .field import recent_field
+        if label is None and self.profiles is not None:
+            label = self.known_visual_names().get
+        return recent_field(self, subject, anchor_frame=anchor_frame, label=label, include_anchor=include_anchor)
+
+    def known_visual_names(self):
+        from jshi.core.person_names import visual_labels
+        return visual_labels(self.profiles,{}) if self.config.face_enabled else {}
+
+    def _brief_scope(self, subject, frame):
+        # A confirmed scene break can arrive after the brief started. Its field
+        # boundary is checked both before publication and on every JEV read.
+        with self.db() as c:
+            # A short SQLite commit can overlap sample publication; JEV should
+            # still have a bounded fallback when a different writer holds it.
+            c.execute('pragma busy_timeout=25')
+            c.execute('begin')
+            try:
+                row = c.execute("""select f.rowid as seq,f.field_stream,f.captured,
+                    coalesce((select s.start_seq from field_selections s where s.stream=f.field_stream
+                        and (s.captured,s.seq)<=(f.captured,f.rowid)
+                        order by s.captured desc,s.seq desc limit 1),0) as start_seq
+                    from frames f join sample_current u on u.subject=f.subject
+                    join frames live on live.id=u.frame and live.field_stream=f.field_stream
+                    where f.id=? and f.subject=? and f.sample_ready=1""",(frame,subject)).fetchone()
+                return {**dict(row),'revision':labels.annotation_revision(c,subject,timeout=.025)} if row else None
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    return None
+                raise
+
+    def save_jev_background(self, subject, frame, text, frames, since, scene_start_seq, deadline, *,
+                            revision=None, names=()):
+        """Keep a bounded, live-only result independently of visual memories and snapshots."""
+        from time import monotonic
+        scope = self._brief_scope(subject,frame)
+        if not scope or scope['start_seq']!=scene_start_seq or not frames or frames[-1]!=frame:
+            return False
+        if revision is not None and scope['revision']!=revision:
+            return False
+        current_names = self.known_visual_names() if names else {}
+        if any(current_names.get(owner)!=name for owner,name in names):
+            return False
+        with self._status_lock:
+            if monotonic() >= deadline:
+                return False
+            results = self._briefs.setdefault(subject,deque(maxlen=self.config.field_capacity))
+            if any(r['stream']==scope['field_stream'] and r['start_seq']==scene_start_seq
+                   and r['revision']==scope['revision'] and r['names']==tuple(names)
+                   and r['seq']>=scope['seq'] for r in results):
+                return False
+            results.append({'frame':frame,'captured':scope['captured'],'seq':scope['seq'],
+                            'stream':scope['field_stream'],'start_seq':scene_start_seq,'since':since,
+                            'revision':scope['revision'],'names':tuple(names),
+                            'text':text,'frames':tuple(frames),'completed_at':time()})
+            return True
+
+    def jev_background(self, subject, anchor_frame):
+        """Return the newest completed brief eligible for this frozen camera input."""
+        if not anchor_frame:
+            return None
+        with self._status_lock:
+            cached = tuple(self._briefs.get(subject,()))
+        if not cached:
+            return None
+        scope = self._brief_scope(subject,anchor_frame)
+        if scope:
+            current_names = self.known_visual_names() if any(r['names'] for r in cached) else {}
+            for r in reversed(cached):
+                age = scope['captured']-r['captured']
+                if (r['stream']==scope['field_stream'] and r['start_seq']==scope['start_seq']
+                        and r['revision']==scope['revision'] and all(current_names.get(owner)==name for owner,name in r['names'])
+                        and r['seq']<=scope['seq'] and 0<=age<=self.config.recent_scene_seconds):
+                    return {'frame':r['frame'], 'captured':r['captured'], 'since':r['since'],
+                            'text':r['text'], 'frames':list(r['frames']), 'completed_at':r['completed_at']}
+        return None
+
+    def field_history(self, subject, limit=12):
+        with self.db() as c:
+            rows = c.execute("""select captured,description,change_degree,change_reason,field_record
+                from snapshots where subject=? and field_record is not null and frame=description_frame
+                order by captured desc limit ?""",(subject,limit))
+            return [{**{k:row[k] for k in ('captured','description','change_degree','change_reason')},
+                     **{k:v for k,v in json.loads(row['field_record']).items() if k != 'previous_frame'}}
+                    for row in rows]
 
     def latest(self, subject):
         with self.db() as c:
@@ -371,6 +706,26 @@ class VisionStore:
         result['description_model'] = model
         return result
 
+    def field_preference(self, subject):
+        with self.db() as c:
+            row = c.execute('select mode from jev_field_preferences where subject=?', (subject,)).fetchone()
+            return row['mode'] if row else 'default'
+
+    def set_field_preference(self, subject, mode):
+        if mode not in ('text', 'images', 'both', 'default'):
+            raise ValueError('未知的视觉场输入方式')
+        with self.db() as c:
+            c.execute('insert or replace into jev_field_preferences values(?,?)', (subject, mode))
+
+    def input_observation(self, subject):
+        """Freeze the completed observation and the newest sampled frame in one read."""
+        with self.db() as c:
+            c.execute('begin')
+            row = c.execute('select s.* from completed_current u join snapshots s on s.id=u.snapshot where u.subject=?',
+                            (subject,)).fetchone()
+            sample = c.execute('select frame from sample_current where subject=?', (subject,)).fetchone()
+            return self._snapshot_row(c, row) if row else None, sample['frame'] if sample else ''
+
     def latest_completed(self, subject):
         """Read the last interpreted photo and its own evidence in one read transaction."""
         with self.db() as c:
@@ -386,12 +741,29 @@ class VisionStore:
                 union select snapshot from events where subject=?) order by s.captured desc limit ?''', (subject, subject, subject, limit))]
         return [self.snapshot(sid, subject) for sid in ids]
 
-    def bind(self, subject, source_id, sid, *, photo_candidate=False):
+    def bind(self, subject, source_id, sid, *, photo_candidate=False, scene_candidate=False):
         with self.db() as c:
             c.execute('begin immediate')
+            existing = c.execute('select snapshot,retain_photo from bindings where subject=? and source_id=?',
+                                 (subject, source_id)).fetchone()
+            if existing:
+                return existing['snapshot'] == sid and bool(existing['retain_photo'])
             s = c.execute("select frame,description_frame,change_degree from snapshots where id=? and subject=?", (sid, subject)).fetchone()
             if s is None:
                 return False
+            if scene_candidate and not photo_candidate:
+                # Limit automatic scene candidates to representative observations of this capture.
+                frames = c.execute("""select f.captured,f.source,f.capture_id,f.asset from frames f
+                    join frames observed on observed.id=? and observed.subject=f.subject
+                    where f.id=? and f.subject=? and f.source=observed.source
+                    and f.capture_id=observed.capture_id""",(s[0],s[1],subject)).fetchone()
+                if frames and (frames['capture_id'] or frames['source']=='photo'):
+                    recent = c.execute("""select 1 from bindings b join snapshots p on p.id=b.snapshot
+                        join frames f on f.id=p.description_frame where b.subject=? and b.retain_photo=1
+                        and f.capture_id=? and f.source=? and f.asset!=? and f.captured between ? and ? limit 1""",
+                        (subject,frames['capture_id'],frames['source'],frames['asset'],
+                         frames['captured']-self.config.main_scene_seconds,frames['captured'])).fetchone()
+                    photo_candidate = recent is None or frames['source']=='photo'
             retained = (photo_candidate or s[2] in ('medium', 'high')) and retain_view(
                 c, subject, s[1], '', None, self.config)
             c.execute("insert or ignore into bindings values(?,?,?,?)", (subject, source_id, sid, int(retained)))
@@ -427,7 +799,10 @@ class VisionStore:
                 for source in source_ids:
                     ids.update(r[0] for r in c.execute("select snapshot from bindings where subject=? and source_id=?"+photo_filter, (subject, source)))
                     ids.update(r[0] for r in c.execute('select m.snapshot from media_sources m where m.subject=? and m.source_id=?' + (
-                        ' and exists(select 1 from bindings b where b.subject=m.subject and b.snapshot=m.snapshot and b.retain_photo=1)' if images_only else ''), (subject,source)))
+                        """ and exists(select 1 from bindings b join snapshots s on s.id=b.snapshot
+                            where b.subject=m.subject and b.snapshot=m.snapshot and b.retain_photo=1
+                            and b.source_id in (m.source_id, m.source_id||':photo:'||s.frame,
+                                                 m.source_id||':focus:'||s.frame))""" if images_only else ''), (subject,source)))
                 snapshots = []
                 for sid in ids:
                     if sid not in cache:
@@ -447,24 +822,62 @@ class VisionStore:
                 results.append(list(unique.values()))
         return results
 
-    def record_delivery(self, subject, snapshots, stored_marks, media_marks=None, *, finished=True):
+    def record_delivery(self, subject, snapshots, stored_marks, media_marks=None, *, finished=True, segment_sources=None, interlocutors=None):
         with self.db() as c:
+            c.execute('begin immediate')
             for segment, ss in snapshots.items():
-                for event in stored_marks.get(segment, ()):
-                    for s in ss:
-                        retained = c.execute('select max(retain_photo) from bindings where subject=? and snapshot=?', (subject,s['id'])).fetchone()[0] or 0
-                        if media_marks is not None:
-                            retained = retained and s['frame'] in media_marks.get(segment, ())
-                        c.execute("insert into events values(?,?,?,?) on conflict(subject,event_id,snapshot) do update set retain_photo=excluded.retain_photo", (subject, event, s['id'], retained))
+                for s in ss:
+                    keys = None if segment_sources is None else [
+                        key for source in segment_sources.get(segment, ())
+                        for key in (source, source+':photo:'+s['frame'], source+':focus:'+s['frame'])]
+                    sql = 'select source_id from bindings where subject=? and snapshot=? and retain_photo=1'
+                    retained_sources = {r[0] for r in c.execute(sql, (subject, s['id']))}
+                    retained = bool(retained_sources if keys is None else retained_sources.intersection(keys))
+                    if media_marks is not None:
+                        retained = retained and s['description_frame'] in media_marks.get(segment, ())
+                    for event in stored_marks.get(segment, ()):
+                        c.execute("insert into events values(?,?,?,?) on conflict(subject,event_id,snapshot) do update set retain_photo=excluded.retain_photo",
+                                  (subject, event, s['id'], retained))
+                        person = (interlocutors or {}).get(segment)
+                        if retained and person:
+                            c.execute('insert or ignore into encounter_photos values(?,?,?,?)',(subject,person,event,s['id']))
                         c.execute("insert or ignore into delivered values(?,?)", (subject, s['id']))
-                if media_marks is not None:
-                    for s in ss:
-                        if s['frame'] not in media_marks.get(segment, ()):
-                            c.execute('update bindings set retain_photo=0 where subject=? and snapshot=?', (subject,s['id']))
-                elif finished and not stored_marks.get(segment):
-                    for s in ss:
-                        if s['reason'] == 'main_image':
-                            c.execute('update bindings set retain_photo=0 where subject=? and snapshot=?', (subject,s['id']))
+                    # An incomplete/failed batch may still select this photo on a retry.
+                    if not finished and not stored_marks.get(segment):
+                        continue
+                    accepted = bool(stored_marks.get(segment)) and (
+                        media_marks is None or s['description_frame'] in media_marks.get(segment, ()))
+                    if accepted:
+                        continue
+                    release = retained_sources if keys is None else retained_sources.intersection(keys)
+                    c.executemany('update bindings set retain_photo=0 where subject=? and source_id=? and snapshot=?',
+                                  ((subject, key, s['id']) for key in release))
+                    candidate_assets = c.execute('select asset from visual_views where subject=? and frame=?',
+                                                 (subject, s['description_frame'])).fetchall()
+                    # Other exposures may own different crops of this same photograph.
+                    c.execute("""delete from visual_views as v where v.subject=? and v.frame=? and v.target!=''
+                        and exists(select 1 from focus_bindings f where
+                            (f.subject,f.frame,f.target,f.region)=(v.subject,v.frame,v.target,v.region))
+                        and not exists(select 1 from focus_bindings f join bindings b
+                            on b.subject=f.subject and b.source_id=f.binding and b.retain_photo=1
+                            where (f.subject,f.frame,f.target,f.region)=(v.subject,v.frame,v.target,v.region))""",
+                              (subject, s['description_frame']))
+                    # Release derivatives immediately even if the sampled frame still lives
+                    # in rolling storage. Another retained exposure to this frame owns its views.
+                    c.execute("""delete from visual_views where subject=? and frame=?
+                        and not exists(select 1 from place_views p where p.frame=visual_views.frame and visual_views.target='')
+                        and not exists(select 1 from snapshots s where s.subject=? and s.description_frame=?
+                            and (exists(select 1 from bindings b where b.snapshot=s.id and b.retain_photo=1)
+                              or exists(select 1 from events e where e.snapshot=s.id and e.retain_photo=1)))""",
+                              (subject, s['description_frame'], subject, s['description_frame']))
+
+                    c.execute("""delete from focus_bindings as f where f.subject=? and f.frame=? and not exists(
+                        select 1 from visual_views v where (v.subject,v.frame,v.target,v.region)=(f.subject,f.frame,f.target,f.region))""",
+                              (subject, s['description_frame']))
+
+                    c.executemany("""delete from assets where id=? and not exists(
+                        select 1 from visual_views where asset=assets.id) and not exists(
+                        select 1 from frames where asset=assets.id)""", candidate_assets)
 
     def errors(self, subject):
         with self.db() as c:
@@ -491,7 +904,7 @@ class VisionStore:
 
     def discard_frame(self, subject, frame):
         with self.db() as c:
-            c.execute("delete from frames where subject=? and id=? and id not in (select frame from snapshots union select frame from sample_current union select frame from archives union select frame from inflight)", (subject, frame))
+            c.execute("delete from frames where subject=? and id=? and id not in (select frame from snapshots union select frame from sample_current union select frame from archives union select frame from inflight union select frame from place_views)", (subject, frame))
             c.execute("delete from assets where id not in (select asset from frames union select asset from visual_views)")
             c.execute('delete from envelopes where frame not in (select id from frames)')
             c.execute('delete from evidence where frame not in (select id from frames)')
@@ -512,8 +925,13 @@ class VisionStore:
                 (select snapshot from current)''')}
             protected.update(r[0] for r in c.execute('''select description_frame from snapshots where id in
                 (select snapshot from current union select snapshot from bindings where retain_photo=1 union select snapshot from events where retain_photo=1)'''))
-            protected.update(r[0] for r in c.execute('select frame from inflight'))
+            protected.update(r[0] for r in c.execute('select frame from place_views union select frame from inflight'))
             protected.update(r[0] for r in c.execute('select frame from sample_current'))
+            for row in c.execute("""select (select members from field_selections fs
+                where fs.stream=f.field_stream order by captured desc,seq desc limit 1)
+                from sample_current u join frames f on f.id=u.frame"""):
+                if row[0]:
+                    protected.update(json.loads(row[0]))
             # Migrate a bounded number of older retained photos per sweep.
             for old in c.execute("""select distinct f.subject,f.id from frames f join snapshots s
                     on s.description_frame=f.id where f.captured<? and s.id in
@@ -527,7 +945,7 @@ class VisionStore:
                 where captured<? and id not in (select frame from inflight union select frame from sample_current)
                 and exists(select 1 from visual_views v where v.frame=frames.id and v.target='')""",
                 (time()-self.config.retention_seconds,))
-            rows = list(c.execute("select f.id,f.captured,a.size from frames f join assets a on a.id=f.asset order by f.captured desc"))
+            rows = list(c.execute("select f.id,f.captured,f.sample_ready,a.size from frames f join assets a on a.id=f.asset order by f.captured desc"))
             live = {r[0] for r in c.execute("select frame from inflight union select frame from sample_current")}
             summaries = dict(c.execute("select frame,asset from visual_views where target=''"))
             used = 0
@@ -540,7 +958,7 @@ class VisionStore:
                         else:
                             used += r['size']
                     continue
-                if time() - r['captured'] <= self.config.retention_seconds and used + r['size'] <= self.config.rolling_bytes:
+                if r['sample_ready'] and time() - r['captured'] <= self.config.retention_seconds and used + r['size'] <= self.config.rolling_bytes:
                     used += r['size']
                     keep.add(r['id'])
             for r in rows:
@@ -550,15 +968,33 @@ class VisionStore:
             c.execute("delete from assets where id not in (select asset from frames union select asset from visual_views)")
             c.execute('delete from envelopes where frame not in (select id from frames)')
             c.execute('delete from archives where frame not in (select id from frames)')
+            c.execute('delete from evidence where frame not in (select id from frames)')
+            c.execute('delete from field_selections where frame not in (select id from frames)')
             c.execute('''delete from snapshots where frame not in (select id from frames) and
-                id not in (select snapshot from current union select snapshot from bindings union select snapshot from events)''')
+                id not in (select snapshot from current union select snapshot from bindings union select snapshot from events)
+                and id not in (select id from (select id, row_number() over
+                    (partition by subject order by captured desc) as position
+                    from snapshots where field_record is not null) where position<=12)''')
 
     def protect(self, frame, active=True):
         with self.db() as c:
             if active:
-                c.execute('insert or ignore into inflight values(?)', (frame,))
+                c.execute('insert into inflight(frame) values(?) on conflict(frame) do update set users=users+1', (frame,))
             else:
-                c.execute('delete from inflight where frame=?', (frame,))
+                c.execute('update inflight set users=users-1 where frame=?', (frame,))
+                c.execute('delete from inflight where frame=? and users<=0', (frame,))
+
+    def set_observation_status(self, frame, status):
+        """Only a live worker may call a sampled image queued or observing."""
+        with self._status_lock:
+            if status == 'sampled':
+                self._observation_states.pop(frame, None)
+            else:
+                self._observation_states[frame] = status
+
+    def observation_states(self):
+        with self._status_lock:
+            return self._observation_states.copy()
 
     @staticmethod
     def render(s, object_codes=()):
@@ -577,6 +1013,18 @@ class VisionStore:
                      **({'person':codes[face['object_id']]} if face.get('object_id') in codes else {})}
                     for face in value['result']['faces']]}
             analysis.append(value)
-        return f"【环境观察 {at}；描述依据 {described}；环境变化 {s.get('change_degree', 'unknown')}】\n{s['description']}\n" + (
+        field = s.get('field') or {}
+        record = ''
+        if field:
+            record = ('\n变化依据：' + s.get('change_reason','') + '\n交往线索：' + (field.get('contact') or '无明确招呼')
+                      + '\n可能发展（推测）：' + (field.get('possible_next') or '依据不足')
+                      + '\n下一步观察：' + (field.get('next_check') or '暂无'))
+            motion = field.get('observer_motion')
+            if motion:
+                record += '\n观察点相对环境：' + motion + '。' + field.get('observer_basis', '')
+            since = field.get('scene_since')
+            if field.get('scene_account') and isinstance(since,(int,float)) and 0 < since <= s['captured']:
+                record += f"\n截至本帧约{s['captured']-since:.1f}秒内的场：{field['scene_account']}"
+        return f"【环境观察 {at}；描述依据 {described}；环境变化 {s.get('change_degree', 'unknown')}】\n{s['description']}{record}\n" + (
             "【本地检测】" + json.dumps(s['detections'], ensure_ascii=False) if s['detections'] else "") + (
             '\n【视觉模块证据】' + json.dumps(analysis, ensure_ascii=False) if analysis else '')

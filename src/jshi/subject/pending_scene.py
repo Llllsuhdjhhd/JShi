@@ -49,7 +49,7 @@ class PendingScene:
         with self.lock:
             return tuple(dict(row) for row in self.rows if row["subject_id"] == subject_id)
 
-    def append_updates(self, subject_id, activity_id, updates, *, input_ids=(), restore=None):
+    def append_updates(self, subject_id, activity_id, updates, *, input_ids=(), restore=None, source="main_cognition"):
         """Publish one durable event to both scene consumers, without re-input."""
         from time import time
         from datetime import datetime, timezone, timedelta
@@ -68,9 +68,9 @@ class PendingScene:
                     continue
                 # Model-local P codes become stable display names before sharing.
                 restored = {k: restore(v) if restore else v for k, v in update.items()}
-                text = render_update(restored)
+                text = render_update(restored, source=source)
                 event = {'id': event_id, 'subject_id': subject_id, 'kind': 'understanding_update',
-                         'source': 'main_cognition', 'at': now, 'text': text,
+                         'source': source, 'at': now, 'text': text,
                          'update': restored, 'input_ids': list(input_ids)}
                 self.events.append(event)
                 self.rows.append({'subject_id': subject_id, 'id': event_id, 'text': text,

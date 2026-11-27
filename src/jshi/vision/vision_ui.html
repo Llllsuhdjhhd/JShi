@@ -1,13 +1,22 @@
 <!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>匠石 · 环境观察</title><style>
 body{font:16px/1.65 system-ui;margin:0;background:#f5f7fb;color:#263247}main{max-width:900px;margin:40px auto;padding:24px}button,a,input{font:inherit}button{padding:8px 16px;margin:6px;border:0;border-radius:8px;background:#285ddb;color:white}section{background:white;padding:24px;border-radius:16px;margin:20px 0}video,img{max-width:100%;max-height:360px;border-radius:10px}pre{white-space:pre-wrap;font:inherit}small{color:#637086}.photos{display:flex;gap:12px;flex-wrap:wrap}.photos article{width:240px}.photos img{width:240px}input[type=text]{width:90%;padding:8px}button:disabled{opacity:.5}
+.field-page{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.field-page figure{margin:0}.field-page img{width:100%;height:auto;display:block}.field-page figcaption{font-size:.85em;overflow-wrap:anywhere}
 </style><main><a href="/">返回交谈</a><h1>环境观察</h1>
 <section><p id="capture-hint">连接设备后可查看当前画面。</p>
 <button id="start" disabled>开始观察</button><button id="stop" disabled>停止观察</button>
 <label>或选择照片 <input id="file" type="file" accept="image/*" disabled></label></section>
-<p id="status" role="status"></p>
+<p id="visual-capabilities"></p><p id="status" role="status"></p>
 <section><h2>当前环境</h2><small id="time"></small><pre id="description">暂无环境描述</pre><img id="scene" alt="当前环境画面" hidden></section>
+<section><h2>当前的场</h2>
+<small>JEV 接收现场背景文字。最新背景尚未写好时，先使用带时间的已有观察和本帧的本地线索。</small>
+<button id="read-recent-field">查看近期场景</button><pre id="recent-field-text"></pre><div id="recent-field-images"></div></section>
+<section><h2>场的观察记录</h2><button id="read-field">查看最近观察</button><div id="field-rows"></div></section>
+<section><h2>地点标注</h2><span id="place-name"></span><button id="label-place" disabled>标注或纠正此图地点</button></section>
 <section id="face-section" hidden><h2>人物关联</h2><p><small>面孔参考自动积累。认错或尚未关联时，可以在这里选择人物。</small></p><div id="faces"></div></section>
+<section><h2>人物与地点档案</h2><button id="load-archives">查看档案</button>
+<label>档案 <select id="archive-owner"></select></label><label>档位 <select id="archive-tier" disabled><option value="ordinary">普通</option><option value="important">重要</option></select></label>
+<div id="archive-findings"></div><div id="archive-images" class="photos"></div></section>
 <section><h2>经历中的照片</h2><p><small>已关联经历的照片可以取回并按需重新查看。</small></p><div id="memories" class="photos"></div></section>
 <script>
 const $=id=>document.getElementById(id);
@@ -32,7 +41,7 @@ window.addEventListener('pagehide',()=>controls?.close(),{once:true});
 let faceSignature='';
 function showFaces(data){
  const s=data.environment;
- const faces=(s?.analysis||[]).filter(r=>r.module==='face'&&r.status==='completed').flatMap(r=>r.result?.faces||[]);
+ const faces=(s?.analysis||[]).filter(r=>r.module==='face'&&r.status==='completed').flatMap(r=>r.result?.faces||[]).filter(face=>face.basis!=='人体轨迹延续');
  $('face-section').hidden=!data.face_enabled||!data.portrait_enabled||!faces.length;
  const signature=JSON.stringify([s?.frame,faces,data.people]);if(signature===faceSignature)return;faceSignature=signature;
  $('faces').replaceChildren();
@@ -43,11 +52,120 @@ function showFaces(data){
   const empty=document.createElement('option');empty.value='';empty.textContent='选择人物';select.append(empty);
   for(const p of data.people||[]){const option=document.createElement('option');option.value=p.object_id;option.textContent=p.label;select.append(option)}
   select.value=face.object_id||'';button.textContent='关联 / 纠正';
-  button.onclick=async()=>{if(!select.value)return;button.disabled=true;try{const r=await fetch('/api/vision/associate-face',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({frame:s.frame,face:face.face,object_id:select.value})});say(r.ok?'人物关联已更新':await r.text())}catch(e){say('人物关联暂未完成')}finally{button.disabled=false}};
+  button.onclick=async()=>{if(!select.value)return;button.disabled=true;try{const r=await fetch('/api/vision/associate-face',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({frame:s.frame,face:face.face,object_id:select.value})});say(r.ok?'人物关联已更新':await r.text());if(r.ok)await refreshLabels()}catch(e){say('人物关联暂未完成')}finally{button.disabled=false}};
   if(face.box&&s.image_available){const canvas=document.createElement('canvas'),image=new Image();canvas.width=128;canvas.height=128;canvas.setAttribute('aria-label',face.face+'的面孔区域');image.onload=()=>{const [x1,y1,x2,y2]=face.box;canvas.getContext('2d').drawImage(image,x1*image.width,y1*image.height,(x2-x1)*image.width,(y2-y1)*image.height,0,0,128,128)};image.src='/api/vision/photo/'+s.frame;row.append(canvas)}
   row.append(label,select,button);$('faces').append(row);
  }
 }
-let memorySignature='',errorSignature='';async function refresh(){try{const data=await (await fetch('/api/vision')).json();captureState(data.capture);const error=data.errors?.[0];if(error&&String(error.at)!==errorSignature){errorSignature=String(error.at);say(error.message)}const s=data.environment;showFaces(data);if(s){$('description').textContent=s.description+(s.detections.length?'\n\n本地检测：'+JSON.stringify(s.detections):'');$('time').textContent='画面：'+new Date(s.captured*1000).toLocaleString()+'；描述依据：'+(s.described_at?new Date(s.described_at*1000).toLocaleString():'尚未完成');$('scene').hidden=!s.image_available;if(s.image_available)$('scene').src='/api/vision/photo/'+s.frame}else{$('description').textContent='暂无当前画面';$('time').textContent='';$('scene').hidden=true;$('scene').removeAttribute('src')}const rows=(await (await fetch('/api/vision/memories')).json()).observations;const sig=JSON.stringify(rows.map(s=>[s.id,s.image_available]));if(sig===memorySignature)return;memorySignature=sig;$('memories').replaceChildren();for(const s of rows){const a=document.createElement('article'),img=document.createElement('img'),p=document.createElement('p'),input=document.createElement('input'),button=document.createElement('button');img.hidden=!s.image_available;if(s.image_available)img.hidden=!s.image_available;if(s.image_available)img.src='/api/vision/photo/'+s.frame;img.alt='经历关联照片';p.textContent=s.description.slice(0,150);input.type='text';input.placeholder='想再看什么？';input.setAttribute('aria-label','重新查看照片的问题');input.setAttribute('aria-label','重新查看照片的问题');button.textContent=s.image_available?'重新查看':'照片已清理';button.disabled=!s.image_available;button.onclick=async()=>{button.disabled=true;try{const r=await fetch('/api/vision/interpret',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({frame:s.frame,question:input.value||'描述照片中的人、空间与物体'})});say(r.ok?'已安排重新观察，结果交给匠石':await r.text())}catch(e){say('重新观察暂时无法安排')}finally{button.disabled=!s.image_available}};a.append(img,p,input,button);$('memories').append(a)}}catch(e){say('环境信息暂时无法读取')}}
+function showPlace(s){
+ const place=s?.environment_experience;
+ $('place-name').textContent=place?.place?place.place+'（'+({reported:'本图标注',consistent:'布局吻合',candidate:'待确认'}[place.status]||'历史陈述')+'）':'';
+ const button=$('label-place');button.disabled=!s?.frame;
+ button.onclick=async()=>{
+  const name=window.prompt('这张图片拍摄于 '+new Date(s.captured*1000).toLocaleString()+'，地点是？',place?.place||'');
+  if(!name?.trim())return;
+  try{
+   const r=await fetch('/api/vision/label-place',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({frame:s.frame,place:name})});
+   say(r.ok?'地点标注已追加':await r.text());if(r.ok)await refreshLabels();
+  }catch(e){say('地点标注暂未完成')}
+ };
+}
+let memorySignature='',errorSignature='';async function refresh(){try{const data=await (await fetch('/api/vision')).json();captureState(data.capture);$('visual-capabilities').textContent=[
+ data.face_enabled?(data.portrait_enabled?'人脸匹配与参考照积累已启用':'仅匹配已有面孔'):'人脸匹配已关闭',
+ data.cognition_images?'主认知允许带图':'主认知仅接收文字观察'
+].join(' · ');const error=data.errors?.[0];if(error&&String(error.at)!==errorSignature){errorSignature=String(error.at);say(error.message)}const s=data.environment;showFaces(data);showPlace(s);if(s){$('description').textContent=s.description+(s.detections.length?'\n\n本地检测：'+JSON.stringify(s.detections):'');$('time').textContent='画面：'+new Date(s.captured*1000).toLocaleString()+'；描述依据：'+(s.described_at?new Date(s.described_at*1000).toLocaleString():'尚未完成');$('scene').hidden=!s.image_available;if(s.image_available)$('scene').src='/api/vision/photo/'+s.frame}else{$('description').textContent='暂无当前画面';$('time').textContent='';$('scene').hidden=true;$('scene').removeAttribute('src')}const rows=(await (await fetch('/api/vision/memories')).json()).observations;const sig=JSON.stringify(rows.map(s=>[s.id,s.image_available]));if(sig===memorySignature)return;memorySignature=sig;$('memories').replaceChildren();for(const s of rows){const a=document.createElement('article'),img=document.createElement('img'),p=document.createElement('p'),input=document.createElement('input'),button=document.createElement('button');img.hidden=!s.image_available;if(s.image_available)img.hidden=!s.image_available;if(s.image_available)img.src='/api/vision/photo/'+s.frame;img.alt='经历关联照片';p.textContent=new Date(s.captured*1000).toLocaleString()+' · '+(s.frame===s.description_frame&&s.described_at?s.description.slice(0,150):'暂无本帧独立描述');input.type='text';input.placeholder='想再看什么？';input.setAttribute('aria-label','重新查看照片的问题');input.setAttribute('aria-label','重新查看照片的问题');button.textContent=s.image_available?'重新查看':'照片已清理';button.disabled=!s.image_available;button.onclick=async()=>{button.disabled=true;try{const r=await fetch('/api/vision/interpret',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({frame:s.frame,question:input.value||'描述照片中的人、空间与物体'})});say(r.ok?'已安排重新观察，结果交给匠石':await r.text())}catch(e){say('重新观察暂时无法安排')}finally{button.disabled=!s.image_available}};a.append(img,p,input,button);$('memories').append(a)}}catch(e){say('环境信息暂时无法读取')}}
+async function refreshLabels(){
+ await refresh();
+ if($('recent-field-text').textContent)await $('read-recent-field').onclick();
+}
+let fieldRequest=0;
+$('read-recent-field').onclick=async()=>{
+ const request=++fieldRequest;
+ try{
+  const response=await fetch('/api/vision/recent-field');
+  if(!response.ok)throw Error();
+  const field=await response.json(), photos=$('recent-field-images');
+  if(request!==fieldRequest)return;
+  const stamp=seconds=>Number.isFinite(seconds)?new Date(seconds*1000).toLocaleString():'未知';
+  const progress=field.formed_through?'场已整理至 '+stamp(field.formed_through.captured):'这段采集还没有完成的场景观察';
+  const pending=field.pending_total??field.pending.length;
+  const brief=field.jev_background;
+  const jev=brief?'给 JEV 的背景（截至 '+stamp(brief.captured)+'，采样后 '+(brief.completed_at-brief.captured).toFixed(2)+' 秒写好）\n'+brief.text:'给 JEV 的背景尚未就绪';
+  $('recent-field-text').textContent=[progress,'最新采样 '+stamp(field.as_of)+'，待入场 '+pending+' 张',field.description,jev].filter(Boolean).join('\n');
+  photos.replaceChildren();
+  function card(row, cell){
+   const item=document.createElement('figure'),link=document.createElement('a'),img=document.createElement('img'),caption=document.createElement('figcaption');
+   img.src='/api/vision/photo/'+encodeURIComponent(row.frame);
+   link.href=img.src;link.target='_blank';link.rel='noopener';
+   img.alt=row.description||'待观察的新画面';
+   const parts=[stamp(row.captured)];
+   if(cell)parts.unshift('格'+cell);
+   parts.push('距最新采样 '+Math.round((field.as_of-row.captured)*10)/10+' 秒');
+   if(row.people?.length)parts.push('人物线索：'+row.people.map(p=>p.label).join('、'));
+   if(row.place?.name)parts.push(row.place.name+'（'+({reported:'本图标注',consistent:'布局吻合',candidate:'地点候选',previously_reported:'此前陈述'}[row.place.status]||'待核对')+'）');
+   if(row.source)parts.push(row.source.startsWith('phone-')?'手机镜头':({browser:'浏览器摄像头',camera:'摄像头',photo:'手动选入照片，所示为选入时间',visual:'视觉输入'}[row.source]||'其他采集来源'));
+   if(row.status)parts.push({sampled:'已采样，尚无独立描述',queued:'等待独立看图',observing:'正在独立看图'}[row.status]||row.status);
+   if(row.description)parts.push(row.description);
+   if(row.observer_motion)parts.push('观察点'+row.observer_motion+(row.observer_basis?'：'+row.observer_basis:''));
+   caption.textContent=parts.join(' · ');
+   link.append(img);item.append(link,caption);return item;
+  }
+  for(const [name,rows] of [['场内代表图',field.frames],['待入场的新图',field.pending]]){
+   for(let start=0;start<rows.length;start+=6){
+    const title=document.createElement('h3'),page=document.createElement('div'),cells=rows.slice(start,start+6);
+    title.textContent=name+' · 第 '+(1+start/6)+' 页，本页 '+cells.length+' 张（从左到右、从上到下）';page.className='field-page';
+    cells.forEach((row,i)=>page.append(card(row,i+1)));
+    photos.append(title,page);
+   }
+  }
+ }catch(e){say('近期场景暂时无法读取')}
+};
+$('read-field').onclick=async()=>{
+ try{
+  const r=await fetch('/api/vision/field');if(!r.ok)throw Error();
+  const rows=await r.json();const container=$('field-rows');container.replaceChildren();
+  for(const row of rows){
+   const line=document.createElement('p');line.style.whiteSpace='pre-wrap';
+   line.textContent=[new Date(row.captured*1000).toLocaleString(),row.description,
+     '变化依据：'+row.change_reason,'交往线索：'+row.contact,
+     ...(row.observer_motion?['观察点：'+row.observer_motion+' · '+row.observer_basis]:[]),
+     ...(row.scene_account?['这段场景：'+row.scene_account]:[]),
+     '可能发展（推测）：'+(row.possible_next||'依据不足'),'下一步观察：'+(row.next_check||'暂无')].join('\n');
+   container.append(line);
+  }
+  if(!rows.length)container.textContent='尚无场的观察记录';
+ }catch(e){say('场的记录暂时无法读取')}
+};
+let archiveRequest=0;
+async function loadArchive(save=false){
+ const select=$('archive-owner'), tier=$('archive-tier'), selected=select.selectedOptions[0];
+ const query=new URLSearchParams({kind:selected?.dataset.kind||'',owner:selected?.value||''});
+ const request=++archiveRequest;
+ try{
+  const res=await fetch('/api/vision/archives?'+query,save?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tier:tier.value})}:{});
+  if(!res.ok)throw Error(await res.text());
+  const data=await res.json();if(request!==archiveRequest)return;
+  select.replaceChildren();for(const row of data.entries){
+   const opt=new Option((row.kind==='person'?'人物 · ':'地点 · ')+row.label,row.owner);
+   opt.dataset.kind=row.kind;opt.dataset.tier=row.tier;
+   opt.selected=row.kind===query.get('kind')&&row.owner===query.get('owner');select.add(opt);
+  }
+  const entry=select.selectedOptions[0];tier.disabled=!entry;
+  if(entry){tier.value=entry.dataset.tier;if(!selected)return loadArchive()}
+  const keys=data.pictures.map(pic=>pic.key);
+  $('archive-findings').replaceChildren(...data.findings.map(finding=>{
+   const p=document.createElement('p');
+   p.textContent=finding.scope+' · '+finding.text+' （'+finding.photos.map(key=>'图'+(keys.indexOf(key)+1)).join('、')+'）';
+   return p;
+  }));
+  $('archive-images').replaceChildren(...data.pictures.map((pic,index)=>{
+   const figure=document.createElement('figure'),img=new Image(),label=document.createElement('figcaption');
+   img.src=pic.url;img.loading='lazy';img.alt=pic.label;label.textContent='图'+(index+1)+' · '+pic.label+' · '+pic.time_label+' · '+(pic.description||'暂无独立描述');figure.append(img,label);return figure;
+  }));
+ }catch(e){say(e.message)}
+}
+$('load-archives').onclick=()=>loadArchive();
+$('archive-owner').onchange=()=>loadArchive();
+$('archive-tier').onchange=()=>loadArchive(true);
 refresh();setInterval(refresh,3000);
 </script></main></html>

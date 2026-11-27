@@ -74,6 +74,11 @@ class VoiceConversation:
             self.delivery.previous = dict(previous[-1].content)
         self.prior_session_spoken = (self.delivery.previous or {}).get("played_text") or ""
         self.jev = jev or VoiceJEV()
+        self.face_question = None
+        self.face_answer_samples = {}
+        self.pending_visual_question = None
+        self.recent_scene_voice = None
+        self.last_visual_action = None
         from jshi.decision import decision_service
         from jshi.voice.entry_scheduler import EntryScheduler
         self.decisions = decision_service(process)
@@ -2019,7 +2024,9 @@ class VoiceConversation:
                 batch = self.wakeups.claim(allow_timer=not self.conversation_active())
                 if not batch:
                     continue
+                contact = next((x for x in batch if x.source == 'visual_contact'), None)
                 envelope = InputEnvelope(session_id=self.session_id, source='initiative',
+                    visual_snapshot_id=contact.snapshot if contact else '', visual_context_fixed=bool(contact),
                     parts=(), voice_delivery=True, delivery_context=self.dialogue.note(self.subject_id),
                     speaker=SpeakerEvidence('initiative', object_id='scene:'+self.subject_id,
                         label='现场', status='unknown', method='voice_scene'), cognition_mode='initiative',
@@ -2380,12 +2387,33 @@ class VoiceConversation:
         self.scene = deque((by_id.get(u.input_id, u) for u in self.scene), maxlen=24)
         return updated
 
+    async def _finish_face_question(self, utterance, item):
+        question = self.face_question
+        sample = self.face_answer_samples.pop(utterance.input_id, None)
+        start = utterance.recorded_start_at_ms
+        if not question or not question.played or not start or start < question.played*1000:
+            return
+        self.face_question = None
+        if (not sample or not item or item.to_jiangshi != 'yes' or item.evidence_relation == 'score_override'
+                or utterance.speaker.object_id != question.owner):
+            return
+        comparison = self.identity_comparison(utterance.input_id)
+        owner = (comparison.get('confirmation') or {}).get('object_id')
+        if (comparison.get('confirmation_conflict') or comparison.get('state') == 'conflict'
+                or not question.accepts(utterance, owner, sample[1])):
+            return
+        try:
+            await asyncio.to_thread(self.process.vision.confirm_spoken_face, self.subject_id, question, sample[0])
+        except (ValueError, KeyError) as exc:
+            self.process.vision.store.error(self.subject_id, str(exc))
+
     async def _publish_attribution(self, utterances, items, record):
         """Update existing input rows after final entry attribution, including failures."""
         marks = {item.n: item for item in items}
         for n, u in enumerate(utterances, 1):
             item = marks.get(n)
             completed = bool(record.get("judged") and item and item.speaker_pick)
+            await self._finish_face_question(u, item if completed else None)
             display=self.identity_display(u.input_id,u.speaker,item.speaker_level if completed else '')
             await self._archive_update(u.input_id,identity_display=display,jev_final={
                 'speaker':asdict(u.speaker),'certainty':item.speaker_level if completed else '',
@@ -2455,7 +2483,7 @@ class VoiceConversation:
         self.jev_scene_store.sync_shared_events(events)
         return tuple(event['id'] for event in events)
 
-    async def _judge(self, utterances, speaker, overlap, envelope=None) -> tuple[InterruptDecision, dict, tuple]:
+    async def _judge(self, utterances, speaker, overlap, envelope=None, *, retry_labels=True) -> tuple[InterruptDecision, dict, tuple]:
         """A judgement invalidated only by scene bookkeeping or its own stop is judged once more."""
         decision, record, items = await self._judge_once(utterances, speaker, overlap, envelope)
         causes = set(record.get('stale_causes') or ())
@@ -2588,11 +2616,28 @@ class VoiceConversation:
             envelope = InputEnvelope(self.session_id, source, parts, speaker, current_utterances=tuple(utterances))
         visual = getattr(self.process, 'vision', None)
         input_prepare_started = monotonic()
-        def prepare_input():
-            packed = pack_input(envelope, visual, self.subject_id)
-            return packed, packet(packed, visual, self.subject_id)
-        # Snapshot reads can wait behind a photo write; keep audio/socket handling live.
-        envelope, delivery['envelope'] = await asyncio.to_thread(prepare_input)
+        read_labels = getattr(getattr(visual, 'store', None), 'annotation_revision', None)
+        revision = await asyncio.to_thread(read_labels, self.subject_id) if read_labels else None
+
+        envelope = await asyncio.to_thread(pack_input, envelope, visual, self.subject_id)
+        candidates_by_sample = []
+        if visual and getattr(getattr(visual,'config',None), 'face_enabled', False):
+            samples = await asyncio.to_thread(visual.store.live_people_samples, self.subject_id,
+                                             envelope.visual_snapshot_id, envelope.visual_field_anchor)
+            for at, people in samples:
+                candidates = []
+                for owner, basis in people.items():
+                    profile = self.process.profiles.get(owner)
+                    if profile and profile.status != 'rejected':
+                        candidates.append({'who': self.assign_code(owner, profile.label), 'names':[profile.label],
+                            'source':'visual_presence', 'applicability':basis +
+                            '。支持此人在场；本句发言人还须结合声音和现场交往关系判断。'})
+                candidates_by_sample.append((at, candidates))
+        def prepare_packet():
+            from jshi.core.person_names import visual_labels
+            labels = visual_labels(self.process.profiles, self.code_owner) if visual else {}
+            return packet(envelope, visual, self.subject_id, label=labels.get)
+        delivery['envelope'] = await asyncio.to_thread(prepare_packet)
         environment = delivery['envelope'].get('environment')
         if environment:
             for analysis in environment.get('analysis', ()):
@@ -2601,6 +2646,8 @@ class VoiceConversation:
                     if oid:
                         profile = self.process.profiles.get(oid)
                         face['person'] = self.assign_code(oid, profile.label if profile else '')
+        if candidates_by_sample:
+            delivery['named_people'] = known_names(self.code_owner, self.process.profiles)
         input_prepare_ms = round((monotonic() - input_prepare_started) * 1000)
         cutoff = min((u.received_at_ms for u in utterances if u.received_at_ms is not None), default=float("inf"))
         feedback = self.interaction_feedback.snapshot(cutoff_ms=cutoff)
@@ -2614,6 +2661,16 @@ class VoiceConversation:
         for row, u in zip(batch, utterances):
             row['source'] = ('visual_environment' if u.speaker.method == 'visual_scene' else
                              'web_text' if u.speaker.method == 'user_selected' else 'voice')
+            if candidates_by_sample and row['source'] == 'voice' and not (overlap or u.overlap):
+                from jshi.vision.evidence import contemporaneous_faces
+                nearby = [(at, people) for at, people in candidates_by_sample if contemporaneous_faces({'captured':at}, u)]
+                if nearby:
+                    midpoint = (u.recorded_start_at_ms + u.recorded_end_at_ms) / 2
+                    sample_time, people = min(nearby, key=lambda sample: abs(sample[0]*1000 - midpoint))
+                    offset = (sample_time*1000 - midpoint)/1000
+                    timing = f'采样在本句录音中点{("前" if offset < 0 else "后")}{abs(offset):.1f}秒。'
+                    row['candidates'].extend({**person, 'applicability':timing + person['applicability']}
+                                             for person in people)
             if row['source'] == 'web_text':
                 row['speaker'] = {'method': 'user_selected'}
             if row['source'] == 'visual_environment':
@@ -2648,6 +2705,25 @@ class VoiceConversation:
             if scope == 'unaligned_cloud_span' and utterance.speaker.method not in {'manual_annotation', 'user_selected'}:
                 row.update(who='unknown', candidates=[], joint_evidence={}, person_scope=scope,
                            voice_evidence={'strength': 'unavailable', 'basis': '云端整段尚未完成按声音分人，不确认整段人物'})
+        if visual and envelope.visual_field_anchor and utterances:
+            scoped = await asyncio.to_thread(visual.store._brief_scope, self.subject_id, envelope.visual_field_anchor)
+            if scoped:
+                from jshi.vision.evidence import contemporaneous_faces
+                for row, u in zip(batch, utterances):
+                    if (self.face_question and self.face_question.played and row.get('source') == 'voice'
+                            and row.get('person_scope') != 'unaligned_cloud_span' and not (overlap or u.overlap)):
+                        from jshi.vision.identity_question import answer_sample
+                        self.face_answer_samples[u.input_id] = await asyncio.to_thread(
+                            answer_sample, visual.store, self.subject_id, envelope.visual_field_anchor, u)
+                        if len(self.face_answer_samples) > 8:
+                            self.face_answer_samples.pop(next(iter(self.face_answer_samples)))
+                    if row.get('source') != 'voice' or not contemporaneous_faces(scoped, u):
+                        continue
+                    names = [{'人物': c['names'][0], '来源': c['source']} for c in row['candidates']
+                             if c.get('names') and c.get('source') in ('voiceprint','personal_classifier')]
+                    self.recent_scene_voice = ((scoped['field_stream'], scoped['start_seq']), u.recorded_end_at_ms/1000,
+                                               {'原话':u.text[:160], '声音候选':names[:6],
+                                                '重叠声音':bool(overlap or u.overlap)})
         path, timed_out = "model", False
         prompt_activity_id = "jev-" + uuid4().hex
         sent_requests = []
@@ -2687,7 +2763,8 @@ class VoiceConversation:
             return ((entry_job is None or entry_job.valid) and same_sources() and not validity['expired'] and not self.closed
                     and self._epoch_current(validity['epoch'], own_inputs)
                     and self.jev_scene_store.state['generation'] == validity['generation']
-                    and self._shared_scene_revision() == shared_revision)
+                    and self._shared_scene_revision() == shared_revision
+                    and (not read_labels or read_labels(self.subject_id) == revision))
 
         async def apply_entry(result):
             nonlocal entry_result, playback_changed
@@ -2747,10 +2824,16 @@ class VoiceConversation:
         # A correction arriving during the model call invalidates its result,
         # even if the asynchronous writer has not run yet.
         self._sync_scene_updates()
+        labels_changed = bool(read_labels and await asyncio.to_thread(read_labels, self.subject_id) != revision)
+        if (labels_changed and retry_labels and same_sources() and not self.closed and not timed_out
+                and validity['epoch'] == self.epoch and not playback_changed
+                and (not entry_job or entry_job.valid) and (not entry_result or not entry_result.control_applied)):
+            validity['expired'] = True
+            return await self._judge(utterances, speaker, overlap, envelope, retry_labels=False)
         stale_causes = [cause for cause, failed in (
             ('source', not same_sources()), ('closed', self.closed),
             ('entry_job', entry_job is not None and not entry_job.valid),
-            ('playback', playback_changed),
+            ('playback', playback_changed), ('visual_annotation', labels_changed),
             ('epoch', not self._epoch_current(validity['epoch'], own_inputs)),
             ('generation', self.jev_scene_store.state['generation'] != validity['generation'])) if failed]
         if set(stale_causes) - {'entry_job'}:
@@ -3565,6 +3648,113 @@ class VoiceConversation:
 
     async def _respond(self, envelope, epoch: int) -> None:
         loop = asyncio.get_running_loop()
+        while envelope.source == 'initiative' and envelope.visual_snapshot_id:
+            vision = getattr(self.process, 'vision', None)
+            if not vision or not await asyncio.to_thread(vision.store.contact_is_live, self.subject_id, envelope.visual_snapshot_id):
+                return
+            revision = await asyncio.to_thread(vision.store.annotation_revision, self.subject_id)
+            observation = await asyncio.to_thread(vision.store.snapshot, envelope.visual_snapshot_id, self.subject_id)
+            if not observation:
+                return
+            from jshi.core.person_names import visual_labels
+            from jshi.vision.jev_field import jev_field
+            from jshi.voice.jev import SCREEN_ACTIONS
+            labels = await asyncio.to_thread(visual_labels, self.process.profiles, self.code_owner)
+            completed, newest = await asyncio.to_thread(vision.store.input_observation, self.subject_id)
+            # Include newer pending samples only while the triggering observation is
+            # still the latest completed scene of this capture.
+            anchor = newest if completed and completed['id'] == observation['id'] else observation['frame']
+            visual_field, image_parts = await asyncio.to_thread(
+                jev_field, vision, self.subject_id, anchor, label=labels.get)
+            field = observation.get('field') or {}
+            material = {
+                '视觉场与新图': visual_field,
+                '关注线索': field.get('initiative') or envelope.wake_context, '可能发展（推测）': field.get('possible_next'),
+                '近期交谈和交付': self.dialogue.note(self.subject_id)[-1800:],
+                '可用屏幕动作': list(SCREEN_ACTIONS) if self.screen_avatar else [],
+            }
+            self._sync_scene_updates()
+            scene, events = self.jev_scene_store.view(observation['captured']*1000)
+            if scene:
+                material['交往片场'] = scene[-1200:]
+            material['近期片场事件'] = [
+                {'人物': row.get('who') or row.get('p') or '未知', '内容': str(row['text'])[:180],
+                 '依据': row.get('basis') or '片场记录'}
+                for row in events[-5:] if row.get('text')]
+            place = observation.get('environment_experience') or {}
+            if place.get('place'):
+                material['地点经验'] = {'地点': place['place'], '适用状态': place['status']}
+
+            if getattr(vision.config, 'face_enabled', False):
+                from jshi.vision.evidence import visible_people
+                material['在场人物证据'] = [{'人物': profile.label, '依据': basis}
+                    for owner, basis in visible_people(observation).items()
+                    if (profile := self.process.profiles.get(owner)) and profile.status != 'rejected']
+            pending = self.pending_visual_question
+            scope = await asyncio.to_thread(vision.store._brief_scope, self.subject_id, observation['frame'])
+            scene_key = (scope['field_stream'], scope['start_seq']) if scope else None
+            voice = self.recent_scene_voice
+            if voice and voice[0] == scene_key and abs(observation['captured'] - voice[1]) <= 2:
+                material['同场邻近发言'] = {**voice[2], '录音结束相对观察秒数':round(voice[1]-observation['captured'],1)}
+            if pending and pending['scope'] == scene_key and monotonic() < pending['expires']:
+                material['上次仍待弄清'] = pending['question']
+            questions = self.interaction_feedback.snapshot()['questions']
+            if questions:
+                material['近期已播问题与随后回应'] = [
+                    {'已播问题':q['text'], **({'随后收到的原话':q['answer_text']} if q.get('answer_text') else {})}
+                    for q in questions[-3:]]
+            if self.last_visual_action:
+                at, action = self.last_visual_action
+                if monotonic()-at <= 120:
+                    material['近期发给屏幕的动作'] = {'距今秒数': round(monotonic()-at), '动作': action}
+            review = getattr(self.jev, 'visual_response', None)
+            def record_request(request):
+                self.process._record_step_input(request, self.jev.model, subject_id=self.subject_id,
+                                                activity_id='jev-'+envelope.input_id)
+            plan = await asyncio.to_thread(review, self.subject_id, material, input_parts=image_parts,
+                                           on_request=record_request) if review else None
+            if (epoch != self.epoch or self.closed or not self.input_idle.is_set() or self.pending_voice
+                    or self.entry_scheduler.schedule.blocks_start()
+                    or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}
+                    or not await asyncio.to_thread(vision.store.contact_is_live, self.subject_id, envelope.visual_snapshot_id)):
+                return
+            if revision != await asyncio.to_thread(vision.store.annotation_revision, self.subject_id):
+                continue
+            if plan is not None:
+                self.pending_visual_question = None
+                if plan.unsaid and scene_key:
+                    expires = pending['expires'] if '上次仍待弄清' in material else monotonic()+120
+                    self.pending_visual_question = dict(question=plan.unsaid, scope=scene_key,
+                                                       captured=observation['captured'], expires=expires)
+                self.record('visual_jev', {'snapshot': observation['id'], 'scene': material, 'mode': plan.mode,
+                                          'expression': plan.verbal_text() or plan.embodied_text()})
+                if plan.items:
+                    item = plan.items[0]
+                    if item.channel == 'embodied' and not self.screen_avatar:
+                        return ResponsePlan('wait')
+                    self.face_question = None
+                    if (item.channel == 'verbal' and material.get('同场邻近发言')
+                            and not material['同场邻近发言']['重叠声音'] and getattr(vision.config,'portrait_enabled',False)):
+                        from jshi.vision.identity_question import FaceQuestion, asks_identity, single_face
+                        from jshi.core.person_names import visual_labels
+                        names = {c['人物'] for c in material['同场邻近发言']['声音候选']}
+                        owners = [(oid,name) for oid,name in visual_labels(self.process.profiles, {}).items()
+                                  if name in names and asks_identity(item.text,name)]
+                        if len(owners) == 1:
+                            sample = await asyncio.to_thread(single_face,vision.store,self.subject_id,anchor)
+                            original = (sample if anchor == observation['frame'] else
+                                        await asyncio.to_thread(single_face,vision.store,self.subject_id,observation['frame']))
+                            if sample and original and sample[:2] == original[:2]:
+                                oid,name = owners[0]
+                                self.face_question = FaceQuestion(anchor,sample[1],sample[0],oid,name,
+                                                                  'jev-'+envelope.input_id,time())
+                    call = {'route': 'self_reply', 'source': 'visual_environment', 'basis': material['关注线索']}
+                    await self._direct_reply(item.text, envelope.speaker.object_id, epoch, envelope, (), call,
+                                             channel=item.channel)
+                    if item.channel == 'embodied':
+                        self.last_visual_action = monotonic(), item.text
+                return plan
+            break
         preparation_started = monotonic()
         prepared, preparation_route = (None, 'tool_event') if envelope.source == 'tool_event' else await self.preparation.finish(envelope)
         preparation_finish_ms = round((monotonic() - preparation_started) * 1000)
@@ -3817,7 +4007,7 @@ class VoiceConversation:
     async def _start_reply(self, text: str, object_id: str, epoch: int) -> None:
         await self._start_plan((ResponseItem("verbal", text, (object_id,)),), object_id, epoch, epoch)
 
-    async def _direct_reply(self, text, object_id, epoch, envelope, current, call):
+    async def _direct_reply(self, text, object_id, epoch, envelope, current, call, *, channel='verbal'):
         if ('shared_scene_revision' in call and
                 tuple(call['shared_scene_revision']) != self._shared_scene_revision()):
             self.record('jev_reply_withheld', {'reason': '主认知认识更新已到达，旧直接回答不再交付'})
@@ -3829,7 +4019,7 @@ class VoiceConversation:
         ready = time()*1000
         received = min((u.received_at_ms for u in current if u.received_at_ms is not None), default=None)
         elapsed = round(max(0, ready-received), 1) if received is not None else None
-        activity_id = call.get('prompt_activity_id') or 'jev-'+current[0].input_id
+        activity_id = call.get('prompt_activity_id') or 'jev-'+(current[0].input_id if current else envelope.input_id)
         end = {'route':'self_reply', 'reply_ready_ms':elapsed, 'complete_ms':elapsed,
                'entry_total_ms':elapsed, 'jev_ms':call.get('ms'),
                'input_prepare_ms':call.get('input_prepare_ms'), 'main_process_ms':0,
@@ -3844,11 +4034,15 @@ class VoiceConversation:
             self.voice_timings.pop(next(iter(self.voice_timings)))
         self.last_debug = {'activity_id':activity_id, 'input':envelope.to_dict(),
             'jev':call, 'timing':{**asdict(timing), 'voice':metrics},
-            'response':{'route':'self_reply','reply':text}, 'tool':{'selected_tool_ids':[]}}
+            'response':{'route':'self_reply', 'action' if channel == 'embodied' else 'reply':text}, 'tool':{'selected_tool_ids':[]}}
         self.debug_history.append(self.last_debug)
         self.reply_input_ids[activity_id] = [u.input_id for u in current]
-        await self._start_plan((ResponseItem('verbal', text, (object_id,)),), object_id, epoch, activity_id)
-        await self.emit('jev_reply', text=text, route='self_reply', main_called=False, memory_written=False)
+        if channel == 'embodied':
+            await self.emit('embodied', turn_key=[activity_id], actions=[text])
+        else:
+            await self._start_plan((ResponseItem('verbal', text, (object_id,)),), object_id, epoch, activity_id)
+        await self.emit('jev_reply', text=text if channel == 'verbal' else '', route='self_reply',
+                        main_called=False, memory_written=False)
 
     async def _release_deferred_entry(self) -> None:
         group = self.entry_scheduler.deferred_group
@@ -4109,6 +4303,15 @@ class VoiceConversation:
                     final=int(payload['segment']) == len(self.delivery.current.texts)-1,
                     quick=str(payload['reply_id']) in self.direct_reply_ids)
             measured = self.voice_timings.get(self.reply_epochs.get(str(payload.get('reply_id',''))))
+            if self.face_question and payload.get('phase') == 'completed':
+                d = self.delivery.current
+                if d and d.reply_id == str(payload.get('reply_id')):
+                    segment = d.texts[int(payload['segment'])]
+                    turn = self.reply_epochs.get(d.reply_id)
+                    if turn != self.face_question.turn and ('？' in segment or '?' in segment):
+                        self.face_question = None
+                    else:
+                        self.face_question.acknowledge(turn, segment)
             if measured and payload.get('phase') == 'started' and 'playback_start_ms' not in measured[1]:
                 measured[1]['playback_start_ms'] = round((monotonic() - measured[0]) * 1000)
             self.record("voice_delivery", self.delivery.snapshot())
@@ -4324,8 +4527,8 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         environment, environment_pending = environment_pending, None
         if environment is None:
             return
+        session = captures.active
         if environment.get('reason') != 'recall_image':
-            session = captures.active
             if session is None or not session.accepting:
                 return
             live = await asyncio.to_thread(visual.store.frame_is_live, subject_id, environment['frame'], session.capture_id)
@@ -4340,7 +4543,27 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                                       received_at_ms=time()*1000, recorded_start_at_ms=environment['captured']*1000,
                                       recorded_end_at_ms=environment['captured']*1000, identity_note='视觉观察，不是人物发言')
         envelope = replace(envelope, current_utterances=(observation,))
-        if active_conversation is not None:
+        cue = (environment.get('field') or {}).get('initiative')
+        if not cue and environment.get('field') and environment.get('reason') == 'initial':
+            cue = '首次观察当前现场'
+        elif not cue and environment.get('field') and environment.get('change_degree') in ('medium', 'high'):
+            cue = '现场出现变化'
+        if not cue and active_conversation:
+            pending = active_conversation.pending_visual_question
+            if pending and monotonic() < pending['expires'] and environment['captured'] > pending['captured']:
+                scope = await asyncio.to_thread(visual.store._brief_scope, subject_id, environment['frame'])
+                if scope and (scope['field_stream'], scope['start_seq']) == pending['scope']:
+                    cue = '结合新观察再看看上次的疑问'
+        if cue and session and session is captures.active and session.accepting:
+            ttl = 12 - max(0., time()-environment['captured'])
+            if ttl > 0:
+                wakes = active_conversation.wakeups if active_conversation else text_wakes
+                from jshi.vision.contact import contact_context
+                wakes.offer('visual_contact', envelope.input_id, contact_context(cue),
+                            snapshot=environment['id'], ttl=ttl)
+        if cue and active_conversation is not None:
+            process.note_entry_background(subject_id, observation)
+        elif active_conversation is not None:
             active_conversation.enqueue_turn(envelope)
         else:
             process.note_entry_background(subject_id, observation)
@@ -4380,12 +4603,13 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         original_judge = judge
         judge = copy(judge)
         judge._cooldown_owner = original_judge
-        from jshi.core.person_names import known_names
+        from jshi.core.person_names import known_names, visual_labels
         result = await asyncio.to_thread(judge.decide_envelope, subject_id, envelope,
             {'_decision_entry': entry_bridge(decision_service(process)),
              'state':'completed', 'jev_scene':scene, 'unwritten':unwritten, 'now':time()*1000,
              'conversation':dialogue.recent(subject_id, exclude={envelope.input_id}, include_ids=True),
              'task_context':tasks, 'selected_person_code':selected_code or 'P1',
+             '_field_labels': visual_labels(process.profiles, codes) if visual else {},
              'named_people': known_names(codes, process.profiles),
              'people':{p:labels.get(oid,p) for p,oid in codes.items()}, 'jev_material_scope':{k:material[k] for k in ('version','generation','archived_unread_count')},
              'waiting':wait_timing(process).guidance(model_key(process), allowed=waiting_allowed, mode='text'),
@@ -4816,12 +5040,17 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         batch = () if ids or request.path == '/tool-results' else text_wakes.claim(allow_timer=not active)
         if not ids and not batch:
             return web.json_response({'reply': ''})
+        contact = next((x for x in batch if x.source == 'visual_contact'), None)
+        if contact and (not visual or not await asyncio.to_thread(visual.store.contact_is_live, subject_id, contact.snapshot)):
+            text_wakes.finish(batch, success=True, quiet=True)
+            return web.json_response({'reply': ''})
         mode = tool_mode(active) if ids else 'initiative'
         envelope = InputEnvelope(session_id='web-initiative', source='tool_event' if ids else 'initiative',
             parts=(InputPart('text', '工具事项有新的结果，不是人物新发言。'),) if ids else (),
             speaker=SpeakerEvidence('tool-recipient' if ids else 'initiative',
                 object_id=owner if ids else 'scene:'+subject_id, label=person.label if ids else '现场',
                 status='recognized' if ids else 'unknown', method='tool_recipient' if ids else 'voice_scene'),
+            visual_snapshot_id=contact.snapshot if contact else '', visual_context_fixed=bool(contact),
             cognition_mode=mode, tool_event_ids=tuple(ids), screen_avatar=payload.get('screen_avatar') is True,
             delivery_context=dialogue.note(subject_id), wake_context=
             ('沿当前交谈交代结果。' if active and ids else
@@ -5748,6 +5977,10 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
     submit_frame = None
     if getattr(process, 'vision', None):
         from jshi.vision.web import install_vision
+        def wants_followup(captured):
+            pending = active_conversation.pending_visual_question if active_conversation else None
+            return bool(pending and monotonic() < pending['expires'] and captured >= pending['captured'] + 5)
+        process.vision.wants_scene_followup = wants_followup
         submit_frame = install_vision(app, process, subject_id, deliver_environment, captures=captures)
     if phone_listener is not None:
         from .phone_device import install_listener

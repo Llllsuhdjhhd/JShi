@@ -25,6 +25,15 @@ def known_names(codes, profiles):
     return {code: name for code, name in candidates.items() if counts[name] == 1}
 
 
+def visual_labels(profiles, codes):
+    """Use the same unambiguous names and local person codes as voice evidence."""
+    if profiles is None:
+        return {}
+    by_owner = {owner: code for code, owner in codes.items()}
+    people = {p.object_id: p.object_id for p in profiles.list() if p.status != 'rejected'}
+    return {**by_owner, **known_names(people, profiles)}
+
+
 class PersonNames:
     def __init__(self, aliases=()):
         self.aliases = dict(aliases)

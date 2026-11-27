@@ -52,6 +52,46 @@ def test_vision_defaults_to_local_qwen_and_switches_strategy_with_route(tmp_path
         vision.close()
 
 
+def test_visual_field_pages_reach_selected_local_model_with_bounded_frame_numbers(tmp_path, monkeypatch):
+    from io import BytesIO
+    from jshi.vision import VisionConfig, VisionService, VisionStore
+    from jshi.vision.model import observation_format
+    from tests.test_vision import image
+
+    cfg = VisionConfig()
+    runtime = process(tmp_path)
+    vision = runtime.vision = VisionService(VisionStore(tmp_path/'vision', cfg), cfg)
+    requests = []
+    def read_request(request):
+        requests.append(json.loads(request.data))
+        answer = {'description':'杯子在右边', 'change_degree':'medium', 'keep_scene_views':[1,7]}
+        return BytesIO(json.dumps({'choices':[{'message':{'content':json.dumps(answer)}}]}).encode())
+    try:
+        settings = ModelSettings(tmp_path, runtime, None)
+        monkeypatch.setattr(settings.routes['vision'].chain[0], '_open', read_request)
+        views = [{'frame':f'private-frame-{i}', 'captured':100+i, 'image':image('green'),
+                  'source':'phone-private-device-environment', 'description':f'第{i+1}次独立观察'} for i in range(7)]
+        result = vision.model.observe(image('blue'), previous_image=image('red'), chronological=True,
+                                      field_views=views, as_of=280)
+        assert result['keep_scene_views'] == [1,7]
+        wire = requests[0]
+        assert wire['response_format'] == observation_format(7)
+        content = wire['messages'][0]['content']
+        texts = [p['text'] for p in content if p['type']=='text']
+        assert '格1＝旧图1（180秒前）' in texts[1] and '格6＝旧图6（175秒前）' in texts[1]
+        assert '格1＝旧图7（174秒前）' in texts[2]
+        assert '本页6张，共7张' in texts[1] and '本页1张，共7张' in texts[2]
+        from jshi.vision.contact_sheet import sample_time
+        for i, line in enumerate([*texts[1].splitlines()[1:], *texts[2].splitlines()[1:]]):
+            assert json.loads(line.split('） ', 1)[1]) == {
+                '采样时间':sample_time(100+i), '来源':'手机后置镜头', '本帧背景':f'第{i+1}次独立观察'}
+        assert texts[-2:] == ['对照图A：本次变化判断的起点。','当前图B：只描述这张图；对照A判断本次变化。']
+        assert len([p for p in content if p['type']=='image_url']) == 4
+        assert 'private-frame' not in str(content) and 'private-device' not in str(content)
+    finally:
+        vision.close()
+
+
 def test_hot_save_persists_without_exposing_secrets(tmp_path):
     p=process(tmp_path);settings=ModelSettings(tmp_path,p,None)
     data={'services':services(),'name':'cognition','profile':{'effort':'low','choices':[{'service':'gemini','model':'gemini-3.6-flash'},{'service':'deepseek','model':'deepseek-v4-flash'}]}}

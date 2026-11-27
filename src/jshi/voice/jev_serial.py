@@ -290,7 +290,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             {'who': p, 'source': 'scene', 'names': [delivery['people'][p]]} for p in sorted(contextual)
             if p not in {c['who'] for c in r.get('candidates', [])}]]}
             if r.get('person_scope') != 'unaligned_cloud_span' else r for r in batch]
-    thin, payload, packed, source_ids = gate._build_material(batch, context, delivery)
+    thin, payload, _, source_ids = gate._build_material(batch, context, delivery)
     snapshot = build_snapshot(payload, batch, delivery, source_ids=source_ids)
     main_support = support_for_main(snapshot)
     refs = {r['evidence_ref'] for r in thin}
@@ -316,9 +316,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         user = names.material(user)
         request = ModelRequest(purpose=stage, input_text=user, persona_user_text=user,
             subject_state=SubjectState(subject_id, '匠石', stage),
-            system_extra=system + '\nJSON Schema：' + json.dumps(names.schema(output), ensure_ascii=False, separators=(',', ':')),
-            input_parts=tuple(p for p in (packed or {}).get('parts', []) if p.get('kind') == 'image')
-                if stage in {'voice_jev', 'voice_jev_entry', 'voice_jev_identity'} else ())
+            system_extra=system + '\nJSON Schema：' + json.dumps(names.schema(output), ensure_ascii=False, separators=(',', ':')))
         started = monotonic()
         record = {'stage': stage, 'mode': mode, 'status': 'failed'}
         stages.append(record)
@@ -445,10 +443,14 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         fallback = 'unsupported_scope'
         # First release supports one expression only; never infer same person from track.
         bridge = delivery.get('_decision_entry')
+        # An explicitly packed visual field supplies text to the decision bridge,
+        # including when the host has a completed photo for main cognition.
+        unsupported_media = ((snapshot['environment'] and not snapshot.get('visual_field')) or
+                             any(p.get('kind') not in {'audio', 'text'} for p in snapshot['media']))
         if getattr(bridge, 'protocol', '') == 'native-v3':
             from jshi.decision.jev_native import entry_questions, decode_entry
             try:
-                if snapshot['environment'] or any(p.get('kind') not in {'audio', 'text'} for p in snapshot['media']) or snapshot['scope'].get('unprovided_events'):
+                if unsupported_media or snapshot['scope'].get('unprovided_events'):
                     raise ValueError('unsupported_media_or_scope')
                 named_lines = names.value(thin)
                 questions = entry_questions(named_lines, names.schema(schema))
@@ -469,7 +471,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                                'actual_mode': 'split', 'reason': type(exc).__name__ + ':' + str(exc)})
                 bridge.report('split', type(exc).__name__)
                 return call('voice_jev_entry', ENTRY_INSTRUCTION, entry_text(snapshot), schema)
-        if len(batch) == 1 and not overlap and not any(p.get('kind') not in {'audio', 'text'} for p in snapshot['media']) and not snapshot['environment'] and not snapshot['scope'].get('unprovided_events') and bridge:
+        if len(batch) == 1 and not overlap and not unsupported_media and not snapshot['scope'].get('unprovided_events') and bridge:
             if not current():
                 raise JEVStaleError('JEV决策材料已失效')
             state = {'material': names.material(entry_text(snapshot))}

@@ -68,6 +68,8 @@ class InputEnvelope:
     visual_context_fixed: bool = False  # Also freeze the absence of a completed observation.
     screen_avatar: bool = False  # This conversation has a visible, loaded face.
 
+    visual_field_anchor: str = ""  # Latest sampled frame when this input's visual context was frozen.
+
     def __post_init__(self) -> None:
         if not self.speaker.object_id and self.speaker.status == "unknown":
             object.__setattr__(self, "speaker", replace(self.speaker, object_id="input:" + self.input_id))

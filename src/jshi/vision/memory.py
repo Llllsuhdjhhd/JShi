@@ -10,9 +10,10 @@ import traceback
 
 
 class VisualMemory:
-    def __init__(self, backend, store):
+    def __init__(self, backend, store, archive_experience=None):
         self.backend, self.store = backend, store
         self.lock = Lock()
+        self.archive_experience = archive_experience
 
     def __getattr__(self, name):
         return getattr(self.backend, name)
@@ -47,8 +48,11 @@ class VisualMemory:
                     if change not in seen:
                         additions.append(change)
                         seen.add(change)
-            media = tuple({'reference':s['frame'], 'snapshot':s['id'], 'captured_at':s['captured'],
-                           'description_at':s['described_at'], 'kind':'image', 'analysis':s.get('analysis', ())}
+            media = tuple({'reference':s['description_frame'], 'snapshot':s['id'],
+                           'captured_at':s['captured'] if s['frame']==s['description_frame'] else s['described_at'],
+                           'description':s['description'] if s['described_at'] else '',
+                           'description_at':s['described_at'], 'kind':'image',
+                           'analysis':s.get('analysis', ()) if s['frame']==s['description_frame'] else ()}
                           for s in ss if s['image_available'])
             experiences.append(replace(e, text=e.text + ('\n' + '\n'.join(additions) if additions else ''),
                                        media=tuple(getattr(e, 'media', ())) + media))
@@ -59,7 +63,17 @@ class VisualMemory:
         delivery_started = perf_counter()
         self.store.record_delivery(batch.subject_id, associations, result.stored_marks,
                                    getattr(result, 'media_marks', None),
-                                   finished=not result.errors and result.unclosed_count == 0)
+                                   finished=not result.errors and result.unclosed_count == 0,
+                                   interlocutors={e.segment_id: e.interlocutor for e in batch.experiences},
+                                   segment_sources={e.segment_id: e.source_ids for e in batch.experiences})
+        if self.archive_experience:
+            for experience in batch.experiences:
+                if not associations[experience.segment_id]:
+                    continue
+                for event in result.stored_marks.get(experience.segment_id, ()):
+                    self.archive_experience.read(batch.subject_id,'event',event)
+                if experience.interlocutor:
+                    self.archive_experience.read(batch.subject_id,'person',experience.interlocutor)
         timings['visual_delivery_ms'] = round((perf_counter() - delivery_started) * 1000, 3)
         timings['status'] = 'succeeded'
         return result

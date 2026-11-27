@@ -1,6 +1,7 @@
 """A connected peripheral supplies media to a desktop-owned conversation."""
 import asyncio
 import json
+import logging
 from contextlib import suppress
 from secrets import token_urlsafe
 
@@ -8,6 +9,10 @@ from aiohttp import WSMessage, WSMsgType
 
 from .capture import CaptureSource
 from jshi.voice.playback_echo import PlaybackEcho
+
+
+# Give the voice consumer time to drain a burst before ending capture.
+DRAIN_TIMEOUT_SECONDS = 0.5
 
 
 class Peripheral:
@@ -146,14 +151,26 @@ class Peripheral:
             activity = self.echo.activity(pcm)
             cue = activity
             message = WSMessage(WSMsgType.BINARY, pcm, '')
-        if self.queue.qsize() + 1 + bool(activity) > self.queue.maxsize:
-            await self.lost('手机声音传输积压，本次采集已停止')
-        else:
-            if cue:
-                await self.controller.send_json({'type': 'phone_listening', 'active': cue['type'] == 'speech_start'})
-            if activity:
-                self.queue.put_nowait(WSMessage(WSMsgType.TEXT, json.dumps(activity), ''))
-            self.queue.put_nowait(message)
+        queue = self.queue
+        if cue:
+            await self.controller.send_json({'type': 'phone_listening', 'active': cue['type'] == 'speech_start'})
+        pending = [message]
+        if activity:
+            pending.insert(0, WSMessage(WSMsgType.TEXT, json.dumps(activity), ''))
+        for item in pending:
+            if self.session is not session or self.stopping or not session.accepting:
+                return
+            try:
+                queue.put_nowait(item)
+            except asyncio.QueueFull:
+                try:
+                    await asyncio.wait_for(queue.put(item), DRAIN_TIMEOUT_SECONDS)
+                except TimeoutError:
+                    if self.session is session and session.accepting and not self.stopping:
+                        logging.getLogger(__name__).warning(
+                            'Phone capture queue stalled: depth=%d timeout=%.2fs', queue.qsize(), DRAIN_TIMEOUT_SECONDS)
+                        await self.lost('手机声音传输积压，本次采集已停止')
+                    return
 
     async def lost(self, reason='手机来源已断开，本次采集已停止'):
         if self.session:

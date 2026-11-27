@@ -258,3 +258,55 @@ def test_legacy_auth_failure_cools_down_the_original_gate():
 def test_background_unfinished_scope_uses_full_entry(expression):
     result = decision(address='other', expression=expression, effect='keep')
     assert entry_action(result, ['I1'], defaults()['entry_thresholds']['bailian']) is None
+
+
+@pytest.mark.parametrize('variant', ['split', 'combined', 'legacy', 'native-decisions', 'identity-review'])
+def test_final_identity_request_joins_voice_presence_scene_and_textual_visual_background(variant):
+    from time import time
+    from jshi.models.base import model_user_content
+    from jshi.vision.contact_sheet import sample_time
+
+    spoken = '我把门打开了'
+    visual = '左侧书架旁有人抬头。'
+    scene = '前一句在问隔壁房间是谁。'
+    face = '同次采样的人脸与档案匹配，只支持该人在场。'
+    at = time()
+    background = {'场的描述':visual, '背景依据':{'截止采样时间':sample_time(at-2), '范围':'截至较早采样'}}
+    batch = [{'n':1,'who':'unknown','text':spoken,'source':'voice','at':at*1000,
+              'voice_evidence':{'pick':'P1','strength':'weak','basis':'原始声纹','score':.213},
+              'candidates':[{'who':'P1','source':'voiceprint','score':.213},
+                            {'who':'P2','source':'visual_presence','applicability':face}]}]
+    delivery = {'state':'completed','now':at*1000,'jev_scene':scene,
+                'envelope':{'environment':{'frame':'host-frame','captured':at,'described_at':at,'image_available':True},
+                            'visual_field':background,'parts':[{'kind':'image','image_url':'data:image/jpeg;base64,old'}]}}
+    bridge_calls = []
+    native = variant == 'native-decisions'
+    if native or variant == 'identity-review':
+        def bridge(state, **kwargs):
+            bridge_calls.append((state,kwargs))
+            answer = native_answer(kwargs['questions']) if native else decision()
+            return answer, defaults()
+        if native:
+            bridge.protocol='native-v3'
+            bridge.report=lambda *_: None
+        delivery['_decision_entry']=bridge
+    identity = {'items':entry()['items'],'source_conflict':False}
+    outputs = {'split':[entry(),preparation()], 'combined':[{**entry(),'preparation':preparation()}],
+               'legacy':[{**entry(),'level':2,'route':'main','recall_memory':False,'reply':''}],
+               'identity-review':[identity,preparation()], 'native-decisions':[]}
+    model = Model(outputs[variant])
+    mode = 'decision' if delivery.get('_decision_entry') else variant
+    result = VoiceJEV(model,mode=mode,fallback_models=[]).decide_batch('stone',batch,[],delivery)
+    if native:
+        assert bridge_calls and result.stage_records[0]['stage']=='decision_entry'
+        state,kwargs=bridge_calls[0]
+        assert set(kwargs['questions']['p1']['criteria']) == {'unknown','P1','P2'}
+        text = state['material']
+    else:
+        final = model.requests[0]
+        assert final.purpose == {'identity-review':'voice_jev_identity','split':'voice_jev_entry',
+                                 'combined':'voice_jev','legacy':'voice_jev'}[variant]
+        text = final.input_text
+        assert isinstance(model_user_content(final,text),str)
+    assert all(value in text for value in (spoken,visual,sample_time(at-2),scene,face,'0.213','voiceprint','visual_presence'))
+    assert 'base64' not in text and 'host-frame' not in text

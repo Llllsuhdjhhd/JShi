@@ -7,6 +7,9 @@ from hashlib import sha256
 import json
 
 
+MANUAL_PHOTO_SUPPORT = '人工独立设置参考照'
+
+
 class PersonPhotos:
     def __init__(self, root):
         self.path = Path(root) / 'person_photos.sqlite3'
@@ -41,9 +44,13 @@ class PersonPhotos:
             image.save(out, 'JPEG', quality=85)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if status not in {'confirmed','candidate'}: raise ValueError('人物照片状态无效')
-        captured = time() if captured is None else float(captured)
+        if basis == 'manual' and status == 'confirmed' and not any(
+                str(item).startswith('视觉面孔关联 ') for item in evidence):
+            evidence = list(dict.fromkeys([*evidence, MANUAL_PHOTO_SUPPORT]))
+        received = time()
+        captured = None if captured is None else float(captured)
         import math
-        if not math.isfinite(captured) or captured <= 0: raise ValueError('人物照片时间无效')
+        if captured is not None and (not math.isfinite(captured) or captured <= 0): raise ValueError('人物照片时间无效')
         encoded = out.getvalue()
         photo_id = sha256((subject_id+'\0'+object_id+'\0').encode()+encoded).hexdigest()
         with sqlite3.connect(self.path, timeout=3) as c:
@@ -51,22 +58,35 @@ class PersonPhotos:
             c.execute('''create table if not exists person_photo_history(id text primary key, subject_id text,
                 object_id text, image blob, captured real, last_seen real, frame text, snapshot text,
                 box text, basis text, evidence text, status text, event_ids text)''')
+            # Before this migration uploaded portraits used the upload time as their capture time.
+            if c.execute('pragma user_version').fetchone()[0] < 1:
+                c.execute("update person_photo_history set captured=null where frame='' and basis='manual'")
+                c.execute('pragma user_version=1')
             # Migrate previously selected photos without losing them on the first update.
             for subject, obj, old, at in c.execute('select * from person_photos').fetchall():
                 old_id = sha256((subject+'\0'+obj+'\0').encode()+old).hexdigest()
                 c.execute('insert or ignore into person_photo_history values(?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                    (old_id,subject,obj,old,at,at,'','', 'null','manual','[]','confirmed','[]'))
-            existing = c.execute('select status,event_ids,evidence from person_photo_history where id=?',(photo_id,)).fetchone()
+                    (old_id,subject,obj,old,None,at,'','', 'null','manual','[]','confirmed','[]'))
+            existing = c.execute('select status,event_ids,evidence,basis from person_photo_history where id=?',(photo_id,)).fetchone()
             if not existing and c.execute('select coalesce(sum(length(image)),0) from person_photo_history').fetchone()[0] + len(encoded) > 512*1024*1024:
                 raise ValueError('人物照片记忆已达到512 MB上限')
             if existing:
                 status = 'confirmed' if 'confirmed' in (status,existing[0]) else 'candidate'
                 event_ids = sorted(set(event_ids)|set(json.loads(existing[1])))
-                evidence = list(dict.fromkeys([*json.loads(existing[2]),*evidence]))
+                previous_evidence = json.loads(existing[2])
+                if existing[0]=='confirmed' and existing[3]=='manual' and not any(
+                        str(item).startswith('视觉面孔关联 ') for item in previous_evidence):
+                    previous_evidence.append(MANUAL_PHOTO_SUPPORT)
+                evidence = list(dict.fromkeys([*previous_evidence,*evidence]))
             c.execute('''insert into person_photo_history values(?,?,?,?,?,?,?,?,?,?,?,?,?) on conflict(id)
-                do update set last_seen=max(last_seen,excluded.last_seen),status=excluded.status,
+                do update set last_seen=max(last_seen,excluded.last_seen),captured=coalesce(captured,excluded.captured),status=excluded.status,
                 event_ids=excluded.event_ids,evidence=excluded.evidence''',
-                (photo_id,subject_id,object_id,encoded,captured,captured,frame,snapshot,json.dumps(box),basis,json.dumps(evidence,ensure_ascii=False),status,json.dumps(list(event_ids))))
+                (photo_id,subject_id,object_id,encoded,captured,captured if captured is not None else received,frame,snapshot,json.dumps(box),basis,json.dumps(evidence,ensure_ascii=False),status,json.dumps(list(event_ids))))
+            if basis == 'period_face_match':
+                c.execute("""delete from person_photo_history where subject_id=? and object_id=?
+                    and basis='period_face_match' and status='candidate' and id not in (
+                    select id from person_photo_history where subject_id=? and object_id=? and basis='period_face_match'
+                    and status='candidate' order by captured desc limit 2)""",(subject_id,object_id,subject_id,object_id))
             if status == 'confirmed':
                 c.execute('insert or replace into person_photos values(?,?,?,?)',(subject_id,object_id,encoded,time()))
         return photo_id
@@ -75,16 +95,39 @@ class PersonPhotos:
         if not self.path.is_file(): return []
         with sqlite3.connect(self.path.resolve().as_uri()+'?mode=ro',uri=True,timeout=3) as c:
             c.row_factory = sqlite3.Row
-            if not c.execute("select 1 from sqlite_master where name='person_photo_history'").fetchone(): return []
+            if not c.execute("select 1 from sqlite_master where name='person_photo_history'").fetchone():
+                old = c.execute('select image,updated from person_photos where subject_id=? and object_id=?',
+                                (subject_id,object_id)).fetchone()
+                if not old:
+                    return []
+                photo_id = sha256((subject_id+'\0'+object_id+'\0').encode()+old[0]).hexdigest()
+                return [dict(id=photo_id,captured=None,last_seen=old[1],frame='',snapshot='',box=None,
+                             basis='manual',evidence=[],status='confirmed',event_ids=[])]
+            known_clock = c.execute('pragma user_version').fetchone()[0] >= 1
             rows = [dict(r) for r in c.execute('select id,captured,last_seen,frame,snapshot,box,basis,evidence,status,event_ids from person_photo_history where subject_id=? and object_id=?'+(" and status='confirmed'" if confirmed_only else '')+' order by captured desc limit 200',(subject_id,object_id))]
         for row in rows:
+            if not known_clock and not row['frame'] and row['basis']=='manual':
+                row['captured']=None
             for key in ('box','evidence','event_ids'): row[key]=json.loads(row[key])
         return rows
+
+    def note_frame(self, subject, frame, description):
+        if not self.path.is_file():
+            return
+        with sqlite3.connect(self.path,timeout=3) as c:
+            if c.execute("select 1 from sqlite_master where name='person_photo_history'").fetchone():
+                c.execute('create table if not exists photo_scene(subject text,frame text,description text,primary key(subject,frame))')
+                c.execute("""insert or replace into photo_scene select ?,?,? where exists
+                    (select 1 from person_photo_history where subject_id=? and frame=?)""",(subject,frame,description[:1000],subject,frame))
 
     def image(self, subject_id, object_id, photo_id):
         if not self.path.is_file(): return None
         with sqlite3.connect(self.path.resolve().as_uri()+'?mode=ro',uri=True,timeout=3) as c:
-            if not c.execute("select 1 from sqlite_master where name='person_photo_history'").fetchone(): return None
+            if not c.execute("select 1 from sqlite_master where name='person_photo_history'").fetchone():
+                row=c.execute('select image from person_photos where subject_id=? and object_id=?',(subject_id,object_id)).fetchone()
+                if row and sha256((subject_id+'\0'+object_id+'\0').encode()+row[0]).hexdigest()==photo_id:
+                    return bytes(row[0])
+                return None
             row=c.execute('select image from person_photo_history where subject_id=? and object_id=? and id=?',(subject_id,object_id,photo_id)).fetchone()
         return bytes(row[0]) if row else None
 
@@ -95,7 +138,12 @@ class PersonPhotos:
         with sqlite3.connect(self.path, timeout=3) as c:
             if not c.execute("select 1 from sqlite_master where name='person_photo_history'").fetchone(): return
             for photo_id, evidence, basis in c.execute('select id,evidence,basis from person_photo_history where subject_id=? and object_id=?', (subject_id,object_id)).fetchall():
-                if basis in ('main_visual_association', 'local_face_match') and marker in json.loads(evidence):
+                supports = json.loads(evidence)
+                if MANUAL_PHOTO_SUPPORT in supports:
+                    continue
+                if basis=='period_face_match' and marker in supports:
+                    c.execute("update person_photo_history set basis='withdrawn_face_match',status='candidate' where id=?",(photo_id,))
+                if basis in ('manual', 'main_visual_association', 'spoken_identity_confirmation', 'local_face_match') and marker in supports:
                     c.execute("update person_photo_history set status='candidate' where id=?", (photo_id,))
             latest = c.execute("select image from person_photo_history where subject_id=? and object_id=? and status='confirmed' order by last_seen desc limit 1", (subject_id,object_id)).fetchone()
             if latest:

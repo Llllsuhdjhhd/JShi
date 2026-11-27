@@ -31,6 +31,8 @@ def support_evidence(candidate):
                else '未分档' if numeric else '无有效证据')
     result = {'p': candidate.get('who', candidate.get('p', 'unknown')),
               'source': candidate.get('source', 'voice'), 'support': support}
+    if candidate.get('source') == 'visual_presence':
+        result['support'] = '支持在场，发言归属待综合判断'
     if numeric and candidate.get('source') in {'voiceprint', 'voiceprint_match', 'repeated_short_audio'}:
         result['similarity'] = round(score, 3)  # Similarity, never identity probability.
     if type(candidate.get('verified')) is bool:
@@ -146,13 +148,13 @@ def build_snapshot(payload, batch, delivery, *, source_ids=None):
     availability = {'memory': '按主认知既有召回能力取得；此处未预先召回',
                     'image_available': any(p.get('kind') == 'image' for p in (delivery.get('envelope') or {}).get('parts', []))}
     environment = payload.get('environment') or envelope.get('environment')
-    if isinstance(environment, dict) and environment.get('image_available') is False:
-        availability['image_available'] = False
+    if isinstance(environment, dict) and 'image_available' in environment:
+        availability['image_available'] = bool(environment['image_available'])
     snapshot = {'lines': lines, 'scene': payload.get('scene', ''), 'events': events,
                 'state': {**payload.get('playback', {}), 'names': payload['input'].get('names', ['匠石']),
                           'now': payload.get('now'), 'time_basis': payload['input'].get('time_basis', ''),
                           'event_time_unit': payload['input'].get('event_time_unit')},
-                'evidence': evidence, 'environment': environment,
+                'evidence': evidence, 'environment': environment, 'visual_field': envelope.get('visual_field'),
                 'people': deepcopy(delivery.get('named_people', {})),
                 'acquaintance': deepcopy(delivery.get('acquaintance', {})),
                 'media': envelope.get('parts', []), 'availability': availability,
@@ -275,7 +277,7 @@ def entry_text(snapshot):
                     snapshot['state'].get('state'), '当前生成或播放状态未提供，不猜测正在说话。')
     return blocks([('当前表达状态', activity), ('当前状态', snapshot['state']),
                    ('当前输入', snapshot['lines']), ('现场认识更新·有范围的解释', updates),
-                   ('当前现场·JEV2已编排', snapshot['scene']), ('有效观察', snapshot['environment']),
+                   ('当前现场·JEV2已编排', snapshot['scene']), ('有效观察', snapshot['environment']), ('视觉场与新图', snapshot.get('visual_field')),
                    ('尚未编排的新事件', events), ('本批材料用法', scene_cautions(snapshot['lines'], snapshot['environment'])),
                    ('相识情况', snapshot.get('acquaintance', {})), ('人物证据', snapshot['evidence']),
                    ('媒体关联', snapshot['media']),
@@ -412,7 +414,7 @@ def preparation_text(snapshot, entry, *, main_only=False):
                    ('处理许可与材料可用性', {**({} if main_only else {'short_chat': short}),
                     'waiting': snapshot['waiting'] if direct else {'allowed': False}, 'activity_state': snapshot.get('state', {}).get('state', 'unknown'),
                     **snapshot['availability']}),
-                   ('有效观察', snapshot['environment']),
+                   ('有效观察', snapshot['environment']), ('入口视觉场与新图·附件状态按入口记录', snapshot.get('visual_field')),
                    ('任务材料范围', TASK_MATERIAL_SCOPE if snapshot['task_context'] else None),
                    ('相关任务', snapshot['task_context']),
                    ('材料范围', snapshot['scope'])])

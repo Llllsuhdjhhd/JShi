@@ -881,7 +881,12 @@ class SubjectProcess:
             elif not (envelope and envelope.visual_context_fixed):
                 observed_environment = self.vision.store.latest_completed(subject_id)
         if observed_environment and self.vision and observed_environment.get('reason') != 'recall_image':
-            retained = self.vision.store.bind(subject_id, fact.id, observed_environment['id'])
+            from jshi.vision.store import description_current
+            scene_candidate = (not idle and not internal_tool and bool(text.strip())
+                               and observed_environment.get('reason') != 'observation_result'
+                               and description_current(observed_environment, datetime.now().timestamp()))
+            retained = self.vision.store.bind(subject_id, fact.id, observed_environment['id'],
+                                              scene_candidate=scene_candidate)
             if not retained and observed_environment.get('change_degree') in ('medium', 'high'):
                 self.vision.store.error(subject_id, '记忆照片预算已满或媒体不可用，本轮未新增照片关联')
         clock.sub("①视觉关联")
@@ -1008,17 +1013,19 @@ class SubjectProcess:
         elif observed_environment and self.vision:
             from jshi.vision.store import description_current, image_current
             valid_description = description_current(observed_environment, datetime.now().timestamp())
-            note = "以下是视觉环境材料，不是人物发言；观察时间可能早于本轮。\n" + self.vision.store.render(observed_environment, tuple((object_codes or {}).items()))
+            note = "以下是视觉环境材料，不是人物发言；观察时间可能早于本轮。\n" + self.vision.store.render(observed_environment, ((code, oid) for oid, code in (object_codes or {}).items()))
             if self.vision.config.face_enabled and self.vision.config.portrait_enabled:
                 note += '\n有明确视觉身份依据时，可用embodied动作“关联面孔 F代号 P代号：依据”关联人物参考；声音归属不单独证明脸的身份，无依据不关联。'
             if not valid_description:
                 note = "【当前视觉】无有效描述；旧描述不代表当前现场。"
+            note += '\n' + ('本轮画面已作为这段经历的照片候选暂存，待记忆写入决定是否长期保留。' if retained else '本轮尚未为这段输入保留照片候选。')
+            note += '视觉经历由记忆系统归档。照片暂存、长期归档和下次认出地点是三件事，按实际依据回答。'
             valid_image = image_current(observed_environment, datetime.now().timestamp())
             if not valid_image:
                 current = replace(current, input_parts=tuple(p for p in current.input_parts
                     if p.get('kind') != 'image' or p.get('reference') != observed_environment.get('frame')))
             if valid_image and observed_environment.get('reason') not in ('recall_image','observation_result'):
-                from jshi.vision.scene import scene_history, participant_context
+                from jshi.vision.scene import scene_history, scene_materials, participant_context
                 frame = observed_environment['frame']
                 recent = scene_history(self.vision.store, subject_id, frame)
                 for presence in participant_context(recent, observed_environment, (object_codes or {}).items()):
@@ -1027,25 +1034,37 @@ class SubjectProcess:
                 viewpoint = '手机摄像头' if source.startswith('phone-') else {'browser':'本机摄像头','photo':'选取的照片'}.get(source)
                 if viewpoint:
                     note += '\n观察视角：' + viewpoint
-                if recent:
-                    old = recent[0]
-                    age = round(observed_environment['captured'] - old['captured'])
-                    note += f"\n同一视角约{age}秒前的观察：{old['description']}。两次采样之间的过程未知。"
-                    if any(word in text for word in ('刚才','之前','从哪','变了','移到')):
-                        note += '\n若焦点在随附的前帧，用“保留前帧焦点 x1 y1 x2 y2 目标”，坐标仅对应前帧。'
-                        current = replace(current,input_parts=(*current.input_parts,
-                            {'kind':'image','reference':old['frame'],'role':'recent',
-                             'label':f'同一视角约{age}秒前的比较图'}))
+                history_notes, pictures = scene_materials(
+                    recent, observed_environment, text, profile.scene_view,
+                    profile.main_image == 'include' and self.vision.config.cognition_images)
+                if history_notes:
+                    note += '\n' + '\n'.join(history_notes)
+                    current = replace(current, input_parts=(*current.input_parts, *pictures))
                 experience = observed_environment.get('environment_experience', {})
-                if experience.get('status') == 'candidate':
-                    note += f"\n布局和以前的{experience['place']}相似，地点待核实。"
-                for fact in experience.get('references',()):
-                    note += f"\n地点记录（当时的陈述）：{fact['place']}，{fact['feature']}：{fact['observation']}"
-                note += ('\n若本轮实见画面且需要记住清晰局部，可用 embodied 动作“保留视觉焦点 x1 y1 x2 y2 目标”，'
-                         '四个坐标为当前图中从左上到右下的0到1比例。'
-                         '本轮有人明确陈述地点和布局时，可用“记录地点 地点｜特征｜原话”。')
+                if experience.get('status') == 'consistent':
+                    note += f"\n本帧画面与本次确认地点时的观察相符，沿用地点：{experience['place']}。"
+                elif experience.get('status') == 'candidate':
+                    note += f"\n本帧布局与{experience['place']}相似，地点待核实。"
+                elif experience.get('status') == 'previously_reported':
+                    note += '\n此前的地点有陈述依据，本帧所在地点待核实。'
+                for place_fact in experience.get('references', ()):
+                    recorded = datetime.fromtimestamp(place_fact['captured']).astimezone().strftime('%Y-%m-%d %H:%M')
+                    note += f"\n地点陈述（{recorded}）：{place_fact['observation']}"
+                archives = getattr(self.vision, 'archive_experience', None)
+                if archives and experience.get('status') in ('reported','consistent'):
+                    place = experience.get('place') or next((r['place'] for r in experience.get('references', ())), '')
+                    archived = archives.note(subject_id,'place',place) if place else ''
+                    if archived:
+                        note += f'\n历史地点视觉经验（{place}）：' + archived
+                note += '\n本轮有人明确陈述地点和布局时，可用“记录地点 地点｜特征｜原话”。'
             current = replace(current, visual_snapshot=observed_environment if valid_image else None,
                               transport_context=(current.transport_context + '\n' + note).strip())
+        archives = getattr(self.vision, 'archive_experience', None)
+        if archives and speaker.status=='confirmed' and speaker.object_id:
+            archived = archives.note(subject_id,'person',speaker.object_id)
+            if archived:
+                current = replace(current, transport_context=current.transport_context +
+                                  f'\n历史人物视觉经验（{speaker.label}）：' + archived)
         if envelope is not None:
             # 信封只留在入口和记录里。主流程看到的是已经整理好的文字。
             from jshi.core.main_input import entry_assessments
@@ -1628,20 +1647,33 @@ class SubjectProcess:
     def _apply_visual_associations(self, subject_id, current, response, *, allowed=True):
         visible = []
         for item in response.response_plan.items:
+            if item.channel == 'embodied' and item.text.strip().partition(' ')[0] in ('细看视觉焦点', '细看前帧焦点', '细看前图'):
+                continue  # Inspection was handled before the final external response.
             if item.channel == 'embodied' and item.text.startswith('回看照片 '):
                 if allowed and self.vision:
                     self.vision.request_action(subject_id, item.text)
                 continue
-            if item.channel == 'embodied' and item.text.startswith('保留前帧焦点 '):
-                prior = (response.metadata or {}).get('presented_prior_frame')
+            if item.channel == 'embodied' and item.text.startswith(('保留前帧焦点 ', '保留前图 ')):
+                metadata = response.metadata or {}
+                action = item.text
+                if action.startswith('保留前图 '):
+                    code, _, args = action.removeprefix('保留前图 ').strip().partition(' ')
+                    prior = metadata.get('presented_prior_frames', {}).get(code)
+                    action = '保留前帧焦点 ' + args
+                else:
+                    prior = metadata.get('presented_prior_frame')
                 if allowed and self.vision and prior:
                     snapshot = self.vision.store.prior_observation(subject_id,prior)
                     if snapshot:
-                        self.vision.remember_scene_action(subject_id,snapshot,item.text,current.media_source_ids,
+                        self.vision.remember_scene_action(subject_id,snapshot,action,current.media_source_ids,
                                                          current.input_text,presented_prior=True)
                 continue
             if item.channel == 'embodied' and item.text.startswith(('保留视觉焦点 ', '记录地点 ')):
                 if allowed and self.vision and current.visual_snapshot:
+                    if item.text.startswith('保留视觉焦点 ') and (
+                        (response.metadata or {}).get('presented_current_frame') != current.visual_snapshot['frame']
+                    ):
+                        continue
                     self.vision.remember_scene_action(subject_id, current.visual_snapshot, item.text,
                         current.media_source_ids, current.input_text)
                 continue
@@ -1652,7 +1684,7 @@ class SubjectProcess:
             # Internal reference bookkeeping must never become spoken robot actions.
             if not allowed or not self.vision or not current.visual_snapshot:
                 continue
-            object_id = dict(current.object_codes).get(match[2])
+            object_id = next((oid for oid, code in current.object_codes if code == match[2]), None)
             if not object_id or not self.profiles.get(object_id):
                 continue
             try:
@@ -2167,52 +2199,39 @@ class SubjectProcess:
     def _recall_media(self, current, photo_refs=None):
         if not self.vision:
             return current
-        from datetime import datetime
+        from jshi.vision.recall import followup_view, select_recall_views
+
         memory = [f for f in current.fragments if f.source == 'memory']
         subject = current.subject_state.subject_id
-        recall_key = (subject, current.media_context, getattr(current.speaker,'object_id',''))
-        store = self.vision.store
-        associations = store.associated_many(subject, [(f.source_ids, f.id.removeprefix('memory:')) for f in memory], images_only=True)
-        numbers, images, enriched = {}, [], {}
         enabled = self.vision.config.cognition_images
-        # Reserve a representative picture for distinct selected memories before adding details.
-        for fragment, snapshots in zip(memory, associations):
-            if not snapshots:
-                continue
-            snapshot = snapshots[-1]
-            frame = snapshot['frame']
-            if frame not in numbers and len(numbers) >= self.vision.config.recall_photo_limit:
-                enriched[fragment.id] = replace(fragment, content=fragment.content+'\n本轮仅载入文字，历史图片超出张数预算。')
-                continue
-            number = numbers.setdefault(frame, len(numbers)+1)
-            label = f'图片{number}'
-            when = datetime.fromtimestamp(snapshot['captured']).astimezone().strftime('%Y-%m-%d %H:%M')
-            alias = f'R{number}'
-            if photo_refs is not None:
-                photo_refs[alias] = frame
-            note = f'关联历史{label}，画面记录时间 {when}。可用 embodied 动作“回看照片 {alias}：问题”进一步查看。'
-            if enabled and not any(p['reference']==frame for p in images):
-                images.append({'kind':'image','role':'memory_overview','reference':frame,
-                               'label':label,'time_label':when})
-            if not enabled:
-                note += '本轮未提供原图。'
-            enriched[fragment.id] = replace(fragment, content=fragment.content+'\n'+note)
-        if (not memory and enabled and current.media_context and
-                re.search(r'那张照片|那张图|那行字|那个编号|刚才回忆',current.input_text)):
-            previous = self._main_images.recall_followup(recall_key)
+        store = self.vision.store
+        requests = [(f.source_ids, f.id.removeprefix('memory:')) for f in memory]
+        groups = store.associated_many(subject, requests, images_only=True) if requests else []
+        notes, images, refs = select_recall_views(
+            groups, store, subject, current.input_text, self._prompt_profile(current).level,
+            self.vision.config.recall_photo_limit, enabled)
+        archives = getattr(self.vision, 'archive_experience', None)
+        if archives:
+            for index, fragment in enumerate(memory):
+                if groups[index]:
+                    archived = archives.note(subject,'event',fragment.id.removeprefix('memory:'))
+                    if archived:
+                        notes[index] += '\n经历照片归纳：' + archived
+        enriched = {f.id: replace(f, content=f.content+'\n'+note)
+                    for f, note in zip(memory, notes) if note}
+        if not refs and enabled and current.media_context:
+            key = (subject, current.media_context, getattr(current.speaker, 'object_id', ''))
+            previous, match = followup_view(self._main_images.recall_followups(key), store, subject, current.input_text)
             if previous:
-                images.append(previous)
-                if photo_refs is not None:
-                    photo_refs['R1'] = previous['reference']
-        for overview in tuple(images):
-            targets = store.focus_targets(subject, overview['reference'])
-            matches = [(target, box) for target,box in targets if target in current.input_text]
-            if not matches and len(targets)==1 and any(word in current.input_text for word in ('局部','细看','那行','编号','看清')):
-                matches = targets
-            if len(matches)==1:
-                target,box = matches[0]
-                images.append({**overview,'role':'memory_crop','label':overview['label']+'的局部 '+target,
-                               'target':target,'region':box})
+                overview = {**previous, 'label': '图片1（R1）'}
+                refs['R1'] = overview['reference']
+                images.append(overview)
+                if match:
+                    target, box = match
+                    images.append({**overview, 'role': 'memory_crop',
+                                   'label': '图片1的局部 ' + target, 'target': target, 'region': box})
+        if photo_refs is not None:
+            photo_refs.update(refs)
         return replace(current, fragments=tuple(enriched.get(f.id, f) for f in current.fragments),
                        input_parts=(*current.input_parts, *images))
 
@@ -2235,6 +2254,7 @@ class SubjectProcess:
         media_context = current.media_context or self._media_context
         media_tokens, media_references = (), ()
         delivered_overviews, delivered_recent = [], []
+        focus_frames = {}
         if self.vision:
             parts = list(current.input_parts)
             if current.visual_snapshot and not any(p.get('kind') == 'image' and p.get('reference') == current.visual_snapshot['frame'] and p.get('role','current')=='current' for p in parts):
@@ -2244,6 +2264,16 @@ class SubjectProcess:
                 allowed=current.main_image == 'include' and self.vision.config.cognition_images,
                 store=self.vision.store, force=current.force_image_review, recalled_allowed=self.vision.config.cognition_images,
                 delivered_overviews=delivered_overviews, delivered_recent=delivered_recent)
+            if (current.visual_snapshot and current.visual_snapshot['frame'] in media_references
+                    and sum(part.get('role') == 'current' for part in parts) == 1):
+                focus_frames['细看视觉焦点'] = current.visual_snapshot['frame']
+            for prior in delivered_recent:
+                focus_frames['细看前图 ' + prior['view_code']] = prior['reference']
+                if prior.get('focus_anchor'):
+                    focus_frames['细看前帧焦点'] = prior['reference']
+            if focus_frames:
+                from jshi.vision.main_media import focus_hint
+                parts = (*parts, focus_hint(focus_frames))
             current = replace(current, input_parts=parts)
         speaker = None
         if current.speaker is not None:
@@ -2350,23 +2380,41 @@ class SubjectProcess:
                     "instruction_chars": len(persona_instruction), "user_chars": len(persona_user_text),
                 }))
         from .cancellation import invoke
+        streamed = False
+
+        def stream_reply(value):
+            nonlocal streamed
+            if value.strip():
+                streamed = True
+            on_reply(value)
+
         try:
             from .preparation import NeedDeep
             from jshi.models.base import ImageInputUnsupported
             while True:
                 try:
-                    response = invoke(self.cognition, request, on_reply=on_reply)
-                    break
+                    response = invoke(self.cognition, request, on_reply=stream_reply if on_reply else None)
+                    if not focus_frames or streamed:
+                        break
+                    from jshi.vision.main_media import focus_feedback
+                    feedback = focus_feedback(request.input_parts, response, focus_frames,
+                                              self.vision.store, current.subject_state.subject_id)
+                    if feedback is None:
+                        break
+                    # A second inspection request cannot trigger another invocation.
+                    focus_frames.clear()
+                    request = replace(request, input_parts=feedback)
                 except NeedDeep:
-                    if not request.light_finalize:
+                    if streamed or not request.light_finalize:
                         raise
                     if current.on_reconsider:
                         current.on_reconsider()
                     request = replace(request, preparation_context='', light_finalize=False)
                 except ImageInputUnsupported:
-                    if not any(p.get('kind')=='image' for p in request.input_parts):
+                    if streamed or not any(p.get('kind')=='image' for p in request.input_parts):
                         raise
-                    text_parts = tuple(p for p in request.input_parts if p.get('kind')!='image')
+                    focus_frames.clear()
+                    text_parts = tuple(p for p in request.input_parts if p.get('kind')!='image' and not p.get('focus_hint') and not p.get('focus_feedback'))
                     request = replace(request, input_parts=(*text_parts, {
                         'kind':'media_status','text':'当前主认知模型不支持图片，本轮只有文字材料。'}))
                     media_references,media_tokens = (),()
@@ -2392,7 +2440,7 @@ class SubjectProcess:
         if self.vision and current.media_context:
             # Only retain a reference to pixels actually delivered on this turn.
             key = (current.subject_state.subject_id, current.media_context, getattr(current.speaker,'object_id',''))
-            self._main_images.remember_recall(key, delivered_overviews[0] if len(delivered_overviews) == 1 else None)
+            self._main_images.remember_recall(key, delivered_overviews)
         if self.vision and media_tokens:
             self._main_images.commit(current.subject_state.subject_id, media_context, media_tokens)
             try:
@@ -2410,20 +2458,31 @@ class SubjectProcess:
                 # it with a second, unplayed answer or claim its results delivered.
                 response = replace(response, tool_intent=intent, tool_handling=(), tool_consumed=())
         metadata = dict(response.metadata or {})
+        metadata.pop('presented_current_frame', None)
+        if (current.visual_snapshot and current.visual_snapshot['frame'] in media_references
+                and sum(part.get('role') == 'current' for part in request.input_parts) == 1):
+            metadata['presented_current_frame'] = current.visual_snapshot['frame']
         metadata.pop('presented_prior_frame', None)
-        if len(delivered_recent)==1:
-            metadata['presented_prior_frame'] = delivered_recent[0]['reference']
+        metadata.pop('presented_prior_frames', None)
+        if delivered_recent:
+            metadata['presented_prior_frames'] = {part['view_code']: part['reference'] for part in delivered_recent}
+        for prior in delivered_recent:
+            if prior.get('focus_anchor'):
+                metadata['presented_prior_frame'] = prior['reference']
+                break
         if metadata != (response.metadata or {}):
             response = replace(response, metadata=metadata)
-        if photo_refs:
-            items = []
-            for item in response.response_plan.items:
-                match = re.fullmatch(r'回看照片 (R[0-9]+)[：:]\s*(.+)', item.text.strip())
-                if item.channel == 'embodied' and match:
-                    if match[1] not in photo_refs:
-                        continue
-                    item = replace(item, text=f'回看照片 {photo_refs[match[1]]}：{match[2]}')
-                items.append(item)
+        items = []
+        for item in response.response_plan.items:
+            if item.channel == 'embodied' and item.text.lstrip().startswith('回看照片'):
+                match = re.fullmatch(r'回看照片\s+(R[0-9]+)[：:]\s*(.+)', item.text.strip())
+                if match is None or match[1] not in photo_refs:
+                    if self.vision:
+                        self.vision.store.error(current.subject_state.subject_id, '历史照片不可用：本轮没有对应的回看代号。')
+                    continue
+                item = replace(item, text=f'回看照片 {photo_refs[match[1]]}：{match[2]}')
+            items.append(item)
+        if tuple(items) != response.response_plan.items:
             response = replace(response, response_plan=replace(response.response_plan, items=tuple(items)))
         return response
 

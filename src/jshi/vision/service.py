@@ -7,18 +7,33 @@ from .model import VisionModel
 
 
 class VisionService:
-    """Sample independently of inference. Each worker keeps at most one pending frame."""
-    def __init__(self, store, config, model=None, detector=None, modules=()):
+    """Record accepted samples immediately. Each worker coalesces its own inference queue."""
+    def __init__(self, store, config, model=None, detector=None, modules=(), *, brief_model=None):
         self.store, self.config = store, config
         self.model = model or VisionModel(config)
+        self.brief_worker = None
+        production_vision = isinstance(self.model,VisionModel) and self.model.transport == self.model._send
+        if config.brief_enabled and (brief_model is not None or (production_vision and config.cloud_enabled)):
+            from .brief_model import BriefModel
+            from .jev_background import BriefWorker
+            self.brief_worker = BriefWorker(store,config,brief_model if brief_model is not None
+                                           else BriefModel(config,vision_model=self.model))
+        from .contact import ContactContinuity
+        self.contacts = ContactContinuity()
         self.detector = detector
         from .evidence import EvidenceModules
         from .faces import LocalFaces
-        self.faces = LocalFaces(store.root.parent, config)
+        from .face_review import FaceReview
+        self.faces = LocalFaces(store.root.parent, config, important_person=store.important_person)
+        self.face_review = FaceReview(store, config, self.model, self.faces)
+        self.faces.review_candidates = self.face_review.submit
         self.modules = EvidenceModules({**({'face':self.faces} if config.face_enabled else {}), **dict(modules)})
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='vision')
         self.model_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='vision-model')
         self.lock = Lock()
+        self.ingress_lock = Lock()
+        from .archive import ArchiveExperience
+        self.archive_experience = ArchiveExperience(self)
         self.pending = None
         self.future = None
         self.closed = False
@@ -26,6 +41,7 @@ class VisionService:
         self.last_archive = {}
         self.last_frame = {}
         self.previous = {}
+        self.wants_scene_followup = None
         self.on_update = None
         self.action_future = None
         self.dirty = {}
@@ -62,22 +78,40 @@ class VisionService:
             return 'periodic_refresh' if monotonic() >= started + interval else None
 
     def submit(self, subject, data, captured, source='visual', *, clock=None):
-        if len(data) > self.config.max_image_bytes:
-            raise ValueError('image exceeds upload limit')
-        with self.lock:
-            if self.closed:
-                raise RuntimeError('vision closed')
-            if self.pending and self.pending[0] == subject:
-                capture_id = (clock or {}).get('capture_id', '')
-                pending_id = (self.pending[4] or {}).get('capture_id', '')
-                if pending_id != capture_id:
-                    if not self.store.capture_matches(subject, capture_id):
-                        return
-                elif captured <= self.pending[2]:
-                    return
-            self.pending = (subject, data, captured, source, clock)
-            if self.future is None or self.future.done():
-                self.future = self.executor.submit(self._drain)
+        normalized = self.store.prepare_image(data)
+        with self.ingress_lock:
+            with self.lock:
+                if self.closed:
+                    raise RuntimeError('vision closed')
+                frame = self.store.add_prepared_frame(subject, normalized, captured, source, live_sample=True,
+                                                      defer_current=self.config.face_enabled, **(clock or {}))
+                if frame is None:
+                    return False
+                item = (subject, normalized, captured, source, clock, frame)
+                if not self.config.face_enabled:
+                    if self.brief_worker:
+                        self.brief_worker.submit(subject,frame,captured)
+                    superseded = self.pending
+                    self.pending = item
+                    if self.future is None or self.future.done():
+                        self.future = self.executor.submit(self._drain)
+            if self.config.face_enabled:
+                # Every accepted image gets its own local face attempt before
+                # it becomes visible to JEV. Only semantic inference coalesces.
+                self._process_sample(item)
+            elif superseded:
+                self.store.protect(superseded[-1], False)
+                self.store.cleanup()
+            return True
+
+    def _process_sample(self, item):
+        try:
+            result = self.process(*item[:-1], background=True, accepted_frame=item[-1])
+            if result and self.on_update:
+                self.on_update(result)
+        finally:
+            self.store.protect(item[-1], False)
+            self.store.cleanup()
 
     def _drain(self):
         while True:
@@ -87,15 +121,12 @@ class VisionService:
                     self.future = None
                     return
             try:
-                result = self.process(*item, background=True)
-                if result and self.on_update:
-                    self.on_update(result)
+                self._process_sample(item)
             except Exception as exc:
                 self.store.error(item[0], exc)
-                self.store.cleanup()
 
-    def process(self, subject, data, captured, source='visual', clock=None, *, background=False):
-        normalized = self.store.prepare_image(data)
+    def process(self, subject, data, captured, source='visual', clock=None, *, background=False, accepted_frame=None):
+        normalized = data if accepted_frame else self.store.prepare_image(data)
         # Detector state must not cross subjects or physical input sources.
         key = (subject, source)
         capture_id = (clock or {}).get('capture_id', '')
@@ -107,6 +138,8 @@ class VisionService:
             return None
         self.previous[('last_sample', subject)] = (captured, source, capture_id)
         detector_key = (key, capture_id)
+        comparable = bool(capture_id and source != 'photo' and same_capture and last_sample[1] == source
+                          and last_sample[0] < captured and self.previous.get('_detector_key') == detector_key)
         if self.detector is None or self.previous.get('_detector_key') != detector_key:
             if self.previous.get(('capture', key)) != capture_id:
                 with self.lock:
@@ -120,6 +153,28 @@ class VisionService:
                 self.detector = YoloDetector(self.config.weights) if self.config.detector == 'yolo' else ChangeDetector()
             self.previous['_detector_key'] = detector_key
         detections, changed = self.detector.detect(normalized)
+        if accepted_frame and not self.config.face_enabled and not self.store.frame_is_live(subject, accepted_frame, capture_id):
+            return None
+        from dataclasses import asdict
+        from .evidence import VisualEvidence
+        if isinstance(self.detector, ChangeDetector):
+            detector_kind = 'pixels'
+        elif isinstance(self.detector, YoloDetector):
+            detector_kind = 'yolo'
+        else:
+            detector_kind = 'local'
+        def local_evidence(frame):
+            rows = [asdict(VisualEvidence('local_detection', frame, captured, 'completed',
+                    {'detections':detections, 'changed':bool(changed), 'detector':detector_kind,
+                     'comparable':comparable}, time()))]
+            if not self.config.face_enabled:
+                rows.append(asdict(VisualEvidence('face',frame,captured,'not_run',{'reason':'disabled','faces':[]},time())))
+            return rows
+        recorded = bool(accepted_frame and not self.config.face_enabled)
+        if recorded:
+            # Stable samples can bypass semantic refresh and still have useful
+            # local measurements for a text-only JEV request.
+            self.store.add_evidence(subject,accepted_frame,local_evidence(accepted_frame))
         current = self.store.latest(subject)
         source_changed = current and current.get('envelope', {}).get('source') != source
         if adaptive and last_sample:
@@ -146,24 +201,31 @@ class VisionService:
             # Sampling continues, but an unchanged scene creates no saved image,
             # archive or snapshot, even when the periodic archive timer expires.
             return None
-        frame = self.store.add_frame(subject, data, captured, source, **(clock or {}))
+        frame = accepted_frame or self.store.add_prepared_frame(subject, normalized, captured, source,
+                                                             defer_current=self.config.face_enabled, **(clock or {}))
         if frame is None:  # The capture ended while this worker was processing the image.
             return None
         if source_changed:
             current = None
         self.previous[('image',key)] = image_signature
-        from dataclasses import asdict
-        from .evidence import VisualEvidence
-        evidence = [asdict(VisualEvidence('local_detection', frame, captured, 'completed',
-                    {'detections':detections, 'changed':bool(changed)}, time()))]
-        if not self.config.face_enabled:
-            evidence.append(asdict(VisualEvidence('face', frame, captured, 'not_run', {'reason':'disabled','faces':[]},time())))
-        evidence.extend(self.modules.analyze(normalized, frame, captured, subject=subject))
-        self.store.add_evidence(subject, frame, evidence)
+        track_view = (source, capture_id) if capture_id and source != 'photo' else None
+        try:
+            evidence = self.modules.analyze(normalized, frame, captured, subject=subject,
+                                            detections=detections, track_view=track_view)
+            if not recorded:
+                evidence = [*local_evidence(frame), *evidence]
+            if evidence and not self.store.add_evidence(subject, frame, evidence, publish_sample=self.config.face_enabled):
+                return None
+            if accepted_frame and self.config.face_enabled and self.brief_worker:
+                self.brief_worker.submit(subject,frame,captured)
+        finally:
+            if not accepted_frame and self.config.face_enabled:
+                self.store.protect(frame,False)
         import json
         summary = []
         for row in evidence:
-            if row['module'] == 'local_detection': continue
+            if row['module'] == 'local_detection' or (row['module'] == 'face' and not self.config.face_enabled):
+                continue
             value = row['result']
             if row['module'] == 'face' and isinstance(value, dict):
                 value = [(f.get('face'), f.get('object_id')) for f in value.get('faces', ())]
@@ -178,7 +240,7 @@ class VisionService:
                 self.dirty[key] = captured
         old_frame = self.last_frame.get(subject)
         self.last_frame[subject] = frame
-        if old_frame:
+        if old_frame and not accepted_frame:
             self.store.discard_frame(subject, old_frame)
         identity = lambda rows: sorted((d.get('class', ''), d.get('track') or 0) for d in rows)
         if source_changed or (changed and (not detections or any(d.get('confidence', 0) < .5 for d in detections)
@@ -194,7 +256,8 @@ class VisionService:
             online = bool(reason)
         archive = (changed or source_changed or not current) and time() - self.last_archive.get(key, 0) >= self.config.archive_seconds
         if not online and not archive and not changed:
-            self.store.discard_frame(subject, frame)
+            if not accepted_frame:
+                self.store.discard_frame(subject, frame)
             return None
         if archive:
             self.last_archive[key] = time()
@@ -204,7 +267,8 @@ class VisionService:
             self.last_online[key] = time()  # Also limits repeated API failures.
             if background:
                 self._schedule_online(subject, frame, detections, key, reason)
-                self.store.cleanup()
+                if not accepted_frame:
+                    self.store.cleanup()
                 return None
             if not local and not self.store.claim_call(subject):
                 self.store.cleanup()
@@ -216,9 +280,10 @@ class VisionService:
                                         described_at=current['described_at'] if current else 0, change_degree='low' if current else 'unknown', change_reason='本地检测更新，环境描述未更新')
         else:
             result = None
-        if not archive and not result:
+        if not accepted_frame and not archive and not result:
             self.store.discard_frame(subject, frame)
-        self.store.cleanup()
+        if not accepted_frame:
+            self.store.cleanup()
         return result
 
     def _clear_dirty(self, key, captured):
@@ -235,16 +300,102 @@ class VisionService:
 
     def _observe_and_publish(self, subject, frame, detections, key, reason):
         started = monotonic()
+        self.store.set_observation_status(frame, 'observing')
         try:
-            description, degree, change_reason = self._observe(subject, frame, None)
+            return self._run_observation(subject, frame, detections, key, reason)
         finally:
+            self.store.set_observation_status(frame, 'sampled')
             if self.local_model:
                 with self.lock:
                     self.local_timing[key] = (started, monotonic() - started)
+
+    def _run_observation(self, subject, frame, detections, key, reason):
+        reviewed_views = None
+        field = None
+        if isinstance(self.model, VisionModel):
+            view = self.store.frame(frame, subject)
+            captured = view['captured']
+            recent = self.store.recent_field(subject, anchor_frame=frame, include_anchor=False)
+            previous = recent['frames'][-1] if recent['frames'] else None
+            comparison = recent['description']
+            if previous and previous['next_check']:
+                question = ('\n上次待核对的问题（待观察）：' + previous['next_check'])[:self.config.field_text_chars // 3]
+                comparison = comparison[:self.config.field_text_chars - len(question)] + question
+            picture, timing = None, ''
+            earlier = None
+            field_views = []
+            compared = previous['frame'] if previous else ''
+            if self.local_model:
+                # An intervening sample may have pixels but no interpretation yet.
+                earlier = recent['pending'][-1] if recent['pending'] else previous
+                if earlier:
+                    try:
+                        picture = self.store.image(earlier['frame'], subject)
+                    except KeyError:
+                        pass  # A rolling frame may have expired after the field read.
+                    else:
+                        compared = earlier['frame']
+                        timing = f"历史图在当前图前{round(captured-earlier['captured'])}秒。"
+                        candidates = [r for r in recent['frames'] if r['frame']!=compared]
+                        candidates.sort(key=lambda r:r['retention_rank'])
+                        for row in candidates[:max(0, self.config.field_capacity-2)]:
+                            try:
+                                pixels = self.store.image(row['frame'], subject)
+                            except KeyError:
+                                continue
+                            field_views.append({**row,'image':pixels})
+                        field_views.sort(key=lambda r:r['captured'])
+            observed = self.model.observe(self.store.image(frame, subject), previous=comparison,
+                                          previous_image=picture, comparison_time=timing, chronological=True,
+                                          field_views=field_views, as_of=captured,
+                                          current_view=recent['anchor_context'], previous_view=earlier if picture else None)
+            selected = observed.get('keep_scene_views')
+            if (field_views and isinstance(selected,list) and
+                    all(type(i) is int and 1<=i<=len(field_views) for i in selected)
+                    and len(selected)==len(set(selected))):
+                reviewed_views = ({r['frame'] for r in field_views}, {field_views[i-1]['frame'] for i in selected})
+            description = observed['description']
+            degree, change_reason = observed['change_degree'], observed['change_reason']
+            if degree=='high' and reviewed_views and reviewed_views[1]:
+                degree = 'unknown'
+                change_reason = '整体换场判断与仍需保留的同场旧证据矛盾，待后续核对。模型原比较依据：' + change_reason
+            elif degree=='high' and field_views and reviewed_views is None:
+                degree = 'unknown'
+                change_reason = '旧场证据的选择无法核对，整体换场待确认。模型原比较依据：' + change_reason
+            from .model import CONTACT_TYPES, OBSERVER_MOTIONS
+            field = {'contact': observed.get('contact') if observed.get('contact') in CONTACT_TYPES else '无明确招呼',
+                     'previous_frame':compared,
+                     'possible_next':str(observed.get('possible_next') or '')[:240],
+                     'next_check':str(observed.get('next_check') or '')[:240]}
+            motion = observed.get('observer_motion')
+            basis = observed.get('observer_basis')
+            if motion in OBSERVER_MOTIONS and isinstance(basis, str):
+                field.update(observer_motion=motion, observer_basis=basis[:200])
+            account = observed.get('scene_account')
+            if compared and degree != 'high':
+                # Keep the true lower bound of the model's source material. Reuse
+                # never extends the account's time range into a newer window.
+                since = recent['text_start'] if comparison and previous else earlier['captured']
+                if picture:
+                    since = min(since, earlier['captured'])
+                if field_views:
+                    since = min(since, field_views[0]['captured'])
+                field['scene_since'] = since
+                if isinstance(account, str) and account.strip():
+                    field['scene_account'] = account.strip()[:self.config.field_text_chars]
+            if view['source'] != 'photo':
+                scope = (subject, view['source'], view['capture_id'])
+                field['initiative'] = self.contacts.observe(scope, captured, field['contact'], detections, bool(picture or previous))
+        else:
+            description, degree, change_reason = self._observe(subject, frame, None)
         model = getattr(getattr(self.model, 'response', None), 'model', self.model_name)
         result = self.store.publish(subject, frame, description, detections, reason, model,
-                                    change_degree=degree, change_reason=change_reason)
+                                    change_degree=degree, change_reason=change_reason, field=field, reviewed_views=reviewed_views)
         if result:
+            if self.faces.references is not None:
+                self.faces.references.note_frame(subject, frame, description)
+                from jshi.recognition.photos import PersonPhotos
+                PersonPhotos(self.store.root.parent).note_frame(subject,frame,description)
             self._clear_dirty(key, self.store.frame(frame, subject)['captured'])
         return result
 
@@ -254,8 +405,10 @@ class VisionService:
                 return
             self.store.protect(frame)
             if self.online_pending:
+                self.store.set_observation_status(self.online_pending[1], 'sampled')
                 self.store.protect(self.online_pending[1], False)
             self.online_pending = (subject, frame, detections, key, reason)
+            self.store.set_observation_status(frame, 'queued')
             if self.online_future is None or self.online_future.done():
                 self.online_future = self.model_executor.submit(self._online_one)
 
@@ -268,11 +421,16 @@ class VisionService:
             if not self.local_model and not self.store.claim_call(subject):
                 raise RuntimeError('视觉模型达到每小时调用上限')
             result = self._observe_and_publish(subject, frame, detections, key, reason)
-            if result and self.on_update and reason != 'periodic_refresh':
+            if result and result['frame'] != frame:
+                result = self.store.prior_observation(subject, frame)
+            if result and self.on_update and (reason != 'periodic_refresh' or result.get('change_degree') in ('medium','high')
+                                              or (result.get('field') or {}).get('initiative')
+                                              or (self.wants_scene_followup and self.wants_scene_followup(result['captured']))):
                 self.on_update(result)
         except Exception as exc:
             self.store.error(subject, exc)
         finally:
+            self.store.set_observation_status(frame, 'sampled')
             self.store.protect(frame, False)
             self.store.cleanup()
             with self.lock:
@@ -280,14 +438,16 @@ class VisionService:
                     self.online_future = self.model_executor.submit(self._online_one)
                 else:
                     if self.online_pending:
+                        self.store.set_observation_status(self.online_pending[1], 'sampled')
                         self.store.protect(self.online_pending[1], False)
                         self.online_pending = None
                     self.online_future = None
 
     def recall_image(self, subject, frame, question):
-        crops = [(target,box) for target,box in self.store.focus_targets(subject,frame) if target in question]
-        if len(crops) == 1:
-            target,box = crops[0]
+        from .recall import focus_match
+        crop = focus_match(self.store.focus_targets(subject, frame), question)
+        if crop:
+            target,box = crop
             image = self.store.memory_view(subject,frame,target,box)
         else:
             image = self.store.image(frame, subject)
@@ -313,13 +473,34 @@ class VisionService:
         return self.model.observe(new_image, previous_image=old_image,
                                   comparison_time=f'历史图在当前图前{round(new["captured"]-old["captured"])}秒。')
 
+    def confirm_spoken_face(self, subject, question, answer_frame):
+        from dataclasses import replace
+        from .faces import LocalFaces
+        from .identity_question import single_face
+        # Track continuity is good enough for conversation. A permanent link
+        # rechecks both original images without enrolling another face or using tracking.
+        if not self.config.face_enabled or not self.config.portrait_enabled:
+            return
+        verifier = LocalFaces(self.store.root.parent, replace(self.config, portrait_enabled=False),
+                              extractor=self.faces.extractor)
+        for frame in dict.fromkeys((question.frame, answer_frame)):
+            original = single_face(self.store, subject, frame)
+            if not original or original[:2] != (question.scene, question.face):
+                return
+            faces = verifier.analyze(self.store.image(frame, subject), subject=subject).get('faces', [])
+            if (len(faces) != 1 or faces[0].get('ambiguous') or faces[0].get('object_id')
+                    or faces[0].get('face') != question.face):
+                return
+        return self.faces.bind(subject, question.face, question.owner, basis='spoken_identity_confirmation',
+                               frame=question.frame)
+
     def associate_face(self, subject, frame, face, object_id, *, basis='main_visual_association'):
         evidence = self.store.evidence(frame, subject)
         available = [f.get('face') for r in evidence if r['module'] == 'face' and r['status'] == 'completed'
-                     for f in (r.get('result') or {}).get('faces', ())]
+                     for f in (r.get('result') or {}).get('faces', ()) if f.get('basis') != '人体轨迹延续']
         if available.count(face) != 1:
             raise ValueError('face is missing or ambiguous in the referenced observation')
-        return self.faces.bind(subject, face, object_id, basis=basis)
+        return self.faces.bind(subject, face, object_id, basis=basis, frame=frame)
 
     def remember_scene_action(self, subject, snapshot, action, sources, utterance, *, presented_prior=False):
         """Bind the action to the decision's own frame, even if another frame arrived."""
@@ -334,7 +515,10 @@ class VisionService:
                 return False
             try:
                 box = [float(v) for v in fields[1:5]]
-                return self.store.save_focus(subject, snapshot['id'], fields[5], box, sources[0])
+                saved = self.store.save_focus(subject, snapshot['id'], fields[5], box, sources[0])
+                if not saved:
+                    self.store.error(subject, '未保留视觉焦点：清晰像素、存储配额或目标不可用')
+                return saved
             except (KeyError, ValueError):
                 return False
         fields = action.removeprefix('记录地点 ').split('｜')
@@ -348,15 +532,24 @@ class VisionService:
 
     def request_action(self, subject, action):
         import re
+        action = action.strip()
+        historical = '回看照片' in action
+        match = re.fullmatch(r'回看照片\s+([0-9a-f]{32})(?:[：:]\s*(.*))?', action) if historical else None
+        if historical and not match:
+            self.store.error(subject, '历史照片不可用：未能解析回看引用。')
+            return False
         # Physical aiming is intentionally unsupported by this portable input adapter.
-        if not re.search(r'观察|查看|仔细看|回看照片', action) or re.search(r'转头|转向|转动|看向|朝.{0,20}看', action):
+        if not historical and (not re.search(r'观察|查看|仔细看', action)
+                               or re.search(r'转头|转向|转动|看向|朝.{0,20}看', action)):
             return False
         with self.lock:
             if self.closed or (self.action_future is not None and not self.action_future.done()):
                 return False
-            match = re.search(r'回看照片\s+([0-9a-f]{32})[：:]?\s*(.*)', action)
-            current = self.store.latest_sample(subject)
-            frame = match[1] if match else (current['frame'] if current else '')
+            if match:
+                frame = match[1]
+            else:
+                current = self.store.latest_sample(subject)
+                frame = current['frame'] if current else ''
             if not frame:
                 return False
             action_key = (subject, frame, action)
@@ -365,12 +558,14 @@ class VisionService:
             try:
                 self.store.frame(frame, subject)
             except KeyError:
+                if historical:
+                    self.store.error(subject, '历史照片不可用：该主体的画面已无法读取。')
                 return False
             self.store.protect(frame)
             self.completed_actions.add(action_key)
             if len(self.completed_actions) > 256:
                 self.completed_actions = {action_key}
-            self.action_future = self.model_executor.submit(self._action, subject, frame, match[2] if match else action,
+            self.action_future = self.model_executor.submit(self._action, subject, frame, (match[2] or '') if match else action,
                                                       'recall_image' if match else 'observation_result', action_key)
         return True
 
@@ -394,8 +589,14 @@ class VisionService:
             self.store.protect(frame, False)
 
     def close(self):
-        with self.lock:
+        with self.ingress_lock, self.lock:
             self.closed = True
+            if self.pending:
+                self.store.protect(self.pending[-1], False)
             self.pending = None
+        if self.brief_worker:
+            self.brief_worker.close()
+        self.archive_experience.close()
+        self.face_review.close()
         self.executor.shutdown(wait=True, cancel_futures=True)
         self.model_executor.shutdown(wait=True, cancel_futures=False)

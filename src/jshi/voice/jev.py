@@ -170,6 +170,29 @@ def explicit_name(text: str) -> str:
     return name
 
 
+SCREEN_ACTIONS = ('屏幕微笑', '屏幕点头', '屏幕注视', '屏幕平静', '屏幕摇头', '屏幕疑惑', '屏幕关切')
+SCENE_REVIEW = (
+    '你是匠石。感受这个场里谁和谁在一起、刚才在做什么、现在有什么变化，你和他们之间的互动到了哪一步。'
+    '结合环境布局、人物位置与朝向、人与人及物体的关系，以及匠石所在的观察位置理解当前交往。'
+    '依据连续画面区分人物移动、物体移动、观察位置或镜头朝向的改变。匠石自身的位置可为固定、随设备移动或未知；视角变化本身不能证明匠石自行行走。'
+    '这些是现场观察和交付记录。视觉线索可能不完整，可能发展只是推测。结合人物的朝向、活动和已经发生的互动，自行决定是否参与。'
+    '你收到的是文字。按快背景标出的截止采样读这段经过，以最后一次有依据的观察判断当下。'
+    '其后尚未解释的新帧只采用各自已有的人脸、物体或变化检测线索。'
+    '上次独立看到的颜色、姿势和物体位置只属于上次采样。检测未过阈值也无法确认它们仍然相同。'
+    '当用户关心的变化还没有相应证据，且没有其他当下交往需要时选quiet，等到能说明这件事的观察再回应。'
+    '可以安静相处，也可以自然地接住对方、发起交流或延续刚才的事。再次看见相同动作时也要理解此刻的意思。只依据已知经历表达，不编造自己正在做的事或此前是否见过。'
+    '结合前情想一想：眼下哪里还没弄明白，这会影响接下来怎么回应吗？能顺着聊就继续。'
+    '后续观察可能自然说明时可选quiet，把值得再看的具体疑问写入pending。若对方正在等你，而弄清这一点才好继续，可选speak，问一句对方容易答的话。'
+    '例如，匠石和Lux相处过很多次。眼前的人正看着匠石说话，声音听起来很像Lux，但这张脸没认出来。几条线索合起来，值得自然地问“Lux，是你吗？听声音很像你。”若他答“是我”，就接着聊，之后几帧仍没认出这张脸也不必再问。如果声音来自画外，先分清是谁在说话。'
+    '又如有人在岔路口指了一下，他已经走进左巷，就顺着理解；他仍站着等你辨认方向，才有必要问“你指左边这条吗？”'
+    '又如对方说“看看这份”，桌上摆着两份材料。他正把其中一份推近，就等手势说明；两份都没动、他又等着你读，才问“你要我看哪一份？”结合已播问题、对方的原话和后来画面核对；'
+    '已经问过先给对方回应的机会，原来的疑问已被原话或动作解开时，pending填空，继续眼前的交往。不要为已解决的问题另造一个核对目标。'
+    '你能直接说出合适的一句原话或选择一个可用屏幕动作。涉及需回忆的关系、较复杂的表达或任务时交给主认知。'
+    '只输出JSON对象，route选quiet、speak、act、main；expression在speak时填你要说的原话（最多160字），'
+    'act时填一个可用屏幕动作，quiet和main时填空字符串。pending填写下次仍值得核对的一件事（最多80字），其余填空字符串。'
+)
+
+
 class VoiceJEV:
     def __init__(self, model=None, *, budget_s: float = JEV_GATE_BUDGET_S,
                  fallback_models=None, fallback_reserve_s: float = JEV_GATE_FALLBACK_RESERVE_S, mode=None) -> None:
@@ -183,6 +206,42 @@ class VoiceJEV:
         self.fallback_reserve_s = float(fallback_reserve_s)
         self._unavailable_until = 0.0
         self._unavailable_error = ''
+
+    def visual_response(self, subject_id, material, *, input_parts=(), on_request=None):
+        """Review the scene in the configured JEV; None delegates to main cognition."""
+        from copy import copy, deepcopy
+        from .jev_input import omit_field_attachments
+        from jshi.models import ResponseItem, ResponsePlan
+        if self.model is None:
+            return None
+        # Older callers may still pass image references or an old page legend.
+        # The visual background writer is the only model that opens these images.
+        if material.get('视觉场与新图'):
+            field = deepcopy(material['视觉场与新图'])
+            omit_field_attachments(field)
+            material = {**material, '视觉场与新图':field}
+        user = json.dumps(material, ensure_ascii=False, separators=(',', ':'))
+        request = ModelRequest(purpose='voice_jev_reply', input_text=user, persona_user_text=user,
+                               subject_state=SubjectState(subject_id, '匠石', '感知现场'), system_extra=SCENE_REVIEW)
+        gate = copy(self)
+        gate._entry_deadline = monotonic() + self.budget_s
+        try:
+            if on_request:
+                on_request(request)
+            data = parse_json_object(gate._generate_gate(request).text)
+            route, expression = data['route'], data['expression']
+            pending = data.get('pending', '')
+            pending = pending.strip()[:80] if isinstance(pending, str) else ''
+            if route == 'quiet' and expression == '':
+                return ResponsePlan('wait', unsaid=pending)
+            if route == 'speak' and isinstance(expression, str) and 0 < len(expression.strip()) <= 160:
+                return ResponsePlan('respond', items=(ResponseItem('verbal', expression.strip()),), unsaid=pending)
+            if route == 'act' and expression in material['可用屏幕动作']:
+                return ResponsePlan('respond', items=(ResponseItem('embodied', expression),), unsaid=pending)
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning('Visual JEV review failed: %s', type(exc).__name__)
+        return None
 
     def _generate_gate(self, request):
         """Call the gate model within ``budget_s``; lite timeout → one ``fallback_models`` try.
@@ -199,8 +258,7 @@ class VoiceJEV:
             return deadline - monotonic()
 
         def call_one(model, *, reserve=0.0):
-            left = remaining()
-            usable = left - float(reserve)
+            usable = remaining() - reserve
             if usable <= 0:
                 raise ProviderFailure(408, True, 'JEV gate', 'wall-clock budget exhausted')
             return _cap_model_timeout(model, usable).generate(request)
@@ -268,7 +326,7 @@ class VoiceJEV:
 
     def decide_envelope(self, subject_id, envelope, delivery, *, vision=None, on_request=None, is_current=None):
         from jshi.core.inputpack import packet
-        delivery = {**delivery, 'envelope': packet(envelope, vision, subject_id)}
+        delivery = {**delivery, 'envelope': packet(envelope, vision, subject_id, label=delivery.get('_field_labels', {}).get)}
         selected_code = delivery.get('selected_person_code', 'P1')
         lines = envelope.current_utterances
         batch = [{'n': i, 'text': u.text, 'at': u.received_at_ms,
@@ -410,7 +468,7 @@ class VoiceJEV:
         request = ModelRequest(purpose="voice_jev", input_text=json.dumps(names.value(payload), ensure_ascii=False, separators=(",", ":")),
             subject_state=SubjectState(subject_id, "匠石", "快速入口判断"),
             system_extra=ENTRY_INSTRUCTION + "\nJSON Schema：" + json.dumps(names.schema(schema), ensure_ascii=False, separators=(",", ":")),
-            input_parts=tuple(packed.get('parts', ())) if packed else ())
+            input_parts=tuple(p for p in (packed or {}).get('parts', ()) if p.get('kind') != 'image'))
         raw_text = ""
         try:
             if on_request is not None:
@@ -536,6 +594,9 @@ class VoiceJEV:
                            "source": c.get("source", "voice"), "names": c.get("names", [])}
                           for c in row.get("candidates", [])]
             for packed,original in zip(candidates,row.get('candidates',[])):
+                if packed['source'] == 'visual_presence':
+                    packed.pop('similarity', None)
+                    packed['applicability'] = original['applicability']
                 if packed['source']=='personal_classifier':
                     packed['validation']='limited' if original.get('verified') is False else 'cross_session'
                     if isinstance(original.get('threshold'),(int,float)):
@@ -620,7 +681,7 @@ class VoiceJEV:
         packed = delivery.get('envelope')
         if packed:
             payload['input']['envelope'] = {**packed, 'parts':[
-                {k:v for k,v in p.items() if k != 'image_url'} for p in packed.get('parts', ())]}
+                {k:v for k,v in p.items() if k not in {'image_url', 'source_frames'}} for p in packed.get('parts', ()) if p.get('kind') != 'image']}
         from .jev_input import compact_jev_input
         if delivery.get("task_context"):
             payload["task_context"] = delivery["task_context"]

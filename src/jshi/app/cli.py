@@ -225,7 +225,7 @@ def _runtime(
     vision = None
     if vision_config.enabled or enable_vision:
         vision = VisionService(VisionStore(data_dir / 'vision', vision_config), vision_config)
-        backend = VisualMemory(backend, vision.store)
+        backend = VisualMemory(backend, vision.store, vision.archive_experience)
     activity_ledger=SqliteExperienceLedger(
         data_dir / 'subject.sqlite3',active_window_chars=active_zone_chars(),
         memory_namespace=os.getenv('JSHI_MEMORY_CURSOR_NAMESPACE'),
@@ -252,6 +252,8 @@ def _runtime(
         person_review_model=build_model_port(skill_store.profile('person_review')),
         vision=vision,
     )
+    if vision:
+        vision.store.profiles = process.profiles
     return process, identities, subjects
 
 

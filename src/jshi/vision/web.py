@@ -33,6 +33,9 @@ def install_vision(app, process, subject_id, deliver, *, captures):
         return web.json_response({'environment':environment,
             'people':[{'object_id':p.object_id,'label':p.label} for p in people],
             'face_enabled':vision.config.face_enabled, 'portrait_enabled':vision.config.portrait_enabled,
+            'cognition_images':vision.config.cognition_images,
+            'jev_field_mode':'text',
+            'jev_field_preference': await asyncio.to_thread(vision.store.field_preference, subject_id),
             'sample_seconds':vision.config.sample_seconds, 'model':vision.model_name,
             'refresh_strategy':'adaptive' if vision.local_model and vision.config.refresh_strategy=='auto' else 'change',
             'detector':vision.config.detector,
@@ -81,10 +84,12 @@ def install_vision(app, process, subject_id, deliver, *, captures):
                 raise web.HTTPConflict(text='采集会话已结束')
             if max_age is not None and time() - captured > max_age + min(uncertainty, 1):
                 raise web.HTTPRequestTimeout(text='跳过过期的手机画面')
-            await asyncio.to_thread(vision.submit, subject_id, data, captured, source,
+            accepted = await asyncio.to_thread(vision.submit, subject_id, data, captured, source,
                 clock={'capture_id':session.capture_id, 'source_time':source_time,'clock_offset':offset,'clock_uncertainty':uncertainty})
             if session is not captures.active or not session.accepting or not channel_active():
                 raise web.HTTPConflict(text='采集会话已结束')
+            if accepted is False:
+                return web.json_response({'accepted':False, 'reason':'过期或重复采样'})
             last_sample[source] = started
         except (ValueError, RuntimeError) as exc:
             raise web.HTTPBadRequest(text=str(exc))
@@ -96,6 +101,29 @@ def install_vision(app, process, subject_id, deliver, *, captures):
         except KeyError:
             raise web.HTTPNotFound(text='照片不可用')
         return web.Response(body=data, content_type='image/jpeg', headers={'Cache-Control':'no-store'})
+
+    async def recent_field(request):
+        def read():
+            profiles = getattr(process, 'profiles', None)
+            names = {p.object_id:p.label for p in profiles.list() if p.status != 'rejected'} if profiles else {}
+            field = vision.store.recent_field(subject_id, label=names.get)
+            newest = field['pending'] or field['frames']
+            field['jev_background'] = vision.store.jev_background(subject_id, newest[-1]['frame']) if newest else None
+            return field
+        return web.json_response(await asyncio.to_thread(read), headers={'Cache-Control':'no-store'})
+
+    async def field_preference(request):
+        same_origin(request)
+        try:
+            value = await request.json()
+            await asyncio.to_thread(vision.store.set_field_preference, subject_id, value['mode'])
+        except (ValueError, TypeError, KeyError) as exc:
+            raise web.HTTPBadRequest(text='请选择可用的视觉场输入方式') from exc
+        return web.json_response({'mode': value['mode'], 'effective_mode':'text'})
+
+    async def field_history(request):
+        return web.json_response(await asyncio.to_thread(vision.store.field_history, subject_id),
+                                 headers={'Cache-Control':'no-store'})
 
     async def memories(request):
         return web.json_response({'observations':await asyncio.to_thread(vision.store.memories, subject_id)}, headers={'Cache-Control':'no-store'})
@@ -112,18 +140,90 @@ def install_vision(app, process, subject_id, deliver, *, captures):
             raise web.HTTPBadRequest(text=str(exc))
         return web.json_response({'accepted':True}, status=202)
 
+    def publish_annotation(revision, kind, frame, update):
+        from datetime import datetime
+        if revision is None or not getattr(process, 'pending_scene', None):
+            return
+        at = datetime.fromtimestamp(vision.store.frame(frame, subject_id)['captured']).astimezone()
+        process.pending_scene.append_updates(subject_id, f'visual-label:{kind}:{revision}',
+            [{'scope': at.strftime('%Y-%m-%d %H:%M:%S')+' 拍摄的画面', 'understanding':update,
+              'basis':'用户在环境观察页标注这张图片'}], source='visual_annotation')
+
+    async def label_place(request):
+        same_origin(request)
+        try:
+            payload = await request.json()
+            place = payload['place']
+            if not isinstance(place, str) or not 0 < len(place.strip()) <= 100:
+                raise ValueError('地点名称须为 1 至 100 字')
+            place, frame = place.strip(), str(payload['frame'])
+            revision = await asyncio.to_thread(vision.store.record_place, subject_id, frame, place,
+                        '地点名称', place, 'manual-place:'+frame)
+            await asyncio.to_thread(publish_annotation, revision, 'place', frame, '这张画面的地点标注为'+place)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise web.HTTPBadRequest(text=str(exc))
+        return web.json_response({'place': place})
+
     async def associate_face(request):
         same_origin(request)
         try:
             payload = await request.json()
             object_id = str(payload['object_id'])
-            if process.profiles.get(object_id) is None:
+            profile = process.profiles.get(object_id)
+            if profile is None or getattr(profile, 'status', None) == 'rejected':
                 raise ValueError('人物不存在')
-            await asyncio.to_thread(vision.associate_face, subject_id, str(payload['frame']),
+            revision = await asyncio.to_thread(vision.associate_face, subject_id, str(payload['frame']),
                                     str(payload['face']), object_id, basis='manual')
+            await asyncio.to_thread(publish_annotation, revision, 'face', str(payload['frame']),
+                                    '画面中所选面孔关联到'+profile.label)
         except (KeyError, ValueError, TypeError) as exc:
             raise web.HTTPBadRequest(text=str(exc))
         return web.json_response({'associated':True})
+
+    async def archive(request):
+        if request.headers.get('Sec-Fetch-Site') == 'cross-site':
+            raise web.HTTPForbidden(text='视觉档案需要同源请求')
+        from urllib.parse import quote
+        tiers, places = await asyncio.to_thread(vision.store.archive_catalog, subject_id)
+        profiles = getattr(process, 'profiles', None)
+        people = await asyncio.to_thread(profiles.list) if profiles else ()
+        owners = [('person',p.object_id,p.label) for p in people] + [('place',p,p) for p in places]
+        kind, owner = request.query.get('kind'), request.query.get('owner')
+        if request.method == 'POST':
+            same_origin(request)
+            if (kind, owner) not in {(k,v) for k,v,_ in owners}:
+                raise web.HTTPBadRequest(text='未知档案')
+            tier = (await request.json()).get('tier')
+            if tier not in ('ordinary','important'):
+                raise web.HTTPBadRequest(text='档位无效')
+            await asyncio.to_thread(vision.store.set_archive_tier, subject_id, kind, owner, tier)
+            tiers[kind,owner] = tier
+        entries = [dict(kind=k,owner=v,label=label,tier=tiers.get((k,v),'ordinary')) for k,v,label in owners]
+        pictures, findings = [], []
+        if (kind, owner) in {(k,v) for k,v,_ in owners}:
+            from .archive import photo_date
+            cards, findings = await asyncio.to_thread(vision.archive_experience.read, subject_id, kind, owner, wait=True)
+            important = tiers.get((kind,owner)) == 'important'
+            for card in cards:
+                if card['kind']=='候选参考照' and not important:
+                    continue
+                if card['key'].startswith('portrait:'):
+                    url = '/api/vision/portrait/'+quote(owner,safe='')+'/'+card['key'].removeprefix('portrait:')
+                else:
+                    url = '/api/vision/photo/'+card['frame']
+                pictures.append(dict(key=card['key'],url=url,label=card['kind'],captured=card['captured'],
+                                     time_label=photo_date(card['captured']),
+                                     description=card.get('archive_description') or card['description']))
+        return web.json_response(dict(entries=entries,pictures=pictures,findings=findings))
+
+
+    async def portrait(request):
+        from jshi.recognition.photos import PersonPhotos
+        photos = PersonPhotos(vision.store.root.parent)
+        image = await asyncio.to_thread(photos.image,subject_id,request.match_info['owner'],request.match_info['photo'])
+        if not image:
+            raise web.HTTPNotFound()
+        return web.Response(body=image,content_type='image/jpeg',headers={'Cache-Control':'no-store'})
 
     async def compare(request):
         same_origin(request)
@@ -137,7 +237,7 @@ def install_vision(app, process, subject_id, deliver, *, captures):
 
     async def watch():
         while True:
-            environment = await queue.get()
+            _, environment = await queue.get()
             try:
                 await deliver(environment, {})
             except Exception as exc:
@@ -151,14 +251,21 @@ def install_vision(app, process, subject_id, deliver, *, captures):
         def enqueue(s):
             if job is None or job.done():
                 return
+            session = captures.active
+            capture_id = session.capture_id if session else None
             if queue.full():
-                queue.get_nowait()
+                previous_capture, pending = queue.get_nowait()
                 queue.task_done()
-            queue.put_nowait(s)
+                if ((pending.get('field') or {}).get('initiative') and not (s.get('field') or {}).get('initiative')
+                        and (pending.get('envelope') or {}).get('source') == (s.get('envelope') or {}).get('source')
+                        and capture_id == previous_capture and time()-pending['captured'] < 12):
+                    s = pending
+            queue.put_nowait((capture_id, s))
         vision.on_update = lambda s: loop.call_soon_threadsafe(enqueue, s)
         job = asyncio.create_task(watch())
 
     async def close(app):
+        vision.wants_scene_followup = None
         vision.on_update = None
         if job:
             job.cancel()
@@ -167,12 +274,19 @@ def install_vision(app, process, subject_id, deliver, *, captures):
 
     app.on_startup.append(start)
     app.on_cleanup.append(close)
+    app.router.add_get('/api/vision/archives',archive)
+    app.router.add_post('/api/vision/archives',archive)
+    app.router.add_get('/api/vision/portrait/{owner}/{photo}',portrait)
     app.router.add_get('/vision', page)
     app.router.add_get('/api/vision', state)
     app.router.add_post('/api/vision/frame', submit)
     app.router.add_get('/api/vision/photo/{frame}', photo)
+    app.router.add_post('/api/vision/field-preference', field_preference)
+    app.router.add_get('/api/vision/field', field_history)
+    app.router.add_get('/api/vision/recent-field', recent_field)
     app.router.add_get('/api/vision/memories', memories)
     app.router.add_post('/api/vision/interpret', interpret)
+    app.router.add_post('/api/vision/label-place', label_place)
     app.router.add_post('/api/vision/associate-face', associate_face)
     app.router.add_post('/api/vision/compare', compare)
     return accept_frame

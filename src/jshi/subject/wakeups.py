@@ -8,6 +8,8 @@ class WakeSignal:
     source: str
     key: str
     description: str
+    snapshot: str = ""
+    expires: float = 0.
 
 class WakeQueue:
     def __init__(self, *, clock=monotonic, seconds=None):
@@ -17,6 +19,7 @@ class WakeQueue:
         self.last_review = clock()
         self.next_allowed = self.last_review
         self.next_event_allowed = self.last_review
+        self.next_contact_allowed = self.last_review
         self.pending = {}
         self.last_fingerprints = {}
         self.quiet_rounds = 0
@@ -32,13 +35,13 @@ class WakeQueue:
         self.next_allowed = self.last_review + min(30., self.seconds)
         self.pending.pop('timer', None)
 
-    def offer(self, source, key, description, *, fingerprint=None):
+    def offer(self, source, key, description, *, fingerprint=None, snapshot="", ttl=0.):
         # Evidence itself stays in shared scene; this is only a wakeup marker.
         if fingerprint is not None:
             if self.last_fingerprints.get(source) == fingerprint:
                 return
             self.last_fingerprints[source] = fingerprint
-        self.pending[source] = WakeSignal(source, key, description)
+        self.pending[source] = WakeSignal(source, key, description, snapshot, self.clock()+ttl if ttl else 0.)
         if source != 'timer':
             self.quiet_rounds = 0
             self.pending.pop("timer", None)
@@ -47,7 +50,16 @@ class WakeQueue:
         now = self.clock()
         if not self.enabled:
             return ()
-        events = tuple(signal for signal in self.pending.values() if signal.source != 'timer')
+        contact = self.pending.get('visual_contact')
+        if contact and now >= contact.expires:
+            self.pending.pop('visual_contact')
+            contact = None
+        if contact and now >= self.next_contact_allowed:
+            self.pending.pop('visual_contact')
+            self.pending.pop('perception', None)
+            self.next_contact_allowed = now + 12
+            return (contact,)
+        events = tuple(signal for signal in self.pending.values() if signal.source not in ('timer','visual_contact'))
         if events:
             if now < self.next_event_allowed:
                 return ()
@@ -58,7 +70,7 @@ class WakeQueue:
                 return ()
             if now - self.last_review >= self.interval:
                 self.offer("timer", "timer", f"距上次交谈或审视约{int(now-self.last_review)}秒；本轮没有新增人物发言。")
-            batch = tuple(self.pending.values())
+            batch = tuple(v for k,v in self.pending.items() if k != 'visual_contact')
         for signal in batch:
             self.pending.pop(signal.source, None)
         return batch

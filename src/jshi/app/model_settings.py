@@ -93,7 +93,7 @@ class ModelSettings:
                 def chat(self, messages, max_tokens=None, *, response_format=None):
                     payload={'model':self.name,'messages':messages,'max_tokens':max_tokens or 1200,'stream':False}
                     if response_format:
-                        payload['response_format'] = {'type': response_format}
+                        payload['response_format'] = response_format if isinstance(response_format, dict) else {'type': response_format}
                     result=original(payload)
                     choice = result['choices'][0]
                     return ModelResponse(text=choice['message']['content'],model=self.name,
@@ -106,8 +106,8 @@ class ModelSettings:
             visual.model.route = vision_route
             self.routes['vision'] = vision_route
             def send(payload):
-                options = ({'response_format': payload['response_format']['type']}
-                           if payload.get('response_format') else {})
+                fmt = payload.get('response_format', {})
+                options = {'response_format': fmt if 'json_schema' in fmt else fmt['type']} if fmt else {}
                 result=vision_route.chat(payload['messages'],payload.get('max_tokens'), **options)
                 return {'model':result.model, 'choices':[{'message':{'content':result.text},
                                                          'finish_reason':(result.metadata or {}).get('finish_reason')}]}

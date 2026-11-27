@@ -1,5 +1,7 @@
 """Optional local face embeddings, anonymous enrollment and explicit identity links."""
 from pathlib import Path
+from collections import Counter
+from dataclasses import dataclass
 from hashlib import sha256
 import json
 import sqlite3
@@ -14,7 +16,8 @@ def cosine(a, b):
 
 
 class FaceReferences:
-    def __init__(self, root, config):
+    def __init__(self, root, config, important_person=None):
+        self.important_person = important_person
         self.path = Path(root) / 'face_references.sqlite3'
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.config = config
@@ -23,19 +26,39 @@ class FaceReferences:
             c.executescript('''
                 create table if not exists faces(subject text, face text, object_id text not null default '',
                     basis text not null default '', primary key(subject,face));
+                create table if not exists sample_observations(subject text,frame text,description text,primary key(subject,frame));
+                create table if not exists portrait_visits(subject text,face text,captured real,primary key(subject,face));
+                create table if not exists face_archive_sync(subject text,face text,revision integer not null,
+                    primary key(subject,face));
+                create table if not exists face_labels(seq integer primary key, subject text not null,
+                    face text not null, old_owner text not null, owner text not null, frame text not null,
+                    basis text not null, recorded real not null);
+                create index if not exists face_label_subject on face_labels(subject,seq);
                 create table if not exists samples(subject text, face text, hash text, image blob,
                     feature text, observed real, frame text not null default '', primary key(subject,face,hash));
             ''')
             if 'frame' not in {r[1] for r in c.execute('pragma table_info(samples)')}:
                 c.execute("alter table samples add column frame text not null default ''")
 
-    def match_or_enroll(self, subject, feature, image, *, observed_at=None, frame='', collect=True):
+            c.execute('create index if not exists sample_frame on samples(subject,frame)')
+
+    def note_frame(self, subject, frame, description):
         with self.lock, sqlite3.connect(self.path) as c:
-            rows = c.execute('select f.face,f.object_id,s.feature from faces f join samples s on s.subject=f.subject and s.face=f.face where f.subject=?', (subject,)).fetchall()
+            c.execute("""insert or replace into sample_observations select ?,?,? where exists
+                (select 1 from samples where subject=? and frame=?)""",(subject,frame,description[:1000],subject,frame))
+
+    def match_or_enroll(self, subject, feature, image, *, observed_at=None, frame='', collect=True,
+                        review_known=False):
+        with self.lock, sqlite3.connect(self.path) as c:
+            rows = c.execute('select f.face,f.object_id,s.feature,s.hash from faces f join samples s on s.subject=f.subject and s.face=f.face where f.subject=?', (subject,)).fetchall()
             scores = {}
+            best_sample = {}
             identities = {}
-            for face, identity, embedding in rows:
-                scores[face] = max(scores.get(face, -1), cosine(feature, json.loads(embedding)))
+            for face, identity, embedding, sample_hash in rows:
+                similarity = cosine(feature, json.loads(embedding))
+                if face not in scores or similarity > scores[face]:
+                    scores[face] = similarity
+                    best_sample[face] = sample_hash
                 identities[face] = identity
             ranked = sorted(scores, key=lambda k:scores[k], reverse=True)
             match = ranked[0] if ranked else None
@@ -43,9 +66,28 @@ class FaceReferences:
             gap = score - scores[ranked[1]] if len(ranked) > 1 else None
             reliable = match is not None and score >= self.config.face_match_threshold and (gap is None or gap >= self.config.face_match_gap)
             if not reliable:
+                if review_known:
+                    candidates = []
+                    owners = set()
+                    for face in ranked:
+                        if scores[face] < self.config.face_match_threshold - self.config.face_match_gap:
+                            break
+                        owner = identities[face]
+                        if not owner or owner in owners or score - scores[face] > self.config.face_match_gap:
+                            continue
+                        sample = c.execute('select image from samples where subject=? and face=? and hash=?',
+                                           (subject, face, best_sample[face])).fetchone()
+                        candidates.append((face, owner, sample[0]))
+                        owners.add(owner)
+                        if len(candidates) == 2:
+                            break
+                    if candidates:
+                        return {'face':'', 'object_id':'', 'certainty':'unknown', 'ambiguous':True,
+                                '_review_candidates':candidates}
                 # Ambiguous close matches must not seed another identity or contaminate one.
                 if match is not None and score >= self.config.face_match_threshold:
-                    return {'face':match, 'object_id':identities[match], 'certainty':'tentative', 'score':round(score,3), 'gap':round(gap,3)}
+                    return {'face':match, 'object_id':identities[match], 'certainty':'tentative',
+                            'ambiguous':True, 'score':round(score,3), 'gap':round(gap,3)}
                 if not collect:
                     return {'face':'','object_id':'','certainty':'unknown','reference_collection':'disabled'}
                 number = c.execute('select count(*) from faces where subject=?', (subject,)).fetchone()[0] + 1
@@ -54,12 +96,21 @@ class FaceReferences:
                 match = f'F{number}'
                 c.execute('insert into faces(subject,face) values(?,?)', (subject,match))
                 identities[match] = ''
+            # A later visit can provide visual experience even after biometric enrollment is full.
+            if collect and reliable and identities.get(match) and observed_at and frame:
+                recent = c.execute('select max(observed) from samples where subject=? and face=?',(subject,match)).fetchone()[0]
+                period = c.execute('select captured from portrait_visits where subject=? and face=?',(subject,match)).fetchone()
+                if recent and observed_at-max(recent,period[0] if period else 0)>=86400:
+                    from jshi.recognition.photos import PersonPhotos
+                    PersonPhotos(self.path.parent).put(subject,identities[match],image,captured=observed_at,frame=frame,
+                        basis='period_face_match', evidence=(f'视觉面孔关联 {match}',),status='candidate')
+                    c.execute('insert or replace into portrait_visits values(?,?,?)',(subject,match,observed_at))
             count = c.execute('select count(*) from samples where subject=? and face=?', (subject,match)).fetchone()[0]
             # Automatic anonymous reference collection is bounded and can be disabled.
             if collect and count < self.config.portrait_limit and (count == 0 or score is None or score < self.config.portrait_similarity_limit):
                 c.execute('insert or ignore into samples(subject,face,hash,image,feature,observed,frame) values(?,?,?,?,?,?,?)',
                           (subject,match,sha256(image).hexdigest(),image,json.dumps(feature),observed_at if observed_at is not None else time(),frame))
-                if identities.get(match):
+                if identities.get(match) and (self.important_person is None or self.important_person(subject, identities[match])):
                     from jshi.recognition.photos import PersonPhotos
                     PersonPhotos(self.path.parent).put(subject, identities[match], image,
                         captured=observed_at, frame=frame, basis='local_face_match',
@@ -67,35 +118,103 @@ class FaceReferences:
             return {'face':match, 'object_id':identities.get(match,''), 'certainty':'tentative' if identities.get(match) else 'unknown',
                     'score':round(score,3) if score is not None else None, 'gap':round(gap,3) if gap is not None else None}
 
-    def bind(self, subject, face, object_id, *, basis):
-        if not object_id or basis not in ('main_visual_association', 'manual'):
+    def bound_objects(self, subject, faces):
+        if not faces:
+            return {}
+        marks = ','.join('?' for _ in faces)
+        with self.lock, sqlite3.connect(self.path) as c:
+            return dict(c.execute(f'select face,object_id from faces where subject=? and face in ({marks})',
+                                  (subject, *faces)))
+
+    def bind(self, subject, face, object_id, *, basis, frame=""):
+        if not object_id or basis not in ('main_visual_association', 'spoken_identity_confirmation', 'manual'):
             raise ValueError('explicit visual identity association required')
         with self.lock, sqlite3.connect(self.path) as c:
+            c.execute('begin immediate')
             row = c.execute('select object_id from faces where subject=? and face=?', (subject,face)).fetchone()
             if row is None:
                 raise KeyError('face unavailable')
             if row[0] and row[0] != object_id and basis != 'manual':
                 raise ValueError('existing identity conflict requires manual correction')
+            if row[0] != object_id:
+                c.execute('insert into face_labels(subject,face,old_owner,owner,frame,basis,recorded) values(?,?,?,?,?,?,?)',
+                          (subject,face,row[0],object_id,frame,basis,time()))
             c.execute('update faces set object_id=?,basis=? where subject=? and face=?', (object_id,basis,subject,face))
-            photos = c.execute('select image,observed,frame from samples where subject=? and face=?', (subject,face)).fetchall()
+            revision = c.execute('select max(seq) from face_labels where subject=? and face=?',
+                                 (subject,face)).fetchone()[0]
+        # Project the committed label into the separate photo store. On retry, use the
+        # durable revision log, since faces.object_id already contains the new owner.
         from jshi.recognition.photos import PersonPhotos
-        archive = PersonPhotos(self.path.parent)
-        if row[0] and row[0] != object_id:
-            archive.withdraw_face_association(subject, row[0], face)
-        for photo, at, frame in photos:
-            archive.put(subject, object_id, photo, captured=at, frame=frame, basis=basis,
-                        evidence=(f'视觉面孔关联 {face}',), status='confirmed')
+        with self.lock, sqlite3.connect(self.path) as c:
+            c.execute('begin immediate')
+            active = c.execute('select object_id from faces where subject=? and face=?',(subject,face)).fetchone()[0]
+            if active != object_id:
+                return revision
+            photos = c.execute('select image,observed,frame from samples where subject=? and face=?',(subject,face)).fetchall()
+            archive = PersonPhotos(self.path.parent)
+            previous = c.execute("""select distinct old_owner from face_labels where subject=? and face=?
+                and old_owner!='' and old_owner!=? and seq>coalesce((select revision from face_archive_sync
+                where subject=? and face=?),0)""",(subject,face,object_id,subject,face)).fetchall()
+            for (old_owner,) in previous:
+                archive.withdraw_face_association(subject, old_owner, face)
+            if self.important_person is not None and not self.important_person(subject, object_id):
+                # Prefer the clearest available aligned portrait for an ordinary profile.
+                from PIL import Image, ImageFilter, ImageStat
+                from io import BytesIO
+                def detail(sample):
+                    with Image.open(BytesIO(sample[0])) as im:
+                        edges = im.convert('L').filter(ImageFilter.FIND_EDGES)
+                        return ImageStat.Stat(edges.crop((1, 1, edges.width-1, edges.height-1))).var[0]
+                if photos:
+                    representative = max(photos, key=detail)
+                    latest = max(photos, key=lambda photo:photo[1])
+                    first = min(photos, key=lambda photo:photo[1])
+                    photos = [first, latest] if latest[1]-first[1]>=86400 else [representative]
+            for photo, at, frame in photos:
+                archive.put(subject, object_id, photo, captured=at, frame=frame, basis=basis,
+                            evidence=(f'视觉面孔关联 {face}',), status='confirmed')
+            if revision is not None:
+                c.execute('insert or replace into face_archive_sync values(?,?,?)',(subject,face,revision))
+        return revision
+
+
+@dataclass
+class TrackMatch:
+    box: list
+    last_seen: float
+    checked: float
+    match: dict
+
+
+def _face_overlap(a, b):
+    width = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+    height = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    intersection = width * height
+    union = (a[2]-a[0])*(a[3]-a[1]) + (b[2]-b[0])*(b[3]-b[1]) - intersection
+    return intersection / union if union > 0 else 0
+
+
+def _person_track(face_box, people):
+    x, y = (face_box[0]+face_box[2])/2, (face_box[1]+face_box[3])/2
+    owners = [p.get('track') for p in people
+              if p['box'][0] <= x <= p['box'][2] and p['box'][1] <= y <= p['box'][3]]
+    return owners[0] if len(owners) == 1 else None
 
 
 class LocalFaces:
-    def __init__(self, root, config, extractor=None):
+    def __init__(self, root, config, extractor=None, important_person=None):
+        self.important_person = important_person
         self.config = config
         self.root = Path(root)
         self.references = None
         self.extractor = extractor
         self.detector = self.recognizer = None
+        self.track_lock = RLock()
+        self.track_scope = None
+        self.matches = {}
+        self.review_candidates = None
 
-    def _extract(self, image):
+    def _detect(self, image):
         import cv2
         import numpy as np
         if self.detector is None:
@@ -110,33 +229,77 @@ class LocalFaces:
             x,y,w,h = face[:4]
             if min(w,h) < self.config.face_min_size:
                 continue
-            aligned = self.recognizer.alignCrop(decoded, face)
+            found.append({'box':[round(float(max(0,min(1,v))),3) for v in (x/width,y/height,(x+w)/width,(y+h)/height)],
+                          'landmarks':face})
+        return decoded, found
+
+    def _measure(self, decoded, face, subject, observed_at, frame):
+        if not self.config.portrait_enabled and not (self.root/'face_references.sqlite3').is_file():
+            return {'face':'', 'object_id':'', 'certainty':'unknown', 'reference_collection':'disabled'}
+        if self.references is None:
+            self.references = FaceReferences(self.root, self.config, self.important_person)
+        if decoded is None:
+            feature, sample = face['feature'], face['image']
+        else:
+            import cv2
+            aligned = self.recognizer.alignCrop(decoded, face['landmarks'])
             feature = self.recognizer.feature(aligned).flatten().tolist()
             _, encoded = cv2.imencode('.jpg', aligned)
-            found.append({'box':[round(max(0,min(1,v)),3) for v in (x/width,y/height,(x+w)/width,(y+h)/height)],
-                          'feature':feature, 'image':encoded.tobytes()})
-        return found
+            sample = encoded.tobytes()
+        match = self.references.match_or_enroll(subject, feature, sample, observed_at=observed_at,
+                                               frame=frame, collect=self.config.portrait_enabled,
+                                               review_known=self.review_candidates is not None and bool(frame))
+        if '_review_candidates' in match:
+            match['_review_image'] = sample
+        return match
 
-    def analyze(self, image, *, subject, observed_at=None, frame=''):
+    def analyze(self, image, *, subject, observed_at=None, frame='', detections=(), track_view=None):
         if not self.config.face_enabled:
             return {'_status':'not_run', 'reason':'disabled', 'faces':[]}
         models = (self.config.face_detector_model, self.config.face_recognizer_model)
         if self.extractor is None and not all(p and Path(p).is_file() for p in models):
             return {'_status':'not_run', 'reason':'missing_models', 'faces':[]}
-        found = (self.extractor or self._extract)(image)
-        result = []
-        for face in found:
-            if self.config.portrait_enabled or (self.root/'face_references.sqlite3').is_file():
-                if self.references is None:
-                    self.references = FaceReferences(self.root, self.config)
-                match = self.references.match_or_enroll(subject, face['feature'], face['image'], observed_at=observed_at, frame=frame,
-                                                       collect=self.config.portrait_enabled)
-            else:
-                match = {'face':'', 'object_id':'', 'certainty':'unknown', 'reference_collection':'disabled'}
-            result.append({**match, 'box':face['box']})
-        return {'faces':result}
+        with self.track_lock:
+            decoded, found = (None, self.extractor(image)) if self.extractor else self._detect(image)
+            scope = (subject, track_view)
+            people = [p for p in detections if p.get('class') == 'person' and len(p.get('box', ())) == 4]
+            tracks = [_person_track(face['box'], people) for face in found]
+            counts = Counter(tracks)
+            prior = self.matches if scope == self.track_scope and track_view else {}
+            self.track_scope, self.matches = scope, {}
+            result = []
+            for face, track in zip(found, tracks):
+                box = face['box']
+                stable_track = track is not None and counts[track] == 1 and track_view and observed_at is not None
+                previous = prior.get(track) if stable_track else None
+                # A gap, overlapping trajectories, or a discontinuous face position requires a fresh sample.
+                reuse = (previous is not None and 0 < observed_at - previous.last_seen <= 4
+                         and observed_at - previous.checked < 12 and _face_overlap(previous.box, box) >= .5
+                         and not any(_face_overlap(p.box, box) > .15 for t, p in prior.items() if t != track))
+                if reuse:
+                    match = previous.match
+                    self.matches[track] = TrackMatch(box, observed_at, previous.checked, match)
+                    result.append({'box':box, 'face':match['face'], 'object_id':match.get('object_id',''),
+                                   'certainty':match['certainty'], 'track':track, 'basis':'人体轨迹延续',
+                                   'check_age_s':round(observed_at - previous.checked)})
+                else:
+                    match = self._measure(decoded, face, subject, observed_at, frame)
+                    candidates = match.pop('_review_candidates', ())
+                    if candidates:
+                        sample = match.pop('_review_image')
+                        self.review_candidates(subject, frame, observed_at, track_view, track, box, sample, candidates)
+                    direct = {**match, 'box':box}
+                    if stable_track:
+                        direct['track'] = track
+                    result.append(direct)
+                    if stable_track and match.get('face') and not match.get('ambiguous'):
+                        self.matches[track] = TrackMatch(box, observed_at, observed_at, match)
+            return {'faces':result}
 
-    def bind(self, subject, face, object_id, *, basis):
+    def bind(self, subject, face, object_id, *, basis, frame=""):
         if not self.config.portrait_enabled or self.references is None:
             raise ValueError('automatic face references disabled or unavailable')
-        return self.references.bind(subject, face, object_id, basis=basis)
+        with self.track_lock:
+            result = self.references.bind(subject, face, object_id, basis=basis, frame=frame)
+            self.matches.clear()
+            return result

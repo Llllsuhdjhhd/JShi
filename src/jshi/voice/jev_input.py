@@ -22,6 +22,19 @@ _WALL_SECONDS = {
 _DURATION_MS = {'start_ms', 'end_ms', 'gap_ms'}
 
 
+def omit_field_attachments(field):
+    """Remove obsolete attachment claims from a pre-text-only JEV packet."""
+    if not field:
+        return
+    field.pop('拼图说明', None)
+    for group in ('场内代表图', '尚未入场的新图'):
+        for row in field.get(group, ()):
+            if row.get('图片') == '随附':
+                row['图片'] = '未发送'
+                row.pop('附件', None)
+                row.pop('格号', None)
+
+
 def compact_jev_input(payload):
     """Use request-local references and relative clocks without mutating payload."""
     now = payload.get('now')
@@ -91,6 +104,13 @@ def compact_jev_input(payload):
                                 'note': '当前环境未获有效描述；不得据旧描述认定当前在场者或发言者'}
             else:
                 expire_environment(v)
+    envelope = payload.get('input', {}).get('envelope', {})
+    omit_field_attachments(envelope.get('visual_field'))
+    if envelope.get('visual_field') and isinstance(envelope.get('environment'), dict):
+        # The selected field carries the budgeted descriptions. Host-side identity
+        # evidence and main-image availability still refer to the completed snapshot.
+        for key in ('description', 'change_reason', 'environment_experience', 'detections'):
+            envelope['environment'].pop(key, None)
     expire_environment(payload)
     result = clean(payload)
     envelope = result.get('input', {}).get('envelope')
@@ -107,4 +127,6 @@ def compact_jev_input(payload):
             '例如at=-2.3表示约2.3秒前，不是分钟。null为时间未提供。'
             'start_ms/end_ms仍为音频内偏移毫秒，gap_ms仍为间隔毫秒，与事件时间不同。'
         )
+        if envelope and envelope.get('visual_field'):
+            target['time_basis'] += '视觉图目的采样时间含当地日期和时区；图目的相对秒以本次最新采样为零。'
     return result

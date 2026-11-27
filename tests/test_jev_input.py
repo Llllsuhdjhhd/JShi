@@ -54,7 +54,7 @@ def test_compaction_preserves_evidence_and_reference_relationships():
     assert len(serialized) < len(json.dumps(original, ensure_ascii=False))
 
 
-def test_compact_text_keeps_original_multimodal_transport_and_output_identity():
+def test_legacy_gate_keeps_original_envelope_and_output_identity_while_sending_only_text():
     class Model:
         def generate(self, request):
             self.request = request
@@ -72,8 +72,7 @@ def test_compact_text_keeps_original_multimodal_transport_and_output_identity():
         {'now': 1100.75, 'envelope': packed})
     data = json.loads(model.request.input_text)
     assert data['input']['lines'][0]['at'] == -0.1
-    assert data['input']['envelope']['parts'][0]['reference'] == 'M1'
-    assert model.request.input_parts[0] == packed['parts'][0]
+    assert data['input']['envelope']['parts'] == [] and not model.request.input_parts
     assert packed == original
     assert result.judged and result.items[0].n == 7 and result.items[0].speaker_pick == 'P1'
 

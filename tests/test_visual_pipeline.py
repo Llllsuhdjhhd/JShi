@@ -180,7 +180,8 @@ def test_actual_cognition_request_uses_jev_gate_and_failure_does_not_commit(stor
     assert not store.was_presented('stone',('fact',),frame)
     process.cognition.fail = False
     process._cognize_once(current,(),activity_id='success')
-    assert len(process.cognition.requests[-1].input_parts) == 1
+    assert [p['kind'] for p in process.cognition.requests[-1].input_parts] == ['image', 'media_status']
+    assert '细看视觉焦点' in process.cognition.requests[-1].input_parts[1]['text']
     process._cognize_once(current,(),activity_id='repeat')
     assert not process.cognition.requests[-1].input_parts
     process._cognize_once(replace(current,media_context='new',main_image='omit'),(),activity_id='omit')
@@ -292,7 +293,7 @@ def test_cognition_face_association_is_internal_and_does_not_become_robot_speech
     process.vision=SimpleNamespace(associate_face=lambda *a:calls.append(a),store=SimpleNamespace(error=lambda *a:None))
     process.profiles=SimpleNamespace(get=lambda oid:object() if oid=='lux' else None)
     process.repository=SimpleNamespace(add_history=lambda record:None)
-    current=SimpleNamespace(visual_snapshot={'frame':'photo'},object_codes=(('P1','lux'),))
+    current=SimpleNamespace(visual_snapshot={'frame':'photo'},object_codes=(('lux','P1'),))
     response=ModelResponse(model='fake',response_plan=ResponsePlan('respond',items=(
         ResponseItem('embodied','关联面孔 F1 P1：对方明确指认'),ResponseItem('verbal','你好'))))
     result=process._apply_visual_associations('stone',current,response)

@@ -256,3 +256,35 @@ def test_native_aec_already_removed_reply_preserves_unrelated_speech():
         near = rng.normal(0, 1200, 320).astype('<i2').tobytes()
         echo.reference(far)
         assert echo.clean(near) == near
+
+
+def test_phone_capture_drains_bursts_and_stops_on_a_stalled_consumer(monkeypatch):
+    from unittest.mock import AsyncMock
+    from aiohttp import WSMessage, WSMsgType
+    from jshi.app import peripheral
+
+    async def run():
+        peer = peripheral.Peripheral(None, None)
+        peer.controller = SimpleNamespace(closed=False, send_json=AsyncMock(), close=AsyncMock())
+        peer.session = SimpleNamespace(accepting=True)
+        peer.audio_ready = True
+        peer.queue = asyncio.Queue(maxsize=12)
+        packets = [WSMessage(WSMsgType.BINARY, bytes([n])*640, '') for n in range(26)]
+
+        async def burst():
+            for packet in packets:
+                await peer.incoming(packet)
+
+        producer = asyncio.create_task(burst())
+        await asyncio.sleep(.025)
+        assert peer.queue.full() and not producer.done()
+        received = [await asyncio.wait_for(peer.queue.get(), 1) for _ in packets]
+        await producer
+        assert received == packets and peer.session.accepting
+        monkeypatch.setattr(peripheral, 'DRAIN_TIMEOUT_SECONDS', .01)
+        for packet in packets[:13]:
+            await peer.incoming(packet)
+        assert not peer.session.accepting
+        peer.controller.close.assert_awaited_once()
+
+    asyncio.run(run())

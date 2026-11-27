@@ -13,6 +13,7 @@ class VisionConfig:
     model: str = MLX_MODEL
     detector: str = "change"
     jev_images: bool = False
+    jev_field_mode: str = "auto"  # auto follows jev_images; images/both opt into pixel input.
     cognition_images: bool = False  # Enable only for a main model accepting image input.
     weights: str = "yolo11n.pt"
     sample_seconds: float = 2.0
@@ -27,7 +28,16 @@ class VisionConfig:
     overview_side: int = 512
     recall_photo_limit: int = 4
     main_image_bytes: int = 8 * 1024 * 1024
-    recent_scene_seconds: int = 30
+    recent_scene_seconds: int = 90
+    main_scene_seconds: int = 30
+    field_image_limit: int = 12
+    field_pending_limit: int = 3
+    field_text_chars: int = 900
+    brief_enabled: bool = True
+    brief_model: str = ""
+    brief_endpoint: str = ""
+    brief_deadline_seconds: float = 1.7
+    brief_text_chars: int = 900
     max_image_bytes: int = 8 * 1024 * 1024
     timeout_seconds: float = 45
     max_calls_per_hour: int = 120
@@ -44,12 +54,20 @@ class VisionConfig:
     cloud_enabled: bool = True
 
     def __post_init__(self):
+        if self.brief_model or self.brief_endpoint:
+            from .model import local_vision_endpoint
+            if not self.brief_model.strip() or not local_vision_endpoint(self.brief_model, self.brief_endpoint):
+                raise ValueError('单独指定视觉快背景模型时，须同时提供模型名和本机端点')
+        if self.brief_text_chars < 1 or not 0 < self.brief_deadline_seconds < float('inf'):
+            raise ValueError('invalid visual background budget')
+        if self.jev_field_mode not in {'auto', 'text', 'images', 'both'}:
+            raise ValueError('vision JEV field mode must be auto, text, images or both')
         if self.refresh_strategy not in {'auto', 'change'}:
             raise ValueError('vision refresh strategy must be auto or change')
         if self.detector not in {"change", "yolo"}:
             raise ValueError("vision detector must be change or yolo")
         for name in ("sample_seconds", "local_refresh_seconds", "archive_seconds", "cooldown_seconds", "refresh_seconds",
-                     "rolling_bytes", "memory_bytes", "retention_seconds", "overview_side", "main_image_bytes", "recall_photo_limit", "recent_scene_seconds", "max_image_bytes", "timeout_seconds", "max_calls_per_hour", "portrait_limit", "face_min_size", "face_identity_limit"):
+                     "rolling_bytes", "memory_bytes", "retention_seconds", "overview_side", "main_image_bytes", "recall_photo_limit", "recent_scene_seconds", "main_scene_seconds", "field_image_limit", "field_pending_limit", "field_text_chars", "max_image_bytes", "timeout_seconds", "max_calls_per_hour", "portrait_limit", "face_min_size", "face_identity_limit"):
             if getattr(self, name) <= 0:
                 raise ValueError(f"vision {name} must be positive")
         if not 0 < self.face_match_threshold < 1 or not 0 <= self.face_match_gap < 1 or not 0 < self.portrait_similarity_limit <= 1:
@@ -72,6 +90,11 @@ class VisionConfig:
         elif 'endpoint' in values and 'model' not in values and not cls(endpoint=values['endpoint']).local_mlx:
             values['model'] = 'deepseek-flash'
         return cls(**values)
+
+    @property
+    def field_capacity(self):
+        from .contact_sheet import SHEET_SIZE
+        return min(self.field_image_limit, 2 * SHEET_SIZE)
 
     @property
     def local_mlx(self):

@@ -856,7 +856,7 @@ def test_newest_capture_survives_late_upload_and_busy_model_worker(store):
         service.close()
 
 
-def test_optional_image_reaches_shared_jev_as_image_block(store):
+def test_legacy_image_setting_reaches_shared_jev_as_text(store):
     import json
     from jshi.core.inputpack import pack_input
     from jshi.core.envelope import InputEnvelope, InputPart, SpeakerEvidence
@@ -876,8 +876,8 @@ def test_optional_image_reaches_shared_jev_as_image_block(store):
         assert 'base64' not in model.request.input_text
         body=json.loads(_chat_payload('test',model.request))
         content=body['messages'][1]['content']
-        assert content[0]['type']=='text'
-        assert content[1]['image_url']['url'].startswith('data:image/jpeg;base64,')
+        assert isinstance(content, str) and s['description'] in content
+        assert all(part['kind'] != 'image' and 'image_url' not in part for part in model.request.input_parts)
         assert model.request.purpose=='voice_jev'
     finally: service.close()
 
@@ -937,7 +937,7 @@ def test_change_comparison_keeps_previous_separate_from_description(store):
     assert len(seen) == 1
     text = seen[0]['messages'][0]['content'][0]['text']
     assert '有人在桌旁' in text
-    assert '仅用于change_degree和change_reason，不得写入description' in text
+    assert '用于change_degree、change_reason和scene_account，不得写入description' in text
     assert '刚才在讨论门口' not in text
     assert result['change_degree'] == 'medium'
     assert '区分镜头移动、取景和遮挡变化与现场状态变化' in text
