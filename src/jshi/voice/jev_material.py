@@ -150,6 +150,8 @@ def build_snapshot(payload, batch, delivery, *, source_ids=None):
     environment = payload.get('environment') or envelope.get('environment')
     if isinstance(environment, dict) and 'image_available' in environment:
         availability['image_available'] = bool(environment['image_available'])
+    if envelope.get('handoff_image_available'):
+        availability['image_available'] = True
     snapshot = {'lines': lines, 'scene': payload.get('scene', ''), 'events': events,
                 'state': {**payload.get('playback', {}), 'names': payload['input'].get('names', ['匠石']),
                           'now': payload.get('now'), 'time_basis': payload['input'].get('time_basis', ''),

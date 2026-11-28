@@ -10,6 +10,8 @@ class WakeSignal:
     description: str
     snapshot: str = ""
     expires: float = 0.
+    first_snapshot: str = ""
+    scene_scope: tuple = ()
 
 class WakeQueue:
     def __init__(self, *, clock=monotonic, seconds=None):
@@ -35,13 +37,19 @@ class WakeQueue:
         self.next_allowed = self.last_review + min(30., self.seconds)
         self.pending.pop('timer', None)
 
-    def offer(self, source, key, description, *, fingerprint=None, snapshot="", ttl=0.):
+    def offer(self, source, key, description, *, fingerprint=None, snapshot="", ttl=0., scene_scope=()):
         # Evidence itself stays in shared scene; this is only a wakeup marker.
         if fingerprint is not None:
             if self.last_fingerprints.get(source) == fingerprint:
                 return
             self.last_fingerprints[source] = fingerprint
-        self.pending[source] = WakeSignal(source, key, description, snapshot, self.clock()+ttl if ttl else 0.)
+        first_snapshot = snapshot
+        if source == 'visual_contact' and scene_scope:
+            previous = self.pending_contact()
+            if previous and previous.scene_scope == scene_scope and previous.description == description:
+                first_snapshot = previous.first_snapshot
+        self.pending[source] = WakeSignal(source, key, description, snapshot, self.clock()+ttl if ttl else 0.,
+                                          first_snapshot, scene_scope)
         if source != 'timer':
             self.quiet_rounds = 0
             self.pending.pop("timer", None)
@@ -74,6 +82,16 @@ class WakeQueue:
         for signal in batch:
             self.pending.pop(signal.source, None)
         return batch
+
+    def pending_contact(self):
+        signal = self.pending.get('visual_contact')
+        return signal if signal and self.clock() < signal.expires else None
+
+    def cover_contact(self, signal):
+        if signal is not None and self.pending_contact() is signal:
+            del self.pending['visual_contact']
+            return True
+        return False
 
     def finish(self, batch, *, success, quiet=False):
         now = self.clock()

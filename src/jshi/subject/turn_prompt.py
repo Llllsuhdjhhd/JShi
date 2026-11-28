@@ -501,6 +501,13 @@ class TurnPromptMixin:
             parts = tuple(asdict_part for asdict_part in (
                 {"kind": p.kind, "reference": p.reference, "media_type": p.media_type}
                 for p in envelope.parts)) if envelope else ()
+            if envelope and envelope.visual_frames:
+                from jshi.vision.contact_sheet import sample_time
+                frames = dict(envelope.visual_frames)
+                parts = tuple({**p, 'handoff_at': frames[p['reference']],
+                               'label': ('本轮最新采样' if p['reference'] == envelope.visual_field_anchor else '本轮起始观察')
+                                        + ' · ' + sample_time(frames[p['reference']])}
+                              if p['kind'] == 'image' and p['reference'] in frames else p for p in parts)
             incoming = envelope.current_utterances if envelope else ()
             annotations = {row['input_id']: row for row in envelope.input_annotations} if envelope else {}
             items = tuple(make_input(u.input_id, u.speaker.object_id,
@@ -569,7 +576,8 @@ class TurnPromptMixin:
                     note += '\n观察视角：' + viewpoint
                 history_notes, pictures = scene_materials(
                     recent, observed_environment, text, profile.scene_view,
-                    profile.main_image == 'include' and self.vision.config.cognition_images)
+                    profile.main_image == 'include' and self.vision.config.cognition_images
+                    and not any('handoff_at' in p for p in current.input_parts))
                 if history_notes:
                     note += '\n' + '\n'.join(history_notes)
                     current = replace(current, input_parts=(*current.input_parts, *pictures))

@@ -455,6 +455,9 @@ class VoiceJEV:
                                  model_error=owner._unavailable_error + '；60秒冷却期间不重复请求')
         from .jev_prompts import LEGACY_ENTRY_INSTRUCTION as ENTRY_INSTRUCTION
         thin_batch, payload, packed, _source_ids = self._build_material(batch, context, delivery)
+        decision_refs = [r['evidence_ref'] for r in (*thin_batch, *payload['conversation'])]
+        if ((packed or {}).get('visual_field') or {}).get('待判断的视觉线索'):
+            decision_refs.append('V0')
         schema = {"type": "object", "properties": {
             "items": {"type": "array", "items": {"type": "object", "properties": {
                 "i": {"type": "integer", "enum": [row['n'] for row in batch]}, "person": {"type": "string", "enum": sorted({"unknown", *[
@@ -473,7 +476,7 @@ class VoiceJEV:
             "route": {"enum":["background", "wait", "main", "self_reply"] if delivery.get('short_chat', {}).get('allowed') is True else ["background", "wait", "main"]},
             "decision_reason": {"type":"string", "minLength":1, "maxLength":120},
             "decision_refs": {"type":"array", "uniqueItems":True, "minItems":1, "maxItems":6,
-                "items":{"type":"string", "enum":[r['evidence_ref'] for r in thin_batch] + [r['evidence_ref'] for r in payload['conversation']]}},
+                "items":{"type":"string", "enum":decision_refs}},
             "reply": {"type":"string", "maxLength":160 if delivery.get('short_chat', {}).get('allowed') is True else 0},
             "waiting_reply": {"type":"string", "maxLength":16}},
             "required": ["items", "level", "recall_memory", "main_image", "utterance_complete", "control", "route", "reply", "decision_reason", "decision_refs"], "additionalProperties": False}
@@ -524,7 +527,7 @@ class VoiceJEV:
                         model_raw=raw_text, main_prompt_hint=hint, routing_error='新路由缺少交往依据，维持当前任务')
                 if modern and isinstance(reason, str) and reason.strip():
                     route = data.get('route')
-                    allowed_refs = {r['evidence_ref'] for r in thin_batch} | {r['evidence_ref'] for r in payload['conversation']}
+                    allowed_refs = set(decision_refs)
                     refs = data.get('decision_refs', [])
                     if (control not in {'keep', 'stop', 'redirect'}
                             or route not in {'background', 'wait', 'main', 'self_reply'} or len(reason) > 120

@@ -249,3 +249,107 @@ def test_entry_retries_changed_visual_labels_once(process, tmp_path, monkeypatch
         finally:
             await c.close()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('covered', [False, True])
+def test_speech_selects_first_and_last_and_only_consumes_explicit_coverage(process, tmp_path, covered):
+    from types import SimpleNamespace
+    from jshi.core.envelope import SceneUtterance, SpeakerEvidence
+    from tests.test_jev_split_modes import Model, entry, preparation
+    from tests.test_vision import image
+
+    store = VisionStore(tmp_path/'vision', VisionConfig(cognition_images=True))
+    process.vision = SimpleNamespace(store=store, config=store.config)
+    store.set_capture('stone', 'run')
+    at = time()-4
+    refs = ['I1', 'V0'] if covered else ['I1']
+    model = Model([entry(control='keep', decision_refs=refs, preparation=preparation(main_image='include'),
+                         items=[{'i':1, 'person':'unknown', 'certainty':'unknown', 'why':'无声纹结论'}])])
+
+    async def run():
+        async def send(message): pass
+        c = VoiceConversation(process, 'stone', FakeCloud(), send, jev=VoiceJEV(model, mode='combined', fallback_models=[]))
+        try:
+            frames = []
+            for i, color in enumerate(('red', 'green', 'blue')):
+                frame = store.add_frame('stone', image(color), at+i, 'browser', capture_id='run')
+                frames.append(frame)
+                snap = store.publish('stone', frame, ('有人举起杯子','杯子正在放下','杯子已放下')[i], model='fixture')
+                if i < 2:
+                    c.wakeups.offer('visual_contact', str(i), '举杯', snapshot=snap['id'], ttl=12, scene_scope=('camera', 1))
+            speaker = SpeakerEvidence('anonymous')
+            u = SceneUtterance('匠石，你看这个杯子', speaker, 0, 1000, input_id='speech',
+                               recorded_start_at_ms=at*1000, recorded_end_at_ms=(at+2)*1000)
+            _, record, _ = await c._judge((u,), speaker, False)
+            assert record['judged'] and record['route'] == 'main', record
+            assert [p['reference'] for p in record['input_parts'] if p['kind']=='image'] == [frames[0], frames[2]]
+            assert record['visual_frames'] == ((frames[0], at), (frames[2], at+2))
+            assert bool(c.wakeups.pending_contact()) == (not covered)
+            request = model.requests[0]
+            assert '有人举起杯子' in request.input_text and 'V0' in request.system_extra
+            assert not request.input_parts and all(frame not in request.input_text for frame in frames)
+            if covered:
+                from jshi.core.envelope_sources import speech_envelope
+                c.enqueue_turn(speech_envelope(c.session_id, (u,), (u,), speaker, u.text, (record,)))
+                await asyncio.wait_for(c.turn_queue.join(), 3)
+                main = next(req for req in process.cognition.requests if req.purpose == 'subject_activity')
+                photos = [p for p in main.input_parts if p.get('image_url')]
+                assert len(photos) == 2
+                assert '本轮起始观察' in photos[0]['label'] and '本轮最新采样' in photos[1]['label']
+                import base64
+                assert [base64.b64decode(p['image_url'].split(',')[1]) for p in photos] == [
+                    store.image(frames[0], 'stone'), store.image(frames[2], 'stone')]
+        finally:
+            await c.close()
+    asyncio.run(run())
+
+
+def test_claimed_and_replaced_visual_wakes_cannot_be_retracted_by_late_voice_result():
+    wakes = WakeQueue()
+    wakes.offer('visual_contact', 'a', '举杯', snapshot='first', ttl=12)
+    claimed = wakes.claim()[0]
+    assert not wakes.cover_contact(claimed)
+    wakes.offer('visual_contact', 'b', '挥手', snapshot='second', ttl=12)
+    assert not wakes.cover_contact(claimed)
+    assert wakes.pending_contact().snapshot == 'second'
+
+
+def test_speech_frames_freeze_single_sample_and_do_not_cross_lenses(tmp_path):
+    from types import SimpleNamespace
+    from jshi.core.envelope import InputEnvelope, SpeakerEvidence
+    from jshi.core.inputpack import pack_input
+    from tests.test_vision import image
+
+    store = VisionStore(tmp_path, VisionConfig())
+    store.set_capture('stone', 'run')
+    vision = SimpleNamespace(store=store)
+    raw = InputEnvelope('run', 'voice', (), SpeakerEvidence('anonymous'))
+    at = time()-4
+    first = store.add_frame('stone', image('blue'), at, 'phone-user', capture_id='run')
+    trigger = store.publish('stone', first, '面向镜头', model='fixture')
+    frozen = pack_input(raw, vision, 'stone', contact_snapshots=(trigger['id'],))
+    assert frozen.visual_frames == ((first, at),)
+    second = store.add_frame('stone', image('red'), at+1, 'phone-environment', capture_id='run')
+    switched = pack_input(raw, vision, 'stone', contact_snapshots=(trigger['id'],))
+    assert switched.visual_frames == ((second, at+1),) and not switched.visual_snapshot_id
+    assert pack_input(frozen, vision, 'stone') == frozen
+
+
+def test_unfinished_visual_observation_keeps_first_and_last_without_inventing_a_description(tmp_path):
+    from types import SimpleNamespace
+    from jshi.core.envelope import InputEnvelope, SpeakerEvidence
+    from jshi.core.inputpack import pack_input, packet
+    from tests.test_vision import image
+
+    store = VisionStore(tmp_path, VisionConfig())
+    store.set_capture('stone', 'run')
+    vision = SimpleNamespace(store=store, config=store.config)
+    at = time()-4
+    frames = [store.add_frame('stone', image(color), at+i, 'camera', capture_id='run')
+              for i, color in enumerate(('red', 'green', 'blue'))]
+    store.set_observation_status(frames[0], 'observing')
+    envelope = pack_input(InputEnvelope('run', 'voice', (), SpeakerEvidence('speaker')), vision, 'stone')
+    assert envelope.visual_frames == ((frames[0], at), (frames[2], at+2))
+    material = packet(envelope, vision, 'stone')
+    assert 'environment' not in material and material['handoff_image_available']
+    assert len(material['visual_field']['本轮可供主认知核对的采样']) == 2

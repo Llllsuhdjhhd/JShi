@@ -27,6 +27,9 @@ def entry_questions(lines, schema):
                                  {'keep': '保持', 'stop': '停止表达', 'redirect': '转向', 'uncertain': '不明'})
     questions['work'] = choice('停止表达后是否还有独立操作，如取消下载；没有停止要求选none',
                                {'none': '无', 'required': '有操作', 'uncertain': '不明'})
+    if 'V0' in schema['properties']['decision_refs']['items']['enum']:
+        questions['visual_contact'] = choice('本批话语是否已一并处理V0的视觉线索？仅时间相近或依据不足时保留独立线索',
+                                             {'covered': '同一事件且本批已处理', 'separate': '独立或不确定'})
     if len(questions) > 16:
         raise ValueError('question_limit')
     return questions
@@ -68,10 +71,15 @@ def decode_entry(result, lines, questions, threshold):
     if effect == 'redirect' and route == 'background': raise ValueError('redirect_scope')
     interaction = 'direct' if 'direct' in relations else 'uncertain' if 'linked' in relations else 'none'
     complete = 'uncertain' if selected and pending else 'incomplete' if pending else 'complete'
+    refs = [r['evidence_ref'] for r in lines][:6]
+    visual = result.answers.get('visual_contact', {})
+    if ('visual_contact' in questions and visual.get('choice') == 'covered'
+            and (visual.get('confidence') or 0) >= threshold):
+        refs = [*refs[:5], 'V0']
     return dict(participation={'basis':'原生入口控制选择；实际证据见阶段记录',
                               'verdict':'withdraw' if effect == 'stop' else 'continue'},
                 items=items, interaction=interaction, utterance_complete=complete, control=effect, route=route,
-                process_refs=selected, pending_refs=pending, decision_refs=[r['evidence_ref'] for r in lines][:6],
+                process_refs=selected, pending_refs=pending, decision_refs=refs,
                 decision_reason='程序组合原生选择；原始答案与分数见阶段记录')
 
 

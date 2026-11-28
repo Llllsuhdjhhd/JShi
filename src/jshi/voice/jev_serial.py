@@ -295,6 +295,8 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
     snapshot = build_snapshot(payload, batch, delivery, source_ids=source_ids)
     main_support = support_for_main(snapshot)
     refs = {r['evidence_ref'] for r in thin}
+    if (snapshot.get('visual_field') or {}).get('待判断的视觉线索'):
+        refs.add('V0')
     refs.update(r.get('ref', r.get('evidence_ref')) for r in snapshot['events'])
     refs.update(r.get('ref') for r in snapshot['task_context'])
     refs.update(re.findall(r'(?<![A-Za-z0-9_])E\d+(?![A-Za-z0-9_])', snapshot['scene']))

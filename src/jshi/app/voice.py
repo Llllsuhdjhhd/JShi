@@ -2953,6 +2953,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 if envelope.jev_calls and not envelope.visual_snapshot_id:
                     call = envelope.jev_calls[-1]
                     envelope = replace(envelope, visual_snapshot_id=call.get('visual_snapshot_id', ''),
+                                       visual_field_anchor=call.get('visual_field_anchor', ''),
+                                       visual_frames=tuple(call.get('visual_frames', ())),
                                        visual_context_fixed='visual_snapshot_id' in call)
                     images = tuple(InputPart(**p) for p in call.get('input_parts', ()) if p['kind'] == 'image')
                     envelope = replace(envelope, parts=tuple(p for p in envelope.parts if p.kind != 'image') + images)

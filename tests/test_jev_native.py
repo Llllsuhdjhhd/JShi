@@ -94,3 +94,15 @@ def test_native_short_reply_only_generates_text_after_permissions():
         {'_decision_entry':bridge,'short_chat':{'allowed':True,'person_code':'P1'}})
     assert not value.model_error and value.route=='self_reply' and value.direct_reply=='你好。'
     assert [r.purpose for r in model.requests]==['voice_jev_reply']
+
+
+@pytest.mark.parametrize('choice, covered', [('covered', True), ('separate', False)])
+def test_native_decision_binds_coverage_to_the_offered_visual_cue(choice, covered):
+    from jshi.voice.jev_serial import entry_schema
+    from tests.test_decision_runtime import answers
+    lines = [{'i':1, 'p':'unknown', 'evidence_ref':'I1'}]
+    questions = entry_questions(lines, entry_schema(lines, {'I1', 'V0'}))
+    result = DecisionResult('success', answers(questions, dict(p1='unknown', c1='unknown', a1='direct',
+        e1='complete', effect='keep', work='none', visual_contact=choice)))
+    decoded = decode_entry(result, lines, questions, .6)
+    assert ('V0' in decoded['decision_refs']) == covered

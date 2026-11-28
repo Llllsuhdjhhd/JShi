@@ -1080,12 +1080,19 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         focus_frames = {}
         if self.vision:
             parts = list(current.input_parts)
-            if current.visual_snapshot and not any(p.get('kind') == 'image' and p.get('reference') == current.visual_snapshot['frame'] and p.get('role','current')=='current' for p in parts):
+            handoff = any('handoff_at' in p for p in parts)
+            if handoff:
+                from time import time
+                from jshi.vision.store import image_current
+                now = time()
+                parts = [p for p in parts if 'handoff_at' not in p or image_current({'captured': p['handoff_at']}, now)]
+            if not handoff and current.visual_snapshot and not any(p.get('kind') == 'image' and p.get('reference') == current.visual_snapshot['frame'] and p.get('role','current')=='current' for p in parts):
                 parts.insert(0, {'kind':'image', 'reference':current.visual_snapshot['frame']})
             parts, media_tokens, media_references = self._main_images.prepare(
                 parts, subject=current.subject_state.subject_id, context=media_context,
                 allowed=current.main_image == 'include' and self.vision.config.cognition_images,
                 store=self.vision.store, force=current.force_image_review, recalled_allowed=self.vision.config.cognition_images,
+                max_images=2 if handoff else None,
                 delivered_overviews=delivered_overviews, delivered_recent=delivered_recent)
             if (current.visual_snapshot and current.visual_snapshot['frame'] in media_references
                     and sum(part.get('role') == 'current' for part in parts) == 1):
@@ -1094,6 +1101,8 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                 focus_frames['细看前图 ' + prior['view_code']] = prior['reference']
                 if prior.get('focus_anchor'):
                     focus_frames['细看前帧焦点'] = prior['reference']
+            if handoff and sum(p.get('kind') == 'image' for p in parts) >= 2:
+                focus_frames.clear()
             if focus_frames:
                 from jshi.vision.main_media import focus_hint
                 parts = (*parts, focus_hint(focus_frames))

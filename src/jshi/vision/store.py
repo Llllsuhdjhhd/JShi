@@ -726,6 +726,46 @@ class VisionStore:
             sample = c.execute('select frame from sample_current where subject=?', (subject,)).fetchone()
             return self._snapshot_row(c, row) if row else None, sample['frame'] if sample else ''
 
+    def speech_observation(self, subject, triggers=(), speech_start=None):
+        """Freeze the trigger and latest available sample on one live camera stream."""
+        with self.db() as c:
+            c.execute('begin')
+            latest = c.execute("""select f.*,l.capture_id as live from sample_current u
+                join frames f on f.id=u.frame left join live_capture l on l.subject=u.subject
+                where u.subject=?""", (subject,)).fetchone()
+            row = None
+            if triggers and latest and latest['live'] and latest['capture_id'] == latest['live']:
+                row = c.execute("""select s.* from snapshots s join frames f on f.id=s.frame
+                    where s.subject=? and s.id in (select value from json_each(?))
+                    and s.frame=s.description_frame and f.field_stream=?
+                    and f.source!='photo' and s.captured between ? and ?
+                    order by s.captured,s.rowid limit 1""",
+                    (subject, json.dumps(triggers), latest['field_stream'], time()-12, latest['captured'])).fetchone()
+            if row is None:
+                row = c.execute("""select s.* from completed_current u join snapshots s on s.id=u.snapshot
+                    where u.subject=?""", (subject,)).fetchone()
+            observation = self._snapshot_row(c, row) if row else None
+            anchor = latest['id'] if latest else ''
+            frames = []
+            if (latest and latest['live'] and latest['capture_id'] == latest['live']
+                    and latest['source'] != 'photo' and image_current({'captured': latest['captured']}, time())):
+                if row and row['frame'] != anchor and image_current(observation, time()):
+                    first = c.execute('select field_stream from frames where subject=? and id=?',
+                                      (subject, row['frame'])).fetchone()
+                    if first and first['field_stream'] == latest['field_stream'] and row['captured'] <= latest['captured']:
+                        frames.append((row['frame'], row['captured']))
+                if row is None:
+                    # A camera can still be interpreting the first picture when ASR finishes.
+                    pending = list(self.observation_states())
+                    first = c.execute("""select id,captured from frames where subject=? and field_stream=?
+                        and sample_ready=1 and captured<=? and (captured>=? or id in (select value from json_each(?)))
+                        order by captured,rowid limit 1""",
+                        (subject, latest['field_stream'], latest['captured'], speech_start, json.dumps(pending))).fetchone()
+                    if first and first['id'] != anchor and image_current(dict(first), time()):
+                        frames.append((first['id'], first['captured']))
+                frames.append((anchor, latest['captured']))
+            return observation, anchor, tuple(frames)
+
     def latest_completed(self, subject):
         """Read the last interpreted photo and its own evidence in one read transaction."""
         with self.db() as c:

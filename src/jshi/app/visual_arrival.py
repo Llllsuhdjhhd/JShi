@@ -38,6 +38,7 @@ class VisualArrival:
         envelope = visual_envelope(environment, received_at_ms=time() * 1000)
         observation, = envelope.current_utterances
         cue = visual_cue(environment)
+        scope = None
         conversation = self.conversation()
         if not cue and conversation:
             pending = conversation.pending_visual_question
@@ -48,11 +49,16 @@ class VisualArrival:
                 conversation = self.conversation()
 
         if cue and session and session is self.captures.active and session.accepting:
+            if scope is None:
+                scope = await asyncio.to_thread(self.store._brief_scope, self.subject_id, environment['frame'])
+            if session is not self.captures.active or not session.accepting:
+                return
             ttl = 12 - max(0., time() - environment['captured'])
             if ttl > 0:
                 wakes = conversation.wakeups if conversation else self.text_wakes
                 wakes.offer('visual_contact', envelope.input_id, contact_context(cue),
-                            snapshot=environment['id'], ttl=ttl)
+                            snapshot=environment['id'], ttl=ttl,
+                            scene_scope=(scope['field_stream'], scope['start_seq']) if scope else ())
         if cue and conversation is not None:
             self.process.note_entry_background(self.subject_id, observation)
         elif conversation is not None:

@@ -40,6 +40,7 @@ class JudgeMaterial:
     visual: object = field(init=False)
     batch: list = field(init=False)
     started: float = field(init=False)
+    visual_contact: object = None
 
 
 @dataclass
@@ -254,7 +255,9 @@ class VoiceJudgmentMixin:
         judgment.read_labels = getattr(getattr(judgment.visual, 'store', None), 'annotation_revision', None)
         judgment.revision = await asyncio.to_thread(judgment.read_labels, self.subject_id) if judgment.read_labels else None
 
-        judgment.envelope = await asyncio.to_thread(pack_input, judgment.envelope, judgment.visual, self.subject_id)
+        contact = self.wakeups.pending_contact() if judgment.envelope.source == 'voice' else None
+        judgment.envelope = await asyncio.to_thread(pack_input, judgment.envelope, judgment.visual, self.subject_id,
+                                                     contact_snapshots=(contact.first_snapshot, contact.snapshot) if contact else ())
         judgment.candidates_by_sample = []
         if judgment.visual and getattr(getattr(judgment.visual,'config',None), 'face_enabled', False):
             samples = await asyncio.to_thread(judgment.visual.store.live_people_samples, self.subject_id,
@@ -274,6 +277,15 @@ class VoiceJudgmentMixin:
             return packet(judgment.envelope, judgment.visual, self.subject_id, label=labels.get)
         judgment.delivery['envelope'] = await asyncio.to_thread(prepare_packet)
         environment = judgment.delivery['envelope'].get('environment')
+        if (contact and environment and self.wakeups.pending_contact() is contact
+                and environment['id'] in (contact.first_snapshot, contact.snapshot)
+                and any(frame == environment['frame'] for frame, _ in judgment.envelope.visual_frames)):
+            from jshi.vision.contact_sheet import sample_time
+            judgment.visual_contact = contact
+            judgment.delivery['envelope']['visual_field']['待判断的视觉线索'] = {
+                '引用': 'V0', '观察': environment['description'][:200], '采样时间': sample_time(environment['captured']),
+                '线索': contact.description,
+                '引用条件': '仅当本批话语与这条线索是同一件事且本次已一并处理，在decision_refs加入V0。独立事件或拿不准时保留线索。'}
         if environment:
             for analysis in environment.get('analysis', ()):
                 for face in (analysis.get('result') or {}).get('faces', ()):
@@ -548,6 +560,12 @@ class VoiceJudgmentMixin:
         record['route'] = record.get('route') or result.route
         record['shared_scene_revision'] = list(judgment.shared_revision)
         record['visual_snapshot_id'] = judgment.envelope.visual_snapshot_id
+        record['visual_field_anchor'] = judgment.envelope.visual_field_anchor
+        record['visual_frames'] = judgment.envelope.visual_frames
+        if (judgment.visual_contact and 'V0' in result.decision_refs and result.judged
+                and not (result.model_error or result.routing_error or attempt.timed_out or attempt.stale_causes)
+                and record['route'] in {'main', 'self_reply'}):
+            record['visual_contact_covered'] = self.wakeups.cover_contact(judgment.visual_contact)
         record['input_parts'] = [asdict(p) for p in judgment.envelope.parts]
         self.record('voice_jev_diagnostics', {**record, 'model_raw': result.model_raw,
             'model_error': result.model_error})

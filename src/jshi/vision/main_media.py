@@ -11,7 +11,8 @@ class MainImageGate:
         self.lock = RLock()
         self.last_recalled = {}
 
-    def prepare(self, parts, *, subject, context, allowed, store, force=False, recalled_allowed=False, delivered_overviews=None, delivered_recent=None):
+    def prepare(self, parts, *, subject, context, allowed, store, force=False, recalled_allowed=False,
+                delivered_overviews=None, delivered_recent=None, max_images=None):
         selected, tokens, references = [], [], []
         local = {}
         used_bytes = 0
@@ -50,6 +51,9 @@ class MainImageGate:
                 duplicate = local.get(token)
                 if duplicate is None:
                     if role=='current' and token in seen and not (force or with_memory):
+                        continue
+                    if max_images is not None and len(local) >= max_images:
+                        omitted.append(label + '：本轮图片已达上限')
                         continue
                     if used_bytes + len(data) > store.config.main_image_bytes:
                         omitted.append(label + '：图片预算已满')

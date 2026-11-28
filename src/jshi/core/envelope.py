@@ -80,6 +80,7 @@ class InputEnvelope:
     screen_avatar: bool = False  # This conversation has a visible, loaded face.
 
     visual_field_anchor: str = ""  # Latest sampled frame when this input's visual context was frozen.
+    visual_frames: tuple[tuple[str, float], ...] = ()  # Frozen speech handoff, in capture order.
 
     def __post_init__(self) -> None:
         if not self.speaker.object_id and self.speaker.status == "unknown":

@@ -130,4 +130,4 @@ def test_followup_keeps_scope_and_original_capture_deadline(monkeypatch, age, sa
     assert conversation.enqueue_turn.called != background
     assert conversation.wakeups.offer.called == wake
     if wake:
-        assert conversation.wakeups.offer.call_args.kwargs == {'snapshot':'obs', 'ttl':12-age}
+        assert conversation.wakeups.offer.call_args.kwargs == {'snapshot':'obs', 'ttl':12-age, 'scene_scope':('a', 1)}
