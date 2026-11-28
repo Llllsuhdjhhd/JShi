@@ -118,4 +118,3 @@ class VoiceSceneResponseMixin:
                 return True, plan
             break
         return False, None
-

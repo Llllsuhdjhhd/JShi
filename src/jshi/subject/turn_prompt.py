@@ -592,4 +592,3 @@ class TurnPromptMixin:
             current = replace(current, visual_snapshot=observed_environment if valid_image else None,
                               transport_context=(current.transport_context + '\n' + note).strip())
         return current
-
