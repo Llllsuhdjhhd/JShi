@@ -9,6 +9,8 @@ from pathlib import Path
 from statistics import median
 
 _DEFAULT = tomllib.loads(Path(__file__).with_name('deployment.toml').read_text(encoding='utf-8'))
+_AUDIO_SPECS = ('microphones', 'sound_direction', 'noise_reduction')
+_CAMERA_SPECS = ('camera_mount', 'field_of_view')
 SCREEN_ACTIONS = ('屏幕微笑', '屏幕点头', '屏幕注视', '屏幕平静', '屏幕摇头', '屏幕疑惑', '屏幕关切')
 SCREEN_AVATAR_RULE = ('当前网页可显示匠石的面部动作。结合现场和自己的态度，需要时在动作项原样选一个：'
                       + '、'.join(SCREEN_ACTIONS) + '。嘴型随实际播报。')
@@ -26,6 +28,13 @@ def deployment(data_dir=None):
         for key, value in overrides.items():
             if key not in values or type(value) is not type(values[key]) or isinstance(value, str) and not value.strip():
                 raise ValueError(f'无效的载体配置项：{key}')
+        for source, specs in overrides.get('sources', {}).items():
+            kind, separator, device = source.partition(':')
+            fields = _AUDIO_SPECS if kind == 'mic' else _AUDIO_SPECS + _CAMERA_SPECS
+            if (not kind or separator and not device or kind == 'mic' and not device
+                    or not isinstance(specs, dict) or any(
+                        k not in fields or not isinstance(v, str) or not v.strip() for k, v in specs.items())):
+                raise ValueError(f'无效的采集来源配置：{source}')
         values.update(overrides)
     return values
 
@@ -103,10 +112,29 @@ def _host_deployment(process):
     return deployment(root.parent if root else None)
 
 
+def _input_capabilities(process, settings):
+    captures = getattr(process, 'capture_sources', None)
+    session = getattr(captures, 'active', None)
+    live = session is not None and session.accepting
+    source = session.source if live else None
+    kind = source.kind if source else 'desktop'
+    base = settings if kind == 'desktop' else _DEFAULT
+    specs = {key: base[key] for key in (*_AUDIO_SPECS, *_CAMERA_SPECS)}
+    profiles = settings['sources']
+    specs.update(profiles.get(kind, {}))
+    if source:
+        specs.update(profiles.get(f'{kind}:{source.device_id}', {}))
+        if session.microphone_id:
+            specs.update(profiles.get(f'mic:{session.microphone_id}', {}))
+    label = {'desktop': '本机', 'phone': '配对手机'}.get(kind, kind)
+    return {'source': kind if live else None, 'label': label, **specs}
+
+
 def web_capabilities(process):
-    """Public deployment details used by the voice page before a device connects."""
+    """Configured interfaces and input specifications for the selected capture route."""
     settings = _host_deployment(process)
-    return {'speaker': settings['speaker'], 'screen_actions': SCREEN_ACTIONS if settings['screen_avatar'] else ()}
+    return {'speaker': settings['speaker'], 'screen_actions': SCREEN_ACTIONS if settings['screen_avatar'] else (),
+            'input': _input_capabilities(process, settings)}
 
 
 def available_screen_actions(process, visible):
@@ -126,12 +154,14 @@ def profile(process=None):
     routes = getattr(process, 'voice_interfaces', {})
     vision = getattr(getattr(process, 'vision', None), 'config', None)
     face = bool(getattr(vision, 'face_enabled', False))
-    hearing = f"{d['microphones']}，{d['sound_direction']}"
+    inputs = _input_capabilities(process, d)
+    label = inputs['label'] + '采集路径' if inputs['source'] else '本机登记（无活动采集连接）'
+    hearing = f"{label}，{inputs['microphones']}，{inputs['sound_direction']}，{inputs['noise_reduction']}"
     if voice:
         hearing += f"，配置转写后端 {routes.get('asr', voice.asr_backend)}，{'按声纹比对' if voice.identity_mode == 'voiceprint' else '配置按说话人分段，分段本身不确认身份'}"
     else:
         hearing += '，本宿主未提供语音设置'
-    sight = f"{d['camera_mount']}，{d['field_of_view']}"
+    sight = f"{label}，{inputs['camera_mount']}，{inputs['field_of_view']}"
     if vision:
         sight += f"，视觉配置{'开启' if vision.enabled else '关闭'}，配置采样间隔 {vision.sample_seconds:g} 秒，识脸配置{'开启' if face else '关闭'}"
     else:
@@ -221,7 +251,7 @@ def describe(request):
                 "设备能力只说明可行范围，已经发生的事以本次提供的观察和交付记录为据。")
     if request.purpose.startswith('voice_jev'):
         return f"载体为{d['载体']}，{d['镜头关系']}。听与看：{d['听']}；{d['看']}。本次：{evidence(request)}；{d['表达']}。"
-    return (f"载体为{d['载体']}，{d['表达']}。视觉配置：{d['看']}。{d['镜头关系']}。所在：{d['所在']}。"
+    return (f"载体为{d['载体']}，{d['表达']}。听与看：{d['听']}；{d['看']}。{d['镜头关系']}。所在：{d['所在']}。"
             f"记忆与工具：{d['记忆与工具']}。片场中以往的设备自述只作历史发言，本轮以部署与取材记录为准。"
             f"\n本轮取材：{evidence(request)}。"
             + ('\n'+SCREEN_AVATAR_RULE if d['屏幕形象'] and request.screen_avatar else '\n本轮没有可用的屏幕形象动作。'))

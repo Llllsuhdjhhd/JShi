@@ -73,8 +73,10 @@ async function main(){
   // Ending before the microphone prompt completes must discard its late result.
   await call('end()');releaseMic({getTracks:()=>[{stop:()=>stops++}]});
   assert.equal(await first,false);assert.equal(stops,1);assert.equal(sockets.length,0);
-  const next=call('startVoice()');await flush();releaseMic({getTracks:()=>[{stop:()=>stops++}]});await flush();
+  const next=call('startVoice()');await flush();releaseMic({getTracks:()=>[{stop:()=>stops++}],
+    getAudioTracks:()=>[{getSettings:()=>({deviceId:'actual-mic'})}]});await flush();
   assert.equal(sockets.length,1);
+  assert.equal(new URL(sockets[0].url).searchParams.get('mic'),'actual-mic');
   // A second start during the socket handshake reuses the pending connection.
   assert.equal(call('startVoice()'),next);
   sockets[0].onmessage({data:JSON.stringify({type:'ready'})});assert.equal(await next,true);

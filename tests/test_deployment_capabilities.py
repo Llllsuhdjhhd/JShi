@@ -136,7 +136,9 @@ def test_public_interface_and_scene_review_respect_disabled_screen(tmp_path):
 
     (tmp_path / 'deployment.toml').write_text('screen_avatar=false\nspeaker="连接展厅音箱"\n')
     process = SimpleNamespace(repository=SimpleNamespace(path=tmp_path / 's.db'))
-    assert web_capabilities(process) == {'speaker': '连接展厅音箱', 'screen_actions': ()}
+    public = web_capabilities(process)
+    assert public['speaker'] == '连接展厅音箱' and public['screen_actions'] == ()
+    assert public['input']['source'] is None
     plan = (ResponseItem('embodied', '屏幕点头'), ResponseItem('embodied', '记录地点'))
     assert presentation_actions(process, True, plan) == ['记录地点']
     seen = []
@@ -148,3 +150,33 @@ def test_public_interface_and_scene_review_respect_disabled_screen(tmp_path):
     gate.capability_process = process
     assert gate.visual_response('stone', {'可用屏幕动作': ['屏幕点头']}) is None
     assert seen[0]['可用屏幕动作'] == []
+
+
+def test_input_route_specs_follow_session_and_freeze_with_request(tmp_path):
+    from jshi.app.capture import CaptureSource, CaptureSources, DESKTOP
+    from jshi.capabilities import web_capabilities
+
+    (tmp_path / 'deployment.toml').write_text(
+        'camera_mount="固定桌面摄像头"\n[sources."mic:wireless"]\nmicrophones="无线领夹麦"\n'
+        '[sources.phone]\ncamera_mount="手机镜头"\n[sources."phone:paired"]\nfield_of_view="实测广角"\n')
+    captures = CaptureSources()
+    process = SimpleNamespace(repository=SimpleNamespace(path=tmp_path / 's.db'), capture_sources=captures)
+    desktop = captures.acquire(DESKTOP, 'first')
+    desktop.microphone_id = 'wireless'
+    assert web_capabilities(process)['input']['source'] is None
+    desktop.accepting = True
+    first = bind(request('voice_jev'), process)
+    assert '无线领夹麦' in describe(first) and '固定桌面摄像头' in describe(first)
+    captures.release(desktop)
+    phone = captures.acquire(CaptureSource('phone', 'paired'), 'second')
+    phone.accepting = True
+    captures.release(desktop)
+    current = web_capabilities(process)['input']
+    assert current['source'] == 'phone' and current['field_of_view'] == '实测广角'
+    assert current['microphones'] == '数量及远近场未登记'
+    second = describe(bind(request('voice_jev'), process))
+    assert '配对手机' in second and '手机镜头' in second and '请求未附画面像素' in second
+    assert '无线领夹麦' not in second and '固定桌面摄像头' not in second
+    assert '配对手机' not in describe(first)
+    captures.release(phone)
+    assert web_capabilities(process)['input']['source'] is None

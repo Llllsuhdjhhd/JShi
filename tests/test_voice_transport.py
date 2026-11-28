@@ -31,7 +31,8 @@ def test_qwen_backend_status_and_websocket_use_segment_pipeline(process, monkeyp
         async with TestClient(TestServer(create_app(process, 'stone', config,
                 local=Qwen(), local_tts=FakeCloud()))) as client:
             status = await (await client.get('/status')).json()
-            assert status['capabilities'] == {'screen_actions': [], 'speaker': '展厅音箱'}
+            assert status['capabilities']['screen_actions'] == [] and status['capabilities']['speaker'] == '展厅音箱'
+            assert status['capabilities']['input']['source'] is None
             assert status['tts_backend'] == 'local' and status['tts'] == '本地固定音色'
             from jshi.capabilities import profile
             assert '配置转写后端 qwen' in profile(process)['听']
@@ -39,9 +40,11 @@ def test_qwen_backend_status_and_websocket_use_segment_pipeline(process, monkeyp
             assert not status['local_available'] and not status['online_available']
             assert set(status['asr_backends']) == {'local', 'qwen', 'online', 'deepgram', 'bailian', 'mlx'}
             origin = {'Origin': str(client.make_url('/')).rstrip('/')}
-            async with client.ws_connect('/voice', headers=origin) as ws:
+            async with client.ws_connect('/voice?mic=studio', headers=origin) as ws:
                 ready = await ws.receive_json()
                 assert ready['type'] == 'ready' and 'Qwen3-ASR' in ready['asr']
+                assert process.capture_sources.active.microphone_id == 'studio'
+                assert (await (await client.get('/status')).json())['capabilities']['input']['source'] == 'desktop'
                 await ws.send_bytes(b'\0\0' * 1600)
                 while True:
                     event = await asyncio.wait_for(ws.receive_json(), 4)

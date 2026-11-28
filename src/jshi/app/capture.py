@@ -19,6 +19,7 @@ class CaptureSession:
     token: str = field(default_factory=lambda: token_urlsafe(24), repr=False)
     controller_token: str = field(default_factory=lambda: token_urlsafe(24), repr=False)
     accepting: bool = False
+    microphone_id: str = ''
 
 
 class CaptureSources:

@@ -1593,7 +1593,13 @@ async function connectVoice(token) {
       const mute=captureContext.createGain(); mute.gain.value=0; capture.connect(mute).connect(captureContext.destination);
     }
     let resumeSession='';try{resumeSession=sessionStorage.getItem('jshi.voice.session')||'';}catch{}
-    ws=new WebSocket('ws://'+location.host+'/voice?asr='+encodeURIComponent(asr)+'&tts='+encodeURIComponent(tts||'')+'&speaker_model='+encodeURIComponent($('speaker-model').value)+'&session='+encodeURIComponent(resumeSession)+(peripheral?'&source='+encodeURIComponent(peripheral):'')); ws.binaryType='arraybuffer';
+    const sourceParams=new URLSearchParams();
+    if(peripheral)sourceParams.set('source',peripheral);
+    else {
+      const microphoneId=mic?.getAudioTracks?.()[0]?.getSettings?.().deviceId;
+      if(microphoneId)sourceParams.set('mic',microphoneId);
+    }
+    ws=new WebSocket('ws://'+location.host+'/voice?asr='+encodeURIComponent(asr)+'&tts='+encodeURIComponent(tts||'')+'&speaker_model='+encodeURIComponent($('speaker-model').value)+'&session='+encodeURIComponent(resumeSession)+'&'+sourceParams); ws.binaryType='arraybuffer';
     const activeWs=ws;
     let completeHandshake, handshakeError='';
     const handshake=new Promise(resolve=>{completeHandshake=resolve;});

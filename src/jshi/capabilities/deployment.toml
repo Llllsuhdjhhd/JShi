@@ -2,6 +2,7 @@
 carrier = "电脑"
 microphones = "数量及远近场未登记"
 sound_direction = "定位能力未登记"
+noise_reduction = "降噪能力未登记"
 camera_mount = "固定或可动未登记"
 field_of_view = "视野未登记"
 camera_relation = "绑定镜头是匠石观察现场的视角，朝向镜头是方向线索，受话对象仍需现场依据"
@@ -13,3 +14,13 @@ memory_limits = "按当前人物、范围和档位检索，可能遗漏"
 tool_limits = "工具须经实际执行和结果核对"
 location = "放置地点未登记"
 audience = "通常面对的人未登记"
+
+# 顶层感官规格用于本机。手机单独登记，可按 /status 的 phones 标识细分。
+# [sources.phone]
+# microphones = "手机外接领夹麦，近场"
+# [sources."phone:设备标识"]
+# field_of_view = "实测视野"
+# [sources."mic:浏览器音轨的deviceId"]
+# microphones = "桌面无线麦"
+# noise_reduction = "接收器支持手动降噪"
+[sources]

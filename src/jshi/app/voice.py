@@ -3479,6 +3479,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
     app = web.Application(client_max_size=max(8 * 1024 * 1024, visual.config.max_image_bytes if visual else 0))
     from .capture import CaptureSources, DESKTOP
     captures = CaptureSources()
+    process.capture_sources = captures
     devices = {}
     if visual:
         async def reset_live_capture(app):
@@ -4322,6 +4323,8 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         capture_source = PcmCapture()
         audio = SessionAudio(archive=recent_audio)
         capture = captures.acquire(source, audio.capture_id)
+        if source == DESKTOP:
+            capture.microphone_id = request.query.get('mic', '')[:256]
         start_visual = None
         try:
             await ws.prepare(request)
