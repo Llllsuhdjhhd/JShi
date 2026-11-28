@@ -53,7 +53,10 @@ from jshi.voice.contracts import Transcript
 from jshi.voice.volc import VolcVoice
 
 
-class VoiceConversation:
+from .voice_judge import VoiceJudgmentMixin
+
+
+class VoiceConversation(VoiceJudgmentMixin):
     def __init__(self, process, subject_id: str, cloud, send, *, jev=None, timeout_s=3.0, local_speakers=None, input_pause_s=VOICE_INPUT_PAUSE_MS / 1000, sample_source=None, candidate_timeout_s=1.2, session_id=None, input_max_batch_s=12.0, input_batch_chars=20, scene_idle_s=15.0, scene_batch_inputs=6, scene_batch_chars=800, scene_max_wait_s=30.0, environment_idle_s=VISUAL_TURN_IDLE_SECONDS, personal_speakers=None, audio_preparer=None, utterance_material=False) -> None:
         self.process, self.subject_id, self.cloud, self.send = process, subject_id, cloud, send
         self.utterance_material = utterance_material
@@ -778,20 +781,8 @@ class VoiceConversation:
                 if input_epoch != self.epoch and record.get("applied_epoch") != self.epoch:
                     return
                 current = tuple(self._apply_attribution((utterance,), items))
-                control = record.get('control')
-                if not control and decision.action == 'stop':
-                    control = 'stop'  # Semantic result from a legacy compatible model.
-                if control in {'stop', 'redirect'} and not record.get('control_applied'):
-                    await self.stop('semantic_' + control)
-                self._capture_jev_inputs(current, items)
-                await self._publish_attribution(current, items, record)
-                self._update_jev_continuation(current, record)
-                if control == 'redirect' and record.get('route') == 'wait':
-                    return
-                if (control == 'stop' and not record.get('silent_operation')) or (control == 'keep' and record.get('route') not in {'main', 'self_reply'}):
-                    return
-                if not record.get('judged') and not record.get('fallback_to_main'):
-                    self._preserve_background(current)
+                proceed, _ = await self._settle_judgment(current, decision, record, items, origin='typed')
+                if not proceed:
                     return
                 envelope = replace(envelope, current_utterances=current, deferred_interrupt=False, jev_calls=(record,))
             self.enqueue_turn(envelope)
@@ -3360,25 +3351,13 @@ class VoiceConversation:
                     jev_calls = (record,)
                 # Publish only after entry judgment/rule completion. Background
                 # snapshots must never race ahead of this batch's first JEV.
-                control = jev_calls[-1].get('control') if jev_calls else ''
                 await asyncio.to_thread(self.process.tool_service.observe_utterances, self.subject_id, current)
-                if control in {'stop', 'redirect'} and not record.get('control_applied'):
-                    await self.stop('semantic_' + control)
-                    input_epoch = self.epoch
-                    active = busy = False
-                self._capture_jev_inputs(current, items, entry_status='rule' if explicit_stop else None,
-                                         interaction=record.get('interaction'))
-                if jev_calls:
-                    self._update_jev_continuation(current, jev_calls[-1])
-                    if control == 'redirect' and record.get('route') == 'wait':
-                        continue
-                if control == 'stop' and not record.get('silent_operation'):
-                    self.jev_pending_inputs.clear()
+                record = jev_calls[-1] if jev_calls else {}
+                proceed, stopped = await self._settle_judgment(current, decision, record, items,
+                                                              origin='speech', explicit_stop=explicit_stop)
+                if not proceed:
                     continue
-                if control == 'keep' and record.get('route') not in {'main', 'self_reply'}:
-                    self._preserve_background(current)
-                    continue
-                if record.get('control_applied'):
+                if stopped or record.get('control_applied'):
                     input_epoch = self.epoch
                     active = busy = False
                 self.pending_voice = False
@@ -3501,17 +3480,10 @@ class VoiceConversation:
                     await self.emit('jev', **asdict(decision))
                     self.last_jev = asdict(decision)
                     self.record('voice_jev', {'input': self.render_input(current, items), **asdict(decision)})
-                    if record.get('control') in {'stop', 'redirect'} and not record.get('control_applied'):
-                        await self.stop('semantic_' + record['control'])
+                    proceed, stopped = await self._settle_judgment(current, decision, record, items, origin='deferred')
+                    if stopped:
                         epoch = self.epoch
-                    self._capture_jev_inputs(current, items)
-                    self._update_jev_continuation(current, record)
-                    if record.get('control') == 'redirect' and record.get('route') == 'wait':
-                        continue
-                    if record.get('control') == 'stop' and not record.get('silent_operation'):
-                        continue
-                    if record.get('control') == 'keep' and record.get('route') not in {'main', 'self_reply'}:
-                        self._preserve_background(current)
+                    if not proceed:
                         continue
                     if decision.action in {'ignore', 'resume', 'stop'}:
                         self.unreported_jev.extend(envelope.jev_calls)
