@@ -41,6 +41,17 @@ class SceneUtterance:
 
 @dataclass(frozen=True)
 class InputEnvelope:
+    """一次输入在各环节之间交接的材料。
+
+    来源与证据包括 session_id、source、input_id、speaker、parts、start_ms、
+    end_ms、final、overlap、utterances、current_utterances、visual_snapshot_id、
+    visual_field_anchor、visual_context_fixed、tool_event_ids 和 screen_avatar。
+    入口判断留下 jev_calls、input_annotations、interaction_scene、
+    deferred_interrupt、review_context 和 review_candidates。
+    交付条件由 voice_delivery 和 delivery_context 描述。主体取材时读取
+    cognition_mode 与 wake_context，entry_timing 供程序核对耗时。
+    context_note() 保留为兼容方法，现有生产入口自行组装请求。
+    """
     session_id: str
     source: str
     parts: tuple[InputPart, ...]
