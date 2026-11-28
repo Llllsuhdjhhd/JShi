@@ -668,7 +668,8 @@ class SubjectProcess:
     def experience_tool_results(self, subject_id: str, object_id: str, task_ids: Sequence[str],
                                 *, envelope: InputEnvelope | None = None, delivery_context: str = '', **kwargs):
         """Internal trigger: the recipient is not a newly observed speaker."""
-        from jshi.core.envelope import InputPart, SpeakerEvidence
+        from jshi.core.envelope import SpeakerEvidence
+        from jshi.core.envelope_sources import DEFAULT_TOOL_NOTE, tool_envelope
         profile = self.profiles.get(object_id)
         if profile is None:
             raise ValueError('tool recipient no longer exists')
@@ -684,10 +685,9 @@ class SubjectProcess:
         if len(task_ids) > HOT_STATE_CAP:
             raise ValueError('too many tool event results')
         if envelope is None:
-            envelope = InputEnvelope(session_id='tool-events', source='tool_event',
-                parts=(InputPart('text', text='工具事项有新的状态或结果。依据本轮工具材料决定交代结果、必要询问或暂缓；不是用户重新提出请求。'),),
-                speaker=SpeakerEvidence('tool-recipient', object_id, profile.label, 'recognized', 'tool_recipient'),
-                delivery_context=delivery_context)
+            recipient = SpeakerEvidence('tool-recipient', object_id, profile.label, 'recognized', 'tool_recipient')
+            envelope = tool_envelope('tool-events', recipient, note=DEFAULT_TOOL_NOTE,
+                                     delivery_context=delivery_context)
         if envelope.source != 'tool_event' or envelope.speaker.object_id != object_id:
             raise ValueError('invalid internal tool envelope')
         self.tool_service.work_index.attempt_notices(task_ids)

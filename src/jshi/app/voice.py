@@ -15,6 +15,7 @@ from pathlib import Path
 from uuid import uuid4
 from collections import deque
 
+from jshi.core import envelope_sources
 from jshi.core.envelope import InputEnvelope, InputPart, SceneUtterance, SpeakerEvidence
 from jshi.core.params import VOICE_INPUT_PAUSE_MS, VISUAL_TURN_IDLE_SECONDS
 from jshi.core.inputpack import pack_input, packet
@@ -767,10 +768,8 @@ class VoiceConversation:
                 self.entry_scheduler.notify((utterance,))
                 self.judge_ready.set()
                 return
-            envelope = InputEnvelope(session_id=self.session_id, source='web_text',
-                parts=(InputPart('text', text),), speaker=evidence, input_id=iid,
-                start_ms=start, end_ms=start,
-                utterances=tuple(self.scene), current_utterances=(utterance,), deferred_interrupt=True)
+            envelope = envelope_sources.typed_envelope(self.session_id, text, evidence,
+                                                       utterance=utterance, scene=self.scene)
             if self.active_turn is not None or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}:
                 input_epoch = self.epoch
                 decision, record, items = await self._judge((utterance,), evidence, False, envelope)
@@ -2005,11 +2004,10 @@ class VoiceConversation:
                         break
                     if ids:
                         mode = tool_mode(self.conversation_active(person.object_id))
-                        envelope = InputEnvelope(session_id=self.session_id, source='tool_event',
-                            parts=(InputPart('text', '工具事项有新的结果，不是人物新发言。'),),
-                            speaker=replace(person, method='tool_recipient'), tool_event_ids=tuple(ids),
+                        envelope = envelope_sources.tool_envelope(
+                            self.session_id, replace(person, method='tool_recipient'), ids,
                             voice_delivery=True, delivery_context=self.dialogue.note(self.subject_id),
-                            cognition_mode=mode, wake_context='沿当前交谈交代结果。' if mode == 'conversation' else
+                            mode=mode, wake_context='沿当前交谈交代结果。' if mode == 'conversation' else
                             '内部事项变化；上次交谈对象不证明当前在场，结合现场决定告知或暂缓。')
                         break
             if poll_invalid:
@@ -2025,11 +2023,9 @@ class VoiceConversation:
                 if not batch:
                     continue
                 contact = next((x for x in batch if x.source == 'visual_contact'), None)
-                envelope = InputEnvelope(session_id=self.session_id, source='initiative',
-                    visual_snapshot_id=contact.snapshot if contact else '', visual_context_fixed=bool(contact),
-                    parts=(), voice_delivery=True, delivery_context=self.dialogue.note(self.subject_id),
-                    speaker=SpeakerEvidence('initiative', object_id='scene:'+self.subject_id,
-                        label='现场', status='unknown', method='voice_scene'), cognition_mode='initiative',
+                envelope = envelope_sources.initiative_envelope(
+                    self.session_id, self.subject_id, contact=contact, voice_delivery=True,
+                    delivery_context=self.dialogue.note(self.subject_id),
                     wake_context=('交谈间隙收到新的现场事件，结合当前交谈判断是否值得接话；没有人提出新请求。\n'
                                   if self.conversation_active() else '') + '\n'.join(x.description for x in batch))
             self.wake_batches[envelope.input_id] = (batch, ids, envelope.speaker.object_id)
@@ -2609,11 +2605,8 @@ class VoiceConversation:
         if delivery['short_chat']['allowed']:
             delivery['short_chat']['person_code'] = self.assign_code(speaker.object_id, speaker.label)
         if envelope is None:
-            source = 'web_text' if utterances and all(u.speaker.method == 'user_selected' for u in utterances) else 'voice'
-            parts = (InputPart('text', self.batch_text(utterances)),)
-            if source == 'voice' and utterances:
-                parts += (InputPart('audio', reference=f'session:{self.session_id}:{utterances[0].start_ms}-{utterances[-1].end_ms}', media_type='audio/pcm'),)
-            envelope = InputEnvelope(self.session_id, source, parts, speaker, current_utterances=tuple(utterances))
+            envelope = envelope_sources.judging_envelope(
+                self.session_id, utterances, speaker, self.batch_text(utterances))
         visual = getattr(self.process, 'vision', None)
         input_prepare_started = monotonic()
         read_labels = getattr(getattr(visual, 'store', None), 'annotation_revision', None)
@@ -3416,18 +3409,8 @@ class VoiceConversation:
                     if self.process.profiles.get(self.scene_id) is None:
                         self.process.profiles.create(ObjectProfile(self.scene_id, "语音现场", status="provisional", source="voice_scene"))
                     evidence = SpeakerEvidence("scene", self.scene_id, "语音现场", "unknown", "voice_scene")
-                text_only = all(u.speaker.method == 'user_selected' for u in current)
-                parts = (InputPart('text', text),)
-                if not text_only:
-                    parts += (InputPart('audio', reference=f'session:{self.session_id}:{current[0].start_ms}-{max(u.end_ms for u in current)}', media_type='audio/pcm'),)
-                envelope = InputEnvelope(
-                    session_id=self.session_id, source="web_text" if text_only else "microphone",
-                    parts=parts, voice_delivery=text_only,
-                    speaker=evidence, start_ms=min(u.start_ms for u in current), end_ms=max(u.end_ms for u in current),
-                    overlap=any(u.overlap for u in current), delivery_context="",
-                    utterances=tuple(self.scene), current_utterances=tuple(current), deferred_interrupt=False,
-                    jev_calls=jev_calls,
-                )
+                envelope = envelope_sources.speech_envelope(
+                    self.session_id, current, self.scene, evidence, text, jev_calls)
                 ready_at = monotonic()
                 for u in current:
                     if u.input_id in self.input_records:
@@ -4534,15 +4517,8 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             live = await asyncio.to_thread(visual.store.frame_is_live, subject_id, environment['frame'], session.capture_id)
             if not live or captures.active is not session or not session.accepting:
                 return
-        envelope = InputEnvelope(session_id='visual-environment', source='visual_environment',
-            parts=(InputPart('text', '【环境观察变化或观察结果，不是人物发言】\n' + environment['description']),
-                   InputPart('image', reference=environment['frame'], media_type='image/jpeg')),
-            speaker=SpeakerEvidence('environment', label='环境观察', status='unknown', method='visual_scene'),
-            visual_snapshot_id=environment['id'], deferred_interrupt=True)
-        observation = SceneUtterance(envelope.text, envelope.speaker, 0, 0, input_id=envelope.input_id,
-                                      received_at_ms=time()*1000, recorded_start_at_ms=environment['captured']*1000,
-                                      recorded_end_at_ms=environment['captured']*1000, identity_note='视觉观察，不是人物发言')
-        envelope = replace(envelope, current_utterances=(observation,))
+        envelope = envelope_sources.visual_envelope(environment, received_at_ms=time()*1000)
+        observation, = envelope.current_utterances
         cue = (environment.get('field') or {}).get('initiative')
         if not cue and environment.get('field') and environment.get('reason') == 'initial':
             cue = '首次观察当前现场'
@@ -5045,18 +5021,21 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             text_wakes.finish(batch, success=True, quiet=True)
             return web.json_response({'reply': ''})
         mode = tool_mode(active) if ids else 'initiative'
-        envelope = InputEnvelope(session_id='web-initiative', source='tool_event' if ids else 'initiative',
-            parts=(InputPart('text', '工具事项有新的结果，不是人物新发言。'),) if ids else (),
-            speaker=SpeakerEvidence('tool-recipient' if ids else 'initiative',
-                object_id=owner if ids else 'scene:'+subject_id, label=person.label if ids else '现场',
-                status='recognized' if ids else 'unknown', method='tool_recipient' if ids else 'voice_scene'),
-            visual_snapshot_id=contact.snapshot if contact else '', visual_context_fixed=bool(contact),
-            cognition_mode=mode, tool_event_ids=tuple(ids), screen_avatar=payload.get('screen_avatar') is True,
-            delivery_context=dialogue.note(subject_id), wake_context=
-            ('沿当前交谈交代结果。' if active and ids else
-             '交谈间隙收到新的现场事件，结合当前交谈判断是否值得接话；没有人提出新请求。' if active else
-             '当前页面可交付文字；人物选择不证明仍在场，结合现场决定是否发起。')
-            + '\n' + '\n'.join(x.description for x in batch))
+        context = ('沿当前交谈交代结果。' if active and ids else
+                   '交谈间隙收到新的现场事件，结合当前交谈判断是否值得接话；没有人提出新请求。' if active else
+                   '当前页面可交付文字；人物选择不证明仍在场，结合现场决定是否发起。')
+        wake_context = context + '\n' + '\n'.join(x.description for x in batch)
+        delivery_context = dialogue.note(subject_id)
+        screen_avatar = payload.get('screen_avatar') is True
+        if ids:
+            recipient = SpeakerEvidence('tool-recipient', owner, person.label, 'recognized', 'tool_recipient')
+            envelope = envelope_sources.tool_envelope(
+                'web-initiative', recipient, ids, mode=mode, wake_context=wake_context,
+                delivery_context=delivery_context, screen_avatar=screen_avatar)
+        else:
+            envelope = envelope_sources.initiative_envelope(
+                'web-initiative', subject_id, contact=contact, wake_context=wake_context,
+                delivery_context=delivery_context, screen_avatar=screen_avatar)
         registry_busy = initiative_processing = True
         initiative_cancelled = False
         success = False
@@ -5144,8 +5123,8 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                 saved_name=state.context(subject_id,profile.object_id)['reported_name']
                 if saved_name: evidence=replace(evidence,label=saved_name)
 
-            envelope = InputEnvelope(session_id='web-text', source='web_text', screen_avatar=payload.get('screen_avatar') is True,
-                parts=(InputPart('text', text),), speaker=evidence,
+            envelope = envelope_sources.typed_envelope(
+                'web-text', text, evidence, screen_avatar=payload.get('screen_avatar') is True,
                 entry_timing={'received_mono':received_mono, 'received_at_ms':received_at_ms,
                               'source':'web_text'})
             await asyncio.to_thread(process.tool_service.observe_envelope, subject_id, envelope)
