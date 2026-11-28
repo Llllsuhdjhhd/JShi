@@ -225,3 +225,32 @@ def test_smith_writer_merges_two_turns_without_repeating_events(tmp_path):
     blocks = process.zone_store.get('stone')
     saved = '\n'.join(blocks)
     assert saved.count('第一轮独有内容') == saved.count('第二轮独有内容') == 1
+
+
+def test_next_cognition_sees_played_question_before_and_after_scene_commit(tmp_path):
+    from jshi.models.prompt import build_user
+    from jshi.style import SMITH
+
+    class Reader(ReplyModel):
+        def generate(self, request):
+            prompts.append(build_user(request))
+            return super().generate(request)
+
+    prompts = []
+    process, _ = runtime(tmp_path, Reader(), WriteModel())
+    process.style_packs.set('stone', SMITH)
+    process.zone_store.boot('stone', scene=['访客来到门口。'])
+    played = '已播｜匠石：怎么称呼你？'
+    process.note_scene_delivery('stone', 'played:reply:0', played)
+
+    process.experience('stone', '小林', object_ref='user', defer_write=True)
+    scene, turn = prompts[-1].split('【此时的输入】', 1)
+    assert played in scene.split('【尚未整理的输入输出·不占片场正文额度】', 1)[1]
+    assert played not in turn and '小林' in turn
+
+    assert process.take_deferred_write()()
+    process.experience('stone', '接着说', object_ref='user', defer_write=True)
+    scene, turn = prompts[-1].split('【此时的输入】', 1)
+    assert scene.count(played) == 1 and '小林' in scene
+    assert '【尚未整理的输入输出' not in scene
+    assert played not in turn and '接着说' in turn
