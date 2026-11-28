@@ -1136,6 +1136,8 @@ class TalkSession:
                     assembled.context_view,
                 ),
             )
+            from jshi.capabilities import bind
+            req = bind(req, self.process, facts=('本轮文字',))
             req = replace(req, system_extra=CognitionSkill(EchoModel()).system_extra(req))
             return build_system(req), build_user(req)
         except ValueError as exc:

@@ -170,12 +170,12 @@ def explicit_name(text: str) -> str:
     return name
 
 
-from jshi.capabilities import SCREEN_ACTIONS, bind_gate
+from jshi.capabilities import SCREEN_ACTIONS, available_screen_actions, bind_gate
 
 SCENE_REVIEW = (
     '你是匠石。感受这个场里谁和谁在一起、刚才在做什么、现在有什么变化，你和他们之间的互动到了哪一步。'
     '结合环境布局、人物位置与朝向、人与人及物体的关系，以及匠石所在的观察位置理解当前交往。'
-    '依据连续画面区分人物移动、物体移动、观察位置或镜头朝向的改变。匠石自身的位置可为固定、随设备移动或未知；视角变化本身不能证明匠石自行行走。'
+    '依据连续画面区分人物移动、物体移动、观察位置或镜头朝向的改变。视角变化本身不能证明匠石自行行走。'
     '这些是现场观察和交付记录。视觉线索可能不完整，可能发展只是推测。结合人物的朝向、活动和已经发生的互动，自行决定是否参与。'
     '你收到的是文字。按快背景标出的截止采样读这段经过，以最后一次有依据的观察判断当下。'
     '其后尚未解释的新帧只采用各自已有的人脸、物体或变化检测线索。'
@@ -188,7 +188,7 @@ SCENE_REVIEW = (
     '又如有人在岔路口指了一下，他已经走进左巷，就顺着理解；他仍站着等你辨认方向，才有必要问“你指左边这条吗？”'
     '又如对方说“看看这份”，桌上摆着两份材料。他正把其中一份推近，就等手势说明；两份都没动、他又等着你读，才问“你要我看哪一份？”结合已播问题、对方的原话和后来画面核对；'
     '已经问过先给对方回应的机会，原来的疑问已被原话或动作解开时，pending填空，继续眼前的交往。不要为已解决的问题另造一个核对目标。'
-    '你能直接说出合适的一句原话或选择一个可用屏幕动作。涉及需回忆的关系、较复杂的表达或任务时交给主认知。'
+    '可直接回应一句；选动作时只用本次材料列出的可用屏幕动作。涉及需回忆的关系、较复杂的表达或任务时交给主认知。'
     '只输出JSON对象，route选quiet、speak、act、main；expression在speak时填你要说的原话（最多160字），'
     'act时填一个可用屏幕动作，quiet和main时填空字符串。pending填写下次仍值得核对的一件事（最多80字），其余填空字符串。'
 )
@@ -221,6 +221,9 @@ class VoiceJEV:
             field = deepcopy(material['视觉场与新图'])
             omit_field_attachments(field)
             material = {**material, '视觉场与新图':field}
+        offered = material.get('可用屏幕动作') or ()
+        supported = available_screen_actions(getattr(self, 'capability_process', None), bool(offered))
+        material = {**material, '可用屏幕动作': [command for command in supported if command in offered]}
         perception = ('现场观察文字', material.get('本帧识脸', ''))
         user = json.dumps({k: v for k, v in material.items() if k != '本帧识脸'}, ensure_ascii=False, separators=(',', ':'))
         request = ModelRequest(purpose='voice_jev_reply', input_text=user, persona_user_text=user,

@@ -152,13 +152,13 @@
       <label id="source-picker" title="收音、摄像和匠石的播报均使用所选设备">来源 <select id="capture-source" aria-label="采集来源"><option disabled selected>正在读取来源…</option></select></label>
       <button id="start" class="secondary" aria-pressed="false">开始对话</button><button id="camera-toggle" class="secondary" aria-pressed="false" hidden>开始视频</button><button id="end" hidden disabled>结束</button><button id="stop" hidden disabled>停止播放</button><button id="retry-write" class="secondary" hidden>重试写场</button>
       <details class="help-popup"><summary aria-label="使用提示" title="使用提示">?</summary><div class="help-bubble">
-        <p>使用 LARK A2 等电脑麦克风时，来源选“本机”。使用手机时选在线的 iPhone。点“开始对话”或“开始视频”即可采集，回复从电脑播放。</p>
+        <p>使用 LARK A2 等电脑麦克风时，来源选“本机”。使用手机时选在线的 iPhone。点“开始对话”或“开始视频”即可采集。<span id="deployment-speaker"></span></p>
         <p>说“我是 lux”可关联姓名，也可以选中发言手动登记声纹。</p>
         <p>检测到声音不会自动停播；由 JEV 结合内容与现场判断是否接话。</p>
         <p>最新消息在下方；翻看旧消息时，可点击圆形下箭头回到最新消息。录音时间和身份依据可展开“输入详情”查看。</p>
       </div></details>
     <nav class="view-controls" aria-label="面板显示">
-      <button id="toggle-avatar" class="view-toggle" aria-controls="avatar-stage" aria-pressed="true">人物形象</button>
+      <button id="toggle-avatar" hidden class="view-toggle" aria-controls="avatar-stage" aria-pressed="true">人物形象</button>
       <button id="toggle-conversation" class="view-toggle" aria-label="隐藏对话区" aria-controls="conversation" aria-expanded="true" aria-pressed="false" title="隐藏对话区"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/><path d="M5 7h2v10H5z" fill="currentColor" stroke="none"/></svg></button>
       <button id="toggle-inspector" class="view-toggle" aria-label="打开设置与调试" aria-controls="debug-workspace" aria-expanded="false" title="设置与调试"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16M4 10h16M4 15h16M4 20h16"/></svg>设置与调试</button>
     </nav></div></header>
@@ -171,7 +171,7 @@
   </div>
   <p id="layout-empty" class="layout-empty" hidden>对话与检查面板已隐藏，点击右上角图标恢复。</p>
   <div class="workspace" id="workspace"><section class="conversation" id="conversation" aria-label="对话">
-  <section id="avatar-stage" class="avatar-stage" aria-label="匠石的屏幕形象"><div id="avatar-view"></div><span id="avatar-status" role="status">正在载入形象…</span></section>
+  <section id="avatar-stage" hidden class="avatar-stage" aria-label="匠石的屏幕形象"><div id="avatar-view"></div><span id="avatar-status" role="status">正在载入形象…</span></section>
   <div id="vision-dock" hidden aria-label="实时画面"></div>
   <div class="flow-status" aria-live="polite"><span id="flow-input"></span><span id="flow-main"></span><span id="flow-write"></span></div>
   <div class="message-region"><div class="message-scroll" id="message-scroll" tabindex="0" aria-label="聊天记录"><div id="live"></div><section id="log" aria-live="polite"><div class="empty" id="empty"><strong>在这里，和匠石聊聊</strong><span>开启语音，或在下方切换文字输入</span></div></section><p id="rename-ask" hidden></p></div><button id="jump-latest" type="button" aria-label="回到最新消息" title="回到最新消息" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M5 13l7 7 7-7"/></svg></button></div>
@@ -244,11 +244,7 @@
     <small id="backend">尚未连接语音后端</small>
   </details>
   </aside></div><div id="data-pane" hidden><iframe id="data-frame" title="保存数据与调试工作台"></iframe></div></section></div></main><dialog id="media-view"><button id="close-media" type="button" class="secondary">关闭</button><video id="media-video" muted playsinline hidden></video><img id="media-large" alt="查看聊天图片"><p id="media-caption"></p></dialog>
-<script type="module">
-  import('/avatar/character.mjs').catch(() => {
-    document.getElementById('avatar-status').textContent = '人物资源未能载入，请刷新页面。';
-  });
-</script>
+
 <script>
 const $ = id => document.getElementById(id);
 const launchParams = new URLSearchParams(location.search);
@@ -377,7 +373,16 @@ function inputMode(mode){
 $('mode-text').onclick=()=>{textShown=!textShown;$('text-dock').hidden=!textShown;$('mode-text').ariaPressed=String(textShown);if(textShown)$('typed').focus();};
 $('mode-voice').onclick=async()=>{inputMode('voice');await startVoice()};
 $('mode-vision').onclick=async()=>{inputMode('vision');await visualChat?.start()};
-fetch('/status').then(r=>r.json()).then(s=>{$('mode-vision').hidden=true});
+fetch('/status').then(r => r.json()).then(status => {
+  $('mode-vision').hidden = true;
+  if (status.capabilities?.speaker) $('deployment-speaker').textContent = status.capabilities.speaker + '。';
+  if (!status.capabilities?.screen_actions?.length) return;
+  $('toggle-avatar').hidden = false;
+  $('avatar-stage').hidden = false;
+  return import('/avatar/character.mjs').catch(() => {
+    $('avatar-status').textContent = '人物资源未能载入，请刷新页面。';
+  });
+}).catch(() => {});
 inputMode('text');
 refreshPanels();
 let ws, mic, captureContext, outputContext, capture, ready = false, captureToken = '', captureId = '';
@@ -419,7 +424,7 @@ function actionKey(key){return JSON.stringify(key||[]);}
 function showActions(actions,after=null){
   const text=(actions||[]).filter(x=>x&&x.trim()!=='无动作').join('；');if(!text)return null;
   window.jshiAvatar?.action(actions);
-  const row=log('动作：'+text,'action');if(after&&after.isConnected)after.after(row);return row;
+  const row=log('动作意图：'+text,'action');if(after&&after.isConnected)after.after(row);return row;
 }
 let startedSegments = new Set(), endedSegments = new Set(), finishedSegments = new Set();
 let silenceTimer = null, previewUrl = '';

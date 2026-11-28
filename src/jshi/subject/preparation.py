@@ -91,9 +91,10 @@ def prepare(process, subject_id, object_id, rows, scene_version, allowed):
         user = json.dumps(material, ensure_ascii=False, separators=(',', ':'))
         if len(user) > 10000:
             return None  # Never cut away a possibly essential opening condition.
-        request = ModelRequest(purpose='voice_preparation', input_text=user, persona_user_text=user,
+        from jshi.capabilities import bind
+        request = bind(ModelRequest(purpose='voice_preparation', input_text=user, persona_user_text=user,
             subject_state=SubjectState(subject_id, '匠石', '提前准备'), system_extra=PREPARE_INSTRUCTION,
-            json_output=True)
+            json_output=True), process)
         # Bypass the cognition skill output schema; retain its raw transport/router.
         port = getattr(getattr(process.cognition, '_skill', None), '_model', process.cognition)
         trace_id = 'preparation-' + uuid4().hex

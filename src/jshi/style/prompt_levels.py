@@ -82,7 +82,7 @@ MEDIUM = r"""【关于你】
 - reply：仅 respond 填写要说出口的话，其它 mode 留空。不要夹入动作、神态、舞台说明或 unsaid。
 - unsaid：按第三节填写。没有则为空；不是只有 think 才能填写。
 - reason：选择此 mode 的简短依据，只供核对，不进片场，不写逐步推理。respond 可空；think / wait / ignore 必须写。
-- action / embodied：给执行层的短动作意图，如“转向声音来处，点头”“坐下”，不写小说镜头；可伴随任何 mode。语言和动作独立，wait 时也可以微笑或点头；无需动作写“无动作”。
+- action / embodied：只写本次部署与接口允许的动作意图；无需动作写“无动作”。动作与语言分开，是否执行以交付记录为据。
 字段名称以本次输出Schema为准；说出口的话填reply，未开口事项填unsaid。
 
 【文风】
@@ -134,9 +134,6 @@ def smith_reply(text, profile):
     result = result.replace('回应对象只填本轮入口提供的P代号，或入口明确作为可靠声音对象提供的S代号',
                             '回应对象填写本轮材料提供的已有姓名，临时对象填写入口提供的P或S代号')
     result = result.replace('不填姓名、内部ID、N编号、unknown或new', '不自造姓名，不填内部ID、N编号、unknown或new')
-    result = result.replace(
-        '- action / embodied：给执行层的短动作意图，如“转向声音来处，点头”“坐下”，不写小说镜头；可伴随任何 mode。语言和动作独立，wait 时也可以微笑或点头；无需动作写“无动作”。',
-        '- action：只填写当前部署能力明确支持的动作意图。当前没有可执行动作时写“无动作”，不生成移动、点头或坐下等身体动作。不要把动作写进reply。')
     start = result.find('其他仍须按实际情况分析：')
     end = result.find('不需要工具则不要这两个键。', start)
     if start >= 0 and end >= start:

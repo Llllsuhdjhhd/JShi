@@ -1918,16 +1918,19 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             f"{item.kind.value}:{item.event_type}:{dict(item.content)}"
             for item in recent_history
         )
+        from jshi.capabilities import bind, historical
+        refs = [row.content.get('activity_id') for row in recent_history]
         response = self.cognition.generate(
-            ModelRequest(
+            bind(ModelRequest(
                 purpose="reflection",
+                historical_capabilities=historical(self, subject_id, refs),
                 input_text=f"{prompt}\n近期历史：\n{history_text}",
                 subject_state=current.subject_state,
                 context=tuple(
                     {"kind": item.kind.value, "content": item.content}
                     for item in current.personal_items
                 ),
-            )
+            ), self)
         )
         reflection = CognitiveContent(
             subject_id=subject_id,

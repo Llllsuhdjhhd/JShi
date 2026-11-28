@@ -26,10 +26,15 @@ def test_qwen_backend_status_and_websocket_use_segment_pipeline(process, monkeyp
         backend = 'qwen'
     monkeypatch.setattr('jshi.app.voice.VolcVoice', lambda config, http: FakeCloud())
     async def run():
-        config = VoiceConfig('', asr_backend='qwen', tts_backend='local')
+        (process.repository.path.parent / 'deployment.toml').write_text('screen_avatar=false\nspeaker="展厅音箱"\n')
+        config = VoiceConfig('', asr_backend='online', tts_backend='mlx')
         async with TestClient(TestServer(create_app(process, 'stone', config,
                 local=Qwen(), local_tts=FakeCloud()))) as client:
             status = await (await client.get('/status')).json()
+            assert status['capabilities'] == {'screen_actions': [], 'speaker': '展厅音箱'}
+            assert status['tts_backend'] == 'local' and status['tts'] == '本地固定音色'
+            from jshi.capabilities import profile
+            assert '配置转写后端 qwen' in profile(process)['听']
             assert status['asr'] == 'qwen' and status['qwen_available']
             assert not status['local_available'] and not status['online_available']
             assert set(status['asr_backends']) == {'local', 'qwen', 'online', 'deepgram', 'bailian', 'mlx'}
@@ -231,4 +236,27 @@ def test_online_frames_use_cloud_timeline_and_local_registered_identity(process,
                 assert timeline['speaker']['track_id'] == '0'
                 assert timeline['speaker']['method'] == 'voiceprint_match'
                 assert (timeline['start_ms'], timeline['end_ms']) == (0, 2000)
+    asyncio.run(run())
+
+
+def test_text_reply_filters_screen_command_at_delivery(process):
+    from jshi.models import ModelResponse, ResponseItem, ResponsePlan, build_system
+    from jshi.voice.jev import VoiceJEV
+
+    class Model:
+        def generate(self, request):
+            assert '本轮没有可用的屏幕形象动作' in build_system(request)
+            return ModelResponse(model='test', response_plan=ResponsePlan('respond', items=(
+                ResponseItem('verbal', '你好'), ResponseItem('embodied', '屏幕点头'))))
+
+    process.cognition = Model()
+    (process.repository.path.parent / 'deployment.toml').write_text('screen_avatar=false\n')
+
+    async def run():
+        async with TestClient(TestServer(create_app(process, 'stone', VoiceConfig(''), jev=VoiceJEV(None)))) as client:
+            response = await client.post('/text-input', headers={'Origin': str(client.make_url('/')).rstrip('/')},
+                                         json={'text': '你好', 'object_id': 'lux-id', 'screen_avatar': True})
+            assert response.status == 200
+            result = await response.json()
+            assert result['reply'] == '你好' and result['actions'] == []
     asyncio.run(run())

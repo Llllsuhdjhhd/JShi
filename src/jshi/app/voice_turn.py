@@ -6,6 +6,7 @@ import json
 import logging
 from time import monotonic, time
 from dataclasses import asdict, dataclass, field, replace
+from jshi.capabilities import presentation_actions
 from jshi.core.envelope import InputEnvelope
 from jshi.models import ResponseItem, ResponsePlan
 from jshi.voice.timing import stage
@@ -137,7 +138,7 @@ class VoiceTurnMixin:
                 turn.emitted = True
                 return
             turn.emitted = True
-            actions = [i.text for i in plan.items if i.channel == 'embodied' and i.text.strip() and i.text.strip() != '无动作']
+            actions = presentation_actions(self.process, self.screen_avatar, plan.items)
             if actions and turn.epoch == self.epoch and not self.closed:
                 turn.loop.call_soon_threadsafe(lambda: asyncio.create_task(self.emit('embodied',
                     turn_key=list(turn.turn_key), actions=actions)))

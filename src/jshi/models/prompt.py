@@ -211,7 +211,7 @@ def build_system(request: ModelRequest) -> str:
     if request.purpose in {'subject_activity', 'voice_jev', 'voice_jev_entry', 'voice_jev_prepare', 'voice_jev_reply'}:
         language += '\n' + REPLY_LANGUAGE_RULE
     capability = ''
-    if request.purpose in {'subject_activity', 'introspection'} or request.purpose.startswith('voice_jev'):
+    if request.purpose in {'subject_activity', 'introspection', 'reflection', 'write_zone', 'voice_preparation'} or request.purpose.startswith('voice_jev'):
         from jshi.capabilities import describe
         capability = '\n\n【当前部署的身份与能力】\n' + describe(request)
     if request.purpose == 'subject_activity':

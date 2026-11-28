@@ -102,7 +102,8 @@ class SceneWritingMixin:
             )
         from jshi.core.person_names import known_names
         person_names = known_names({code: oid for oid, code in current.object_codes}, self.profiles)
-        request = ModelRequest(
+        from jshi.capabilities import bind
+        request = bind(ModelRequest(
             person_name_codes=tuple((name, code) for code, name in person_names.items()),
             purpose="subject_activity",
             input_text=current.input_text,
@@ -112,7 +113,7 @@ class SceneWritingMixin:
             persona_schema=boot_schema,
             boot=True,
             persona_user_text=self._persona_user_text(current, boot=True),
-        )
+        ), self)
         try:
             self._record_step_input(
                 request, self.cognition, subject_id=subject_id, activity_id=activity_id
@@ -472,7 +473,8 @@ class SceneWritingMixin:
                     "text": format_unsaid_zone_block(unsaid_text),
                 },
             )
-        request = ModelRequest(
+        from jshi.capabilities import bind
+        request = bind(ModelRequest(
             purpose="write_zone",
             transport_context=current.transport_context,
             input_text=current.input_text,
@@ -489,7 +491,7 @@ class SceneWritingMixin:
             cognition_mode=current.cognition_mode,
             wake_context=current.wake_context,
             context=context,
-        )
+        ), self)
         if getattr(self, 'voice_dialogue', None) is not None:
             request = self.voice_dialogue.request(request)
         def generate(attempt):

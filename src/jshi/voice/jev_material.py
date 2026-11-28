@@ -145,7 +145,7 @@ def build_snapshot(payload, batch, delivery, *, source_ids=None):
     if waiting.get('allowed') is not True:
         waiting = {'allowed': False}
     envelope = payload['input'].get('envelope', {})
-    availability = {'memory': '按主认知既有召回能力取得；此处未预先召回',
+    availability = {'memory': '本次入口未预先召回',
                     'image_available': any(p.get('kind') == 'image' for p in (delivery.get('envelope') or {}).get('parts', []))}
     environment = payload.get('environment') or envelope.get('environment')
     if isinstance(environment, dict) and 'image_available' in environment:

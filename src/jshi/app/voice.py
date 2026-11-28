@@ -19,6 +19,7 @@ from collections import deque
 from jshi.fast.material import shared_material
 from jshi.fast.record import judgment_record
 from jshi.core import envelope_sources
+from jshi.capabilities import available_screen_actions, presentation_actions, voice_interfaces, web_capabilities
 from jshi.core.envelope import InputEnvelope, InputPart, SceneUtterance, SpeakerEvidence
 from jshi.core.params import VOICE_INPUT_PAUSE_MS, VISUAL_TURN_IDLE_SECONDS
 from jshi.core.inputpack import pack_input, packet
@@ -3023,7 +3024,9 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         if channel == 'embodied':
             status = '服务端未确认发出'
             try:
-                if await self.emit('embodied', turn_key=[activity_id], actions=[text]):
+                if text not in available_screen_actions(self.process, self.screen_avatar):
+                    status = '当前接口不可用，未发出动作指令'
+                elif await self.emit('embodied', turn_key=[activity_id], actions=[text]):
                     status = '服务端已发出动作指令'
                     self.last_visual_action = monotonic(), text
             finally:
@@ -3463,6 +3466,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
     from aiohttp import web, ClientSession, ClientTimeout, WSMsgType
 
     process.voice_config = config
+    interfaces = process.voice_interfaces = voice_interfaces(config, local, local_tts)
     process.entry_model = getattr(jev, 'model', None)
     visual = getattr(process, 'vision', None)
     from jshi.voice.direct_reply import reply_state
@@ -3876,7 +3880,6 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                       'ranking': [{'object_id': o, 'label': label(o), 'score': round(s, 3)} for s, o in ranking[:3]]}
         return {**result, 'summary': await asyncio.to_thread(trials.summary, speakers)}
 
-    default_tts = 'local' if local_tts else ('mlx' if config.tts_backend == 'mlx' else 'online')
 
     async def status(request):
         from importlib.util import find_spec
@@ -3885,15 +3888,14 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         from jshi.voice.segmentation import segment_settings
         memory_backend = getattr(process.memory, '_backend', process.memory)
         memory_info = getattr(memory_backend, 'runtime_info', None)
-        return web.json_response({"phones":online_devices(), "busy": captures.active is not None, "cleanup_stage": cleanup_stage, "asr": getattr(local, 'backend', 'local') if local is not None else config.asr_backend,
+        return web.json_response({**interfaces, 'capabilities': web_capabilities(process),
+            "phones":online_devices(), "busy": captures.active is not None, "cleanup_stage": cleanup_stage,
             'memory': memory_info() if callable(memory_info) else None,
             'text_scene_writing': text_write_task is not None and not text_write_task.done(),
             'text_scene_write_error': text_write_error,
             'text_jev_writing': text_jev_task is not None and not text_jev_task.done(),
             'text_jev_error': text_jev_error,
             'asr_backends': {name: asdict(spec) for name, spec in ASR_BACKENDS.items()},
-            'tts': '本机 MLX Vivian' if config.tts_backend == 'mlx' else '本地固定音色' if local_tts else ('火山在线播报 · ' + config.template.speaker),
-            'tts_backend': default_tts,
             'tts_backends': {'local': local_tts is not None, 'online': bool(config.api_key), 'mlx': mlx_ready},
             'mlx_available': mlx_ready and find_spec('webrtcvad') is not None,
             'speech_policies': {'segment':config.segment_strategy,
@@ -3906,9 +3908,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                 'scope':'qwen_local_pipeline'},
             'speaker_models': list(speaker_models or {}),
             'speaker_model_default': os.getenv('JSHI_VOICE_SPEAKER_MODEL', 'cam++'),
-            "local_available": local is not None and getattr(local, 'backend', 'local') == 'local',
-            "qwen_available": local is not None and getattr(local, 'backend', '') == 'qwen', "online_available": bool(config.api_key),
-            "deepgram_available": bool(config.deepgram_api_key), "bailian_available": bool(config.bailian_asr_api_key), "vision_available": visual is not None, "voice_active": active_conversation is not None},
+            "vision_available": visual is not None, "voice_active": active_conversation is not None},
             headers={"Cache-Control": "no-store"})
 
     async def person_links(request):
@@ -4016,7 +4016,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             if reply:
                 dialogue.plan(subject_id, result.activity.id, 'web-text', [reply], shown=True, hide_until_played=False, owner=owner)
             return web.json_response({'reply': reply, 'label': person.label, 'activity_id': result.activity.id,
-                                      'actions': [i.text for i in result.response_plan.items if i.channel == 'embodied']})
+                                      'actions': presentation_actions(process, envelope.screen_avatar, result.response_plan.items)})
         except TurnCancelled:
             return web.json_response({'reply': ''})
         except Exception:
@@ -4204,7 +4204,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                     if not quick_reply:
                         record_text_jev_delivery(result.response_plan.verbal_text(), envelope)
                     event = {'type':'complete','reply':result.response_plan.verbal_text(),
-                        'actions':[i.text for i in result.response_plan.items if i.channel=='embodied' and i.text.strip() and i.text.strip()!='无动作'],
+                        'actions':presentation_actions(process, envelope.screen_avatar, result.response_plan.items),
                         'mode':result.response_plan.mode,'label':profile.label,
                         'scene_write':getattr(result, 'scene_write', 'background'),
                         'route':getattr(result,'route','main'),
@@ -4231,7 +4231,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                 record_text_jev_delivery(result.response_plan.verbal_text(), envelope)
             reply = result.action_text or ''
             response = web.json_response({'reply': reply, 'mode': result.response_plan.mode,
-                'actions': [i.text for i in result.response_plan.items if i.channel == 'embodied'],
+                'actions': presentation_actions(process, envelope.screen_avatar, result.response_plan.items),
                 'scene_write': getattr(result, 'scene_write', 'background'),
                 'route':getattr(result,'route','main'),
                 'jev_fallback':bool(result.timing and result.timing.end_to_end.get('jev_fallback')),
@@ -4274,10 +4274,10 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             await socket.close(code=1008, message=reason.encode())
             return socket
         source = peer.source if peer else DESKTOP
-        backend = request.query.get("asr", getattr(local, 'backend', 'local') if local is not None else config.asr_backend)
+        backend = request.query.get('asr', interfaces['asr'])
         if backend not in ASR_BACKENDS:
             raise web.HTTPBadRequest(text="未知语音识别后端")
-        tts_backend = request.query.get('tts') or default_tts
+        tts_backend = request.query.get('tts') or interfaces['tts_backend']
         if tts_backend not in {'local', 'online', 'mlx'}:
             raise web.HTTPBadRequest(text='未知语音播报后端')
         if request.query.get('tts') == 'local' and local_tts is None:
@@ -4997,7 +4997,7 @@ def run_voice(process, identities, args) -> None:
     if prepare:
         print('正在准备本地记忆检索模型，准备完成后开放对话入口…')
         prepare()
-    print(f"语音入口：http://127.0.0.1:{args.port}（选择 LARK A2，输出为电脑默认扬声器）")
+    print(f"语音入口：http://127.0.0.1:{args.port}（请在页面选择音频来源）")
     # A Windows launcher can request the same graceful exit as console Ctrl+C.
     import signal
     if hasattr(signal, 'SIGBREAK'):

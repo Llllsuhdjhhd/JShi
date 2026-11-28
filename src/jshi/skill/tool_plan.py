@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from dataclasses import replace
 from typing import Any, Callable, Mapping, Sequence, Union
 
+from jshi.capabilities import execution_capabilities
 from jshi.models import ModelRequest
 from jshi.tool.contract import (
     AskMode,
@@ -626,7 +627,7 @@ class ToolPlanSkill(Skill[PlanSkillOutput]):
             "catalog": list(catalog),
             "budget": budget_to_dict(MAX_BUDGET),
             "in_flight": [{k:v for k,v in item.items() if k != 'task_id'} for item in in_flight],
-            "execution_capabilities": {"future_dialogue_input": 'runtime:dialogue-recording' in index.names},
+            "execution_capabilities": execution_capabilities(index.names),
         }
         if materials:
             payload["tool_materials"] = materials

@@ -36,7 +36,18 @@ def _name(component):
     return getattr(component, 'model_tag', '') or getattr(component, 'name', '') or type(component).__name__
 
 
-def _models(process, vision, voice):
+def voice_interfaces(config, local, local_tts):
+    """Installed/configured routes. Live connection and playback reports belong to the host."""
+    local_asr = getattr(local, 'backend', 'local') if local is not None else None
+    tts = 'local' if local_tts is not None else 'mlx' if config.tts_backend == 'mlx' else 'online'
+    labels = {'local': '本地固定音色', 'mlx': '本机 MLX Vivian', 'online': '火山在线播报 · ' + config.template.speaker}
+    return {'asr': local_asr or config.asr_backend, 'tts_backend': tts, 'tts': labels[tts],
+            'local_available': local_asr == 'local', 'qwen_available': local_asr == 'qwen',
+            'online_available': bool(config.api_key), 'deepgram_available': bool(config.deepgram_api_key),
+            'bailian_available': bool(config.bailian_asr_api_key)}
+
+
+def _models(process, vision, voice, routes):
     settings = getattr(process, 'model_settings', None)
     if settings:
         with settings.lock:
@@ -49,13 +60,21 @@ def _models(process, vision, voice):
     if vision and (not settings or 'vision' not in settings.routes):
         models.append('视觉 '+vision.model)
     if voice:
+        asr = routes.get('asr', voice.asr_backend)
+        tts = routes.get('tts_backend', voice.tts_backend)
         speech_model = {
             'online': voice.asr_resource, 'bailian': voice.bailian_asr_model,
             'deepgram': voice.deepgram_model, 'qwen': voice.qwen_asr_model,
-        }.get(voice.asr_backend)
-        models.append('转写 ' + (speech_model or voice.asr_backend))
-        models.append('合成 ' + (voice.tts_resource if voice.tts_backend == 'online' else voice.tts_backend))
+        }.get(asr)
+        models.append('转写 ' + (speech_model or asr))
+        models.append('合成 ' + (voice.tts_resource if tts == 'online' else tts))
     return models
+
+
+def execution_capabilities(command_names):
+    """The planner supplies its effective catalog, including host commands."""
+    from jshi.tool.recording import COMMAND
+    return {'future_dialogue_input': COMMAND in command_names}
 
 
 def _tools(process):
@@ -72,6 +91,8 @@ def _tools(process):
     description = _name(engine)
     if stub:
         description += '（占位引擎仅回显需求）'
+    if execution_capabilities(names)['future_dialogue_input']:
+        description += '，可按委托持续记录后续对话'
     if names:
         return description + '，已登记工具 ' + '、'.join(names[:12]) + ('等' if len(names) > 12 else '')
     return description + '，工具目录暂未载入'
@@ -82,18 +103,32 @@ def _host_deployment(process):
     return deployment(root.parent if root else None)
 
 
+def web_capabilities(process):
+    """Public deployment details used by the voice page before a device connects."""
+    settings = _host_deployment(process)
+    return {'speaker': settings['speaker'], 'screen_actions': SCREEN_ACTIONS if settings['screen_avatar'] else ()}
+
+
 def available_screen_actions(process, visible):
-    return SCREEN_ACTIONS if visible and _host_deployment(process)['screen_avatar'] else ()
+    return web_capabilities(process)['screen_actions'] if visible else ()
+
+
+def presentation_actions(process, visible, items):
+    """Screen commands require a live display. Other embodied intents remain available as text."""
+    allowed = available_screen_actions(process, visible)
+    return [item.text for item in items if item.channel == 'embodied' and item.text.strip()
+            and item.text.strip() != '无动作' and (item.text not in SCREEN_ACTIONS or item.text in allowed)]
 
 
 def profile(process=None):
     d = _host_deployment(process)
     voice = getattr(process, 'voice_config', None)
+    routes = getattr(process, 'voice_interfaces', {})
     vision = getattr(getattr(process, 'vision', None), 'config', None)
     face = bool(getattr(vision, 'face_enabled', False))
     hearing = f"{d['microphones']}，{d['sound_direction']}"
     if voice:
-        hearing += f"，配置转写后端 {voice.asr_backend}，{'按声纹比对' if voice.identity_mode == 'voiceprint' else '配置按说话人分段，分段本身不确认身份'}"
+        hearing += f"，配置转写后端 {routes.get('asr', voice.asr_backend)}，{'按声纹比对' if voice.identity_mode == 'voiceprint' else '配置按说话人分段，分段本身不确认身份'}"
     else:
         hearing += '，本宿主未提供语音设置'
     sight = f"{d['camera_mount']}，{d['field_of_view']}"
@@ -101,7 +136,7 @@ def profile(process=None):
         sight += f"，视觉配置{'开启' if vision.enabled else '关闭'}，配置采样间隔 {vision.sample_seconds:g} 秒，识脸配置{'开启' if face else '关闭'}"
     else:
         sight += '，本宿主未提供视觉设置'
-    models = _models(process, vision, voice)
+    models = _models(process, vision, voice, routes)
     timing = getattr(process, '_jev_wait_ack_timing', None)
     wait = '常用等待时间暂无实测'
     if timing:
@@ -176,11 +211,14 @@ def evidence(request):
 
 def describe(request):
     d = request.deployment_profile or profile()
-    if request.purpose == 'introspection':
+    if request.purpose in {'introspection', 'reflection'}:
         six = '\n'.join(f'{k}：{d[k]}' for k in ('听','看','表达','计算','记忆与工具','所在'))
         return (f"自省时的部署：{d['载体']}。{d['镜头关系']}。\n{six}\n"
                 f"屏幕形象配置：{d['屏幕动作范围']}。\n回看当时："
                 + (request.historical_capabilities or '没有关联到当时的能力记录，当时可知与可做的范围待核对。'))
+    if request.boot or request.purpose in {'write_zone', 'voice_preparation'}:
+        return (f"载体为{d['载体']}，{d['表达']}。{d['镜头关系']}。"
+                "设备能力只说明可行范围，已经发生的事以本次提供的观察和交付记录为据。")
     if request.purpose.startswith('voice_jev'):
         return f"载体为{d['载体']}，{d['镜头关系']}。听与看：{d['听']}；{d['看']}。本次：{evidence(request)}；{d['表达']}。"
     return (f"载体为{d['载体']}，{d['表达']}。视觉配置：{d['看']}。{d['镜头关系']}。所在：{d['所在']}。"
@@ -230,7 +268,7 @@ def bind_gate(request, gate, batch=(), delivery=None, *, facts=()):
 
 def snapshot(request):
     d = request.deployment_profile
-    if not d:
+    if not d or request.boot or not (request.purpose == 'subject_activity' or request.purpose.startswith('voice_jev')):
         return None
     return {**d, '本轮材料': evidence(request),
             '本次请求允许屏幕动作': '是' if request.screen_avatar and d['屏幕形象'] else '否'}

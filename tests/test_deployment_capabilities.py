@@ -110,3 +110,41 @@ def test_retention_keeps_recent_snapshot_with_its_prompt(tmp_path):
     assert all(r['system_hash'] in hashes for r in rows if r['kind'] == 'call')
     assert '测试设备' in store.capabilities_for('stone', ['15'])
     assert not store.capabilities_for('stone', ['0'])
+
+
+def test_scene_writer_and_prompt_preview_read_host_deployment(tmp_path):
+    from jshi.app.talk_session import TalkSession
+    from tests.test_write_zone_split import ReplyModel, WriteModel, runtime
+
+    (tmp_path / 'deployment.toml').write_text('carrier="展厅终端"\nscreen_avatar=false\n')
+    writer = WriteModel()
+    process, _ = runtime(tmp_path, ReplyModel(), writer)
+    process.experience('stone', '你好', object_ref='user')
+    assert '展厅终端' in build_system(writer.last_request)
+    # Same read-only assembly as the terminal prompt inspector.
+    session = SimpleNamespace(process=process, subject_id='stone', last_line='你好',
+                              speaker='user', channel=None, carriers=())
+    system, _ = TalkSession._prompt_parts(session)
+    assert '展厅终端' in system and '没有可用的屏幕形象动作' in system
+
+
+def test_public_interface_and_scene_review_respect_disabled_screen(tmp_path):
+    import json
+    from jshi.capabilities import presentation_actions, web_capabilities
+    from jshi.models import ModelResponse, ResponseItem
+    from jshi.voice.jev import VoiceJEV
+
+    (tmp_path / 'deployment.toml').write_text('screen_avatar=false\nspeaker="连接展厅音箱"\n')
+    process = SimpleNamespace(repository=SimpleNamespace(path=tmp_path / 's.db'))
+    assert web_capabilities(process) == {'speaker': '连接展厅音箱', 'screen_actions': ()}
+    plan = (ResponseItem('embodied', '屏幕点头'), ResponseItem('embodied', '记录地点'))
+    assert presentation_actions(process, True, plan) == ['记录地点']
+    seen = []
+    class Model:
+        def generate(self, req):
+            seen.append(json.loads(req.input_text))
+            return ModelResponse(model='test', text='{"route":"act","expression":"屏幕点头"}')
+    gate = VoiceJEV(Model(), fallback_models=[])
+    gate.capability_process = process
+    assert gate.visual_response('stone', {'可用屏幕动作': ['屏幕点头']}) is None
+    assert seen[0]['可用屏幕动作'] == []

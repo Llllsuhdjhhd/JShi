@@ -353,7 +353,7 @@ def _parser() -> argparse.ArgumentParser:
     setup.add_argument('--turn', action='store_true', help='下载Smart Turn CPU整句判断模型')
     setup.add_argument('--semantic-turn', action='store_true', help='下载Namo文本语义整句模型')
     setup.add_argument('--speaker-model', choices=['cam++', 'eres2netv2'], default='cam++', help='选择下载的声纹模型')
-    voice = commands.add_parser("voice", help="浏览器语音对话：麦克风输入、电脑扬声器输出")
+    voice = commands.add_parser("voice", help="浏览器语音对话：选择音频来源并查看播报设备")
     voice.add_argument("subject_id", nargs="?", default=None)
     voice.add_argument("--port", type=int, default=8765)
     for device_command in (voice, visual):
