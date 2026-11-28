@@ -244,6 +244,16 @@ def _recall_context_projection(view: ContextViewState) -> ContextViewState:
     return view
 
 
+@dataclass
+class CognitionMedia:
+    photo_refs: dict
+    media_context: str
+    media_tokens: tuple
+    media_references: tuple
+    delivered_overviews: list
+    delivered_recent: list
+    focus_frames: dict
+
 
 class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
     """最小主体循环：识别→落位→读取上一活跃区→组装→活动→认知（一次）→行动→按方案编活跃区→收尾。
@@ -1050,6 +1060,12 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         ``response_plan`` 一旦完整且 mode=respond 就先回调 ``on_reply``(提前开口),
         其余段(活跃区/打分)继续收、最终返回完整 ``ModelResponse``。
         """
+        current, media = self._prepare_media(current)
+        current, request, visible, reference_map = self._build_request(current, working_recalled, activity_id)
+        request, response = self._invoke_cognition(current, request, media, activity_id, on_reply)
+        return self._finish_cognition(current, request, response, media, activity_id, visible, reference_map)
+
+    def _prepare_media(self, current):
         photo_refs = {}
         current = self._recall_media(current, photo_refs)
         media_context = current.media_context or self._media_context
@@ -1076,6 +1092,9 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                 from jshi.vision.main_media import focus_hint
                 parts = (*parts, focus_hint(focus_frames))
             current = replace(current, input_parts=parts)
+        return current, CognitionMedia(photo_refs, media_context, media_tokens, media_references, delivered_overviews, delivered_recent, focus_frames)
+
+    def _build_request(self, current, working_recalled, activity_id):
         speaker = None
         if current.speaker is not None:
             speaker = ModelSpeaker(
@@ -1180,6 +1199,9 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                     "scene_view": profile.scene_view,
                     "instruction_chars": len(persona_instruction), "user_chars": len(persona_user_text),
                 }))
+        return current, request, visible, reference_map
+
+    def _invoke_cognition(self, current, request, media, activity_id, on_reply):
         from .cancellation import invoke
         streamed = False
 
@@ -1195,15 +1217,15 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             while True:
                 try:
                     response = invoke(self.cognition, request, on_reply=stream_reply if on_reply else None)
-                    if not focus_frames or streamed:
+                    if not media.focus_frames or streamed:
                         break
                     from jshi.vision.main_media import focus_feedback
-                    feedback = focus_feedback(request.input_parts, response, focus_frames,
+                    feedback = focus_feedback(request.input_parts, response, media.focus_frames,
                                               self.vision.store, current.subject_state.subject_id)
                     if feedback is None:
                         break
                     # A second inspection request cannot trigger another invocation.
-                    focus_frames.clear()
+                    media.focus_frames.clear()
                     request = replace(request, input_parts=feedback)
                 except NeedDeep:
                     if streamed or not request.light_finalize:
@@ -1214,13 +1236,13 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                 except ImageInputUnsupported:
                     if streamed or not any(p.get('kind')=='image' for p in request.input_parts):
                         raise
-                    focus_frames.clear()
+                    media.focus_frames.clear()
                     text_parts = tuple(p for p in request.input_parts if p.get('kind')!='image' and not p.get('focus_hint') and not p.get('focus_feedback'))
                     request = replace(request, input_parts=(*text_parts, {
                         'kind':'media_status','text':'当前主认知模型不支持图片，本轮只有文字材料。'}))
-                    media_references,media_tokens = (),()
-                    delivered_overviews.clear()
-                    delivered_recent.clear()
+                    media.media_references,media.media_tokens = (),()
+                    media.delivered_overviews.clear()
+                    media.delivered_recent.clear()
                 self._record_step_input(request, self.cognition,
                     subject_id=current.subject_state.subject_id, activity_id=activity_id)
             from .cancellation import check
@@ -1232,6 +1254,9 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                 except Exception:
                     logger.exception('recall failure recording failed')
             raise
+        return request, response
+
+    def _finish_cognition(self, current, request, response, media, activity_id, visible, reference_map):
         if current.recall_batch is not None:
             try:
                 ratings = self.recall_flow.complete(current.recall_batch, visible, response, reference_map)
@@ -1241,12 +1266,12 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         if self.vision and current.media_context:
             # Only retain a reference to pixels actually delivered on this turn.
             key = (current.subject_state.subject_id, current.media_context, getattr(current.speaker,'object_id',''))
-            self._main_images.remember_recall(key, delivered_overviews)
-        if self.vision and media_tokens:
-            self._main_images.commit(current.subject_state.subject_id, media_context, media_tokens)
+            self._main_images.remember_recall(key, media.delivered_overviews)
+        if self.vision and media.media_tokens:
+            self._main_images.commit(current.subject_state.subject_id, media.media_context, media.media_tokens)
             try:
                 self.vision.store.record_main_images(current.subject_state.subject_id, current.media_source_ids,
-                                                     media_references)
+                                                     media.media_references)
             except Exception:
                 logger.exception('Cognition succeeded but visual memory association failed')
         if self._prompt_profile(current).level != 1:
@@ -1260,14 +1285,14 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                 response = replace(response, tool_intent=intent, tool_handling=(), tool_consumed=())
         metadata = dict(response.metadata or {})
         metadata.pop('presented_current_frame', None)
-        if (current.visual_snapshot and current.visual_snapshot['frame'] in media_references
+        if (current.visual_snapshot and current.visual_snapshot['frame'] in media.media_references
                 and sum(part.get('role') == 'current' for part in request.input_parts) == 1):
             metadata['presented_current_frame'] = current.visual_snapshot['frame']
         metadata.pop('presented_prior_frame', None)
         metadata.pop('presented_prior_frames', None)
-        if delivered_recent:
-            metadata['presented_prior_frames'] = {part['view_code']: part['reference'] for part in delivered_recent}
-        for prior in delivered_recent:
+        if media.delivered_recent:
+            metadata['presented_prior_frames'] = {part['view_code']: part['reference'] for part in media.delivered_recent}
+        for prior in media.delivered_recent:
             if prior.get('focus_anchor'):
                 metadata['presented_prior_frame'] = prior['reference']
                 break
@@ -1277,16 +1302,17 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         for item in response.response_plan.items:
             if item.channel == 'embodied' and item.text.lstrip().startswith('回看照片'):
                 match = re.fullmatch(r'回看照片\s+(R[0-9]+)[：:]\s*(.+)', item.text.strip())
-                if match is None or match[1] not in photo_refs:
+                if match is None or match[1] not in media.photo_refs:
                     if self.vision:
                         self.vision.store.error(current.subject_state.subject_id, '历史照片不可用：本轮没有对应的回看代号。')
                     continue
-                item = replace(item, text=f'回看照片 {photo_refs[match[1]]}：{match[2]}')
+                item = replace(item, text=f'回看照片 {media.photo_refs[match[1]]}：{match[2]}')
             items.append(item)
         if tuple(items) != response.response_plan.items:
             response = replace(response, response_plan=replace(response.response_plan, items=tuple(items)))
         return response
 
+    @property
     def unknown_inputs(self):
         with self._write_lock:
             if self._unknown_inputs is None:
