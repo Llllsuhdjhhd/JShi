@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from time import monotonic, time
+from jshi.capabilities import available_screen_actions, face_observation
 from jshi.models import ResponsePlan
 
 
@@ -10,7 +11,6 @@ class VoiceSceneResponseMixin:
     async def _scene_material(self, envelope, vision, observation):
         from jshi.core.person_names import visual_labels
         from jshi.vision.jev_field import jev_field
-        from jshi.voice.jev import SCREEN_ACTIONS
         labels = await asyncio.to_thread(visual_labels, self.process.profiles, self.code_owner)
         completed, newest = await asyncio.to_thread(vision.store.input_observation, self.subject_id)
         # Include newer pending samples only while the triggering observation is
@@ -23,8 +23,11 @@ class VoiceSceneResponseMixin:
             '视觉场与新图': visual_field,
             '关注线索': field.get('initiative') or envelope.wake_context, '可能发展（推测）': field.get('possible_next'),
             '近期交谈和交付': self.dialogue.note(self.subject_id)[-1800:],
-            '可用屏幕动作': list(SCREEN_ACTIONS) if self.screen_avatar else [],
+            '可用屏幕动作': list(available_screen_actions(self.process, self.screen_avatar)),
         }
+        face = face_observation(observation)
+        if face:
+            material['本帧识脸'] = face
         self._sync_scene_updates()
         scene, events = self.jev_scene_store.view(observation['captured']*1000)
         if scene:
@@ -71,7 +74,15 @@ class VoiceSceneResponseMixin:
             if not observation:
                 return True, None
             material, image_parts, anchor, scene_key, pending = await self._scene_material(envelope, vision, observation)
-            review = getattr(self.jev, 'visual_response', None)
+            from copy import copy
+            from jshi.voice.jev import VoiceJEV
+            gate = self.jev
+            if isinstance(gate, VoiceJEV):
+                gate = copy(gate)
+                gate._cooldown_owner = self.jev
+                gate.capability_activity = 'jev-'+envelope.input_id
+                gate.capability_refs = (envelope.input_id,)
+            review = getattr(gate, 'visual_response', None)
             def record_request(request):
                 self.process._record_step_input(request, self.jev.model, subject_id=self.subject_id,
                                                 activity_id='jev-'+envelope.input_id)
@@ -94,7 +105,7 @@ class VoiceSceneResponseMixin:
                                           'expression': plan.verbal_text() or plan.embodied_text()})
                 if plan.items:
                     item = plan.items[0]
-                    if item.channel == 'embodied' and not self.screen_avatar:
+                    if item.channel == 'embodied' and item.text not in available_screen_actions(self.process, self.screen_avatar):
                         return True, ResponsePlan('wait')
                     self.face_question = None
                     if (item.channel == 'verbal' and material.get('同场邻近发言')

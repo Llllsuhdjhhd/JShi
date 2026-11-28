@@ -139,6 +139,10 @@ class ModelRequest:
     # Host-only round-trip mapping; never serialized as prompt material.
     person_name_codes: tuple[tuple[str, str], ...] = ()
     screen_avatar: bool = False
+    deployment_profile: Mapping[str, Any] = field(default_factory=dict)
+    perception_facts: tuple[str, ...] = ()
+    historical_capabilities: str = ""
+    capability_refs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

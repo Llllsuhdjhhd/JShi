@@ -209,6 +209,7 @@ class AssembledCurrentState:
     light_finalize: bool = False
     on_reconsider: Callable | None = None
     screen_avatar: bool = False
+    visual_material_note: str = ""
 
 
 @dataclass(frozen=True)
@@ -996,6 +997,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                 rendered = replace(request, system_extra=skill.system_extra(request))
             from jshi.models.prompt import build_system, build_user
 
+            from jshi.capabilities import snapshot
             self.step_inputs.append_call(
                 subject_id=subject_id,
                 activity_id=activity_id,
@@ -1003,6 +1005,8 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                 model=str(getattr(model, "name", "") or ""),
                 system_text=build_system(rendered),
                 user_text=build_user(rendered),
+                capability=snapshot(request) if request.purpose != 'introspection' else None,
+                source_refs=request.capability_refs,
             )
         except Exception:
             logger.exception("step input persist failed")
@@ -1063,6 +1067,8 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         current, media = self._prepare_media(current)
         current, request, visible, reference_map = self._build_request(current, working_recalled, activity_id)
         request, response = self._invoke_cognition(current, request, media, activity_id, on_reply)
+        from jshi.capabilities import confirm
+        confirm(self, request, activity_id)
         return self._finish_cognition(current, request, response, media, activity_id, visible, reference_map)
 
     def _prepare_media(self, current):
@@ -1164,6 +1170,22 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                 current.context_view,
             ) + extra_context,
         )
+        from jshi.capabilities import bind
+        sources = {item.get('source') for item in request.input_items}
+        facts = []
+        if 'audio' in sources:
+            facts.append('语音转写文字，未附原始声音')
+        if 'text' in sources or (request.input_text and not sources):
+            facts.append('本轮文字')
+        if current.visual_material_note:
+            facts.append(current.visual_material_note)
+        if '视觉观察' in sources:
+            facts.append('视觉观察文字')
+        if 'tool' in sources or request.tool_input:
+            facts.append('本轮工具材料')
+        request = bind(request, self, facts=facts, observation=current.visual_snapshot)
+        request = replace(request, capability_refs=tuple(dict.fromkeys((
+            *current.media_source_ids, *(i['input_id'] for i in request.input_items if i.get('input_id'))))))
         if getattr(self, 'voice_dialogue', None) is not None:
             request = self.voice_dialogue.request(request)
         visible, reference_map = (), {}

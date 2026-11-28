@@ -138,6 +138,7 @@ class IntrospectionScene:
     recalled: tuple["RecalledFragment", ...] = ()
     text: str = ""
     source_ids: tuple[str, ...] = ()
+    historical_capabilities: str | None = None
 
     @property
     def is_empty(self) -> bool:

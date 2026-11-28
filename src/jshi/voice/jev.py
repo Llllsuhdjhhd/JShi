@@ -170,7 +170,8 @@ def explicit_name(text: str) -> str:
     return name
 
 
-SCREEN_ACTIONS = ('屏幕微笑', '屏幕点头', '屏幕注视', '屏幕平静', '屏幕摇头', '屏幕疑惑', '屏幕关切')
+from jshi.capabilities import SCREEN_ACTIONS, bind_gate
+
 SCENE_REVIEW = (
     '你是匠石。感受这个场里谁和谁在一起、刚才在做什么、现在有什么变化，你和他们之间的互动到了哪一步。'
     '结合环境布局、人物位置与朝向、人与人及物体的关系，以及匠石所在的观察位置理解当前交往。'
@@ -220,9 +221,12 @@ class VoiceJEV:
             field = deepcopy(material['视觉场与新图'])
             omit_field_attachments(field)
             material = {**material, '视觉场与新图':field}
-        user = json.dumps(material, ensure_ascii=False, separators=(',', ':'))
+        perception = ('现场观察文字', material.get('本帧识脸', ''))
+        user = json.dumps({k: v for k, v in material.items() if k != '本帧识脸'}, ensure_ascii=False, separators=(',', ':'))
         request = ModelRequest(purpose='voice_jev_reply', input_text=user, persona_user_text=user,
                                subject_state=SubjectState(subject_id, '匠石', '感知现场'), system_extra=SCENE_REVIEW)
+        request = bind_gate(request, self, facts=perception)
+        request = replace(request, screen_avatar=bool(material.get('可用屏幕动作')))
         gate = copy(self)
         gate._entry_deadline = monotonic() + self.budget_s
         try:
@@ -244,6 +248,12 @@ class VoiceJEV:
         return None
 
     def _generate_gate(self, request):
+        from jshi.capabilities import confirm
+        result = self._generate_with_fallback(request)
+        confirm(getattr(self, 'capability_process', None), request, getattr(self, 'capability_activity', ''))
+        return result
+
+    def _generate_with_fallback(self, request):
         """Call the gate model within ``budget_s``; lite timeout → one ``fallback_models`` try.
 
         Never retries lite. Lite per-call timeout is capped at
@@ -361,6 +371,7 @@ class VoiceJEV:
             subject_state=SubjectState(subject_id, "匠石", "判断当前插话如何接续"),
             system_extra=SINGLE_INSTRUCTION,
         )
+        request = bind_gate(request, self, facts=('本句文字',))
         try:
             if on_request is not None:
                 on_request(request)
@@ -469,6 +480,7 @@ class VoiceJEV:
             subject_state=SubjectState(subject_id, "匠石", "快速入口判断"),
             system_extra=ENTRY_INSTRUCTION + "\nJSON Schema：" + json.dumps(names.schema(schema), ensure_ascii=False, separators=(",", ":")),
             input_parts=tuple(p for p in (packed or {}).get('parts', ()) if p.get('kind') != 'image'))
+        request = bind_gate(request, self, batch, delivery)
         raw_text = ""
         try:
             if on_request is not None:

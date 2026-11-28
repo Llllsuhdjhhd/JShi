@@ -11,6 +11,8 @@ def run_native(prepare_failure=False, rows=1):
     model=Model([preparation()])
     questions=[]
     def bridge(state, **kw):
+        assert state['material'].count('【当前部署的身份与能力】') == 1
+        assert '请求未附画面像素' in state['material']
         q=kw['questions'];questions.append(q)
         result=native_answer(q)
         if prepare_failure and q is PREPARE: result=DecisionResult('timeout')

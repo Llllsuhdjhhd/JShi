@@ -505,7 +505,8 @@ class TurnPromptMixin:
             annotations = {row['input_id']: row for row in envelope.input_annotations} if envelope else {}
             items = tuple(make_input(u.input_id, u.speaker.object_id,
                 (dict(object_codes or {}).get(u.speaker.object_id, "") + "（" + u.speaker.label + "）") if object_codes else u.speaker.label, u.text,
-                source="text" if "文字输入" in u.identity_note else "audio",
+                source=("视觉观察" if u.speaker.method == "visual_scene" else
+                        "text" if u.speaker.method == "user_selected" or "文字输入" in u.identity_note else "audio"),
                 level=annotations.get(u.input_id, {}).get("speaker_level") or ("确定" if u.speaker.status == "recognized" or u.speaker.method == "manual_annotation" else (
                     "可能" if u.speaker.method in {"self_report", "context_attribution"} else "不确定")),
                 evidence={"self_report": "对方自报称呼，尚未核定", "context_attribution": "入口上下文推测",
@@ -540,7 +541,7 @@ class TurnPromptMixin:
             parts = tuple(p for p in current.input_parts if p.get('kind') != 'image')
             remembered = {'kind':'image','role':'memory_overview','reference':observed_environment['frame'],
                           'label':'重新查看的照片','time_label':when}
-            current = replace(current, input_parts=(*parts, remembered), visual_snapshot=None,
+            current = replace(current, input_parts=(*parts, remembered), visual_snapshot=None, visual_material_note='回看照片的历史描述',
                               transport_context=(current.transport_context+'\n'+observed_environment['description']).strip())
         elif observed_environment and self.vision:
             from jshi.vision.store import description_current, image_current
@@ -590,5 +591,6 @@ class TurnPromptMixin:
                         note += f'\n历史地点视觉经验（{place}）：' + archived
                 note += '\n本轮有人明确陈述地点和布局时，可用“记录地点 地点｜特征｜原话”。'
             current = replace(current, visual_snapshot=observed_environment if valid_image else None,
+                              visual_material_note='有时间范围的视觉描述' if valid_description else '没有有效的当前视觉描述',
                               transport_context=(current.transport_context + '\n' + note).strip())
         return current

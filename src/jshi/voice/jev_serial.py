@@ -8,6 +8,7 @@ import re
 import unicodedata
 from time import monotonic
 
+from jshi.capabilities import bind_gate, confirm, describe
 from jshi.core import SubjectState
 from jshi.models import ModelRequest
 from jshi.skill.base import parse_json_object, SkillError
@@ -317,6 +318,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         request = ModelRequest(purpose=stage, input_text=user, persona_user_text=user,
             subject_state=SubjectState(subject_id, '匠石', stage),
             system_extra=system + '\nJSON Schema：' + json.dumps(names.schema(output), ensure_ascii=False, separators=(',', ':')))
+        request = bind_gate(request, gate, batch, delivery)
         started = monotonic()
         record = {'stage': stage, 'mode': mode, 'status': 'failed'}
         stages.append(record)
@@ -436,6 +438,17 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         finally:
             record.setdefault('ms', round((monotonic() - started) * 1000, 1))
 
+    def native_decision(bridge, material, purpose, **options):
+        request = bind_gate(ModelRequest(purpose=purpose, input_text=material,
+                            subject_state=SubjectState(subject_id, '匠石', purpose)), gate, batch, delivery)
+        state = {'material': names.material(material) + '\n\n【当前部署的身份与能力】\n' + describe(request)}
+        if 'questions' not in options and len(json.dumps(state, ensure_ascii=False)) > 24000:
+            raise ValueError('material_budget')
+        result, config = bridge(state, deadline=gate._entry_deadline, **options)
+        if result.status == 'success':
+            confirm(getattr(gate, 'capability_process', None), request, getattr(gate, 'capability_activity', ''))
+        return result, config
+
     def decision_entry():
         nonlocal early_stop, accepted, used_decision
         from jshi.decision.entry_policy import entry_action
@@ -454,7 +467,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                     raise ValueError('unsupported_media_or_scope')
                 named_lines = names.value(thin)
                 questions = entry_questions(named_lines, names.schema(schema))
-                result, config = bridge({'material': names.material(entry_text(snapshot))}, questions=questions, deadline=gate._entry_deadline)
+                result, config = native_decision(bridge, entry_text(snapshot), 'voice_jev_entry', questions=questions)
                 stages.append({'stage': 'decision_entry', 'mode': mode, 'status': result.status,
                                'model': result.model, 'ms': result.elapsed_ms, 'answers': dict(result.answers)})
                 if not current(): raise JEVStaleError('JEV决策返回已失效')
@@ -477,7 +490,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             state = {'material': names.material(entry_text(snapshot))}
             if len(json.dumps(state, ensure_ascii=False)) <= 24000:
                 try:
-                    result, config = bridge(state, deadline=gate._entry_deadline)
+                    result, config = native_decision(bridge, entry_text(snapshot), 'voice_jev_entry')
                     fields = entry_action(result, [r['evidence_ref'] for r in thin],
                                           config['entry_thresholds'][config['provider']])
                     fallback = result.reason or 'uncertain_or_conflicting'
@@ -658,7 +671,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         if mode == 'decision' and used_decision and getattr(bridge, 'protocol', '') == 'native-v3':
             from jshi.decision.jev_native import PREPARE, decode_prepare, REPLY_INSTRUCTION
             try:
-                result, config = bridge({'material': names.material(preparation_text(snapshot, entry))}, questions=PREPARE, deadline=gate._entry_deadline)
+                result, config = native_decision(bridge, preparation_text(snapshot, entry), 'voice_jev_prepare', questions=PREPARE)
                 stages.append({'stage': 'decision_prepare', 'mode': mode, 'status': result.status,
                                'model': result.model, 'ms': result.elapsed_ms, 'answers': dict(result.answers)})
                 if not current(): raise JEVStaleError('JEV准备返回已失效')

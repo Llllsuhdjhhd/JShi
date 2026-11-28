@@ -1,0 +1,246 @@
+"""Deployment facts, material actually supplied to a model, and their role-specific views."""
+from __future__ import annotations
+
+import logging
+import os
+import tomllib
+from dataclasses import replace
+from pathlib import Path
+from statistics import median
+
+_DEFAULT = tomllib.loads(Path(__file__).with_name('deployment.toml').read_text(encoding='utf-8'))
+SCREEN_ACTIONS = ('屏幕微笑', '屏幕点头', '屏幕注视', '屏幕平静', '屏幕摇头', '屏幕疑惑', '屏幕关切')
+SCREEN_AVATAR_RULE = ('当前网页可显示匠石的面部动作。结合现场和自己的态度，需要时在动作项原样选一个：'
+                      + '、'.join(SCREEN_ACTIONS) + '。嘴型随实际播报。')
+
+
+def deployment(data_dir=None):
+    configured = os.getenv('JSHI_DEPLOYMENT_FILE')
+    path = Path(data_dir) / 'deployment.toml' if data_dir else None
+    if configured:
+        path = Path(configured)
+    values = _DEFAULT.copy()
+    if path is not None and (configured or path.exists()):
+        with path.open('rb') as handle:
+            overrides = tomllib.load(handle)
+        for key, value in overrides.items():
+            if key not in values or type(value) is not type(values[key]) or isinstance(value, str) and not value.strip():
+                raise ValueError(f'无效的载体配置项：{key}')
+        values.update(overrides)
+    return values
+
+
+def _name(component):
+    if component is None:
+        return '未登记'
+    return getattr(component, 'model_tag', '') or getattr(component, 'name', '') or type(component).__name__
+
+
+def _models(process, vision, voice):
+    settings = getattr(process, 'model_settings', None)
+    if settings:
+        with settings.lock:
+            models = [f"{slot} 配置 " + '、'.join(_name(model) for model in route.chain)
+                      for slot, route in settings.routes.items()]
+    else:
+        models = [label+' '+_name(model) for label, model in (
+            ('主认知', getattr(process, 'cognition', None)), ('入口', getattr(process, 'entry_model', None)),
+            ('写场', getattr(process, 'write_zone', None)), ('自省', getattr(getattr(process, 'reflection_executor', None), 'model', None)))]
+    if vision and (not settings or 'vision' not in settings.routes):
+        models.append('视觉 '+vision.model)
+    if voice:
+        speech_model = {
+            'online': voice.asr_resource, 'bailian': voice.bailian_asr_model,
+            'deepgram': voice.deepgram_model, 'qwen': voice.qwen_asr_model,
+        }.get(voice.asr_backend)
+        models.append('转写 ' + (speech_model or voice.asr_backend))
+        models.append('合成 ' + (voice.tts_resource if voice.tts_backend == 'online' else voice.tts_backend))
+    return models
+
+
+def _tools(process):
+    service = getattr(process, 'tool_service', None)
+    planner = getattr(service, 'planner', None)
+    engine = getattr(getattr(getattr(service, 'runner', None), 'module', None), 'engine', None)
+    # Read the planner's existing catalog. Discovery can start an external engine.
+    listed = (*getattr(planner, 'engine_tools', ()), *getattr(planner, 'extra_tools', ()))
+    from jshi.tool.stub import StubEngine
+    stub = isinstance(engine, StubEngine)
+    if stub:
+        listed += engine.list_commands()
+    names = list(dict.fromkeys(str(row['name']) for row in listed if row.get('name')))
+    description = _name(engine)
+    if stub:
+        description += '（占位引擎仅回显需求）'
+    if names:
+        return description + '，已登记工具 ' + '、'.join(names[:12]) + ('等' if len(names) > 12 else '')
+    return description + '，工具目录暂未载入'
+
+
+def _host_deployment(process):
+    root = getattr(getattr(process, 'repository', None), 'path', None)
+    return deployment(root.parent if root else None)
+
+
+def available_screen_actions(process, visible):
+    return SCREEN_ACTIONS if visible and _host_deployment(process)['screen_avatar'] else ()
+
+
+def profile(process=None):
+    d = _host_deployment(process)
+    voice = getattr(process, 'voice_config', None)
+    vision = getattr(getattr(process, 'vision', None), 'config', None)
+    face = bool(getattr(vision, 'face_enabled', False))
+    hearing = f"{d['microphones']}，{d['sound_direction']}"
+    if voice:
+        hearing += f"，配置转写后端 {voice.asr_backend}，{'按声纹比对' if voice.identity_mode == 'voiceprint' else '配置按说话人分段，分段本身不确认身份'}"
+    else:
+        hearing += '，本宿主未提供语音设置'
+    sight = f"{d['camera_mount']}，{d['field_of_view']}"
+    if vision:
+        sight += f"，视觉配置{'开启' if vision.enabled else '关闭'}，配置采样间隔 {vision.sample_seconds:g} 秒，识脸配置{'开启' if face else '关闭'}"
+    else:
+        sight += '，本宿主未提供视觉设置'
+    models = _models(process, vision, voice)
+    timing = getattr(process, '_jev_wait_ack_timing', None)
+    wait = '常用等待时间暂无实测'
+    if timing:
+        from jshi.voice.wait_ack import model_key
+        with timing.lock:
+            key = model_key(process)
+            observed = []
+            for level in (1, 2, 3):
+                samples = timing.rows.get(f'{key}:L{level}', ())
+                if samples:
+                    observed.append(f'L{level} {median(samples):.1f} 秒')
+            if observed:
+                wait = '当前主认知近期等待中位数 ' + '、'.join(observed)
+    memory = getattr(process, 'memory', None)
+    return {
+        '载体': d['carrier'], '听': hearing, '看': sight, '镜头关系': d['camera_relation'],
+        '屏幕形象': d['screen_avatar'],
+        '屏幕动作范围': '、'.join(SCREEN_ACTIONS) if d['screen_avatar'] else '未配置',
+        '表达': '，'.join((d['speaker'], d['mobility'], d['manipulation'])),
+        '计算': '，'.join([*models, wait, '同一主体的主认知串行，感知和后台任务可独立运行']),
+        '记忆与工具': f"记忆后端 {_name(getattr(memory, '_backend', memory))}，{d['memory_limits']}；工具引擎 {_tools(process)}，{d['tool_limits']}",
+        '所在': d['location']+'，'+d['audience'],
+    }
+
+
+def face_observation(observation):
+    if not observation or not observation.get('frame') or observation.get('captured') is None:
+        return ''
+    rows = [r for r in observation.get('analysis', ()) if r.get('module') in ('face', 'face_review')
+            and r.get('frame') == observation['frame'] and r.get('observed_at') == observation['captured']]
+    completed = [r for r in rows if r.get('status') == 'completed']
+    if not completed:
+        return '该帧识脸处理失败，身份未知' if any(r.get('status') == 'failed' for r in rows) else '该帧没有可核对的识脸结果'
+    detections = [r['result']['faces'] for r in completed if r['module'] == 'face'
+                  and isinstance((r.get('result') or {}).get('faces'), list)]
+    faces = [face for row in completed for face in ((row.get('result') or {}).get('faces') or ())
+             if isinstance(face, dict) and face.get('basis') != '人体轨迹延续']
+    if any(f.get('object_id') and not f.get('ambiguous') for f in faces):
+        return '该帧有面孔匹配依据'
+    if faces:
+        return '该帧检测到面孔，身份未确认'
+    if detections and not any(detections):
+        return '该帧识脸结果为零张脸，未确认人物'
+    return '该帧没有可确认身份的面孔检测结果'
+
+
+def evidence(request):
+    facts = list(request.perception_facts)
+    roles = set()
+    reference_only = False
+    for part in request.input_parts:
+        if part.get('kind') != 'image':
+            continue
+        url = part.get('image_url') or ''
+        if url.startswith('data:image/') and ';base64,' in url and url.partition(';base64,')[2]:
+            roles.add(part.get('role', 'current'))
+        elif part.get('reference') or url:
+            reference_only = True
+    if reference_only:
+        facts.append('有画面引用')
+    if 'current' in roles:
+        facts.append('请求含当前画面像素')
+    other_roles = sorted(roles - {'current'})
+    if other_roles:
+        labels = {'recent': '前帧', 'memory_overview': '历史照片',
+                  'memory_crop': '历史照片局部', 'focus_detail': '细看局部'}
+        facts.append('附图用途：' + '、'.join(labels.get(role, '参考图') for role in other_roles))
+    if not roles:
+        facts.append('请求未附画面像素')
+    return '，'.join(facts)
+
+
+def describe(request):
+    d = request.deployment_profile or profile()
+    if request.purpose == 'introspection':
+        six = '\n'.join(f'{k}：{d[k]}' for k in ('听','看','表达','计算','记忆与工具','所在'))
+        return (f"自省时的部署：{d['载体']}。{d['镜头关系']}。\n{six}\n"
+                f"屏幕形象配置：{d['屏幕动作范围']}。\n回看当时："
+                + (request.historical_capabilities or '没有关联到当时的能力记录，当时可知与可做的范围待核对。'))
+    if request.purpose.startswith('voice_jev'):
+        return f"载体为{d['载体']}，{d['镜头关系']}。听与看：{d['听']}；{d['看']}。本次：{evidence(request)}；{d['表达']}。"
+    return (f"载体为{d['载体']}，{d['表达']}。视觉配置：{d['看']}。{d['镜头关系']}。所在：{d['所在']}。"
+            f"记忆与工具：{d['记忆与工具']}。片场中以往的设备自述只作历史发言，本轮以部署与取材记录为准。"
+            f"\n本轮取材：{evidence(request)}。"
+            + ('\n'+SCREEN_AVATAR_RULE if d['屏幕形象'] and request.screen_avatar else '\n本轮没有可用的屏幕形象动作。'))
+
+
+def bind(request, process=None, *, facts=(), observation=None):
+    face = face_observation(observation)
+    return replace(request, deployment_profile=profile(process),
+                   perception_facts=tuple(x for x in (*facts, face) if x))
+
+
+def scene_refs(request, segments, source_ids):
+    if request.entry_ref.startswith('activity:'):
+        return (request.entry_ref.removeprefix('activity:'),)
+    if request.evidence.get('activity_id'):
+        return (request.evidence['activity_id'],)
+    if request.entry_ref.startswith('segment:'):
+        source_ids = (request.entry_ref.removeprefix('segment:'),)
+    ids = set(source_ids)
+    return (*ids, *(ref for segment in segments if segment.segment_id in ids for ref in segment.source_ids))
+
+
+def historical(process, subject, refs):
+    store = getattr(process, 'step_inputs', None)
+    return store.capabilities_for(subject, refs) if store else ''
+
+
+def bind_gate(request, gate, batch=(), delivery=None, *, facts=()):
+    sources = {r.get('source') for r in batch}
+    rows = list(facts)
+    if sources & {'voice','microphone','audio'}:
+        rows.append('语音转写')
+    if sources & {'web_text','text'}:
+        rows.append('输入文字')
+    packet = (delivery or {}).get('envelope') or {}
+    observation = packet.get('environment')
+    if packet.get('visual_field') or 'visual_environment' in sources or (observation and observation.get('description')):
+        rows.append('视觉观察文字')
+    bound = bind(request, getattr(gate, 'capability_process', None), facts=rows or ('入口文字材料',),
+                 observation=observation)
+    refs = tuple(r['input_id'] for r in batch if r.get('input_id')) or getattr(gate, 'capability_refs', ())
+    return replace(bound, capability_refs=refs)
+
+
+def snapshot(request):
+    d = request.deployment_profile
+    if not d:
+        return None
+    return {**d, '本轮材料': evidence(request),
+            '本次请求允许屏幕动作': '是' if request.screen_avatar and d['屏幕形象'] else '否'}
+
+
+def confirm(process, request, activity_id):
+    store = getattr(process, 'step_inputs', None)
+    if store is not None and activity_id and request.deployment_profile:
+        try:
+            store.confirm_capabilities(request.subject_state.subject_id, activity_id, request.purpose,
+                                       snapshot(request), request.capability_refs)
+        except OSError:
+            logging.getLogger(__name__).exception('Could not retain capability evidence')

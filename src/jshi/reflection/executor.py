@@ -212,7 +212,10 @@ class ReflectionExecutor:
             from jshi.core.contracts import SubjectState, Provenance
             state = SubjectState(subject_id=subject, identity_summary='', current_stance='',
                                  provenance=Provenance(source='introspection'))
-        request = ModelRequest(purpose='introspection', input_text=text, subject_state=state)
+        from jshi.capabilities import bind, historical
+        past = historical(self.process, subject, (getattr(self, '_record_activity_id', ''),))
+        request = bind(ModelRequest(purpose='introspection', input_text=text, subject_state=state,
+                                    historical_capabilities=past), self.process)
         record = getattr(self.process, '_record_step_input', None)
         if callable(record):
             record(replace(request, system_extra=self.skills[mode].system_extra(request)), self.model,

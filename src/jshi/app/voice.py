@@ -88,6 +88,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             self.delivery.previous = dict(previous[-1].content)
         self.prior_session_spoken = (self.delivery.previous or {}).get("played_text") or ""
         self.jev = jev or VoiceJEV()
+        if isinstance(self.jev, VoiceJEV):
+            self.jev.capability_process = process
         self.face_question = None
         self.face_answer_samples = {}
         self.pending_visual_question = None
@@ -200,7 +202,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self.code_owner.update(saved["codes"])
         self.code_labels.update(saved["labels"])
         review_model = getattr(process, 'person_review_model', None) or getattr(self.jev, 'model', None)
-        self.person_reviewer = JEVSceneWriter(review_model) if review_model is not None else None
+        self.person_reviewer = JEVSceneWriter(review_model, process=process) if review_model is not None else None
         self.person_review_queue = asyncio.Queue(maxsize=1)
         self._last_main_scene_trigger = monotonic()
         self._last_scene_attempt = 0.0
@@ -3460,6 +3462,8 @@ class TextPageState:
 def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=None, local_tts=None, online_speakers=None, *, speaker_models=None, trial_root=None, personal_speakers=None, phone_listener=None):
     from aiohttp import web, ClientSession, ClientTimeout, WSMsgType
 
+    process.voice_config = config
+    process.entry_model = getattr(jev, 'model', None)
     visual = getattr(process, 'vision', None)
     from jshi.voice.direct_reply import reply_state
     from jshi.voice.dialogue import dialogue_state
@@ -3544,6 +3548,10 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         original_judge = judge
         judge = copy(judge)
         judge._cooldown_owner = original_judge
+        if isinstance(judge, VoiceJEV):
+            judge.capability_process = process
+            judge.capability_activity = 'jev-'+envelope.input_id
+            judge.capability_refs = (envelope.input_id,)
         from jshi.core.person_names import known_names, visual_labels
         result = await asyncio.to_thread(judge.decide_envelope, subject_id, envelope,
             {'_decision_entry': entry_bridge(decision_service(process)),
@@ -3604,7 +3612,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         nonlocal text_jev_error, text_jev_writer
         model = getattr(process, 'person_review_model', None) or getattr(jev, 'model', None)
         if text_jev_writer is None:
-            text_jev_writer = JEVSceneWriter(model)
+            text_jev_writer = JEVSceneWriter(model, process=process)
         text_jev_writer.model = model
         writer = text_jev_writer
         for _ in range(4):

@@ -437,7 +437,8 @@ def recent_material(snapshot, main_scene, cap=RECENT_MATERIAL_CHARS):
 
 
 class JEVSceneWriter:
-    def __init__(self, model):
+    def __init__(self, model, *, process=None):
+        self.capability_process = process
         self.model = model
         self._unavailable_until = 0.0
 
@@ -501,6 +502,8 @@ class JEVSceneWriter:
         request = ModelRequest(purpose="voice_jev_scene", input_text=user, persona_user_text=user,
             subject_state=SubjectState(subject_id, "匠石", "整理JEV片场"),
             system_extra=SCENE_INSTRUCTION + "\nJSON Schema：" + json.dumps(schema, ensure_ascii=False))
+        from jshi.capabilities import bind_gate
+        request = bind_gate(request, self, facts=('交往片场与事件文字',))
         if on_request:
             on_request(request)
         try:

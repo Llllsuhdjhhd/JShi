@@ -433,6 +433,7 @@ class VoiceJudgmentMixin:
         from copy import copy
         gate_snapshot = copy(self.jev)
         gate_snapshot._cooldown_owner = self.jev
+        gate_snapshot.capability_activity = prompt_activity_id
 
         def run():
             if hasattr(self.jev, "decide_batch"):

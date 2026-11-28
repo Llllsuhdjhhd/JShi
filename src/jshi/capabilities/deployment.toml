@@ -1,0 +1,15 @@
+# 可复制到主体数据目录 deployment.toml，按本机实际安装填写。
+carrier = "电脑"
+microphones = "数量及远近场未登记"
+sound_direction = "定位能力未登记"
+camera_mount = "固定或可动未登记"
+field_of_view = "视野未登记"
+camera_relation = "绑定镜头是匠石观察现场的视角，朝向镜头是方向线索，受话对象仍需现场依据"
+speaker = "可通过已连接的扬声器播报"
+screen_avatar = true
+mobility = "不能自行移动"
+manipulation = "不能操作实物"
+memory_limits = "按当前人物、范围和档位检索，可能遗漏"
+tool_limits = "工具须经实际执行和结果核对"
+location = "放置地点未登记"
+audience = "通常面对的人未登记"

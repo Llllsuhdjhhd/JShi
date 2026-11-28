@@ -177,6 +177,9 @@ def test_actual_cognition_request_uses_jev_gate_and_failure_does_not_commit(stor
     process.cognition.fail = 'text-only'
     process._cognize_once(current,(),activity_id='text-only')
     assert process.cognition.requests[-1].input_parts[0]['kind']=='media_status'
+    from jshi.capabilities import evidence
+    assert '请求含当前画面像素' in evidence(process.cognition.requests[-2])
+    assert '请求未附画面像素' in evidence(process.cognition.requests[-1])
     assert not store.was_presented('stone',('fact',),frame)
     process.cognition.fail = False
     process._cognize_once(current,(),activity_id='success')

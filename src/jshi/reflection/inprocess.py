@@ -286,7 +286,12 @@ class InProcessReflection(IntrospectionPort):
             status=IntrospectionStatus.QUEUED, reason='conversation_priority')
 
     def collect_question(self, request: IntrospectionRequest) -> dict:
-        return freeze_question_materials(request, self.ledger, self.memory, self.repository)
+        frozen = freeze_question_materials(request, self.ledger, self.memory, self.repository)
+        from jshi.capabilities import historical, scene_refs
+        ids = [row[0] for row in frozen['references'].values()]
+        refs = scene_refs(request, self.ledger.list_experiences(request.subject_id), ids)
+        frozen['historical_capabilities'] = historical(self._process, request.subject_id, refs)
+        return frozen
 
     def prepare_question(self, request: IntrospectionRequest, *, collected=None) -> dict:
         """Compute a replayable answer without publishing any candidate or subject history."""
@@ -296,7 +301,8 @@ class InProcessReflection(IntrospectionPort):
             raise ValueError("question snapshot does not match the request")
         refs = collected["references"]
         scene = IntrospectionScene(request=request, window=(request.entry_at, request.entry_at),
-                                   text=collected["text"], source_ids=tuple(row[0] for row in refs.values()))
+                                   text=collected["text"], source_ids=tuple(row[0] for row in refs.values()),
+                                   historical_capabilities=collected.get("historical_capabilities", ""))
         counts = collected["counts"]
         recall_question = request.origin == "recall_reprocess"
         insufficient = (recall_question and not counts["M"]) or (
@@ -387,11 +393,16 @@ class InProcessReflection(IntrospectionPort):
     def _model_request(
         self, request: IntrospectionRequest, scene: IntrospectionScene
     ) -> ModelRequest:
-        return ModelRequest(
-            purpose="introspection",
+        from jshi.capabilities import bind, historical, scene_refs
+        past = scene.historical_capabilities
+        if past is None:
+            refs = scene_refs(request, scene.segments, scene.source_ids)
+            past = historical(self._process, request.subject_id, refs)
+        return bind(ModelRequest(
+            purpose="introspection", historical_capabilities=past,
             input_text=scene.text,
             subject_state=self._subject_state(request.subject_id),
-        )
+        ), self._process)
 
     def _subject_state(self, subject_id: str) -> SubjectState:
         if self._subject_state_factory is not None:
