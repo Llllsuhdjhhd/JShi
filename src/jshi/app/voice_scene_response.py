@@ -68,12 +68,16 @@ class VoiceSceneResponseMixin:
         while envelope.source == 'initiative' and envelope.visual_snapshot_id:
             vision = getattr(self.process, 'vision', None)
             if not vision or not await asyncio.to_thread(vision.store.contact_is_live, self.subject_id, envelope.visual_snapshot_id):
-                return True, None
+                return True, None, envelope
             revision = await asyncio.to_thread(vision.store.annotation_revision, self.subject_id)
             observation = await asyncio.to_thread(vision.store.snapshot, envelope.visual_snapshot_id, self.subject_id)
             if not observation:
-                return True, None
+                return True, None, envelope
             material, image_parts, anchor, scene_key, pending = await self._scene_material(envelope, vision, observation)
+            from dataclasses import replace
+            envelope = self.environment_scene.freeze(replace(envelope, visual_field_anchor=anchor, environment_scene={}),
+                                                     material.get('视觉场与新图'))
+            material['本轮环境场'] = envelope.environment_inputs()
             from copy import copy
             from jshi.voice.jev import VoiceJEV
             gate = self.jev
@@ -92,7 +96,7 @@ class VoiceSceneResponseMixin:
                     or self.entry_scheduler.schedule.blocks_start()
                     or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}
                     or not await asyncio.to_thread(vision.store.contact_is_live, self.subject_id, envelope.visual_snapshot_id)):
-                return True, None
+                return True, None, envelope
             if revision != await asyncio.to_thread(vision.store.annotation_revision, self.subject_id):
                 continue
             if plan is not None:
@@ -106,7 +110,7 @@ class VoiceSceneResponseMixin:
                 if plan.items:
                     item = plan.items[0]
                     if item.channel == 'embodied' and item.text not in available_screen_actions(self.process, self.screen_avatar):
-                        return True, ResponsePlan('wait')
+                        return True, ResponsePlan('wait'), envelope
                     self.face_question = None
                     if (item.channel == 'verbal' and material.get('同场邻近发言')
                             and not material['同场邻近发言']['重叠声音'] and getattr(vision.config,'portrait_enabled',False)):
@@ -126,6 +130,6 @@ class VoiceSceneResponseMixin:
                     call = {'route': 'self_reply', 'source': 'visual_environment', 'basis': material['关注线索']}
                     await self._direct_reply(item.text, envelope.speaker.object_id, epoch, envelope, (), call,
                                              channel=item.channel)
-                return True, plan
+                return True, plan, envelope
             break
-        return False, None
+        return False, None, envelope

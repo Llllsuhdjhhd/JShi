@@ -208,7 +208,10 @@ def test_standalone_text_jev_question_is_shared_with_main(process):
             response=await client.post('/text-input',headers=headers,json={'object_id':'lux-id','text':'杭州'})
             assert response.status==200
             assert (await response.json())['route']=='main'
-            assert '你要哪个城市的天气？' in build_user(process.cognition.requests[-1])
+            main_text = build_user(process.cognition.requests[-1])
+            assert '你要哪个城市的天气？' in main_text
+            assert '【输入当时的环境场】' in main_text and '言2' in main_text
+            assert '键入' in main_text
             before=len(process.cognition.requests)
             response=await client.post('/text-input',headers=headers,json={'object_id':'lux-id','text':'我在跟旁边的人说话'})
             body=await response.json()

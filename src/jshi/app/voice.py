@@ -57,6 +57,7 @@ from jshi.voice.contracts import Transcript
 from jshi.voice.volc import VolcVoice
 
 
+from jshi.core.environment_scene import EnvironmentScene, main_scene
 from .voice_judge import VoiceJudgmentMixin
 from .voice_scene_response import VoiceSceneResponseMixin
 from .voice_turn import VoiceTurnMixin
@@ -95,6 +96,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self.face_answer_samples = {}
         self.pending_visual_question = None
         self.recent_scene_voice = None
+        self.environment_scene = EnvironmentScene()
         self.last_visual_action = None
         from jshi.decision import decision_service
         from jshi.voice.entry_scheduler import EntryScheduler
@@ -382,6 +384,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 original=self.source_speakers[iid]
                 self.annotations[iid]=replace(original,object_id=target_id,label=target.label,
                     status='recognized',method='manual_annotation' if basis.startswith('manual') else 'voiceprint_match')
+                self.environment_scene.feedback(iid, target.label, '已确认', basis,
+                    '人工标注' if basis.startswith('manual') else '声纹关联', self.assign_code(target_id, target.label))
             self.scene=deque((replace(u,speaker=self.annotations.get(u.input_id,u.speaker)) for u in self.scene),maxlen=24)
             keys.append(key)
         return keys
@@ -399,6 +403,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             current=self.annotations.get(iid)
             if original and current and current.object_id==link['target']:
                 self.annotations[iid]=original
+                self.environment_scene.feedback(iid, original.label, original.status, '撤销先前关联，恢复原归属', '人工标注', revoked=True)
                 transcript=self.input_records.get(iid,{}).get('transcript')
                 if transcript is not None:
                     for table,key in ((self.identities.tracks,transcript.track_id),
@@ -763,6 +768,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             utterance = SceneUtterance(text, evidence, start, start, input_id=iid, received_at_ms=at,
                                        identity_note='文字输入；人物由用户选择，不是声纹确认')
             self.scene.append(utterance)
+            self.environment_scene.observe(utterance, code_of=self.assign_code)
             self.input_records[iid] = {'pcm': None, 'received_at_ms': at, 'at': monotonic()}
             self.record('typed_input_timing', {
                 'input_id':iid, **receipt, 'typed_started_at_ms':typed_wall,
@@ -1214,6 +1220,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         old = [row['transcript'].text for _, row in rows]
         if (transcript.audio_kind == 'revision_context' or
                 len({row['transcript'].speaker_cluster_id or row['transcript'].track_id for _, row in rows}) > 1):
+            self.environment_scene.revise_transcript(ids, transcript.text, unaligned=True)
             correction = '【跨声音转写修订】原多段声音收到整体修订：“' + transcript.text + '”；字词与各人物尚未重新对齐，不把修订全文归给某一人。'
             self.record('voice_asr_cross_speaker_revision', {'input_ids': ids, 'text': transcript.text,
                 'start_ms': transcript.start_ms, 'end_ms': transcript.end_ms})
@@ -1250,6 +1257,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         # Keep the original audio/evidence; a text correction cannot rename a person.
         for _, row in rows[1:]:
             row['superseded_by'] = first_id
+        self.environment_scene.revise_transcript(ids, transcript.text)
         self.dialogue.revise_input(self.subject_id, ids, transcript.text)
         correction = '【语音识别修订】此前转写“' + ' / '.join(old) + '”应为“' + transcript.text + '”；同一段声音的文字修正，不是新发言，不据此改变人物归属。'
         self.record('voice_asr_revision', {'input_ids': ids, 'previous': old,
@@ -1519,6 +1527,10 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             speaker = self.annotations.get(iid) or (utterance.speaker if utterance else original)
             code = person or (self.assign_code(speaker.object_id, speaker.label)
                 if speaker and speaker.status == 'recognized' else 'unknown')
+            if speaker:
+                self.environment_scene.feedback(iid, speaker.label, speaker.status,
+                    '撤销本句人工关联，恢复原归属' if undo else '用户选择本句并标注发言人', '人工标注',
+                    code if code != 'unknown' else '', revoked=undo)
             corrected.append({'ref': iid, 'text': transcript.text,
                 'at': utterance.received_at_ms if utterance else record.get('asr_returned_at_ms'),
                 'old_person': self.assign_code(original.object_id, original.label)
@@ -1695,6 +1707,9 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 continue
             item = {**item, 'input_id': u.input_id}
             accepted.append(item)
+            if oid and (candidate := self.process.profiles.get(oid)):
+                self.environment_scene.feedback(u.input_id, candidate.label, '复核建议（'+item['level']+'）',
+                    item.get('evidence') or '独立人物复核未提供进一步依据', '人物复核', item['speaker_pick'])
             self.record('voice_identity_suggestion', {'input_id': u.input_id, **item,
                 'source': '独立人物判断建议，交给下一次JEV评估，不改本轮与档案'})
         # An unvalidated free-text conclusion cannot bypass rejected judgments.
@@ -2193,6 +2208,9 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 if profile is not None and profile.status != 'rejected':
                     speaker = replace(speaker, object_id=profile.object_id, label=profile.label,
                                       method='score_confirmation', status='recognized')
+                    self.environment_scene.feedback(utterance.input_id, speaker.label, speaker.status,
+                        '同人三档分数确认：' + score_identity['rule'], '分数确认',
+                        self.assign_code(profile.object_id, profile.label))
                     if persist:
                         self.record('voice_attribution', {'input_id': utterance.input_id,
                             'voice_initial': asdict(self.source_speakers.get(utterance.input_id, utterance.speaker)),
@@ -2221,10 +2239,15 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     if profile is not None:
                         speaker = replace(speaker, object_id=oid, label=profile.label,
                             method="jev_attribution", status="recognized" if item.speaker_level == "确定" else "provisional")
+                        if item.speaker_reason:
+                            self.environment_scene.feedback(utterance.input_id, speaker.label, speaker.status,
+                                item.speaker_reason, '入口判断', item.speaker_pick)
                 elif (item.speaker_pick in {"unknown", "new"} and item.speaker_reason
                       and (initial.method == "voiceprint_match" or speaker.method == 'personal_classifier' or score_override)):
                     speaker = replace(speaker, object_id="input:" + utterance.input_id, label="声音归属待定",
                         method="unassigned_audio", status="unknown", confidence=None, voiceprint_id="")
+                    self.environment_scene.feedback(utterance.input_id, speaker.label, speaker.status,
+                        item.speaker_reason, '入口判断')
                 if score_override:
                     speaker = replace(speaker, method='context_score_override')
                 if persist:
@@ -2583,6 +2606,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                         self.candidate_cache[transcript.input_id] = [{"object_id": evidence.object_id, "label": evidence.label,
                             "score": None, "source": "temporary_voice"}, *[row for row in found if row["object_id"] != evidence.object_id]]
                     self.scene.append(utterance)
+                    self.environment_scene.observe(utterance, self.sound_code(utterance), self.assign_code)
                     if evidence.status == "unknown":
                         saved = self.unknown_inputs.append(utterance.input_id,
                             "input:" + utterance.input_id if evidence.method == "unassigned_audio" else evidence.object_id,
@@ -2950,8 +2974,12 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                             exclude={u.input_id for u in current} | self.process.pending_scene.input_ids(self.subject_id)),
                         voice_delivery=True,
                         parts=(InputPart('text', text), *envelope.parts[1:]))
-                if envelope.jev_calls and not envelope.visual_snapshot_id:
-                    call = envelope.jev_calls[-1]
+                scene, call = main_scene(envelope.jev_calls, current)
+                if scene:
+                    envelope = replace(envelope, environment_scene=scene)
+                if call is None and envelope.jev_calls:
+                    call = envelope.jev_calls[-1]  # Older gate records have no frozen field.
+                if call and (scene or not envelope.visual_snapshot_id):
                     envelope = replace(envelope, visual_snapshot_id=call.get('visual_snapshot_id', ''),
                                        visual_field_anchor=call.get('visual_field_anchor', ''),
                                        visual_frames=tuple(call.get('visual_frames', ())),
@@ -3522,6 +3550,8 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
     text_page = TextPageState(scene_store, WakeQueue(), reply_state(process))
     initiative_processing = False
 
+    text_environment = EnvironmentScene()
+
     async def judge_standalone(envelope, *, waiting_allowed=False):
         from jshi.voice.jev_scene import JEVSceneStore
         import hashlib
@@ -3540,11 +3570,9 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         unwritten = material['events']
         prepare_started = monotonic()
         envelope = await asyncio.to_thread(pack_input, envelope, visual, subject_id)
-        prepared = monotonic()
         judge = jev or VoiceJEV()
         def capture(request):
             process._record_step_input(request, judge.model, subject_id=subject_id, activity_id='jev-'+envelope.input_id)
-        jev_started = monotonic()
         from jshi.voice.wait_ack import wait_timing, model_key
         from jshi.voice.jev_material import task_context
         tasks = await asyncio.to_thread(task_context, process, subject_id, [envelope.speaker])
@@ -3560,6 +3588,11 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             judge.capability_activity = 'jev-'+envelope.input_id
             judge.capability_refs = (envelope.input_id,)
         from jshi.core.person_names import known_names, visual_labels
+        field_labels = visual_labels(process.profiles, codes) if visual else {}
+        packed = await asyncio.to_thread(packet, envelope, visual, subject_id, label=field_labels.get)
+        envelope = text_environment.freeze(envelope, packed.get('visual_field'), code_of=lambda oid, name: selected_code if oid == envelope.speaker.object_id else '')
+        packed['environment_scene'] = envelope.environment_inputs()
+        jev_started = monotonic()
         result = await asyncio.to_thread(judge.decide_envelope, subject_id, envelope,
             {'_decision_entry': entry_bridge(decision_service(process)),
              'state':'completed', 'unwritten':unwritten,
@@ -3568,14 +3601,14 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                              allow_general=judge.mode != 'legacy'), 'person_code':selected_code or 'unknown'}),
              'conversation':dialogue.recent(subject_id, exclude={envelope.input_id}, include_ids=True),
              'task_context':tasks, 'selected_person_code':selected_code or 'P1',
-             '_field_labels': visual_labels(process.profiles, codes) if visual else {},
+             '_input_packet': packed,
              'named_people': known_names(codes, process.profiles),
              'waiting':wait_timing(process).guidance(model_key(process), allowed=waiting_allowed, mode='text')}, vision=visual, on_request=capture,
             is_current=lambda: scene_store.state['generation'] == generation
                 and process.pending_scene.shared_revision(subject_id) == shared_revision)
         jev_finished = monotonic()
         record = judgment_record(result, input_ids=[envelope.input_id], mode=getattr(judge, 'mode', 'legacy'),
-            ms=round((jev_finished-jev_started)*1000, 1), input_prepare_ms=round((prepared-prepare_started)*1000, 1),
+            ms=round((jev_finished-jev_started)*1000, 1), input_prepare_ms=round((jev_started-prepare_started)*1000, 1),
             prompt_activity_id='jev-'+envelope.input_id)
         record.update(direct_reply=result.direct_reply, waiting_reply=result.waiting_reply,
                       front_choice=result.front_choice, route=result.route)
@@ -4003,6 +4036,10 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         success = False
         quiet = False
         try:
+            if not ids and any(x.source in {'perception','visual_contact'} for x in batch):
+                envelope = await asyncio.to_thread(pack_input, envelope, visual, subject_id)
+                packed = await asyncio.to_thread(packet, envelope, visual, subject_id)
+                envelope = text_environment.freeze(envelope, packed.get('visual_field'))
             def run():
                 from jshi.subject.cancellation import generation_scope, check
                 with generation_scope(lambda: not initiative_cancelled):

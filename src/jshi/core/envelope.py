@@ -82,6 +82,8 @@ class InputEnvelope:
     visual_field_anchor: str = ""  # Latest sampled frame when this input's visual context was frozen.
     visual_frames: tuple[tuple[str, float], ...] = ()  # Frozen speech handoff, in capture order.
 
+    environment_scene: dict = field(default_factory=dict)  # Frozen cross-modal materials at entry.
+
     def __post_init__(self) -> None:
         if not self.speaker.object_id and self.speaker.status == "unknown":
             object.__setattr__(self, "speaker", replace(self.speaker, object_id="input:" + self.input_id))
@@ -96,6 +98,10 @@ class InputEnvelope:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    def environment_inputs(self):
+        """The gate already receives the visual portion in its frame-indexed material."""
+        return {k:v for k,v in self.environment_scene.items() if k != '视觉场与新图'}
 
     def context_note(self) -> str:
         notes = ["【输入信封】来源：" + self.source + "；文字与可选媒体已统一封装。设备来源不等于说话人身份。"]

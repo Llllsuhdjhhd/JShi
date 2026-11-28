@@ -33,6 +33,7 @@ class FaceReferences:
                 create table if not exists face_labels(seq integer primary key, subject text not null,
                     face text not null, old_owner text not null, owner text not null, frame text not null,
                     basis text not null, recorded real not null);
+                create table if not exists face_label_reasons(seq integer primary key, reason text not null);
                 create index if not exists face_label_subject on face_labels(subject,seq);
                 create table if not exists samples(subject text, face text, hash text, image blob,
                     feature text, observed real, frame text not null default '', primary key(subject,face,hash));
@@ -126,22 +127,33 @@ class FaceReferences:
             return dict(c.execute(f'select face,object_id from faces where subject=? and face in ({marks})',
                                   (subject, *faces)))
 
-    def bind(self, subject, face, object_id, *, basis, frame=""):
+    def bind(self, subject, face, object_id, *, basis, frame="", reason=""):
         if not object_id or basis not in ('main_visual_association', 'spoken_identity_confirmation', 'manual'):
             raise ValueError('explicit visual identity association required')
         with self.lock, sqlite3.connect(self.path) as c:
             c.execute('begin immediate')
-            row = c.execute('select object_id from faces where subject=? and face=?', (subject,face)).fetchone()
+            row = c.execute('select object_id,basis from faces where subject=? and face=?', (subject,face)).fetchone()
             if row is None:
                 raise KeyError('face unavailable')
-            if row[0] and row[0] != object_id and basis != 'manual':
+            old_owner, old_basis = row
+            if old_owner and old_owner != object_id and basis != 'manual':
                 raise ValueError('existing identity conflict requires manual correction')
-            if row[0] != object_id:
-                c.execute('insert into face_labels(subject,face,old_owner,owner,frame,basis,recorded) values(?,?,?,?,?,?,?)',
-                          (subject,face,row[0],object_id,frame,basis,time()))
-            c.execute('update faces set object_id=?,basis=? where subject=? and face=?', (object_id,basis,subject,face))
-            revision = c.execute('select max(seq) from face_labels where subject=? and face=?',
-                                 (subject,face)).fetchone()[0]
+            latest = c.execute("""select l.seq,r.reason from face_labels l left join face_label_reasons r
+                on r.seq=l.seq where l.subject=? and l.face=? order by l.seq desc limit 1""",
+                (subject, face)).fetchone()
+            revision = latest[0] if latest else None
+            priority = {'main_visual_association': 1, 'spoken_identity_confirmation': 2, 'manual': 3}
+            stronger = priority[basis] > priority.get(old_basis, 0)
+            supplies_reason = reason and basis == old_basis and (not latest or not latest[1])
+            if old_owner != object_id or stronger or supplies_reason:
+                revision = c.execute("""insert into face_labels(subject,face,old_owner,owner,frame,basis,recorded)
+                    values(?,?,?,?,?,?,?)""", (subject,face,old_owner,object_id,frame,basis,time())).lastrowid
+                if reason:
+                    c.execute('insert into face_label_reasons values(?,?)', (revision, reason[:160]))
+                c.execute('update faces set object_id=?,basis=? where subject=? and face=?',
+                          (object_id,basis,subject,face))
+            else:
+                basis = old_basis
         # Project the committed label into the separate photo store. On retry, use the
         # durable revision log, since faces.object_id already contains the new owner.
         from jshi.recognition.photos import PersonPhotos
@@ -296,10 +308,10 @@ class LocalFaces:
                         self.matches[track] = TrackMatch(box, observed_at, observed_at, match)
             return {'faces':result}
 
-    def bind(self, subject, face, object_id, *, basis, frame=""):
+    def bind(self, subject, face, object_id, *, basis, frame="", reason=""):
         if not self.config.portrait_enabled or self.references is None:
             raise ValueError('automatic face references disabled or unavailable')
         with self.track_lock:
-            result = self.references.bind(subject, face, object_id, basis=basis, frame=frame)
+            result = self.references.bind(subject, face, object_id, basis=basis, frame=frame, reason=reason)
             self.matches.clear()
             return result

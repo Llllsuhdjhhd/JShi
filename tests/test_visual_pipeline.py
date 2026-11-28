@@ -293,14 +293,14 @@ def test_cognition_face_association_is_internal_and_does_not_become_robot_speech
     from jshi.models import ModelResponse,ResponsePlan,ResponseItem
     calls=[]
     process=SubjectProcess.__new__(SubjectProcess)
-    process.vision=SimpleNamespace(associate_face=lambda *a:calls.append(a),store=SimpleNamespace(error=lambda *a:None))
+    process.vision=SimpleNamespace(associate_face=lambda *args, reason:calls.append((*args, reason)),store=SimpleNamespace(error=lambda *a:None))
     process.profiles=SimpleNamespace(get=lambda oid:object() if oid=='lux' else None)
     process.repository=SimpleNamespace(add_history=lambda record:None)
     current=SimpleNamespace(visual_snapshot={'frame':'photo'},object_codes=(('lux','P1'),))
     response=ModelResponse(model='fake',response_plan=ResponsePlan('respond',items=(
         ResponseItem('embodied','关联面孔 F1 P1：对方明确指认'),ResponseItem('verbal','你好'))))
     result=process._apply_visual_associations('stone',current,response)
-    assert calls==[('stone','photo','F1','lux')]
+    assert calls==[('stone','photo','F1','lux','对方明确指认')]
     assert [item.text for item in result.response_plan.items]==['你好']
     calls.clear()
     process._apply_visual_associations('stone',current,response,allowed=False)

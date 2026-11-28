@@ -71,8 +71,11 @@ def test_overlap_capture_changes_and_gaps_require_new_measurement(observed_faces
     assert len(measured) == 16
 
 
-def test_track_continuity_cannot_create_an_identity_association():
-    face = {'face':'F1', 'object_id':'x', 'basis':'人体轨迹延续'}
+@pytest.mark.parametrize('face', [
+    {'face': 'F1', 'object_id': 'x', 'basis': '人体轨迹延续'},
+    {'face': 'F1', 'ambiguous': True},
+])
+def test_uncertain_face_cannot_create_an_identity_association(face):
     store = SimpleNamespace(evidence=lambda *_: [
         {'module':'face','status':'completed','result':{'faces':[face]}}])
     with pytest.raises(ValueError, match='missing or ambiguous'):

@@ -1,4 +1,5 @@
 """All producers yield text and optional media before the shared JEV entry."""
+from copy import deepcopy
 from dataclasses import asdict, replace
 from .envelope import InputPart
 
@@ -11,9 +12,11 @@ def pack_input(envelope, vision=None, subject_id='', *, observation=None, contac
     if observation is None and vision:
         read_pair = getattr(vision.store, 'input_observation', None)
         speech = getattr(vision.store, 'speech_observation', None)
-        if speech and envelope.source in ('voice', 'microphone'):
+        if speech and envelope.source in ('voice', 'microphone', 'web_text'):
             starts = (u.recorded_start_at_ms / 1000 for u in envelope.current_utterances if u.recorded_start_at_ms)
             observation, anchor, frames = speech(subject_id, contact_snapshots, min(starts, default=None))
+            if envelope.source == 'web_text':
+                frames = frames[-1:]  # A keystroke has no speech span. Bind its latest available sample.
         elif read_pair:
             observation, anchor = read_pair(subject_id)
         else:
@@ -43,6 +46,8 @@ def packet(envelope, vision=None, subject_id='', *, label=None):
             'times':[{'input_id':u.input_id,'start_ms':u.start_ms,'end_ms':u.end_ms,
                       'captured_start_ms':u.recorded_start_at_ms,'captured_end_ms':u.recorded_end_at_ms,
                       'received_ms':u.received_at_ms} for u in envelope.current_utterances]}
+    if envelope.environment_scene:
+        data['environment_scene'] = envelope.environment_inputs()
     if vision and envelope.visual_snapshot_id:
         data['environment'] = vision.store.snapshot(envelope.visual_snapshot_id, subject_id)
         if data['environment']:
@@ -53,7 +58,10 @@ def packet(envelope, vision=None, subject_id='', *, label=None):
     if vision:
         from jshi.vision.jev_field import jev_field
         anchor = envelope.visual_field_anchor or (data.get('environment') or {}).get('frame')
-        field, _ = jev_field(vision, subject_id, anchor, label=label)
+        if envelope.environment_scene:
+            field = deepcopy(envelope.environment_scene.get('视觉场与新图', {}))
+        else:
+            field, _ = jev_field(vision, subject_id, anchor, label=label)
         if field:
             data['visual_field'] = field
         if envelope.visual_frames:

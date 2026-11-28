@@ -3,6 +3,7 @@ from collections import Counter
 import json
 
 from jshi.textutil import query_terms
+from .contact_sheet import sample_time
 from .evidence import visible_people
 from .labels import annotation_revision, frame_evidence
 from .scene import layout_signature, place_experience
@@ -126,17 +127,59 @@ def _clip(text, size):
     return text if len(text) <= size else text[:size - 1] + '…'
 
 
-def _labels(c, subject, row, label, aliases, face_enabled):
-    frame = row['frame']
+def _frame_people(analysis, row, label, aliases):
+    # Review is asynchronous. Only a matching frame, sample time and face box can
+    # update a detector result. Unknown faces need distinct local references too.
+    faces = []
+    boxes = {}
+    for entry in analysis:
+        if (entry.get('module') not in {'face', 'face_review'} or entry.get('status') != 'completed'
+                or entry.get('frame') != row['frame'] or entry.get('observed_at') != row['captured']):
+            continue
+        for face in (entry.get('result') or {}).get('faces', ()):
+            box = tuple(face.get('box') or ())
+            if entry['module'] == 'face_review' and box in boxes:
+                index = boxes[box]
+                faces[index] = {**faces[index], **face}
+            else:
+                if box:
+                    boxes[box] = len(faces)
+                faces.append(face)
+    counts = Counter(face.get('face') for face in faces)
     people = []
-    if face_enabled:
-        analysis = frame_evidence(c, subject, frame)
-        owners = visible_people({'analysis': analysis, 'frame':frame, 'captured':row['captured']})
-        for owner, basis in owners.items():
+    for index, face in enumerate(faces, 1):
+        ref = face.get('face')
+        ambiguous = face.get('ambiguous') or (ref and counts[ref] > 1)
+        owner = '' if ambiguous else face.get('object_id') or ''
+        known_ref = ref and not ambiguous
+        if not known_ref:
+            ref = f"图{row['seq']}面{index}"
+        if owner:
             name = label(owner) if label else None
             if not name:
                 name = aliases.setdefault(owner, '关联人物' + str(len(aliases) + 1))
-            people.append({'label': name, 'basis': basis, 'object_id': owner})
+            basis = face.get('basis') or '本帧人脸与已关联参考照匹配'
+            if face.get('association_basis'):
+                basis += '；' + face['association_basis']
+                if face.get('association_reason'):
+                    basis += '，依据：' + face['association_reason']
+                if face.get('association_at'):
+                    basis += '（关联于' + sample_time(face['association_at']) + '）'
+        else:
+            name = ref
+            basis = '同一面孔参考，姓名未知' if known_ref else '只定位本帧面孔，跨帧归属未知'
+        box = face.get('box') or ()
+        if (len(box) == 4 and all(type(v) in (float, int) and 0 <= v <= 1 for v in box)
+                and box[0] < box[2] and box[1] < box[3]):
+            x = (box[0] + box[2]) / 2
+            basis += '，位于画面' + ('左侧' if x < 1/3 else '右侧' if x > 2/3 else '中部')
+        people.append({'label': name, 'face_ref': ref, 'basis': basis, 'object_id': owner})
+    return people
+
+
+def _labels(c, subject, row, label, aliases, face_enabled):
+    frame = row['frame']
+    people = _frame_people(frame_evidence(c, subject, frame), row, label, aliases) if face_enabled else []
     info = place_experience(c, subject, frame, json.loads(row['detections'] or '[]'))
     place = {'name':info['place'], 'status':info['status']} if info.get('place') else {}
     return {'people':people, 'place':place}

@@ -17,7 +17,7 @@ _WALL_MS = {'at', 'at_ms', 'scene_at', 'received_ms', 'captured_start_ms', 'capt
 _WALL_SECONDS = {
     'captured', 'completed', 'described_at', 'captured_at', 'received_at', 'source_time',
     'observed_at', 'completed_at', 'description_at',
-    'cached_at', 'updated_at',
+    'cached_at', 'updated_at', 'association_at',
 }
 _DURATION_MS = {'start_ms', 'end_ms', 'gap_ms'}
 
@@ -128,5 +128,5 @@ def compact_jev_input(payload):
             'start_ms/end_ms仍为音频内偏移毫秒，gap_ms仍为间隔毫秒，与事件时间不同。'
         )
         if envelope and envelope.get('visual_field'):
-            target['time_basis'] += '视觉图目的采样时间含当地日期和时区；图目的相对秒以本次最新采样为零。'
+            target['time_basis'] += '环境场的发生、获知和图目采样时间含当地日期和时区；图目的相对秒以本次最新采样为零。'
     return result

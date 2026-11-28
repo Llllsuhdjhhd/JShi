@@ -284,8 +284,12 @@ def test_speech_selects_first_and_last_and_only_consumes_explicit_coverage(proce
             assert record['judged'] and record['route'] == 'main', record
             assert [p['reference'] for p in record['input_parts'] if p['kind']=='image'] == [frames[0], frames[2]]
             assert record['visual_frames'] == ((frames[0], at), (frames[2], at+2))
+            scene = record['environment_scene']
+            assert scene['本批输入及新到的材料'][0]['条目'] == '言1'
+            assert '待判断的视觉线索' not in scene['视觉场与新图']
             assert bool(c.wakeups.pending_contact()) == (not covered)
             request = model.requests[0]
+            assert '本轮环境场' in request.input_text and '言1' in request.input_text
             assert '有人举起杯子' in request.input_text and 'V0' in request.system_extra
             assert not request.input_parts and all(frame not in request.input_text for frame in frames)
             if covered:
@@ -293,6 +297,7 @@ def test_speech_selects_first_and_last_and_only_consumes_explicit_coverage(proce
                 c.enqueue_turn(speech_envelope(c.session_id, (u,), (u,), speaker, u.text, (record,)))
                 await asyncio.wait_for(c.turn_queue.join(), 3)
                 main = next(req for req in process.cognition.requests if req.purpose == 'subject_activity')
+                assert '输入当时的环境场' in main.transport_context and '言1' in main.transport_context
                 photos = [p for p in main.input_parts if p.get('image_url')]
                 assert len(photos) == 2
                 assert '本轮起始观察' in photos[0]['label'] and '本轮最新采样' in photos[1]['label']

@@ -31,7 +31,7 @@ class VoiceTurnMixin:
     async def _respond(self, envelope, epoch: int) -> ResponsePlan | None:
         loop = asyncio.get_running_loop()
         if envelope.source == 'initiative' and envelope.visual_snapshot_id:
-            handled, plan = await self._respond_to_scene(envelope, epoch)
+            handled, plan, envelope = await self._respond_to_scene(envelope, epoch)
             if handled:
                 return plan
         preparation_started = monotonic()

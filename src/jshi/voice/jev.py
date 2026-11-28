@@ -339,7 +339,10 @@ class VoiceJEV:
 
     def decide_envelope(self, subject_id, envelope, delivery, *, vision=None, on_request=None, is_current=None):
         from jshi.core.inputpack import packet
-        delivery = {**delivery, 'envelope': packet(envelope, vision, subject_id, label=delivery.get('_field_labels', {}).get)}
+        delivery = dict(delivery)
+        packed = delivery.pop('_input_packet', None)
+        delivery['envelope'] = packed if packed is not None else packet(
+            envelope, vision, subject_id, label=delivery.get('_field_labels', {}).get)
         selected_code = delivery.get('selected_person_code', 'P1')
         lines = envelope.current_utterances
         batch = [{'n': i, 'text': u.text, 'at': u.received_at_ms,

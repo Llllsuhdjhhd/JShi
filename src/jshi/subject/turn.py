@@ -420,8 +420,14 @@ class SubjectTurnMixin:
             from jshi.core.main_input import entry_assessments
             entry_context = entry_assessments(envelope.jev_calls,
                 [u.input_id for u in envelope.current_utterances])
+            scene_note = ''
+            if envelope.environment_scene:
+                from json import dumps
+                from jshi.core.environment_scene import subject_scene
+                scene_note = '【输入当时的环境场】\n' + dumps(
+                    subject_scene(envelope.environment_scene), ensure_ascii=False, separators=(',', ':'))
             turn.current = replace(turn.current, audio_delivery=envelope.voice_delivery or any(p.kind == "audio" for p in envelope.parts), input_review_text='',
-                              transport_context='\n'.join(filter(None, (turn.current.transport_context, envelope.delivery_context, entry_context))),
+                              transport_context='\n'.join(filter(None, (turn.current.transport_context, envelope.delivery_context, entry_context, scene_note))),
                               interaction_scene=envelope.interaction_scene,
                               object_codes=tuple((turn.object_codes or {}).items()))
             from jshi.core.prompt_profile import select_profile

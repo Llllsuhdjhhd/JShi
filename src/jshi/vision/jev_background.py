@@ -72,7 +72,7 @@ class BriefWorker:
         since = min(coverage.values())
         if field['text_start'] is not None:
             since = min(since, field['text_start'])
-        owners = {person['object_id'] for row in [*field['frames'],*field['pending']] for person in row['people']}
+        owners = {person['object_id'] for row in [*field['frames'],*field['pending']] for person in row['people'] if person.get('object_id')}
         names = tuple((owner, current_names.get(owner)) for owner in sorted(owners))
         self.store.save_jev_background(subject, frame, text.strip()[:self.config.brief_text_chars],
                                        frames, since, field['scene_start_seq'], deadline,

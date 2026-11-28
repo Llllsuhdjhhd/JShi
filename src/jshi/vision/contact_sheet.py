@@ -37,7 +37,7 @@ def frame_context(row, *, description_limit=80):
     if row.get('place'):
         info['地点'] = {k:v for k,v in row['place'].items() if k in ('name', 'status')}
     if row.get('people'):
-        info['人物'] = [{k:v for k,v in p.items() if k in ('label','basis')} for p in row['people']]
+        info['人物'] = [{k:v for k,v in p.items() if k in ('label','basis','face_ref')} for p in row['people']]
     return info
 
 

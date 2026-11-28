@@ -51,7 +51,7 @@ def jev_field(vision, subject, anchor, *, label=None):
         progress['最近入场图'] = name
         # Reuse the writer's account for earlier material. If it lags or the
         # current sample has its own description, keep that description separately.
-        if (not brief or boundary['frame'] == anchor or boundary['captured'] > brief['captured'] or
+        if (not brief or boundary['frame'] == anchor or row.get('people') or boundary['captured'] > brief['captured'] or
                 boundary['captured'] == brief['captured'] and boundary['frame'] not in brief['frames']):
             material['场内代表图'] = [_entry({**row, **boundary}, name, cutoff)]
 
@@ -59,8 +59,7 @@ def jev_field(vision, subject, anchor, *, label=None):
     for i,row in enumerate(pending,1):
         # Simultaneous acquisitions can be distinct. Only the cached frame's
         # original membership can settle coverage when their clocks coincide.
-        if brief and row['frame'] != anchor and (row['captured'] < brief['captured'] or
-                row['captured'] == brief['captured'] and row['frame'] in brief['frames']):
+        if brief and row['frame'] != anchor and row['frame'] in brief['frames']:
             continue
         updates.append(_entry(row,f'新图{i}',cutoff))
     if updates:

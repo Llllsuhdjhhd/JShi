@@ -293,6 +293,10 @@ class VoiceJudgmentMixin:
                     if oid:
                         profile = self.process.profiles.get(oid)
                         face['person'] = self.assign_code(oid, profile.label if profile else '')
+        packed = judgment.delivery['envelope']
+        judgment.envelope = self.environment_scene.freeze(judgment.envelope, packed.get('visual_field'),
+                                                         sound_code=self.sound_code, code_of=self.assign_code)
+        packed['environment_scene'] = judgment.envelope.environment_inputs()
         if judgment.candidates_by_sample:
             judgment.delivery['named_people'] = known_names(self.code_owner, self.process.profiles)
         judgment.input_prepare_ms = round((monotonic() - input_prepare_started) * 1000)
@@ -561,6 +565,7 @@ class VoiceJudgmentMixin:
         record['shared_scene_revision'] = list(judgment.shared_revision)
         record['visual_snapshot_id'] = judgment.envelope.visual_snapshot_id
         record['visual_field_anchor'] = judgment.envelope.visual_field_anchor
+        record['environment_scene'] = judgment.envelope.environment_scene
         record['visual_frames'] = judgment.envelope.visual_frames
         if (judgment.visual_contact and 'V0' in result.decision_refs and result.judged
                 and not (result.model_error or result.routing_error or attempt.timed_out or attempt.stale_causes)

@@ -855,7 +855,8 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             if not object_id or not self.profiles.get(object_id):
                 continue
             try:
-                self.vision.associate_face(subject_id, current.visual_snapshot['frame'], match[1], object_id)
+                self.vision.associate_face(subject_id, current.visual_snapshot['frame'], match[1], object_id,
+                                           reason=match[3][:160])
                 self.repository.add_history(HistoryRecord(subject_id=subject_id, kind=HistoryKind.SUBJECT,
                     event_type='visual_identity_association', content={'frame':current.visual_snapshot['frame'],
                         'face':match[1], 'object_id':object_id, 'basis':match[3][:160]}))

@@ -497,13 +497,13 @@ class VisionService:
         return self.faces.bind(subject, question.face, question.owner, basis='spoken_identity_confirmation',
                                frame=question.frame)
 
-    def associate_face(self, subject, frame, face, object_id, *, basis='main_visual_association'):
+    def associate_face(self, subject, frame, face, object_id, *, basis='main_visual_association', reason=''):
         evidence = self.store.evidence(frame, subject)
-        available = [f.get('face') for r in evidence if r['module'] == 'face' and r['status'] == 'completed'
-                     for f in (r.get('result') or {}).get('faces', ()) if f.get('basis') != '人体轨迹延续']
-        if available.count(face) != 1:
+        matches = [f for r in evidence if r['module'] == 'face' and r['status'] == 'completed'
+                   for f in (r.get('result') or {}).get('faces', ()) if f.get('face') == face]
+        if not face or len(matches) != 1 or matches[0].get('ambiguous') or matches[0].get('basis') == '人体轨迹延续':
             raise ValueError('face is missing or ambiguous in the referenced observation')
-        return self.faces.bind(subject, face, object_id, basis=basis, frame=frame)
+        return self.faces.bind(subject, face, object_id, basis=basis, frame=frame, reason=reason)
 
     def remember_scene_action(self, subject, snapshot, action, sources, utterance, *, presented_prior=False):
         """Bind the action to the decision's own frame, even if another frame arrived."""

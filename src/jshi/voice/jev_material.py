@@ -156,6 +156,7 @@ def build_snapshot(payload, batch, delivery, *, source_ids=None):
                 'state': {**payload.get('playback', {}), 'names': payload['input'].get('names', ['匠石']),
                           'now': payload.get('now'), 'time_basis': payload['input'].get('time_basis', ''),
                           'event_time_unit': payload['input'].get('event_time_unit')},
+                'environment_scene': envelope.get('environment_scene'),
                 'evidence': evidence, 'environment': environment, 'visual_field': envelope.get('visual_field'),
                 'people': deepcopy(delivery.get('named_people', {})),
                 'acquaintance': deepcopy(delivery.get('acquaintance', {})),
@@ -279,7 +280,7 @@ def entry_text(snapshot):
                     snapshot['state'].get('state'), '当前生成或播放状态未提供，不猜测正在说话。')
     return blocks([('当前表达状态', activity), ('当前状态', snapshot['state']),
                    ('当前输入', snapshot['lines']), ('现场认识更新·有范围的解释', updates),
-                   ('当前现场·JEV2已编排', snapshot['scene']), ('有效观察', snapshot['environment']), ('视觉场与新图', snapshot.get('visual_field')),
+                   ('当前现场·JEV2已编排', snapshot['scene']), ('本轮环境场', snapshot.get('environment_scene')), ('有效观察', snapshot['environment']), ('视觉场与新图', snapshot.get('visual_field')),
                    ('尚未编排的新事件', events), ('本批材料用法', scene_cautions(snapshot['lines'], snapshot['environment'])),
                    ('相识情况', snapshot.get('acquaintance', {})), ('人物证据', snapshot['evidence']),
                    ('媒体关联', snapshot['media']),

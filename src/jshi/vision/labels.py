@@ -35,12 +35,34 @@ def frame_evidence(c, subject, frame):
     keys = sorted({f['face'] for f in faces})
     placeholders = ','.join('?' for _ in keys)
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as refs:
-        bindings = {key:(owner,basis) for key,owner,basis in refs.execute(
-            f'select face,object_id,basis from faces where subject=? and face in ({placeholders})',
-            (subject,*keys))}
+        # Older reference stores may predate the annotation log or its optional reasons.
+        tables = {r[0] for r in refs.execute("select name from sqlite_master where type='table'")}
+        join = ''
+        recorded, reason = 'NULL', 'NULL'
+        if 'face_labels' in tables:
+            join = ("left join face_labels l on l.seq=(select max(h.seq) from face_labels h "
+                    "where h.subject=f.subject and h.face=f.face and h.owner=f.object_id)")
+            recorded = 'l.recorded'
+            if 'face_label_reasons' in tables:
+                join += ' left join face_label_reasons r on r.seq=l.seq'
+                reason = 'r.reason'
+        bindings = {key: (owner, basis, at, why) for key, owner, basis, at, why in refs.execute(
+            f"select f.face,f.object_id,f.basis,{recorded},{reason} from faces f {join} "
+            f"where f.subject=? and f.face in ({placeholders})", (subject, *keys))}
     for face in faces:
         binding = bindings.get(face['face'])
-        if binding and binding[0] and face.get('object_id') != binding[0]:
-            face.update(object_id=binding[0], certainty='tentative',
-                        association_basis={'manual':'人工关联', 'spoken_identity_confirmation':'现场问答确认'}.get(binding[1],'主认知关联'))
+        if not binding:
+            continue
+        owner, basis, at, why = binding
+        if not (owner or at):
+            continue
+        if owner != face.get('object_id'):
+            face.update(object_id=owner, certainty='tentative' if owner else 'unknown')
+        if basis:
+            face['association_basis'] = {'manual': '人工关联', 'spoken_identity_confirmation': '现场问答确认',
+                                         'main_visual_association': '主认知按帧关联'}.get(basis, basis)
+        if why:
+            face['association_reason'] = why
+        if at:
+            face['association_at'] = at
     return rows
