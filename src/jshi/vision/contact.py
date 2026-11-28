@@ -1,5 +1,17 @@
 """Time-bounded visual attention within one capture."""
 
+def visual_cue(environment):
+    field = environment.get('field') or {}
+    cue = field.get('initiative')
+    if cue:
+        return cue
+    if field and environment.get('reason') == 'initial':
+        return '首次观察当前现场'
+    if field and environment.get('change_degree') in ('medium', 'high'):
+        return '现场出现变化'
+    return ''
+
+
 def contact_context(cue):
     return '现场观察线索：' + cue + '。结合此前互动、当前人物与环境，自行判断此刻是否参与以及如何表达。'
 

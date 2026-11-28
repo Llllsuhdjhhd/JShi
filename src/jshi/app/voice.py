@@ -4476,7 +4476,6 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
     active_conversation = None
     model_notice_sink = None
     model_status_sink = None
-    environment_pending = None
     if personal_speakers is None:
         try:
             from jshi.voice.personal import PersonalSpeakers
@@ -4499,52 +4498,6 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
     text_interactions = {}
     initiative_processing = False
     text_tool_retry = {}
-
-    async def deliver_environment(environment, decision):
-        nonlocal registry_busy, environment_pending
-        if environment.get('reason') in {'local_detection', 'sample'}:
-            return  # Reused descriptions are display state, not a new cognitive stimulus.
-        environment_pending = environment
-        while registry_busy or (captures.active and active_conversation is None):
-            await asyncio.sleep(.1)
-        environment, environment_pending = environment_pending, None
-        if environment is None:
-            return
-        session = captures.active
-        if environment.get('reason') != 'recall_image':
-            if session is None or not session.accepting:
-                return
-            live = await asyncio.to_thread(visual.store.frame_is_live, subject_id, environment['frame'], session.capture_id)
-            if not live or captures.active is not session or not session.accepting:
-                return
-        envelope = envelope_sources.visual_envelope(environment, received_at_ms=time()*1000)
-        observation, = envelope.current_utterances
-        cue = (environment.get('field') or {}).get('initiative')
-        if not cue and environment.get('field') and environment.get('reason') == 'initial':
-            cue = '首次观察当前现场'
-        elif not cue and environment.get('field') and environment.get('change_degree') in ('medium', 'high'):
-            cue = '现场出现变化'
-        if not cue and active_conversation:
-            pending = active_conversation.pending_visual_question
-            if pending and monotonic() < pending['expires'] and environment['captured'] > pending['captured']:
-                scope = await asyncio.to_thread(visual.store._brief_scope, subject_id, environment['frame'])
-                if scope and (scope['field_stream'], scope['start_seq']) == pending['scope']:
-                    cue = '结合新观察再看看上次的疑问'
-        if cue and session and session is captures.active and session.accepting:
-            ttl = 12 - max(0., time()-environment['captured'])
-            if ttl > 0:
-                wakes = active_conversation.wakeups if active_conversation else text_wakes
-                from jshi.vision.contact import contact_context
-                wakes.offer('visual_contact', envelope.input_id, contact_context(cue),
-                            snapshot=environment['id'], ttl=ttl)
-        if cue and active_conversation is not None:
-            process.note_entry_background(subject_id, observation)
-        elif active_conversation is not None:
-            active_conversation.enqueue_turn(envelope)
-        else:
-            process.note_entry_background(subject_id, observation)
-            text_wakes.offer('perception', envelope.input_id, '有效视觉观察已进入共享现场；这是观察，不是人物发言。',
-                             fingerprint=('visual', ' '.join(envelope.text.split())))
 
     async def judge_standalone(envelope, *, waiting_allowed=False):
         from jshi.voice.jev_scene import JEVSceneStore
@@ -5960,7 +5913,10 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             pending = active_conversation.pending_visual_question if active_conversation else None
             return bool(pending and monotonic() < pending['expires'] and captured >= pending['captured'] + 5)
         process.vision.wants_scene_followup = wants_followup
-        submit_frame = install_vision(app, process, subject_id, deliver_environment, captures=captures)
+        from .visual_arrival import VisualArrival
+        arrival = VisualArrival(process, subject_id, visual, captures, text_wakes=text_wakes,
+                                conversation=lambda: active_conversation, busy=lambda: registry_busy)
+        submit_frame = install_vision(app, process, subject_id, arrival.deliver, captures=captures)
     if phone_listener is not None:
         from .phone_device import install_listener
         install_listener(app, phone_listener, devices, submit_frame, visual.config if visual else None,
