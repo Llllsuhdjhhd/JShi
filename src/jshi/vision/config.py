@@ -17,6 +17,7 @@ class VisionConfig:
     cognition_images: bool = False  # Enable only for a main model accepting image input.
     weights: str = "yolo11n.pt"
     sample_seconds: float = 2.0
+    video_history_samples: int = 5  # Zero disables continuous video retention.
     refresh_strategy: str = 'auto'
     local_refresh_seconds: float = 2.0
     archive_seconds: float = 10
@@ -54,6 +55,8 @@ class VisionConfig:
     cloud_enabled: bool = True
 
     def __post_init__(self):
+        if self.video_history_samples not in range(11):
+            raise ValueError("video_history_samples must be between 0 and 10")
         if self.brief_model or self.brief_endpoint:
             from .model import local_vision_endpoint
             if not self.brief_model.strip() or not local_vision_endpoint(self.brief_model, self.brief_endpoint):

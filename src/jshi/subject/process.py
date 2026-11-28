@@ -254,6 +254,7 @@ class CognitionMedia:
     delivered_overviews: list
     delivered_recent: list
     focus_frames: dict
+    video_window: object = None
 
 
 class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
@@ -1078,8 +1079,16 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         media_tokens, media_references = (), ()
         delivered_overviews, delivered_recent = [], []
         focus_frames = {}
+        video_window = None
         if self.vision:
             parts = list(current.input_parts)
+            anchor = next((p.get('reference') for p in reversed(parts) if 'handoff_at' in p), None)
+            if not anchor and current.visual_snapshot:
+                anchor = current.visual_snapshot['frame']
+            if (anchor and getattr(self.vision.store, 'video_window', None)
+                    and (self.vision.config.cognition_images or getattr(self.vision, 'describe_pixels', None)
+                         and self.vision.config.cloud_enabled)):
+                video_window = self.vision.store.video_window(current.subject_state.subject_id, anchor)
             handoff = any('handoff_at' in p for p in parts)
             if handoff:
                 from time import time
@@ -1106,8 +1115,10 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             if focus_frames:
                 from jshi.vision.main_media import focus_hint
                 parts = (*parts, focus_hint(focus_frames))
+            if video_window:
+                parts = (*parts, video_window.hint())
             current = replace(current, input_parts=parts)
-        return current, CognitionMedia(photo_refs, media_context, media_tokens, media_references, delivered_overviews, delivered_recent, focus_frames)
+        return current, CognitionMedia(photo_refs, media_context, media_tokens, media_references, delivered_overviews, delivered_recent, focus_frames, video_window)
 
     def _build_request(self, current, working_recalled, activity_id):
         speaker = None
@@ -1248,16 +1259,27 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             while True:
                 try:
                     response = invoke(self.cognition, request, on_reply=stream_reply if on_reply else None)
-                    if not media.focus_frames or streamed:
+                    if streamed or not (media.focus_frames or media.video_window):
                         break
-                    from jshi.vision.main_media import focus_feedback
-                    feedback = focus_feedback(request.input_parts, response, media.focus_frames,
-                                              self.vision.store, current.subject_state.subject_id)
+                    items = response.response_plan.items
+                    if (media.video_window and len(items) == 1 and items[0].channel == 'embodied'
+                            and items[0].text.split()[:1] == ['回看近期视频'] and not response.tool_intent):
+                        describe = None
+                        if not self.vision.config.cognition_images:
+                            def describe(data):
+                                return self.vision.describe_pixels(current.subject_state.subject_id, data, current.input_text)
+                        feedback = media.video_window.feedback(items[0].text, request.input_parts, self.vision.config.main_image_bytes,
+                                                               describe=describe)
+                    else:
+                        from jshi.vision.main_media import focus_feedback
+                        feedback = focus_feedback(request.input_parts, response, media.focus_frames,
+                                                  self.vision.store, current.subject_state.subject_id)
                     if feedback is None:
                         break
                     # A second inspection request cannot trigger another invocation.
                     media.focus_frames.clear()
-                    request = replace(request, input_parts=feedback)
+                    media.video_window = None
+                    request = replace(request, input_parts=tuple(p for p in feedback if not p.get('video_hint')))
                 except NeedDeep:
                     if streamed or not request.light_finalize:
                         raise
@@ -1268,7 +1290,8 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                     if streamed or not any(p.get('kind')=='image' for p in request.input_parts):
                         raise
                     media.focus_frames.clear()
-                    text_parts = tuple(p for p in request.input_parts if p.get('kind')!='image' and not p.get('focus_hint') and not p.get('focus_feedback'))
+                    media.video_window = None
+                    text_parts = tuple(p for p in request.input_parts if p.get('kind')!='image' and not p.get('focus_hint') and not p.get('focus_feedback') and not p.get('video_hint'))
                     request = replace(request, input_parts=(*text_parts, {
                         'kind':'media_status','text':'当前主认知模型不支持图片，本轮只有文字材料。'}))
                     media.media_references,media.media_tokens = (),()
@@ -1331,6 +1354,8 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             response = replace(response, metadata=metadata)
         items = []
         for item in response.response_plan.items:
+            if item.channel == 'embodied' and item.text.split()[:1] == ['回看近期视频']:
+                continue  # Internal inspection never becomes a screen or device action.
             if item.channel == 'embodied' and item.text.lstrip().startswith('回看照片'):
                 match = re.fullmatch(r'回看照片\s+(R[0-9]+)[：:]\s*(.+)', item.text.strip())
                 if match is None or match[1] not in media.photo_refs:

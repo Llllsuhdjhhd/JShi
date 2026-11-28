@@ -222,6 +222,9 @@ def _runtime(
     from jshi.vision import VisionConfig, VisionStore, VisionService
     from jshi.vision.memory import VisualMemory
     vision_config = VisionConfig.from_env()
+    if enable_vision and not vision_config.enabled:
+        from dataclasses import replace
+        vision_config = replace(vision_config, enabled=True)
     vision = None
     if vision_config.enabled or enable_vision:
         vision = VisionService(VisionStore(data_dir / 'vision', vision_config), vision_config)

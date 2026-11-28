@@ -12,6 +12,8 @@ def install_vision(app, process, subject_id, deliver, *, captures):
     job = None
     last_session = None
     last_sample = {}
+    from .video_history import VideoClip
+    video = vision.store.recent_video
 
     def same_origin(request):
         if request.headers.get('Origin') != f'http://{request.host}':
@@ -31,6 +33,7 @@ def install_vision(app, process, subject_id, deliver, *, captures):
             environment = None
         capture = {'kind':active.source.kind, 'id':active.capture_id} if active and active.accepting else None
         return web.json_response({'environment':environment,
+            'video_review':video.capability,
             'people':[{'object_id':p.object_id,'label':p.label} for p in people],
             'face_enabled':vision.config.face_enabled, 'portrait_enabled':vision.config.portrait_enabled,
             'cognition_images':vision.config.cognition_images,
@@ -65,6 +68,26 @@ def install_vision(app, process, subject_id, deliver, *, captures):
             last_session = session
         started = monotonic()
         interval = vision.config.sample_seconds
+        video_run = request.headers.get('X-Video-Run', '')
+        if video_run and (len(video_run) > 64 or not video_run.isascii() or not video_run.replace('-', '').isalnum()):
+            raise web.HTTPBadRequest(text='视频采集标识无效')
+        if request.content_type in ('video/webm', 'video/mp4'):
+            if not video.capability['supported'] or not video_run or source == 'photo':
+                raise web.HTTPBadRequest(text='本来源没有启用近期视频')
+            try:
+                offset = float(request.headers.get('X-Clock-Offset', '0'))
+                start = float(request.headers['X-Captured-At']) + offset
+                end = float(request.headers['X-Video-End']) + offset
+                data = await request.read()
+                if session is not captures.active or not session.accepting or not channel_active():
+                    raise web.HTTPConflict(text='视频采集会话已结束')
+                video.add(VideoClip((subject_id, session.capture_id, source, video_run), start, end,
+                                    'webm' if request.content_type == 'video/webm' else 'mp4', data))
+            except (ValueError, KeyError) as exc:
+                raise web.HTTPBadRequest(text='视频片段无效或已过期') from exc
+            return web.json_response({'accepted':True}, status=202)
+        if request.content_type != 'image/jpeg' and video_run:
+            raise web.HTTPBadRequest(text='无效的视觉采集格式')
         # Browser intervals have delivery jitter, including the upload itself.
         if started - last_sample.get(source, float('-inf')) < interval - min(.1, .05 * interval):
             raise web.HTTPTooManyRequests(text='采样过于频繁')
@@ -85,7 +108,8 @@ def install_vision(app, process, subject_id, deliver, *, captures):
             if max_age is not None and time() - captured > max_age + min(uncertainty, 1):
                 raise web.HTTPRequestTimeout(text='跳过过期的手机画面')
             accepted = await asyncio.to_thread(vision.submit, subject_id, data, captured, source,
-                clock={'capture_id':session.capture_id, 'source_time':source_time,'clock_offset':offset,'clock_uncertainty':uncertainty})
+                clock={'capture_id':session.capture_id, 'source_time':source_time,'clock_offset':offset,'clock_uncertainty':uncertainty,
+                       **({'video_run':video_run} if video_run and source!='photo' else {})})
             if session is not captures.active or not session.accepting or not channel_active():
                 raise web.HTTPConflict(text='采集会话已结束')
             if accepted is False:
@@ -273,6 +297,19 @@ def install_vision(app, process, subject_id, deliver, *, captures):
         await asyncio.to_thread(vision.close)
 
     app.on_startup.append(start)
+    async def trim_video(app):
+        async def prune():
+            while True:
+                await asyncio.sleep(1)
+                video.prune()
+        task = asyncio.create_task(prune())
+        try:
+            yield
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            video.clear(subject_id)
+    app.cleanup_ctx.append(trim_video)
     app.on_cleanup.append(close)
     app.router.add_get('/api/vision/archives',archive)
     app.router.add_post('/api/vision/archives',archive)

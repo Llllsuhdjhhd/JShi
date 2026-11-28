@@ -118,6 +118,7 @@ class PhoneCamera {
     }
   }
   pause() {
+    this.recorder?.stop();this.recorder=null;
     this.preview?.close();this.pendingSend=false;this.sending = false; this.revision++;
     this.upload?.abort(); this.upload = null;
   }
@@ -179,6 +180,18 @@ class PhoneCamera {
       this.sending = true;
       this.nextAt = 0;
       this.preview?.publish(c, s.camera);
+      if(s.videoReview && c.captureStream && typeof RecentVideoRecorder!=='undefined'){
+        // Only the surface already painted with the user's masks may leave the phone.
+        const camera=s.camera,stream=s.stream,lens=this.actualLens==='user'?'user':'environment';
+        try {
+          this.recorder=RecentVideoRecorder.open(c.captureStream(24),(blob,start,end,run,signal)=>{
+            if(s.congested())return;
+            return fetch('/api/device/frame',{method:'POST',body:blob,signal,headers:{
+              'Content-Type':blob.type,'X-Device-Stream':stream,'X-Device-Camera':camera,'X-Device-Lens':lens,
+              'X-Video-Run':run,'X-Captured-At':String(start),'X-Video-End':String(end),'X-Clock-Offset':String(s.offset)}});
+          },{ownTracks:true});
+        }catch{}
+      }
       this.render();
     }
     if (fresh && this.sending && !this.upload && !s.congested() && performance.now() >= this.nextAt)
@@ -196,6 +209,7 @@ class PhoneCamera {
       const response = await fetch('/api/device/frame',{method:'POST',body:blob,signal:controller.signal,
         headers:{'Content-Type':'image/jpeg','X-Device-Stream':s.stream,'X-Device-Camera':s.camera,
           'X-Device-Lens':this.actualLens === 'user' ? 'user' : 'environment',
+          ...(this.recorder?.active?{'X-Video-Run':this.recorder.run}:{}),
           'X-Captured-At':String(captured),'X-Clock-Offset':String(s.offset),
           'X-Clock-Uncertainty':String(s.uncertainty)}});
       if (response.status === 429 || response.status === 408) return;

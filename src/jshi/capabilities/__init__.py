@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import tomllib
+from importlib.util import find_spec
 from dataclasses import replace
 from pathlib import Path
 from statistics import median
@@ -130,11 +131,27 @@ def _input_capabilities(process, settings):
     return {'source': kind if live else None, 'label': label, **specs}
 
 
+def video_review_capability(config):
+    """Host capture and readout capabilities; the vision store reports actual recorded intervals."""
+    count = getattr(config, 'video_history_samples', 0)
+    enabled = bool(getattr(config, 'enabled', False) and count and find_spec('av'))
+    delivery = None
+    if enabled:
+        if config.cognition_images:
+            delivery = 'frames'
+        elif config.cloud_enabled:
+            delivery = 'description'
+    return {'supported': enabled, 'sample_intervals': count,
+            'review_delivery': delivery,
+            'window_seconds': config.sample_seconds * count if enabled else 0}
+
+
 def web_capabilities(process):
     """Configured interfaces and input specifications for the selected capture route."""
     settings = _host_deployment(process)
     return {'speaker': settings['speaker'], 'screen_actions': SCREEN_ACTIONS if settings['screen_avatar'] else (),
-            'input': _input_capabilities(process, settings)}
+            'input': _input_capabilities(process, settings),
+            'video_review': video_review_capability(getattr(getattr(process, 'vision', None), 'config', None))}
 
 
 def available_screen_actions(process, visible):
@@ -162,8 +179,13 @@ def profile(process=None):
     else:
         hearing += '，本宿主未提供语音设置'
     sight = f"{label}，{inputs['camera_mount']}，{inputs['field_of_view']}"
+    review = video_review_capability(vision)
     if vision:
         sight += f"，视觉配置{'开启' if vision.enabled else '关闭'}，配置采样间隔 {vision.sample_seconds:g} 秒，识脸配置{'开启' if face else '关闭'}"
+        if review['supported']:
+            delivery = {'frames':'可按时刻取帧交给主认知', 'description':'可按时刻取帧，由视觉模块描述给主认知',
+                        None:'主认知回看接口未开启'}[review['review_delivery']]
+            sight += f"，可暂存近期视频，配置窗口 {review['window_seconds']:g} 秒，{delivery}，实际范围见本轮材料"
     else:
         sight += '，本宿主未提供视觉设置'
     models = _models(process, vision, voice, routes)
@@ -183,6 +205,7 @@ def profile(process=None):
     memory = getattr(process, 'memory', None)
     return {
         '载体': d['carrier'], '听': hearing, '看': sight, '镜头关系': d['camera_relation'],
+        '近期视频': review,
         '屏幕形象': d['screen_avatar'],
         '屏幕动作范围': '、'.join(SCREEN_ACTIONS) if d['screen_avatar'] else '未配置',
         '表达': '，'.join((d['speaker'], d['mobility'], d['manipulation'])),
@@ -215,9 +238,16 @@ def face_observation(observation):
 
 def evidence(request):
     facts = list(request.perception_facts)
+    if (request.purpose == 'subject_activity' and (request.deployment_profile.get('近期视频') or {}).get('supported')
+            and not any(p.get('video_hint') or p.get('video_report') for p in request.input_parts)):
+        facts.append('本次未提供可回看的视频时段')
     roles = set()
     reference_only = False
     for part in request.input_parts:
+        if part.get('video_hint') or part.get('video_report'):
+            facts.append(part['text'].split('。')[0])
+        if part.get('video_description'):
+            facts.append('本次视频取帧的视觉模块描述' if not part['text'].endswith('未取得描述') else '本次视频帧描述未取得')
         if part.get('kind') != 'image':
             continue
         url = part.get('image_url') or ''
@@ -232,7 +262,7 @@ def evidence(request):
     other_roles = sorted(roles - {'current'})
     if other_roles:
         labels = {'recent': '前帧', 'memory_overview': '历史照片',
-                  'memory_crop': '历史照片局部', 'focus_detail': '细看局部'}
+                  'memory_crop': '历史照片局部', 'focus_detail': '细看局部', 'video_detail': '近期原视频取帧'}
         facts.append('附图用途：' + '、'.join(labels.get(role, '参考图') for role in other_roles))
     if not roles:
         facts.append('请求未附画面像素')

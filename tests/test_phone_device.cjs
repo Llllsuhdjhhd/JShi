@@ -77,7 +77,19 @@ async function main() {
     track.muted=false;frame();capture.request(true);frame();
     assert.equal(capture.sending,false,'manual pause survives unmute and a desktop request');
     ui('sendFrame').onclick();frame();assert.equal(capture.sending,true);
+    let recordings=0, canceled=0;
+    const maskedStream={};
+    ui('preview').captureStream=()=>maskedStream;
+    state.videoReview=true;
+    box.RecentVideoRecorder={open(input){
+      assert.equal(input,maskedStream);
+      assert.ok(events.lastIndexOf('mask')>events.lastIndexOf('draw'));
+      recordings++;return {active:true,run:'test-run',stop(){canceled++;}};
+    }};
+    capture.pause();capture.request(true);frame();
+    assert.equal(recordings,1);
     track.muted=true;track.onmute();box.screen.orientation.angle=90;track.muted=false;frame();
+    assert.equal(canceled,1);
     assert.equal(capture.sending,false,'changed orientation needs new mask confirmation');
     ui('sendFrame').onclick();capture.request(false);frame();
     assert.equal(capture.sending,false,'a canceled request cannot restart on the next frame');

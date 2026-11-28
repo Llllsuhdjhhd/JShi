@@ -38,6 +38,8 @@ class VisionStore:
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / "vision.sqlite3"
         self.config = config
+        from .video_history import RecentVideo
+        self.recent_video = RecentVideo(config)
         self._status_lock = Lock()
         self._observation_states = {}
         self._briefs = {}
@@ -183,6 +185,15 @@ class VisionStore:
             c.execute('delete from sample_current where subject=?', (subject,))
         with self._status_lock:
             self._briefs.pop(subject,None)
+        self.recent_video.clear(subject)
+
+    def video_window(self, subject, anchor):
+        with self.db() as c:
+            row = c.execute("""select f.capture_id,f.source,f.captured,json_extract(e.metadata,'$.video_run') as run
+                from frames f join live_capture l on l.subject=f.subject and l.capture_id=f.capture_id
+                join envelopes e on e.frame=f.id where f.subject=? and f.id=?""", (subject, anchor)).fetchone()
+        if row and row['run']:
+            return self.recent_video.freeze((subject,row['capture_id'],row['source'],row['run']), row['captured'])
 
     @staticmethod
     def _capture_matches(c, subject, capture_id):
@@ -263,7 +274,7 @@ class VisionStore:
                                        source_time=source_time, clock_offset=clock_offset, clock_uncertainty=clock_uncertainty)
 
     def add_prepared_frame(self, subject, encoded, captured, source, *, capture_id="", source_time=None,
-                           clock_offset=0, clock_uncertainty=0, live_sample=False, defer_current=False):
+                           clock_offset=0, clock_uncertainty=0, live_sample=False, defer_current=False, video_run=''):
         if not subject or not source or not isinstance(captured, (int, float)):
             raise ValueError("invalid visual envelope")
         import math
@@ -291,7 +302,10 @@ class VisionStore:
                       values(?,?,?,?,?,?,?,?,?,?)""", (frame,subject,source,captured,time(),asset,capture_id,asset,stream,int(not defer_current)))
             if live_sample or defer_current:
                 c.execute('insert into inflight(frame) values(?)', (frame,))
-            c.execute('insert into envelopes values(?,?)', (frame,json.dumps(asdict(envelope))))
+            metadata = asdict(envelope)
+            if video_run:
+                metadata['video_run'] = video_run
+            c.execute('insert into envelopes values(?,?)', (frame,json.dumps(metadata)))
             if not defer_current:
                 self._select_sample(c,subject,frame)
         return frame
@@ -576,6 +590,8 @@ class VisionStore:
         result['environment_experience'] = place_experience(c,row['subject'],row['frame'],result['detections'])
         envelope = c.execute('select metadata from envelopes where frame=?', (result['frame'],)).fetchone()
         result['envelope'] = json.loads(envelope[0]) if envelope else None
+        if result['envelope']:
+            result['envelope'].pop('video_run', None)
         return result
 
     def recent_field(self, subject, *, anchor_frame=None, label=None, include_anchor=True):

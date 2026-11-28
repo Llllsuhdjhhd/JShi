@@ -27,7 +27,7 @@ function render(){
   camera.render();
 }
 function timing(s,data){
-  Object.assign(s,{offset:data.offset,uncertainty:data.uncertainty,minInterval:data.min_interval});
+  Object.assign(s,{offset:data.offset,uncertainty:data.uncertainty,minInterval:data.min_interval,videoReview:data.video_review?.supported});
   ui('network').textContent='主机往返 '+data.rtt+' ms'+
     (s.stream && s.referenceFrames ? ' · 已发送 '+(s.referenceFrames*.02).toFixed(1)+' 秒播报参考' : '');
   const select=ui('interval');

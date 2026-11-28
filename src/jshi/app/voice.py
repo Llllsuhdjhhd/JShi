@@ -4887,6 +4887,9 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
     app.router.add_post('/api/voice-context', voice_context_settings)
     app.router.add_get("/voice_capture.js", worklet)
     app.router.add_get("/status", status)
+    async def recent_video_script(request):
+        return web.FileResponse(Path(__file__).with_name('recent_video.js'), headers={'Cache-Control':'no-cache'})
+    app.router.add_get('/recent_video.js', recent_video_script)
     app.router.add_get('/vision_chat.js', vision_chat_script)
     async def preview_script(request):
         return web.FileResponse(Path(__file__).with_name('device_preview.js'))

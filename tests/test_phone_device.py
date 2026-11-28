@@ -34,7 +34,7 @@ def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path):
 
     recordings = []
     frames = []
-    config = VisionConfig(sample_seconds=.5, cloud_enabled=False)
+    config = VisionConfig(enabled=True, sample_seconds=.5, cloud_enabled=False)
     process.vision = vision = Vision(VisionStore(tmp_path/'vision',config),config)
     args = SimpleNamespace(phone='127.0.0.1', phone_port=unused_port(), port=8765,
         phone_cert=None, phone_key=None, data_dir=tmp_path)
@@ -130,6 +130,19 @@ def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path):
                     assert await frame(stream) == 429
                     assert frames[0][:3] == ('stone',data.getvalue(),captured+.5)
                     assert frames[0][3] == 'phone-'+device_id+'-environment'
+                    if vision.store.recent_video.capability['supported']:
+                        from tests.test_video_history import recording
+                        end = time()
+                        async def clip(token):
+                            async with phone.post(root+'/api/device/frame', ssl=trust, data=recording(),
+                                    headers={**origin,'Content-Type':'video/mp4','X-Device-Lens':'environment',
+                                             'X-Device-Stream':stream, 'X-Device-Camera':token, 'X-Video-Run':'active',
+                                             'X-Captured-At':str(end-1),'X-Video-End':str(end)}) as r:
+                                return r.status
+                        assert await clip('old-camera') == 409
+                        assert await clip(camera_token) == 202
+                        buffered, = vision.store.recent_video.clips
+                        assert buffered.source == ('stone',ready['capture_id'],frames[0][3],'active')
                     await ws.send_json({'type':'device_camera','enabled':False})
                     assert not (await sensor.receive_json())['camera']
                     assert await frame(stream) == 409

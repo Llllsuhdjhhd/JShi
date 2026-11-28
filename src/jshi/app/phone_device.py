@@ -105,12 +105,13 @@ def create_device_app(code, devices, submit_frame, vision_config, *, captures):
         return CaptureSource('phone', hashlib.sha256(owner.encode()).hexdigest()[:16])
 
     async def info(request):
+        from jshi.capabilities import video_review_capability
         is_paired = paired(request)
         state = 'available'
         if is_paired and captures.active:
             state = 'this_device' if captures.active and captures.active.source == source(request) else 'in_use'
         return web.json_response({'paired': is_paired, 'server_time': time(), 'voice_state': state,
-            'min_interval': vision_config.sample_seconds if vision_config else None},
+            'min_interval': vision_config.sample_seconds if vision_config else None, 'video_review':video_review_capability(vision_config)},
             headers={'Cache-Control': 'no-store'})
 
     async def peripheral(request):
@@ -145,20 +146,21 @@ def create_device_app(code, devices, submit_frame, vision_config, *, captures):
         if submit_frame is None:
             raise web.HTTPServiceUnavailable(text='主机没有开启视觉')
         lens = request.headers.get('X-Device-Lens')
-        if lens not in ('user', 'environment') or request.content_type != 'image/jpeg':
-            raise web.HTTPBadRequest(text='需要镜头来源与 JPEG 画面')
+        if lens not in ('user', 'environment') or request.content_type not in ('image/jpeg','video/webm','video/mp4'):
+            raise web.HTTPBadRequest(text='需要镜头来源与有效画面格式')
         if 'X-Captured-At' not in request.headers:
             raise web.HTTPBadRequest(text='缺少画面采集时间')
-        if session in uploading:
+        upload = (session, request.content_type.startswith('video/'))
+        if upload in uploading:
             raise web.HTTPTooManyRequests(text='上一帧仍在接收')
-        uploading.add(session)
+        uploading.add(upload)
         try:
             return await submit_frame(request, source=f'phone-{device.device_id}-{lens}',
                                       session=session, max_age=5, channel_active=camera_active)
         finally:
-            uploading.discard(session)
+            uploading.discard(upload)
 
-    assets = {'/': 'phone.html', '/phone.js': 'phone.js', '/device_preview.js':'device_preview.js', '/phone_camera.js': 'phone_camera.js',
+    assets = {'/': 'phone.html', '/phone.js': 'phone.js', '/recent_video.js':'recent_video.js', '/device_preview.js':'device_preview.js', '/phone_camera.js': 'phone_camera.js',
               '/voice_capture.js': 'voice_capture.js', '/phone_playback.js':'phone_playback.js'}
     async def asset(request):
         return web.FileResponse(Path(__file__).with_name(assets[request.path]),

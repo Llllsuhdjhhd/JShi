@@ -451,6 +451,9 @@ class VisionService:
             image = self.store.memory_view(subject,frame,target,box)
         else:
             image = self.store.image(frame, subject)
+        return self.describe_pixels(subject, image, question)
+
+    def describe_pixels(self, subject, image, question):
         if not self.config.cloud_enabled:
             raise RuntimeError('视觉大模型调用已关闭')
         if not self.local_model and not self.store.claim_call(subject):

@@ -1681,6 +1681,7 @@ function startVoice(){
 function voiceButton(active,label){$('start').disabled=false;$('start').textContent=label||(active?'对话中':'开始对话');$('start').ariaPressed=String(active);}
 $('start').onclick=()=>ready||connectionPromise?end():startVoice();
 </script>
+<script src="/recent_video.js"></script>
 <script src="/device_preview.js"></script>
 <script src="/vision_chat.js?v=capture-session-2"></script>
 <script src="/model_settings.js?v=20261105-effort"></script>

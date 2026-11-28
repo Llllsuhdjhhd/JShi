@@ -76,7 +76,16 @@ class JShiVisionChat {
       if(token!==this.epoch)return false;
       await this.poll();
       if(token!==this.epoch)return false;
-      if(!this.remote)this.timer=setInterval(()=>this.tick(),this.interval);
+      if(!this.remote){
+        const streamToken=this.options.captureToken();
+        if(this.videoReview && typeof RecentVideoRecorder!=='undefined'){
+          this.recorder=RecentVideoRecorder.open(this.stream,(blob,start,end,run,signal)=>
+            this.options.request('/api/vision/frame',{method:'POST',body:blob,signal,headers:{
+              'Content-Type':blob.type,'X-Device-Stream':streamToken,'X-Visual-Source':'browser',
+              'X-Video-Run':run,'X-Captured-At':String(start),'X-Video-End':String(end),'X-Clock-Offset':String(this.offset)}}));
+        }
+        this.timer=setInterval(()=>this.tick(),this.interval);
+      }
       clearInterval(this.pollTimer);
       this.pollTimer=setInterval(()=>this.poll(),3000);this.tick();this.options.state(true);
       return true;
@@ -85,6 +94,7 @@ class JShiVisionChat {
   stop(reason='') {
     ++this.epoch;this.starting=null;clearInterval(this.timer);clearInterval(this.pollTimer);this.timer=this.pollTimer=null;
     const wasActive=this.active;
+    this.recorder?.stop();this.recorder=null;
     if(this.remote){this.options.send({type:'device_camera',enabled:false});this.preview?.close();this.remote='';}
     if(this.stream)this.stream.getTracks().forEach(t=>t.stop());this.stream=null;
     if(this.card&&wasActive){this.card.video.srcObject=null;this.card.video.hidden=true;this.card.label.textContent='画面已停止';
@@ -112,7 +122,7 @@ class JShiVisionChat {
       const upload=()=>this.options.request('/api/vision/frame',{method:'POST',headers:{
         'Content-Type':blob.type,'X-Device-Stream':streamToken,'X-Captured-At':String(captured),
         'X-Clock-Offset':String(this.offset),'X-Clock-Uncertainty':String(this.uncertainty),
-        'X-Visual-Source':source},body:blob});
+        'X-Visual-Source':source,...(source==='browser'&&this.recorder?.active?{'X-Video-Run':this.recorder.run}:{})},body:blob});
       let r=await upload();
       if(r.status===429&&source==='photo'){
         await new Promise(resolve=>setTimeout(resolve,this.interval));
@@ -152,6 +162,7 @@ class JShiVisionChat {
       const start=Date.now()/1000,r=await this.options.request('/api/vision',{cache:'no-store'});
       if(!r.ok)return;const data=await r.json(),end=Date.now()/1000;
       if(token!==this.options.captureToken()||epoch!==this.epoch)return;
+      this.videoReview=data.video_review?.supported;
       this.interval=(data.sample_seconds||2)*1000;this.offset=data.server_time-(start+end)/2;this.uncertainty=(end-start)/2;
       if(this.active&&(!data.voice_active||(captureId&&data.capture?.id&&captureId!==data.capture.id))){
         this.stop(!data.voice_active?'语音连接已结束，画面已停止':'语音采集会话已切换，请重新开始视频');
