@@ -1,21 +1,20 @@
 """Entry judgment for speech and text in a voice session."""
 from __future__ import annotations
 
-from jshi.fast.material import shared_material
-from jshi.fast.record import judgment_record
-
 import asyncio
 import json
 import os
 from time import monotonic, time
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, field, replace
 from uuid import uuid4
 from jshi.core import envelope_sources
 from jshi.core.envelope import InputEnvelope, SpeakerEvidence
 from jshi.core.inputpack import pack_input, packet
 from jshi.voice.jev import BatchDecision, InterruptDecision, VoiceJEV
 from jshi.voice.timing import input_stage, stage, report_safely
-from dataclasses import dataclass, field
+from jshi.fast.material import shared_material
+from jshi.fast.record import judgment_record
+
 
 @dataclass
 class JudgeMaterial:
@@ -87,6 +86,27 @@ class VoiceJudgmentMixin:
             self._preserve_background(current)
             return False, stopped
         return True, stopped
+
+    async def _settle_playback(self, current, items, decision, calls, *, active, deferred):
+        action = decision.action
+        if deferred and action in {'ignore', 'resume', 'stop'}:
+            self.unreported_jev.extend(calls)
+        if action in {'ignore', 'resume'}:
+            self._preserve_background(current)
+            self._capture_jev_inputs(current, items)
+            if not deferred:
+                self.unreported_jev.extend(calls)
+            await self.noise()
+            return False, False
+        record = calls[-1] if calls else {}
+        interrupt = active and (not calls or
+            (record.get('judged') and not record.get('timed_out') and not record.get('identity_only')))
+        stopped = action == 'stop' or interrupt
+        if stopped:
+            await self.stop(decision.reason)
+        if action == 'stop' and not deferred:
+            await self.emit('notice', text='已停止播放。')
+        return action != 'stop', stopped
 
     async def _judge(self, utterances, speaker, overlap, envelope=None, *, retry_labels=True) -> tuple[InterruptDecision, dict, tuple]:
         """A judgement invalidated only by scene bookkeeping or its own stop is judged once more."""

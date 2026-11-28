@@ -197,3 +197,33 @@ def test_voice_short_reply_and_playback_do_not_write_memories(process, source):
         finally:
             await c.close()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('cut_at', ['reply', 'complete'])
+def test_disconnected_stream_remembers_only_confirmed_writes(process, monkeypatch, cut_at):
+    from aiohttp import ClientError, web
+
+    async def run():
+        async with TestClient(TestServer(create_app(process, 'stone', VoiceConfig(api_key=''),
+                jev=VoiceJEV(ShortChatModel(), mode='legacy')))) as client:
+            headers = {'Origin': str(client.make_url('')).rstrip('/')}
+            first = await client.post('/text-input', headers=headers, json={'text':'你好', 'object_id':'lux-id'})
+            assert (await first.json())['route'] == 'main'
+            write = web.StreamResponse.write
+
+            async def broken_write(response, data):
+                if json.loads(data).get('type') == cut_at:
+                    response._req.transport.abort()
+                    raise ConnectionResetError('test page closed')
+                return await write(response, data)
+
+            monkeypatch.setattr(web.StreamResponse, 'write', broken_write)
+            with pytest.raises(ClientError):
+                reply = await client.post('/text-input', headers={**headers, 'Accept':'application/x-ndjson'},
+                                          json={'text':'谢谢', 'object_id':'lux-id'})
+                await reply.read()
+        facts = [r['text'] for r in process.pending_scene.snapshot('stone') if r['id'].startswith('text:')]
+        assert len(facts) == 1 and '快思考答「嗯，我在。」' in facts[0]
+        expected = '服务端未确认发出' if cut_at == 'reply' else '服务端已写入响应流'
+        assert expected in facts[0] and '页面显示和阅读未确认' in facts[0]
+    asyncio.run(run())

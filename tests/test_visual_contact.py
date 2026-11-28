@@ -223,3 +223,29 @@ def test_scene_question_survives_wait_and_clears_after_answer(process, tmp_path)
         finally:
             await c.close()
     asyncio.run(run())
+
+
+def test_entry_retries_changed_visual_labels_once(process, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from jshi.core.envelope import SceneUtterance, SpeakerEvidence
+    from tests.test_jev_direct_reply import ShortChatModel
+
+    config = VisionConfig()
+    store = VisionStore(tmp_path/'vision', config)
+    process.vision = SimpleNamespace(store=store, config=config)
+    model = ShortChatModel()
+    monkeypatch.setattr(store, 'annotation_revision', lambda subject: len(model.requests))
+
+    async def run():
+        async def send(event):
+            pass
+        c = VoiceConversation(process, 'stone', FakeCloud(), send, jev=VoiceJEV(model, mode='legacy'))
+        try:
+            speaker = SpeakerEvidence('typed', 'lux-id', 'lux', 'recognized', 'user_selected', 1.0)
+            utterance = SceneUtterance('你好', speaker, 0, 0, input_id='changed-labels')
+            _, record, _ = await c._judge((utterance,), speaker, False)
+            assert len(model.requests) == 2
+            assert record['route'] == 'background' and 'visual_annotation' in record['stale_causes']
+        finally:
+            await c.close()
+    asyncio.run(run())
