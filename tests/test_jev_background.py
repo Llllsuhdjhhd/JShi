@@ -168,3 +168,35 @@ def test_names_and_place_corrections_invalidate_completed_and_inflight_briefs(tm
     finally:
         release.set()
         service.close()
+
+
+def test_field_and_brief_requests_use_the_host_camera_relation(tmp_path, monkeypatch):
+    import json
+    from unittest.mock import patch
+    import pytest
+    from jshi.vision.brief_model import BriefModel
+    from jshi.vision.model import VisionModel
+
+    monkeypatch.delenv('JSHI_DEPLOYMENT_FILE', raising=False)
+    (tmp_path/'deployment.toml').write_text(
+        'carrier = "隔离场景终端"\ncamera_relation = "我从桌沿朝向门口观察"\n', encoding='utf8')
+    config = VisionConfig()
+    packets = []
+
+    def capture(payload):
+        packets.append(payload)
+        return {'choices': [{'message': {'content': '{"description":"门口","change_degree":"unknown"}'}}]}
+
+    model = VisionModel(config, capture, data_dir=tmp_path)
+    model.observe(image())
+    field_text = packets[0]['messages'][0]['content'][0]['text']
+    with patch('jshi.vision.brief_model.HTTPConnection') as connection:
+        client = connection.return_value
+        client.request.side_effect = TimeoutError
+        with pytest.raises(TimeoutError):
+            BriefModel(config, model).describe(context={}, images=[{'image':image(), 'label':'本帧'}], timeout=1)
+        brief = json.loads(client.request.call_args.kwargs['body'])
+        brief_text = brief['messages'][0]['content'][0]['text']
+    for text in (field_text, brief_text):
+        assert '隔离场景终端' in text and '我从桌沿朝向门口观察' in text
+        assert '不能操作实物' in text

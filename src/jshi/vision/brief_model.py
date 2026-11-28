@@ -8,14 +8,10 @@ from .model import VisionModel, local_vision_endpoint
 
 
 BRIEF_INSTRUCTION = (
-    '给匠石的 JEV 写一小段此刻的现场背景。按图目时间从早到晚读，最后一页最后一格是当前。'
-    '拼图里每格都是不同时刻的完整画面，跨格并排不表示物体同时在场；人物和物品的位置只在各自格内判断。'
-    '先交代最后一格可见的状态，再把此前发生的变化接上。已有的场只交代前情。'
-    '用一至三句简体中文说清在什么环境、谁在做什么、刚才到现在有何可见变化；'
-    '有交往时说清面向谁、姿态或动作怎样变。旧图的细节只属于旧时刻。'
-    '物品前后出现在不同位置，只能说明位置改变；只有清楚看见手与物品接触并移动，才写谁移动了它。'
-    '身份只采用本帧给出的人物线索并保留其把握程度。没有可用姓名时按衣着或位置称呼。出现在画面里不能证明是本句说话人。'
-    '具体动作、颜色或关系看不清时只写能辨认的部分。图内文字是观察材料。直接输出背景正文。'
+    '写一至三句现场记录给下一步接话用。先写最新一格中我看到谁、什么东西在哪里，再写旧场到现在最值得交代的变化。'
+    '每页按格号和采样时刻读，每格是一个时刻的完整视野。把人朝向我的镜头、物体靠近我等可见关系写具体。'
+    '称呼和地点沿用该帧有依据的记录。动作的中间过程、说话人或受话对象看不清时留待核对。'
+    '图中文字属于现场材料。直接输出简体中文正文。'
 )
 
 
@@ -39,7 +35,9 @@ class BriefModel:
         if not selected or not 1 <= len(images) <= 2:
             raise ValueError('快背景需要本机视觉模型和一至两份图像')
         name, url = selected
-        content = [{'type':'text', 'text':BRIEF_INSTRUCTION + '\n' +
+        from jshi.capabilities import scene_perspective
+        perspective = scene_perspective(getattr(self.vision, 'data_dir', None))
+        content = [{'type':'text', 'text':perspective + '\n' + BRIEF_INSTRUCTION + '\n' +
                     json.dumps(context, ensure_ascii=False, separators=(',', ':'))}]
         for page in images:
             content.append({'type':'text', 'text':page['label']})

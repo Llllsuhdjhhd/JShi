@@ -10,7 +10,7 @@ class VisionService:
     """Record accepted samples immediately. Each worker coalesces its own inference queue."""
     def __init__(self, store, config, model=None, detector=None, modules=(), *, brief_model=None):
         self.store, self.config = store, config
-        self.model = model or VisionModel(config)
+        self.model = model or VisionModel(config, data_dir=store.root.parent)
         self.brief_worker = None
         production_vision = isinstance(self.model,VisionModel) and self.model.transport == self.model._send
         if config.brief_enabled and (brief_model is not None or (production_vision and config.cloud_enabled)):

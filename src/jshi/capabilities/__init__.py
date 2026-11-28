@@ -40,6 +40,13 @@ def deployment(data_dir=None):
     return values
 
 
+def scene_perspective(data_dir=None):
+    d = deployment(data_dir)
+    return (f"你是匠石。你的载体是{d['carrier']}。{d['camera_relation']}。"
+            f"你的行动条件：{d['mobility']}，{d['manipulation']}。"
+            "从自己的观察位置记下此刻的现场。选入的照片按照片来源和时刻记述。")
+
+
 def _name(component):
     if component is None:
         return '未登记'
