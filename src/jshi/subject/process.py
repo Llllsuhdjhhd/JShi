@@ -141,6 +141,8 @@ from .domain import (
     utc_now,
 )
 from .repository import SubjectRepository
+from .turn import (ActivityTiming, StepClock, Turn, SubjectTurnMixin, verbal_text, should_trigger_embodied,
+                   _speaker_object_mapping, _mentioned_with_speaker)
 from .turn_prompt import TurnPromptMixin
 from .scene_writing import SceneWritingMixin, _plain_turn_input, _scene_input, _scene_turn
 
@@ -151,51 +153,14 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def verbal_text(plan: ResponsePlan) -> str:
-    """说话文本只来自 respond 下的 verbal item。"""
-    return plan.verbal_text()
-
 
 def should_emit_language_action(plan: ResponsePlan) -> bool:
     """对外说话才落 language_action。think/ignore/wait 不说话。"""
     return bool(plan.verbal_text())
 
 
-def should_trigger_embodied(plan: ResponsePlan) -> bool:
-    """embodied 可与四个 mode 组合。"""
-    return plan.has_embodied()
 
 
-def _speaker_object_mapping(
-    speaker: SpeakerCandidate,
-    supplied: Mapping[str, str] | None,
-    extra_aliases: Sequence[str] = (),
-) -> dict[str, str]:
-    """信封映射表 + 本轮说话人的名字/称呼 → 档案 id。说话人名字以 01 为准。"""
-    mapping = {
-        str(key).strip(): str(value).strip()
-        for key, value in dict(supplied or {}).items()
-        if str(key).strip() and str(value).strip()
-    }
-    oid = (speaker.object_id or "").strip()
-    if not oid:
-        return mapping
-    for name in (speaker.label, *speaker.aliases, *extra_aliases):
-        key = str(name).strip()
-        if key:
-            mapping[key] = oid
-    return mapping
-
-
-def _mentioned_with_speaker(speaker: SpeakerCandidate) -> tuple[str, ...]:
-    oid = (speaker.object_id or "").strip()
-    return tuple(
-        dict.fromkeys(item for item in (*speaker.mentioned_object_ids, oid) if item)
-    )
-
-
-def _iso(value: datetime | None) -> str | None:
-    return value.isoformat() if value is not None else None
 
 
 @dataclass(frozen=True)
@@ -255,48 +220,6 @@ class SubjectPreview:
     assembled: AssembledCurrentState
 
 
-@dataclass(frozen=True)
-class ActivityTiming:
-    """一轮活动各步耗时。旁路观测，不进经历、不进模型。"""
-
-    activity_id: str
-    started_at: str
-    steps: tuple[tuple[str, float], ...]
-    total_ms: float
-    end_to_end: dict = field(default_factory=dict)
-    substeps: tuple[tuple[str, float], ...] = ()
-
-
-class StepClock:
-    def __init__(self) -> None:
-        self.started_at = utc_now()
-        self.monotonic_started = time.monotonic()
-        self._last = time.perf_counter()
-        self._started = self._last
-        self._sub_last = self._last
-        self.steps: list[tuple[str, float]] = []
-        self.substeps: list[tuple[str, float]] = []
-
-    def mark(self, name: str) -> None:
-        now = time.perf_counter()
-        self.steps.append((name, round((now - self._last) * 1000, 1)))
-        self._last = now
-        self._sub_last = now
-
-    def sub(self, name: str) -> None:
-        """Part of the current step; the step total is unchanged."""
-        now = time.perf_counter()
-        self.substeps.append((name, round((now - self._sub_last) * 1000, 1)))
-        self._sub_last = now
-
-    def finish(self, activity_id: str) -> ActivityTiming:
-        return ActivityTiming(
-            activity_id=activity_id,
-            started_at=self.started_at.isoformat(),
-            steps=tuple(self.steps),
-            total_ms=round((time.perf_counter() - self._started) * 1000, 1),
-            substeps=tuple(self.substeps),
-        )
 
 
 @dataclass(frozen=True)
@@ -321,7 +244,8 @@ def _recall_context_projection(view: ContextViewState) -> ContextViewState:
     return view
 
 
-class SubjectProcess(SceneWritingMixin, TurnPromptMixin):
+
+class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
     """最小主体循环：识别→落位→读取上一活跃区→组装→活动→认知（一次）→行动→按方案编活跃区→收尾。
 
     各系统可独立替换为真实实现，不改主流程顺序。
@@ -698,629 +622,36 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin):
         wake_context: str = "",
         _tool_event_ids: Sequence[str] = (),
     ) -> SubjectActivityResult:
-        def phase(stage):
-            from .cancellation import check
-            check()
-            if on_phase is not None:
-                on_phase(stage)
-        phase('resolve')
-        internal_tool = bool(_tool_event_ids)
-        if internal_tool and (envelope is None or envelope.source != 'tool_event'):
-            raise ValueError('tool events require an internal envelope')
-        self.reflection_executor.note_input()
-        self._deferred_write = None
-        self._code_restore = code_restore
-        if envelope is not None and (not envelope.final or envelope.text != text.strip()):
-            raise ValueError("only final envelopes with matching text enter cognition")
-        from jshi.simplified import simplify_text
-        simplified = simplify_text(text)
-        if simplified != text:
-            self.repository.add_history(HistoryRecord(subject_id=subject_id, kind=HistoryKind.FACT,
-                event_type='original_text_evidence', content={'source':'experience','text':text}, source_ids=()))
-            text = simplified
-            if envelope is not None:
-                envelope = replace(envelope, parts=tuple(replace(p, text=simplify_text(p.text))
-                    if p.kind == 'text' else p for p in envelope.parts),
-                    utterances=tuple(replace(u,text=simplify_text(u.text)) for u in envelope.utterances),
-                    current_utterances=tuple(replace(u,text=simplify_text(u.text)) for u in envelope.current_utterances))
-        clock = StepClock()
-        self.last_boot = "否"
-        self.last_memory_control = None
-        self._turn_tool_ids = ()
-        cognition_mode = envelope.cognition_mode if envelope else cognition_mode
-        wake_context = envelope.wake_context if envelope else wake_context
-        if stimulus == STIMULUS_IDLE:
-            cognition_mode = "initiative"
-        if cognition_mode not in {"conversation", "initiative"}:
-            raise ValueError("invalid cognition mode")
-        if envelope and envelope.source == "initiative":
-            stimulus = STIMULUS_IDLE
-        idle = stimulus == STIMULUS_IDLE
-        if idle:
-            text = ""
-        # 阶段① 对象必填校验 → 对象解析 → 置信度门禁 → 落位
-        if resolved_speaker is None and envelope is not None:
-            evidence = envelope.speaker
-            profile = self.profiles.get(evidence.object_id)
-            resolved_speaker = SpeakerCandidate(subject_id, evidence.object_id, evidence.label,
-                confidence=evidence.confidence or 0.0,
-                status=profile.status if profile and evidence.status != "unknown" else "provisional",
-                reason="voice_unknown" if evidence.status == "unknown" else evidence.method)
-        if resolved_speaker is not None:
-            if (envelope is None or resolved_speaker.subject_id != subject_id
-                    or resolved_speaker.object_id != envelope.speaker.object_id):
-                raise ValueError("resolved speaker requires an envelope for this subject")
-        else:
-            self._require_object_source(object_ref, channel, carriers)
-        speaker = resolved_speaker or self.recognition.resolve(
-            subject_id, text, object_ref, channel, carriers
+        turn = Turn(
+            subject_id=subject_id, text=text, object_ref=object_ref, channel=channel, carriers=carriers,
+            objects=objects, on_reply=on_reply, stimulus=stimulus, envelope=envelope,
+            resolved_speaker=resolved_speaker, on_verbal=on_verbal, on_voice_plan=on_voice_plan,
+            on_phase=on_phase, defer_write=defer_write, code_restore=code_restore,
+            action_allowed=action_allowed, on_conversation_review=on_conversation_review,
+            object_codes=object_codes, processing_modes=processing_modes, visual_snapshot=visual_snapshot,
+            preparation_context=preparation_context, light_finalize=light_finalize,
+            cognition_mode=cognition_mode, wake_context=wake_context, _tool_event_ids=_tool_event_ids,
         )
-        clock.sub("①对象解析")
-        if not speaker.object_id:
-            raise ValueError("object candidate must be referenceable (object_id)")
-        if envelope is None and speaker.confidence < MIN_OBJECT_CONFIDENCE:
-            self.repository.add_history(
-                HistoryRecord(
-                    subject_id=subject_id,
-                    kind=HistoryKind.SUBJECT,
-                    event_type="object_rejected",
-                    content={
-                        "object_ref": object_ref,
-                        "confidence": speaker.confidence,
-                        "reason": speaker.reason
-                        or (
-                            f"object confidence {speaker.confidence:.2f} "
-                            f"below threshold {MIN_OBJECT_CONFIDENCE}"
-                        ),
-                    },
-                    source_ids=(),
-                )
-            )
-            raise ValueError(
-                f"object confidence too low: {speaker.confidence:.2f}"
-            )
-        extra_aliases: tuple[str, ...] = ()
-        if self.profiles is not None:
-            profile = self.profiles.get(speaker.object_id)
-            if profile is not None:
-                extra_aliases = profile.aliases
-        objects = _speaker_object_mapping(speaker, objects, extra_aliases)
-        mentioned_object_ids = _mentioned_with_speaker(speaker)
-        self._voice_party_ids = ()
-        if envelope is not None:
-            mentioned_object_ids = tuple(dict.fromkeys((*mentioned_object_ids,
-                *(u.speaker.object_id for u in envelope.current_utterances
-                  if u.speaker.status in {"introduced", "recognized"}))))
-            self._voice_party_ids = tuple(dict.fromkeys(
-                u.speaker.object_id for u in envelope.current_utterances
-                if u.speaker.object_id and u.speaker.method not in {"unassigned_audio", "voice_scene", "context_attribution"}
-                and u.speaker.status in {"introduced", "recognized"}
-            ))
-        if envelope is not None and envelope.current_utterances:
-            # The raw envelope may still carry legacy entry notes or history.
-            # Only this batch's original statements become the input fact.
-            recorded_text = '\n'.join(f'{u.speaker.label}：{u.text}' for u in envelope.current_utterances)
-        else:
-            recorded_text = (code_restore(_plain_turn_input(text)) if code_restore else text)
-        fact = HistoryRecord(
-            subject_id=subject_id,
-            kind=HistoryKind.FACT,
-            event_type="tool_event" if internal_tool else "initiative_stimulus" if envelope and envelope.source == "initiative" else "idle_stimulus" if idle else "external_input",
-            content={
-                "text": recorded_text,
-                **({"envelope": envelope.to_dict()} if envelope else {}),
-                "stimulus": STIMULUS_IDLE if idle else STIMULUS_SPEECH,
-                "objects": dict(objects),
-                "source": "tool" if internal_tool else "idle" if idle else speaker.label,
-                **({'tool_task_ids': list(_tool_event_ids), 'owner_id': speaker.object_id} if internal_tool else {}),
-                "object_id": speaker.object_id,
-                "object_status": speaker.status,
-                "object_confidence": speaker.confidence,
-                "object_ref": object_ref,
-                "channel": channel,
-            },
-        )
-        self.repository.add_history(fact)
-        if fact.event_type == 'external_input':
-            if envelope is not None:
-                self.tool_service.observe_envelope(subject_id, envelope)
-            else:
-                self.tool_service.recorder.observe(subject_id, speaker.object_id, fact.id,
-                                                   recorded_text, speaker.label)
-        clock.sub("①输入事实")
-        from jshi.core.prompt_profile import select_profile, PromptProfile
-        profile = select_profile((u.input_id for u in envelope.current_utterances), envelope.jev_calls) if envelope is not None else PromptProfile()
-        if internal_tool:
-            profile = PromptProfile(level=1, recall_memory=False)
-        activity_id = new_id()
-        recall_request = self._recall_request(subject_id, text, speaker, envelope, profile, activity_id, fact.id)
-        recall_prefetch = self._start_recall_prefetch(subject_id, speaker, profile, recall_request)
-        if envelope is not None and not internal_tool:
-            from jshi.recognition.acquaintance import acquaintance_store
-            ids=[u.input_id for u in envelope.current_utterances if u.input_id]
-            acquaintance_store(self).provenance(subject_id,fact.id,ids or (envelope.input_id,))
-            clock.sub("①相识来源")
-        retained = False
-        observed_environment = visual_snapshot
-        if self.vision and observed_environment is None:
-            if envelope and envelope.visual_snapshot_id:
-                observed_environment = self.vision.store.snapshot(envelope.visual_snapshot_id, subject_id)
-            elif not (envelope and envelope.visual_context_fixed):
-                observed_environment = self.vision.store.latest_completed(subject_id)
-        if observed_environment and self.vision and observed_environment.get('reason') != 'recall_image':
-            from jshi.vision.store import description_current
-            scene_candidate = (not idle and not internal_tool and bool(text.strip())
-                               and observed_environment.get('reason') != 'observation_result'
-                               and description_current(observed_environment, datetime.now().timestamp()))
-            retained = self.vision.store.bind(subject_id, fact.id, observed_environment['id'],
-                                              scene_candidate=scene_candidate)
-            if not retained and observed_environment.get('change_degree') in ('medium', 'high'):
-                self.vision.store.error(subject_id, '记忆照片预算已满或媒体不可用，本轮未新增照片关联')
-        clock.sub("①视觉关联")
-        inbound = None
-        if not idle and not internal_tool:
-            inbound = self.activity_ledger.append_external(
-                subject_id,
-                actor_object_id=speaker.actor_object_id,
-                text_raw=recorded_text,
-                objects=objects,
-                source_ids=(fact.id,),
-                mentioned_object_ids=mentioned_object_ids,
-            )
-        clock.sub("①活动账本")
+        self._turn_open(turn)
+        self._turn_gather(turn)
+        self._turn_think(turn)
+        self._turn_deliver(turn)
+        return self._turn_close(turn)
 
-        # 新对象落库（通过门禁后）：暂定档案，来源 = 输入事实 id
-        if not internal_tool and self.profiles.get(speaker.object_id) is None and speaker.reason != "voice_pending" and not (envelope and envelope.speaker.status == "unknown"):
-            self.object_system.ensure_provisional(
-                object_id=speaker.object_id,
-                label=speaker.label,
-                source=fact.id,
-                carriers=speaker.carriers,
-            )
-            self.repository.add_history(
-                HistoryRecord(
-                    subject_id=subject_id,
-                    kind=HistoryKind.SUBJECT,
-                    event_type="object_resolved",
-                    content={
-                        "object_id": speaker.object_id,
-                        "label": speaker.label,
-                        "source": fact.id,
-                        "status": "provisional",
-                    },
-                    source_ids=(fact.id,),
-                )
-            )
-
-        clock.mark("①落位")
-        # 阶段② 读取既往上下文：只读 16 当前 ContextViewState
-        view = self.active_zone.load(subject_id)
-        self.repository.add_history(
-            HistoryRecord(
-                subject_id=subject_id,
-                kind=HistoryKind.SUBJECT,
-                event_type="context_window_loaded",
-                content={
-                    "input": text,
-                    "version": view.version,
-                    "chars": len(view.context_text or ""),
-                    "style_pack_id": view.style_pack_id,
-                    "last_applied_sequence": view.last_applied_sequence,
-                },
-                source_ids=(fact.id, *view.segment_refs),
-            )
-        )
-
-        clock.mark("②活跃区")
-        phase('assemble')
-        # 组装只读；清理超时策划与僵尸记挂放在组装之前，由主流程显式做。
-        self._tool_reap_stale(subject_id, speaker.object_id)
-        clock.sub("③工具清理")
-        # 阶段③ 当前状态组装（单一路径，只读已有记录）
-        current = self.assemble_current_state(
-            subject_id, text, view, speaker=speaker, stimulus=stimulus, prompt_profile=profile,
-            recall_request=recall_request, recall_prefetch=recall_prefetch,
-            consume_gap=True, clock=clock, tool_event_ids=_tool_event_ids,
-        )
-        clock.sub("③组装收尾")
-        current = replace(current, cognition_mode=cognition_mode, wake_context=wake_context, preparation_context=preparation_context, light_finalize=light_finalize,
-                          on_reconsider=(lambda: on_phase('reconsider')) if on_phase else None)
-        # A just-recorded input can be returned by the memory source. It is
-        # already in input_items, so don't present it as an additional memory.
-        current = replace(current, fragments=tuple(fragment for fragment in current.fragments
-            if fact.id not in fragment.source_ids))
-        current = self._input_items(current, envelope, speaker, text, fact, object_codes, internal_tool, idle)
-        if envelope and envelope.source == "initiative":
-            current = replace(current, input_items=(), input_text="", speaker=None)
-        modes = tuple(dict.fromkeys(str(mode).strip() for mode in processing_modes if str(mode).strip()))
-        current = replace(current, processing_modes=modes or ("interaction",),
-                          screen_avatar=bool(envelope and envelope.screen_avatar))
-        current = self._visual_material(current, observed_environment, subject_id, text, profile, object_codes, retained)
-        archives = getattr(self.vision, 'archive_experience', None)
-        if archives and speaker.status=='confirmed' and speaker.object_id:
-            archived = archives.note(subject_id,'person',speaker.object_id)
-            if archived:
-                current = replace(current, transport_context=current.transport_context +
-                                  f'\n历史人物视觉经验（{speaker.label}）：' + archived)
-        if envelope is not None:
-            # 信封只留在入口和记录里。主流程看到的是已经整理好的文字。
-            from jshi.core.main_input import entry_assessments
-            entry_context = entry_assessments(envelope.jev_calls,
-                [u.input_id for u in envelope.current_utterances])
-            current = replace(current, audio_delivery=envelope.voice_delivery or any(p.kind == "audio" for p in envelope.parts), input_review_text='',
-                              transport_context='\n'.join(filter(None, (current.transport_context, envelope.delivery_context, entry_context))),
-                              interaction_scene=envelope.interaction_scene,
-                              object_codes=tuple((object_codes or {}).items()))
-            from jshi.core.prompt_profile import select_profile
-            profile = PromptProfile(level=1, recall_memory=False) if internal_tool else select_profile((u.input_id for u in envelope.current_utterances), envelope.jev_calls)
-            current = replace(current, prompt_level=profile.level, prompt_modules=profile.modules, recall_memory=profile.recall_memory,
-                              main_image=profile.main_image, media_context=envelope.session_id,
-                              media_source_ids=(fact.id,), force_image_review=bool(re.search(r'(?:重新|重|再)(?:看|检查|观察).{0,12}(?:图|照片|画面)|(?:图|照片|画面).{0,12}(?:重新|再)(?:看|检查|观察)', text)))
-        clock.sub("③输入与视觉整理")
-        self.repository.add_history(
-            HistoryRecord(
-                subject_id=subject_id,
-                kind=HistoryKind.SUBJECT,
-                event_type="current_state_assembled",
-                content={
-                    "input": text,
-                    "segment_ids": list(current.active_segment_ids),
-                    "version": view.version,
-                    "object_id": speaker.object_id,
-                    "label": speaker.label,
-                    "tool_codes": dict(current.tool_codes),
-                    "work_codes": dict(current.work_codes),
-                    "value_count": len(current.subject_state.salient_values),
-                    "commitment_count": len(current.subject_state.commitments),
-                    "recalled_event_ids": [
-                        f.id.removeprefix('memory:') for f in current.fragments if f.source == 'memory'
-                    ],
-                    "recall_run_id": current.recall_batch.request.run_id if current.recall_batch else '',
-                    "recall_status": current.recall_batch.status if current.recall_batch else 'legacy',
-                    "recall_candidates": len(current.recall_batch.candidates) if current.recall_batch else None,
-                    "sources": [
-                        {
-                            "source": report.source,
-                            "status": report.status,
-                            "count": len(report.loaded_ids),
-                            "budget": report.budget,
-                            "ids": list(report.loaded_ids),
-                            "skipped": list(report.skipped_ids),
-                            "error": report.error,
-                            "elapsed_ms": report.elapsed_ms,
-                            "skipped_reasons": list(report.skipped_reasons),
-                        }
-                        for report in current.source_report
-                    ],
-                },
-                source_ids=(fact.id, *current.active_segment_ids),
-            )
-        )
-
-        clock.mark("③组装")
-        # 阶段④ 活动建立
-        activity = Activity(
-            id=activity_id,
-            subject_id=subject_id,
-            kind=ActivityKind.INTERNAL if internal_tool else ActivityKind.EXTERNAL,
-            trigger=fact.id,
-        )
-        self.repository.add_activity(activity)
-        from .cognition_runtime import on_cancel
-        on_cancel(lambda: self._mark_activity_interrupted(activity.id))
-        self.repository.add_history(
-            HistoryRecord(
-                subject_id=subject_id,
-                kind=HistoryKind.SUBJECT,
-                event_type="activity_created",
-                content={
-                    "activity_id": activity.id,
-                    "kind": activity.kind.value,
-                    "trigger": activity.trigger,
-                    "status": activity.status.value,
-                },
-                source_ids=(fact.id,),
-            )
-        )
-        self.intent.begin(activity)
-        intent_ids = self.intent.resolve(activity, text, ())
-        if intent_ids:
-            activity = self.repository.update_activity(
-                activity.id, intention_ids=intent_ids
-            )
-        self._record_recall_trace(
-            subject_id,
-            activity.id,
-            current,
-            input_segment_id=inbound.segment_id if inbound is not None else "",
-            query=text,
-            object_id=speaker.object_id,
-        )
-
-        # 感知（已接受的他人报告）
-        perception = CognitiveContent(
-            subject_id=subject_id,
-            activity_id=activity.id,
-            kind=CognitiveKind.PERCEPTION,
-            content=(
-                ("工具内部事件：" + recorded_text) if internal_tool else
-                ("自主审视：无新原话，当前在场情况按现场材料判断" if idle else f"对方表达：{recorded_text}")
-            ),
-            epistemic_status=EpistemicStatus.ACCEPTED,
-            evidence_kind=EvidenceKind.REPORT,
-            source_ids=(fact.id,),
-        )
-        self.repository.add_cognitive_content(perception)
-
-        clock.mark("④建活动")
-        # 这一拍真正装上的记挂 id：组装之后立即快照——写场会再次组装，
-        # 不能依赖 self._turn_tool_ids（会被后来的组装覆盖）。
-        turn_tool_ids = tuple(getattr(self, "_turn_tool_ids", ()) or ())
-        # 阶段④.5：非木头人格首次（无片场）→ boot 写场景
-        self._maybe_boot(subject_id, current, activity.id)
-        # 阶段⑤ 认知活动（一次调用；不执行同轮补召回）
-        # 流式中途不早开口：等整份 response_plan 齐了，再在写场前把语言+动作合成一条交付，
-        # 避免口头先出、动作拖到写场后另起一行。
-        verbal_delivered = False
-        silent_operation = bool(envelope and any(call.get('silent_operation') for call in envelope.jev_calls))
-
-        def deliver_verbal(value: str) -> None:
-            nonlocal verbal_delivered
-            if not silent_operation and on_verbal is not None and not verbal_delivered and value.strip():
-                verbal_delivered = True
-                on_verbal(value)
-
-        phase('cognition')
-        response, working_recalled = self._cognize(
-            subject_id, activity, current, perception, clock=clock,
-            on_reply=deliver_verbal if on_verbal is not None else None,
-        )
-        tool_ids = dict(current.tool_codes)
-        if response.tool_intent is not None:
-            work_ids = dict(current.work_codes)
-            response = replace(response, tool_intent=replace(response.tool_intent,
-                work_id=work_ids.get(response.tool_intent.work_id, response.tool_intent.work_id)))
-        from .cancellation import check
-        check()
-        response = replace(response,
-            tool_consumed=tuple(tool_ids.get(token, token) for token in response.tool_consumed),
-            tool_handling=tuple({**item, "task_id": tool_ids.get(item.get("task_id"), item.get("task_id"))}
-                                for item in response.tool_handling))
-        response = replace(response, speaker_judgments=(), next_jev_note='', object_assessment=None)
-        if internal_tool:
-            # Phase one is delivery only; existing plan scheduling owns execution.
-            # A failed notification must not create an autonomous retry loop.
-            response = replace(response, tool_intent=None, object_assessment=None, speaker_judgments=())
-        self.pending_scene.append_updates(subject_id, activity.id, response.scene_updates,
-            input_ids=tuple(u.input_id for u in envelope.current_utterances) if envelope else (fact.id,),
-            restore=code_restore)
-        if on_conversation_review is not None and envelope is not None:
-            response, envelope, reviewed_speaker = on_conversation_review(response, envelope)
-            if reviewed_speaker is not None:
-                speaker = reviewed_speaker
-                objects = _speaker_object_mapping(speaker, objects, speaker.aliases)
-            current = replace(current, input_text=envelope.text, input_review_text='',
-                              speaker=self._assembly_speaker(speaker=speaker, object_id=None))
-        response = self._apply_visual_associations(subject_id, current, response,
-            allowed=action_allowed is None or action_allowed())
-        if silent_operation:
-            response = replace(response, response_plan=replace(response.response_plan, mode='ignore', items=()))
-        phase('action')
-        deliver_verbal(verbal_text(response.response_plan))
-        reply_ready_mono = time.monotonic()
-        if on_voice_plan is not None:
-            on_voice_plan(response.response_plan)
-        self.last_model_response = response
-        if on_reply is not None:
-            early = format_speech_with_action(
-                verbal_text(response.response_plan),
-                response.response_plan.embodied_text(),
-            )
-            on_reply(early)
-        activity, final_statuses, _ = self.mark_activity_response_status(
-            subject_id,
-            activity,
-            response.response_plan,
-        )
-        self.evaluation.emit(
-            EvaluationEvent(
-                event_id=f"eval-response-{activity.id}",
-                subject_id=subject_id,
-                activity_id=activity.id,
-                event_type="activity_response_marked",
-                payload={"response_statuses": list(final_statuses)},
-                source_ids=(activity.id,),
-            )
-        )
-
-        clock.mark("06标记")
-        # 阶段⑥：10 按 item 分发。verbal 落记录并走独立语音占位；embodied 走肢体占位。
-        # think/ignore/wait 不说话、不发音，活动仍结束。结果反馈与语言同级。
-        plan = response.response_plan
-        spoken_text = verbal_text(plan)
-        spoke = bool(spoken_text)
-        embodied = should_trigger_embodied(plan)
-        action_id = ""
-        if (spoke or embodied) and (action_allowed is None or action_allowed()):
-            action_result = self.action_router.dispatch(
-                subject_id=subject_id,
-                activity_id=activity.id,
-                action_text=spoken_text,
-                model=response.model,
-                source_id=activity.id,
-                response_plan=plan,
-            )
-            action_id = action_result.action_id
-            if self.vision:
-                for item in plan.items:
-                    if item.channel == 'embodied':
-                        self.vision.request_action(subject_id, item.text)
-            self.evaluation.emit(
-                EvaluationEvent(
-                    event_id=f"eval-action-{activity.id}",
-                    subject_id=subject_id,
-                    activity_id=activity.id,
-                    event_type="action_dispatched",
-                    payload={
-                        "action_id": action_id,
-                        "spoke": spoke,
-                        "speech_triggered": action_result.speech_triggered,
-                        "robot_action_triggered": action_result.robot_action_triggered,
-                    },
-                    source_ids=(activity.id, *(item for item in (action_id,) if item)),
-                )
-            )
-            self.feedback.ingest_result(
-                subject_id,
-                activity.id,
-                spoken_text
-                or next(
-                    (item.text for item in plan.items if item.channel == "embodied"),
-                    plan.reason,
-                ),
-            )
-        plan_payload = {
-            "mode": plan.mode,
-            "reason": plan.reason,
-            "items": [
-                {"channel": item.channel, "text": item.text} for item in plan.items
-            ],
-        }
-        if spoke:
-            reply_text = spoken_text
-            embodied_text = plan.embodied_text().strip()
-            if embodied_text:
-                reply_text = f"{reply_text}（动作：{embodied_text}）"
-            from jshi.experienceledger.port import DELIVERY_PLANNED_AUDIO
-            delivery_state = ({"delivery": DELIVERY_PLANNED_AUDIO,
-                               **({"embodied": embodied_text} if embodied_text else {})}
-                              if current.audio_delivery else None)
-            self.activity_ledger.append_subject_reply(
-                subject_id,
-                text_raw=code_restore(reply_text) if code_restore else reply_text,
-                objects=objects,
-                mentioned_object_ids=mentioned_object_ids,
-                source_ids=(activity.id, *(item for item in (action_id,) if item)),
-                state_delta=delivery_state,
-                response_plan=plan_payload,
-                response_statuses=final_statuses,
-            )
-        else:
-            self.activity_ledger.append_subject_state(
-                subject_id,
-                state_delta={
-                    "mode": plan.mode,
-                    "reason": plan.reason,
-                    "embodied": [
-                        item.text for item in plan.items if item.channel == "embodied"
-                    ],
-                },
-                objects=objects,
-                mentioned_object_ids=mentioned_object_ids,
-                source_ids=(activity.id,),
-                response_plan=plan_payload,
-                response_statuses=final_statuses,
-            )
-        clock.mark("⑥行动")
-        pack_id = self.style_packs.get(subject_id)
-        registry = getattr(self.style_packs, "registry", None)
-        # Always save the input/output before returning. Failed writing retains it.
-        label = speaker.label if speaker else "未知来源"
-        plain = _plain_turn_input(current.input_text)
-        event_blocks = ["（空闲观察，距上次交往已过3分钟，没有新发言）"] if idle else [_scene_turn(current, label, code_restore)]
-        if spoken_text and (not current.audio_delivery or getattr(self, 'voice_dialogue', None) is None or self.voice_dialogue.include_unplayed):
-            prefix = "我准备说（尚未确认播放）" if current.audio_delivery else "我说"
-            for item in plan.items:
-                if item.channel == "verbal" and item.text.strip():
-                    block = f'{prefix}：“{item.text}”'
-                    if item.target_ids:
-                        block += "（回应对象：" + "、".join(self._object_display(oid) for oid in item.target_ids) + "）"
-                    event_blocks.append(block)
-        if plan.embodied_text().strip() and plan.embodied_text().strip() != "无动作":
-            action = "（动作计划：" + plan.embodied_text() + "）"
-            if spoken_text:
-                event_blocks[-1] += action
-            else:
-                event_blocks.append(action)
-        if plan.unsaid_text().strip():
-            event_blocks.append(format_unsaid_zone_block(plan.unsaid_text()))
-        if code_restore:
-            event_blocks = [code_restore(block) for block in event_blocks]
-        event_text = f"[{activity.created_at.isoformat()}] " + "\n".join(event_blocks)
-        with self._write_lock:
-            self.pending_scene.append(subject_id, activity.id, event_text, blocks=event_blocks,
-                sequence=max((segment.sequence for segment in self.activity_ledger.list_experiences(subject_id)), default=0),
-                input_ids=tuple(u.input_id for u in envelope.current_utterances) if envelope else (fact.id,),
-                prompt_level=self._prompt_profile(current).level)
-            self._write_payloads[activity.id] = (
-                subject_id, activity, current, response, speaker, working_recalled,
-                code_restore, pack_id, registry,
-            )
-        self._latest_write_payloads[subject_id] = self._write_payloads[activity.id]
-        self._deferred_write = lambda: self._flush_pending_scene(subject_id)
-        if not defer_write:
-            self._deferred_write()
-            self._deferred_write = None
-            clock.mark("16编排")
-        # 落库 05 的工具指示：CLI 里 `jshi tool-log --turn` 靠它回看主流程这一拍交给 200 的是什么。
-        if action_allowed is None or action_allowed():
-            self._record_tool_intent(activity, response)
-        # 只有 05 标明已消化的条目才算送达并回写；其余下一轮仍作为未消化材料出现。
-        consumed = tuple(
-            item for item in response.tool_consumed if item in set(turn_tool_ids)
-        )
-        handling = response.tool_handling
-        if not handling and consumed:
-            # Legacy responses retain their old contract, but unsaid must stay
-            # attached to an open work item rather than vanish from context.
-            handling = tuple({"task_id": task_id,
-                              "disposition": "deferred" if response.response_plan.unsaid_text() else "answered",
-                              "evidence": response.response_plan.verbal_text(),
-                              "work_complete": True} for task_id in consumed)
-        if current.audio_delivery or silent_operation:
-            # Generated text is not yet delivered speech. The voice host can
-            # confirm answered items once the player finishes the full reply.
-            handling = tuple({**item, "disposition": "deferred", "work_complete": False,
-                              "reason": "silent_operation_not_delivered" if silent_operation else "awaiting_voice_delivery"}
-                             if item.get("disposition") == "answered" else item for item in handling)
-        if handling:
-            consumed = self.tool_service.handle_results(
-                subject_id, speaker.object_id if speaker else "", handling,
-                selected_ids=turn_tool_ids, reply=response.response_plan.verbal_text(),
-                unsaid=response.response_plan.unsaid_text(),
-                new_need=response.tool_intent.need if response.tool_intent else "",
-            )
-        handled_ids = tuple(dict.fromkeys(
-            (*consumed, *(str(item.get("task_id")) for item in handling
-                          if item.get("task_id") in set(turn_tool_ids)))
-        ))
-        self._tool_write_back(handled_ids, response.response_plan)
-        self._tool_mark_main_seen(
-            subject_id,
-            speaker.object_id if speaker is not None else "",
-            handled_ids,
-        )
-        from jshi.recognition.acquaintance import acquaintance_store
-        if not internal_tool:
-            acquaintance_store(self).provenance(subject_id,activity.id,
-                [item['input_id'] for item in current.input_items if item.get('input_id')])
-        if hasattr(self.tool_service, 'work_index'):
-            if current.audio_delivery and response.response_plan.verbal_text():
-                self.tool_service.work_index.attempt_notices(handled_ids)
-            else:
-                self.tool_service.work_index.acknowledge_notices(handled_ids)
-        self._intake_tool_if_requested(subject_id, activity, speaker, response,
-                                       current.input_text, envelope=envelope)
-        # 阶段⑦ 收尾：关闭本活动。30 失败不影响完成。
+    def _turn_close(self, turn: Turn):
+        subject_id = turn.subject_id
+        clock = turn.clock
+        envelope = turn.envelope
+        activity = turn.activity
         close_result = self.activity_close.close(
             subject_id,
             activity.id,
-            final_response_statuses=final_statuses,
-            action_id=action_id,
+            final_response_statuses=turn.final_statuses,
+            action_id=turn.action_id,
             reason=(
                 "external_activity_finished_after_action"
-                if spoke
-                else f"external_activity_finished_mode_{response.response_plan.mode}"
+                if turn.spoke
+                else f"external_activity_finished_mode_{turn.response.response_plan.mode}"
             ),
         )
         completed = self.repository.get_activity(close_result.activity_id)
@@ -1347,7 +678,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin):
                 )
             )
         clock.mark("30投递")
-        findings = self.governance.check(subject_id, completed, fact, None)
+        findings = self.governance.check(subject_id, completed, turn.fact, None)
         if findings:
             self.repository.add_history(
                 HistoryRecord(
@@ -1364,14 +695,14 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin):
                             for finding in findings
                         ]
                     },
-                    source_ids=(fact.id,),
+                    source_ids=(turn.fact.id,),
                 )
             )
         clock.mark("连续性检查")
         # Detection may read recent history even though model execution is only
         # queued. Include that work before declaring the main process complete.
         self._maybe_introspect_after_activity(
-            subject_id, completed, plan, action_id, speaker
+            subject_id, completed, turn.plan, turn.action_id, turn.speaker
         )
         clock.mark("300自省入队")
         timing = clock.finish(completed.id)
@@ -1382,7 +713,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin):
             end_to_end.update(
                 scope='server_received_to_main_complete',
                 entry_total_ms=round((clock.monotonic_started - start) * 1000, 1),
-                reply_ready_ms=round((reply_ready_mono - start) * 1000, 1),
+                reply_ready_ms=round((turn.reply_ready_mono - start) * 1000, 1),
                 complete_ms=round((time.monotonic() - start) * 1000, 1),
                 main_process_ms=timing.total_ms,
                 main_cognition_ms=next((ms for name, ms in timing.steps if name == '⑤认知'), None),
@@ -1410,13 +741,13 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin):
             logger.exception("activity timing persist failed")
         return SubjectActivityResult(
             completed,
-            perception,
-            plan,
-            spoken_text,
-            current,
-            speaker=speaker,
+            turn.perception,
+            turn.plan,
+            turn.spoken_text,
+            turn.current,
+            speaker=turn.speaker,
             timing=timing,
-            selected_tool_ids=turn_tool_ids,
+            selected_tool_ids=turn.turn_tool_ids,
         )
 
     def _record_recall_trace(
@@ -1956,7 +1287,6 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin):
             response = replace(response, response_plan=replace(response.response_plan, items=tuple(items)))
         return response
 
-    @property
     def unknown_inputs(self):
         with self._write_lock:
             if self._unknown_inputs is None:

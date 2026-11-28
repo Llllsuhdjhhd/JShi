@@ -4,16 +4,16 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from datetime import datetime
-from typing import Mapping, Sequence
+from typing import TYPE_CHECKING, Mapping, Sequence
 from jshi.experienceledger import ContextViewState
 from jshi.assembly import AssemblyFragment
 from jshi.memory import RecalledFragment
 from jshi.models import format_unsaid_zone_block, format_turn_input, STIMULUS_IDLE
 from jshi.style import format_zone_budget_note, is_first_style_turn, is_persona, reply_instruction_for, reply_schema_for, zone_chars_for
-from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .process import AssembledCurrentState
+
 
 def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
