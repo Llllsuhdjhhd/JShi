@@ -1,6 +1,9 @@
 """Entry judgment for speech and text in a voice session."""
 from __future__ import annotations
 
+from jshi.fast.material import shared_material
+from jshi.fast.record import judgment_record
+
 import asyncio
 import json
 import os
@@ -166,11 +169,10 @@ class VoiceJudgmentMixin:
         judgment.delivery = {"state": judgment.state, "spoken": spoken[-1200:],
                     "pending": (judgment.snapshot or {}).get("pending_text", "")[:200], "names_for_jiangshi": judgment.names,
                     "attention": self.attention.hint(judgment.speaker, overlap=judgment.overlap),
-                    "short_chat": self.direct_replies.context(self.subject_id, [u.speaker.object_id for u in judgment.utterances], allow_general=getattr(self.jev, "mode", "legacy") != "legacy"),
-                    "jev_scene": judgment.material['scene'],
-                    "jev_material_scope": {k: judgment.material[k] for k in ('version', 'generation', 'archived_unread_count')},
-                    "people": {p: self.code_labels.get(oid, p) for p, oid in self.code_owner.items()},
-                    "now": time()*1000}
+                    **shared_material(judgment.material, self.code_owner, self.code_labels,
+                        short_chat=self.direct_replies.context(self.subject_id,
+                            [u.speaker.object_id for u in judgment.utterances],
+                            allow_general=getattr(self.jev, 'mode', 'legacy') != 'legacy'), now=time()*1000)}
         if self.active_turn is not None and judgment.state == 'completed':
             judgment.delivery['state'] = 'thinking'
         judgment.cutoff = min((u.received_at_ms for u in judgment.utterances if u.received_at_ms is not None), default=time()*1000)
@@ -477,31 +479,17 @@ class VoiceJudgmentMixin:
         result = VoiceJEV.enforce_completeness(attempt.result)
         decision = InterruptDecision(result.action, result.reason, result.claimed_name)
         await self.emit('flow_phase', lane='input', stage='judged', input_ids=[u.input_id for u in judgment.utterances if u.input_id])
-        record = {"ms": round((monotonic() - judgment.started) * 1000), "action": decision.action,
-                  'fallback_to_main': attempt.text_fallback,
-                  "input_prepare_ms": judgment.input_prepare_ms,
-                  "path": attempt.path, "timed_out": attempt.timed_out, "reason": decision.reason[:80],
-                  "items": [asdict(item) for item in result.items], "needs_main_review": result.needs_main_review,
-                  "input_ids": [u.input_id for u in judgment.utterances],
-                  "main_prompt_hint": result.main_prompt_hint, "prompt_policy_version": 6,
-                  "identity_only": bool(result.items) and all(item.identity_only for item in result.items),
-                  "prompt_activity_id": attempt.prompt_activity_id,
-                  "prompt_requested": bool(attempt.sent_requests) if type(self.jev) is VoiceJEV else None,
-                  "judged": result.judged, "model_error": result.model_error}
-        record.update(entry_route=result.entry_route, interaction=result.interaction,
-                      process_refs=list(result.process_refs), pending_refs=list(result.pending_refs),
-                      stages=list(result.stage_records), control_applied=result.control_applied,
-                      applied_epoch=result.applied_epoch, silent_operation=result.silent_operation,
-                      mode=result.stage_records[0]['mode'] if result.stage_records else getattr(self.jev, 'mode', 'legacy'))
-        record['routing_error'] = result.routing_error
-        failed_stage = next((s for s in reversed(result.stage_records) if s.get('status') == 'failed'), {})
-        record['failure_kind'] = 'timeout' if attempt.timed_out else failed_stage.get('error_kind', 'unclassified' if result.model_error else '')
-        record['failure_stage'] = failed_stage.get('stage', '')
+        mode = result.stage_records[0]['mode'] if result.stage_records else getattr(self.jev, 'mode', 'legacy')
+        record = judgment_record(result, input_ids=[u.input_id for u in judgment.utterances], mode=mode,
+            ms=round((monotonic()-judgment.started)*1000), input_prepare_ms=judgment.input_prepare_ms,
+            prompt_activity_id=attempt.prompt_activity_id, timed_out=attempt.timed_out)
+        record.update(action=decision.action, fallback_to_main=attempt.text_fallback, path=attempt.path,
+            timed_out=attempt.timed_out, reason=decision.reason[:80], needs_main_review=result.needs_main_review,
+            prompt_policy_version=6, identity_only=bool(result.items) and all(item.identity_only for item in result.items),
+            prompt_requested=bool(attempt.sent_requests) if type(self.jev) is VoiceJEV else None,
+            control_applied=result.control_applied, applied_epoch=result.applied_epoch, routing_error=result.routing_error)
         if record['failure_kind'] == 'stale' or set(attempt.stale_causes) - {'entry_job'}:
             record['stale_causes'] = attempt.stale_causes
-        record['control'] = result.control
-        record['utterance_complete'] = result.utterance_complete
-        record['decision_reason'] = result.decision_reason
         if result.interaction == 'direct' and not result.routing_error and result.judged:
             # Store only a human-originated contact that JEV actually accepted.
             # Assistant playback, inferred scene summaries and mere topic overlap
@@ -537,9 +525,7 @@ class VoiceJudgmentMixin:
         record['waiting_reply'] = result.waiting_reply if not attempt.timed_out else ''
         record['front_choice'] = result.front_choice if not attempt.timed_out else 'background'
         record['route'] = record.get('route') or result.route
-        record['decision_refs'] = list(result.decision_refs)
         record['shared_scene_revision'] = list(judgment.shared_revision)
-        record['entry_support'] = list(result.entry_support)
         record['visual_snapshot_id'] = judgment.envelope.visual_snapshot_id
         record['input_parts'] = [asdict(p) for p in judgment.envelope.parts]
         self.record('voice_jev_diagnostics', {**record, 'model_raw': result.model_raw,

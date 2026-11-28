@@ -10,11 +10,13 @@ import os
 import re
 from time import monotonic, time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from uuid import uuid4
 from collections import deque
 
+from jshi.fast.material import shared_material
+from jshi.fast.record import judgment_record
 from jshi.core import envelope_sources
 from jshi.core.envelope import InputEnvelope, InputPart, SceneUtterance, SpeakerEvidence
 from jshi.core.params import VOICE_INPUT_PAUSE_MS, VISUAL_TURN_IDLE_SECONDS
@@ -3709,12 +3711,20 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin):
             await asyncio.gather(*self.sample_jobs, return_exceptions=True)
 
 
+@dataclass
+class TextPageState:
+    scene_store: object
+    wakes: object
+    direct_replies: object
+    interactions: dict = field(default_factory=dict)
+    tool_retry: dict = field(default_factory=dict)
+
+
 def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=None, local_tts=None, online_speakers=None, *, speaker_models=None, trial_root=None, personal_speakers=None, phone_listener=None):
     from aiohttp import web, ClientSession, ClientTimeout, WSMsgType
 
     visual = getattr(process, 'vision', None)
     from jshi.voice.direct_reply import reply_state
-    text_direct_replies = reply_state(process)
     from jshi.voice.dialogue import dialogue_state
     dialogue = dialogue_state(process)
     from jshi.voice.recent_audio import RecentAudio
@@ -3735,7 +3745,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
     pending_text_write = None
     text_write_error = ''
     from jshi.voice.jev_scene import JEVSceneStore, JEVSceneWriter
-    text_jev_store = JEVSceneStore(process.repository.path.parent / 'jev_scenes' /
+    scene_store = JEVSceneStore(process.repository.path.parent / 'jev_scenes' /
         hashlib.sha256(subject_id.encode()).hexdigest()[:16] / 'text-entry.json')
     text_jev_task = None
     text_jev_error = ''
@@ -3761,15 +3771,13 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
     app.on_cleanup.append(close_local_pipeline)
 
     from jshi.subject.wakeups import WakeQueue, tool_mode
-    text_wakes = WakeQueue()
-    text_interactions = {}
+    text_page = TextPageState(scene_store, WakeQueue(), reply_state(process))
     initiative_processing = False
-    text_tool_retry = {}
 
     async def judge_standalone(envelope, *, waiting_allowed=False):
         from jshi.voice.jev_scene import JEVSceneStore
         import hashlib
-        scene_store = text_jev_store
+        scene_store = text_page.scene_store
         shared = process.pending_scene.shared_events(subject_id)
         shared_revision = tuple(row['id'] for row in shared)
         scene_store.sync_shared_events([row for row in shared if row['at'] >= time()*1000 - 300000])
@@ -3781,7 +3789,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             codes[selected_code] = envelope.speaker.object_id
             labels[envelope.speaker.object_id] = envelope.speaker.label
         material = scene_store.material_view(time()*1000)
-        scene, unwritten = material['scene'], material['events']
+        unwritten = material['events']
         prepare_started = monotonic()
         envelope = await asyncio.to_thread(pack_input, envelope, visual, subject_id)
         prepared = monotonic()
@@ -3802,36 +3810,23 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         from jshi.core.person_names import known_names, visual_labels
         result = await asyncio.to_thread(judge.decide_envelope, subject_id, envelope,
             {'_decision_entry': entry_bridge(decision_service(process)),
-             'state':'completed', 'jev_scene':scene, 'unwritten':unwritten, 'now':time()*1000,
+             'state':'completed', 'unwritten':unwritten,
+             **shared_material(material, codes, labels, now=time()*1000,
+                 short_chat={**text_page.direct_replies.context(subject_id, [envelope.speaker.object_id],
+                             allow_general=judge.mode != 'legacy'), 'person_code':selected_code or 'unknown'}),
              'conversation':dialogue.recent(subject_id, exclude={envelope.input_id}, include_ids=True),
              'task_context':tasks, 'selected_person_code':selected_code or 'P1',
              '_field_labels': visual_labels(process.profiles, codes) if visual else {},
              'named_people': known_names(codes, process.profiles),
-             'people':{p:labels.get(oid,p) for p,oid in codes.items()}, 'jev_material_scope':{k:material[k] for k in ('version','generation','archived_unread_count')},
-             'waiting':wait_timing(process).guidance(model_key(process), allowed=waiting_allowed, mode='text'),
-             'short_chat':{**text_direct_replies.context(subject_id, [envelope.speaker.object_id], allow_general=judge.mode != "legacy"),
-                           'person_code':selected_code or 'unknown'}}, vision=visual, on_request=capture,
+             'waiting':wait_timing(process).guidance(model_key(process), allowed=waiting_allowed, mode='text')}, vision=visual, on_request=capture,
             is_current=lambda: scene_store.state['generation'] == generation
                 and process.pending_scene.shared_revision(subject_id) == shared_revision)
         jev_finished = monotonic()
-        record = {'main_prompt_hint':result.main_prompt_hint, 'judged':result.judged,
-                  'model_error':result.model_error, 'items':[asdict(i) for i in result.items],
-                  'input_ids':[envelope.input_id], 'entry_support':list(result.entry_support),
-                  'direct_reply':result.direct_reply,
-                  'waiting_reply':result.waiting_reply,
-                  'front_choice':result.front_choice, 'route':result.route,
-                  'decision_reason':result.decision_reason, 'decision_refs':list(result.decision_refs),
-                  'control':result.control, 'utterance_complete':result.utterance_complete,
-                  'entry_route':result.entry_route,'process_refs':list(result.process_refs),'pending_refs':list(result.pending_refs),
-                  'interaction':result.interaction,'stages':list(result.stage_records),'silent_operation':result.silent_operation,
-                  'mode':getattr(judge,'mode','legacy'),
-                  'ms':round((jev_finished-jev_started)*1000, 1),
-                  'input_prepare_ms':round((prepared-prepare_started)*1000, 1),
-                  'prompt_activity_id':'jev-'+envelope.input_id}
-        failures = [s for s in result.stage_records if s.get('status') == 'failed']
-        failure = failures[-1] if failures else {}
-        record['failure_kind'] = failure.get('error_kind', 'unclassified' if result.model_error else '')
-        record['failure_stage'] = failure.get('stage', '')
+        record = judgment_record(result, input_ids=[envelope.input_id], mode=getattr(judge, 'mode', 'legacy'),
+            ms=round((jev_finished-jev_started)*1000, 1), input_prepare_ms=round((prepared-prepare_started)*1000, 1),
+            prompt_activity_id='jev-'+envelope.input_id)
+        record.update(direct_reply=result.direct_reply, waiting_reply=result.waiting_reply,
+                      front_choice=result.front_choice, route=result.route)
         # An explicitly attributed text is a direct request even if the gate fails.
         # Preserve a valid stop and reject stale evidence rather than overriding it.
         fallback = bool(result.model_error and envelope.speaker.method == 'user_selected'
@@ -3876,9 +3871,9 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         text_jev_writer.model = model
         writer = text_jev_writer
         for _ in range(4):
-            text_jev_store.sync_shared_events(process.pending_scene.shared_events(subject_id,
+            text_page.scene_store.sync_shared_events(process.pending_scene.shared_events(subject_id,
                 since_ms=time()*1000 - 300000))
-            snapshot = text_jev_store.snapshot()
+            snapshot = text_page.scene_store.snapshot()
             if not snapshot['events']:
                 return
             prompt_activity_id = 'jev-scene-text-'+uuid4().hex
@@ -3892,9 +3887,9 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                     task_lookup=lambda events: scene_task_context(process, subject_id, events, snapshot['codes']),
                     on_request=lambda request: process._record_step_input(request, model,
                         subject_id=subject_id, activity_id=prompt_activity_id))
-                text_jev_store.sync_shared_events(process.pending_scene.shared_events(subject_id,
+                text_page.scene_store.sync_shared_events(process.pending_scene.shared_events(subject_id,
                     since_ms=time()*1000 - 300000))
-                accepted = await asyncio.to_thread(text_jev_store.commit, snapshot, scene)
+                accepted = await asyncio.to_thread(text_page.scene_store.commit, snapshot, scene)
                 text_jev_error = '' if accepted else '片场结果过期，事件保留'
             except Exception as exc:
                 text_jev_error = str(exc)
@@ -3925,7 +3920,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
 
         if getattr(jev, 'mode', 'split') == 'legacy' or not text.strip():
             return
-        text_jev_store.append('text-response:'+incoming.input_id,
+        text_page.scene_store.append('text-response:'+incoming.input_id,
             {'p':'匠石', 'text':text, 'at':time()*1000,
              'basis':text_basis or '文字回应已安排发送，未确认页面显示或阅读'})
         schedule_text_jev()
@@ -4227,17 +4222,17 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         if (person is None or person.status == 'rejected' or person.source == 'voice_scene'
                 or runtime_for(process, subject_id).state != 'idle'):
             return web.json_response({'reply': ''})
-        active = monotonic() - text_interactions.get(owner, float('-inf')) < 90
+        active = monotonic() - text_page.interactions.get(owner, float('-inf')) < 90
         service = process.tool_service
         claim = getattr(service, 'claim_notices', None)
         tool_entry = getattr(process, 'experience_tool_results', None)
-        ids = claim(subject_id, owner) if callable(claim) and callable(tool_entry) and monotonic() >= text_tool_retry.get(owner,0) else ()
-        batch = () if ids or request.path == '/tool-results' else text_wakes.claim(allow_timer=not active)
+        ids = claim(subject_id, owner) if callable(claim) and callable(tool_entry) and monotonic() >= text_page.tool_retry.get(owner,0) else ()
+        batch = () if ids or request.path == '/tool-results' else text_page.wakes.claim(allow_timer=not active)
         if not ids and not batch:
             return web.json_response({'reply': ''})
         contact = next((x for x in batch if x.source == 'visual_contact'), None)
         if contact and (not visual or not await asyncio.to_thread(visual.store.contact_is_live, subject_id, contact.snapshot)):
-            text_wakes.finish(batch, success=True, quiet=True)
+            text_page.wakes.finish(batch, success=True, quiet=True)
             return web.json_response({'reply': ''})
         mode = tool_mode(active) if ids else 'initiative'
         context = ('沿当前交谈交代结果。' if active and ids else
@@ -4285,11 +4280,11 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         finally:
             if ids:
                 service.release_notices(ids)
-                text_tool_retry[owner] = monotonic() + 30
+                text_page.tool_retry[owner] = monotonic() + 30
                 if success:
-                    text_wakes.note_activity()
+                    text_page.wakes.note_activity()
             if batch:
-                text_wakes.finish(batch, success=success, quiet=quiet)
+                text_page.wakes.finish(batch, success=success, quiet=quiet)
             registry_busy = initiative_processing = False
 
     async def text_input(request):
@@ -4324,8 +4319,8 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         if captures.active or registry_busy:
             raise web.HTTPConflict(text='正在处理其他会话，请稍后再发送')
         registry_busy = True
-        text_interactions[profile.object_id] = monotonic()
-        text_wakes.note_activity()
+        text_page.interactions[profile.object_id] = monotonic()
+        text_page.wakes.note_activity()
         quick_reply = ''
         delivery = '服务端未确认发出'
         try:
@@ -4409,7 +4404,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                         return SimpleNamespace(response_plan=ResponsePlan('ignore'),action_text='',timing=timing,
                                                activity_id=timing.activity_id,route='control',scene_write='none')
                     direct = judged_envelope.jev_calls[-1].get('direct_reply', '')
-                    if direct and text_direct_replies.accept(subject_id, profile.object_id, text, direct, allow_general=judged_envelope.jev_calls[-1].get("mode", "legacy") != "legacy"):
+                    if direct and text_page.direct_replies.accept(subject_id, profile.object_id, text, direct, allow_general=judged_envelope.jev_calls[-1].get("mode", "legacy") != "legacy"):
                         from types import SimpleNamespace
                         from jshi.subject.process import ActivityTiming
                         plan = ResponsePlan('respond', items=(ResponseItem('verbal', direct, (profile.object_id,)),))
@@ -4444,7 +4439,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                         on_phase=phase_ready,
                         defer_write=True)
                     measure_main_wait()
-                    text_direct_replies.prime(subject_id, result)
+                    text_page.direct_replies.prime(subject_id, result)
                     return result
                 finally:
                     if main_called:
@@ -5198,7 +5193,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             return bool(pending and monotonic() < pending['expires'] and captured >= pending['captured'] + 5)
         process.vision.wants_scene_followup = wants_followup
         from .visual_arrival import VisualArrival
-        arrival = VisualArrival(process, subject_id, visual, captures, text_wakes=text_wakes,
+        arrival = VisualArrival(process, subject_id, visual, captures, text_wakes=text_page.wakes,
                                 conversation=lambda: active_conversation, busy=lambda: registry_busy)
         submit_frame = install_vision(app, process, subject_id, arrival.deliver, captures=captures)
     if phone_listener is not None:
