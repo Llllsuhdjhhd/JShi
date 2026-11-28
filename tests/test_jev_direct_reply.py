@@ -82,7 +82,7 @@ def test_web_first_turn_main_then_short_reply_skips_main_and_memory(process, str
             ledger_before = tuple(process.activity_ledger.list_experiences('stone'))
             count = len(process.cognition.requests)
             root = process.repository.path.parent
-            scenes = {p.name:p.read_bytes() for p in root.glob('*scene*.json')}
+            scenes = {p:p.read_bytes() for p in root.glob('*scene*.json') if p != process.pending_scene.path}
             if streaming:
                 headers['Accept'] = 'application/x-ndjson'
             response = await client.post('/text-input', headers=headers, json={'text':'谢谢','object_id':'lux-id'})
@@ -95,16 +95,22 @@ def test_web_first_turn_main_then_short_reply_skips_main_and_memory(process, str
             else:
                 body = await response.json()
             assert body['reply'] == '嗯，我在。'
-            assert body['route'] == 'self_reply' and body['scene_write'] == 'none'
+            assert body['route'] == 'self_reply' and body['scene_write'] == 'pending'
             entry = body['timing']['end_to_end']
             assert entry['main_process_ms'] == 0 and entry['main_cognition_ms'] == 0
             assert entry['main_called'] is False and entry['memory_written'] is False
             assert entry['reply_ready_ms'] >= entry['jev_ms']
             assert len(process.cognition.requests) == count
             assert len(process.repository.list_history('stone', limit=100000)) > history_before
-            assert any(r.event_type=='jev_direct_reply' for r in process.repository.list_history('stone',limit=100))
+            record = next(r for r in process.repository.list_history('stone',limit=100)
+                          if r.event_type == 'jev_direct_reply')
+            status = '服务端已写入响应流' if streaming else '文字已安排随网页响应发送'
+            assert record.content['delivery'] == status
+            fact = f'lux写道「谢谢」。快思考答「嗯，我在。」（{status}，页面显示和阅读未确认）。'
+            assert [r['text'] for r in process.pending_scene.snapshot('stone')
+                    if r['id'] == 'text:'+record.source_ids[0]] == [fact]
             assert tuple(process.activity_ledger.list_experiences('stone')) == ledger_before
-            assert {p.name:p.read_bytes() for p in root.glob('*scene*.json')} == scenes
+            assert {p:p.read_bytes() for p in root.glob('*scene*.json') if p != process.pending_scene.path} == scenes
             payloads = [json.loads(r.input_text) for r in model.requests]
             assert payloads[0]['short_chat']['allowed'] is False
             assert payloads[1]['short_chat']['allowed'] is True
@@ -115,6 +121,10 @@ def test_web_first_turn_main_then_short_reply_skips_main_and_memory(process, str
             assert response.status == 200, await response.text()
             assert (await response.json())['route'] == 'main'
             assert len(process.cognition.requests) > count
+            from jshi.models.prompt import build_user
+            req = next(r for r in reversed(process.cognition.requests) if r.purpose == 'subject_activity')
+            assert build_user(req).count(fact) == 1
+            assert req.input_text == '记住我改了名字'
     asyncio.run(run())
 
 

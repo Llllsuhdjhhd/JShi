@@ -49,11 +49,11 @@ def test_greeting_priority_and_expiry():
     assert not wakes.claim(allow_timer=False)
 
 
-@pytest.mark.parametrize(('cue', 'avatar', 'action'), [
-    ('朝镜头挥手', False, ''), ('朝镜头微笑', True, '屏幕微笑'),
-    ('朝镜头挥手', True, '屏幕点头'),
+@pytest.mark.parametrize(('cue', 'avatar', 'action', 'disconnect'), [
+    ('朝镜头挥手', False, '', False), ('朝镜头微笑', True, '屏幕微笑', False),
+    ('朝镜头挥手', True, '屏幕点头', False), ('朝镜头挥手', True, '屏幕点头', True),
 ])
-def test_live_greeting_reaches_delivery_without_main(process, tmp_path, cue, avatar, action):
+def test_live_greeting_reaches_delivery_without_main(process, tmp_path, cue, avatar, action, disconnect):
     config = VisionConfig(jev_field_mode='both')
     store = VisionStore(tmp_path/'vision', config)
     from types import SimpleNamespace
@@ -69,6 +69,8 @@ def test_live_greeting_reaches_delivery_without_main(process, tmp_path, cue, ava
     async def run():
         messages = []
         async def send(message):
+            if disconnect and message['type'] == 'embodied':
+                raise ConnectionError('screen disconnected')
             messages.append(message)
         import json
         from jshi.models import ModelResponse
@@ -89,21 +91,36 @@ def test_live_greeting_reaches_delivery_without_main(process, tmp_path, cue, ava
             c.screen_avatar = avatar
             c.wakeups.offer('visual_contact', 'wave', contact_context(cue), snapshot=snap['id'], ttl=12.)
             for _ in range(100):
-                if any(x['type'] == 'jev_reply' for x in messages):
+                if c.output_disconnected or any(x['type'] == 'jev_reply' for x in messages):
                     break
                 await asyncio.sleep(.03)
             replies = [x for x in messages if x['type'] == 'jev_reply']
-            assert len(replies) == 1 and replies[0]['text'] == ('' if action else '我在这儿。')
+            if disconnect:
+                assert c.output_disconnected and not replies
+            else:
+                assert len(replies) == 1 and replies[0]['text'] == ('' if action else '我在这儿。')
+                assert replies[0]['main_called'] is False
             assert len(requests) == 2 and '面向镜头，举手挥动。' in requests[0]['视觉场与新图']['场的描述']
             assert '书房' in requests[1]['视觉场与新图']['场的描述']
-            if action:
-                assert any(m.get('actions') == [action] for m in messages)
-            assert replies[0]['main_called'] is False
+            assert not process.cognition.requests
+            assert any(m.get('actions') == [action] for m in messages) == bool(action and not disconnect)
+            assert bool(c.last_visual_action) == bool(action and not disconnect)
             assert not c.last_debug['input']['parts']
             assert c.last_debug['input']['visual_snapshot_id'] == snap['id']
         finally:
             await c.close()
     asyncio.run(run())
+    facts = [r['text'] for r in process.pending_scene.snapshot('stone') if r['id'].startswith('screen:')]
+    if action:
+        from jshi.models.prompt import build_user
+        status = '服务端未确认发出' if disconnect else '服务端已发出动作指令'
+        fact = f'现场线索「{cue}」。快思考选择屏幕动作「{action}」（{status}，页面展示未确认）。'
+        assert facts == [fact]
+        process.experience('stone', '刚才呢？', object_ref='lux', objects={'lux':'lux-id'}, defer_write=True)
+        req = next(r for r in reversed(process.cognition.requests) if r.purpose == 'subject_activity')
+        assert build_user(req).count(fact) == 1 and req.input_text == '刚才呢？'
+    else:
+        assert not facts
     store.set_capture('stone', 'new-session')
     assert not store.contact_is_live('stone', snap['id'])
 

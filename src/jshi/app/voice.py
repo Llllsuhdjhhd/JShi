@@ -238,7 +238,7 @@ class VoiceConversation:
         self.estimate_bridge = (EstimateBridge(self, service)
                                 if callable(getattr(service, 'subscribe_estimates', None)) else None)
 
-    async def emit(self, kind: str, **payload) -> None:
+    async def emit(self, kind: str, **payload) -> bool:
         if kind in {'pause', 'resume', 'stop', 'block_next', 'clear_block'}:
             self.permit_sequence += 1
             payload['permit_seq'] = self.permit_sequence
@@ -247,10 +247,12 @@ class VoiceConversation:
         if not self.closed and not self.output_disconnected:
             try:
                 await self.send({"type": kind, **payload})
+                return True
             except ConnectionError:
                 # The close handler still owns task/executor cleanup. Suppress
                 # further browser writes during that close-handler race.
                 self.output_disconnected = True
+        return False
 
     def stamp_pipeline(self, iid, **times):
         row = self.input_records.get(iid)
@@ -3734,8 +3736,6 @@ class VoiceConversation:
                     call = {'route': 'self_reply', 'source': 'visual_environment', 'basis': material['关注线索']}
                     await self._direct_reply(item.text, envelope.speaker.object_id, epoch, envelope, (), call,
                                              channel=item.channel)
-                    if item.channel == 'embodied':
-                        self.last_visual_action = monotonic(), item.text
                 return plan
             break
         preparation_started = monotonic()
@@ -4021,7 +4021,15 @@ class VoiceConversation:
         self.debug_history.append(self.last_debug)
         self.reply_input_ids[activity_id] = [u.input_id for u in current]
         if channel == 'embodied':
-            await self.emit('embodied', turn_key=[activity_id], actions=[text])
+            status = '服务端未确认发出'
+            try:
+                if await self.emit('embodied', turn_key=[activity_id], actions=[text]):
+                    status = '服务端已发出动作指令'
+                    self.last_visual_action = monotonic(), text
+            finally:
+                self.process.note_scene_delivery(self.subject_id, 'screen:'+envelope.input_id,
+                    f"现场线索「{call['basis']}」。快思考选择屏幕动作「{text}」"
+                    f"（{status}，页面展示未确认）。")
         else:
             await self._start_plan((ResponseItem('verbal', text, (object_id,)),), object_id, epoch, activity_id)
         await self.emit('jev_reply', text=text if channel == 'verbal' else '', route='self_reply',
@@ -4648,20 +4656,19 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         if model is not None and getattr(jev, 'mode', 'split') != 'legacy' and (text_jev_task is None or text_jev_task.done()):
             text_jev_task = asyncio.create_task(flush_text_jev())
 
-    def record_text_jev_delivery(result, incoming):
-        text = result.response_plan.verbal_text()
+    def record_text_jev_delivery(text, incoming, *, text_basis=''):
         if text.strip():
             dialogue.plan(subject_id, 'text:'+incoming.input_id, 'web-text', [text],
-                          shown=True, owner=incoming.speaker.object_id)
+                          shown=not text_basis, text_basis=text_basis, owner=incoming.speaker.object_id)
         from jshi.recognition.acquaintance import acquaintance_store
         acquaintance_store(process).reply_delivered(subject_id,incoming.speaker.object_id,
-            'text-question:'+incoming.input_id,result.response_plan.verbal_text(),medium='text')
+            'text-question:'+incoming.input_id,text,medium='text')
 
-        if getattr(jev, 'mode', 'split') == 'legacy' or not result.response_plan.verbal_text().strip():
+        if getattr(jev, 'mode', 'split') == 'legacy' or not text.strip():
             return
         text_jev_store.append('text-response:'+incoming.input_id,
-            {'p':'匠石', 'text':result.response_plan.verbal_text(), 'at':time()*1000,
-             'basis':'文字回应已安排发送，未确认页面显示或阅读'})
+            {'p':'匠石', 'text':text, 'at':time()*1000,
+             'basis':text_basis or '文字回应已安排发送，未确认页面显示或阅读'})
         schedule_text_jev()
 
     async def flush_text_scene():
@@ -5060,6 +5067,8 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         registry_busy = True
         text_interactions[profile.object_id] = monotonic()
         text_wakes.note_activity()
+        quick_reply = ''
+        delivery = '服务端未确认发出'
         try:
             evidence = SpeakerEvidence('typed:'+profile.object_id, profile.object_id, profile.label,
                                        'recognized', 'user_selected', 1.0)
@@ -5112,7 +5121,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                 await response.prepare(request)
                 await response.write((json.dumps({'type':'accepted','label':profile.label},ensure_ascii=False)+'\n').encode())
             async def run_turn():
-                nonlocal main_started, main_level
+                nonlocal main_started, main_level, quick_reply
                 main_called = False
                 try:
                     phase_ready('jev')
@@ -5139,15 +5148,13 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                         process.repository.add_history(HistoryRecord(subject_id=subject_id, kind=HistoryKind.FACT,
                             event_type='jev_control',content={'input':text,'control':control},source_ids=()))
                         return SimpleNamespace(response_plan=ResponsePlan('ignore'),action_text='',timing=timing,
-                                               activity_id=timing.activity_id,route='control')
+                                               activity_id=timing.activity_id,route='control',scene_write='none')
                     direct = judged_envelope.jev_calls[-1].get('direct_reply', '')
                     if direct and text_direct_replies.accept(subject_id, profile.object_id, text, direct, allow_general=judged_envelope.jev_calls[-1].get("mode", "legacy") != "legacy"):
                         from types import SimpleNamespace
                         from jshi.subject.process import ActivityTiming
                         plan = ResponsePlan('respond', items=(ResponseItem('verbal', direct, (profile.object_id,)),))
-                        dialogue.plan(subject_id, 'text:'+envelope.input_id, 'web-text', [direct], shown=True, owner=profile.object_id)
-                        process.repository.add_history(HistoryRecord(subject_id=subject_id, kind=HistoryKind.FACT,
-                            event_type='jev_direct_reply', content={'input':text, 'reply':direct, 'delivery':'text_sent'}, source_ids=()))
+                        quick_reply = direct
                         plan_ready(plan) if streaming else None
                         elapsed = round((monotonic()-received_mono)*1000, 1)
                         from jshi.core.contracts import utc_now
@@ -5160,7 +5167,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                         from jshi.effectiveness.timings import append_timing
                         append_timing(process._timings_path, subject_id=subject_id, **asdict(timing))
                         return SimpleNamespace(response_plan=plan, action_text=direct, timing=timing,
-                                               activity_id=timing.activity_id, route='self_reply')
+                                               activity_id=timing.activity_id, route='self_reply', scene_write='pending')
                     main_called = True
                     call = judged_envelope.jev_calls[-1]
                     main_level = (call.get('main_prompt_hint') or {}).get('level', 1)
@@ -5192,17 +5199,21 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                         if event['type']=='finished':
                             break
                         await response.write((json.dumps(event,ensure_ascii=False)+'\n').encode())
+                        if quick_reply and event['type'] == 'reply':
+                            delivery = '服务端已写入响应流'
                     result = await asyncio.shield(job)
-                    record_text_jev_delivery(result, envelope)
+                    if not quick_reply:
+                        record_text_jev_delivery(result.response_plan.verbal_text(), envelope)
                     event = {'type':'complete','reply':result.response_plan.verbal_text(),
                         'actions':[i.text for i in result.response_plan.items if i.channel=='embodied' and i.text.strip() and i.text.strip()!='无动作'],
                         'mode':result.response_plan.mode,'label':profile.label,
-                        'scene_write':'none' if getattr(result,'route','main') in {'self_reply','control'} else 'background',
+                        'scene_write':getattr(result, 'scene_write', 'background'),
                         'route':getattr(result,'route','main'),
                         'jev_fallback':bool(result.timing and result.timing.end_to_end.get('jev_fallback')),
                         'activity_id':str(getattr(result,'activity_id','')),
                         'timing':asdict(result.timing) if result.timing else None}
                     await response.write((json.dumps(event,ensure_ascii=False,default=str)+'\n').encode())
+                    delivery = '服务端已写入响应流'
                     await response.write_eof()
                 except (ConnectionError, asyncio.CancelledError):
                     await job  # Losing the page must not abandon this turn's writes.
@@ -5217,20 +5228,34 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             except asyncio.CancelledError:
                 await job  # Keep the shared process reserved until its writes finish.
                 raise
-            record_text_jev_delivery(result, envelope)
+            if not quick_reply:
+                record_text_jev_delivery(result.response_plan.verbal_text(), envelope)
             reply = result.action_text or ''
-            return web.json_response({'reply': reply, 'mode': result.response_plan.mode,
+            response = web.json_response({'reply': reply, 'mode': result.response_plan.mode,
                 'actions': [i.text for i in result.response_plan.items if i.channel == 'embodied'],
-                'scene_write': 'none' if getattr(result,'route','main') in {'self_reply','control'} else 'background',
+                'scene_write': getattr(result, 'scene_write', 'background'),
                 'route':getattr(result,'route','main'),
                 'jev_fallback':bool(result.timing and result.timing.end_to_end.get('jev_fallback')),
                 'timing': asdict(result.timing) if result.timing else None,
                 'label': profile.label, 'activity_id': str(getattr(result, 'activity_id', ''))},
                 headers={'Cache-Control': 'no-store'})
+            delivery = '文字已安排随网页响应发送'
+            return response
         finally:
             model_notice_sink = None
             model_status_sink = None
             registry_busy = False
+            if quick_reply:
+                from jshi.core.scene_text import scoped_voice_label
+                who = scoped_voice_label(evidence.label, evidence.object_id)
+                process.note_scene_delivery(subject_id, 'text:'+envelope.input_id,
+                    f"{who}写道「{text}」。快思考答「{quick_reply}」"
+                    f"（{delivery}，页面显示和阅读未确认）。")
+                process.repository.add_history(HistoryRecord(subject_id=subject_id, kind=HistoryKind.FACT,
+                    event_type='jev_direct_reply', content={'input':text, 'reply':quick_reply, 'delivery':delivery},
+                    source_ids=(envelope.input_id,)))
+                if delivery != '服务端未确认发出':
+                    record_text_jev_delivery(quick_reply, envelope, text_basis=delivery+'，页面显示和阅读未确认')
 
     async def connection(request):
         nonlocal cleanup_stage, active_conversation
