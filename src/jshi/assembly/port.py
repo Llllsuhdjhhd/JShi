@@ -59,6 +59,10 @@ class AssemblyFragment:
     alternatives: tuple[str, ...] = ()  # Existing complete dossier summaries, short to long views.
     portrait_levels: tuple[tuple[str, str], ...] = ()
     recall_run_id: str = ""
+    memory_event_type: str = ""
+    interlocutor_object_ids: tuple[str, ...] = ()
+    source_session_id: str = ""
+    source_utterance_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -8,7 +8,9 @@ from tests.test_jev_decision_mode import native_answer
 
 
 def run_native(prepare_failure=False, rows=1):
-    model=Model([preparation()])
+    fallback = entry(items=[dict(entry()['items'][0], i=i) for i in range(1, rows + 1)],
+                     process_refs=[f'I{i}' for i in range(1, rows + 1)], front=preparation())
+    model=Model([fallback] if rows > 3 else [])
     questions=[]
     def bridge(state, **kw):
         assert state['material'].count('【当前部署的身份与能力】') == 1
@@ -31,10 +33,35 @@ def test_native_replaces_both_generated_judgments():
     assert len(questions)==2 and not model.requests
 
 
-def test_prepare_failure_keeps_native_identity_and_only_falls_back_prepare():
+def test_native_choice_has_no_model_reason_to_revise_voice_confirmation():
+    def bridge(state, *, questions, **kwargs):
+        result = native_answer(questions)
+        if 'p1' in questions:
+            result.answers['p1']['choice'] = 'P2'
+            result.answers['c1']['choice'] = 'confirmed'
+        return result, defaults()
+    bridge.protocol = 'native-v3'
+    bridge.report = lambda *args: None
+    model = Model([])
+    batch = [{'n': 1, 'who': 'P1', 'text': '答好了', 'source': 'voice',
+              'joint_evidence': {'confirmation': {'p': 'P1', 'rule': '声纹超过门槛'}},
+              'candidates': [{'who': 'P1', 'source': 'voiceprint', 'score': .32},
+                             {'who': 'P2', 'source': 'visual_presence', 'applicability': '本句同期采样中的在场者'}]}]
+    result = VoiceJEV(model, mode='decision', fallback_models=[]).decide_batch(
+        's', batch, [], {'state': 'completed', '_decision_entry': bridge})
+    item = result.items[0]
+    assert not result.model_error and not model.requests
+    assert item.speaker_pick == 'P1' and item.evidence_relation != 'score_override'
+    assert '程序按同人三档分数条件确认' in item.speaker_reason
+
+
+def test_prepare_failure_keeps_native_identity_and_goes_directly_to_main():
     result,model,questions=run_native(True)
-    assert not result.model_error
-    assert [r.purpose for r in model.requests]==['voice_jev_prepare']
+    assert not result.model_error and not model.requests
+    assert result.items[0].speaker_pick == 'unknown' and result.process_refs == ('I1',)
+    assert result.main_prompt_hint['level'] == 1 and result.route == 'main'
+    assert not result.direct_reply and not result.waiting_reply
+    assert questions[-1] is PREPARE
 
 
 def test_three_rows_fit_without_identity_generation():
@@ -47,7 +74,9 @@ def test_three_rows_fit_without_identity_generation():
 def test_four_rows_fall_back_before_native_request():
     result,model,questions=run_native(rows=4)
     assert not questions
-    assert model.requests[0].purpose=='voice_jev_entry'
+    assert [r.purpose for r in model.requests] == ['voice_jev_entry']
+    assert not result.model_error and result.route == 'main'
+    assert result.process_refs == ('I1', 'I2', 'I3', 'I4') and result.main_prompt_hint['level'] == 2
 
 
 def test_background_does_not_require_complete_expression():

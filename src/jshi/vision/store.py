@@ -1,11 +1,14 @@
 """SQLite transactions keep snapshots and compressed media references atomic."""
 from contextlib import contextmanager, closing
 from collections import deque
-from . import labels
-from .scene import retain_view, encoded_view, place_experience, layout_signature
+from . import labels, observed_places
+from .scene import retain_view, encoded_view, place_experience, layout_signature, feature_key, visual_details, view_pattern
+from .scene import new_place_id
+from .familiarity import match_previous_view, observation_note
 from hashlib import sha256
 from io import BytesIO
 import json
+import math
 from pathlib import Path
 import sqlite3
 from threading import Lock
@@ -15,7 +18,6 @@ from uuid import uuid4
 
 def observation_current(snapshot, now, field):
     """Description freshness uses its source time, never a newer frame time."""
-    import math
     import os
     stamp = snapshot.get(field)
     lifetime = float(os.getenv('JSHI_JEV_VISUAL_MAX_AGE_SECONDS', '60'))
@@ -60,8 +62,22 @@ class VisionStore:
                 create table if not exists place_views(subject text, place text, signature text, frame text,
                     primary key(subject,place,signature));
                 create index if not exists place_view_frame on place_views(frame);
+                create table if not exists place_view_features(
+                    fact integer not null, snapshot text not null, feature text not null, feature_key text not null,
+                    layout text not null, pattern blob, last_seen real not null, primary key(fact,snapshot));
+                create index if not exists place_view_feature_key on place_view_features(feature_key,fact);
                 create table if not exists encounter_photos(subject text, person text, event text, snapshot text,
                     primary key(subject,person,event,snapshot));
+                create table if not exists witnessed_place_views(subject text,visit text,capture text,snapshot text,
+                    seen real,description text,layout text,pattern blob,primary key(subject,visit,snapshot));
+                create index if not exists witnessed_view_snapshot on witnessed_place_views(subject,snapshot);
+                create table if not exists witnessed_place_terms(subject text,term text,snapshot text,
+                    primary key(subject,term,snapshot));
+                create index if not exists witnessed_terms_snapshot on witnessed_place_terms(subject,snapshot);
+                create trigger if not exists remove_witnessed_terms after delete on witnessed_place_views
+                    begin delete from witnessed_place_terms where subject=old.subject and snapshot=old.snapshot; end;
+                create table if not exists witnessed_place_names(subject text,visit text,at real,named text,
+                    primary key(subject,visit,at));
                 create table if not exists place_facts(subject text not null,place text not null,
                     feature text not null,observation text not null,frame text not null,capture text not null,
                     captured real not null,basis text not null,primary key(subject,place,feature,basis));
@@ -104,10 +120,40 @@ class VisionStore:
             c.execute('begin immediate')
             if 'field_record' not in {r[1] for r in c.execute('pragma table_info(snapshots)')}:
                 c.execute("alter table snapshots add column field_record text")
+            if 'witnessed_place' not in {r[1] for r in c.execute('pragma table_info(snapshots)')}:
+                c.execute("alter table snapshots add column witnessed_place text not null default ''")
+            if 'familiarity' not in {r[1] for r in c.execute('pragma table_info(snapshots)')}:
+                c.execute('alter table snapshots add column familiarity text')
+            c.execute("""create index if not exists prior_independent_view on snapshots(subject,captured desc)
+                where frame=description_frame and described_at=captured and model not in ('','local')
+                and reason not in ('observation_result','recall_image','main_image','sample','local_detection')""")
             if 'source' not in {r[1] for r in c.execute('pragma table_info(place_facts)')}:
                 c.execute("alter table place_facts add column source text not null default ''")
             if 'layout' not in {r[1] for r in c.execute('pragma table_info(place_facts)')}:
                 c.execute("alter table place_facts add column layout text not null default '[]'")
+            if 'feature_snapshot' not in {r[1] for r in c.execute('pragma table_info(place_facts)')}:
+                c.execute("alter table place_facts add column feature_snapshot text not null default ''")
+            if 'feature_key' not in {r[1] for r in c.execute('pragma table_info(place_facts)')}:
+                c.execute("alter table place_facts add column feature_key text not null default ''")
+            if 'speaker_label' not in {r[1] for r in c.execute('pragma table_info(place_facts)')}:
+                c.execute("alter table place_facts add column speaker_label text not null default ''")
+            if 'spoken_at' not in {r[1] for r in c.execute('pragma table_info(place_facts)')}:
+                c.execute('alter table place_facts add column spoken_at real')
+            if 'feature_pattern' not in {r[1] for r in c.execute('pragma table_info(place_facts)')}:
+                c.execute("alter table place_facts add column feature_pattern blob")
+                for row in c.execute("""select p.rowid,p.feature,s.description,f.asset from place_facts p
+                    join snapshots s on s.id=p.feature_snapshot left join frames f on f.id=s.frame where p.feature!=''"""):
+                    key = feature_key(row['feature'], row['description'])
+                    pattern = view_pattern(c, row['asset']) if key and row['asset'] else None
+                    c.execute('update place_facts set feature_key=?,feature_pattern=? where rowid=?',
+                              (key, pattern, row['rowid']))
+            if 'place_id' not in {r[1] for r in c.execute('pragma table_info(place_facts)')}:
+                c.execute("alter table place_facts add column place_id text not null default ''")
+            for row in c.execute("select rowid,subject,place,frame from place_facts where place_id=''").fetchall():
+                c.execute('update place_facts set place_id=? where rowid=?',
+                          (new_place_id(row[1],row[2],row[3]), row[0]))
+            c.execute('create index if not exists place_identity on place_facts(subject,place_id,captured)')
+            c.execute('create index if not exists place_by_feature on place_facts(subject,source,feature_key,captured)')
             c.execute('create index if not exists place_by_visit on place_facts(subject,capture,source,captured)')
             c.execute('create index if not exists place_by_name on place_facts(subject,place,captured)')
             c.execute("""create view if not exists active_place_facts as
@@ -206,24 +252,92 @@ class VisionStore:
         with self.db() as c:
             return self._capture_matches(c, subject, capture_id)
 
-    def contact_is_live(self, subject, snapshot):
+    def contact_is_live(self, subject, snapshot, *, reviewed_frame=None):
+        """At admission use the trigger's age; after review use only evidence the reviewer saw."""
         with self.db() as c:
-            return bool(c.execute("""select 1 from snapshots s join frames f on f.id=s.frame
+            c.execute('begin')
+            row = c.execute("""select seen.field_stream,seen.captured,seen.rowid as seq,seen.asset,
+                last.id as latest,last.captured as latest_at,last.rowid as latest_seq
+                from snapshots s join frames f on f.id=s.frame
+                join completed_current formed on formed.subject=s.subject and formed.snapshot=s.id
                 join live_capture l on l.subject=s.subject and l.capture_id=f.capture_id
                 join sample_current u on u.subject=s.subject join frames last on last.id=u.frame
-                where s.subject=? and s.id=? and s.frame=s.description_frame and last.source=f.source
-                and f.source!='photo' and last.capture_id=f.capture_id and s.captured>=?""",(subject,snapshot,time()-12)).fetchone())
+                join frames seen on seen.id=coalesce(?,s.frame) and seen.field_stream=f.field_stream
+                where s.subject=? and s.id=? and s.frame=s.description_frame and f.source!='photo'
+                and last.capture_id=f.capture_id and last.source=f.source and last.field_stream=f.field_stream
+                and seen.sample_ready=1 and seen.captured>=?
+                and (seen.captured,seen.rowid) between (f.captured,f.rowid) and (last.captured,last.rowid)""",
+                (reviewed_frame, subject, snapshot, time()-12)).fetchone()
+            if not row:
+                return False
+            if not reviewed_frame or reviewed_frame == row['latest']:
+                return True
+            return self._samples_unchanged(c, row, row['latest_at'], row['latest_seq'])
+
+    def delayed_review_sample(self, subject, snapshot, frame=None):
+        """Bind a late completion to an independently sampled, still live view."""
+        now = time()
+        with self.db() as c:
+            c.execute('begin')
+            row = c.execute("""select origin.field_stream,origin.captured,origin.rowid as seq,origin.asset,
+                seen.id as frame,seen.captured as at,last.captured as last_at,last.rowid as last_seq
+                from completed_current formed join snapshots s on s.id=formed.snapshot
+                join frames origin on origin.id=s.description_frame and origin.id=s.frame
+                join live_capture live on live.subject=formed.subject and live.capture_id=origin.capture_id
+                join sample_current latest on latest.subject=formed.subject join frames last on last.id=latest.frame
+                join frames seen on seen.id=coalesce(?,latest.frame)
+                where formed.subject=? and s.id=? and origin.source!='photo' and origin.capture_id!=''
+                and last.field_stream=origin.field_stream and seen.field_stream=origin.field_stream
+                and seen.sample_ready=1 and last.sample_ready=1 and origin.captured<seen.captured
+                and seen.captured-origin.captured<=? and seen.captured between ? and ?
+                and (seen.captured,seen.rowid)<=(last.captured,last.rowid) and last.captured<=?""",
+                (frame,subject,snapshot,self.config.main_scene_seconds,now-12,now,now)).fetchone()
+            if not row or not self._samples_unchanged(c,row,row['last_at'],row['last_seq'],max_gap=12):
+                return None
+            sample = {'id':row['frame'],'frame':row['frame'],'captured':row['at'],
+                      'analysis':labels.frame_evidence(c,subject,row['frame'])}
+        # The camera may already have sampled another frame while the fast visual
+        # background was being completed. Prefer the actual recent interpretation.
+        if frame is None:
+            brief = self.jev_background(subject,sample['frame'])
+            if (brief and brief['frame'] != sample['frame'] and brief['kind'] in ('scene','change')
+                    and now-12 < brief['captured'] and brief['captured'] > row['captured']):
+                return self.delayed_review_sample(subject,snapshot,brief['frame'])
+        return sample
+
+    @staticmethod
+    def _samples_unchanged(c, original, through, through_seq, *, max_gap=None):
+        """Every intervening sample must be identical or locally measured unchanged."""
+        changed = c.execute("""with samples as (
+            select f.*,lag(f.captured,1,?) over(order by f.captured,f.rowid) as prior from frames f
+            where f.field_stream=? and (f.captured,f.rowid)>(?,?) and (f.captured,f.rowid)<=(?,?))
+            select 1 from samples f
+            left join evidence e on e.frame=f.id and e.module='local_detection'
+            where f.captured-f.prior>? or (f.asset!=? and (json_extract(e.data,'$.status') is not 'completed'
+                or json_extract(e.data,'$.result.comparable') is not 1
+                or json_extract(e.data,'$.result.changed') is not 0)) limit 1""",
+            (original['captured'], original['field_stream'], original['captured'], original['seq'], through, through_seq,
+             max_gap,original['asset'])).fetchone()
+        return changed is None
 
     def live_people_samples(self, subject, snapshot_id, anchor):
-        """Face measurements for speech can arrive before the visual description."""
-        from .evidence import visible_people
+        return [(at, people) for at, people, _ in self.speech_face_samples(subject, snapshot_id, anchor)]
+
+    def speech_face_samples(self, subject, snapshot_id, anchor, *, include_observation=False):
+        """Contemporaneous faces, including unnamed ones that can connect adjacent turns."""
+        from .evidence import visible_people, lone_face_track
         with self.db() as c:
             c.execute('begin')
             # The camera can be several frames ahead by the end of speech recognition.
             # Include intermediate samples, bounded by this input's frozen capture.
             now = time()
-            rows = c.execute("""select f.id as frame,f.captured from frames f
-                join live_capture l on l.subject=f.subject and l.capture_id=f.capture_id
+            rows = c.execute("""select f.id as frame,f.captured,f.field_stream,
+                (select s.description from snapshots s where ? and s.subject=f.subject and s.frame=f.id
+                    and s.description_frame=f.id and s.described_at=f.captured and s.model not in ('','local')
+                    and s.description!='' order by s.completed desc limit 1) as observation,
+                coalesce((select s.start_seq from field_selections s where s.stream=f.field_stream
+                    and (s.captured,s.seq)<=(f.captured,f.rowid) order by s.captured desc,s.seq desc limit 1),0) as field_start
+                from frames f join live_capture l on l.subject=f.subject and l.capture_id=f.capture_id
                 join sample_current u on u.subject=f.subject join frames latest on latest.id=u.frame
                 join frames bound on bound.id=coalesce(nullif(?,''),(select frame from snapshots
                     where subject=? and id=? and frame=description_frame))
@@ -231,12 +345,13 @@ class VisionStore:
                 and f.field_stream=bound.field_stream and latest.field_stream=bound.field_stream
                 and f.captured between ? and ? and (f.captured,f.rowid)<=(bound.captured,bound.rowid)
                 order by f.captured desc,f.rowid desc""",
-                (anchor,subject,snapshot_id,subject,now-12,now)).fetchall()
+                (include_observation,anchor,subject,snapshot_id,subject,now-12,now)).fetchall()
             result = []
             for row in rows:
                 sample = dict(row)
                 sample['analysis'] = labels.frame_evidence(c, subject, sample['frame'])
-                result.append((sample['captured'], visible_people(sample)))
+                facts = (sample['captured'], visible_people(sample), lone_face_track(sample))
+                result.append((*facts, sample['observation']) if include_observation else facts)
             return result
 
     def frame_is_live(self, subject, frame, capture_id):
@@ -246,6 +361,45 @@ class VisionStore:
                 where f.subject=? and f.id=? and f.capture_id=? and latest.capture_id=f.capture_id
                 and latest.source=f.source and (f.capture_id='' or latest.field_stream=f.field_stream)""",
                 (subject, frame, capture_id)).fetchone())
+
+    def live_spatial_scope(self, subject, frame, capture_id):
+        """A completed camera view can contribute only within its still-current field."""
+        with self.db() as c:
+            row = c.execute("""select f.field_stream, max(fs.start_seq, coalesce((
+                    select max(v.rowid) from frames v join snapshots s on s.frame=v.id
+                    where v.field_stream=f.field_stream and v.rowid between fs.start_seq and latest.rowid
+                    and s.description_frame=v.id and s.model not in ('','local')
+                    and json_extract(s.field_record,'$.scene_relation') in ('new','uncertain')), 0)) as boundary,
+                    f.rowid as seq
+                from frames f join field_selections fs on fs.frame=(
+                    select s.frame from field_selections s where s.stream=f.field_stream
+                    and (s.captured,s.seq)<=(f.captured,f.rowid) order by s.captured desc,s.seq desc limit 1)
+                join live_capture cap on cap.subject=f.subject and cap.capture_id=f.capture_id
+                join sample_current u on u.subject=f.subject join frames latest on latest.id=u.frame
+                where f.subject=? and f.id=? and f.capture_id=? and f.source!='photo' and f.sample_ready=1
+                and (f.captured,f.rowid)<=(latest.captured,latest.rowid)
+                and latest.field_stream=f.field_stream and not exists (
+                    select 1 from field_selections newer where newer.stream=f.field_stream
+                    and newer.start_seq>f.rowid and (newer.captured,newer.seq)<=(latest.captured,latest.rowid))
+                """,(subject,frame,capture_id)).fetchone()
+            if row and row['boundary'] <= row['seq']:
+                return row['field_stream'], row['boundary']
+
+    def spoken_place_fact(self, subject, frame, input_id):
+        """Return the current name grounded on this exact frame and speech input."""
+        with self.db() as c:
+            row = c.execute("""select place,place_id,capture,observation,spoken_at,feature_snapshot
+                from active_place_facts where subject=? and frame=? and basis=?
+                order by fact_order desc limit 1""",(subject,frame,input_id)).fetchone()
+            return dict(row) if row else None
+
+    def place_report(self, subject, input_id):
+        """Find the camera frame actually associated with this utterance, including a raw sample."""
+        with self.db() as c:
+            row = c.execute("""select frame,place,place_id,capture,observation,spoken_at,feature_snapshot
+                from active_place_facts where subject=? and basis=? order by fact_order desc limit 1""",
+                (subject,input_id)).fetchone()
+            return dict(row) if row else None
 
     @contextmanager
     def db(self):
@@ -368,11 +522,12 @@ class VisionStore:
                         result.setdefault(frame, []).append((target, json.loads(region)))
         return result
 
-    def prior_observation(self, subject, frame):
+    def prior_observation(self, subject, frame, *, independent=False):
         with self.db() as c:
             row = c.execute("""select * from snapshots where subject=? and frame=? and description_frame=frame
                 and described_at>0 and reason not in ('recall_image','observation_result')
-                order by completed desc limit 1""", (subject,frame)).fetchone()
+                and (?=0 or model not in ('','local'))
+                order by completed desc limit 1""", (subject,frame,independent)).fetchone()
             return self._snapshot_row(c,row) if row else None
 
     def was_presented(self, subject, sources, frame):
@@ -460,11 +615,90 @@ class VisionStore:
             c.execute("""insert into place_views values(?,?,?,?) on conflict(subject,place,signature)
                 do update set frame=excluded.frame""", (subject,place,signature,frame))
 
-    def record_place(self, subject, frame, place, feature, observation, basis, detections=()):
+    def record_place(self, subject, frame, place, feature, observation, basis, detections=(), *,
+                     feature_snapshot='', anchor='', speech_window=(), speaker_label='', spoken_at=None):
         with self.db() as c:
             c.execute('begin immediate')
+            if speech_window and not feature_snapshot:
+                # The speaker can identify the place before a vision model describes it.
+                # Bind only a contemporaneous camera exposure from this input's frozen stream.
+                start, end = speech_window
+                if not (0 < start <= end and math.isfinite(end)) or feature or not anchor:
+                    return None
+                sample = c.execute("""select f.id from frames bound join frames f
+                    on f.subject=bound.subject and f.field_stream=bound.field_stream
+                    join live_capture live on live.subject=f.subject and live.capture_id=f.capture_id
+                    where bound.subject=? and bound.id=? and f.source!='photo' and f.capture_id!=''
+                    and f.sample_ready=1 and f.captured between ? and ?
+                    and (f.captured,f.rowid)<=(bound.captured,bound.rowid)
+                    order by abs(f.captured-?), f.captured desc limit 1""",
+                    (subject,anchor,start-2,end+2,(start+end)/2)).fetchone()
+                if not sample:
+                    return None
+                frame, spoken_at = sample['id'], start
+                replay = c.execute("""select l.seq from active_place_facts p join place_labels l
+                    on l.subject=p.subject and l.frame=p.frame and l.place=p.place
+                    where p.subject=? and p.basis=? and p.observation=? order by l.seq desc limit 1""",
+                    (subject,basis,observation)).fetchone()
+                if replay:
+                    return replay[0]
             if not c.execute('select 1 from frames where id=? and subject=?', (frame,subject)).fetchone():
                 raise KeyError('照片不可用')
+            key = ''
+            pattern = None
+            if feature_snapshot:
+                if len(speech_window) != 2 or not all(type(t) in (float,int) and math.isfinite(t) for t in speech_window):
+                    return None
+                start, end = speech_window
+                if not 0 < start <= end:
+                    return None
+                spoken_at = start
+                # Name and appearance must belong to the same live visit, both at
+                # the frozen speech boundary and when committing the association.
+                verified = c.execute("""select f.field_stream,f.captured,f.rowid as seq,f.asset,s.description,
+                    bound.captured as bound_at,bound.rowid as bound_seq from snapshots s join frames f on f.id=s.frame
+                    join frames bound on bound.id=? and bound.field_stream=f.field_stream
+                    join live_capture cap on cap.subject=s.subject and cap.capture_id=f.capture_id
+                    join sample_current u on u.subject=s.subject join frames live on live.id=u.frame
+                    where s.id=? and s.subject=? and s.frame=? and s.description_frame=s.frame
+                    and s.described_at=f.captured and s.model not in ('','local') and s.reason not in ('recall_image','observation_result','main_image')
+                    and instr(s.description,?)>0 and f.source!='photo' and f.field_stream=live.field_stream
+                    and f.captured between ? and ? and (f.captured,f.rowid)<=(bound.captured,bound.rowid)
+                    and (bound.captured,bound.rowid)<=(live.captured,live.rowid)
+                    and not exists(select 1 from field_selections fs where fs.stream=f.field_stream
+                        and fs.start_seq>f.rowid and (fs.captured,fs.seq)<=(live.captured,live.rowid))
+                    and not exists(select 1 from snapshots x join frames xf on xf.id=x.frame
+                        where xf.field_stream=f.field_stream and (xf.captured,xf.rowid)>(f.captured,f.rowid)
+                        and (xf.captured,xf.rowid)<=(live.captured,live.rowid)
+                        and json_extract(x.field_record,'$.scene_relation')='uncertain')""",
+                    (anchor, feature_snapshot, subject, frame, feature, start - 12, end + 2)).fetchone()
+                if not verified:
+                    return None
+                if feature:
+                    key = feature_key(feature, verified['description'])
+                    if key:
+                        pattern = view_pattern(c, verified['asset'])
+                if verified['captured'] < start - 2:
+                    nearby = c.execute("""select captured,rowid from frames where field_stream=? and sample_ready=1
+                        and captured between ? and ? and (captured,rowid)<=(?,?)
+                        order by captured desc,rowid desc limit 1""", (verified['field_stream'], start-2, end+2,
+                        verified['bound_at'], verified['bound_seq'])).fetchone()
+                    if not nearby or not self._samples_unchanged(c, verified, *nearby):
+                        return None
+                replay = c.execute("""select frame from place_facts where subject=? and place=? and basis=? and (feature=? or ?='')""",
+                                   (subject, place, basis, feature, feature)).fetchone()
+                if replay:
+                    return c.execute('select max(seq) from place_labels where subject=? and frame=?',
+                                     (subject, replay['frame'])).fetchone()[0]
+            prior = place_experience(c, subject, frame, detections)
+            scope_id = new_place_id(subject, place, frame)
+            from .scene import place_answer, relative_place
+            naming = place_answer(observation)
+            owner_unresolved = naming and relative_place(naming[0]) and not speaker_label
+            if prior.get('place') == place and (prior['status'] in ('reported','consistent') or
+                    (prior['status'] == 'candidate' and prior.get('references') and prior.get('basis') and not owner_unresolved)):
+                # A report supplies the name. Independent visual support connects it to a known place.
+                scope_id = prior.get('place_id') or scope_id
             previous = c.execute('select place from active_place_facts where subject=? and frame=? limit 1',
                                  (subject,frame)).fetchone()
             if previous is None or previous[0] != place:
@@ -472,13 +706,57 @@ class VisionStore:
                           (subject,frame,place,basis,time()))
                 c.execute('delete from place_views where subject=? and frame=? and place!=?',(subject,frame,place))
             c.execute("""insert or ignore into place_facts
-                select subject,?,?,?,id,capture_id,captured,?,source,? from frames
-                where subject=? and id=?""", (place,feature,observation,basis,json.dumps(layout_signature(detections)),subject,frame))
+                (subject,place,feature,observation,frame,capture,captured,basis,source,layout,feature_snapshot,feature_key,speaker_label,feature_pattern,spoken_at,place_id)
+                select subject,?,?,?,id,capture_id,captured,?,source,?,?,?,?,?,?,? from frames where subject=? and id=?""",
+                (place,feature,observation,basis,json.dumps(layout_signature(detections)),feature_snapshot,key,speaker_label,pattern,spoken_at,scope_id,subject,frame))
             layout = layout_signature(detections)
             self._retain_place(c, subject, place, frame, json.dumps(layout) if layout else feature)
+            from .place_views import learn_preceding_views
+            learn_preceding_views(c, subject, frame, self.config)
+            observed_places.link_name(c, subject, frame, scope_id)
+
+            if speech_window and not feature:
+                # Processing speech and describing a frame can finish in either order.
+                snapshots = c.execute("""select s.id from frames origin join frames f
+                    on f.subject=origin.subject and f.field_stream=origin.field_stream
+                    join snapshots s on s.frame=f.id and s.subject=f.subject
+                    where origin.id=? and f.captured between origin.captured and origin.captured+?
+                    and s.frame=s.description_frame and s.described_at=s.captured and s.model not in ('','local')
+                    order by f.captured,s.completed""", (frame,self.config.recent_scene_seconds)).fetchall()
+                for seen in snapshots:
+                    self._complete_pending_place(c, subject, seen['id'])
 
             return c.execute('select max(seq) from place_labels where subject=? and frame=?',
                              (subject,frame)).fetchone()[0]
+
+    def _complete_pending_place(self, c, subject, snapshot):
+        """Attach one later independent feature to the last named place in this uninterrupted visit."""
+        row = c.execute("""select p.fact_order,p.feature,p.feature_snapshot,p.spoken_at,p.place,s.description,s.detections,
+            s.frame,f.asset,exists(select 1 from field_selections fs where fs.stream=f.field_stream and fs.start_seq>old.rowid
+                and (fs.captured,fs.seq)<=(f.captured,f.rowid)) as scene_break
+            from snapshots s join frames f on f.id=s.frame join active_place_facts p
+            on p.subject=s.subject and p.capture=f.capture_id and p.source=f.source
+            join frames old on old.id=p.frame and old.field_stream=f.field_stream
+            where s.id=? and s.subject=? and s.frame=s.description_frame and s.described_at=f.captured and s.model not in ('','local')
+            and s.reason not in ('recall_image','observation_result','main_image','sample','local_detection')
+            and p.captured between f.captured-? and f.captured
+            and (old.id=f.id or json_extract(s.field_record,'$.scene_relation')='same' or
+                (json_extract(s.field_record,'$.scene_relation') is null and (f.asset=old.asset or s.change_degree in ('low','none'))))
+            and not exists(select 1 from snapshots x join frames xf on xf.id=x.frame
+                where xf.field_stream=f.field_stream and (xf.captured,xf.rowid)>(old.captured,old.rowid)
+                and (xf.captured,xf.rowid)<=(f.captured,f.rowid)
+                and (x.change_degree='high' or json_extract(x.field_record,'$.scene_relation') in ('new','uncertain')))
+            order by p.captured desc,p.fact_order desc limit 1""", (snapshot, subject, self.config.recent_scene_seconds)).fetchone()
+        if not row or row['feature'] or not (row['feature_snapshot'] or row['spoken_at']) or row['scene_break']:
+            return
+        layout = layout_signature(json.loads(row['detections']))
+        details = visual_details(row['description'])
+        if details:
+            feature = details[0]
+            key = feature_key(feature, row['description'])
+            c.execute("""update or ignore place_facts set feature=?,feature_key=?,feature_snapshot=?,layout=?,feature_pattern=?
+                where rowid=?""", (feature, key, snapshot, json.dumps(layout), view_pattern(c, row['asset']), row['fact_order']))
+            self._retain_place(c, subject, row['place'], row['frame'], json.dumps(layout))
 
     def add_evidence(self, subject, frame, rows, *, publish_sample=False):
         with self.db() as c:
@@ -520,6 +798,11 @@ class VisionStore:
         if change_degree not in ('unknown', 'none', 'low', 'medium', 'high'):
             raise ValueError('invalid environment change degree')
         sid = uuid4().hex
+        familiarity = None
+        if make_current and model and model != 'local' and reason not in (
+                'observation_result','recall_image','main_image','sample','local_detection'):
+            with self.db() as reader:
+                familiarity = match_previous_view(reader, subject, frame, description, detections, described_at, field)
         with self.db() as c:
             c.execute('begin immediate')
             f = c.execute("select captured,source,capture_id,field_stream from frames where id=? and subject=?", (frame, subject)).fetchone()
@@ -559,6 +842,9 @@ class VisionStore:
             if field is not None:
                 c.execute('update snapshots set field_record=? where id=?',
                           (json.dumps(field, ensure_ascii=False), completed_sid))
+            if familiarity:
+                c.execute('update snapshots set familiarity=? where id=?',
+                          (json.dumps(familiarity, ensure_ascii=False), completed_sid))
             if make_current:
                 experience = place_experience(c, subject, frame, detections)
                 if experience.get('status') == 'consistent' and experience.get('layout'):
@@ -569,6 +855,11 @@ class VisionStore:
                     if reason not in ('observation_result','recall_image','main_image','sample','local_detection'):
                         from .field import update_selection
                         update_selection(c, subject, description_frame, self.config, reviewed_views)
+                        observed_places.remember(c, subject, completed_sid, self.config)
+                        if change_degree != 'high':
+                            self._complete_pending_place(c, subject, completed_sid)
+                            from .place_views import learn_current_view
+                            learn_current_view(c, subject, completed_sid, self.config)
         return self.snapshot(sid, subject)
 
     def snapshot(self, sid, subject):
@@ -588,6 +879,15 @@ class VisionStore:
         result['detections'] = json.loads(result['detections'])
         result['analysis'] = labels.frame_evidence(c, row['subject'], row['frame'])
         result['environment_experience'] = place_experience(c,row['subject'],row['frame'],result['detections'])
+        familiarity = result.pop('familiarity', None)
+        if familiarity and result['environment_experience']['status'] in ('unknown','previously_reported'):
+            result['environment_experience']['familiarity'] = observation_note(familiarity)
+            prior_key = json.loads(familiarity).get('place_key')
+            if prior_key:
+                result['previous_place_candidate'] = prior_key
+        scope = result['environment_experience'].pop('place_id', '')
+        if scope:
+            result['place_scope_id'] = scope
         envelope = c.execute('select metadata from envelopes where frame=?', (result['frame'],)).fetchone()
         result['envelope'] = json.loads(envelope[0]) if envelope else None
         if result['envelope']:
@@ -627,8 +927,8 @@ class VisionStore:
                 raise
 
     def save_jev_background(self, subject, frame, text, frames, since, scene_start_seq, deadline, *,
-                            revision=None, names=()):
-        """Keep a bounded, live-only result independently of visual memories and snapshots."""
+                            revision=None, names=(), kind='', history_frame=None, timing=None):
+        """Keep a live result. An unspecified kind preserves older callers' unclassified text."""
         from time import monotonic
         scope = self._brief_scope(subject,frame)
         if not scope or scope['start_seq']!=scene_start_seq or not frames or frames[-1]!=frame:
@@ -642,14 +942,23 @@ class VisionStore:
             if monotonic() >= deadline:
                 return False
             results = self._briefs.setdefault(subject,deque(maxlen=self.config.field_capacity))
-            if any(r['stream']==scope['field_stream'] and r['start_seq']==scene_start_seq
-                   and r['revision']==scope['revision'] and r['names']==tuple(names)
-                   and r['seq']>=scope['seq'] for r in results):
-                return False
+            prior = None
+            for r in reversed(results):
+                if (r['stream'], r['start_seq'], r['revision']) != (
+                        scope['field_stream'], scene_start_seq, scope['revision']):
+                    continue
+                if r['seq'] >= scope['seq']:
+                    return False
+                if kind in ('change', 'same'):
+                    # A long run of identical samples retains one dated observation,
+                    # never a chain of records or a new timestamp for old words.
+                    prior = (r['prior'] if r['kind'] == 'same' else
+                             {k:r[k] for k in ('captured', 'text', 'names')})
+                break
             results.append({'frame':frame,'captured':scope['captured'],'seq':scope['seq'],
                             'stream':scope['field_stream'],'start_seq':scene_start_seq,'since':since,
-                            'revision':scope['revision'],'names':tuple(names),
-                            'text':text,'frames':tuple(frames),'completed_at':time()})
+                            'revision':scope['revision'],'names':tuple(names),'prior':prior,
+                            'kind':kind,'history_frame':history_frame,'timing':dict(timing or {}),'text':text,'frames':tuple(frames),'completed_at':time()})
             return True
 
     def jev_background(self, subject, anchor_frame):
@@ -662,14 +971,26 @@ class VisionStore:
             return None
         scope = self._brief_scope(subject,anchor_frame)
         if scope:
-            current_names = self.known_visual_names() if any(r['names'] for r in cached) else {}
+            named = any(r['names'] or (r['prior'] and r['prior']['names']) for r in cached)
+            current_names = self.known_visual_names() if named else {}
+
+            def valid_names(row):
+                return all(current_names.get(owner) == name for owner, name in row['names'])
+
             for r in reversed(cached):
-                age = scope['captured']-r['captured']
-                if (r['stream']==scope['field_stream'] and r['start_seq']==scope['start_seq']
-                        and r['revision']==scope['revision'] and all(current_names.get(owner)==name for owner,name in r['names'])
-                        and r['seq']<=scope['seq'] and 0<=age<=self.config.recent_scene_seconds):
-                    return {'frame':r['frame'], 'captured':r['captured'], 'since':r['since'],
-                            'text':r['text'], 'frames':list(r['frames']), 'completed_at':r['completed_at']}
+                age = scope['captured'] - r['captured']
+                if (r['stream'] != scope['field_stream'] or r['start_seq'] != scope['start_seq']
+                        or r['revision'] != scope['revision'] or r['seq'] > scope['seq']
+                        or not 0 <= age <= self.config.recent_scene_seconds or not valid_names(r)):
+                    continue
+                result = {k:r[k] for k in ('frame','captured','since','kind','text','completed_at','history_frame')}
+                result['frames'] = list(r['frames'])
+                result['timing'] = dict(r['timing'])
+                prior = r['prior']
+                if (prior and 0 <= scope['captured'] - prior['captured'] <= self.config.recent_scene_seconds
+                        and valid_names(prior)):
+                    result['prior'] = {k:prior[k] for k in ('captured','text')}
+                return result
         return None
 
     def field_history(self, subject, limit=12):
@@ -678,7 +999,9 @@ class VisionStore:
                 from snapshots where subject=? and field_record is not null and frame=description_frame
                 order by captured desc limit ?""",(subject,limit))
             return [{**{k:row[k] for k in ('captured','description','change_degree','change_reason')},
-                     **{k:v for k,v in json.loads(row['field_record']).items() if k != 'previous_frame'}}
+                     **{('within_scene_change' if k == 'change_degree' else k):v
+                        for k,v in json.loads(row['field_record']).items()
+                        if k not in ('previous_frame', 'comparison_anchor')}}
                     for row in rows]
 
     def latest(self, subject):
@@ -686,12 +1009,12 @@ class VisionStore:
             row = c.execute("select snapshot from current where subject=?", (subject,)).fetchone()
         return self.snapshot(row[0], subject) if row else None
 
-    def latest_sample(self, subject):
-        """Latest captured photo with separately dated completed understanding."""
+    def latest_sample(self, subject, *, read_only=False):
+        """Latest photo and separately dated understanding; previews need no saved snapshot."""
         with self.db() as c:
             # Selection and snapshot creation must share a transaction. Otherwise
             # the sampler can replace/delete this frame before publish reads it.
-            c.execute('begin immediate')
+            c.execute('begin' if read_only else 'begin immediate')
             current = c.execute('select s.* from current u join snapshots s on s.id=u.snapshot where u.subject=?', (subject,)).fetchone()
             sample = c.execute('select f.id,f.captured from sample_current u join frames f on f.id=u.frame where u.subject=?', (subject,)).fetchone()
             if not sample or (current and current['frame'] == sample['id']):
@@ -702,14 +1025,18 @@ class VisionStore:
                                  (subject, frame, description, 'sample')).fetchone()
             if existing:
                 return self._sample_row(c, existing)
-            sid = uuid4().hex
-            c.execute('insert into snapshots(id,subject,frame,captured,completed,description,detections,reason,model,described_at,description_frame) values(?,?,?,?,?,?,?,?,?,?,?)', (
-                sid, subject, frame, sample['captured'], time(), description, '[]', 'sample', 'local',
-                current['described_at'] if current else 0,
-                current['description_frame'] if current else frame))
-            if current:
-                c.execute('update snapshots set change_degree=?,change_reason=? where id=?', (current['change_degree'], current['change_reason'], sid))
-            return self._sample_row(c, c.execute('select * from snapshots where id=?', (sid,)).fetchone())
+            row = dict(id=None, subject=subject, frame=frame, captured=sample['captured'], completed=None,
+                       description=description, detections='[]', reason='sample', model='local',
+                       described_at=current['described_at'] if current else 0,
+                       description_frame=current['description_frame'] if current else frame,
+                       change_degree=current['change_degree'] if current else 'unknown',
+                       change_reason=current['change_reason'] if current else '')
+            if not read_only:
+                row.update(id=uuid4().hex, completed=time())
+                c.execute('''insert into snapshots(id,subject,frame,captured,completed,description,detections,reason,model,
+                    described_at,description_frame,change_degree,change_reason) values(:id,:subject,:frame,:captured,:completed,
+                    :description,:detections,:reason,:model,:described_at,:description_frame,:change_degree,:change_reason)''', row)
+            return self._sample_row(c, row)
 
     def _sample_row(self, c, row):
         result = self._snapshot_row(c, row)
@@ -983,11 +1310,16 @@ class VisionStore:
                 (select snapshot from current union select snapshot from bindings where retain_photo=1 union select snapshot from events where retain_photo=1)'''))
             protected.update(r[0] for r in c.execute('select frame from place_views union select frame from inflight'))
             protected.update(r[0] for r in c.execute('select frame from sample_current'))
-            for row in c.execute("""select (select members from field_selections fs
-                where fs.stream=f.field_stream order by captured desc,seq desc limit 1)
-                from sample_current u join frames f on f.id=u.frame"""):
-                if row[0]:
-                    protected.update(json.loads(row[0]))
+            for row in c.execute("""select fs.members,
+                    (select json_extract(s.field_record,'$.comparison_anchor') from snapshots s
+                     where s.frame=fs.frame and s.frame=s.description_frame and s.field_record is not null
+                     order by s.completed desc,s.rowid desc limit 1) as comparison_anchor
+                from sample_current u join frames f on f.id=u.frame join field_selections fs on fs.frame=(
+                    select latest.frame from field_selections latest where latest.stream=f.field_stream
+                    order by latest.captured desc,latest.seq desc limit 1)"""):
+                protected.update(json.loads(row['members']))
+                if row['comparison_anchor']:
+                    protected.add(row['comparison_anchor'])
             # Migrate a bounded number of older retained photos per sweep.
             for old in c.execute("""select distinct f.subject,f.id from frames f join snapshots s
                     on s.description_frame=f.id where f.captured<? and s.id in
@@ -1028,6 +1360,7 @@ class VisionStore:
             c.execute('delete from field_selections where frame not in (select id from frames)')
             c.execute('''delete from snapshots where frame not in (select id from frames) and
                 id not in (select snapshot from current union select snapshot from bindings union select snapshot from events)
+                and id not in (select feature_snapshot from place_facts where feature_snapshot!='' union select snapshot from place_view_features)
                 and id not in (select id from (select id, row_number() over
                     (partition by subject order by captured desc) as position
                     from snapshots where field_record is not null) where position<=12)''')
@@ -1072,9 +1405,11 @@ class VisionStore:
         field = s.get('field') or {}
         record = ''
         if field:
-            record = ('\n变化依据：' + s.get('change_reason','') + '\n交往线索：' + (field.get('contact') or '无明确招呼')
-                      + '\n可能发展（推测）：' + (field.get('possible_next') or '依据不足')
-                      + '\n下一步观察：' + (field.get('next_check') or '暂无'))
+            record = '\n变化依据：' + s.get('change_reason','')
+            if field.get('contact'):
+                record += '\n交往线索：' + field['contact']
+            if field.get('next_check'):
+                record += '\n下一步观察：' + field['next_check']
             motion = field.get('observer_motion')
             if motion:
                 record += '\n观察点相对环境：' + motion + '。' + field.get('observer_basis', '')

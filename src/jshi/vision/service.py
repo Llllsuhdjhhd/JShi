@@ -43,6 +43,7 @@ class VisionService:
         self.previous = {}
         self.wants_scene_followup = None
         self.on_update = None
+        self.on_quiet_observation = None
         self.action_future = None
         self.dirty = {}
         self.online_future = None
@@ -317,17 +318,22 @@ class VisionService:
             captured = view['captured']
             recent = self.store.recent_field(subject, anchor_frame=frame, include_anchor=False)
             previous = recent['frames'][-1] if recent['frames'] else None
+            reference = recent.get('comparison_anchor')
             comparison = recent['description']
-            if previous and previous['next_check']:
+            if reference:
+                # The last sample was observed, but its link to the field is unresolved.
+                # Compare to the field that was in question, also on text-only routes.
+                comparison = (reference['description'] or '')[:self.config.field_text_chars]
+            elif previous and previous['next_check']:
                 question = ('\n上次待核对的问题（待观察）：' + previous['next_check'])[:self.config.field_text_chars // 3]
                 comparison = comparison[:self.config.field_text_chars - len(question)] + question
             picture, timing = None, ''
             earlier = None
             field_views = []
-            compared = previous['frame'] if previous else ''
+            compared = (reference or previous or {}).get('frame', '')
             if self.local_model:
                 # An intervening sample may have pixels but no interpretation yet.
-                earlier = recent['pending'][-1] if recent['pending'] else previous
+                earlier = reference or (recent['pending'][-1] if recent['pending'] else previous)
                 if earlier:
                     try:
                         picture = self.store.image(earlier['frame'], subject)
@@ -336,7 +342,8 @@ class VisionService:
                     else:
                         compared = earlier['frame']
                         timing = f"历史图在当前图前{round(captured-earlier['captured'])}秒。"
-                        candidates = [r for r in recent['frames'] if r['frame']!=compared]
+                        candidates = [r for r in recent['frames'] if r['frame'] != compared
+                                      and (not reference or r['captured'] <= reference['captured'])]
                         candidates.sort(key=lambda r:r['retention_rank'])
                         for row in candidates[:max(0, self.config.field_capacity-2)]:
                             try:
@@ -355,27 +362,50 @@ class VisionService:
                     and len(selected)==len(set(selected))):
                 reviewed_views = ({r['frame'] for r in field_views}, {field_views[i-1]['frame'] for i in selected})
             description = observed['description']
-            degree, change_reason = observed['change_degree'], observed['change_reason']
-            if degree=='high' and reviewed_views and reviewed_views[1]:
-                degree = 'unknown'
+            relation = observed['scene_relation']
+            change_reason = observed['change_reason']
+            if relation == 'new' and reviewed_views and reviewed_views[1]:
+                relation = 'uncertain'
                 change_reason = '整体换场判断与仍需保留的同场旧证据矛盾，待后续核对。模型原比较依据：' + change_reason
-            elif degree=='high' and field_views and reviewed_views is None:
-                degree = 'unknown'
+            elif relation == 'new' and field_views and reviewed_views is None:
+                relation = 'uncertain'
                 change_reason = '旧场证据的选择无法核对，整体换场待确认。模型原比较依据：' + change_reason
-            from .model import CONTACT_TYPES, OBSERVER_MOTIONS
-            field = {'contact': observed.get('contact') if observed.get('contact') in CONTACT_TYPES else '无明确招呼',
+            if relation == 'uncertain':
+                reviewed_views = None
+            within_scene = observed['change_degree'] if relation == 'same' else 'unknown'
+            # Existing snapshot readers, change notifications and historical selections
+            # use high for a confirmed cut. Keep both independent judgments in the field.
+            degree = 'high' if relation == 'new' else within_scene
+            from .model import CONTACT_CUES, OBSERVER_MOTIONS
+            contact = observed.get('contact')
+            contact = contact.strip()[:240] if isinstance(contact, str) else ''
+            if contact.rstrip('。') in ('无','无明确招呼'):
+                contact = ''
+            check = observed.get('next_check')
+            check = check.strip()[:240] if isinstance(check, str) else ''
+            field = {'contact': contact,
+                     'scene_relation': relation, 'change_degree': within_scene,
                      'previous_frame':compared,
-                     'possible_next':str(observed.get('possible_next') or '')[:240],
-                     'next_check':str(observed.get('next_check') or '')[:240]}
+                     'next_check': '' if check.rstrip('。') == '无' else check}
+            spatial = observed.get('spatial_observation')
+            if isinstance(spatial,str) and len(spatial.strip())<=160:
+                field['spatial_observation'] = spatial.strip()
             motion = observed.get('observer_motion')
             basis = observed.get('observer_basis')
             if motion in OBSERVER_MOTIONS and isinstance(basis, str):
                 field.update(observer_motion=motion, observer_basis=basis[:200])
             account = observed.get('scene_account')
-            if compared and degree != 'high':
+            if relation == 'uncertain' and compared:
+                field['comparison_anchor'] = (reference or previous or earlier)['frame']
+            if compared and relation == 'same':
                 # Keep the true lower bound of the model's source material. Reuse
                 # never extends the account's time range into a newer window.
-                since = recent['text_start'] if comparison and previous else earlier['captured']
+                if reference:
+                    since = reference['captured']
+                elif comparison and previous:
+                    since = recent['text_start']
+                else:
+                    since = earlier['captured']
                 if picture:
                     since = min(since, earlier['captured'])
                 if field_views:
@@ -385,7 +415,13 @@ class VisionService:
                     field['scene_account'] = account.strip()[:self.config.field_text_chars]
             if view['source'] != 'photo':
                 scope = (subject, view['source'], view['capture_id'])
-                field['initiative'] = self.contacts.observe(scope, captured, field['contact'], detections, bool(picture or previous))
+                # Older providers returned the wake category directly in contact.
+                cue = observed.get('contact_cue', contact)
+                cue = cue if contact and cue in CONTACT_CUES else ''
+                field['initiative'] = self.contacts.observe(scope, captured, cue,
+                                                           detections, bool(picture or previous),
+                                                           interaction=contact if contact != cue else '',
+                                                           question=field['next_check'], image=view['asset'])
         else:
             description, degree, change_reason = self._observe(subject, frame, None)
         model = getattr(getattr(self.model, 'response', None), 'model', self.model_name)
@@ -414,19 +450,28 @@ class VisionService:
 
     def _online_one(self):
         # Keep the pending image replaceable until the model worker actually starts.
+        brief = self.brief_worker
+        shared = brief and getattr(brief.model, 'shares_field_endpoint', self.local_model)
+        if brief:
+            brief.before_deep_observation(shared)
         with self.lock:
             subject, frame, detections, key, reason = self.online_pending
             self.online_pending = None
         try:
+            if self.closed:
+                return
             if not self.local_model and not self.store.claim_call(subject):
                 raise RuntimeError('视觉模型达到每小时调用上限')
             result = self._observe_and_publish(subject, frame, detections, key, reason)
             if result and result['frame'] != frame:
                 result = self.store.prior_observation(subject, frame)
-            if result and self.on_update and (reason != 'periodic_refresh' or result.get('change_degree') in ('medium','high')
-                                              or (result.get('field') or {}).get('initiative')
-                                              or (self.wants_scene_followup and self.wants_scene_followup(result['captured']))):
-                self.on_update(result)
+            if result:
+                notify = (reason != 'periodic_refresh' or result.get('change_degree') in ('medium','high')
+                          or (result.get('field') or {}).get('initiative')
+                          or (self.wants_scene_followup and self.wants_scene_followup(result['captured'])))
+                callback = self.on_update if notify else self.on_quiet_observation
+                if callback:
+                    callback(result)
         except Exception as exc:
             self.store.error(subject, exc)
         finally:
@@ -476,7 +521,7 @@ class VisionService:
         return self.model.observe(new_image, previous_image=old_image,
                                   comparison_time=f'历史图在当前图前{round(new["captured"]-old["captured"])}秒。')
 
-    def confirm_spoken_face(self, subject, question, answer_frame):
+    def confirm_spoken_face(self, subject, question, answer_frame, *additional_frames, resolve_owner=None, reason=''):
         from dataclasses import replace
         from .faces import LocalFaces
         from .identity_question import single_face
@@ -486,7 +531,7 @@ class VisionService:
             return
         verifier = LocalFaces(self.store.root.parent, replace(self.config, portrait_enabled=False),
                               extractor=self.faces.extractor)
-        for frame in dict.fromkeys((question.frame, answer_frame)):
+        for frame in dict.fromkeys((question.frame, answer_frame, *additional_frames)):
             original = single_face(self.store, subject, frame)
             if not original or original[:2] != (question.scene, question.face):
                 return
@@ -494,8 +539,10 @@ class VisionService:
             if (len(faces) != 1 or faces[0].get('ambiguous') or faces[0].get('object_id')
                     or faces[0].get('face') != question.face):
                 return
-        return self.faces.bind(subject, question.face, question.owner, basis='spoken_identity_confirmation',
-                               frame=question.frame)
+        owner = resolve_owner() if resolve_owner is not None else question.owner
+        if owner:
+            return self.faces.bind(subject, question.face, owner, basis='spoken_identity_confirmation',
+                                   frame=question.frame, reason=reason)
 
     def associate_face(self, subject, frame, face, object_id, *, basis='main_visual_association', reason=''):
         evidence = self.store.evidence(frame, subject)
@@ -505,7 +552,21 @@ class VisionService:
             raise ValueError('face is missing or ambiguous in the referenced observation')
         return self.faces.bind(subject, face, object_id, basis=basis, frame=frame, reason=reason)
 
-    def remember_scene_action(self, subject, snapshot, action, sources, utterance, *, presented_prior=False):
+    @staticmethod
+    def _place_speaker(lines):
+        if len(lines) != 1 or lines[0].overlap:
+            return ''
+        speaker = lines[0].speaker
+        from jshi.voice.identity import INTERNAL_PREFIX
+        if (speaker.object_id and speaker.object_id != 'unknown' and speaker.label != '未命名的说话人'
+                and not speaker.label.startswith(INTERNAL_PREFIX)
+                and (speaker.status == 'confirmed' or speaker.method in ('manual_annotation', 'user_selected')
+                     or speaker.status == 'recognized' and speaker.method in
+                     ('voiceprint_match','score_confirmation','jev_attribution','personal_classifier'))):
+            return speaker.label
+        return ''
+
+    def remember_scene_action(self, subject, snapshot, action, sources, utterance, *, presented_prior=False, envelope=None):
         """Bind the action to the decision's own frame, even if another frame arrived."""
         frame = snapshot['frame']
         if not sources or snapshot.get('reason') in ('recall_image','observation_result'):
@@ -524,14 +585,95 @@ class VisionService:
                 return saved
             except (KeyError, ValueError):
                 return False
+        if not action.startswith('记录地点 '):
+            return False
         fields = action.removeprefix('记录地点 ').split('｜')
         if len(fields)!=3 or any(not f.strip() or len(f)>160 for f in fields):
             return False
-        place,feature,quote = fields
-        if quote not in utterance or place not in quote or feature not in quote:
+        place, feature, quote = (f.strip() for f in fields)
+        from .scene import attributed_place, names_current_place, repeats_place_name
+        if place not in quote or repeats_place_name(feature, place, quote):
             return False
-        self.store.record_place(subject, frame, place, feature, quote, sources[0],snapshot.get('detections',()))
-        return True
+        if envelope and envelope.source in ('initiative', 'visual_environment', 'tool_event'):
+            return False
+        spoken = [u for u in envelope.current_utterances if u.speaker.method != 'visual_scene' and quote in u.text] if envelope else []
+        if not spoken and (envelope and envelope.current_utterances or quote not in utterance):
+            return False
+        speaker = self._place_speaker(spoken)
+        place_name = attributed_place(place, quote, speaker)
+        if len(spoken) == 1 and spoken[0].input_id:
+            prior = self.store.place_report(subject, spoken[0].input_id)
+            if prior and prior['place'] == place_name and prior['observation'] == quote:
+                return True
+        if feature in quote:
+            line = spoken[0] if len(spoken) == 1 else None
+            start = line.recorded_start_at_ms if line else None
+            self.store.record_place(subject, frame, place_name, feature, quote, line.input_id if line and line.input_id else sources[0],
+                snapshot.get('detections', ()), speaker_label=speaker,
+                spoken_at=start / 1000 if type(start) in (int,float) and 0 < start < float('inf') else None)
+            return True
+        if (not envelope or not envelope.visual_context_fixed or envelope.visual_snapshot_id != snapshot['id']
+                or not envelope.visual_field_anchor or len(spoken) != 1):
+            return False
+        line = spoken[0]
+        if not line.input_id or not names_current_place(line.text, quote, place):
+            return False
+        start, end = line.recorded_start_at_ms, line.recorded_end_at_ms
+        if not start or not end or end < start:
+            return False
+        saved = self.store.record_place(subject, frame, place_name, feature, quote, line.input_id,
+            snapshot.get('detections', ()), feature_snapshot=snapshot['id'], anchor=envelope.visual_field_anchor,
+            speech_window=(start / 1000, end / 1000), speaker_label=speaker)
+        return saved is not None
+
+    def complete_spoken_place(self, subject, snapshot, envelope, response, dialogue):
+        """A person's location statement can precede both speech playback and visual interpretation."""
+        if (not envelope.visual_context_fixed or not envelope.visual_field_anchor
+                or len(envelope.current_utterances) != 1):
+            return
+        line = envelope.current_utterances[0]
+        label = self.spoken_place_name(subject, envelope.session_id, line, dialogue, response)
+        if not label:
+            return
+        prior = self.store.place_report(subject, line.input_id)
+        if prior and prior['observation'] == line.text and prior['place'] == label:
+            return True
+        from .scene import visual_details
+        speaker = self._place_speaker([line])
+        window = (line.recorded_start_at_ms/1000, line.recorded_end_at_ms/1000)
+        if snapshot and envelope.visual_snapshot_id == snapshot['id']:
+            feature = next(iter(visual_details(snapshot.get('description', ''))), '')
+            saved = self.store.record_place(subject, snapshot['frame'], label, feature, line.text, line.input_id,
+                snapshot.get('detections', ()), feature_snapshot=snapshot['id'], anchor=envelope.visual_field_anchor,
+                speech_window=window, speaker_label=speaker)
+            if saved:
+                return saved
+        # Preserve what was said on the frame at speech time. Later observations of
+        # the same scene can supply landmarks without borrowing an old description.
+        return self.store.record_place(subject, envelope.visual_field_anchor, label, '', line.text, line.input_id,
+            anchor=envelope.visual_field_anchor, speech_window=window, speaker_label=speaker)
+
+    @classmethod
+    def spoken_place_name(cls, subject, session, line, dialogue, response=None):
+        from .scene import asks_current_place, attributed_place, explicitly_locates, place_answer, reply_locates
+        answer = place_answer(line.text)
+        if (not answer or line.overlap or not line.input_id or line.speaker.method == 'visual_scene'
+                or not line.recorded_start_at_ms or not line.recorded_end_at_ms):
+            return ''
+        place, needs_question = answer
+        if explicitly_locates(line.text):
+            return attributed_place(place, line.text, cls._place_speaker([line]))
+        recent = dialogue().recent(subject, session=session, cutoff=line.recorded_start_at_ms, exclude=(line.input_id,))
+        last = recent[-1] if recent else {}
+        question = ''
+        if (last.get('who') == '匠石' and last.get('basis') == '已播' and not last.get('scope')
+                and 0 <= line.recorded_start_at_ms - last['at'] <= 120000):
+            question = last['text']
+        asked = asks_current_place(question)
+        understood = bool(response and reply_locates(place, response.response_plan.verbal_text() or ''))
+        if (needs_question and not (asked and understood)) or not (asked or understood):
+            return ''
+        return attributed_place(place, line.text, cls._place_speaker([line]))
 
     def request_action(self, subject, action):
         import re

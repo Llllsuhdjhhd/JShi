@@ -1,4 +1,4 @@
-"""JEV1_1 / JEV1_2, with an equivalent single-call combined protocol."""
+"""Judge an incoming batch and settle its response or handoff."""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -29,16 +29,8 @@ def short_reply_people_allowed(short, items, *, allow_unknown=False):
 
 
 def split_instruction():
-    from .jev_prompts import SPLIT_FRONT_INSTRUCTION
-    opening = ENTRY_INSTRUCTION.replace(
-        '不生成回复；需要回应的内容交下一阶段准备。',
-        '先独立完成入口结论；在下述front条件满足时给直接回答或主认知准备及短答，其余交下一阶段。')
-    return opening + '\n\n' + SPLIT_FRONT_INSTRUCTION
-
-
-def split_preparation_instruction():
-    from .jev_prompts import SPLIT_MAIN_PREPARATION_INSTRUCTION
-    return SPLIT_MAIN_PREPARATION_INSTRUCTION
+    from .jev_prompts import SPLIT_ENTRY_INSTRUCTION
+    return SPLIT_ENTRY_INSTRUCTION
 
 
 def object_schema(properties):
@@ -49,7 +41,11 @@ def text_schema(limit, *, minimum=0):
     return {'type': 'string', 'minLength': minimum, 'maxLength': limit}
 
 
-def voice_interaction_origin(snapshot):
+def observed_speech(batch, refs):
+    return [row['text'] for row in batch if row.get('_has_speech_observation') and f"I{row['n']}" in refs]
+
+
+def voice_interaction_origin(snapshot, *, text_only=False, observed=()):
     """Independent material that can establish contact; never assistant output."""
     lines = [row for row in snapshot.get('lines', []) if row.get('source') != 'visual_environment']
     if not lines:
@@ -58,16 +54,26 @@ def voice_interaction_origin(snapshot):
     for row in lines:
         if row.get('source') not in {'voice', 'visual_environment'} or any(name in str(row.get('text', '')) for name in names):
             return {'text': str(row.get('text', ''))[:200], 'basis': '本批人类文字输入或称呼；仍须JEV判断是否在交往'}
+    if observed:
+        return {'text': '\n'.join(observed)[:200], 'basis': '本句有同期独立画面描述，交往方向由快思考结合原话判断'}
     environment = snapshot.get('environment') or {}
-    if (snapshot.get('availability', {}).get('image_available') or
-            isinstance(environment, dict) and environment.get('status') not in {'description_stale', 'description_time_unknown'}
-            and (environment.get('description') or environment.get('analysis'))):
+    current_environment = (isinstance(environment, dict) and environment.get('status')
+                           not in {'description_stale', 'description_time_unknown'})
+    analysis = (environment.get('analysis') or ()) if current_environment else ()
+    if text_only:
+        from jshi.vision.jev_field import has_current_observation
+        has_visual_evidence = has_current_observation(snapshot.get('visual_field'))
+        analysis = any(row.get('status') == 'completed' and row.get('result')
+                       for row in analysis if isinstance(row, dict))
+    else:
+        has_visual_evidence = snapshot.get('availability', {}).get('image_available')
+    if has_visual_evidence or current_environment and (environment.get('description') or analysis):
         return {'text': '\n'.join(str(row.get('text', '')) for row in lines)[:200],
                 'basis': '本批有有效视觉材料；仍须JEV核对是否面向设备交往'}
     return None
 
 
-def voice_interaction_has_basis(snapshot):
+def voice_interaction_has_basis(snapshot, *, text_only=False, observed=()):
     """A live ambient voice question alone cannot establish an addressee.
 
     This is a missing-evidence guard, not a positive wake-word decision. When
@@ -77,7 +83,7 @@ def voice_interaction_has_basis(snapshot):
     if not lines or any(row.get('source') != 'voice' for row in lines):
         return True
     state = snapshot.get('state', {})
-    if voice_interaction_origin(snapshot) or state.get('interaction_origin'):
+    if voice_interaction_origin(snapshot, text_only=text_only, observed=observed) or state.get('interaction_origin'):
         return True
     names = [n for n in state.get('names', ['匠石']) if isinstance(n, str) and n.strip()]
     events = [r for r in snapshot.get('events', []) if r.get('scope') != 'previous_session']
@@ -88,25 +94,38 @@ def voice_interaction_has_basis(snapshot):
     return False
 
 
-def preparation_schema():
-    return object_schema({'route': {'enum': ['self_reply', 'main']},
-                          'level': {'type': 'integer', 'enum': [1, 2, 3]},
-                          'recall_memory': {'type': 'boolean'}, 'recall_query': text_schema(40),
-                          'main_image': {'enum': ['omit', 'include']},
-                          'reply': text_schema(160), 'waiting_reply': text_schema(16),
-                          'reason': text_schema(100, minimum=1)})
+def preparation_schema(*, embedded=False):
+    schema = object_schema({'route': {'enum': ['self_reply', 'main']},
+                            'level': {'type': 'integer', 'enum': [1, 2, 3]},
+                            'recall_memory': {'type': 'boolean'}, 'recall_query': text_schema(40),
+                            'main_image': {'enum': ['omit', 'include']},
+                            'reply': text_schema(160), 'waiting_reply': text_schema(16),
+                            'reason': text_schema(100, minimum=0 if embedded else 1)})
+    if embedded:
+        # The entry already requires decision_reason. Older replies may also carry this note.
+        schema['required'].remove('reason')
+    return schema
 
 
-def main_preparation_schema():
-    # Stage two may acknowledge the wait, but cannot choose a direct answer.
-    full = preparation_schema()['properties']
-    return object_schema({key: full[key] for key in
-                          ('level', 'recall_memory', 'recall_query', 'main_image', 'waiting_reply', 'reason')})
+def handoff_schema():
+    fields = preparation_schema()['properties']
+    return object_schema({key: value for key, value in fields.items() if key not in {'route', 'reply'}})
 
 
 def waiting_speech_chars(text):
     # Punctuation expresses natural pauses; it is not additional spoken text.
     return sum(not c.isspace() and not unicodedata.category(c).startswith('P') for c in text)
+
+
+def has_visual_alternative(lines):
+    for line in lines:
+        joint = line.get('joint_evidence') or {}
+        confirmed = (joint.get('confirmation') or {}).get('p')
+        if confirmed and not joint.get('confirmation_conflict') and any(
+                c.get('source') == 'visual_presence' and c.get('p') not in (None, '', 'unknown', confirmed)
+                for c in line.get('candidates', ())):
+            return True
+    return False
 
 
 def entry_schema(lines, refs):
@@ -116,7 +135,43 @@ def entry_schema(lines, refs):
     item = object_schema({'i': {'type': 'integer', 'enum': [r['i'] for r in lines]},
                           'person': {'enum': people}, 'certainty': {'enum': ['confirmed', 'tentative', 'unknown']},
                           'why': text_schema(80, minimum=1)})
-    item['properties']['score_override'] = {'type': 'boolean', 'description': '仅有现场反证需要修正三档分数确认时为true，why说明反证；短句、试用、旧门槛不足不是反证。'}
+    item['properties']['score_override'] = {'type': 'boolean', 'description': '有本句独立反证时填true，选independent_basis并在why说明。'}
+    evidence_count = max((len(r.get('speaker_evidence', ())) for r in lines), default=0)
+    if evidence_count:
+        item['properties']['independent_basis'] = {'type':'integer','minimum':1,'maximum':evidence_count,
+            'description':'复核本句人物所用的独立依据，选择本句speaker_evidence中从1数起的序号；结合内容判断是否真正说明谁在说话。'}
+    if has_visual_alternative(lines):
+        item['properties']['score_override']['description'] = (
+            '有分数确认及其他在场者。若确有交往依据支持另一个本句可见候选，直接在 person 选他，'
+            '在 why 写明谁在说话的依据。有本句独立反证时选 independent_basis，按实际证据给确定度。'
+            '没有可核对的发言依据时最多暂定。仅仅入镜不能说明在说话。')
+    if exchange := next((line['face_name_exchange'] for line in lines if line.get('face_name_exchange')), None):
+        introduction = exchange.get('kind') == 'self_introduction'
+        reminder = bool(exchange.get('此前对同一面孔已播的称呼问题'))
+        question = ('“此前对同一面孔已播的称呼问题”和本次已播的 played 共同表明匠石仍在等待眼前人回答称呼'
+                    if reminder else '已播的 played 确实询问眼前人的称呼')
+        item['properties']['face_name_answer'] = {
+            'description': f'结合 face_name_exchange 判断这句能否给面孔登记称呼。{question}、且能把本句自报称呼归给同一面孔时，填对象：name 逐字摘本人原话中的称呼，basis 选同帧 observations 中最能区分画内回答与画外代答的一句，填从 1 数起的序号。确是称呼问答但归属或称呼未核实，填 unconfirmed；与询问称呼无关填 null。单人入镜、同代号、同名或声音分数都不能单独确认。',
+            'anyOf': [object_schema({'name': text_schema(32, minimum=1),
+                                     'basis': {'type': 'integer', 'enum': list(range(1, len(exchange['observations'])+1))}}),
+                      {'enum': ['unconfirmed', None]}]}
+        if exchange.get('timing'):
+            answer = item['properties']['face_name_answer']
+            spoken = ('结合此前已播的称呼问题、本次已播的续问 played 与录音前后两次 observations'
+                      if reminder else '结合已播问话 played 与录音前后两次 observations')
+            answer['description'] = (spoken + '，判断本句是否是眼前人的自报称呼。'
+                '只有两帧具体变化与交往能辨清由谁作答时，name 逐字摘原话的称呼，basis 填两帧序号 [1,2]。'
+                '这两帧不能证明口形与原话同步。称呼问答但归属或称呼未核实填 unconfirmed；与询问称呼无关填 null。')
+            answer['anyOf'][0]['properties']['basis'] = {'type': 'array', 'enum': [[1, 2]],
+                                                       'items': {'type': 'integer'}}
+        if introduction:
+            basis_rule = ('basis 选同帧 observations 中最能区分画内发言人与画外人的一句，填从 1 数起的序号。'
+                          if not exchange.get('timing') else 'basis 填 [1,2]，两帧交流变化须能说明是谁在自报，静帧不能证明口形同步。')
+            item['properties']['face_name_answer']['description'] = (
+                'kind=self_introduction 表示本句本人主动介绍，没有前置问话。结合当时的画面、声音与交往，'
+                '判断原话是否出自这张面孔。能关联时 name 逐字摘录原话中的称呼。' + basis_rule +
+                '仅一人入镜、同名或声音分数不能单独证明正在发声。画外音、归属不清填 unconfirmed，其他原话填 null。')
+        item['required'].append('face_name_answer')
     current = [r['evidence_ref'] for r in lines]
     def references(values, minimum=0, maximum=None):
         return {'type': 'array', 'items': {'type': 'string', 'enum': values}, 'uniqueItems': True,
@@ -242,15 +297,15 @@ def combined_instruction():
     from jshi.core.scene_updates import SCENE_UPDATE_READING
     def section(text, name, end):
         return text.split(f'【{name}】\n', 1)[1].split(f'【{end}】', 1)[0].strip()
-    return ('【用途】\n你是匠石的JEV1合并判断。先完成入口判断，仅在route=prepare时完成回应准备。'
+    return ('【用途】\n你是匠石。先判断本批交往和控制，再于同一次请求决定是否直接回应或交给主认知。'
             '人物、交往和控制只判断一次；不调用工具、不修改档案。\n\n【先审查原表达】\n'
             + section(ENTRY_INSTRUCTION, '先审查原表达', '输入') + '\n\n【输入】\n'
             + section(ENTRY_INSTRUCTION, '输入', '目标任务') + '\n'
             + section(PREPARATION_INSTRUCTION, '输入', '目标任务').replace(
                 'entry是本批入口结论', 'entry是你在本次请求内先完成的入口结论')
-            + '\n\n【目标任务】\n入口判断：\n'
+            + '\n\n【目标任务】\n'
             + section(ENTRY_INSTRUCTION, '目标任务', '输出')
-            + '\n\n仅当入口route=prepare时，使用其身份与范围继续回应准备：\n'
+            + '\n\n第二步，仅在route=prepare时决定直接回答或交主认知，沿用已判断的人物与范围。\n'
             + section(PREPARATION_INSTRUCTION, '目标任务', '输出')
             + '\n\n【输出】\n只输出Schema允许的一个JSON对象。顶层为入口结果；'
               'preparation仅在顶层route=prepare时填写回应准备对象，其余必须为null。'
@@ -274,6 +329,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
     mode = gate.mode if gate.mode in {'combined', 'decision'} else 'split'
     early_stop = None
     used_decision = False
+    preparing_handoff = False
     output_retry_used = False
     if mode == 'decision':
         gate._entry_deadline = monotonic() + 2 * gate.budget_s
@@ -290,9 +346,12 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         batch = [{**r, 'candidates': [*r.get('candidates', []), *[
             {'who': p, 'source': 'scene', 'names': [delivery['people'][p]]} for p in sorted(contextual)
             if p not in {c['who'] for c in r.get('candidates', [])}]]}
-            if r.get('person_scope') != 'unaligned_cloud_span' else r for r in batch]
+            if not r.get('overlap') and r.get('source') != 'visual_environment' and r.get('person_scope') != 'unaligned_cloud_span' else r for r in batch]
     thin, payload, _, source_ids = gate._build_material(batch, context, delivery)
     snapshot = build_snapshot(payload, batch, delivery, source_ids=source_ids)
+    if mode == 'split' and getattr(gate, 'capability_process', None) is not None:
+        from .jev_material import apply_split_image_policy
+        apply_split_image_policy(snapshot, gate.capability_process)
     main_support = support_for_main(snapshot)
     refs = {r['evidence_ref'] for r in thin}
     if (snapshot.get('visual_field') or {}).get('待判断的视觉线索'):
@@ -302,11 +361,6 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
     refs.update(re.findall(r'(?<![A-Za-z0-9_])E\d+(?![A-Za-z0-9_])', snapshot['scene']))
     refs.discard(None)
     schema = entry_schema(thin, refs)
-    if mode == 'split':
-        schema['properties']['front'] = {'anyOf': [preparation_schema(), {'type': 'null'}]}
-    if mode == 'combined':
-        schema['properties']['preparation'] = {'anyOf': [preparation_schema(), {'type': 'null'}]}
-        schema['required'].append('preparation')
 
     from jshi.core.person_names import PersonNames
     names = PersonNames(delivery.get('named_people', {}))
@@ -316,11 +370,27 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         raw = ''
         if not current():
             raise JEVStaleError('JEV材料或播放代次已失效')
+        if stage in {'voice_jev', 'voice_jev_entry', 'voice_jev_identity'} and has_visual_alternative(thin):
+            from .jev_prompts import visual_score_instruction
+            system = visual_score_instruction(system)
+        if stage in {'voice_jev', 'voice_jev_entry', 'voice_jev_reply'}:
+            from jshi.vision.evidence import FAMILIAR_FACE_TASK
+            from jshi.vision.jev_field import has_current_face_history
+            if has_current_face_history(snapshot):
+                system += '\n' + FAMILIAR_FACE_TASK
         user = names.material(user)
         request = ModelRequest(purpose=stage, input_text=user, persona_user_text=user,
             subject_state=SubjectState(subject_id, '匠石', stage),
             system_extra=system + '\nJSON Schema：' + json.dumps(names.schema(output), ensure_ascii=False, separators=(',', ':')))
-        request = bind_gate(request, gate, batch, delivery)
+        if mode == 'split':
+            scoped = batch
+            if stage == 'voice_jev_handoff':
+                refs = set(entry['process_refs']) | (set(entry['decision_refs']) - set(entry['pending_refs']))
+                scoped = [row for row in batch if f"I{row['n']}" in refs]
+            frozen = {key: snapshot.get(key) for key in ('environment', 'visual_field', 'environment_scene')}
+            request = bind_gate(request, gate, scoped, {'envelope': frozen})
+        else:
+            request = bind_gate(request, gate, batch, delivery)
         started = monotonic()
         record = {'stage': stage, 'mode': mode, 'status': 'failed'}
         stages.append(record)
@@ -354,6 +424,8 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             if isinstance(data, dict) and '_extra' in data and data['_extra'] is None and '_extra' not in output.get('properties', {}):
                 data = {k: v for k, v in data.items() if k != '_extra'}
                 record['normalization'] = ','.join(filter(None, (record.get('normalization'), 'empty_extra_marker')))
+            from .situation import optional_updates
+            optional_updates(data,output['properties'])
             if stage in {'voice_jev', 'voice_jev_entry', 'voice_jev_identity'}:
                 data, repaired = exact_identity_duplicates(data)
                 if repaired:
@@ -362,14 +434,34 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                 if unlisted:
                     record['normalization'] = ','.join(filter(None, (record.get('normalization'), 'unlisted_person_unknown')))
             if stage in {'voice_jev', 'voice_jev_entry'}:
-                # A split fast reply cannot speak over playback. Its wording
-                # (including an overlong reply) must not veto the entry control.
-                if (mode == 'split' and stage == 'voice_jev_entry' and isinstance(data, dict)
-                        and data.get('route') == 'prepare' and isinstance(data.get('front'), dict)
-                        and data['front'].get('route') == 'self_reply'
-                        and delivery.get('state') in {'playing', 'paused', 'queued'}):
-                    data = {**data, 'front': None}
-                    record['front_deferred'] = 'active_playback'
+                face_schema = output['properties']['items']['items']['properties'].get('face_name_answer')
+                if face_schema and isinstance(data, dict) and isinstance(data.get('items'), list):
+                    for row in data['items']:
+                        if isinstance(row, dict):
+                            try:
+                                validate(row.get('face_name_answer'), face_schema)
+                            except ValueError:
+                                row['face_name_answer'] = 'unconfirmed'
+                # Validate the optional answer separately. A bad answer cannot
+                # erase a valid interruption, speaker judgment or input scope.
+                field = 'preparation' if stage == 'voice_jev' else 'front'
+                if (isinstance(data, dict) and data.get('route') in ('wait', 'background')
+                        and data.get(field) is not None):
+                    data = {**data, field: None}
+                    record['discarded_preparation'] = '本轮留作背景或等待，不采用回答内容'
+                elif isinstance(data, dict) and data.get('route') == 'prepare':
+                    detail = data.get(field)
+                    if (field == 'front' and isinstance(detail, dict) and detail.get('route') == 'self_reply'
+                            and delivery.get('state') in {'playing', 'paused', 'queued'}):
+                        detail = None
+                        record['front_deferred'] = 'active_playback'
+                    if detail is not None:
+                        try:
+                            validate(detail, output['properties'][field]['anyOf'][0])
+                        except ValueError as exc:
+                            detail = None
+                            record['discarded_preparation'] = str(exc)
+                    data = {**data, field: detail}
                 if isinstance(data, dict) and data.get('control') not in ('keep', 'stop', 'redirect'):
                     # Only control may be missing/invalid. Never guess identity,
                     # references, routes or a combined preparation result.
@@ -390,6 +482,8 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                     retry_control = True
                     raise ValueError('JEV缺少原表达参与依据判断，不能默认继续')
             validate(data, output)
+            if stage == 'voice_jev_handoff' and data['recall_memory'] != bool(data['recall_query'].strip()):
+                raise ValueError('交接的记忆需求与检索意图不一致')
             verdict = (data.get('participation') or {}).get('verdict')
             if (verdict == 'continue' and data.get('interaction') == 'direct'
                     and data.get('control') == 'redirect' and data.get('route') == 'prepare'
@@ -429,7 +523,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         except Exception as exc:
             record.update(failure_details(exc, phase), raw=raw)
             remaining = gate.budget_s - (monotonic() - started)
-            if ((phase == 'output_json' and isinstance(exc, SkillError) or retry_control)
+            if (stage != 'voice_jev_handoff' and (phase == 'output_json' and isinstance(exc, SkillError) or retry_control)
                     and not output_retry_used and remaining > .1 and current()):
                 # One fresh generation, never string repair or schema coercion.
                 # No controls have been applied at this point. Keep both attempts.
@@ -451,6 +545,33 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             confirm(getattr(gate, 'capability_process', None), request, getattr(gate, 'capability_activity', ''))
         return result, config
 
+    def chat_entry(*, combined=False):
+        field = 'preparation' if combined else 'front'
+        output = {**schema, 'properties': {**schema['properties'],
+                  field: {'anyOf': [preparation_schema(embedded=True), {'type': 'null'}]}}}
+        if combined:
+            output['required'] = [*schema['required'], field]
+        extension = delivery.get('_situation_material')
+        def with_situation(stage, system, user):
+            if extension:
+                from .situation import instructions, output_properties
+                output['properties'].update(output_properties(extension))
+                system += '\n\n' + instructions(extension)
+                user += '\n\n' + blocks([('已有认识与本轮依据', extension)])
+            return call(stage, system, user, output)
+        if mode == 'split':
+            from .jev_material import split_entry_text
+            return with_situation('voice_jev_entry', split_instruction(), split_entry_text(snapshot))
+        from .jev_prompts import SPLIT_FRONT_INSTRUCTION
+        user = entry_text(snapshot) + '\n\n' + blocks([('回应许可与材料可用性', {
+            'short_chat': snapshot['short_chat'], 'waiting': snapshot['waiting'], **snapshot['availability']})])
+        return with_situation('voice_jev' if combined else 'voice_jev_entry',
+                    combined_instruction() if combined else ENTRY_INSTRUCTION + '\n\n' + SPLIT_FRONT_INSTRUCTION, user)
+
+    def silent_handoff(reason):
+        stages.append({'stage': 'main_handoff', 'mode': mode, 'status': 'accepted', 'reason': reason})
+        return replace(accepted.handoff_without_preparation(), stage_records=tuple(stages), model_raw=raw)
+
     def decision_entry():
         nonlocal early_stop, accepted, used_decision
         from jshi.decision.entry_policy import entry_action
@@ -458,6 +579,16 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         fallback = 'unsupported_scope'
         # First release supports one expression only; never infer same person from track.
         bridge = delivery.get('_decision_entry')
+        native_material = entry_text(snapshot)
+        if delivery.get('_situation_material'):
+            native_material += '\n\n' + blocks([('已有认识与本轮依据',delivery['_situation_material'])])
+        if any(line.get('face_name_exchange') for line in thin):
+            # Closed-choice decision protocols cannot quote a name or its visual basis.
+            stages.append({'stage': 'decision_fallback', 'mode': mode, 'status': 'fallback',
+                           'actual_mode': 'split', 'reason': 'spoken_name_requires_quotation'})
+            if bridge:
+                bridge.report('split', 'spoken_name_requires_quotation')
+            return chat_entry()
         # An explicitly packed visual field supplies text to the decision bridge,
         # including when the host has a completed photo for main cognition.
         unsupported_media = ((snapshot['environment'] and not snapshot.get('visual_field')) or
@@ -469,13 +600,13 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                     raise ValueError('unsupported_media_or_scope')
                 named_lines = names.value(thin)
                 questions = entry_questions(named_lines, names.schema(schema))
-                result, config = native_decision(bridge, entry_text(snapshot), 'voice_jev_entry', questions=questions)
+                result, config = native_decision(bridge, native_material, 'voice_jev_entry', questions=questions)
                 stages.append({'stage': 'decision_entry', 'mode': mode, 'status': result.status,
                                'model': result.model, 'ms': result.elapsed_ms, 'answers': dict(result.answers)})
                 if not current(): raise JEVStaleError('JEV决策返回已失效')
                 fields = names.value(decode_entry(result, names.value(snapshot['lines']), questions, config['entry_thresholds'][config['provider']]['address']), reverse=True)
                 validate(fields, schema)
-                gate._from_current(fields['items'], batch, '')
+                gate._from_current(fields['items'], batch, '', model_explained=False)
                 used_decision = True
                 bridge.report('decision', '')
                 return fields
@@ -485,14 +616,14 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                 stages.append({'stage': 'decision_fallback', 'mode': mode, 'status': 'fallback',
                                'actual_mode': 'split', 'reason': type(exc).__name__ + ':' + str(exc)})
                 bridge.report('split', type(exc).__name__)
-                return call('voice_jev_entry', ENTRY_INSTRUCTION, entry_text(snapshot), schema)
+                return chat_entry()
         if len(batch) == 1 and not overlap and not unsupported_media and not snapshot['scope'].get('unprovided_events') and bridge:
             if not current():
                 raise JEVStaleError('JEV决策材料已失效')
-            state = {'material': names.material(entry_text(snapshot))}
+            state = {'material': names.material(native_material)}
             if len(json.dumps(state, ensure_ascii=False)) <= 24000:
                 try:
-                    result, config = native_decision(bridge, entry_text(snapshot), 'voice_jev_entry')
+                    result, config = native_decision(bridge, native_material, 'voice_jev_entry')
                     fields = entry_action(result, [r['evidence_ref'] for r in thin],
                                           config['entry_thresholds'][config['provider']])
                     fallback = result.reason or 'uncertain_or_conflicting'
@@ -546,7 +677,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                        'actual_mode': 'split', 'reason': fallback})
         if hasattr(bridge, 'report'):
             bridge.report('split', fallback)
-        value = call('voice_jev_entry', ENTRY_INSTRUCTION, entry_text(snapshot), schema)
+        value = chat_entry()
         if early_stop is not None:
             value['control'] = 'stop'
             if value['route'] == 'wait':
@@ -557,20 +688,14 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
     try:
         if mode == 'decision':
             entry = decision_entry()
-            preparation = None
-        elif mode == 'combined':
-            user = entry_text(snapshot) + '\n\n' + blocks([
-                ('回应许可与材料可用性', {'short_chat': snapshot['short_chat'],
-                 'waiting': snapshot['waiting'], **snapshot['availability']})])
-            entry = call('voice_jev', combined_instruction(), user, schema)
-            preparation = entry.pop('preparation')
         else:
-            user = entry_text(snapshot) + '\n\n' + blocks([
-                ('回应许可与材料可用性', {'short_chat': snapshot['short_chat'],
-                 'waiting': snapshot['waiting'], **snapshot['availability']})])
-            entry = call('voice_jev_entry', split_instruction(), user, schema)
-            preparation = entry.pop('front', None)
-        accepted = gate._from_current(entry['items'], batch, '')
+            entry = chat_entry(combined=mode == 'combined')
+        uses_front = mode != 'combined' and not used_decision
+        preparation = entry.pop('preparation' if mode == 'combined' else 'front', None)
+        native_choices_only = used_decision and getattr(delivery.get('_decision_entry'), 'protocol', '') == 'native-v3'
+        accepted = gate._from_current(entry['items'], batch, '', model_explained=not native_choices_only)
+        accepted = replace(accepted, situation_update=entry.pop('situation_update', None),
+                           question_update=entry.pop('question_update',None))
         # Carry the program's acoustic confirmation to preparation and main,
         # rather than leaving a contradictory model identity in shared material.
         entry['items'] = [{'i': i.n, 'person': i.speaker_pick,
@@ -596,14 +721,21 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         # Playback control has its own validity boundary. A downstream routing
         # contradiction must not swallow a valid stop grounded in this batch.
         handoff_wait = entry['control'] == 'redirect' and entry['route'] == 'wait'
-        if (entry['route'] == 'prepare' or handoff_wait) and entry['control'] != 'stop' and not voice_interaction_has_basis(snapshot):
+        observed = observed_speech(batch, set(entry['process_refs'] + entry['pending_refs']).intersection(
+            entry['decision_refs'])) if entry['interaction'] == 'direct' else ()
+        if ((entry['route'] == 'prepare' or handoff_wait) and entry['control'] != 'stop'
+                and not voice_interaction_has_basis(snapshot, text_only=mode == 'split', observed=observed)):
             stages.append({'stage': 'interaction_grounding', 'mode': mode, 'status': 'background',
                            'reason': '环境语音只有对人提问，未提供称呼、有效视觉或既有匠石交往依据'})
             entry.update(interaction='none', route='background', control='keep', process_refs=[], pending_refs=[],
                          decision_reason='缺少与匠石交往的具体依据，保留原话为背景')
             preparation = None
         current_refs = {f'I{r["n"]}' for r in batch if r.get('source') != 'visual_environment'}
-        if (early_stop is None and entry['control'] == 'stop'
+        # A valid stop+operation is published below as a single full entry. If its
+        # route is malformed, still honor an independently grounded stop.
+        stop_with_scope = (mode == 'split' and entry['route'] == 'prepare' and entry['process_refs']
+                           and entry['utterance_complete'] != 'incomplete')
+        if (early_stop is None and entry['control'] == 'stop' and not stop_with_scope
                 and current_refs.intersection(entry['decision_refs'])):
             if not current():
                 raise JEVStaleError('停止许可已失效')
@@ -639,7 +771,8 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             entry_route=route, route='main' if route == 'prepare' else route,
             utterance_complete=entry['utterance_complete'], process_refs=process, pending_refs=pending,
             decision_reason=entry['decision_reason'], decision_refs=tuple(entry['decision_refs']),
-            reason=entry['decision_reason'], silent_operation=control == 'stop' and route == 'prepare')
+            reason=entry['decision_reason'], silent_operation=control == 'stop' and route == 'prepare',
+            entry_support=main_support, stage_records=tuple(stages))
         # Exclude unfinished inputs from downstream rendering; keep identity judgments intact.
         selected = set(process)
         accepted = replace(accepted, items=tuple(replace(i, to_jiangshi='no', relevance='unrelated')
@@ -648,27 +781,62 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             accepted = replace(accepted, control_applied=type(early_stop) is int,
                                applied_epoch=early_stop if type(early_stop) is int else None)
         if on_entry and early_stop is None:
+            if not current():
+                raise JEVStaleError('入口材料已失效，不执行旧控制')
             state = on_entry(accepted)
             if state is False:
-                raise RuntimeError('JEV入口结果已失效')
+                raise JEVStaleError('JEV入口结果已失效')
             if type(state) is int:
                 accepted = replace(accepted, control_applied=True, applied_epoch=state)
         if route != 'prepare':
             if preparation is not None:
                 raise ValueError('背景或等待不能附带回应准备')
             return replace(accepted, stage_records=tuple(stages), model_raw=raw, entry_support=main_support)
-        if mode == 'split' and preparation is not None:
-            if (control == 'stop' or entry['interaction'] != 'direct'
-                    or entry['utterance_complete'] != 'complete' or overlap or pending
-                    or preparation['route'] == 'self_reply' and
-                    snapshot['state'].get('state') in {'thinking', 'playing', 'paused', 'queued'}):
+        short, waiting = snapshot['short_chat'], snapshot['waiting']
+        selected_items = [i for i in accepted.items if f'I{i.n}' in selected]
+
+        def direct_blockers(detail):
+            checks = {
+                'short_chat_permission': short.get('allowed') is True,
+                'direct_interaction': entry['interaction'] == 'direct',
+                'playback_control': control == 'redirect' or control == 'keep' and snapshot['state'].get('state') in {'completed', 'idle'},
+                'no_overlap': not overlap, 'no_pending_inputs': not pending,
+                'not_visual_environment': all(r.get('source') != 'visual_environment' for r in batch),
+                'selected_person_matches_permission': short_reply_people_allowed(short, selected_items, allow_unknown=uses_front),
+                'simple_without_extra_material': detail['level'] == 3 and not detail['recall_memory'] and
+                    (detail['main_image'] == 'omit' or not snapshot['availability']['image_available'])
+                    and (mode != 'split' or not detail.get('recall_query', '').strip()),
+            }
+            return [key for key, passed in checks.items() if not passed]
+
+        if uses_front and preparation is not None:
+            deferred = (control == 'stop' or entry['interaction'] != 'direct'
+                        or entry['utterance_complete'] != 'complete' or overlap or pending
+                        or preparation['route'] == 'self_reply' and
+                        snapshot['state'].get('state') in {'thinking', 'playing', 'paused', 'queued'})
+            if mode == 'split' and not deferred:
+                if preparation['route'] == 'self_reply':
+                    blocked = direct_blockers(preparation)
+                    deferred = bool(blocked or not preparation['reply'].strip() or preparation['waiting_reply'].strip()
+                                    or preparation['main_image'] != 'omit')
+                    if blocked:
+                        stages.append({'stage':'short_reply_permission','mode':mode,'status':'blocked','reasons':blocked})
+                else:
+                    deferred = bool(preparation['reply'].strip() or
+                                    preparation['recall_memory'] != bool(preparation['recall_query'].strip()))
+            if deferred:
                 preparation = None
                 stages.append({'stage':'split_front','mode':mode,'status':'deferred',
-                               'reason':'当前控制、完整度或忙碌状态需要继续准备'})
+                               'reason':'入口未取得可直接采用的回答或交接条件'})
             else:
-                stages.append({'stage':'split_front','mode':mode,'status':'accepted',
-                               'route':preparation['route']})
-        native_prepare = False
+                stages.append({'stage':'split_front','mode':mode,'status':'accepted','route':preparation['route']})
+        if mode == 'split' and preparation is None:
+            from .jev_material import split_handoff_text
+            from .jev_prompts import SPLIT_HANDOFF_INSTRUCTION
+            preparing_handoff = True
+            detail = call('voice_jev_handoff', SPLIT_HANDOFF_INSTRUCTION, split_handoff_text(snapshot, entry), handoff_schema())
+            preparation = {**detail, 'route': 'main', 'reply': ''}
+            preparing_handoff = False
         bridge = delivery.get('_decision_entry')
         if mode == 'decision' and used_decision and getattr(bridge, 'protocol', '') == 'native-v3':
             from jshi.decision.jev_native import PREPARE, decode_prepare, REPLY_INSTRUCTION
@@ -691,20 +859,16 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                                      preparation_text(snapshot, entry), object_schema({'reply': text_schema(160, minimum=1)}))
                     preparation['reply'] = generated['reply']
                 validate(preparation, preparation_schema())
-                native_prepare = True
             except JEVStaleError:
                 raise
             except Exception as exc:
                 stages.append({'stage': 'decision_prepare_fallback', 'mode': mode, 'status': 'fallback',
                                'reason': type(exc).__name__ + ':' + str(exc)})
-        if preparation is None and not native_prepare:
-            preparation = call('voice_jev_prepare', split_preparation_instruction() if mode == 'split' else PREPARATION_INSTRUCTION,
-                               preparation_text(snapshot, entry, main_only=mode == 'split'),
-                               main_preparation_schema() if mode == 'split' else preparation_schema())
-            if mode == 'split':
-                preparation = {**preparation, 'route': 'main', 'reply': ''}
-        if not isinstance(preparation, dict):
-            raise ValueError('合并判断缺少回应准备')
+                preparation = None
+        if not current():
+            raise JEVStaleError('交接主认知时入口材料已失效')
+        if preparation is None:
+            return silent_handoff('入口已选定交接原话，本轮未取得可直接采用的回应或材料选择')
         hint = {'level': preparation['level'], 'needs': [], 'recall_memory': preparation['recall_memory'],
                 'main_image': preparation['main_image']}
         query = preparation.get('recall_query', '').strip()
@@ -712,35 +876,23 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             hint['recall_query'] = query
         if not snapshot['availability']['image_available']:
             hint['main_image'] = 'omit'
-        short, waiting = snapshot['short_chat'], snapshot['waiting']
-        selected_items = [i for i in accepted.items if f'I{i.n}' in selected]
-        person_allowed = short_reply_people_allowed(short, selected_items, allow_unknown=mode == 'split')
-        direct_allowed = (short.get('allowed') is True and entry['interaction'] == 'direct'
-            and (control == 'redirect' or control == 'keep' and snapshot['state'].get('state') in {'completed', 'idle'})
-            and not overlap and not pending
-            and all(r.get('source') != 'visual_environment' for r in batch)
-            and person_allowed
-            and {k: v for k, v in hint.items() if k != 'recall_query'}
-                == {'level': 3, 'needs': [], 'recall_memory': False, 'main_image': 'omit'})
-        direct = preparation['reply'].strip() if preparation['route'] == 'self_reply' and direct_allowed else ''
-        if preparation['route'] == 'self_reply' and not direct_allowed:
-            checks = {
-                'short_chat_permission': short.get('allowed') is True,
-                'direct_interaction': entry['interaction'] == 'direct',
-                'playback_control': control == 'redirect' or control == 'keep' and snapshot['state'].get('state') in {'completed','idle'},
-                'no_overlap': not overlap, 'no_pending_inputs': not pending,
-                'not_visual_environment': all(r.get('source') != 'visual_environment' for r in batch),
-                'selected_person_matches_permission': person_allowed,
-                'simple_without_extra_material': {k:v for k,v in hint.items() if k != 'recall_query'} ==
-                    {'level':3,'needs':[],'recall_memory':False,'main_image':'omit'}}
-            stages.append({'stage':'short_reply_permission','mode':mode,'status':'blocked',
-                           'reasons':[key for key,passed in checks.items() if not passed]})
+        direct = ''
+        if preparation['route'] == 'self_reply':
+            blocked = direct_blockers(preparation)
+            if blocked:
+                stages.append({'stage':'short_reply_permission','mode':mode,'status':'blocked','reasons':blocked})
+            else:
+                direct = preparation['reply'].strip()
+        if preparation['route'] == 'self_reply' and not direct:
+            return silent_handoff('本轮直接回答未通过许可或没有可交付正文')
         route = 'self_reply' if direct else 'main'
         brief = ''
         budget = waiting.get('levels', {}).get(f'L{hint["level"]}', {})
         if (route == 'main' and waiting.get('allowed') is True
                 and (control == 'redirect' or control == 'keep' and snapshot['state'].get('state') in {'completed', 'idle'})
                 and entry['interaction'] == 'direct' and not pending and not overlap
+                and (mode != 'split' or entry['utterance_complete'] == 'complete'
+                     and snapshot['state'].get('state') not in {'thinking', 'playing', 'paused', 'queued'})
                 and budget.get('expected_seconds', 0) >= 1.5
                 and len(preparation['waiting_reply'].strip()) <= 16
                 and 0 < waiting_speech_chars(preparation['waiting_reply']) <= budget.get('max_chars', 0)):
@@ -763,12 +915,20 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         if not stages or stages[-1]['status'] != 'failed':
             stages.append(dict(stage='routing', mode=mode, status='failed', **details))
         message = details['error']
+        if preparing_handoff and not isinstance(exc, JEVStaleError):
+            if current():
+                # A failed second call cannot erase accepted control or scope.
+                return silent_handoff('交接材料未完成，按已确认原话范围静默交主认知')
+            # Preserve both the provider's failure and the reason not to act on it.
+            stale = failure_details(JEVStaleError('交接失败时原输入已失效'))
+            stages.append(dict(stage='handoff_validity', mode=mode, status='failed', **stale))
+            message = stale['error']
         if accepted is not None:
             # Keep valid identity and already-applied controls; a failed preparation never speaks.
             return replace(accepted, action='stop' if accepted.control == 'stop' else 'ignore',
                 route='background', direct_reply='', waiting_reply='', main_prompt_hint=None,
                 routing_error=message, model_error=message, stage_records=tuple(stages), model_raw=raw, entry_support=main_support)
-        action, reason = gate._unavailable_hold(delivery, batch_reason='JEV1_1未能判断')
+        action, reason = gate._unavailable_hold(delivery, batch_reason='快思考未能判断')
         items = gate._items_for(batch, 'no', reason)
         items = tuple(replace(i, speaker_pick=gate._selected_text(r), speaker_level='确定',
                               speaker_reason='文字输入由用户选择人物') if gate._selected_text(r) else i

@@ -1,10 +1,11 @@
-"""Deadline-bound visual background for JEV, independent of field observation."""
+"""Produce a short observation within the capture's budget before field consolidation."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import logging
-from threading import Lock
+from threading import Condition
 from time import monotonic, time
 
-from .brief_sheet import prepare_brief_inputs
+from .brief_sheet import SAME_VIEW, prepare_brief_inputs
 
 
 class BriefWorker:
@@ -12,74 +13,97 @@ class BriefWorker:
         self.store = store
         self.config = config
         self.model = model
-        self.lock = Lock()
+        self.condition = Condition()
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='vision-jev-background')
         self.future = None
         self.pending = None
         self.closed = False
+        self.last_arrival = 0
 
     def submit(self, subject, frame, captured):
-        # The camera clock is already mapped to host time at ingress. Queueing,
-        # local face evidence and sheet generation all use the same allowance.
-        budget = min(self.config.brief_deadline_seconds, self.config.sample_seconds)
+        budget = min(self.config.brief_deadline_seconds, .75 * self.config.sample_seconds)
+        arrived = monotonic()
         age = time() - captured
         if not 0 <= age < budget:
             return
-        deadline = monotonic() + budget - age
-        with self.lock:
+        with self.condition:
             if self.closed:
                 return
-            self.pending = (subject, frame, deadline)
-            if self.future is None:
-                self.future = self.executor.submit(self._drain)
+            self.last_arrival = arrived
+            # Reserve priority at capture time, including image preparation and
+            # the interval while this sample waits for the preceding quick look.
+            with ExitStack() as priority:
+                if hasattr(self.model, 'capture_priority'):
+                    priority.enter_context(self.model.capture_priority())
+                if self.future is None:
+                    self.future = self.executor.submit(self._drain)
+                if self.pending is not None:
+                    self.pending[1].close()
+                self.pending = ((subject, frame, arrived + budget - age), priority.pop_all())
+            self.condition.notify_all()
+
+    def before_deep_observation(self, shared_model):
+        # Keep deep work replaceable while captures are arriving. On a shared
+        # endpoint, allow a quiet gap first, but preserve periodic visual triggers.
+        interval = self.config.sample_seconds
+        latest_start = monotonic() + 3 * interval
+        with self.condition:
+            while not self.closed:
+                remaining = latest_start - monotonic()
+                if remaining <= 0:
+                    return
+                if self.future is not None:
+                    self.condition.wait(remaining)
+                    continue
+                delay = min(self.last_arrival + 1.1 * interval, latest_start) - monotonic()
+                if not shared_model or delay <= 0:
+                    return
+                self.condition.wait(delay)
 
     def _drain(self):
         while True:
-            with self.lock:
+            with self.condition:
                 job, self.pending = self.pending, None
                 if self.closed or job is None:
                     self.future = None
+                    self.condition.notify_all()
                     return
             try:
-                self._produce(*job)
+                args, priority = job
+                with priority:
+                    self._produce(*args)
             except Exception:
-                logging.getLogger(__name__).debug('Fast visual background unavailable', exc_info=True)
+                logging.getLogger(__name__).debug('Fast visual description unavailable', exc_info=True)
 
     def _produce(self, subject, frame, deadline):
         if monotonic() >= deadline or not getattr(self.model, 'available', True):
             return
-        current_names = self.store.known_visual_names()
-        field = self.store.recent_field(subject, anchor_frame=frame, label=current_names.get)
-        if field['as_of'] is None or monotonic() >= deadline:
-            return
-        context, pages = prepare_brief_inputs(self.store, subject, field, frame)
-        coverage = {cell['frame']: cell['captured'] for page in pages for cell in page['source_frames']}
-        if frame not in coverage:
-            return
         scope = self.store._brief_scope(subject, frame)
-        if not scope or scope['start_seq'] != field['scene_start_seq'] or scope['revision'] != field['label_revision']:
+        if not scope:
             return
-        # Exposure identifiers are host metadata. The model sees only ordered
-        # pages and their short legend. The newest anchor must actually be sent.
-        images = [{'label': page['label'], 'image': page['image']} for page in pages]
+        names = self.store.known_visual_names()
+        prepared = prepare_brief_inputs(self.store, subject, frame, scope, names)
         remaining = deadline - monotonic()
-        if self.closed or remaining <= 0:
+        if prepared is None or self.closed or remaining <= 0:
             return
-        text = self.model.describe(context=context, images=images, timeout=remaining)
+        if prepared.kind == 'same':
+            text = SAME_VIEW
+        else:
+            text = self.model.describe(context=prepared.context, images=prepared.images, timeout=remaining)
         if self.closed or monotonic() >= deadline or not isinstance(text, str) or not text.strip():
             return
-        frames = sorted(coverage, key=coverage.get)
-        since = min(coverage.values())
-        if field['text_start'] is not None:
-            since = min(since, field['text_start'])
-        owners = {person['object_id'] for row in [*field['frames'],*field['pending']] for person in row['people'] if person.get('object_id')}
-        names = tuple((owner, current_names.get(owner)) for owner in sorted(owners))
+        timing = {key:prepared.context[key] for key in ('当前采样','距上次采样','旧场截止','距旧场截止','取景','观察间断')
+                  if key in prepared.context}
         self.store.save_jev_background(subject, frame, text.strip()[:self.config.brief_text_chars],
-                                       frames, since, field['scene_start_seq'], deadline,
-                                       revision=field['label_revision'], names=names)
+                                       prepared.frames, prepared.since, scope['start_seq'], deadline,
+                                       revision=scope['revision'], names=tuple((o, names.get(o)) for o in sorted(prepared.owners)),
+                                       kind=prepared.kind, history_frame=prepared.history_frame, timing=timing)
 
     def close(self):
-        with self.lock:
+        with self.condition:
             self.closed = True
+            if self.pending is not None:
+                self.pending[1].close()
             self.pending = None
+            self.condition.notify_all()
         self.executor.shutdown(wait=True, cancel_futures=True)

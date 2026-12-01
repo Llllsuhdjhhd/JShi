@@ -1,5 +1,5 @@
 """Provider adapters and per-request snapshots for live model routing."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from time import monotonic
 from uuid import uuid4
 import json
@@ -11,9 +11,14 @@ from urllib.parse import quote, urlsplit
 from urllib.request import Request
 
 from jshi.models.http_pool import urlopen
+from jshi.models.mlx_scheduler import LocalQueueBusy, background_slot
 
 from .base import ModelResponse, deepseek_json_output, model_user_content, rejects_image_input, ImageInputUnsupported
 from .prompt import build_system, build_user
+
+
+MLX_FIELD_ROUTES = {'vision', 'voice_jev_scene', 'write_zone'}
+MLX_FIELD_THINKING_TOKENS = {'minimal': 128, 'low': 256}
 
 
 class ProviderFailure(RuntimeError):
@@ -26,10 +31,13 @@ class ProviderFailure(RuntimeError):
 
 class ProviderTimeout(ProviderFailure):
     """A local socket timeout, not an HTTP 408 returned by the provider."""
-    def __init__(self, timeout, context, phase):
+    def __init__(self, timeout, context, phase, transport=None):
         self.status, self.retryable = 408, True
-        self.reason = (f'读取模型回答正文超时（连续{timeout:g}秒未收到数据）' if phase == 'response_body'
-                       else f'连接或等待模型响应头超时（网络等待上限{timeout:g}秒）')
+        self.transport = transport or {}
+        self.phase = self.transport.get('error_phase', phase)
+        stage = {'connect':'连接模型服务', 'request_send':'发送模型请求', 'response_headers':'等待模型响应头'}
+        self.reason = (f'读取模型回答正文超时（连续{timeout:g}秒未收到数据）' if self.phase == 'response_body'
+                       else f'{stage.get(self.phase, "连接或等待模型响应头")}超时（网络等待上限{timeout:g}秒）')
         RuntimeError.__init__(self, f'{context}：{self.reason}')
 
 
@@ -38,8 +46,9 @@ class ProviderModel:
     # pass their own limits; this is not an end-to-end latency guarantee.
     DEFAULT_TIMEOUT_S = 7.0
 
-    def __init__(self, service, model, effort='low', max_tokens=None, timeout=None, route=''):
-        self.service, self.name, self.effort = dict(service), model, effort
+    def __init__(self, service, model, effort=None, max_tokens=None, timeout=None, route=''):
+        self.service, self.name = dict(service), model
+        self.effort = effort if effort is not None else ('off' if service['protocol'] == 'mlx' else 'low')
         self.max_tokens = max_tokens
         self.timeout = self.DEFAULT_TIMEOUT_S if timeout is None else float(timeout)
         self.route = route
@@ -59,17 +68,27 @@ class ProviderModel:
         return ProviderModel(self.service, self.name, self._lowest_effort(), self.max_tokens,
                              timeout=self.timeout, route=self.route)
 
-    def _log(self, started, response, *, purpose, stream, usage=None, timings=None, error=None, error_phase=None, first_text_ms=None):
+    def _log(self, started, response, *, purpose, stream, usage=None, timings=None, error=None, error_phase=None, first_text_ms=None, queue_ms=None, response_format=None, failed_transport=None):
         from .call_log import record, usage_fields
-        transport = getattr(response, 'transport', None) or {}
+        transport = getattr(response, 'transport', None) or failed_transport or {}
         stage_times = {}
+        if 'failed_stage_ms' in transport:
+            stage_times['failed_stage_ms'] = transport['failed_stage_ms']
+        if queue_ms is not None:
+            stage_times['local_queue_ms'] = queue_ms
         if self.service['protocol'] == 'mlx' and isinstance(timings, dict):
             for metric, field in (('prompt_ms', 'prompt_ms'), ('predicted_ms', 'decode_ms')):
                 value = timings.get(metric)
                 if isinstance(value, (int, float)) and 0 <= value < float('inf'):
                     stage_times[field] = round(value, 1)
+        effort = self.effort
+        if self.service['protocol'] == 'mlx':
+            budget = self._field_thinking_budget(response_format)
+            effort = self.effort if budget else 'off'
+            if budget:
+                stage_times['thinking_budget'] = budget
         record({'route': self.route, 'purpose': purpose, 'service': self.service.get('label', ''),
-                'model': self.name, 'effort': self.effort, 'stream': stream, 'status': 'error' if error else 'ok',
+                'model': self.name, 'effort': effort, 'stream': stream, 'status': 'error' if error else 'ok',
                 **({'error_type': error} if error else {}),
                 **({'error_phase': error_phase} if error_phase else {}),
                 'timeout_s': self.timeout, **({'first_text_ms':first_text_ms} if first_text_ms is not None else {}),
@@ -78,12 +97,24 @@ class ProviderModel:
                 'stale_retry': transport.get('stale_retry'),
                 'total_ms': round((monotonic() - started) * 1000, 1), **usage_fields(usage), **stage_times})
 
-    def _timeout(self, phase):
-        return ProviderTimeout(self.timeout, self.service['label']+' · '+self.name, phase)
+    def _timeout(self, phase, cause=None):
+        return ProviderTimeout(self.timeout, self.service['label']+' · '+self.name, phase,
+                               getattr(cause, 'transport', None))
+
+    def _field_thinking_budget(self, response_format):
+        if self.route not in MLX_FIELD_ROUTES:
+            return 0
+        # The vision route also serves foreground photo review. Only its structured
+        # observation writes the environment field.
+        if self.route == 'vision' and response_format != 'json_object':
+            if not isinstance(response_format, dict) or response_format.get('json_schema', {}).get('name') != 'visual_observation':
+                return 0
+        return MLX_FIELD_THINKING_TOKENS.get(self.effort, 0)
 
     def _payload(self, messages, stream=False, max_tokens=None, response_format=None):
-        # The local visual observer can request a schema bounded by the actual number of tiles.
+        # MLX accepts the explicit schema for this call; other backends use JSON mode.
         schema = response_format if isinstance(response_format, dict) else None
+        output_limit = max_tokens or self.max_tokens
         if schema:
             response_format = 'json_object'
         service = self.service
@@ -130,10 +161,19 @@ class ProviderModel:
             if response_format:
                 body['response_format'] = {'type': response_format}
             if service['protocol'] == 'mlx':
-                body['enable_thinking'] = False
-                if self.route == 'vision' and response_format == 'json_object':
+                budget = self._field_thinking_budget(schema or response_format)
+                body['enable_thinking'] = bool(budget)
+                if budget:
+                    body['thinking_budget'] = budget
+                    # Keep the original allowance for the final JSON when the caller
+                    # supplies one. Text writers usually use the server's default.
+                    if output_limit:
+                        output_limit += budget
+                if schema:
+                    body['response_format'] = schema
+                elif self.route == 'vision' and response_format == 'json_object':
                     from jshi.vision.model import observation_format
-                    body['response_format'] = schema or observation_format()
+                    body['response_format'] = observation_format()
             elif service.get('thinking_style')=='qwen':
                 body['enable_thinking']=self.effort not in {'off','minimal'}
                 if body['enable_thinking']:
@@ -141,11 +181,12 @@ class ProviderModel:
             elif service.get('thinking_supported'):
                 body['thinking'] = {'type':'disabled' if self.effort=='off' else 'enabled'}
                 if self.effort!='off': body['reasoning_effort'] = self.effort
-            if max_tokens or self.max_tokens: body['max_tokens'] = max_tokens or self.max_tokens
+            if output_limit: body['max_tokens'] = output_limit
             endpoint = service['endpoint'].rstrip('/')
             if not endpoint.endswith('/chat/completions'): endpoint += '/chat/completions'
             headers = {} if service['protocol'] == 'mlx' else {'Authorization':'Bearer '+service['api_key']}
-        return Request(endpoint, data=json.dumps(body).encode('utf8'), headers={**headers,'Content-Type':'application/json',
+        wire = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8', 'backslashreplace')
+        return Request(endpoint, data=wire, headers={**headers,'Content-Type':'application/json',
             'User-Agent':'JShi/1.0 (+Python HTTP client)', 'Accept':'text/event-stream' if stream else 'application/json'})
 
     def _open(self, request):
@@ -180,29 +221,39 @@ class ProviderModel:
             reason = exc.reason
             timed_out = isinstance(reason, TimeoutError) or 'timed out' in str(reason).lower()
             if timed_out or isinstance(exc, TimeoutError):
-                raise self._timeout('connection_or_headers') from None
+                raise self._timeout('connection_or_headers', reason) from None
             raise
-        except TimeoutError:
-            raise self._timeout('connection_or_headers') from None
+        except TimeoutError as exc:
+            raise self._timeout('connection_or_headers', exc) from None
 
     def _text(self, result):
         if self.service['protocol']=='gemini':
             return ''.join(p.get('text','') for p in (result.get('candidates') or [{}])[0].get('content',{}).get('parts',[]) if not p.get('thought'))
         return (result.get('choices') or [{}])[0].get('message',{}).get('content','')
 
+    def _local_slot(self, purpose):
+        if self.service['protocol'] == 'mlx' and (purpose or self.route) in MLX_FIELD_ROUTES:
+            return background_slot(self.service['endpoint'], timeout=self.timeout)
+        return nullcontext()
+
     def chat(self, messages, max_tokens=None, *, response_format=None, purpose=''):
-        started, response = monotonic(), None
+        started, response, queue_ms = monotonic(), None, None
         try:
-            with self._open(self._payload(messages,max_tokens=max_tokens, response_format=response_format)) as response:
+            payload = self._payload(messages,max_tokens=max_tokens, response_format=response_format)
+            with self._local_slot(purpose) as queue_ms, self._open(payload) as response:
                 result = json.load(response)
         except BaseException as exc:
             phase = 'response_body' if response is not None else 'connection_or_headers'
-            self._log(started, response, purpose=purpose, stream=False, error=type(exc).__name__, error_phase=phase)
+            if isinstance(exc, LocalQueueBusy):
+                phase, queue_ms = 'local_queue', exc.elapsed_ms
+            self._log(started, response, purpose=purpose, stream=False, error=type(exc).__name__,
+                      error_phase=getattr(exc, 'phase', phase), queue_ms=queue_ms, response_format=response_format,
+                      failed_transport=getattr(exc, 'transport', None))
             if isinstance(exc, TimeoutError):
                 raise self._timeout(phase) from exc
             raise
-        self._log(started, response, purpose=purpose, stream=False,
-                  usage=result.get('usageMetadata') or result.get('usage'), timings=result.get('timings'))
+        self._log(started, response, purpose=purpose, stream=False, queue_ms=queue_ms,
+                  usage=result.get('usageMetadata') or result.get('usage'), timings=result.get('timings'), response_format=response_format)
         text = self._text(result)
         if not text: raise RuntimeError('模型未返回正文，可能被拦截或输出被截断')
         if not response_format and not text.lstrip().startswith(('{', '[')):
@@ -217,6 +268,21 @@ class ProviderModel:
         content = model_user_content(request, build_user(request))
         return [{'role':'system','content':build_system(request)}, {'role':'user','content':content}]
 
+    def _generation_options(self, request):
+        schema = getattr(request, 'output_schema', None)
+        if self.service['protocol'] == 'mlx' and schema:
+            if request.purpose == 'voice_jev_scene' and 'discard_history' in schema.get('properties', {}):
+                # MLX rejects uniqueItems; the scene writer checks uniqueness before committing.
+                from copy import deepcopy
+                schema = deepcopy(schema)
+                schema['properties']['discard_history'].pop('uniqueItems', None)
+            return {'response_format': {'type': 'json_schema', 'json_schema': {
+                'name': request.purpose, 'strict': True, 'schema': schema}}}
+        if deepseek_json_output(request, self.name) and self.service['protocol'] != 'gemini':
+            return {'response_format': 'json_object',
+                    'max_tokens': self.max_tokens or (8192 if request.purpose.startswith('voice_jev') else None)}
+        return {}
+
     def generate(self, request):
         if getattr(request, 'light_finalize', False):
             from dataclasses import replace
@@ -226,25 +292,22 @@ class ProviderModel:
         model = self._for_request(request)
         if model is not self:
             return model.generate(request)
-        if deepseek_json_output(request, self.name) and self.service['protocol'] != 'gemini':
-            return self.chat(self._messages(request),
-                             max_tokens=self.max_tokens or (8192 if request.purpose.startswith('voice_jev') else None),
-                             response_format='json_object', purpose=request.purpose)
-        return self.chat(self._messages(request), purpose=request.purpose)
+        return self.chat(self._messages(request), purpose=request.purpose, **self._generation_options(request))
 
     def generate_stream(self, request):
         model = self._for_request(request)
         if model is not self:
             yield from model.generate_stream(request)
             return
-        options = ({'response_format': 'json_object',
-                    'max_tokens': self.max_tokens or (8192 if request.purpose.startswith('voice_jev') else None)}
-                   if deepseek_json_output(request, self.name) and self.service['protocol'] != 'gemini' else {})
+        options = self._generation_options(request)
         timings = None
         first_text_ms = None
-        started, response, usage, error = monotonic(), None, None, None
+        started, response, usage, error, queue_ms = monotonic(), None, None, None, None
+        phase = None
+        failed_transport = None
         try:
-            with self._open(self._payload(self._messages(request),stream=True, **options)) as response:
+            payload = self._payload(self._messages(request),stream=True, **options)
+            with self._local_slot(request.purpose) as queue_ms, self._open(payload) as response:
                 for line in response:
                     line = line.decode('utf8').strip()
                     if not line.startswith('data:'): continue
@@ -261,13 +324,16 @@ class ProviderModel:
                         yield text
         except BaseException as exc:
             error = 'cancelled' if isinstance(exc, GeneratorExit) else type(exc).__name__
+            phase = getattr(exc, 'phase', 'response_body' if response is not None else 'connection_or_headers')
+            failed_transport = getattr(exc, 'transport', None)
+            if isinstance(exc, LocalQueueBusy):
+                phase, queue_ms = 'local_queue', exc.elapsed_ms
             if isinstance(exc, TimeoutError):
                 raise self._timeout('response_body' if response is not None else 'connection_or_headers') from exc
             raise
         finally:
-            self._log(started, response, purpose=request.purpose, stream=True, usage=usage, timings=timings, error=error, first_text_ms=first_text_ms,
-                      error_phase=('response_body' if response is not None else 'connection_or_headers')
-                      if error and error != 'cancelled' else None)
+            self._log(started, response, purpose=request.purpose, stream=True, usage=usage, timings=timings, error=error, first_text_ms=first_text_ms, queue_ms=queue_ms, response_format=options.get('response_format'),
+                      error_phase=phase if error != 'cancelled' else None, failed_transport=failed_transport)
 
 
 def _model_name(model):
@@ -358,12 +424,20 @@ class RoutedModel:
         return cls._fallback_reason(exc) == 'timeout'
 
     @contextmanager
-    def _observe(self, model):
+    def _observe(self, model, request=None):
         call_id, started = uuid4().hex, monotonic()
+        purpose = getattr(request, 'purpose', '')
+        if purpose == 'subject_activity':
+            refs = [item['input_id'] for item in getattr(request, 'input_items', ()) if item.get('input_id')]
+        elif purpose in {'voice_jev', 'voice_jev_entry', 'voice_jev_identity', 'voice_jev_reply', 'voice_jev_handoff'}:
+            refs = getattr(request, 'capability_refs', ())
+        else:
+            refs = ()
+        input_ids = list(dict.fromkeys(refs))
         def emit(state):
             if self.on_status:
                 try:
-                    self.on_status({'call_id': call_id, 'state': state,
+                    self.on_status({'call_id': call_id, 'state': state, 'input_ids': input_ids,
                         'model': getattr(model, 'name', type(model).__name__),
                         'elapsed_ms': round((monotonic()-started)*1000)})
                 except Exception:
@@ -423,7 +497,7 @@ class RoutedModel:
         failed = []
         for index, model in enumerate(chain):
             try:
-                with self._observe(model):
+                with self._observe(model, request):
                     self._notify_paid(model)
                     result = model.generate(request)
                 reason = failed[0]['reason'] if failed else ''
@@ -441,7 +515,7 @@ class RoutedModel:
         for index, model in enumerate(chain):
             emitted = False
             try:
-                with self._observe(model):
+                with self._observe(model, request):
                     self._notify_paid(model)
                     if hasattr(model,'generate_stream'): chunks = model.generate_stream(request)
                     else: chunks = (model.generate(request).text,)

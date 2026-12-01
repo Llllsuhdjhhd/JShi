@@ -51,8 +51,14 @@ class PersonReviewer:
                     row['experience_unavailable'] = True
             manual = self.process.unknown_inputs
             if manual.path.is_file():
-                row['manual_history'] = [{'input_id': hit['input_id'], 'text': hit['text']}
-                                        for hit in manual.for_person(oid, query, limit=3, max_chars=2000)]
+                row['manual_history'] = []
+                for hit in manual.for_person(oid, query, limit=3, max_chars=2000):
+                    if hit['binding_source'] == 'manual':
+                        row['manual_history'].append({'input_id': hit['input_id'], 'text': hit['text']})
+                    else:
+                        basis = ('本句经声纹和当句归属核对' if hit['binding_source'] == 'verified_voice'
+                                 else '旧版声音聚类关联，当句归属待核')
+                        row.setdefault('voice_link_history', []).append({'text': hit['text'], 'basis': basis})
             knowledge.append(row)
         payload['candidate_knowledge'] = knowledge
         schema = {'type': 'object', 'properties': {key:value for key,value in REVIEW_SCHEMA.items() if key != 'reply_targets'}}

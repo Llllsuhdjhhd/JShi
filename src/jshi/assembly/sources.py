@@ -16,13 +16,14 @@ if TYPE_CHECKING:
 
 
 class ManualInputSource:
-    """Read manually attributed cold history without merging unknown actors."""
+    """Read attributed utterances with the source of each identity decision."""
 
     name = "manual_history"
     status = "implemented"
 
-    def __init__(self, path):
+    def __init__(self, path, *, links_path=None):
         self.path = path
+        self.links_path = links_path
         self.store = None
 
     def load(self, ctx: AssemblyContext) -> LoadResult:
@@ -32,14 +33,19 @@ class ManualInputSource:
             return LoadResult()
         if self.store is None:
             from jshi.core.unknown_inputs import UnknownInputs
-            self.store = UnknownInputs(self.path, initialize=False)
+            self.store = UnknownInputs(self.path, initialize=False, links_path=self.links_path)
         rows = self.store.for_person(speaker.object_id, ctx.input_text)
-        return LoadResult(fragments=tuple(AssemblyFragment(
-            source=self.name, id="manual-input:" + row['input_id'], kind="recall_excerpt",
-            content="人工已将此句关联为" + speaker.label + "；" +
-                    ("原话节选：" if row['excerpted'] else "原话：") + row['text'],
-            object_id=speaker.object_id, source_ids=(row['input_id'],),
-        ) for row in rows))
+        fragments = []
+        for row in rows:
+            basis = row['binding_source']
+            source = self.name if basis == 'manual' else 'voice_link_history'
+            attribution = {'manual': '人工已将此句关联为' + speaker.label,
+                           'verified_voice': '本句经声纹和当句归属核对，自动关联为' + speaker.label,
+                           'legacy_voice': '旧版凭声簇推测来自' + speaker.label}[basis]
+            fragments.append(AssemblyFragment(source=source, id='manual-input:' + row['input_id'], kind="recall_excerpt",
+                content=attribution + '；' + ('原话节选：' if row['excerpted'] else '原话：') + row['text'],
+                object_id=speaker.object_id, source_ids=(row['input_id'],)))
+        return LoadResult(fragments=tuple(fragments))
 
 
 def speaker_summary(speaker: AssemblySpeaker) -> str:
@@ -313,6 +319,10 @@ class MemorySource:
                     content=item.content or item.text,
                     object_id=item.object_id,
                     query_object_role=item.query_object_role,
+                    memory_event_type=item.event_type,
+                    interlocutor_object_ids=item.interlocutor_object_ids or ((item.interlocutor,) if item.interlocutor else ()),
+                    source_session_id=item.source_session_id,
+                    source_utterance_ids=item.source_utterance_ids,
                     kind=item.kind or "fact",
                     status=getattr(item, 'validity', 'active'),
                     importance=0.5,

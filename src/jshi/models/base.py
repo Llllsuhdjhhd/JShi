@@ -143,6 +143,11 @@ class ModelRequest:
     perception_facts: tuple[str, ...] = ()
     historical_capabilities: str = ""
     capability_refs: tuple[str, ...] = ()
+    # Same contract as the prompt, when the calling skill requests constrained generation.
+    output_schema: Mapping[str, Any] | None = None
+    current_place_note: str = ""
+    question_refs: tuple[str, ...] | None = None
+    situation_refs: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -315,6 +320,7 @@ class ModelResponse:
     speaker_judgments: tuple[Mapping[str, Any], ...] = ()
     next_jev_note: str = ""
     scene_updates: tuple[Mapping[str, Any], ...] = ()
+    question_update: Mapping[str, Any] | None = None
 
     @property
     def text(self) -> str:
@@ -353,6 +359,7 @@ class ModelResponse:
         speaker_judgments: tuple[Mapping[str, Any], ...] = (),
         next_jev_note: str = "",
         scene_updates: tuple[Mapping[str, Any], ...] = (),
+        question_update: Mapping[str, Any] | None = None,
         text: str | None = None,
         response_statuses: tuple[str, ...] = (),
     ) -> None:
@@ -392,6 +399,7 @@ class ModelResponse:
         object.__setattr__(self, "next_jev_note", str(next_jev_note or "")[:120])
         from jshi.core.scene_updates import parse_scene_updates
         object.__setattr__(self, "scene_updates", parse_scene_updates(scene_updates))
+        object.__setattr__(self, "question_update", dict(question_update) if isinstance(question_update, Mapping) else None)
         object.__setattr__(self, "tool_intent", tool_intent)
         from jshi.core.tool_handling import parse_tool_handling
         object.__setattr__(self, "tool_handling", parse_tool_handling(tool_handling))
@@ -423,6 +431,13 @@ class EchoModel:
         if request.purpose in {"inner", "reflection"}:
             return ModelResponse(
                 text=f"我正在回顾：{request.input_text}",
+                model=self.name,
+            )
+        if request.purpose == "write_zone" and "rewritten_context" in (
+            request.output_schema or {}
+        ).get("required", ()):
+            return ModelResponse(
+                text=json.dumps({"rewritten_context": request.input_text}, ensure_ascii=False),
                 model=self.name,
             )
         payload = {
@@ -606,7 +621,7 @@ def model_thinking_fields(
 def deepseek_json_output(request: ModelRequest, model: str) -> bool:
     """DeepSeek Chat JSON mode is a transport constraint, not a schema guarantee."""
     return str(model).lower().startswith('deepseek') and (request.json_output or bool(request.persona_schema) or request.purpose in {
-        'voice_jev', 'voice_jev_entry', 'voice_jev_identity', 'voice_jev_prepare', 'voice_jev_scene',
+        'voice_jev', 'voice_jev_entry', 'voice_jev_identity', 'voice_jev_prepare', 'voice_jev_handoff', 'voice_jev_scene',
         'voice_person_review',
     })
 

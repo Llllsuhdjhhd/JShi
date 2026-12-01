@@ -56,10 +56,12 @@ def frame_evidence(c, subject, frame):
         owner, basis, at, why = binding
         if not (owner or at):
             continue
+        if owner:
+            face.pop('prior_face_observation', None)
         if owner != face.get('object_id'):
             face.update(object_id=owner, certainty='tentative' if owner else 'unknown')
         if basis:
-            face['association_basis'] = {'manual': '人工关联', 'spoken_identity_confirmation': '现场问答确认',
+            face['association_basis'] = {'manual': '人工关联', 'spoken_identity_confirmation': '现场语音确认',
                                          'main_visual_association': '主认知按帧关联'}.get(basis, basis)
         if why:
             face['association_reason'] = why

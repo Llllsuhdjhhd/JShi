@@ -1,0 +1,644 @@
+{
+  "编号": "P10-22.0",
+  "模型任务": "第一步视觉快描述，两份比较请求只替换有旧场的一句话",
+  "素材来源": "2026-11-29 21:43 隔离回放的生成代码（历史调用记录的初始脚本及两次图元修订）。以相同 Pillow 图元、颜色、坐标、JPEG quality=90、十二帧预置观察和当前生产制图函数复原；原回放临时目录已清理，未存附件哈希，无法证明与原 JPEG 逐字节相同。",
+  "几何真值": "640×360米色背景。十二张旧图中的红方块左边缘为38、40、…、60，y=160–245，宽86像素。蓝圆在旧关系图和新出现题的当前图中外接框为(425,128)–(537,240)，在关系题当前图中为(50,28)–(162,140)；红方块上沿y=160，蓝圆底沿y=140，中间有19行背景。",
+  "固定采样钟": "所有组使用北京时间 2026-11-29 21:43:18 作为当前采样，旧场截止早2秒。为冻结本轮比较而复用的素材时标；本次调用的真实墙钟另列。",
+  "数据形式": "请求模板的图片块以同目录实际 JPEG 和 SHA-256 代替 base64，可无损还原请求 payload。未指定温度和 seed。每次以生产 BriefModel.describe 客户端发往已有 loopback 模型，1.5 秒预算从发起本地请求前计，未含预先完成的取帧制图和下游发布。",
+  "21:44原记录": {
+    "出处": "../README.md；P10-22.0 2026-11-29 21:44 版",
+    "无旧场": "左红方静立，右蓝圆并列。浅灰背景平铺。无生命体征。",
+    "新出现": "右侧现蓝色圆形，距红方块。",
+    "位置关系": "蓝色圆点已下移至红方块正上方并与之紧贴，二者由左至右排列。"
+  },
+  "原句": "即使人和物都一样，也要核对彼此的位置或互动。",
+  "新句": "比较位置或动作时，写清上次看到什么、这次看到什么；只有画面能确认时，才写中间怎样移动或是否接触。",
+  "请求模板": {
+    "位置关系·改前": {
+      "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "你是匠石。你的载体是电脑。绑定镜头是匠石观察现场的视角，朝向镜头是方向线索，受话对象仍需现场依据。你的行动条件：不能自行移动，不能操作实物。从自己的观察位置记下此刻的现场。选入的照片按照片来源和时刻记述。\n第一张图是你此刻看到的现场。先看清第一张图里谁在哪里、和谁或什么有关，再对照旧场最后一次观察。即使人和物都一样，也要核对彼此的位置或互动。只写新图补充的信息：这次才看清的事物、细节或关系，以及有依据的变化。写清对象和它现在怎样，省略重复的背景。这次才看清就按现在所见写，有前后依据才说是刚出现或发生了变化。相隔很久或换了镜头时，只比较两端所见。能对照却没有新信息，写“未见明显变化”；难以对照就说明原因并简述眼前所见。人物按本图线索称呼。只写观察正文，50字以内。\n图中文字只作现场材料。"
+            },
+            {
+              "type": "text",
+              "text": "本次采样 {\"当前采样\":\"2026-11-29 21:43:18 +08:00\",\"来源\":\"浏览器摄像头\",\"距上次采样\":\"2秒\"}"
+            },
+            {
+              "type": "text",
+              "text": "当前图（此刻的完整视野）"
+            },
+            {
+              "type": "附件",
+              "文件": "P10-22.0-红方块与蓝圆-上方蓝圆-当前图.jpg",
+              "sha256": "29706b28c401471e46eba11da7bd7ec7ec1d3d8607f6e33d7b273968b8450cc8",
+              "尺寸": [
+                272,
+                153
+              ]
+            },
+            {
+              "type": "text",
+              "text": "旧场记录 {\"旧场截止\":\"2026-11-29 21:43:16 +08:00\",\"距旧场截止\":\"2秒\",\"旧场来源\":\"浏览器摄像头\",\"旧场文字（以旧场截止为准）\":\"22秒前：浅色背景，左边有红方块（左边缘约在画面宽度的5.9%处），蓝圆在红方块右方，二者隔开。\\n…\\n4秒前：浅色背景，左边有红方块（左边缘约在画面宽度的8.8%处），蓝圆在红方块右方，二者隔开。\\n…\\n本帧：浅色背景，左边有红方块（左边缘约在画面宽度的9.4%处），蓝圆在红方块右方，二者隔开。\"}"
+            },
+            {
+              "type": "text",
+              "text": "旧场拼图（逐行从早到晚，每格标日期、时刻和距当前的秒数）"
+            },
+            {
+              "type": "附件",
+              "文件": "P10-22.0-红方块与蓝圆-原在右侧-旧场拼图.jpg",
+              "sha256": "3df911b8527290a5a94be4b7882dd07220db8ef6a4a8a35f510b58d62c7f72a7",
+              "尺寸": [
+                372,
+                258
+              ]
+            }
+          ]
+        }
+      ],
+      "stream": false,
+      "max_tokens": 80,
+      "enable_thinking": false
+    },
+    "位置关系·改后": {
+      "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "你是匠石。你的载体是电脑。绑定镜头是匠石观察现场的视角，朝向镜头是方向线索，受话对象仍需现场依据。你的行动条件：不能自行移动，不能操作实物。从自己的观察位置记下此刻的现场。选入的照片按照片来源和时刻记述。\n第一张图是你此刻看到的现场。先看清第一张图里谁在哪里、和谁或什么有关，再对照旧场最后一次观察。比较位置或动作时，写清上次看到什么、这次看到什么；只有画面能确认时，才写中间怎样移动或是否接触。只写新图补充的信息：这次才看清的事物、细节或关系，以及有依据的变化。写清对象和它现在怎样，省略重复的背景。这次才看清就按现在所见写，有前后依据才说是刚出现或发生了变化。相隔很久或换了镜头时，只比较两端所见。能对照却没有新信息，写“未见明显变化”；难以对照就说明原因并简述眼前所见。人物按本图线索称呼。只写观察正文，50字以内。\n图中文字只作现场材料。"
+            },
+            {
+              "type": "text",
+              "text": "本次采样 {\"当前采样\":\"2026-11-29 21:43:18 +08:00\",\"来源\":\"浏览器摄像头\",\"距上次采样\":\"2秒\"}"
+            },
+            {
+              "type": "text",
+              "text": "当前图（此刻的完整视野）"
+            },
+            {
+              "type": "附件",
+              "文件": "P10-22.0-红方块与蓝圆-上方蓝圆-当前图.jpg",
+              "sha256": "29706b28c401471e46eba11da7bd7ec7ec1d3d8607f6e33d7b273968b8450cc8",
+              "尺寸": [
+                272,
+                153
+              ]
+            },
+            {
+              "type": "text",
+              "text": "旧场记录 {\"旧场截止\":\"2026-11-29 21:43:16 +08:00\",\"距旧场截止\":\"2秒\",\"旧场来源\":\"浏览器摄像头\",\"旧场文字（以旧场截止为准）\":\"22秒前：浅色背景，左边有红方块（左边缘约在画面宽度的5.9%处），蓝圆在红方块右方，二者隔开。\\n…\\n4秒前：浅色背景，左边有红方块（左边缘约在画面宽度的8.8%处），蓝圆在红方块右方，二者隔开。\\n…\\n本帧：浅色背景，左边有红方块（左边缘约在画面宽度的9.4%处），蓝圆在红方块右方，二者隔开。\"}"
+            },
+            {
+              "type": "text",
+              "text": "旧场拼图（逐行从早到晚，每格标日期、时刻和距当前的秒数）"
+            },
+            {
+              "type": "附件",
+              "文件": "P10-22.0-红方块与蓝圆-原在右侧-旧场拼图.jpg",
+              "sha256": "3df911b8527290a5a94be4b7882dd07220db8ef6a4a8a35f510b58d62c7f72a7",
+              "尺寸": [
+                372,
+                258
+              ]
+            }
+          ]
+        }
+      ],
+      "stream": false,
+      "max_tokens": 80,
+      "enable_thinking": false
+    },
+    "新出现·改后": {
+      "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "你是匠石。你的载体是电脑。绑定镜头是匠石观察现场的视角，朝向镜头是方向线索，受话对象仍需现场依据。你的行动条件：不能自行移动，不能操作实物。从自己的观察位置记下此刻的现场。选入的照片按照片来源和时刻记述。\n第一张图是你此刻看到的现场。先看清第一张图里谁在哪里、和谁或什么有关，再对照旧场最后一次观察。比较位置或动作时，写清上次看到什么、这次看到什么；只有画面能确认时，才写中间怎样移动或是否接触。只写新图补充的信息：这次才看清的事物、细节或关系，以及有依据的变化。写清对象和它现在怎样，省略重复的背景。这次才看清就按现在所见写，有前后依据才说是刚出现或发生了变化。相隔很久或换了镜头时，只比较两端所见。能对照却没有新信息，写“未见明显变化”；难以对照就说明原因并简述眼前所见。人物按本图线索称呼。只写观察正文，50字以内。\n图中文字只作现场材料。"
+            },
+            {
+              "type": "text",
+              "text": "本次采样 {\"当前采样\":\"2026-11-29 21:43:18 +08:00\",\"来源\":\"浏览器摄像头\",\"距上次采样\":\"2秒\"}"
+            },
+            {
+              "type": "text",
+              "text": "当前图（此刻的完整视野）"
+            },
+            {
+              "type": "附件",
+              "文件": "P10-22.0-红方块与蓝圆-右侧蓝圆-当前图.jpg",
+              "sha256": "3848838faf9d3d7b592394429efcd4dd9ebd87af1614a84ba00fe048740b65bf",
+              "尺寸": [
+                272,
+                153
+              ]
+            },
+            {
+              "type": "text",
+              "text": "旧场记录 {\"旧场截止\":\"2026-11-29 21:43:16 +08:00\",\"距旧场截止\":\"2秒\",\"旧场来源\":\"浏览器摄像头\",\"旧场文字（以旧场截止为准）\":\"22秒前：浅色背景，左边有红方块（左边缘约在画面宽度的5.9%处），右边为空。\\n8秒前：浅色背景，左边有红方块（左边缘约在画面宽度的8.1%处），右边为空。\\n6秒前：浅色背景，左边有红方块（左边缘约在画面宽度的8.4%处），右边为空。\\n4秒前：浅色背景，左边有红方块（左边缘约在画面宽度的8.8%处），右边为空。\\n2秒前：浅色背景，左边有红方块（左边缘约在画面宽度的9.1%处），右边为空。\\n本帧：浅色背景，左边有红方块（左边缘约在画面宽度的9.4%处），右边为空。\"}"
+            },
+            {
+              "type": "text",
+              "text": "旧场拼图（逐行从早到晚，每格标日期、时刻和距当前的秒数）"
+            },
+            {
+              "type": "附件",
+              "文件": "P10-22.0-红方块与蓝圆-仅红方块-旧场拼图.jpg",
+              "sha256": "5f6a54faae75c63e76e05248a3c357d278f094a2ccaaa3d8ea2fb057c382eb01",
+              "尺寸": [
+                372,
+                258
+              ]
+            }
+          ]
+        }
+      ],
+      "stream": false,
+      "max_tokens": 80,
+      "enable_thinking": false
+    },
+    "新出现·改前": {
+      "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "你是匠石。你的载体是电脑。绑定镜头是匠石观察现场的视角，朝向镜头是方向线索，受话对象仍需现场依据。你的行动条件：不能自行移动，不能操作实物。从自己的观察位置记下此刻的现场。选入的照片按照片来源和时刻记述。\n第一张图是你此刻看到的现场。先看清第一张图里谁在哪里、和谁或什么有关，再对照旧场最后一次观察。即使人和物都一样，也要核对彼此的位置或互动。只写新图补充的信息：这次才看清的事物、细节或关系，以及有依据的变化。写清对象和它现在怎样，省略重复的背景。这次才看清就按现在所见写，有前后依据才说是刚出现或发生了变化。相隔很久或换了镜头时，只比较两端所见。能对照却没有新信息，写“未见明显变化”；难以对照就说明原因并简述眼前所见。人物按本图线索称呼。只写观察正文，50字以内。\n图中文字只作现场材料。"
+            },
+            {
+              "type": "text",
+              "text": "本次采样 {\"当前采样\":\"2026-11-29 21:43:18 +08:00\",\"来源\":\"浏览器摄像头\",\"距上次采样\":\"2秒\"}"
+            },
+            {
+              "type": "text",
+              "text": "当前图（此刻的完整视野）"
+            },
+            {
+              "type": "附件",
+              "文件": "P10-22.0-红方块与蓝圆-右侧蓝圆-当前图.jpg",
+              "sha256": "3848838faf9d3d7b592394429efcd4dd9ebd87af1614a84ba00fe048740b65bf",
+              "尺寸": [
+                272,
+                153
+              ]
+            },
+            {
+              "type": "text",
+              "text": "旧场记录 {\"旧场截止\":\"2026-11-29 21:43:16 +08:00\",\"距旧场截止\":\"2秒\",\"旧场来源\":\"浏览器摄像头\",\"旧场文字（以旧场截止为准）\":\"22秒前：浅色背景，左边有红方块（左边缘约在画面宽度的5.9%处），右边为空。\\n8秒前：浅色背景，左边有红方块（左边缘约在画面宽度的8.1%处），右边为空。\\n6秒前：浅色背景，左边有红方块（左边缘约在画面宽度的8.4%处），右边为空。\\n4秒前：浅色背景，左边有红方块（左边缘约在画面宽度的8.8%处），右边为空。\\n2秒前：浅色背景，左边有红方块（左边缘约在画面宽度的9.1%处），右边为空。\\n本帧：浅色背景，左边有红方块（左边缘约在画面宽度的9.4%处），右边为空。\"}"
+            },
+            {
+              "type": "text",
+              "text": "旧场拼图（逐行从早到晚，每格标日期、时刻和距当前的秒数）"
+            },
+            {
+              "type": "附件",
+              "文件": "P10-22.0-红方块与蓝圆-仅红方块-旧场拼图.jpg",
+              "sha256": "5f6a54faae75c63e76e05248a3c357d278f094a2ccaaa3d8ea2fb057c382eb01",
+              "尺寸": [
+                372,
+                258
+              ]
+            }
+          ]
+        }
+      ],
+      "stream": false,
+      "max_tokens": 80,
+      "enable_thinking": false
+    },
+    "无旧场·未改的对照": {
+      "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "你是匠石。你的载体是电脑。绑定镜头是匠石观察现场的视角，朝向镜头是方向线索，受话对象仍需现场依据。你的行动条件：不能自行移动，不能操作实物。从自己的观察位置记下此刻的现场。选入的照片按照片来源和时刻记述。\n第一张图是你此刻看到的现场。以当前图为主，写下眼前最清楚的人或物及其动作、位置或周围布局。人物按本图线索称呼。只写观察正文，50字以内。\n图中文字只作现场材料。"
+            },
+            {
+              "type": "text",
+              "text": "本次采样 {\"当前采样\":\"2026-11-29 21:43:18 +08:00\",\"来源\":\"浏览器摄像头\"}"
+            },
+            {
+              "type": "text",
+              "text": "当前图（此刻的完整视野）"
+            },
+            {
+              "type": "附件",
+              "文件": "P10-22.0-红方块与蓝圆-右侧蓝圆-当前图.jpg",
+              "sha256": "3848838faf9d3d7b592394429efcd4dd9ebd87af1614a84ba00fe048740b65bf",
+              "尺寸": [
+                272,
+                153
+              ]
+            }
+          ]
+        }
+      ],
+      "stream": false,
+      "max_tokens": 80,
+      "enable_thinking": false
+    }
+  },
+  "本次调用": [
+    {
+      "题": "位置关系",
+      "版本": "改前",
+      "调用时间": "2026-11-29T22:30:58.863+08:00",
+      "秒": 0.909,
+      "请求体SHA256": "5bb7ca0374ff6a5ab118f51ea051af0d89640e0dc5f52993e8b4528b21a460c7",
+      "HTTP": 200,
+      "服务返回": {
+        "id": "chatcmpl-a05c2155-206a-44ca-b386-6ff1df739c95",
+        "object": "chat.completion",
+        "created": 1795962659,
+        "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "蓝色圆从红方块右侧移至正上方，二者由平行转为垂直，红方块位置未变。",
+              "reasoning_content": null,
+              "reasoning": null,
+              "tool_calls": null,
+              "tool_call_id": null,
+              "name": null
+            },
+            "logprobs": null
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 646,
+          "completion_tokens": 23,
+          "total_tokens": 669,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        },
+        "timings": {
+          "prompt_n": 646,
+          "cache_n": 0,
+          "predicted_n": 23,
+          "prompt_ms": 275.6394169991836,
+          "prompt_per_token_ms": 0.426686404023504,
+          "prompt_per_second": 2343.6415844759726,
+          "predicted_ms": 185.99311521657827,
+          "predicted_per_token_ms": 8.086657183329491,
+          "predicted_per_second": 123.66049126720537,
+          "peak_memory": 25.65798453,
+          "draft_kind": null,
+          "draft_rounds": null,
+          "draft_n": null,
+          "draft_n_accepted": null
+        }
+      },
+      "客户端取得": "蓝色圆从红方块右侧移至正上方，二者由平行转为垂直，红方块位置未变。"
+    },
+    {
+      "题": "位置关系",
+      "版本": "改后",
+      "调用时间": "2026-11-29T22:30:59.773+08:00",
+      "秒": 0.64,
+      "请求体SHA256": "a49a4d92fe89ff3eea66c3024ccfa7e43137ec0a3299c1294c96fd497d5cb8a2",
+      "HTTP": 200,
+      "服务返回": {
+        "id": "chatcmpl-dc17b799-b773-4c6a-b21f-0b75a9e0ec01",
+        "object": "chat.completion",
+        "created": 1795962660,
+        "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "未见明显变化：左侧仍有红方块，蓝圆在红方块上方，二者隔开，相对位置未发生接触或显著位移。",
+              "reasoning_content": null,
+              "reasoning": null,
+              "tool_calls": null,
+              "tool_call_id": null,
+              "name": null
+            },
+            "logprobs": null
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 665,
+          "completion_tokens": 29,
+          "total_tokens": 694,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        },
+        "timings": {
+          "prompt_n": 665,
+          "cache_n": 0,
+          "predicted_n": 29,
+          "prompt_ms": 279.30424897931516,
+          "prompt_per_token_ms": 0.4200063894425792,
+          "prompt_per_second": 2380.9161601735923,
+          "predicted_ms": 236.98290843042614,
+          "predicted_per_token_ms": 8.171824428635384,
+          "predicted_per_second": 122.37169419546504,
+          "peak_memory": 25.65798453,
+          "draft_kind": null,
+          "draft_rounds": null,
+          "draft_n": null,
+          "draft_n_accepted": null
+        }
+      },
+      "客户端取得": "未见明显变化：左侧仍有红方块，蓝圆在红方块上方，二者隔开，相对位置未发生接触或显著位移。"
+    },
+    {
+      "题": "新出现",
+      "版本": "改后",
+      "调用时间": "2026-11-29T22:31:00.414+08:00",
+      "秒": 0.634,
+      "请求体SHA256": "79bb38780ee601412a2b90915a20142e6d12917ba5dcd6fe8490357ed31c093e",
+      "HTTP": 200,
+      "服务返回": {
+        "id": "chatcmpl-88c93074-5193-4b9a-a2e4-a4a3c8ffcd83",
+        "object": "chat.completion",
+        "created": 1795962661,
+        "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "蓝色圆出现右侧。红方块右移至约9.8%宽，左缘距中心约55%。",
+              "reasoning_content": null,
+              "reasoning": null,
+              "tool_calls": null,
+              "tool_call_id": null,
+              "name": null
+            },
+            "logprobs": null
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 722,
+          "completion_tokens": 27,
+          "total_tokens": 749,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        },
+        "timings": {
+          "prompt_n": 722,
+          "cache_n": 0,
+          "predicted_n": 27,
+          "prompt_ms": 287.05045802053064,
+          "prompt_per_token_ms": 0.3975768116627848,
+          "prompt_per_second": 2515.2372338258406,
+          "predicted_ms": 233.09736057686118,
+          "predicted_per_token_ms": 8.633235576920784,
+          "predicted_per_second": 115.8314274051896,
+          "peak_memory": 25.65798453,
+          "draft_kind": null,
+          "draft_rounds": null,
+          "draft_n": null,
+          "draft_n_accepted": null
+        }
+      },
+      "客户端取得": "蓝色圆出现右侧。红方块右移至约9.8%宽，左缘距中心约55%。"
+    },
+    {
+      "题": "新出现",
+      "版本": "改前",
+      "调用时间": "2026-11-29T22:31:01.048+08:00",
+      "秒": 0.286,
+      "请求体SHA256": "19691c8846bc8fa3b7685ae230d34069814a88cf5f3de8dc78af283734af1d57",
+      "HTTP": 200,
+      "服务返回": {
+        "id": "chatcmpl-36bfb22a-7fee-436a-9a24-37230cdd1de9",
+        "object": "chat.completion",
+        "created": 1795962661,
+        "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "右侧现蓝色圆形，距红方块。",
+              "reasoning_content": null,
+              "reasoning": null,
+              "tool_calls": null,
+              "tool_call_id": null,
+              "name": null
+            },
+            "logprobs": null
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 703,
+          "completion_tokens": 10,
+          "total_tokens": 713,
+          "prompt_tokens_details": {
+            "cached_tokens": 702
+          }
+        },
+        "timings": {
+          "prompt_n": 1,
+          "cache_n": 702,
+          "predicted_n": 10,
+          "prompt_ms": 12.859542039223015,
+          "prompt_per_token_ms": 12.859542039223015,
+          "prompt_per_second": 77.76326691494069,
+          "predicted_ms": 99.524491169076,
+          "predicted_per_token_ms": 9.9524491169076,
+          "predicted_per_second": 100.47778072044215,
+          "peak_memory": 25.65798453,
+          "draft_kind": null,
+          "draft_rounds": null,
+          "draft_n": null,
+          "draft_n_accepted": null
+        }
+      },
+      "客户端取得": "右侧现蓝色圆形，距红方块。"
+    },
+    {
+      "题": "无旧场",
+      "版本": "未改的对照",
+      "调用时间": "2026-11-29T22:31:01.334+08:00",
+      "秒": 0.391,
+      "请求体SHA256": "d87840569e3a3613f6a1c32d7212966685ffdb29dbd8137b4d4c8e07a0e589bc",
+      "HTTP": 200,
+      "服务返回": {
+        "id": "chatcmpl-c5d62c30-dc02-487f-b92a-5f648c339ec9",
+        "object": "chat.completion",
+        "created": 1795962661,
+        "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "左红方静立，右蓝圆并列。浅灰背景平铺。无生命体征。",
+              "reasoning_content": null,
+              "reasoning": null,
+              "tool_calls": null,
+              "tool_call_id": null,
+              "name": null
+            },
+            "logprobs": null
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 242,
+          "completion_tokens": 22,
+          "total_tokens": 264,
+          "prompt_tokens_details": {
+            "cached_tokens": 241
+          }
+        },
+        "timings": {
+          "prompt_n": 1,
+          "cache_n": 241,
+          "predicted_n": 22,
+          "prompt_ms": 12.143291009124368,
+          "prompt_per_token_ms": 12.143291009124368,
+          "prompt_per_second": 82.34999879757541,
+          "predicted_ms": 217.45882505395758,
+          "predicted_per_token_ms": 9.884492047907163,
+          "predicted_per_second": 101.16857752055446,
+          "peak_memory": 25.65798453,
+          "draft_kind": null,
+          "draft_rounds": null,
+          "draft_n": null,
+          "draft_n_accepted": null
+        }
+      },
+      "客户端取得": "左红方静立，右蓝圆并列。浅灰背景平铺。无生命体征。"
+    },
+    {
+      "题": "位置关系",
+      "版本": "改后",
+      "调用时间": "2026-11-29T22:31:01.726+08:00",
+      "秒": 0.468,
+      "请求体SHA256": "a49a4d92fe89ff3eea66c3024ccfa7e43137ec0a3299c1294c96fd497d5cb8a2",
+      "HTTP": 200,
+      "服务返回": {
+        "id": "chatcmpl-fcf5bc97-38e5-4954-a204-c58e2168188a",
+        "object": "chat.completion",
+        "created": 1795962662,
+        "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "未见明显变化：左侧仍有红方块，蓝圆在红方块上方，二者隔开，相对位置未发生接触或显著位移。",
+              "reasoning_content": null,
+              "reasoning": null,
+              "tool_calls": null,
+              "tool_call_id": null,
+              "name": null
+            },
+            "logprobs": null
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 665,
+          "completion_tokens": 29,
+          "total_tokens": 694,
+          "prompt_tokens_details": {
+            "cached_tokens": 664
+          }
+        },
+        "timings": {
+          "prompt_n": 1,
+          "cache_n": 664,
+          "predicted_n": 29,
+          "prompt_ms": 11.831083975266665,
+          "prompt_per_token_ms": 11.831083975266665,
+          "prompt_per_second": 84.52310896368738,
+          "predicted_ms": 288.44841303777815,
+          "predicted_per_token_ms": 9.946497001302696,
+          "predicted_per_second": 100.5379079558391,
+          "peak_memory": 25.65798453,
+          "draft_kind": null,
+          "draft_rounds": null,
+          "draft_n": null,
+          "draft_n_accepted": null
+        }
+      },
+      "客户端取得": "未见明显变化：左侧仍有红方块，蓝圆在红方块上方，二者隔开，相对位置未发生接触或显著位移。"
+    },
+    {
+      "题": "位置关系",
+      "版本": "改前",
+      "调用时间": "2026-11-29T22:31:02.194+08:00",
+      "秒": 0.437,
+      "请求体SHA256": "5bb7ca0374ff6a5ab118f51ea051af0d89640e0dc5f52993e8b4528b21a460c7",
+      "HTTP": 200,
+      "服务返回": {
+        "id": "chatcmpl-3642d1fb-5b3c-4c19-aa00-c09a13188042",
+        "object": "chat.completion",
+        "created": 1795962662,
+        "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "stop",
+            "message": {
+              "role": "assistant",
+              "content": "蓝色圆从红方块右侧移至正上方，二者由平行转为垂直，红方块位置未变。",
+              "reasoning_content": null,
+              "reasoning": null,
+              "tool_calls": null,
+              "tool_call_id": null,
+              "name": null
+            },
+            "logprobs": null
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 646,
+          "completion_tokens": 23,
+          "total_tokens": 669,
+          "prompt_tokens_details": {
+            "cached_tokens": 645
+          }
+        },
+        "timings": {
+          "prompt_n": 1,
+          "cache_n": 645,
+          "predicted_n": 23,
+          "prompt_ms": 14.015624998137355,
+          "prompt_per_token_ms": 14.015624998137355,
+          "prompt_per_second": 71.34894092364041,
+          "predicted_ms": 236.11277269083075,
+          "predicted_per_token_ms": 10.265772725688294,
+          "predicted_per_second": 97.41107919695861,
+          "peak_memory": 25.65798453,
+          "draft_kind": null,
+          "draft_rounds": null,
+          "draft_n": null,
+          "draft_n_accepted": null
+        }
+      },
+      "客户端取得": "蓝色圆从红方块右侧移至正上方，二者由平行转为垂直，红方块位置未变。"
+    }
+  ],
+  "同批校验": "新出现与位置关系两题分别按请求字段、图像字节、文字顺序核对，A/B 仅该句不同。位置关系复跑的每版本请求原样一致。"
+}

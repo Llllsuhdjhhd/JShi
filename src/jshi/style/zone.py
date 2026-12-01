@@ -9,8 +9,7 @@
   后接的块与先前的块就分不出先后，模型会拿隔日的旧结论当刚发生的事。渲染时按
   「相对现在」显示（`B3[3小时前] 我说：…`），精确时间仍存在这里。
 
-约定：程序不自动从头部裁剪，预算由模型通过 edit 满足；若模型给不出符合预算的场景，
-此处仍接受（预算为模型侧约束，不在此处硬裁）。
+模型决定如何编辑；调用方指定正文预算时，在写盘前校验整份结果。
 
 例外：`mod` 若把原块的具体事实（标题、数字、名字、引文、链接）大多压掉，或声称已删的
 内容仍在（「都取到了」「链接还在」），按 `del` 处理。片场高于回忆，空话留在片场里，
@@ -35,6 +34,24 @@ _LEADING_BLOCK_TIME = re.compile(r"^\[[^\]]{1,24}\]\s*")
 _LEADING_BLOCK_REF = re.compile(r"^(?:B\d+)?(?:\[[^\]]{1,24}\])?\s*")
 
 logger = logging.getLogger(__name__)
+
+class InvalidZoneEdit(ValueError):
+    """The proposed edits cannot be applied to this frozen scene."""
+
+
+class ZoneBudgetExceeded(InvalidZoneEdit):
+    def __init__(self, actual: int, limit: int):
+        self.actual = actual
+        self.limit = limit
+        super().__init__(f'计算后的片场正文共{actual}字，上限{limit}字，还需减少{actual-limit}字。')
+
+
+def check_zone_budget(value, blocks, limit):
+    if limit is not None:
+        size = len(value) + sum(len(block.text) for block in blocks)
+        if size > limit:
+            raise ZoneBudgetExceeded(size, limit)
+
 
 _FACT_PATTERNS = (
     re.compile(r"https?://\S+"),
@@ -260,11 +277,12 @@ class ZoneStore:
         *,
         value_cap: int = 0,
         replace: bool = False,
+        max_chars: int | None = None,
     ) -> tuple[str, ...]:
         """一次性写场景：设价值叙述（按 value_cap 裁）+ 场景块。
 
         已有片场默认不覆盖（``replace=False``），避免续写轮误把现场整份抹掉。
-        场景块不在此处按预算硬裁（预算由模型侧通过 edit 满足）。
+        超出给定预算则拒绝本次初始化。
         """
         if not replace and not self.empty(subject_id):
             return self.get(subject_id)
@@ -277,18 +295,20 @@ class ZoneStore:
             for block in (coerce_block(item) for item in scene)
             if block.text
         )
+        check_zone_budget(narration, blocks, max_chars)
         self._zones[subject_id] = (narration, blocks)
         self._flush()
         return tuple(block.text for block in blocks)
 
-    def render(self, subject_id: str, *, now: datetime | None = None, max_tier: int = 3, show_tiers: bool = False) -> str:
+    def render(self, subject_id: str, *, now: datetime | None = None, max_tier: int = 3, show_tiers: bool = False, show_chars: bool = False) -> str:
         """渲染片场：``B{n}[时间] 正文``。时间缺失的块不显示方括号。"""
         value, blocks = self._state(subject_id)
         rows: list[str] = []
         n = 0
         if value:
             n += 1
-            rows.append(f"B{n}  {value}")
+            size = f"[{len(value)}字]" if show_chars else ""
+            rows.append(f"B{n}{size}  {value}")
         for block in blocks:
             n += 1
             if block.tier > (valid_tier(max_tier) or 3):
@@ -296,7 +316,8 @@ class ZoneStore:
             label = block.label(now=now)
             stamp = f"[{label}]" if label else ""
             tier = f"[档位{block.tier}]" if show_tiers else ""
-            rows.append(f"B{n}{stamp}{tier}  {block.text}")
+            size = f"[{len(block.text)}字]" if show_chars else ""
+            rows.append(f"B{n}{stamp}{tier}{size}  {block.text}")
         return "\n".join(rows)
 
     def apply_edit(
@@ -308,6 +329,7 @@ class ZoneStore:
         append_blocks: Sequence[str] = (),
         append_blocks_with_time: Sequence[ZoneBlock] = (),
         covered_event_ids: tuple[str, ...] | None = None,
+        max_chars: int | None = None,
     ) -> tuple[str, ...]:
         """按原始编号一次性应用模型给出的增/删/改，再追加程序块；不自动删开头。
 
@@ -332,6 +354,24 @@ class ZoneStore:
             op = str(edit.get("op") or "").strip()
             tier = valid_tier(edit.get("tier"))
             ref = str(edit.get("id") or "").strip()
+            if op == "del" and ("," in ref or "-" in ref):
+                # A grouped deletion is atomic. Never act on a partially understood range.
+                for span in ref.split(","):
+                    match = re.fullmatch(r"([AB])([1-9]\d*)(?:-([AB])([1-9]\d*))?", span.strip())
+                    if not match:
+                        raise InvalidZoneEdit(f"无法解析整块删除编号：{ref}。")
+                    kind, start, end_kind, end = match.groups()
+                    first, last = int(start), int(end or start)
+                    count = (offset + len(current) if kind == "B" else
+                             len(append_blocks_with_time) + len(append_blocks) + bool(append_text.strip()))
+                    minimum = offset + 1 if kind == "B" else 1
+                    if end_kind not in (None, kind) or not minimum <= first <= last <= count:
+                        raise InvalidZoneEdit(f"整块删除编号{span}无效。本批可编辑{kind}编号为{minimum}至{count}。")
+                    if kind == "B":
+                        del_indices.update(range(first - offset - 1, last - offset))
+                    else:
+                        append_deleted.update(range(first - 1, last))
+                continue
             if ref.startswith("A"):
                 if op == "del" and ref[1:].isdigit():
                     append_deleted.add(int(ref[1:]) - 1)
@@ -383,6 +423,7 @@ class ZoneStore:
             cleaned = str(text or "").strip()
             if cleaned and i not in append_deleted:
                 result.append(ZoneBlock(text=cleaned, at=stamp, tier=append_tiers.get(i, 1)))
+        check_zone_budget(self.value_narration(subject_id), result, max_chars)
         return self.save(subject_id, result, keep_time=False, covered_event_ids=covered_event_ids)
 
     def _flush(self) -> None:

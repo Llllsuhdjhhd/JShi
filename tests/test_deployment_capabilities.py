@@ -17,11 +17,21 @@ def request(purpose):
 def test_live_request_includes_current_deployment_boundary_once(purpose):
     text = build_system(request(purpose))
     assert text.count('【当前部署的身份与能力】') == 1 and '绑定镜头' in text
+    assert '人面向这个镜头，就是面向匠石' in text and '就是在看匠石' in text
+    assert '判断这句话说给谁，还要结合当时的交往' in text
+    assert '嘴部动作与本句语音同步' in text and '也可以直接接话' in text
     assert '主认知串行' not in text
 
 
 def test_unrelated_request_has_no_injected_robot_identity():
     assert '【当前部署的身份与能力】' not in build_system(request('transcription'))
+
+
+def test_still_image_prompt_describes_only_its_evidence():
+    from jshi.capabilities import scene_perspective
+    prompt = scene_perspective()
+    assert '面向匠石' in prompt and '本次看图没有语音对齐证据' in prompt
+    assert '声纹' not in prompt
 
 
 def test_screen_actions_only_reach_current_visible_web_main_cognition():
@@ -39,6 +49,9 @@ def test_grounded_media_and_on_frame_recognition(tmp_path):
     assert '零张脸' in face_observation(observation)
     assert '失败' in face_observation({**observation, 'analysis':[{**row, 'status':'failed'}]})
     assert '没有可核对' in face_observation({**observation, 'analysis':[{**row, 'frame':'previous'}]})
+    for reason, expected in [('disabled', '配置关闭'), ('missing_models', '缺少识脸模型')]:
+        observation_row = {**row, 'status': 'not_run', 'result': {'reason': reason, 'faces': []}}
+        assert expected in face_observation({**observation, 'analysis': [observation_row]})
     text = bind(request('subject_activity'), facts=('语音转写文字',), observation=observation)
     refs = replace(text, input_parts=({'kind':'image', 'reference':'f'},))
     assert '请求未附画面像素' in describe(refs)
@@ -180,3 +193,49 @@ def test_input_route_specs_follow_session_and_freeze_with_request(tmp_path):
     assert '配对手机' not in describe(first)
     captures.release(phone)
     assert web_capabilities(process)['input']['source'] is None
+
+
+def test_current_face_evidence_distinguishes_tracks_and_measured_faces():
+    from jshi.vision.field import _frame_people
+    from jshi.vision.contact_sheet import frame_context, frame_person
+
+    observation = {'frame': 'frame', 'captured': 11, 'seq': 5}
+    measured = {'face': 'F1', 'object_id': '', 'box': [.05, .1, .25, .3]}
+    tracked = {'face': 'F2', 'object_id': '', 'box': [.75, .1, .95, .3], 'basis': '人体轨迹延续'}
+    registered = {'face': 'F3', 'object_id': 'owner', 'box': [.45, .1, .55, .3], 'basis': '人体轨迹延续',
+                  'association_basis': '人工关联', 'association_reason': '现场指认'}
+    row = {'frame': 'frame', 'observed_at': 11, 'module': 'face', 'status': 'completed',
+           'result': {'faces': [measured, tracked, registered]}}
+    people = _frame_people([row], observation, {'owner': '阿岚'}.get, {})
+    summary = face_observation({**observation, 'analysis': [row]})
+    packet = frame_context({**observation, 'people': people})['人物']
+    assert 'F1（本帧直接比对所得面孔代号，姓名未关联）' in summary
+    assert 'F2（沿用人体轨迹上的面孔记录，姓名未关联，本帧未重新比对）' in summary
+    assert 'F3（沿用人体轨迹上的面孔记录，已有对应的人物候选，本帧未重新比对）' in summary
+    assert packet[0]['face_ref'] == 'F1' and '直接比对' in packet[0]['basis'] and '左侧' in packet[0]['basis']
+    assert 'label' not in packet[0] and 'label' not in packet[1]
+    assert packet[1]['face_ref'] == 'F2' and '未重新比对' in packet[1]['basis'] and '右侧' in packet[1]['basis']
+    assert packet[2]['label'] == '阿岚' and '人工关联' in packet[2]['basis'] and '现场指认' in packet[2]['basis']
+    assert frame_person(people[1], brief=True) == {'面孔代号': 'F2', '依据': packet[1]['basis']}
+    assert frame_person(people[2], brief=True) == {'面孔代号': 'F3', '称呼': '阿岚', '依据': packet[2]['basis']}
+    assert frame_person({**people[2], 'label': 'F3'})['label'] == 'F3'  # A deliberately registered name.
+
+
+def test_face_review_updates_only_its_sample_and_ambiguous_refs_stay_local():
+    from jshi.vision.field import _frame_people
+
+    frame = {'frame': 'sample', 'captured': 8, 'seq': 7}
+    left, right = [.02, .1, .27, .5], [.71, .1, .99, .5]
+    detector = {'module': 'face', 'status': 'completed', 'frame': 'sample', 'observed_at': 8,
+                'result': {'faces': [{'face': 'F1', 'object_id': 'candidate', 'box': left},
+                                     {'face': 'F1', 'object_id': 'candidate', 'box': right}]}}
+    review = {**detector, 'module': 'face_review', 'result': {'faces': [
+        {'face': 'F2', 'object_id': 'reviewed', 'box': left, 'basis': '本机双图复核'}]}}
+    names = {'candidate': '阿岚', 'reviewed': '小周'}
+    before = [detector, {**review, 'observed_at': 6}]
+    assert [p['label'] for p in _frame_people(before, frame, names.get, {})] == ['图7面1', '图7面2']
+    assert 'F1' not in face_observation({**frame, 'analysis': before})
+    after = [review, detector]
+    people = _frame_people(after, frame, names.get, {})
+    assert [(p['label'], p['face_ref']) for p in people] == [('小周', 'F2'), ('阿岚', 'F1')]
+    assert 'F2（本机双图复核）' in face_observation({**frame, 'analysis': after})

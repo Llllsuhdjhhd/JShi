@@ -361,7 +361,7 @@ def test_environment_model_returns_validated_change_grade(store):
     def transport(payload):
         payloads.append(payload)
         return {'choices':[{'message':{'content':json.dumps({'description':'有人走到门旁',
-            'change_degree':'medium', 'change_reason':'主要位置改变'})}, 'finish_reason':'stop'}]}
+            'scene_relation':'same', 'change_degree':'medium', 'change_reason':'桌和门的布局相同，人的位置改变。'})}, 'finish_reason':'stop'}]}
     model = VisionModel(store.config, transport)
     result = model.observe(image(), previous='人在桌旁')
     assert result['change_degree'] == 'medium'
@@ -459,6 +459,89 @@ def test_visual_web_input_security_and_asynchronous_delivery(store, tmp_path, de
     asyncio.run(run())
 
 
+def test_camera_card_reads_the_full_field_at_its_sample_without_writing(store, desktop_capture, monkeypatch):
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from types import SimpleNamespace
+    from jshi.vision.web import install_vision
+
+    session = desktop_capture.active
+    stamp = time() - 10
+    def add(color, offset):
+        return store.add_frame('stone', image(color), stamp+offset, 'browser', capture_id=session.capture_id)
+    store.publish('stone', add('red', 0), '长桌上放着一本书。', model='test')
+    store.publish('stone', add('blue', 3), '书翻开到第二页。', model='test')
+    pending = add('green', 6)
+    field = store.recent_field('stone', anchor_frame=pending)
+    assert '长桌上放着一本书' in field['description'] and '书翻开到第二页' in field['description']
+    with store.db() as db:
+        before = db.execute('select count(*) from snapshots').fetchone()[0]
+
+    service = VisionService(store, store.config, Model(), Detector())
+    async def run():
+        app = web.Application()
+        install_vision(app, SimpleNamespace(vision=service), 'stone', None, captures=desktop_capture)
+        async with TestClient(TestServer(app)) as client:
+            url = '/api/vision?include_field=1'
+            for _ in range(2):
+                result = await (await client.get(url)).json()
+                assert result['environment']['frame'] == pending
+                assert result['environment_field'] == {
+                    'description':field['description'], 'formed_at':stamp+3, 'as_of':stamp+6}
+            with store.db() as db:
+                assert db.execute('select count(*) from snapshots').fetchone()[0] == before
+            default = await (await client.get('/api/vision')).json()
+            assert 'environment_field' not in default
+            assert store.snapshot(default['environment']['id'], 'stone')['frame'] == pending
+            monkeypatch.setattr('jshi.vision.web.time', lambda:stamp+120)
+            assert (await (await client.get(url)).json())['environment_field'] is None
+    asyncio.run(run())
+
+
+def test_camera_card_excludes_other_captures_devices_and_uploaded_photos(store, desktop_capture):
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from types import SimpleNamespace
+    from jshi.app.capture import CaptureSource
+    from jshi.vision.web import install_vision
+
+    capture = desktop_capture.active
+    stamp = time() - 10
+    def add(source, offset, capture_id):
+        return store.add_frame('stone', image(), stamp+offset, source, capture_id=capture_id)
+    store.publish('stone', add('browser', 0, capture.capture_id), '上一次的桌面观察。', model='test')
+    service = VisionService(store, store.config, Model(), Detector())
+    async def run():
+        app = web.Application()
+        install_vision(app, SimpleNamespace(vision=service), 'stone', None, captures=desktop_capture)
+        async with TestClient(TestServer(app)) as client:
+            async def field():
+                return (await (await client.get('/api/vision?include_field=1')).json())['environment_field']
+            desktop_capture.release(capture)
+            assert await field() is None
+            next_session = desktop_capture.acquire(DESKTOP, 'next-capture')
+            next_session.accepting = True
+            # The host changed capture before the sampler switched its live view.
+            assert await field() is None
+            desktop_capture.release(next_session)
+            phone = desktop_capture.acquire(CaptureSource('phone','local-test-phone'), 'phone-run')
+            phone.accepting = True
+            store.set_capture('stone', phone.capture_id)
+            assert await field() is None
+            for index, source in enumerate(('photo', 'browser', 'phone-another-user')):
+                store.publish('stone', add(source, index+1, phone.capture_id), '其他来源。', model='test')
+                assert await field() is None
+            pending = add('phone-local-test-phone-user', 4, phone.capture_id)
+            assert await field() == {'description':'', 'formed_at':None, 'as_of':stamp+4}
+            store.publish('stone', pending, '手机正面观察。', model='test')
+            assert '手机正面观察' in (await field())['description']
+            rear = add('phone-local-test-phone-environment', 5, phone.capture_id)
+            store.publish('stone', rear, '手机背面观察。', model='test')
+            description = (await field())['description']
+            assert '手机背面观察' in description and '手机正面观察' not in description
+    asyncio.run(run())
+
+
 def test_visual_database_wait_does_not_block_http_loop(store, monkeypatch):
     from aiohttp import web
     from aiohttp.test_utils import TestClient, TestServer
@@ -466,7 +549,7 @@ def test_visual_database_wait_does_not_block_http_loop(store, monkeypatch):
     from types import SimpleNamespace
     from jshi.vision.web import install_vision
     entered, release = Event(), Event()
-    def delayed(subject):
+    def delayed(subject, *, read_only=False):
         entered.set()
         assert release.wait(3)
         return None
@@ -714,6 +797,49 @@ def test_blank_visual_key_falls_back_to_provider_key(monkeypatch):
     assert VisionConfig.from_env().api_key == 'test-only-key'
 
 
+def test_visual_loopback_proxy_preserves_provider_auth_and_json_format(monkeypatch):
+    from jshi.vision.config import MLX_MODEL
+    from jshi.vision.model import observation_format
+
+    endpoint = 'http://localhost:18770/v1'
+    proxy = 'http://127.0.0.1:3210/v1'
+    monkeypatch.setenv('JSHI_MLX_MODEL', 'local/another-vlm')
+    monkeypatch.setenv('JSHI_MLX_ENDPOINT', endpoint)
+    monkeypatch.setenv('JSHI_VISION_API_KEY', 'test-proxy-key')
+    monkeypatch.setenv('JSHI_API_DEEPSEEK_ENDPOINT', proxy)
+    monkeypatch.delenv('JSHI_VISION_ENDPOINT', raising=False)
+    monkeypatch.setenv('JSHI_VISION_MODEL', 'cloud-proxied-model')
+    requests = []
+    def capture(request, timeout):
+        requests.append(request)
+        return BytesIO(b'{}')
+    monkeypatch.setattr('jshi.vision.model.urlopen', capture)
+    def send(config):
+        model = VisionModel(config)
+        model.transport({'model': config.model, 'messages': [], 'response_format': {'type': 'json_object'}})
+        return requests[-1], json.loads(requests[-1].data)['response_format']
+
+    config = VisionConfig.from_env()
+    assert (config.model, config.endpoint, config.local_mlx) == ('cloud-proxied-model', proxy, False)
+    assert VisionModel(config).local_vision_route() is None
+    request, fmt = send(config)
+    assert request.full_url == proxy + '/chat/completions'
+    assert request.get_header('Authorization') == 'Bearer test-proxy-key' and fmt == {'type':'json_object'}
+
+    for name in (MLX_MODEL, 'local/another-vlm'):
+        monkeypatch.setenv('JSHI_VISION_MODEL', name)
+        config = VisionConfig.from_env()
+        assert (config.model, config.endpoint, config.local_mlx) == (name, endpoint, True)
+        request, fmt = send(config)
+        assert not request.has_header('Authorization') and fmt == observation_format()
+
+    monkeypatch.delenv('JSHI_VISION_MODEL')
+    monkeypatch.setenv('JSHI_VISION_ENDPOINT', 'https://cloud.example.test/v1')
+    assert VisionConfig.from_env().model == 'deepseek-flash'
+    monkeypatch.setenv('JSHI_VISION_ENDPOINT', endpoint)
+    assert VisionConfig.from_env().model == 'local/another-vlm'
+
+
 def test_pack_freezes_latest_completed_photo_and_matching_description(store):
     from jshi.core.inputpack import pack_input, packet
     from jshi.core.envelope import InputEnvelope, InputPart, SpeakerEvidence
@@ -930,14 +1056,14 @@ def test_change_comparison_keeps_previous_separate_from_description(store):
     def transport(payload):
         seen.append(payload)
         return {'choices':[{'message':{'content':json.dumps({
-            'description':'桌旁无人', 'change_degree':'medium', 'change_reason':'人离开桌旁'})}}]}
+            'description':'桌旁无人', 'scene_relation':'same', 'change_degree':'medium', 'change_reason':'前后都可见同一张桌子，桌旁的人已不在。'})}}]}
     model = VisionModel(store.config, transport)
     result = model.observe(image(), previous='有人在桌旁', scene='刚才在讨论门口')
     assert result['description'] == '桌旁无人'
     assert len(seen) == 1
     text = seen[0]['messages'][0]['content'][0]['text']
     assert '有人在桌旁' in text
-    assert '用于change_degree、change_reason和scene_account，不得写入description' in text
+    assert '用于scene_relation、change_degree、change_reason和scene_account，不得写入description' in text
     assert '刚才在讨论门口' not in text
     assert result['change_degree'] == 'medium'
     assert '区分镜头移动、取景和遮挡变化与现场状态变化' in text
@@ -956,7 +1082,7 @@ def test_single_image_never_claims_change_even_if_model_does(store, previous):
     assert '只描述当前图片，不判断前后变化' in text
     assert '比较历史图或此前环境描述' not in text
     assert '变化比较材料' not in text
-    assert result == {'description':'桌旁有人', 'change_degree':'unknown',
+    assert result == {'description':'桌旁有人', 'scene_relation':'uncertain', 'change_degree':'unknown',
                       'change_reason':'未提供历史比较材料，仅完成当前观察。'}
 
 

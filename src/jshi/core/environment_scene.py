@@ -4,6 +4,7 @@ from dataclasses import replace
 from time import time
 
 from jshi.vision.contact_sheet import sample_time
+from jshi.vision.jev_field import BRIEF_HEADINGS
 
 from .envelope import SceneUtterance
 
@@ -181,9 +182,33 @@ def main_scene(calls, current):
 
 
 def subject_scene(scene):
-    """The independent voice reviewer advises the gate. Main receives applied attributions."""
+    """Present frozen observations as text. Attached images travel in separate input parts."""
     result = dict(scene)
+    if '视觉场与新图' in result:
+        visual = dict(result.pop('视觉场与新图') or {})
+        if older := _earlier_quick_look(visual):
+            visual[older] = {'采样时所见': visual[older], '此后的画面': '本条没有后续观察，无法判断是否变化或变成什么样。'}
+        result['视觉观察文字'] = visual
     for section in (HISTORY, ADDITIONS):
         if section in result:
             result[section] = [{k: v for k, v in row.items() if k != '复核建议'} for row in result[section]]
     return result
+
+
+def _earlier_quick_look(field):
+    if field.get('较早采样的快看结果'):
+        return '较早采样的快看结果'
+    if field.get('快看结果') and (field.get('背景依据') or {}).get('范围') == '截至较早采样':
+        return '快看结果'
+    return ''
+
+
+def subject_quick_look_scope(field):
+    """Report the quick look's own coverage, independently of other cues or attachments."""
+    scope = (field.get('背景依据') or {}).get('范围')
+    unlabelled = field.get('快看结果')
+    if _earlier_quick_look(field):
+        return '冻结环境场含较早采样的快看文字'
+    if any(field.get(key) for key in BRIEF_HEADINGS.values()) or (unlabelled and scope == '包含本次最新采样'):
+        return '冻结环境场的快看涵盖本次最新采样'
+    return ''

@@ -1,5 +1,6 @@
 from dataclasses import replace
 from time import time
+import pytest
 
 from jshi.vision import VisionConfig, VisionService, VisionStore
 from jshi.vision.model import VisionModel
@@ -183,8 +184,9 @@ def test_local_observation_uses_newest_prior_pixels_and_only_completed_text(tmp_
     requests = []
     def transport(payload):
         requests.append(payload)
-        return {'choices':[{'message':{'content':json.dumps({'description':'手掌转动', 'change_degree':'low',
-            'change_reason':'手的位置改变', 'contact':'朝镜头挥手'})}}]}
+        return {'choices':[{'message':{'content':json.dumps({'description':'手掌转动', 'scene_relation':'same', 'change_degree':'low',
+            'change_reason':'手的位置改变', 'contact':'右侧的人朝镜头挥动手掌。', 'contact_cue':'朝镜头挥手',
+            'next_check':'', 'possible_next':'旧测试供应端的推测'})}}]}
     model = VisionModel(config, transport)
     service = VisionService(store, config, model)
     try:
@@ -201,11 +203,19 @@ def test_local_observation_uses_newest_prior_pixels_and_only_completed_text(tmp_
         from jshi.vision.contact_sheet import sample_time
         title, legend = parts[-4]['text'].split('\n', 1)
         assert title == '对照图A：本次变化判断的起点。'
-        assert json.loads(legend) == {'采样时间': sample_time(at+1), '来源':'手机镜头', '本帧背景':'尚无本帧独立描述'}
+        assert json.loads(legend) == {'采样时间': sample_time(at+1), '来源':'手机镜头', '本帧背景':'尚无本帧独立描述',
+                                      '距当前图秒数':1}
         assert parts[-2]['text'] == '当前图B：只描述这张图；对照A判断本次变化。'
         assert sample_time(at+2) in parts[0]['text']
+        assert '旧场拼图是已记录的现场' in parts[0]['text'] and '尚未写进旧场的采样' in parts[0]['text']
         assert '人抬起手臂' in parts[0]['text'] and '历史图在当前图前1秒' in parts[0]['text']
         assert scene['field']['previous_frame'] == prior
+        assert scene['field']['contact'] == '右侧的人朝镜头挥动手掌。'
+        assert scene['field']['initiative'] == '朝镜头挥手'
+        assert 'possible_next' not in scene['field']
+        schema = requests[0]['response_format']['json_schema']['schema']['properties']
+        assert 'enum' not in schema['contact'] and '' in schema['contact_cue']['enum']
+        assert 'possible_next' not in schema and 'next_check' in schema
     finally:
         service.close()
 
@@ -271,15 +281,17 @@ def test_model_selects_field_evidence_across_time_and_cleanup(tmp_path):
     store.publish('stone',wide,'门在桌子后面，两个人站在两边。',model='test')
     detail = sample(169,'blue')
     store.publish('stone',detail,'桌上的杯子。',model='test')
-    selected, degree = [1], 'high'
+    selected, relation, degree = [1], 'new', 'unknown'
     def transport(payload):
         return {'choices':[{'message':{'content':json.dumps({'description':'桌上杯口的近景。',
-            'change_degree':degree,'change_reason':'两图关系待核对','keep_scene_views':selected})}}]}
+            'scene_relation':relation,'change_degree':degree,'change_reason':'两图关系待核对',
+            'keep_scene_views':selected})}}]}
     service = VisionService(store,config,VisionModel(config,transport))
     try:
         latest = sample(180,'yellow')
         snap = service._observe_and_publish('stone',latest,[],('stone','cam'),'scene_change')
         assert snap['change_degree']=='unknown' and '矛盾' in snap['change_reason']
+        assert snap['field']['scene_relation'] == 'uncertain'
         store.cleanup()
         store = VisionStore(store.root,config)
         service.store = store
@@ -293,7 +305,7 @@ def test_model_selects_field_evidence_across_time_and_cleanup(tmp_path):
         assert snap['change_degree']=='unknown' and '无法核对' in snap['change_reason']
         assert wide in [r['frame'] for r in store.recent_field('stone')['frames']]
         # The same old frame is discarded by this later completed decision only.
-        selected, degree = [], 'none'
+        selected, relation, degree = [], 'same', 'none'
         current = sample(182,'green')
         service._observe_and_publish('stone',current,[],('stone','cam'),'periodic_refresh')
         assert wide not in [r['frame'] for r in store.recent_field('stone')['frames']]
@@ -301,6 +313,79 @@ def test_model_selects_field_evidence_across_time_and_cleanup(tmp_path):
         store.cleanup()
         with pytest.raises(KeyError):
             store.image(wide,'stone')
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize('local', [True, False], ids=['local-pixels', 'cloud-history'])
+def test_uncertain_scene_rechecks_established_field_across_cleanup(tmp_path, local):
+    import json
+    from base64 import b64decode
+
+    config = VisionConfig(retention_seconds=1, field_image_limit=1)
+    if not local:
+        config = replace(config, model='cloud-test', endpoint='https://example.invalid/v1')
+    store = VisionStore(tmp_path/'vision', config)
+    store.set_capture('stone', 'capture')
+    at = time() - 600
+    def sample(offset, color):
+        return store.add_frame('stone', image(color), at+offset, 'cam', capture_id='capture')
+
+    baseline = sample(0, 'red')
+    baseline_pixels = store.image(baseline, 'stone')
+    store.publish('stone', baseline, '旧场全景，有一排红色座椅。', model='test')
+    requests = []
+    relation = 'uncertain'
+    def transport(payload):
+        requests.append(payload['messages'][0]['content'])
+        response = {'description':'雾中只看得到一条线。', 'scene_relation':relation,
+                    'change_degree':'unknown', 'change_reason':'前后环境暂时无法辨清。',
+                    'scene_account':'未经证实的连续经过。'}
+        if relation == 'new':
+            response.update(description='公交车停在街边。', change_reason='旧场是看台，当前可见街道和公交。')
+        return {'choices':[{'message':{'content':json.dumps(response, ensure_ascii=False)}}]}
+
+    service = VisionService(store, config, VisionModel(config, transport))
+    try:
+        obscured = sample(1, 'blue')
+        result = service._observe_and_publish('stone', obscured, [], ('stone','cam'), 'scene_change')
+        assert result['field']['comparison_anchor'] == baseline
+        assert result['description'] == '雾中只看得到一条线。'
+        assert 'scene_account' not in result['field']
+        scene = store.recent_field('stone')
+        assert scene['scene_start_seq'] == 0 and '与原场关系待核对' in scene['description']
+        from jshi.vision.contact_sheet import frame_context
+        assert frame_context(scene['frames'][-1])['与原场的关系'] == '待核对'
+        store.cleanup()
+        assert store.image(baseline, 'stone') == baseline_pixels
+        # Reload the store and add a newer, uninterpreted sample before the normal observations.
+        store = VisionStore(store.root, config)
+        service.store = store
+        sample(2, 'green')
+        unresolved = sample(3, 'yellow')
+        result = service._observe_and_publish('stone', unresolved, [], ('stone','cam'), 'periodic_refresh')
+        assert result['field']['comparison_anchor'] == baseline
+        assert result['field']['previous_frame'] == baseline
+        store.cleanup()
+        relation = 'new'
+        street = sample(4, 'white')
+        result = service._observe_and_publish('stone', street, [], ('stone','cam'), 'periodic_refresh')
+        assert result['field']['scene_relation'] == 'new' and result['field']['change_degree'] == 'unknown'
+        assert result['change_degree'] == 'high' and 'comparison_anchor' not in result['field']
+        latest_history = store.field_history('stone', limit=1)[0]
+        assert latest_history['change_degree'] == 'high' and latest_history['within_scene_change'] == 'unknown'
+        for parts in requests[1:]:
+            assert '一排红色座椅' in parts[0]['text'] and '雾中只看得到一条线' not in parts[0]['text']
+            images = [b64decode(x['image_url']['url'].split(',')[1]) for x in parts if x['type'] == 'image_url']
+            if local:
+                assert len(images) == 2 and images[0] == baseline_pixels
+            else:
+                assert len(images) == 1
+        scene = store.recent_field('stone')
+        assert scene['scene_start_seq'] > 0 and [r['frame'] for r in scene['frames']] == [street]
+        store.cleanup()
+        with pytest.raises(KeyError):
+            store.image(baseline, 'stone')
     finally:
         service.close()
 

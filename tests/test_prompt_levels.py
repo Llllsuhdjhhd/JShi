@@ -156,6 +156,8 @@ def test_jev_hint_reaches_real_main_request_and_pending_writer(process):
     asyncio.run(run())
     assert writer.requests
     assert '一、材料及用途' in writer.requests[-1].persona_instruction
+    assert '保留的块仍按重要性分档' in writer.requests[-1].persona_user_text
+    assert 'edit 可为 []' not in writer.requests[-1].persona_user_text
     assert '合批次数为1与多轮采用同一格式' in writer.requests[-1].persona_instruction
     assert '【本次合批整理的输入输出】' in writer.requests[-1].persona_user_text
 

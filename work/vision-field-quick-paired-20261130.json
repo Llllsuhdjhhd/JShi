@@ -1,0 +1,798 @@
+{
+  "date": "2026-11-30",
+  "source": "家庭通话本地历史帧，仅保存计时及校验摘要",
+  "environment_frame": "19:54:29.483",
+  "endpoint": "http://127.0.0.1:18765/v1",
+  "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+  "effort": "low",
+  "sampling_s": 2,
+  "deadline_s": 1.5,
+  "field_images": 3,
+  "field_packet_sha256": "48e9c9f10398f5c6e3c8f57faa4510d16a2ac11b0558e8d496c606487d2a1e30",
+  "frames": [
+    {
+      "captured": "19:54:31.483",
+      "n_images": 2,
+      "image_hashes": [
+        "a97546a33820c73aeb39c22b5f46303f0d3bc5bf767db49e82576fedf88cf228",
+        "d53d60817526e9a4bca6a7dcba8e3084a88fe4feb8d4070cf38860161095360d"
+      ]
+    },
+    {
+      "captured": "19:54:33.483",
+      "n_images": 2,
+      "image_hashes": [
+        "51bcf492f5c3dbbe3e315c6565a4673e82ecdfdfa074284a4103f33c8f049377",
+        "a93c72073e8761b273e1a5c7deb20e613d4ec29c55cfac9134b782ba95eafcd7"
+      ]
+    },
+    {
+      "captured": "19:54:35.483",
+      "n_images": 2,
+      "image_hashes": [
+        "4522af57e9a93621842953c22c11fcfa65e8547bf88cf73d99484010823f6ef6",
+        "ffe2a12121919c8bf719da90fecb9df297f418544f69d120f1f43d1eba433947"
+      ]
+    },
+    {
+      "captured": "19:54:37.544",
+      "n_images": 2,
+      "image_hashes": [
+        "3a608681442234acba691dacf9fae6f9724e330ff3c89a1d72587c93b4a5d8ca",
+        "050e091d6c4fa890029842a3db8ca013128a8563491214755d4bcc951f69576e"
+      ]
+    },
+    {
+      "captured": "19:54:39.544",
+      "n_images": 2,
+      "image_hashes": [
+        "47c5cf7db9621be35432853a48864e7ac5bb15aeadcb67d9587c297ae7e5d9a1",
+        "f05c079ed93d204fdd9225aa17650ba1eeb39bbad010a05337754e38def656d5"
+      ]
+    },
+    {
+      "captured": "19:54:41.519",
+      "n_images": 2,
+      "image_hashes": [
+        "b478070ef1f8f4dbd68380d7016b2d5e082946e5fc2096cc1cd2ec4a000c1997",
+        "c97c9d54262532734acfbb4ab84528632ce13fac3be56fff539ab0486d134b86"
+      ]
+    }
+  ],
+  "batches": [
+    {
+      "mode": "idle",
+      "trial": 1,
+      "quick": [
+        {
+          "frame": 1,
+          "start": 0.205,
+          "status": "published",
+          "end": 1.3865,
+          "elapsed_ms": 1181.5,
+          "full_overlap": false
+        },
+        {
+          "frame": 2,
+          "start": 2.2051,
+          "status": "published",
+          "end": 3.0679,
+          "elapsed_ms": 862.8,
+          "full_overlap": false
+        },
+        {
+          "frame": 3,
+          "start": 4.205,
+          "status": "published",
+          "end": 5.0958,
+          "elapsed_ms": 890.8,
+          "full_overlap": false
+        },
+        {
+          "frame": 4,
+          "start": 6.2018,
+          "status": "published",
+          "end": 7.2024,
+          "elapsed_ms": 1000.6,
+          "full_overlap": false
+        },
+        {
+          "frame": 5,
+          "start": 8.2018,
+          "status": "published",
+          "end": 9.1172,
+          "elapsed_ms": 915.4,
+          "full_overlap": false
+        },
+        {
+          "frame": 6,
+          "start": 10.205,
+          "status": "published",
+          "end": 11.1229,
+          "elapsed_ms": 917.9,
+          "full_overlap": false
+        }
+      ]
+    },
+    {
+      "mode": "overlap",
+      "trial": 2,
+      "quick": [
+        {
+          "frame": 1,
+          "start": 0.2336,
+          "status": "published",
+          "end": 1.6802,
+          "elapsed_ms": 1446.6,
+          "full_overlap": true
+        },
+        {
+          "frame": 2,
+          "start": 2.2322,
+          "status": "published",
+          "end": 2.8397,
+          "elapsed_ms": 607.5,
+          "full_overlap": true
+        },
+        {
+          "frame": 3,
+          "start": 4.2322,
+          "status": "published",
+          "end": 4.833,
+          "elapsed_ms": 600.8,
+          "full_overlap": true
+        },
+        {
+          "frame": 4,
+          "start": 6.2325,
+          "status": "published",
+          "end": 6.824,
+          "elapsed_ms": 591.5,
+          "full_overlap": true
+        },
+        {
+          "frame": 5,
+          "start": 8.2331,
+          "status": "published",
+          "end": 8.8789,
+          "elapsed_ms": 645.8,
+          "full_overlap": true
+        },
+        {
+          "frame": 6,
+          "start": 10.2293,
+          "status": "published",
+          "end": 10.8592,
+          "elapsed_ms": 629.9,
+          "full_overlap": false
+        }
+      ],
+      "field_start": 0.00014237500727176666,
+      "field_seen_at": 0.028552333009429276,
+      "field_chars": 87,
+      "field_status": "ok",
+      "field_end": 9.286678750009742
+    },
+    {
+      "mode": "overlap",
+      "trial": 3,
+      "quick": [
+        {
+          "frame": 1,
+          "start": 0.2331,
+          "status": "published",
+          "end": 0.9052,
+          "elapsed_ms": 672.1,
+          "full_overlap": true
+        },
+        {
+          "frame": 2,
+          "start": 2.2331,
+          "status": "published",
+          "end": 2.8631,
+          "elapsed_ms": 630.0,
+          "full_overlap": true
+        },
+        {
+          "frame": 3,
+          "start": 4.2328,
+          "status": "published",
+          "end": 4.8903,
+          "elapsed_ms": 657.5,
+          "full_overlap": true
+        },
+        {
+          "frame": 4,
+          "start": 6.2327,
+          "status": "published",
+          "end": 6.844,
+          "elapsed_ms": 611.3,
+          "full_overlap": true
+        },
+        {
+          "frame": 5,
+          "start": 8.2331,
+          "status": "published",
+          "end": 8.9141,
+          "elapsed_ms": 681.0,
+          "full_overlap": true
+        },
+        {
+          "frame": 6,
+          "start": 10.2282,
+          "status": "published",
+          "end": 10.8286,
+          "elapsed_ms": 600.4,
+          "full_overlap": false
+        }
+      ],
+      "field_start": 2.579099964350462e-05,
+      "field_seen_at": 0.02808541600825265,
+      "field_chars": 147,
+      "field_status": "ok",
+      "field_end": 9.123699540970847
+    },
+    {
+      "mode": "idle",
+      "trial": 4,
+      "quick": [
+        {
+          "frame": 1,
+          "start": 0.2004,
+          "status": "published",
+          "end": 0.9053,
+          "elapsed_ms": 704.9,
+          "full_overlap": false
+        },
+        {
+          "frame": 2,
+          "start": 2.2008,
+          "status": "published",
+          "end": 2.7848,
+          "elapsed_ms": 584.0,
+          "full_overlap": false
+        },
+        {
+          "frame": 3,
+          "start": 4.205,
+          "status": "published",
+          "end": 4.8174,
+          "elapsed_ms": 612.4,
+          "full_overlap": false
+        },
+        {
+          "frame": 4,
+          "start": 6.2051,
+          "status": "published",
+          "end": 7.0065,
+          "elapsed_ms": 801.4,
+          "full_overlap": false
+        },
+        {
+          "frame": 5,
+          "start": 8.2008,
+          "status": "published",
+          "end": 8.8312,
+          "elapsed_ms": 630.4,
+          "full_overlap": false
+        },
+        {
+          "frame": 6,
+          "start": 10.205,
+          "status": "published",
+          "end": 10.8025,
+          "elapsed_ms": 597.5,
+          "full_overlap": false
+        }
+      ]
+    },
+    {
+      "mode": "idle",
+      "trial": 5,
+      "quick": [
+        {
+          "frame": 1,
+          "start": 0.2015,
+          "status": "published",
+          "end": 0.8898,
+          "elapsed_ms": 688.3,
+          "full_overlap": false
+        },
+        {
+          "frame": 2,
+          "start": 2.2025,
+          "status": "published",
+          "end": 2.8203,
+          "elapsed_ms": 617.8,
+          "full_overlap": false
+        },
+        {
+          "frame": 3,
+          "start": 4.2036,
+          "status": "published",
+          "end": 4.7975,
+          "elapsed_ms": 593.9,
+          "full_overlap": false
+        },
+        {
+          "frame": 4,
+          "start": 6.2001,
+          "status": "published",
+          "end": 6.9759,
+          "elapsed_ms": 775.8,
+          "full_overlap": false
+        },
+        {
+          "frame": 5,
+          "start": 8.205,
+          "status": "published",
+          "end": 8.851,
+          "elapsed_ms": 646.0,
+          "full_overlap": false
+        },
+        {
+          "frame": 6,
+          "start": 10.205,
+          "status": "published",
+          "end": 10.7976,
+          "elapsed_ms": 592.6,
+          "full_overlap": false
+        }
+      ]
+    },
+    {
+      "mode": "overlap",
+      "trial": 6,
+      "quick": [
+        {
+          "frame": 1,
+          "start": 0.2319,
+          "status": "published",
+          "end": 0.8791,
+          "elapsed_ms": 647.2,
+          "full_overlap": true
+        },
+        {
+          "frame": 2,
+          "start": 2.2329,
+          "status": "published",
+          "end": 2.8481,
+          "elapsed_ms": 615.2,
+          "full_overlap": true
+        },
+        {
+          "frame": 3,
+          "start": 4.2288,
+          "status": "published",
+          "end": 4.8851,
+          "elapsed_ms": 656.3,
+          "full_overlap": true
+        },
+        {
+          "frame": 4,
+          "start": 6.2298,
+          "status": "published",
+          "end": 6.7863,
+          "elapsed_ms": 556.5,
+          "full_overlap": true
+        },
+        {
+          "frame": 5,
+          "start": 8.2329,
+          "status": "published",
+          "end": 8.9498,
+          "elapsed_ms": 716.9,
+          "full_overlap": true
+        },
+        {
+          "frame": 6,
+          "start": 10.2319,
+          "status": "published",
+          "end": 10.8469,
+          "elapsed_ms": 615.0,
+          "full_overlap": false
+        }
+      ],
+      "field_start": 2.8500042390078306e-05,
+      "field_seen_at": 0.02791662502568215,
+      "field_chars": 157,
+      "field_status": "ok",
+      "field_end": 9.469627625017893
+    }
+  ],
+  "method": {
+    "inputs": "2026-11-30 19:54 的 iPhone 镜头录制。六张不同的后续帧，空载和重叠三轮各自重复同一套帧。快看走现行 BriefWorker 取材、BriefModel 与同帧写入、读回。每次一张当前图和一张旧场拼图。",
+    "field": "用历史数据库隔离副本组装 19:54:29 的真实环境场请求，冻结之前已完成的观察；复用该包调用本机模型，使用正式视觉路由的 low 档。六帧按两秒间隔回放，无人脸检测、手机网络或语音业务并发。",
+    "timing": "快看从读取已采集的帧开始，到能读回本帧快看结果结束，包含组图和推理；上限 1.5 秒。超时仅记录等待用时，不计作成功耗时。",
+    "overlap": "每批的 start/end/field_start/field_end/field_seen_at 为该批相对秒数。full_overlap 要求快看开始前已观测到后台请求在途，并且快看结束时环境场仍未返回。环境场中途结束的帧不进入全重叠统计。",
+    "caching": "同一 MLX 实例和正常缓存，未清缓存。交错安排空载与重叠。",
+    "additional_first_pass": "三段另外的历史材料，在本次实验中第一次送入模型，均为真实旧场和六张随后采集的图片；共用已有缓存，没有强制清缓存。"
+  },
+  "summary": {
+    "idle": {
+      "frames": 18,
+      "published": 18,
+      "mean_ms": 756.3,
+      "median_ms": 696.6,
+      "p90_ms": 1000.6,
+      "max_ms": 1181.5
+    },
+    "full_overlap": {
+      "frames": 15,
+      "published": 15,
+      "mean_ms": 689.1,
+      "median_ms": 645.8,
+      "p90_ms": 716.9,
+      "max_ms": 1446.6
+    },
+    "all_loaded_batches": {
+      "frames": 18,
+      "published": 18,
+      "mean_ms": 676.8,
+      "median_ms": 630.0,
+      "p90_ms": 716.9,
+      "max_ms": 1446.6
+    },
+    "additional_first_pass_full_overlap": {
+      "frames": 18,
+      "published": 15,
+      "median_ms": 1124.3,
+      "mean_ms": 1127.4,
+      "min_ms": 1042.2,
+      "max_ms": 1246.1
+    }
+  },
+  "additional_first_pass": [
+    {
+      "environment_frame": "19:55:47.606",
+      "field_images": 3,
+      "field_packet_sha256": "d145b36884091aa275b58ff8dcf25e3053c89af1b598e7007adf3b5948946d59",
+      "frames": [
+        {
+          "captured": "19:55:49.606",
+          "n_images": 2,
+          "image_hashes": [
+            "531afa881f71434cb193311deb2aba2bc41b682954febdfbfa0154f8330b3cec",
+            "c4188edd14d466a2b972da37eb8a5f0f1a4dc4d88c9fb584940e256845988750"
+          ]
+        },
+        {
+          "captured": "19:55:51.606",
+          "n_images": 2,
+          "image_hashes": [
+            "57601261b3997bd274e6dff1a8b5e122dbf1859cb5675ae0f9e7dde4d8fa5292",
+            "c52c8a6c8108d6a508790e308ee04d66600ee8a751423efbeae94c199211e9cf"
+          ]
+        },
+        {
+          "captured": "19:55:53.607",
+          "n_images": 2,
+          "image_hashes": [
+            "ce5ebd2213cf35eb0f0decec83ca224ef7a38593264346b6c96cae8f5ef240aa",
+            "ca9bac2aecc4b3c2c2e9e30ace8a2e2c19d9344562d73ad65920a551e0007234"
+          ]
+        },
+        {
+          "captured": "19:55:55.607",
+          "n_images": 2,
+          "image_hashes": [
+            "6d876703cf1a9c6b518a44040847ea217100e4355e3d805207e5e1f785edc1b3",
+            "c7e6a7e048f8942a77cf7288217e2efc3b59d088041b12ed24a350b73db298d8"
+          ]
+        },
+        {
+          "captured": "19:55:57.607",
+          "n_images": 2,
+          "image_hashes": [
+            "db590bb8460ea29b2e2554ee98d28b78dc28575c2486c48119f39e1964d5a7e6",
+            "9b22a0bbf2a4428157f6249ad3dc1bac166604a7b924149233139502fc95cf12"
+          ]
+        },
+        {
+          "captured": "19:55:59.607",
+          "n_images": 2,
+          "image_hashes": [
+            "491ce843cfdcec4aada4d7e47e2bbce8677e748d6f51261faee597d4c3ae9f4e",
+            "fb335c288ed429f22fe18716b14a0527e3bc5bf342ef01743b5ae994745a2c5e"
+          ]
+        }
+      ],
+      "batches": [
+        {
+          "mode": "overlap",
+          "trial": 1,
+          "quick": [
+            {
+              "frame": 1,
+              "start": 0.264,
+              "status": "TimeoutError",
+              "end": 1.7659,
+              "elapsed_ms": 1501.9,
+              "full_overlap": true
+            },
+            {
+              "frame": 2,
+              "start": 2.262,
+              "status": "published",
+              "end": 3.4135,
+              "elapsed_ms": 1151.5,
+              "full_overlap": true
+            },
+            {
+              "frame": 3,
+              "start": 4.2623,
+              "status": "published",
+              "end": 5.367,
+              "elapsed_ms": 1104.7,
+              "full_overlap": true
+            },
+            {
+              "frame": 4,
+              "start": 6.264,
+              "status": "published",
+              "end": 7.3578,
+              "elapsed_ms": 1093.8,
+              "full_overlap": true
+            },
+            {
+              "frame": 5,
+              "start": 8.264,
+              "status": "published",
+              "end": 9.407,
+              "elapsed_ms": 1143.0,
+              "full_overlap": true
+            },
+            {
+              "frame": 6,
+              "start": 10.2631,
+              "status": "published",
+              "end": 11.3519,
+              "elapsed_ms": 1088.8,
+              "full_overlap": true
+            }
+          ],
+          "field_start": 7.604202255606651e-05,
+          "field_seen_at": 0.058962374983821064,
+          "field_chars": 168,
+          "field_status": "ok",
+          "field_end": 13.926967209030408,
+          "field_seconds": 13.927
+        }
+      ]
+    },
+    {
+      "environment_frame": "19:57:12.030",
+      "field_images": 3,
+      "field_packet_sha256": "ddbc0c2181034579f9cfd81e21f980753f4f41714437a43c915ba40cf4100df2",
+      "frames": [
+        {
+          "captured": "19:57:14.030",
+          "n_images": 2,
+          "image_hashes": [
+            "fa43cfa6a125f01c061105e749aae56d135623df91b9a9542d88e97ffacdd841",
+            "537ee1905860aa44eb0e3a285d74b3c385a0d6051010c9b91ba63c4e14c38bbd"
+          ]
+        },
+        {
+          "captured": "19:57:16.030",
+          "n_images": 2,
+          "image_hashes": [
+            "5bb25bd354c8a8a97ac56365b718622fc5c7c8cf84b9e2f4a1ab9e36ee591f8d",
+            "6e710254827ec38bff890886a45bb9b0dd690c3b60d49de899bd81ee90892ab7"
+          ]
+        },
+        {
+          "captured": "19:57:18.031",
+          "n_images": 2,
+          "image_hashes": [
+            "90149f87e310ee0a6292ac68a58bd95fe55faceef0e3609e2277ccfc48e7df74",
+            "d5e37b347bd4e9f1ec8bf8a9ff262787ed6922aaa5b98a1f211ba4398fccd729"
+          ]
+        },
+        {
+          "captured": "19:57:20.031",
+          "n_images": 2,
+          "image_hashes": [
+            "6e2930383c8e590d24ceaac6108fd4729a997b7e529c2108abac18e985b3c63a",
+            "47eb7d09be5937fbd6921b348bbf892e5faa1201f7434b8eaaf1cd99d0c162da"
+          ]
+        },
+        {
+          "captured": "19:57:22.065",
+          "n_images": 2,
+          "image_hashes": [
+            "abe4836bc033fd02ee0a741443bab26c0642578ad8a4425d5f504f1d12fd0d23",
+            "f2b45e5bfa52286737debbe517c288257337ddaf5c36a3c43cc9b2e79fc08544"
+          ]
+        },
+        {
+          "captured": "19:57:24.065",
+          "n_images": 2,
+          "image_hashes": [
+            "73e68265a48606f0b1fa206f4fee255725ef3b9251878af2ac41a039a02dbed0",
+            "e8b6a6dcf66b341928009de3bc827d95bbca1d6bb3e2a7be4758b0665d716e48"
+          ]
+        }
+      ],
+      "batches": [
+        {
+          "mode": "overlap",
+          "trial": 1,
+          "quick": [
+            {
+              "frame": 1,
+              "start": 0.2642,
+              "status": "TimeoutError",
+              "end": 1.7661,
+              "elapsed_ms": 1501.9,
+              "full_overlap": true
+            },
+            {
+              "frame": 2,
+              "start": 2.266,
+              "status": "published",
+              "end": 3.5121,
+              "elapsed_ms": 1246.1,
+              "full_overlap": true
+            },
+            {
+              "frame": 3,
+              "start": 4.2662,
+              "status": "published",
+              "end": 5.477,
+              "elapsed_ms": 1210.8,
+              "full_overlap": true
+            },
+            {
+              "frame": 4,
+              "start": 6.2645,
+              "status": "published",
+              "end": 7.3798,
+              "elapsed_ms": 1115.3,
+              "full_overlap": true
+            },
+            {
+              "frame": 5,
+              "start": 8.2646,
+              "status": "published",
+              "end": 9.3937,
+              "elapsed_ms": 1129.1,
+              "full_overlap": true
+            },
+            {
+              "frame": 6,
+              "start": 10.2662,
+              "status": "published",
+              "end": 11.3661,
+              "elapsed_ms": 1099.9,
+              "full_overlap": true
+            }
+          ],
+          "field_start": 9.704200783744454e-05,
+          "field_seen_at": 0.06115900003351271,
+          "field_chars": 144,
+          "field_status": "ok",
+          "field_end": 13.968381582992151,
+          "field_seconds": 13.968
+        }
+      ]
+    },
+    {
+      "environment_frame": "19:51:00.964",
+      "field_images": 3,
+      "field_packet_sha256": "60ba43b66e599c9f9b459caadeed413707cf7c71d4941f8eebded9cc06a462b2",
+      "frames": [
+        {
+          "captured": "19:51:02.927",
+          "n_images": 2,
+          "image_hashes": [
+            "1dbd03e92430329ec05eba0783f3becd0bb4e6899dc66b70b49350cce7edc396",
+            "642f610180251342ab9bf70327da1649691f6fad248760e0168ad3dd6c9310a6"
+          ]
+        },
+        {
+          "captured": "19:51:04.960",
+          "n_images": 2,
+          "image_hashes": [
+            "cb3d71cbcf76b97cfa6c627b90345a122401360a764d276497de7f4532cb34a3",
+            "fc11e0db6384f7ece279edd0d97ae28ca46a0c66559ef0c5f7269ca9c0bd812c"
+          ]
+        },
+        {
+          "captured": "19:51:06.973",
+          "n_images": 2,
+          "image_hashes": [
+            "3281580b74c447f745dd05eaaec1258eb631537ddca62ae86b14befa89eeb3b2",
+            "80e17de299a95912cafcf3c5d2e390a0e0d852e45f19b76706c7736dd84e3e57"
+          ]
+        },
+        {
+          "captured": "19:51:08.973",
+          "n_images": 2,
+          "image_hashes": [
+            "037ab632be3499eb8b1ff99292f87ba575ae0fc9b91fe20af1cd0710e69a14f2",
+            "9eb95fd84bf0a8409767379f2c7d769b6c2a4fbfb630677aaac2d3b208495139"
+          ]
+        },
+        {
+          "captured": "19:51:10.974",
+          "n_images": 2,
+          "image_hashes": [
+            "455b3baac5616fd3e6c9f121c47e2682c7d035b59066def5fa42abb11fb976b9",
+            "1017bcca2131d59dfa3292e256903c97e094271e381594647cdae26091256519"
+          ]
+        },
+        {
+          "captured": "19:51:12.973",
+          "n_images": 2,
+          "image_hashes": [
+            "e4813aee089f82baadee434f4a30b04239473ee1e441a4ecadc0dc2ffdd4f8b0",
+            "07109bfb70216a927e2b622cd4804c1425a90599975d1637bc0c8b6d6b890409"
+          ]
+        }
+      ],
+      "batches": [
+        {
+          "mode": "overlap",
+          "trial": 1,
+          "quick": [
+            {
+              "frame": 1,
+              "start": 0.2862,
+              "status": "TimeoutError",
+              "end": 1.788,
+              "elapsed_ms": 1501.8,
+              "full_overlap": true
+            },
+            {
+              "frame": 2,
+              "start": 2.2862,
+              "status": "published",
+              "end": 3.4105,
+              "elapsed_ms": 1124.3,
+              "full_overlap": true
+            },
+            {
+              "frame": 3,
+              "start": 4.2862,
+              "status": "published",
+              "end": 5.3716,
+              "elapsed_ms": 1085.4,
+              "full_overlap": true
+            },
+            {
+              "frame": 4,
+              "start": 6.2837,
+              "status": "published",
+              "end": 7.3259,
+              "elapsed_ms": 1042.2,
+              "full_overlap": true
+            },
+            {
+              "frame": 5,
+              "start": 8.2857,
+              "status": "published",
+              "end": 9.4292,
+              "elapsed_ms": 1143.5,
+              "full_overlap": true
+            },
+            {
+              "frame": 6,
+              "start": 10.2828,
+              "status": "published",
+              "end": 11.4157,
+              "elapsed_ms": 1132.9,
+              "full_overlap": true
+            }
+          ],
+          "field_start": 7.504201494157314e-05,
+          "field_seen_at": 0.08115958300186321,
+          "field_chars": 149,
+          "field_status": "ok",
+          "field_end": 12.322164083016105,
+          "field_seconds": 12.322
+        }
+      ]
+    }
+  ]
+}

@@ -3,6 +3,8 @@
 from typing import Sequence
 from dataclasses import replace
 import logging
+from math import isfinite
+import sqlite3
 import threading
 from jshi.core.params import reflection_param as param
 
@@ -19,6 +21,7 @@ class MemoryShell:
     def __init__(self, backend: MemoryBackendPort) -> None:
         self._backend = backend
         self.reflection_store = None
+        self.situation = None
         self._reflection_local = threading.local()
 
     def remember_fact(
@@ -145,6 +148,13 @@ class MemoryShell:
         return int(fn(subject_id)) if callable(fn) else 0
 
     def ingest_batch(self, batch: MemoryBatch) -> BackendIngestResult:
+        if self.situation is not None:
+            try:
+                batch = replace(batch, experiences=tuple(
+                    self._with_situation(batch, item) for item in batch.experiences
+                ))
+            except sqlite3.Error:
+                logging.getLogger(__name__).exception("认识场暂不可读，按原经历投递本批记忆")
         result=self._backend.ingest_batch(batch)
         links=getattr(self,'person_links',None)
         if links is not None:
@@ -153,6 +163,39 @@ class MemoryShell:
                 for event in result.stored_marks.get(item.segment_id,()):
                     links.provenance(batch.subject_id,event,(item.segment_id,))
         return result
+
+    def _with_situation(self, batch, item):
+        if not item.occurred_at or item.origin != "external" or item.subject_id != batch.subject_id:
+            return item
+        try:
+            occurred, batched = item.occurred_at.timestamp(), batch.created_at.timestamp()
+        except (OverflowError, OSError, ValueError):
+            return item
+        if not all(isfinite(t) and t > 0 for t in (occurred, batched)):
+            return item
+        rows = self.situation.for_sources(
+            batch.subject_id, (item.segment_id, *item.source_ids), at=occurred, known_by=batched, limit=4,
+        )
+        notes, seen_fields = [], set()
+        participants = {item.interlocutor} if item.interlocutor else set(item.objects.values())
+        for row in rows:
+            # A model may have interpreted an earlier observation later. Preserve that distinction.
+            label = "当时已有的现场认识" if row["known_at_cutoff"] else "稍后对这份材料的理解"
+            for field in row["applied_fields"]:
+                detail = row.get("field_details", {}).get(field, {})
+                if field in seen_fields or set(detail.get("person_ids", row["person_ids"])) - participants:
+                    continue
+                seen_fields.add(field)
+                value = row["changes"].get(field)
+                if value:
+                    notes.append((label, f"{field} · {value}"))
+            if len(notes) >= 4:
+                break
+        if not notes:
+            return item
+        from jshi.situation.review import excerpt
+        context = excerpt("\n".join(f"【匠石{label}】{line}" for label, line in notes[:4]), 420)
+        return replace(item, text="\n".join(filter(None, (item.text, context))))
 
     def portrait(self, subject_id: str, object_id: str) -> dict | None:
         """读取后端已形成的人物描述肖像。"""

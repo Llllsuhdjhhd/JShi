@@ -104,7 +104,9 @@ class BatchItem:
     semantic_pick: str = ""
     semantic_reason: str = ""
     evidence_relation: str = ""
+    attribution_basis: str = ""
     identity_only: bool = False  # Current protocol leaves addressing to cognition.
+    face_name_answer: dict | str | None = None
 
     @property
     def keep(self) -> bool:
@@ -139,7 +141,14 @@ class BatchDecision:
     entry_support: tuple[dict, ...] = ()
     control_applied: bool = False
     applied_epoch: int | None = None
+    question_update: dict | None = None
+    situation_update: dict | None = None
     silent_operation: bool = False
+
+    def handoff_without_preparation(self):
+        """Use the accepted speakers, control and scope without guessing further material."""
+        return replace(self, route='main', needs_main_review=True, direct_reply='', waiting_reply='',
+                       main_prompt_hint={'level': 1, 'needs': [], 'recall_memory': False, 'main_image': 'omit'})
 
     @property
     def front_choice(self):
@@ -153,15 +162,25 @@ class BatchDecision:
 
 
 def explicit_name(text: str) -> str:
-    match = re.match(r"\s*(?:我叫(?!你|您)|我是)\s*([^，。！？!?\n]{1,30})(?:[，。！？!?\n]|$)", text)
+    from .identity import normalize_reported_name
+    # Match the speaker's own opening declaration, never a name quoted later in a sentence.
+    match = re.match(r"\s*(?:(?:你好|您好|哈[啰喽]|hello|hi)[\s，,。！!]*)*"
+                     r"(?P<intro>我(?:就)?叫(?!你|您)|我(?:就)?是|我的名字是)\s*"
+                     r"([^，,。！？!?\n]{1,30})(?:[，,。！!\n]|$)", text, re.I)
     if not match:
         return ""
-    name = re.split(r"你好|您好|大家好|我想|我在", match.group(1), maxsplit=1)[0].strip()
+    name = normalize_reported_name(re.split(r"你好|您好|大家好|我想|我在", match[2], maxsplit=1)[0])
     # Predicate phrases and occupations are not explicit personal names. This
     # extraction remains a provisional claim, never an identity confirmation.
-    if re.match(r'^(?:这么|那么|这样|那样|说|做|在|觉得|认为|知道|不知道|不|没有|来找|来问)', name):
+    if re.match(r'^(?:这么|那么|这样|那样|说|做|在|觉得|认为|知道|不知道|不|没有|来找|来问|一个|第一次|想问)', name):
+        return ''
+    if match['intro'].endswith('是') and re.match(r'^(?:你|您|他|她|你们|他们|她们)(?:的|爹|爸|妈|哥|姐|弟|妹|儿子|女儿|朋友|同事|老师)', name):
+        return ''
+    if name.endswith(('的', '吗', '么', '了')):
         return ''
     if any(word in name for word in ('觉得', '认为', '说的', '做销售', '工程师', '程序员', '工作人员')):
+        return ''
+    if match['intro'].endswith('是') and re.search(r'(?:老师|学生|医生|的朋友|的人|国人|成年人)$', name):
         return ''
     if not re.fullmatch(r'[\u4e00-\u9fff]{1,6}|[A-Za-z][A-Za-z\s]{0,29}', name):
         return ''
@@ -172,24 +191,63 @@ def explicit_name(text: str) -> str:
 
 from jshi.capabilities import SCREEN_ACTIONS, available_screen_actions, bind_gate
 
+
+def _scene_greeting(expression, material):
+    """Drop only a standalone anonymous visual address attached to an opening greeting."""
+    greeting = r'(?P<greeting>[你您]好|(?i:hello|hi))'
+    separator = r'(?:[ \t]*[,，][ \t]*|[ \t]+)'
+    reference = r'(?P<ref>\w+)'
+    sentence_end = r'(?=$|[。！？!?]|\.(?=\s|$))'
+    match = (re.match(greeting + separator + reference + sentence_end, expression)
+             or re.match(reference + separator + greeting + sentence_end, expression))
+    if not match:
+        return expression
+    ref = match['ref']
+    field = material.get('视觉场与新图') or {}
+    anonymous = False
+    for frame in (*field.get('场内代表图', ()), *field.get('尚未入场的新图', ())):
+        for person in frame.get('人物', ()):
+            label = person.get('label')
+            if person.get('face_ref') != ref:
+                if label == ref:
+                    return expression
+                continue
+            # Earlier packets repeated an unsigned reference as its own label.
+            basis = person.get('basis', '')
+            legacy_anonymous = label == ref and any(note in basis for note in ('姓名未知', '姓名未关联', '跨帧归属未知'))
+            if person.get('object_id') or (label and not legacy_anonymous):
+                return expression
+            anonymous = True
+    if not anonymous:
+        return expression
+    # Preserve any term that also occurs in speech, a person's name or prior dialogue.
+    context = [material[k] for k in ('同场邻近发言', '近期交谈和交付', '近期片场事件', '近期已播问题与随后回应',
+                                    '在场人物证据', '候选人物的相识记录', '交往片场', '本轮环境场') if k in material]
+    if re.search(rf'(?<![A-Za-z0-9_]){re.escape(ref)}(?![A-Za-z0-9_])', json.dumps(context, ensure_ascii=False), re.I):
+        return expression
+    return match['greeting'] + expression[match.end():]
+
+
 SCENE_REVIEW = (
-    '你是匠石。感受这个场里谁和谁在一起、刚才在做什么、现在有什么变化，你和他们之间的互动到了哪一步。'
+    '你是匠石。先弄清这次为什么值得回看现场，把关注线索与已有认识、正在进行的交往对起来，决定有什么值得推进。'
     '结合环境布局、人物位置与朝向、人与人及物体的关系，以及匠石所在的观察位置理解当前交往。'
     '依据连续画面区分人物移动、物体移动、观察位置或镜头朝向的改变。视角变化本身不能证明匠石自行行走。'
-    '这些是现场观察和交付记录。视觉线索可能不完整，可能发展只是推测。结合人物的朝向、活动和已经发生的互动，自行决定是否参与。'
-    '你收到的是文字。按快背景标出的截止采样读这段经过，以最后一次有依据的观察判断当下。'
+    '把交往片场与近期交谈和交付对起来：对方在等什么，你实际说过或答应过什么，现在有哪件事可以接着做？先前没播出的话不算已告诉对方。'
+    '同场邻近发言是现场听到的话。结合发言前后的朝向、动作和谁接了话，判断交往发生在谁和谁之间。'
+    '你收到的是文字。按采样先后理解整段交往。最近的姿态说明眼前状态；刚才朝你做了什么、你是否已经回应，决定此刻还有什么可以接上。'
     '其后尚未解释的新帧只采用各自已有的人脸、物体或变化检测线索。'
     '上次独立看到的颜色、姿势和物体位置只属于上次采样。检测未过阈值也无法确认它们仍然相同。'
-    '当用户关心的变化还没有相应证据，且没有其他当下交往需要时选quiet，等到能说明这件事的观察再回应。'
-    '可以安静相处，也可以自然地接住对方、发起交流或延续刚才的事。再次看见相同动作时也要理解此刻的意思。只依据已知经历表达，不编造自己正在做的事或此前是否见过。'
-    '结合前情想一想：眼下哪里还没弄明白，这会影响接下来怎么回应吗？能顺着聊就继续。'
-    '后续观察可能自然说明时可选quiet，把值得再看的具体疑问写入pending。若对方正在等你，而弄清这一点才好继续，可选speak，问一句对方容易答的话。'
-    '例如，匠石和Lux相处过很多次。眼前的人正看着匠石说话，声音听起来很像Lux，但这张脸没认出来。几条线索合起来，值得自然地问“Lux，是你吗？听声音很像你。”若他答“是我”，就接着聊，之后几帧仍没认出这张脸也不必再问。如果声音来自画外，先分清是谁在说话。'
-    '又如有人在岔路口指了一下，他已经走进左巷，就顺着理解；他仍站着等你辨认方向，才有必要问“你指左边这条吗？”'
-    '又如对方说“看看这份”，桌上摆着两份材料。他正把其中一份推近，就等手势说明；两份都没动、他又等着你读，才问“你要我看哪一份？”结合已播问题、对方的原话和后来画面核对；'
-    '已经问过先给对方回应的机会，原来的疑问已被原话或动作解开时，pending填空，继续眼前的交往。不要为已解决的问题另造一个核对目标。'
-    '可直接回应一句；选动作时只用本次材料列出的可用屏幕动作。涉及需回忆的关系、较复杂的表达或任务时交给主认知。'
-    '只输出JSON对象，route选quiet、speak、act、main；expression在speak时填你要说的原话（最多160字），'
+    '像人与人相处一样，事情发展到了你想问或想说的时候，就可以主动开口，无需事先约定或点名。'
+    '按本帧识脸结果理解眼前是谁，结合当时的声音和交往判断谁在开口、说给谁。现场足以对应到相识的人，就按已有关系和本人给过的称呼接话。'
+    '有人刚向你示意时，即使还不知道怎么称呼，也应自然接话。新示意的对象确实不清楚时，可以问一句。已经接上话就从实际播出的那句话往下想。同一个人继续在场或继续看你，本身不足以重新招呼、再问他是不是在和你说话。'
+    '面孔代号只供核对。面对姓名未知的人，直接对他说“你”。称呼确实影响交往时再问。自报称呼按原话理解，人脸与姓名绑定以实际登记结果为准。'
+    '从你这个观察位置，结合地点经验、认出的面孔和眼前发生的事，想清楚自己身在怎样的现场、与眼前的人已有怎样的交往。上次对同一现场的理解是你当时的判断，用新观察和对方的回答来核对或修正。'
+    '仍有疑问时，先看这次多知道什么会让你更好地理解眼前的人或事。时机合适就直接问最想弄清的一件，给对方回答的机会。能靠继续观察弄清、刚问过或眼下有人在谈正事时，在pending保留具体疑问。'
+    '对方已经解释的事从pending清掉，接着他给出的理解相处。人物和地点的登记由主认知在收到那句回答时核对；本轮以实际登记结果为准。'
+    '如果眼前的人在和另一个人相互回应，这段交往已经有人接住，选quiet，让他们继续。'
+    '轮到你时，回应对方眼下表达的意思。一句话能问清或说清选speak，适合用本次可用屏幕动作表达选act，需要更多材料或实际办理选main。'
+    '只输出JSON对象。先在encounter中用一句话写清本次关注的事与眼前情况怎样相接。涉及交谈时交代谁在向谁表达，声音归属未知就保留未知，再据此选route。'
+    '交往双方已彼此接上且你在旁观时，route填quiet，expression留空。route选quiet、speak、act、main；expression在speak时填你要说的原话（最多160字），'
     'act时填一个可用屏幕动作，quiet和main时填空字符串。pending填写下次仍值得核对的一件事（最多80字），其余填空字符串。'
 )
 
@@ -228,6 +286,11 @@ class VoiceJEV:
         user = json.dumps({k: v for k, v in material.items() if k != '本帧识脸'}, ensure_ascii=False, separators=(',', ':'))
         request = ModelRequest(purpose='voice_jev_reply', input_text=user, persona_user_text=user,
                                subject_state=SubjectState(subject_id, '匠石', '感知现场'), system_extra=SCENE_REVIEW)
+        if '已有认识与本轮依据' in material:
+            from .situation import instructions, output_properties
+            props = output_properties(material['已有认识与本轮依据'])
+            request = replace(request, system_extra=SCENE_REVIEW+'\n\n'+instructions(material['已有认识与本轮依据'])+'\n两个可选输出字段的格式：'
+                              +json.dumps(props, ensure_ascii=False, separators=(',', ':')))
         request = bind_gate(request, self, facts=perception)
         request = replace(request, screen_avatar=bool(material.get('可用屏幕动作')))
         gate = copy(self)
@@ -237,14 +300,28 @@ class VoiceJEV:
                 on_request(request)
             data = parse_json_object(gate._generate_gate(request).text)
             route, expression = data['route'], data['expression']
+            encounter = data.get('encounter')
+            encounter = encounter.strip()[:160] if isinstance(encounter, str) else ''
             pending = data.get('pending', '')
             pending = pending.strip()[:80] if isinstance(pending, str) else ''
+            retain = getattr(self, '_review_situation', None)
+            if retain and (route in {'main', 'quiet'} and expression == ''
+                           or route == 'speak' and isinstance(expression, str) and 0 < len(expression.strip()) <= 160
+                           or route == 'act' and expression in material['可用屏幕动作']):
+                retain((data.get('situation_update'),data.get('question_update')))
             if route == 'quiet' and expression == '':
-                return ResponsePlan('wait', unsaid=pending)
+                return ResponsePlan('wait', reason=encounter, unsaid=pending)
             if route == 'speak' and isinstance(expression, str) and 0 < len(expression.strip()) <= 160:
-                return ResponsePlan('respond', items=(ResponseItem('verbal', expression.strip()),), unsaid=pending)
+                spoken = _scene_greeting(expression.strip(), material)
+                from jshi.situation.questions import repeated_ask, without_repeated_question
+                questions = (material.get('已有认识与本轮依据') or {}).get('相关疑问',{})
+                if repeated_ask({'context':questions}, data.get('question_update')):
+                    spoken = without_repeated_question(spoken,data['question_update'])
+                    if not spoken:
+                        return ResponsePlan('wait',reason=encounter,unsaid=pending)
+                return ResponsePlan('respond', reason=encounter, items=(ResponseItem('verbal', spoken),), unsaid=pending)
             if route == 'act' and expression in material['可用屏幕动作']:
-                return ResponsePlan('respond', items=(ResponseItem('embodied', expression),), unsaid=pending)
+                return ResponsePlan('respond', reason=encounter, items=(ResponseItem('embodied', expression),), unsaid=pending)
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning('Visual JEV review failed: %s', type(exc).__name__)
@@ -402,8 +479,16 @@ class VoiceJEV:
     def decide_batch(self, subject_id: str, batch: list, context: list, delivery: dict, *, overlap: bool = False, on_request=None, on_entry=None, is_current=None) -> BatchDecision:
         if self.mode != 'legacy' and self.model is not None and any(str(r.get('text', '')).strip() for r in batch):
             from .jev_serial import decide_serial
-            return decide_serial(self, subject_id, batch, context, delivery, overlap=overlap,
-                                 on_request=on_request, on_entry=on_entry, is_current=is_current)
+            result = decide_serial(self, subject_id, batch, context, delivery, overlap=overlap,
+                                   on_request=on_request, on_entry=on_entry, is_current=is_current)
+            from jshi.situation.questions import repeated_ask, without_repeated_question
+            questions = (delivery.get('_situation_material') or {}).get('相关疑问',{})
+            if result.direct_reply and repeated_ask({'context':questions},result.question_update):
+                remaining = without_repeated_question(result.direct_reply,result.question_update)
+                if not remaining:
+                    return result.handoff_without_preparation()
+                result = replace(result,direct_reply=remaining)
+            return result
         result = self._decide_batch(subject_id, batch, context, delivery, overlap=overlap, on_request=on_request)
         result = self.enforce_completeness(result)
         bound = {row['n']: self._selected_text(row) for row in batch if self._selected_text(row)}
@@ -483,6 +568,9 @@ class VoiceJEV:
             "reply": {"type":"string", "maxLength":160 if delivery.get('short_chat', {}).get('allowed') is True else 0},
             "waiting_reply": {"type":"string", "maxLength":16}},
             "required": ["items", "level", "recall_memory", "main_image", "utterance_complete", "control", "route", "reply", "decision_reason", "decision_refs"], "additionalProperties": False}
+        if count := max((len(line.get('speaker_evidence', ())) for line in thin_batch), default=0):
+            schema['properties']['items']['items']['properties']['independent_basis'] = {
+                'type':'integer','minimum':1,'maximum':count}
         from jshi.core.person_names import PersonNames
         names = PersonNames(delivery.get('named_people', {}))
         request = ModelRequest(purpose="voice_jev", input_text=json.dumps(names.value(payload), ensure_ascii=False, separators=(",", ":")),
@@ -601,6 +689,10 @@ class VoiceJEV:
             code = who.split("（", 1)[0]
             thin = {"i": row["n"], "p": code if re.fullmatch(r"P\d+", code) else "unknown", "at": row.get("at", row.get("at_ms")),
                     "text": row["text"], "voice": dict(row.get("voice_evidence") or {})}
+            if row.get('face_name_exchange'):
+                thin['face_name_exchange'] = row['face_name_exchange']
+            if row.get('speaker_evidence'):
+                thin['speaker_evidence'] = row['speaker_evidence']
             if '临时声音连续性' in str(thin['voice'].get('basis','')):
                 thin['identity'] = 'unresolved'
                 thin['continuity'] = {**thin['voice'], 'scope':'continuity_only'}
@@ -720,7 +812,7 @@ class VoiceJEV:
             return "resume", batch_reason or "JEV unavailable; keep playing"
         return "ignore", batch_reason or "JEV unavailable; wait"
 
-    def _from_current(self, raw, batch, claimed):
+    def _from_current(self, raw, batch, claimed, *, model_explained=True):
         expected = {int(r["n"]) for r in batch}
         seen, items = set(), []
         for row in raw:
@@ -742,7 +834,7 @@ class VoiceJEV:
             bound = self._selected_text(source)
             pick = bound or row.get("person")
             certainty = "confirmed" if bound else row.get("certainty")
-            if not bound and pick in continuity_only and certainty == "confirmed":
+            if not bound and (pick in continuity_only or source.get("person_scope") == "scene_only") and certainty == "confirmed":
                 certainty = "tentative"
             # Accept only exact labels supplied for this row; never guess a name's ID.
             if pick == source.get("who"):
@@ -762,16 +854,67 @@ class VoiceJEV:
                 raise ValueError("JEV反驳明确声纹缺少依据")
             if pick == "unknown":
                 certainty = "unknown"
-            confirmation = (source.get('joint_evidence') or {}).get('confirmation') or {}
-            if not bound and row.get('score_override') is not True and confirmation.get('p') in allowed and not source.get('joint_evidence', {}).get('confirmation_conflict'):
-                pick, certainty = confirmation['p'], 'confirmed'
+            joint = source.get('joint_evidence') or {}
+            confirmation = joint.get('confirmation') or {}
+            scored_person = confirmation.get('p')
+            evidence_index = row.get('independent_basis')
+            evidence = source.get('speaker_evidence', ())
+            grounded = bool(model_explained and type(evidence_index) is int and 1 <= evidence_index <= len(evidence))
+            if grounded and evidence_index in source.get('_prior_speaker_refs', {}):
+                grounded = source['_prior_speaker_refs'][evidence_index] == pick
+            explicit_override = grounded and row.get('score_override') is True
+            candidates = source.get('candidates', ())
+            repeated = (bool(source.get('short_voice_hint')) or any(c.get('source') == 'repeated_short_audio'
+                        or c.get('repeated_short_audio') for c in candidates)
+                        or bool((joint.get('mlp') or {}).get('repeated_short_audio')))
+            visible = any(c.get('source') == 'visual_presence' and c['who'] == pick for c in candidates)
+            acoustic_support = ((pick == voice.get('pick') and voice.get('strength') == 'clear')
+                                or (pick == (joint.get('mlp') or {}).get('p') and joint.get('mlp_high')))
+            inherited = source.get('basis') == 'voice_continuity' and unresolved and pick == voice.get('pick')
+            if ((repeated or (visible or inherited) and not acoustic_support) and not bound and not confirmation
+                    and certainty == 'confirmed' and not grounded):
+                certainty = 'tentative'
+            # A different visible person can be selected provisionally. Confirming
+            # that alternative requires an independent observation of this turn.
+            visual_alternative = (model_explained and not bound and not joint.get('confirmation_conflict')
+                                  and scored_person in allowed and pick not in ('unknown', scored_person)
+                                  and visible)
+            override = explicit_override or visual_alternative
+            if visual_alternative and not grounded:
+                certainty = 'tentative'
+            if not bound and not override and scored_person in allowed and not joint.get('confirmation_conflict'):
+                pick, certainty = scored_person, 'confirmed'
                 why = '程序按同人三档分数条件确认：' + confirmation.get('rule', '')
-            relation = ('score_override' if confirmation and row.get('score_override') is True else
+            prior_override = (not bound and explicit_override and
+                              source.get('basis') in {'manual_annotation', 'context_score_override'})
+            relation = ('attribution_revision' if prior_override else 'score_override' if confirmation and override else
+                        'scene_attribution' if grounded and pick != 'unknown' else
                         "voice_only" if pick == voice.get("pick") else "semantic_only" if pick != "unknown" else "insufficient")
-            items.append(BatchItem(row["i"], "", reason=why, relevance="", identity_only=True,
+            if relation == 'semantic_only' and any(c['who'] == pick and c.get('source') in
+                    {'scene', 'visual_presence', 'recent_speaker', 'partial_audio', 'partial_audio_conflict'} for c in source.get('candidates', [])):
+                relation = 'scene_attribution'
+            answer = row.get('face_name_answer')
+            if not source.get('face_name_exchange'):
+                answer = None
+            elif isinstance(answer, dict):
+                name, index = answer.get('name'), answer.get('basis')
+                exchange = source['face_name_exchange']
+                observations = exchange['observations']
+                basis = ''
+                if exchange.get('timing'):
+                    if index == [1, 2] and len(observations) == 2:
+                        basis = '；'.join(s[:55].rstrip('。；;') for s in observations)
+                elif type(index) is int and 1 <= index <= len(observations):
+                    basis = observations[index-1]
+                answer = ({'name': name, 'basis': basis} if basis and isinstance(name, str)
+                          and name.strip() and len(name) <= 32 and name in source['text'] else 'unconfirmed')
+            elif answer != 'unconfirmed':
+                answer = None
+            items.append(BatchItem(row["i"], "", reason=why, relevance="", identity_only=True, face_name_answer=answer,
+                attribution_basis=evidence[evidence_index-1] if grounded else '',
                 speaker_pick=pick, speaker_level={"confirmed": "确定", "tentative": "可能", "unknown": "不确定"}[certainty],
                 speaker_reason=why, voice_pick=voice.get("pick", ""), voice_strength=voice.get("strength", "unavailable"),
-                semantic_pick=pick if relation == "semantic_only" else "unknown", semantic_reason=why, evidence_relation=relation))
+                semantic_pick=pick if relation in {"semantic_only", "scene_attribution"} else "unknown", semantic_reason=why, evidence_relation=relation))
         if seen != expected:
             raise ValueError("JEV输出遗漏本批发言")
         items = tuple(sorted(items, key=lambda r:r.n))

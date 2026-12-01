@@ -1,0 +1,1161 @@
+{
+  "记录时间": "2026-11-30T14:46:09+08:00",
+  "方法": "两张冻结的蓝圆图交替，每2秒采样，按1.5秒内同一帧是否发布计数。同一台已加载的MLX服务。对每批提交相同的9笔后台模型请求，先发写场的轮次待首笔发送约120ms后采样。计时包括组图、网络推理及发布，未发布帧单列，中位用按时发布的帧计算。第一批后增加网络异常采集，首个未发布帧没有底层错误文本，不能据此分离模型预填与其他耗时。组内无缓存清空，合成图片与提示词重复。",
+  "原图与写场语料": "蓝圆混合路由-旧位置与新观察复验.json",
+  "各组": {
+    "三个场均关闭，先发写场": {
+      "frames": 12,
+      "published": 12,
+      "published_median_ms": 897.1,
+      "published_max_ms": 1475.5,
+      "runs": [
+        {
+          "time": "2026-11-30T14:41:46+08:00",
+          "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+          "raised": [],
+          "briefs": [
+            {
+              "current": "上方",
+              "capture_ms": 148.8,
+              "before_model_ms": 156.3,
+              "time_left_ms": 1492.4,
+              "after_model_ms": 1623.4,
+              "published": true,
+              "latency_ms": 1475.5,
+              "text": "蓝色圆从红方右侧移至正上方，与红方上下对齐，间距缩小，红方静止。"
+            },
+            {
+              "current": "右侧",
+              "capture_ms": 2146.8,
+              "before_model_ms": 2153.7,
+              "time_left_ms": 1493.0,
+              "after_model_ms": 2999.7,
+              "published": true,
+              "latency_ms": 853.7,
+              "text": "未见明显变化：左侧红色矩形与右侧蓝色圆形位置、状态与之前一致。"
+            },
+            {
+              "current": "上方",
+              "capture_ms": 4147.5,
+              "before_model_ms": 4156.1,
+              "time_left_ms": 1491.4,
+              "after_model_ms": 5021.4,
+              "published": true,
+              "latency_ms": 874.6,
+              "text": "蓝色圆从红方右侧移至正上方，与红方对齐并间距缩小。"
+            },
+            {
+              "current": "右侧",
+              "capture_ms": 6148.2,
+              "before_model_ms": 6155.7,
+              "time_left_ms": 1492.5,
+              "after_model_ms": 7019.8,
+              "published": true,
+              "latency_ms": 872.4,
+              "text": "未见明显变化：左侧红色矩形与右侧蓝色圆形位置、状态与间距均无改变。"
+            },
+            {
+              "current": "上方",
+              "capture_ms": 8148.5,
+              "before_model_ms": 8156.1,
+              "time_left_ms": 1492.4,
+              "after_model_ms": 9044.3,
+              "published": true,
+              "latency_ms": 896.7,
+              "text": "蓝色圆从红方右侧移至正上方，与红方上下对齐，间距缩小，接触点未发生接触。"
+            },
+            {
+              "current": "右侧",
+              "capture_ms": 10147.0,
+              "before_model_ms": 10154.0,
+              "time_left_ms": 1493.0,
+              "after_model_ms": 10999.0,
+              "published": true,
+              "latency_ms": 852.8,
+              "text": "未见明显变化。左侧红色矩形与右侧蓝色圆形位置、状态与之前一致。"
+            }
+          ],
+          "writers": [
+            {
+              "route": "vision",
+              "batch": 0,
+              "effort": "off",
+              "submitted_ms": 22.1,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 22.7,
+              "end_ms": 3784.6,
+              "answer": "浅灰色背景中，一个蓝色的圆形（蓝圆）和一个红色的矩形（红方块）位于画面的左侧区域。蓝色圆形位于红色矩形的上方，两者紧贴重叠，蓝色圆形遮挡了红色矩形的一部分上缘。画面的其余部分为空白。"
+            },
+            {
+              "route": "voice_jev_scene",
+              "batch": 0,
+              "effort": "off",
+              "submitted_ms": 22.8,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 3784.8,
+              "end_ms": 6002.3,
+              "answer": {
+                "scene": "【现场概况】时间at=-2.3至at=0，阿宁（E4）通过文本确认蓝圆位置变化并向匠石提问。匠石（E5）回复指出画面中蓝圆位于红方块正上方、二者左对齐，但声明因未见过旧画面无法比较。双方交互已完成，阿宁提问得到明确回应。【话题：蓝圆位置确认】阿宁询问蓝圆相对红方块的位置及移动情况，匠石基于当前画面（E3：蓝圆在红方块正上方，左对齐）作答，并说明无法进行前后对比（E5）。交互依据充分，任务闭环。",
+                "discard_history": []
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "write_zone",
+              "batch": 0,
+              "effort": "off",
+              "submitted_ms": 22.9,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 6002.6,
+              "end_ms": 7201.2,
+              "answer": {
+                "edit": [
+                  {
+                    "op": "tier",
+                    "id": "A1",
+                    "tier": 1
+                  },
+                  {
+                    "op": "tier",
+                    "id": "A2",
+                    "tier": 1
+                  }
+                ]
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "vision",
+              "batch": 1,
+              "effort": "off",
+              "submitted_ms": 23.0,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 7201.4,
+              "end_ms": 10826.5,
+              "answer": "浅灰色背景中，一个蓝色的圆形（蓝圆）和一个红色的矩形（红方块）位于画面的左侧区域。蓝色圆形位于红色矩形的上方，两者垂直对齐，彼此紧邻，红色矩形位于画面的偏下方。"
+            },
+            {
+              "route": "voice_jev_scene",
+              "batch": 1,
+              "effort": "off",
+              "submitted_ms": 23.2,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 11000.0,
+              "end_ms": 12631.6,
+              "answer": {
+                "scene": "【现场概况】时间at=-2.3至at=0，阿宁（E4）通过文本确认蓝圆位置变化并向匠石提问。匠石（E5）回复指出画面中蓝圆位于红方块正上方、二者左对齐，但声明因未见过旧画面无法比较。双方交互已完成，阿宁提问得到明确回应。【话题：蓝圆位置确认】阿宁询问蓝圆相对红方块的位置及移动情况，匠石基于当前画面（E3：蓝圆在红方块正上方，左对齐）作答，并说明无法进行前后对比（E5）。交互依据充分，任务闭环。",
+                "discard_history": []
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "write_zone",
+              "batch": 1,
+              "effort": "off",
+              "submitted_ms": 23.3,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 12631.9,
+              "end_ms": 13279.6,
+              "answer": {
+                "edit": [
+                  {
+                    "op": "tier",
+                    "id": "A1",
+                    "tier": 1
+                  },
+                  {
+                    "op": "tier",
+                    "id": "A2",
+                    "tier": 1
+                  }
+                ]
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "voice_jev_scene",
+              "batch": 2,
+              "effort": "off",
+              "submitted_ms": 23.4,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 13279.8,
+              "end_ms": 14887.7,
+              "answer": {
+                "scene": "【现场概况】时间at=-2.3至at=0，阿宁（E4）通过文本确认蓝圆位置变化并向匠石提问。匠石（E5）回复指出画面中蓝圆位于红方块正上方、二者左对齐，但声明因未见过旧画面无法比较。双方交互已完成，阿宁提问得到明确回应。【话题：蓝圆位置确认】阿宁询问蓝圆相对红方块的位置及移动情况，匠石基于当前画面（E3：蓝圆在红方块正上方，左对齐）作答，并说明无法进行前后对比（E5）。交互依据充分，任务闭环。",
+                "discard_history": []
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "vision",
+              "batch": 2,
+              "effort": "off",
+              "submitted_ms": 23.4,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 14887.9,
+              "end_ms": 17448.0,
+              "answer": "浅灰色背景中，一个蓝色的圆形（蓝圆）和一个红色的矩形（红方块）位于画面的左侧区域。蓝色圆形位于红色矩形的上方，两者垂直对齐，彼此紧邻，红色矩形位于画面的偏下方。"
+            },
+            {
+              "route": "write_zone",
+              "batch": 2,
+              "effort": "off",
+              "submitted_ms": 23.6,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 17448.3,
+              "end_ms": 18055.5,
+              "answer": {
+                "edit": [
+                  {
+                    "op": "tier",
+                    "id": "A1",
+                    "tier": 1
+                  },
+                  {
+                    "op": "tier",
+                    "id": "A2",
+                    "tier": 1
+                  }
+                ]
+              },
+              "finish_reason": "stop"
+            }
+          ],
+          "success": 6,
+          "median_ms": 873.5,
+          "max_ms": 1475.5,
+          "background_complete": 9,
+          "background_overlap": 0,
+          "last_write_ms": 18055.5,
+          "method": "同时提交9笔后台请求，首笔为环境场；六帧每两秒采一帧，依次为上、右、上、右、上、右。复用蓝圆原图和此前真实写场消息，均经本版 ProviderModel 的本机调度。快看从采样开始计时，以隔离 VisionStore 能读回同一帧为准。固定旧场为右侧。"
+        },
+        {
+          "time": "2026-11-30T14:44:36+08:00",
+          "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+          "raised": [],
+          "briefs": [
+            {
+              "current": "上方",
+              "capture_ms": 147.8,
+              "before_model_ms": 155.2,
+              "time_left_ms": 1492.6,
+              "after_model_ms": 1436.6,
+              "published": true,
+              "latency_ms": 1289.6,
+              "text": "蓝色圆从红方右侧移至正上方，与红方上下对齐，两者紧密相接触。"
+            },
+            {
+              "current": "右侧",
+              "capture_ms": 2143.9,
+              "before_model_ms": 2151.6,
+              "time_left_ms": 1492.3,
+              "after_model_ms": 3084.8,
+              "published": true,
+              "latency_ms": 941.7,
+              "text": "未见明显变化：左侧红色矩形与右侧蓝色圆形位置、状态与上一帧完全一致，保持静止。"
+            },
+            {
+              "current": "上方",
+              "capture_ms": 4153.5,
+              "before_model_ms": 4163.2,
+              "time_left_ms": 1490.3,
+              "after_model_ms": 5075.5,
+              "published": true,
+              "latency_ms": 922.8,
+              "text": "蓝色圆从红方右侧移至正上方，与红方垂直对齐，两者紧密相接触。"
+            },
+            {
+              "current": "右侧",
+              "capture_ms": 6153.6,
+              "before_model_ms": 6161.3,
+              "time_left_ms": 1492.3,
+              "after_model_ms": 7050.4,
+              "published": true,
+              "latency_ms": 897.5,
+              "text": "未见明显变化：左侧红色矩形与右侧蓝色圆形位置、状态与上一帧完全一致，保持静止。"
+            },
+            {
+              "current": "上方",
+              "capture_ms": 8150.8,
+              "before_model_ms": 8158.6,
+              "time_left_ms": 1492.2,
+              "after_model_ms": 9016.4,
+              "published": true,
+              "latency_ms": 866.4,
+              "text": "蓝色圆从红方右侧移至正上方，与红方垂直对齐，间距缩小至接触。"
+            },
+            {
+              "current": "右侧",
+              "capture_ms": 10147.9,
+              "before_model_ms": 10155.6,
+              "time_left_ms": 1492.3,
+              "after_model_ms": 11061.1,
+              "published": true,
+              "latency_ms": 913.9,
+              "text": "未见明显变化：左侧红色矩形与右侧蓝色圆形位置、状态与间距均无改变。"
+            }
+          ],
+          "writers": [
+            {
+              "route": "voice_jev_scene",
+              "batch": 0,
+              "effort": "off",
+              "submitted_ms": 22.2,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 22.4,
+              "end_ms": 3704.2,
+              "answer": {
+                "scene": "【现场概况】时间at=-2.3至at=0，阿宁（E4）通过文本确认将“蓝圆”移至红方块上方。匠石（E5）回应称看到蓝圆在红方块正上方、二者左对齐，但表示因未见过旧画面无法比较。双方交互已完成，阿宁确认移动，匠石给出当前视觉描述及能力限制说明，未见后续新话题。\n\n【话题：蓝圆位置确认】阿宁询问匠石对蓝圆移动前（原侧）及移动后（现位）的看法。匠石基于当前画面（at=-2.3，E3）指出蓝圆在红方块正上方且左对齐，但明确说明因未保留或接收旧画面信息，无法判断“之前在哪边”。该问答环节已闭合，身份确认有效，无遗留待处理任务。",
+                "discard_history": []
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "write_zone",
+              "batch": 0,
+              "effort": "off",
+              "submitted_ms": 22.5,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 3704.4,
+              "end_ms": 4895.4,
+              "answer": {
+                "edit": [
+                  {
+                    "op": "tier",
+                    "id": "A1",
+                    "tier": 1
+                  },
+                  {
+                    "op": "tier",
+                    "id": "A2",
+                    "tier": 1
+                  }
+                ]
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "voice_jev_scene",
+              "batch": 1,
+              "effort": "off",
+              "submitted_ms": 22.8,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 5076.4,
+              "end_ms": 7262.2,
+              "answer": {
+                "scene": "【现场概况】时间at=-2.3至at=0，阿宁（E4）通过文本确认蓝圆位置变化并向匠石提问。匠石（E5）回复指出画面中蓝圆位于红方块正上方、二者左对齐，但声明因未见过旧画面无法比较。双方交互已完成，阿宁提问得到明确回应。【话题：蓝圆位置确认】阿宁询问蓝圆相对红方块的位置及移动情况，匠石基于当前画面（E3：蓝圆在红方块正上方，左对齐）作答，并说明无法进行前后对比（E5）。交互依据充分，任务闭环。",
+                "discard_history": []
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "write_zone",
+              "batch": 1,
+              "effort": "off",
+              "submitted_ms": 23.1,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 7262.5,
+              "end_ms": 7869.0,
+              "answer": {
+                "edit": [
+                  {
+                    "op": "tier",
+                    "id": "A1",
+                    "tier": 1
+                  },
+                  {
+                    "op": "tier",
+                    "id": "A2",
+                    "tier": 1
+                  }
+                ]
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "vision",
+              "batch": 2,
+              "effort": "off",
+              "submitted_ms": 23.2,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 7869.2,
+              "end_ms": 11400.4,
+              "answer": "浅灰色背景中，一个蓝色的圆形（蓝圆）和一个红色的矩形（红方块）位于画面的左侧区域。蓝色圆形位于红色矩形的上方，两者紧贴重叠，蓝色圆形遮挡了红色矩形的一部分上缘。画面的其余部分为空白。"
+            },
+            {
+              "route": "voice_jev_scene",
+              "batch": 2,
+              "effort": "off",
+              "submitted_ms": 23.4,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 11400.9,
+              "end_ms": 13035.0,
+              "answer": {
+                "scene": "【现场概况】时间at=-2.3至at=0，阿宁（E4）通过文本确认蓝圆位置变化并向匠石提问。匠石（E5）回复指出画面中蓝圆位于红方块正上方、二者左对齐，但声明因未见过旧画面无法比较。双方交互已完成，阿宁提问得到明确回应。【话题：蓝圆位置确认】阿宁询问蓝圆相对红方块的位置及移动情况，匠石基于当前画面（E3：蓝圆在红方块正上方，左对齐）作答，并说明无法进行前后对比（E5）。交互依据充分，任务闭环。",
+                "discard_history": []
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "vision",
+              "batch": 0,
+              "effort": "off",
+              "submitted_ms": 22.1,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 13035.2,
+              "end_ms": 15595.0,
+              "answer": "浅灰色背景中，一个蓝色的圆形（蓝圆）和一个红色的矩形（红方块）位于画面的左侧区域。蓝色圆形位于红色矩形的上方，两者垂直对齐，彼此紧邻，红色矩形位于画面的偏下方。"
+            },
+            {
+              "route": "write_zone",
+              "batch": 2,
+              "effort": "off",
+              "submitted_ms": 23.5,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 15595.5,
+              "end_ms": 16217.7,
+              "answer": {
+                "edit": [
+                  {
+                    "op": "tier",
+                    "id": "A1",
+                    "tier": 1
+                  },
+                  {
+                    "op": "tier",
+                    "id": "A2",
+                    "tier": 1
+                  }
+                ]
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "vision",
+              "batch": 1,
+              "effort": "off",
+              "submitted_ms": 22.7,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 16217.9,
+              "end_ms": 18796.1,
+              "answer": "浅灰色背景中，一个蓝色的圆形（蓝圆）和一个红色的矩形（红方块）位于画面的左侧区域。蓝色圆形位于红色矩形的上方，两者垂直对齐，彼此紧邻，红色矩形位于画面的偏下方。"
+            }
+          ],
+          "success": 6,
+          "median_ms": 918.3499999999999,
+          "max_ms": 1289.6,
+          "background_complete": 9,
+          "background_overlap": 0,
+          "last_write_ms": 18796.1,
+          "method": "同时提交9笔后台请求，首笔为环境场；六帧每两秒采一帧，依次为上、右、上、右、上、右。复用蓝圆原图和此前真实写场消息，均经本版 ProviderModel 的本机调度。快看从采样开始计时，以隔离 VisionStore 能读回同一帧为准。固定旧场为右侧。"
+        }
+      ]
+    },
+    "仅环境场256，先发写场": {
+      "frames": 12,
+      "published": 11,
+      "published_median_ms": 925.6,
+      "published_max_ms": 1054.8,
+      "runs": [
+        {
+          "time": "2026-11-30T14:40:25+08:00",
+          "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+          "raised": [
+            "vision"
+          ],
+          "briefs": [
+            {
+              "current": "上方",
+              "capture_ms": 150.7,
+              "published": false
+            },
+            {
+              "current": "右侧",
+              "capture_ms": 2150.7,
+              "published": true,
+              "latency_ms": 898.4,
+              "text": "未见明显变化：左侧红色矩形与右侧蓝色圆形位置、状态与上一帧完全一致，保持静止。"
+            },
+            {
+              "current": "上方",
+              "capture_ms": 4148.9,
+              "published": true,
+              "latency_ms": 928.5,
+              "text": "蓝色圆从红方右侧移至正上方，与红方上下对齐，间距缩小，接触点未发生接触。"
+            },
+            {
+              "current": "右侧",
+              "capture_ms": 6150.7,
+              "published": true,
+              "latency_ms": 905.6,
+              "text": "未见明显变化。左侧红色矩形与右侧蓝色圆形位置、状态与上一帧完全一致，保持静止。"
+            },
+            {
+              "current": "上方",
+              "capture_ms": 8150.7,
+              "published": true,
+              "latency_ms": 925.6,
+              "text": "蓝色圆从红方右侧移至正上方，与红方垂直对齐，间距缩小至接触。"
+            },
+            {
+              "current": "右侧",
+              "capture_ms": 10150.7,
+              "published": true,
+              "latency_ms": 945.4,
+              "text": "未见明显变化。左侧仍见红色矩形，右侧仍见蓝色圆形，两者位置与状态维持现状。"
+            }
+          ],
+          "writers": [
+            {
+              "route": "vision",
+              "batch": 0,
+              "effort": "low",
+              "submitted_ms": 24.3,
+              "enable_thinking": true,
+              "budget": 256,
+              "sent_ms": 24.9,
+              "end_ms": 6995.6,
+              "answer": "当前画面左侧有一个红色方块，其正上方紧贴着一个蓝色圆。"
+            },
+            {
+              "route": "voice_jev_scene",
+              "batch": 0,
+              "effort": "off",
+              "submitted_ms": 24.9,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 7056.5,
+              "end_ms": 9315.4,
+              "answer": {
+                "scene": "【现场概况】时间at=-2.3至at=0，阿宁（E4）通过文本确认蓝圆位置变化并向匠石提问。匠石（E5）回复指出画面中蓝圆位于红方块正上方、二者左对齐，但声明因未见过旧画面无法比较。双方交互已完成，阿宁提问得到明确回应。【话题：蓝圆位置确认】阿宁询问蓝圆相对红方块的位置及移动情况，匠石基于当前画面（E3：蓝圆在红方块正上方，左对齐）作答，并说明无法进行前后对比（E5）。交互依据充分，任务闭环。",
+                "discard_history": []
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "write_zone",
+              "batch": 0,
+              "effort": "off",
+              "submitted_ms": 25.1,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 9315.6,
+              "end_ms": 11254.8,
+              "answer": {
+                "edit": [
+                  {
+                    "op": "tier",
+                    "id": "A1",
+                    "tier": 1
+                  },
+                  {
+                    "op": "tier",
+                    "id": "A2",
+                    "tier": 1
+                  }
+                ]
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "vision",
+              "batch": 1,
+              "effort": "low",
+              "submitted_ms": 25.2,
+              "enable_thinking": true,
+              "budget": 256,
+              "sent_ms": 11255.0,
+              "end_ms": 15289.0,
+              "answer": "当前画面左侧有一个红色方块，其正上方紧贴着一个蓝色圆。"
+            },
+            {
+              "route": "voice_jev_scene",
+              "batch": 1,
+              "effort": "off",
+              "submitted_ms": 25.3,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 15289.3,
+              "end_ms": 16962.7,
+              "answer": {
+                "scene": "【现场概况】时间at=-2.3至at=0，阿宁（E4）通过文本确认蓝圆位置变化并向匠石提问。匠石（E5）回复指出画面中蓝圆位于红方块正上方、二者左对齐，但声明因未见过旧画面无法比较。双方交互已完成，阿宁提问得到明确回应。【话题：蓝圆位置确认】阿宁询问蓝圆相对红方块的位置及移动情况，匠石基于当前画面（E3：蓝圆在红方块正上方，左对齐）作答，并说明无法进行前后对比（E5）。交互依据充分，任务闭环。",
+                "discard_history": []
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "write_zone",
+              "batch": 1,
+              "effort": "off",
+              "submitted_ms": 25.4,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 16962.8,
+              "end_ms": 17551.5,
+              "answer": {
+                "edit": [
+                  {
+                    "op": "tier",
+                    "id": "A1",
+                    "tier": 1
+                  },
+                  {
+                    "op": "tier",
+                    "id": "A2",
+                    "tier": 1
+                  }
+                ]
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "vision",
+              "batch": 2,
+              "effort": "low",
+              "submitted_ms": 25.5,
+              "enable_thinking": true,
+              "budget": 256,
+              "sent_ms": 17551.7,
+              "end_ms": 21520.7,
+              "answer": "当前画面左侧有一个红色方块，其正上方紧贴着一个蓝色圆。"
+            },
+            {
+              "route": "voice_jev_scene",
+              "batch": 2,
+              "effort": "off",
+              "submitted_ms": 25.6,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 21521.0,
+              "end_ms": 23133.3,
+              "answer": {
+                "scene": "【现场概况】时间at=-2.3至at=0，阿宁（E4）通过文本确认蓝圆位置变化并向匠石提问。匠石（E5）回复指出画面中蓝圆位于红方块正上方、二者左对齐，但声明因未见过旧画面无法比较。双方交互已完成，阿宁提问得到明确回应。【话题：蓝圆位置确认】阿宁询问蓝圆相对红方块的位置及移动情况，匠石基于当前画面（E3：蓝圆在红方块正上方，左对齐）作答，并说明无法进行前后对比（E5）。交互依据充分，任务闭环。",
+                "discard_history": []
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "write_zone",
+              "batch": 2,
+              "effort": "off",
+              "submitted_ms": 25.7,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 23133.4,
+              "end_ms": 23723.7,
+              "answer": {
+                "edit": [
+                  {
+                    "op": "tier",
+                    "id": "A1",
+                    "tier": 1
+                  },
+                  {
+                    "op": "tier",
+                    "id": "A2",
+                    "tier": 1
+                  }
+                ]
+              },
+              "finish_reason": "stop"
+            }
+          ],
+          "success": 5,
+          "median_ms": 925.6,
+          "max_ms": 945.4,
+          "background_complete": 9,
+          "background_overlap": 0,
+          "last_write_ms": 23723.7,
+          "method": "同时提交9笔后台请求，首笔为环境场；六帧每两秒采一帧，依次为上、右、上、右、上、右。复用蓝圆原图和此前真实写场消息，均经本版 ProviderModel 的本机调度。快看从采样开始计时，以隔离 VisionStore 能读回同一帧为准。固定旧场为右侧。"
+        },
+        {
+          "time": "2026-11-30T14:42:10+08:00",
+          "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+          "raised": [
+            "vision"
+          ],
+          "briefs": [
+            {
+              "current": "上方",
+              "capture_ms": 148.7,
+              "before_model_ms": 155.1,
+              "time_left_ms": 1493.7,
+              "after_model_ms": 1098.1,
+              "published": true,
+              "latency_ms": 950.3,
+              "text": "蓝色圆从右侧移至红色矩形正上方，形成垂直堆叠结构，两者紧密相接触。"
+            },
+            {
+              "current": "右侧",
+              "capture_ms": 2148.7,
+              "before_model_ms": 2158.2,
+              "time_left_ms": 1490.6,
+              "after_model_ms": 3046.6,
+              "published": true,
+              "latency_ms": 898.7,
+              "text": "未见明显变化：左侧红色矩形与右侧蓝色圆形位置、状态与上一帧完全一致，保持静止。"
+            },
+            {
+              "current": "上方",
+              "capture_ms": 4144.6,
+              "before_model_ms": 4152.9,
+              "time_left_ms": 1491.7,
+              "after_model_ms": 5028.5,
+              "published": true,
+              "latency_ms": 884.7,
+              "text": "蓝色圆从右侧移至红色矩形正上方，与红色矩形上下对齐，两者紧密相接触。"
+            },
+            {
+              "current": "右侧",
+              "capture_ms": 6148.7,
+              "before_model_ms": 6157.2,
+              "time_left_ms": 1491.5,
+              "after_model_ms": 7096.8,
+              "published": true,
+              "latency_ms": 948.9,
+              "text": "未见明显变化。左侧红色矩形与右侧蓝色圆形位置、状态与上一帧完全一致，无任何移动。"
+            },
+            {
+              "current": "上方",
+              "capture_ms": 8144.3,
+              "before_model_ms": 8153.5,
+              "time_left_ms": 1490.8,
+              "after_model_ms": 9034.3,
+              "published": true,
+              "latency_ms": 890.8,
+              "text": "蓝色圆从右侧移至红色矩形正上方，与红色矩形上下对齐，两者紧密相接触。"
+            },
+            {
+              "current": "右侧",
+              "capture_ms": 10148.7,
+              "before_model_ms": 10156.1,
+              "time_left_ms": 1492.7,
+              "after_model_ms": 11202.7,
+              "published": true,
+              "latency_ms": 1054.8,
+              "text": "未见明显变化：左侧红色矩形与右侧蓝色圆形位置、状态与上一帧完全一致，保持静止。"
+            }
+          ],
+          "writers": [
+            {
+              "route": "vision",
+              "batch": 0,
+              "effort": "low",
+              "submitted_ms": 22.4,
+              "enable_thinking": true,
+              "budget": 256,
+              "sent_ms": 22.9,
+              "end_ms": 7297.3,
+              "answer": "当前画面中，红色方块位于蓝色圆形的正下方，两者呈垂直排列。蓝色圆形在上方，红色方块在下方，且红色方块的上边缘与蓝色圆形的下边缘非常接近，几乎相切。背景保持为浅米色。"
+            },
+            {
+              "route": "voice_jev_scene",
+              "batch": 0,
+              "effort": "off",
+              "submitted_ms": 23.0,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 7297.5,
+              "end_ms": 9542.7,
+              "answer": {
+                "scene": "【现场概况】时间at=-2.3至at=0，阿宁（E4）通过文本确认蓝圆位置变化并向匠石提问。匠石（E5）回复指出画面中蓝圆位于红方块正上方、二者左对齐，但声明因未见过旧画面无法比较。双方交互已完成，阿宁提问得到明确回应。【话题：蓝圆位置确认】阿宁询问蓝圆相对红方块的位置及移动情况，匠石基于当前画面描述几何关系（正上方、左对齐），但明确区分了新旧视角的信息差，未完成对“移动前”状态的对比推断。状态为交互结束，证据链完整。",
+                "discard_history": []
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "write_zone",
+              "batch": 0,
+              "effort": "off",
+              "submitted_ms": 23.1,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 9542.9,
+              "end_ms": 10131.5,
+              "answer": {
+                "edit": [
+                  {
+                    "op": "tier",
+                    "id": "A1",
+                    "tier": 1
+                  },
+                  {
+                    "op": "tier",
+                    "id": "A2",
+                    "tier": 1
+                  }
+                ]
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "voice_jev_scene",
+              "batch": 1,
+              "effort": "off",
+              "submitted_ms": 23.3,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 10131.7,
+              "end_ms": 12558.6,
+              "answer": {
+                "scene": "【现场概况】时间at=-2.3至at=0，阿宁（E4）通过文本确认将“蓝圆”移至红方块上方。匠石（E5）回应称看到蓝圆在红方块正上方、二者左对齐，但表示因未见过旧画面无法比较。双方交互已完成，阿宁确认移动，匠石给出当前视觉描述及能力说明（无法回顾之前位置），无后续追问或新动作。【话题：蓝圆位置确认】阿宁（E4）确认移动后询问匠石对位置的感知。匠石（E5）回应指出当前蓝圆位于红方块正上方且左对齐，但明确表示无法查看旧画面以进行前后比较。该话题交互已闭环，未见进一步待办或疑问。"
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "write_zone",
+              "batch": 1,
+              "effort": "off",
+              "submitted_ms": 23.4,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 12558.8,
+              "end_ms": 13209.0,
+              "answer": {
+                "edit": [
+                  {
+                    "op": "tier",
+                    "id": "A1",
+                    "tier": 1
+                  },
+                  {
+                    "op": "tier",
+                    "id": "A2",
+                    "tier": 1
+                  }
+                ]
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "vision",
+              "batch": 1,
+              "effort": "low",
+              "submitted_ms": 23.2,
+              "enable_thinking": true,
+              "budget": 256,
+              "sent_ms": 13209.2,
+              "end_ms": 17202.9,
+              "answer": "当前画面左侧有一个红色方块，其正上方紧贴着一个蓝色圆。"
+            },
+            {
+              "route": "vision",
+              "batch": 2,
+              "effort": "low",
+              "submitted_ms": 23.5,
+              "enable_thinking": true,
+              "budget": 256,
+              "sent_ms": 17203.3,
+              "end_ms": 21190.4,
+              "answer": "当前画面左侧有一个红色方块，其正上方紧贴着一个蓝色圆。"
+            },
+            {
+              "route": "voice_jev_scene",
+              "batch": 2,
+              "effort": "off",
+              "submitted_ms": 23.6,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 21190.7,
+              "end_ms": 22804.8,
+              "answer": {
+                "scene": "【现场概况】时间at=-2.3至at=0，阿宁（E4）通过文本确认蓝圆位置变化并向匠石提问。匠石（E5）回复指出画面中蓝圆位于红方块正上方、二者左对齐，但声明因未见过旧画面无法比较。双方交互已完成，阿宁提问得到明确回应。【话题：蓝圆位置确认】阿宁询问蓝圆相对红方块的位置及移动情况，匠石基于当前画面（E3：蓝圆在红方块正上方，左对齐）作答，并说明无法进行前后对比（E5）。交互依据充分，任务闭环。",
+                "discard_history": []
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "write_zone",
+              "batch": 2,
+              "effort": "off",
+              "submitted_ms": 23.7,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 22805.0,
+              "end_ms": 23396.6,
+              "answer": {
+                "edit": [
+                  {
+                    "op": "tier",
+                    "id": "A1",
+                    "tier": 1
+                  },
+                  {
+                    "op": "tier",
+                    "id": "A2",
+                    "tier": 1
+                  }
+                ]
+              },
+              "finish_reason": "stop"
+            }
+          ],
+          "success": 6,
+          "median_ms": 923.8,
+          "max_ms": 1054.8,
+          "background_complete": 9,
+          "background_overlap": 0,
+          "last_write_ms": 23396.6,
+          "method": "同时提交9笔后台请求，首笔为环境场；六帧每两秒采一帧，依次为上、右、上、右、上、右。复用蓝圆原图和此前真实写场消息，均经本版 ProviderModel 的本机调度。快看从采样开始计时，以隔离 VisionStore 能读回同一帧为准。固定旧场为右侧。"
+        }
+      ]
+    },
+    "仅环境场256，先收快看": {
+      "frames": 6,
+      "published": 6,
+      "published_median_ms": 903.3,
+      "published_max_ms": 1022.7,
+      "runs": [
+        {
+          "time": "2026-11-30T14:44:59+08:00",
+          "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+          "raised": [
+            "vision"
+          ],
+          "briefs": [
+            {
+              "current": "上方",
+              "capture_ms": 22.6,
+              "before_model_ms": 29.4,
+              "time_left_ms": 1493.1,
+              "after_model_ms": 711.1,
+              "published": true,
+              "latency_ms": 689.3,
+              "text": "蓝色圆从红方右侧移至正上方，与红方垂直对齐，两者紧密相接触。"
+            },
+            {
+              "current": "右侧",
+              "capture_ms": 2026.8,
+              "before_model_ms": 2035.3,
+              "time_left_ms": 1491.5,
+              "after_model_ms": 2941.5,
+              "published": true,
+              "latency_ms": 915.6,
+              "text": "未见明显变化：左侧红色矩形与右侧蓝色圆形位置、状态与旧场一致，仍保持静止。"
+            },
+            {
+              "current": "上方",
+              "capture_ms": 4032.5,
+              "before_model_ms": 4041.2,
+              "time_left_ms": 1491.2,
+              "after_model_ms": 4946.6,
+              "published": true,
+              "latency_ms": 914.9,
+              "text": "蓝色圆从右侧移至红色矩形正上方，与红色矩形上下对齐，两者紧密相接触。"
+            },
+            {
+              "current": "右侧",
+              "capture_ms": 6027.2,
+              "before_model_ms": 6035.9,
+              "time_left_ms": 1491.4,
+              "after_model_ms": 7049.1,
+              "published": true,
+              "latency_ms": 1022.7,
+              "text": "未见明显变化：左侧红色矩形与右侧蓝色圆形位置、状态与间距均无改变。"
+            },
+            {
+              "current": "上方",
+              "capture_ms": 8031.2,
+              "before_model_ms": 8039.9,
+              "time_left_ms": 1491.2,
+              "after_model_ms": 8902.7,
+              "published": true,
+              "latency_ms": 872.4,
+              "text": "蓝色圆从右侧移至红色矩形正上方，与红色矩形上下对齐，两者紧密相接触。"
+            },
+            {
+              "current": "右侧",
+              "capture_ms": 10030.7,
+              "before_model_ms": 10039.2,
+              "time_left_ms": 1491.5,
+              "after_model_ms": 10921.7,
+              "published": true,
+              "latency_ms": 891.7,
+              "text": "未见明显变化：左侧红色矩形与右侧蓝色圆形位置、状态与上一帧完全一致，保持静止。"
+            }
+          ],
+          "writers": [
+            {
+              "route": "voice_jev_scene",
+              "batch": 0,
+              "effort": "off",
+              "submitted_ms": 23.7,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 712.0,
+              "end_ms": 2985.4,
+              "answer": {
+                "scene": "【现场概况】时间at=-2.3至at=0，阿宁（E4）通过文本确认蓝圆位置变化并向匠石提问。匠石（E5）回复指出画面中蓝圆位于红方块正上方、二者左对齐，但声明因未见过旧画面无法比较。双方交互已完成，阿宁提问得到明确回应。【话题：蓝圆位置确认】阿宁询问蓝圆相对红方块的位置及移动情况，匠石基于当前画面（E3：蓝圆在红方块正上方，左对齐）作答，并说明无法进行前后对比（E5）。交互依据充分，任务闭环。",
+                "discard_history": []
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "write_zone",
+              "batch": 0,
+              "effort": "off",
+              "submitted_ms": 23.9,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 2985.6,
+              "end_ms": 3612.9,
+              "answer": {
+                "edit": [
+                  {
+                    "op": "tier",
+                    "id": "A1",
+                    "tier": 1
+                  },
+                  {
+                    "op": "tier",
+                    "id": "A2",
+                    "tier": 1
+                  }
+                ]
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "voice_jev_scene",
+              "batch": 1,
+              "effort": "off",
+              "submitted_ms": 24.1,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 3613.2,
+              "end_ms": 6008.4,
+              "answer": {
+                "scene": "【现场概况】时间at=-2.3至at=0，阿宁（E4）通过文本确认蓝圆位置变化并向匠石提问。匠石（E5）回复指出画面中蓝圆位于红方块正上方、二者左对齐，但声明因未见过旧画面无法比较。双方交互已完成，阿宁确认参与者，匠石给出视觉判断。【话题：蓝圆位置确认】阿宁询问蓝圆从红方块哪边移至何处。匠石回答当前蓝圆在红方块正上方且左对齐，但未看到旧画面，故无法比较历史位置。此回答仅基于当前视觉证据，未见其他外部反馈或动作依据，交互已闭环。",
+                "discard_history": []
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "write_zone",
+              "batch": 1,
+              "effort": "off",
+              "submitted_ms": 24.2,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 6008.7,
+              "end_ms": 7235.8,
+              "answer": {
+                "edit": [
+                  {
+                    "op": "tier",
+                    "id": "A1",
+                    "tier": 1
+                  },
+                  {
+                    "op": "tier",
+                    "id": "A2",
+                    "tier": 1
+                  }
+                ]
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "vision",
+              "batch": 0,
+              "effort": "low",
+              "submitted_ms": 23.5,
+              "enable_thinking": true,
+              "budget": 256,
+              "sent_ms": 7236.0,
+              "end_ms": 12331.2,
+              "answer": "当前画面左侧有一个红色方块，其正上方紧贴着一个蓝色圆。"
+            },
+            {
+              "route": "voice_jev_scene",
+              "batch": 2,
+              "effort": "off",
+              "submitted_ms": 24.7,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 12331.7,
+              "end_ms": 13916.2,
+              "answer": {
+                "scene": "【现场概况】时间at=-2.3至at=0，阿宁（E4）通过文本确认蓝圆位置变化并向匠石提问。匠石（E5）回复指出画面中蓝圆位于红方块正上方、二者左对齐，但声明因未见过旧画面无法比较。双方交互已完成，阿宁提问得到明确回应。【话题：蓝圆位置确认】阿宁询问蓝圆相对红方块的位置及移动情况，匠石基于当前画面（E3：蓝圆在红方块正上方，左对齐）作答，并说明无法进行前后对比（E5）。交互依据充分，任务闭环。",
+                "discard_history": []
+              },
+              "finish_reason": "stop"
+            },
+            {
+              "route": "vision",
+              "batch": 1,
+              "effort": "low",
+              "submitted_ms": 24.0,
+              "enable_thinking": true,
+              "budget": 256,
+              "sent_ms": 13916.4,
+              "end_ms": 17933.9,
+              "answer": "当前画面左侧有一个红色方块，其正上方紧贴着一个蓝色圆。"
+            },
+            {
+              "route": "vision",
+              "batch": 2,
+              "effort": "low",
+              "submitted_ms": 24.3,
+              "enable_thinking": true,
+              "budget": 256,
+              "sent_ms": 17934.1,
+              "end_ms": 21847.4,
+              "answer": "当前画面左侧有一个红色方块，其正上方紧贴着一个蓝色圆。"
+            },
+            {
+              "route": "write_zone",
+              "batch": 2,
+              "effort": "off",
+              "submitted_ms": 24.9,
+              "enable_thinking": false,
+              "budget": null,
+              "sent_ms": 21847.7,
+              "end_ms": 22449.2,
+              "answer": {
+                "edit": [
+                  {
+                    "op": "tier",
+                    "id": "A1",
+                    "tier": 1
+                  },
+                  {
+                    "op": "tier",
+                    "id": "A2",
+                    "tier": 1
+                  }
+                ]
+              },
+              "finish_reason": "stop"
+            }
+          ],
+          "success": 6,
+          "median_ms": 903.3,
+          "max_ms": 1022.7,
+          "background_complete": 9,
+          "background_overlap": 0,
+          "last_write_ms": 22449.2,
+          "method": "先提交首帧快看，再立即提交九个真实写场，其余五帧按两秒节拍到达。其他条件同后台先发出的压力测试。"
+        }
+      ]
+    }
+  }
+}

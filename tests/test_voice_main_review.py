@@ -175,6 +175,8 @@ def test_candidates_use_normalized_audio_budget_and_reuse(process):
             reused = replace(t, identity_note=json.dumps({'candidates': [{'object_id': 'lux-id', 'score': .28}]}))
             candidates, status = await c.rank_candidates(reused, who)
             assert status == 'reused_voiceprint_candidates' and candidates[0]['score'] == .28
+            assert (await c.rank_candidates(reused, who, existing_only=True))[0] == candidates
+            assert not (await c.rank_candidates(t, who, existing_only=True))[0]
             assert len(captured) == 1
             c.input_records[t.input_id]['pcm'] = b'\x00' * 1000
             _, status = await c.rank_candidates(t, who)

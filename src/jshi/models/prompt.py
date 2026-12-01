@@ -208,7 +208,7 @@ def format_turn_input(label: str, text: str, *, stimulus: str = STIMULUS_SPEECH)
 def build_system(request: ModelRequest) -> str:
     from jshi.simplified import LANGUAGE_RULE
     language = LANGUAGE_RULE
-    if request.purpose in {'subject_activity', 'voice_jev', 'voice_jev_entry', 'voice_jev_prepare', 'voice_jev_reply'}:
+    if request.purpose in {'subject_activity', 'voice_jev', 'voice_jev_entry', 'voice_jev_prepare', 'voice_jev_handoff', 'voice_jev_reply'}:
         language += '\n' + REPLY_LANGUAGE_RULE
     capability = ''
     if request.purpose in {'subject_activity', 'introspection', 'reflection', 'write_zone', 'voice_preparation'} or request.purpose.startswith('voice_jev'):
@@ -268,6 +268,8 @@ def build_user(request: ModelRequest) -> str:
     if request.wake_context:
         body = "【本轮唤起·不是人物原话】\n" + request.wake_context + "\n\n" + body
     if request.purpose == 'subject_activity':
+        if request.current_place_note:
+            body += '\n\n【与本轮原话同期的地点依据】\n' + request.current_place_note
         body += '\n\n' + result_material_note(bool((request.tool_input or '').strip()))
     prepared = getattr(request, 'preparation_context', '')
     if prepared:
@@ -282,7 +284,15 @@ def result_material_note(has_tool_material: bool) -> str:
     return '【本轮结果材料范围】\n' + status + '不能从任务摘要或自己的旧承诺补造结果；已说出不等于结果已核实。'
 
 
+def interaction_scene_text(scene: str, cognition_mode: str) -> str:
+    note = ('这是此前的交往，结合本次现场与实际交付，判断有什么值得延续。'
+            if cognition_mode == 'initiative' else '结合本批原话与当时的观察，核对先前理解。')
+    return f'【交往片场】\n{scene}\n{note}'
+
+
 def _build_user_body(request: ModelRequest) -> str:
+    if request.purpose == 'introspection' and request.cognition_mode == 'situation_review':
+        return '【我的认识过程】\n' + request.input_text
     persona = (getattr(request, "persona_user_text", "") or "").strip()
     if persona:
         return persona
@@ -311,7 +321,7 @@ def _build_user_body(request: ModelRequest) -> str:
         )
     parts.extend(_texts_of_kind(request.context, "pending_scene"))
     for scene in _texts_of_kind(request.context, 'jev_scene'):
-        parts.append('【JEV情境参考】\n' + scene + '\n此前情境可能滞后，以本批原话为先；由你判断受话对象与是否回应。')
+        parts.append(interaction_scene_text(scene, request.cognition_mode))
     memories = _memories(
         request.context,
         {text for _sid, _slabel, text, _time in segments},

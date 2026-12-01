@@ -146,12 +146,29 @@ function appSettings(){
   const voiceLabels={online:'火山在线',local:'本机离线',qwen:'本机 Qwen ASR',bailian:'阿里云百炼',deepgram:'Deepgram'};
   const voiceOptions=(names,defaultValue)=>option('project','沿用项目设置 · '+(voiceLabels[defaultValue] || defaultValue || '默认'))+names.map(n=>option(n,voiceLabels[n])).join('');
   if(launchConfig.error)return pageHeading('应用设置')+'<p role="alert">'+escapeText(launchConfig.error)+'</p>';
-  return pageHeading('应用设置')+`<div class="application-grid">
-    <form class="panel launcher" data-app="jshi"><h2>匠石项目</h2><p>启动匠石进程，在独立网页打开当前主体。</p>
-      <details open><summary>启动参数</summary><div class="launch-fields">
-      <label>对话模型<select name="chat">${option('','沿用匠石 · '+(launchConfig.current || '项目默认'))}${chatModels}</select></label>
-      <label>图像识别模型<select name="vision" aria-label="图像识别模型">${option('','沿用匠石 · '+(currentVision || '项目默认'))}${visionModels}</select></label>
+  const routeField = (name,label) => {
+    const model = launchConfig.routeModels?.[name] || '项目设置';
+    return '<label>'+label+'<select name="'+name+'">'+option('', '沿用匠石 · '+model)+chatModels+'</select></label>';
+  };
+  return `<div class="app-heading"><h1>应用设置</h1><div class="app-switch" aria-label="选择应用">
+    <button type="button" data-show-app="jshi" aria-pressed="true">匠石</button>
+    <button type="button" data-show-app="webui" aria-pressed="false">Open WebUI</button></div></div>
+    <div class="app-workspace">
+    <form class="panel launcher" data-app="jshi"><h2>匠石</h2>
+    <section><h3>模型</h3><div class="launch-fields">
+      <label>默认对话模型<select name="chat">${option('','沿用匠石 · '+(launchConfig.current || '项目默认'))}${chatModels}</select></label>
+      ${routeField('voice_jev','快思考作答')}${routeField('cognition','慢思考作答')}
+    </div><h4>三个写场</h4><div class="launch-fields">
+      <label>环境场 · 视觉理解<select name="vision">${option('','沿用匠石 · '+(currentVision || '项目默认'))}${visionModels}</select></label>
+      ${routeField('voice_jev_scene','快思考写场')}${routeField('write_zone','慢思考写场')}
       <label class="launch-key" hidden>OpenAI API Key<input name="apiKey" type="password" autocomplete="off" placeholder="已配置可留空"></label>
+      </div><details class="prompt-guide"><summary>提示词分工</summary>
+        <dl><dt>快思考作答</dt><dd>读取当前认识场，判断谁在和谁说话、是否接话或转交慢思考。有新依据时可提出修订。</dd>
+        <dt>慢思考作答</dt><dd>读取当前认识场，结合现场、对话和相关记忆决定怎样回应或行动，也可提出有依据的修订。</dd>
+        <dt>环境场</dt><dd>对照新旧画面，记录现场有什么变化。</dd>
+        <dt>快思考写场</dt><dd>整理交往片场，记录谁对谁说了什么、回应实际到了哪一步。有新依据时可更新认识场。</dd>
+        <dt>慢思考写场</dt><dd>接收已采纳的认识修订，结合本轮经历与未完事项整理当前人格的主认知片场。</dd></dl></details>
+      </section><section><h3>主体与采集</h3><div class="launch-fields">
       <label>主体<select name="subject">${subjects}</select></label>
       <label>语音识别<select name="asr">${voiceOptions(['online','local','qwen','bailian','deepgram'],launchConfig.asr)}</select></label>
       <label>语音播报<select name="tts">${voiceOptions(['online','local'],launchConfig.tts)}</select></label>
@@ -162,13 +179,18 @@ function appSettings(){
       <label>记忆模块<select name="memory">${option('','项目默认 · '+(launchConfig.defaultMemory || '默认'))}${(launchConfig.memory || []).map(m=>option(m,m)).join('')}</select></label></div>
       <small class="phone-help" hidden>手机和电脑 连接同一局域网。用配对码连接后，在交谈页开始采集。</small>
       <small>使用已有存档 · ${escapeText(launchConfig.directory || '未找到目录')}</small>
-      <small>火山识别可配合本地声纹认人。主体、入口和记忆模块在新进程启动时生效。</small></details>
+      <small>火山识别可配合本地声纹认人。主体、入口和记忆模块在新进程启动时生效。</small></section>
       <button class="primary">启动并打开匠石</button><p role="status" class="launch-status"></p></form>
-    <form class="panel launcher" data-app="webui"><h2>Open WebUI</h2><p>启动 WebUI 并打开聊天页，自动复用已运行的服务。</p>
+    <form class="panel launcher" data-app="webui" hidden><h2>Open WebUI</h2><p>启动 WebUI 并打开聊天页，自动复用已运行的服务。</p>
 
       <button class="primary">启动并打开 Open WebUI</button><p role="status" class="launch-status"></p></form></div>`;
 }
 function bindLaunchers(){
+  const switches = document.querySelectorAll('[data-show-app]');
+  switches.forEach(button => button.onclick = () => {
+    for (const target of switches) target.setAttribute('aria-pressed', String(target === button));
+    for (const form of document.querySelectorAll('.launcher')) form.hidden = form.dataset.app !== button.dataset.showApp;
+  });
   for(const form of document.querySelectorAll('.launcher')){
     const key='model-desk.launch.'+form.dataset.app;
     const saved=JSON.parse(localStorage.getItem(key) || '{}');
@@ -184,7 +206,7 @@ function bindLaunchers(){
         form.querySelector('.phone-help').hidden=!phone;
       }
       if(field){
-        field.hidden=![form.elements.chat,form.elements.vision].some(select=>select.value.startsWith('openai|'));
+        field.hidden=![...form.querySelectorAll('select')].some(select=>select.value.startsWith('openai|'));
         field.querySelector('input').disabled=field.hidden;
       }
     };
@@ -203,9 +225,17 @@ function bindLaunchers(){
       try{
         const response=await fetch('/launch/'+form.dataset.app,{method:'POST',headers:{'Content-Type':'application/json','X-Model-Desk':'1'},body:JSON.stringify(Object.fromEntries(new FormData(form)))});
         const result=await response.json();if(!response.ok)throw Error(result.error || '启动失败');
-        if(form.elements.vision?.value){
-          launchConfig.visionCurrent=form.elements.vision.value.split('|')[1];
-          form.elements.vision.options[0].textContent='沿用匠石 · '+launchConfig.visionCurrent;
+        if(form.dataset.app==='jshi'){
+          try {
+            const options=await fetch('/launch-options');
+            if(options.ok){
+              launchConfig=await options.json();
+              const current={chat:launchConfig.current, vision:launchConfig.visionCurrent, ...launchConfig.routeModels};
+              for(const [name,model] of Object.entries(current)){
+                if(form.elements[name])form.elements[name].options[0].textContent='沿用匠石 · '+(model || '项目设置');
+              }
+            }
+          } catch {}
         }
         const destination=new URL(result.url,location.href);
         if(form.dataset.app==='jshi')destination.searchParams.set('source',result.phone?'phone':'');
@@ -545,7 +575,7 @@ async function boot(){
   }finally{
     const linkedModel=models.find(m=>location.hash==='#try/'+encodeURIComponent(m.id));
     if(linkedModel)activeId=linkedModel.id;
-    render(linkedModel?.kind || (location.hash==='#apps'?'apps':'home'));
+    render(linkedModel?.kind || 'apps');
   }
 }
 boot();

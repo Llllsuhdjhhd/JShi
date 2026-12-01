@@ -126,16 +126,23 @@ def jshi_args(options, config, asr, tts):
     return args
 
 
+THINKING_ROUTES = {
+    "voice_jev": "快思考作答", "cognition": "慢思考作答",
+    "voice_jev_scene": "快思考写场", "write_zone": "慢思考写场",
+}
+
+
 def launch_options():
     # Read the CLI's effective dotenv values and catalog without opening its databases.
     script = """import json, os
 from jshi.app.cli import _load_local_env
 from jshi.app.model_settings import MODELS
-from jshi.vision.config import VisionConfig, MLX_ENDPOINT
+from jshi.vision.config import VisionConfig, mlx_deployment
 _load_local_env()
 vision=VisionConfig.from_env()
-print(json.dumps(dict(directory=os.getenv('JSHI_DATA_DIR','.jshi'),models=MODELS,
-    visionEnabled=vision.enabled,visionDefault=vision.model,visionLocal=vision.local_mlx and vision.endpoint==MLX_ENDPOINT,
+model,endpoint=mlx_deployment()
+print(json.dumps(dict(directory=os.getenv('JSHI_DATA_DIR','.jshi'),models={**MODELS,'mlx':[model]},
+    visionEnabled=vision.enabled,visionDefault=vision.model,visionLocal=vision.local_mlx and vision.endpoint==endpoint,
     asr=os.getenv('JSHI_VOICE_ASR','online'),tts=os.getenv('JSHI_VOICE_TTS','online'))))
 """
     result = subprocess.run([sys.executable,"-c",script],cwd=JSHI,
@@ -159,6 +166,11 @@ print(json.dumps(dict(directory=os.getenv('JSHI_DATA_DIR','.jshi'),models=MODELS
     config["current"] = next(iter(global_profile.get("choices",[])),{}).get("model","")
     vision_profile = saved.get("profiles",{}).get("vision", {} if config["visionLocal"] else global_profile)
     config["visionCurrent"] = next(iter(vision_profile.get("choices",[])),{}).get("model") or config["visionDefault"]
+    profiles = saved.get("profiles", {})
+    config["routeModels"] = {}
+    for name in THINKING_ROUTES:
+        profile = profiles.get(name, {} if name == "voice_jev_scene" else global_profile)
+        config["routeModels"][name] = next(iter(profile.get("choices", [])), {}).get("model", "")
     config["visionModels"] = {service:[m for m in models if m in config["models"].get(service,())]
                               for service,models in VISION_MODELS.items()}
     config["phoneAddresses"] = lan_addresses()
@@ -179,7 +191,7 @@ def voice_choices(options, config):
     return backend("asr",("mlx","online","bailian","deepgram","local","qwen")), backend("tts",("mlx","online","local"))
 
 
-def apply_models(chat, vision, key):
+def apply_models(chat, vision, key, routes=None):
     origin = f"http://127.0.0.1:{PORTS['jshi-app']}"
     with http.open(origin+"/model-settings",timeout=5) as response:
         settings = json.load(response)
@@ -211,6 +223,13 @@ def apply_models(chat, vision, key):
     if vision_profile.get("choices") and (vision_profile != current_vision or
             (chat_profile != global_profile and vision_profile == global_profile)):
         changes.append(("vision",dict(vision_profile,scope="vision")))
+    for name, choice in (routes or {}).items():
+        if name not in settings["rows"]:
+            raise ValueError(THINKING_ROUTES[name]+"在当前匠石服务中不可配置")
+        current = settings["rows"][name].get("profile") or {}
+        selected = profile_for(choice, current)
+        if selected != current or (chat_profile != global_profile and current == global_profile):
+            changes.append((name, dict(selected, scope=name)))
     if chat_profile != global_profile:
         changes.append(("all",chat_profile))
     if key and not changes:
@@ -225,8 +244,8 @@ def apply_models(chat, vision, key):
             with http.open(request,timeout=15) as response:
                 json.load(response)
         except (OSError,ValueError) as exc:
-            label = {"vision":"图像识别模型","all":"对话模型",None:"服务密钥"}[name]
-            raise ValueError(("图像识别模型已保存。" if index else "")+label+"保存失败，请重试") from exc
+            label = {**THINKING_ROUTES,"vision":"环境场模型","all":"默认对话模型",None:"服务密钥"}[name]
+            raise ValueError(("前面的模型设置已保存。" if index else "")+label+"保存失败，请重试") from exc
 
 
 
@@ -315,8 +334,12 @@ def launch_jshi(options):
     for choice, catalog in [(chat,config["models"]), (vision,config["visionModels"])]:
         if choice and choice not in {s+"|"+m for s,models in catalog.items() for m in models}:
             raise ValueError("所选模型不在项目目录中")
+    routes = {name: options[name] for name in THINKING_ROUTES if options.get(name)}
+    catalog = {service+"|"+model for service, models in config["models"].items() for model in models}
+    if any(choice not in catalog for choice in routes.values()):
+        raise ValueError("所选用途的模型不在项目目录中")
     key = options.get("apiKey","").strip()
-    if key and not any(c.startswith("openai|") for c in (chat,vision)):
+    if key and not any(c.startswith("openai|") for c in (chat,vision,*routes.values())):
         raise ValueError("请先选择 GPT 模型")
     if (not vision and config["visionLocal"] and config["visionCurrent"]==CHAT and
             (address or options.get("mode","vision")=="vision" or config["visionEnabled"])):
@@ -352,8 +375,8 @@ def launch_jshi(options):
         tmp.write_text(json.dumps(state),encoding="utf-8")
         tmp.replace(PHONE_STATE)
         wait_ready("jshi-app")
-    if chat or vision:
-        apply_models(chat,vision,key)
+    if chat or vision or routes:
+        apply_models(chat,vision,key,routes)
     query = urlencode({"asr":asr,"tts":tts,"speaker":speaker,"source":"phone" if address else ""})
     result = {"url":f"http://127.0.0.1:{PORTS['jshi-app']}/?{query}", "reused":reused}
     if address:

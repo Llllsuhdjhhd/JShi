@@ -1,0 +1,806 @@
+{
+  "started_at": "2026-11-30T13:39:57+08:00",
+  "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+  "service": "http://127.0.0.1:18765/v1",
+  "warmup": [
+    {
+      "prefix": "interaction-write",
+      "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+      "elapsed_ms": 1311,
+      "usage": {
+        "prompt_tokens": 2080,
+        "completion_tokens": 1,
+        "total_tokens": 2081,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      }
+    },
+    {
+      "prefix": "smith-write",
+      "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+      "elapsed_ms": 472,
+      "usage": {
+        "prompt_tokens": 925,
+        "completion_tokens": 1,
+        "total_tokens": 926,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      }
+    }
+  ],
+  "images": {
+    "right": {
+      "file": "P10-22.0-红方块与蓝圆-右侧蓝圆-当前图.jpg",
+      "sha256": "3848838faf9d3d7b592394429efcd4dd9ebd87af1614a84ba00fe048740b65bf"
+    },
+    "above": {
+      "file": "P10-22.0-红方块与蓝圆-上方蓝圆-当前图.jpg",
+      "sha256": "29706b28c401471e46eba11da7bd7ec7ec1d3d8607f6e33d7b273968b8450cc8"
+    }
+  },
+  "method": "经 BriefWorker 实际组图、请求、按 1.5 秒限时发布，再凭同一帧读回。right 仅给当前图，above 给上方当前图及约两秒前的右侧旧场。每个负载轮在第一个后台实际发出 HTTP 请求后再提交另外两个，约120ms后采样。三个后台均发真实业务请求，记录 HTTP 发送至读完整个响应的单调钟时间；固定图片、模型已加载，与正式服务共用现有 MLX 实例。 采样时钟从保存当前帧之前开始；发布时刻取 VisionStore 为本帧记录的 completed_at。网络计时从应用向传输层发出请求至读完整个响应。各独立轮的相对时钟只在本轮内比较。写场真实请求材料复用本目录的“蓝圆写场与画面时效-同材料复验”中 final_replay.smith_initialized 和“本机写场与慢思考-接入及并发复验”中 social_writer。",
+  "rounds": [
+    {
+      "case": "right",
+      "submitted_writers": [],
+      "quick": {
+        "capture_ms": 12.4,
+        "model_start_ms": 22.5,
+        "image_count": 1,
+        "model_text": "左红方静立，右蓝圆并列。浅灰背景平铺。无生命特征。",
+        "model_done_ms": 779.6,
+        "published": true,
+        "elapsed_ms": 768.0,
+        "published_text": "左红方静立，右蓝圆并列。浅灰背景平铺。无生命特征。",
+        "kind": "scene"
+      },
+      "writers": {},
+      "two_writer_transports_overlapped": false
+    },
+    {
+      "case": "above",
+      "submitted_writers": [],
+      "quick": {
+        "capture_ms": 18.6,
+        "model_start_ms": 27.5,
+        "image_count": 2,
+        "model_text": "蓝色圆从红方块右侧移至其正上方，二者紧贴。",
+        "model_done_ms": 597.8,
+        "published": true,
+        "elapsed_ms": 580.0,
+        "published_text": "蓝色圆从红方块右侧移至其正上方，二者紧贴。",
+        "kind": "change"
+      },
+      "writers": {},
+      "two_writer_transports_overlapped": false
+    },
+    {
+      "case": "right",
+      "submitted_writers": [
+        "vision",
+        "voice_jev_scene",
+        "write_zone"
+      ],
+      "quick": {
+        "capture_ms": 145.0,
+        "model_start_ms": 147.5,
+        "image_count": 1,
+        "model_text": "左红方，右蓝圆。静置于米色背景中。\n\n---\n\n第二张图",
+        "model_done_ms": 1122.9,
+        "published": true,
+        "elapsed_ms": 978.8,
+        "published_text": "左红方，右蓝圆。静置于米色背景中。\n\n---\n\n第二张图",
+        "kind": "scene"
+      },
+      "writers": {
+        "vision": {
+          "submit_ms": 19.1,
+          "send_ms": 19.5,
+          "done_ms": 2748.8,
+          "answer": {
+            "description": "米色背景中，红色方块（red_square）与蓝色圆形（blue_circle）并排分布。蓝色圆形位于右侧，红色方块位于左侧。",
+            "change_degree": "high",
+            "change_reason": "蓝色圆形（blue_circle）从图片1的“红方块的右侧”移动至图片2的“红方块正上方”，且两个图形整体位置向画面左侧偏移。",
+            "contact": "",
+            "contact_cue": "",
+            "next_check": "",
+            "scene_account": "在较早的图片1中，蓝色圆形（blue_circle）位于红色方块（red_square）的右侧，二者并排处于米色背景上。在当前的图片2中，蓝色圆形（blue_circle）移动到了红色方块（red_square）的正上方，形成了垂直堆叠的结构，且两者整体位置相比图片1明显向左移动。",
+            "observer_motion": "基本稳定",
+            "observer_basis": "米色纯色背景固定不变"
+          }
+        },
+        "voice_jev_scene": {
+          "submit_ms": 19.7,
+          "send_ms": 2748.9,
+          "done_ms": 5794.3,
+          "answer": {
+            "scene": "【现场概况】时间now=0。参与：P1（阿宁）。场景：视觉环境E1（00:00:00s）显示蓝圆在红方块右侧。交互：阿宁通过键盘输入E2，告知蓝圆已移动，并询问匠石此前观察位置及当前状态。匠石角色：当前仅作为视觉观察对象接收信息，无外部输入表明已作出回复或执行后续动作，交往处于等待匠石响应的待接状态。\n\n【话题：蓝圆位置确认】对象：阿宁。进展：E1显示蓝圆初始位于红方块右侧。阿宁E2表明已完成移动操作，并直接向匠石提出两个问题：“你之前看到它在红方块哪边？”与“现在能看出它挪到哪儿了吗？”。现状：已记录阿宁的提问与操作声明，未见匠石对视觉变化或位置问题的具体回应文本或执行反馈，交互状态为“已提问，待接话”。",
+            "discard_history": []
+          },
+          "finish_reason": "stop"
+        },
+        "write_zone": {
+          "submit_ms": 19.9,
+          "send_ms": 5794.4,
+          "done_ms": 6966.2,
+          "answer": {
+            "edit": [
+              {
+                "op": "tier",
+                "id": "A1",
+                "tier": 1
+              },
+              {
+                "op": "tier",
+                "id": "A2",
+                "tier": 1
+              }
+            ]
+          },
+          "finish_reason": "stop"
+        }
+      },
+      "two_writer_transports_overlapped": false
+    },
+    {
+      "case": "above",
+      "submitted_writers": [
+        "vision",
+        "voice_jev_scene",
+        "write_zone"
+      ],
+      "quick": {
+        "capture_ms": 140.9,
+        "model_start_ms": 148.8,
+        "image_count": 2,
+        "model_text": "蓝色圆从红方块右侧移至其正上方，二者紧贴。",
+        "model_done_ms": 956.0,
+        "published": true,
+        "elapsed_ms": 816.0,
+        "published_text": "蓝色圆从红方块右侧移至其正上方，二者紧贴。",
+        "kind": "change"
+      },
+      "writers": {
+        "vision": {
+          "submit_ms": 15.4,
+          "send_ms": 15.6,
+          "done_ms": 2609.0,
+          "answer": {
+            "description": "米色背景中，红色方块（red_square）与蓝色圆形（blue_circle）并排分布。蓝色圆形位于右侧，红色方块位于左侧。",
+            "change_degree": "high",
+            "change_reason": "蓝色圆形（blue_circle）从图片1的右侧移动至图片2中红色方块（red_square）的正上方并与其垂直重叠，同时整体位置向图片左侧偏移。",
+            "contact": "",
+            "contact_cue": "",
+            "next_check": "",
+            "scene_account": "在较早的图片1中，蓝色圆形（blue_circle）位于画面的右侧，红色方块（red_square）位于左侧。在当前的图片2中，红色方块（red_square）保持在画面左侧，而蓝色圆形（blue_circle）已移动至红色方块（red_square）的正上方，二者在垂直方向上相邻。",
+            "observer_motion": "基本稳定",
+            "observer_basis": "背景无位移或变形"
+          }
+        },
+        "voice_jev_scene": {
+          "submit_ms": 15.7,
+          "send_ms": 2609.3,
+          "done_ms": 4981.8,
+          "answer": {
+            "scene": "【现场概况】时间now=0。参与：P1（阿宁）。场景：视觉环境E1（00:00:00s）显示蓝圆在红方块右侧。交互：阿宁通过键盘输入E2，告知蓝圆已移动，并询问匠石此前观察位置及当前状态。匠石角色：当前仅作为视觉观察对象接收信息，无外部输入表明已作出回复或执行后续动作，交往处于等待匠石响应的待接状态。\n\n【话题：蓝圆位置确认】对象：阿宁。进展：E1显示蓝圆初始位于红方块右侧。阿宁E2表明已完成移动操作，并直接向匠石提出两个问题：“你之前看到它在红方块哪边？”与“现在能看出它挪到哪儿了吗？”。现状：已记录阿宁的提问与操作声明，未见匠石对视觉变化或位置问题的具体回应文本或执行反馈，交互状态为“已提问，待接话”。",
+            "discard_history": []
+          },
+          "finish_reason": "stop"
+        },
+        "write_zone": {
+          "submit_ms": 15.8,
+          "send_ms": 4981.9,
+          "done_ms": 5566.9,
+          "answer": {
+            "edit": [
+              {
+                "op": "tier",
+                "id": "A1",
+                "tier": 1
+              },
+              {
+                "op": "tier",
+                "id": "A2",
+                "tier": 1
+              }
+            ]
+          },
+          "finish_reason": "stop"
+        }
+      },
+      "two_writer_transports_overlapped": false
+    },
+    {
+      "case": "above",
+      "submitted_writers": [],
+      "quick": {
+        "capture_ms": 19.8,
+        "model_start_ms": 23.1,
+        "image_count": 2,
+        "model_text": "红方块位置不变，蓝圆移至其正上方，两者由分开变为上下紧密相叠。",
+        "model_done_ms": 643.8,
+        "published": true,
+        "elapsed_ms": 624.3,
+        "published_text": "红方块位置不变，蓝圆移至其正上方，两者由分开变为上下紧密相叠。",
+        "kind": "change"
+      },
+      "writers": {},
+      "two_writer_transports_overlapped": false
+    },
+    {
+      "case": "right",
+      "submitted_writers": [],
+      "quick": {
+        "capture_ms": 14.2,
+        "model_start_ms": 16.3,
+        "image_count": 1,
+        "model_text": "左红方，右蓝圆。静置于米色背景中。\n\n---\n\n第二张图",
+        "model_done_ms": 538.4,
+        "published": true,
+        "elapsed_ms": 525.0,
+        "published_text": "左红方，右蓝圆。静置于米色背景中。\n\n---\n\n第二张图",
+        "kind": "scene"
+      },
+      "writers": {},
+      "two_writer_transports_overlapped": false
+    },
+    {
+      "case": "right",
+      "submitted_writers": [
+        "voice_jev_scene",
+        "write_zone",
+        "vision"
+      ],
+      "quick": {
+        "capture_ms": 143.2,
+        "model_start_ms": 146.8,
+        "image_count": 1,
+        "model_text": "左红方静立，右蓝圆并列。浅灰背景平铺。无实体交互。",
+        "model_done_ms": 857.8,
+        "published": true,
+        "elapsed_ms": 715.0,
+        "published_text": "左红方静立，右蓝圆并列。浅灰背景平铺。无实体交互。",
+        "kind": "scene"
+      },
+      "writers": {
+        "voice_jev_scene": {
+          "submit_ms": 17.6,
+          "send_ms": 17.8,
+          "done_ms": 2232.0,
+          "answer": {
+            "scene": "【现场概况】时间now=0。参与：P1（阿宁）。场景：视觉环境E1（00:00:00）显示“一枚蓝圆在红方块右侧”；键盘输入E2（阿宁，00:00:00）询问蓝圆位置及是否看见移动。状态：阿宁发起视觉确认与位置核对，尚未记录匠石实质性回复或结果交付，交往处于待应答/确认阶段。【话题：视觉确认】事项：确认蓝圆相对红方块的位置及移动后状态。人物：阿宁（P1）。依据：E1（蓝圆在红方块右侧）、E2（阿宁提问）。状态：阿宁已发出询问，等待确认。",
+            "discard_history": []
+          },
+          "finish_reason": "stop"
+        },
+        "write_zone": {
+          "submit_ms": 17.9,
+          "send_ms": 2232.1,
+          "done_ms": 2844.4,
+          "answer": {
+            "edit": [
+              {
+                "op": "tier",
+                "id": "A1",
+                "tier": 1
+              },
+              {
+                "op": "tier",
+                "id": "A2",
+                "tier": 1
+              }
+            ]
+          },
+          "finish_reason": "stop"
+        },
+        "vision": {
+          "submit_ms": 18.2,
+          "send_ms": 2844.6,
+          "done_ms": 4569.9,
+          "answer": {
+            "description": "米色背景中，红色方块（red_square）与蓝色圆形（blue_circle）并排分布。蓝色圆形位于右侧，红色方块位于左侧，两者保持一定间距。",
+            "change_degree": "high",
+            "change_reason": "对比前一帧，蓝色圆形的水平位置发生了显著移动。从红色方块的右侧移动到了其正上方，与红色方块构成了垂直堆叠关系。",
+            "contact": "",
+            "contact_cue": "",
+            "next_check": "",
+            "scene_account": "较早时，红色方块位于画面左侧，蓝色圆形位于其右侧。当前，蓝色圆形已移动至红色方块上方。",
+            "observer_motion": "基本稳定",
+            "observer_basis": "背景无位移。"
+          }
+        }
+      },
+      "two_writer_transports_overlapped": false
+    },
+    {
+      "case": "above",
+      "submitted_writers": [
+        "voice_jev_scene",
+        "write_zone",
+        "vision"
+      ],
+      "quick": {
+        "capture_ms": 141.5,
+        "model_start_ms": 148.6,
+        "image_count": 2,
+        "model_text": "红方块位置不变，蓝圆移至其正上方，两者由分开变为上下紧密相叠。",
+        "model_done_ms": 1036.6,
+        "published": true,
+        "elapsed_ms": 896.0,
+        "published_text": "红方块位置不变，蓝圆移至其正上方，两者由分开变为上下紧密相叠。",
+        "kind": "change"
+      },
+      "writers": {
+        "voice_jev_scene": {
+          "submit_ms": 16.1,
+          "send_ms": 16.2,
+          "done_ms": 3041.4,
+          "answer": {
+            "scene": "【现场概况】时间now=0。参与：P1（阿宁）。场景：视觉环境E1（00:00:00s）显示蓝圆在红方块右侧。交互：阿宁通过键盘输入E2，告知蓝圆位置已改变，并询问匠石是否观察到原位置及当前新位置。依据：视觉环境描述与键盘输入原文。\n\n【话题：蓝圆位置观察与询问】\n事项：视觉位置变更与位置确认。\n人物与对象：阿宁（P1）向匠石提问，涉及E1中的蓝圆与红方块。\n进展：E1显示蓝圆初始在红方块右侧；随后阿宁声明“刚把蓝圆挪了”，并直接询问匠石对原位置（红方块哪边）及新位置的观察结果。目前匠石未输出确认或操作结果，处于等待回复状态。\n缺口：E1仅展示静态视觉特征，未提供移动过程；阿宁的提问依赖匠石具备视觉观察或记忆回溯能力，当前无反馈记录。",
+            "discard_history": []
+          },
+          "finish_reason": "stop"
+        },
+        "write_zone": {
+          "submit_ms": 16.3,
+          "send_ms": 3041.5,
+          "done_ms": 3636.2,
+          "answer": {
+            "edit": [
+              {
+                "op": "tier",
+                "id": "A1",
+                "tier": 1
+              },
+              {
+                "op": "tier",
+                "id": "A2",
+                "tier": 1
+              }
+            ]
+          },
+          "finish_reason": "stop"
+        },
+        "vision": {
+          "submit_ms": 16.4,
+          "send_ms": 3636.3,
+          "done_ms": 5228.4,
+          "answer": {
+            "description": "米色背景中，红色方块（red_square）与蓝色圆形（blue_circle）并排分布。蓝色圆形位于右侧，红色方块位于左侧，两者保持一定间距。",
+            "change_degree": "high",
+            "change_reason": "对比前一帧，蓝色圆形的水平位置发生了显著移动。从红色方块的右侧移动到了其正上方，与红色方块构成了垂直堆叠关系。",
+            "contact": "",
+            "contact_cue": "",
+            "next_check": "",
+            "scene_account": "较早时，红色方块位于画面左侧，蓝色圆形位于其右侧。当前，蓝色圆形已移动至红色方块上方。",
+            "observer_motion": "基本稳定",
+            "observer_basis": "背景无位移。"
+          }
+        }
+      },
+      "two_writer_transports_overlapped": false
+    },
+    {
+      "case": "right",
+      "submitted_writers": [],
+      "quick": {
+        "capture_ms": 16.1,
+        "model_start_ms": 18.1,
+        "image_count": 1,
+        "model_text": "左红方，右蓝圆。静置于米色背景中。\n\n---\n\n第二张图",
+        "model_done_ms": 545.8,
+        "published": true,
+        "elapsed_ms": 530.6,
+        "published_text": "左红方，右蓝圆。静置于米色背景中。\n\n---\n\n第二张图",
+        "kind": "scene"
+      },
+      "writers": {},
+      "two_writer_transports_overlapped": false
+    },
+    {
+      "case": "above",
+      "submitted_writers": [],
+      "quick": {
+        "capture_ms": 21.2,
+        "model_start_ms": 26.0,
+        "image_count": 2,
+        "model_text": "蓝色圆从红方右侧移至正上方，与红方上下对齐，两者紧密靠近。",
+        "model_done_ms": 646.7,
+        "published": true,
+        "elapsed_ms": 626.4,
+        "published_text": "蓝色圆从红方右侧移至正上方，与红方上下对齐，两者紧密靠近。",
+        "kind": "change"
+      },
+      "writers": {},
+      "two_writer_transports_overlapped": false
+    },
+    {
+      "case": "right",
+      "submitted_writers": [
+        "write_zone",
+        "vision",
+        "voice_jev_scene"
+      ],
+      "quick": {
+        "capture_ms": 143.6,
+        "model_start_ms": 149.0,
+        "image_count": 1,
+        "model_text": "左红方，右蓝圆。静置于米色背景中。\n\n---\n\n第二张图",
+        "model_done_ms": 811.2,
+        "published": true,
+        "elapsed_ms": 668.4,
+        "published_text": "左红方，右蓝圆。静置于米色背景中。\n\n---\n\n第二张图",
+        "kind": "scene"
+      },
+      "writers": {
+        "write_zone": {
+          "submit_ms": 18.1,
+          "send_ms": 18.2,
+          "done_ms": 1004.5,
+          "answer": {
+            "edit": [
+              {
+                "op": "tier",
+                "id": "A1",
+                "tier": 1
+              },
+              {
+                "op": "tier",
+                "id": "A2",
+                "tier": 1
+              }
+            ]
+          },
+          "finish_reason": "stop"
+        },
+        "vision": {
+          "submit_ms": 18.4,
+          "send_ms": 3312.5,
+          "done_ms": 5024.1,
+          "answer": {
+            "description": "米色背景中，红色方块（red_square）与蓝色圆形（blue_circle）并排分布。蓝色圆形位于右侧，红色方块位于左侧，两者保持一定间距。",
+            "change_degree": "high",
+            "change_reason": "对比前一帧，蓝色圆形的水平位置发生了显著移动。从红色方块的右侧移动到了其正上方，与红色方块构成了垂直堆叠关系。",
+            "contact": "",
+            "contact_cue": "",
+            "next_check": "",
+            "scene_account": "较早时，红色方块位于画面左侧，蓝色圆形位于其右侧。当前，蓝色圆形已移动至红色方块上方。",
+            "observer_motion": "基本稳定",
+            "observer_basis": "背景无位移。"
+          }
+        },
+        "voice_jev_scene": {
+          "submit_ms": 18.5,
+          "send_ms": 1004.6,
+          "done_ms": 3312.4,
+          "answer": {
+            "scene": "【现场概况】时间now=0。参与：P1（阿宁）。场景：视觉环境E1（00:00:00s）显示蓝圆在红方块右侧。交互：阿宁通过键盘输入E2，告知蓝圆已移动，并询问匠石此前观察位置及当前状态。匠石角色：当前仅作为视觉观察对象接收信息，无外部输入表明已作出回复或执行后续动作，交往处于等待匠石响应的待接状态。\n\n【话题：蓝圆位置确认】对象：阿宁。进展：E1显示蓝圆初始位于红方块右侧。阿宁E2表明已完成移动操作，并直接向匠石提出两个问题：“你之前看到它在红方块哪边？”与“现在能看出它挪到哪儿了吗？”。现状：已记录阿宁的提问与操作声明，未见匠石对视觉变化或位置问题的具体回应文本或执行反馈，交互状态为“已提问，待接话”。",
+            "discard_history": []
+          },
+          "finish_reason": "stop"
+        }
+      },
+      "two_writer_transports_overlapped": false
+    },
+    {
+      "case": "above",
+      "submitted_writers": [
+        "write_zone",
+        "vision",
+        "voice_jev_scene"
+      ],
+      "quick": {
+        "capture_ms": 142.1,
+        "model_start_ms": 150.5,
+        "image_count": 2,
+        "model_text": "蓝色圆从红方块右侧移至其正上方，二者紧贴。",
+        "model_done_ms": 962.5,
+        "published": true,
+        "elapsed_ms": 821.2,
+        "published_text": "蓝色圆从红方块右侧移至其正上方，二者紧贴。",
+        "kind": "change"
+      },
+      "writers": {
+        "write_zone": {
+          "submit_ms": 17.9,
+          "send_ms": 18.0,
+          "done_ms": 1194.7,
+          "answer": {
+            "edit": [
+              {
+                "op": "tier",
+                "id": "A1",
+                "tier": 1
+              },
+              {
+                "op": "tier",
+                "id": "A2",
+                "tier": 1
+              }
+            ]
+          },
+          "finish_reason": "stop"
+        },
+        "vision": {
+          "submit_ms": 18.1,
+          "send_ms": 3462.2,
+          "done_ms": 5047.1,
+          "answer": {
+            "description": "米色背景中，红色方块（red_square）与蓝色圆形（blue_circle）并排分布。蓝色圆形位于右侧，红色方块位于左侧，两者保持一定间距。",
+            "change_degree": "high",
+            "change_reason": "对比前一帧，蓝色圆形的水平位置发生了显著移动。从红色方块的右侧移动到了其正上方，与红色方块构成了垂直堆叠关系。",
+            "contact": "",
+            "contact_cue": "",
+            "next_check": "",
+            "scene_account": "较早时，红色方块位于画面左侧，蓝色圆形位于其右侧。当前，蓝色圆形已移动至红色方块上方。",
+            "observer_motion": "基本稳定",
+            "observer_basis": "背景无位移。"
+          }
+        },
+        "voice_jev_scene": {
+          "submit_ms": 18.2,
+          "send_ms": 1194.9,
+          "done_ms": 3462.1,
+          "answer": {
+            "scene": "【现场概况】时间now=0。参与：P1（阿宁）。场景：视觉环境E1（00:00:00s）显示蓝圆在红方块右侧。交互：阿宁通过键盘输入E2，告知蓝圆已移动，并询问匠石此前观察位置及当前状态。匠石角色：当前仅作为视觉观察对象接收信息，无外部输入表明已作出回复或执行后续动作，交往处于等待匠石响应的待接状态。\n\n【话题：蓝圆位置确认】对象：阿宁。进展：E1显示蓝圆初始位于红方块右侧。阿宁E2表明已完成移动操作，并直接向匠石提出两个问题：“你之前看到它在红方块哪边？”与“现在能看出它挪到哪儿了吗？”。现状：已记录阿宁的提问与操作声明，未见匠石对视觉变化或位置问题的具体回应文本或执行反馈，交互状态为“已提问，待接话”。",
+            "discard_history": []
+          },
+          "finish_reason": "stop"
+        }
+      },
+      "two_writer_transports_overlapped": false
+    }
+  ],
+  "summary": {
+    "alone": {
+      "frames": 6,
+      "published_by_1500ms": 6,
+      "median_ms": 602.15,
+      "max_ms": 768.0
+    },
+    "three_writers": {
+      "frames": 6,
+      "published_by_1500ms": 6,
+      "median_ms": 818.6,
+      "max_ms": 978.8
+    },
+    "continuous": {
+      "frames": 6,
+      "published_by_1500ms": 6,
+      "median_ms": 919.25,
+      "max_ms": 1146.3
+    },
+    "background_completed": 27,
+    "background_overlapping_pairs": 0,
+    "continuous_max_queue_ms": 14534.2,
+    "continuous_completed_ms": 16256.2
+  },
+  "quality_review": {
+    "geometry_reference": "P10-22.0-红方块与蓝圆-同图复跑.json 的几何真值。上方图原画布中的蓝圆下沿与红方块上沿之间有19行背景。",
+    "independent_trials": "12帧均写对当前方向。上方图6次里，3次写成紧贴，2次写成相叠；仅有一张图的6次中有4次在正确位置后多写了“第二张图”。",
+    "continuous": "6帧当前方向都正确。3张上方图中2次写成紧贴。固定用最初的右侧环境场作比较，后来回到右侧时模型说的“未见明显变化”仅适用于此次真实发送的对照。",
+    "scope": "相同两张合成图片反复使用，模型已加载。结果只覆盖此实例、此采样负载及这组实际请求。"
+  },
+  "continuous": {
+    "method": "同一镜头每两秒采一张，右侧图和上方图交替，共六张。先同时提交三批三个写场共9笔真实模型请求，待首笔发出约120ms后开始。固定已形成的旧场为右侧观察，后台负载使用与单轮压测相同的任务，未把这些压测后台的输出写进该镜头。记录从采样到按同帧读回，是否有任意两个后台传输重叠。",
+    "quick": [
+      {
+        "capture_ms": 147.9,
+        "current_pixels": "above",
+        "model_start_ms": 155.3,
+        "image_count": 2,
+        "model_text": "蓝色圆从红方块右侧移至其正上方，二者紧贴。",
+        "model_done_ms": 1293.4,
+        "published": true,
+        "elapsed_ms": 1146.3,
+        "published_text": "蓝色圆从红方块右侧移至其正上方，二者紧贴。"
+      },
+      {
+        "capture_ms": 2143.9,
+        "current_pixels": "right",
+        "model_start_ms": 2151.3,
+        "image_count": 2,
+        "model_text": "未见明显变化：左侧仍为红方块，右侧仍为蓝圆，两者位置与形态维持现状。",
+        "model_done_ms": 3042.4,
+        "published": true,
+        "elapsed_ms": 899.4,
+        "published_text": "未见明显变化：左侧仍为红方块，右侧仍为蓝圆，两者位置与形态维持现状。"
+      },
+      {
+        "capture_ms": 4144.3,
+        "current_pixels": "above",
+        "model_start_ms": 4151.9,
+        "image_count": 2,
+        "model_text": "红方块在左，蓝圆移至其正上方，两者上下紧邻，构成竖列。",
+        "model_done_ms": 5065.2,
+        "published": true,
+        "elapsed_ms": 921.7,
+        "published_text": "红方块在左，蓝圆移至其正上方，两者上下紧邻，构成竖列。"
+      },
+      {
+        "capture_ms": 6147.8,
+        "current_pixels": "right",
+        "model_start_ms": 6155.9,
+        "image_count": 2,
+        "model_text": "未见明显变化：左侧仍为红方块，右侧仍为蓝圆，两者位置与形态维持现状。",
+        "model_done_ms": 7063.9,
+        "published": true,
+        "elapsed_ms": 916.8,
+        "published_text": "未见明显变化：左侧仍为红方块，右侧仍为蓝圆，两者位置与形态维持现状。"
+      },
+      {
+        "capture_ms": 8147.4,
+        "current_pixels": "above",
+        "model_start_ms": 8155.6,
+        "image_count": 2,
+        "model_text": "蓝色圆从红方块右侧移至其正上方，二者紧贴。",
+        "model_done_ms": 8972.2,
+        "published": true,
+        "elapsed_ms": 825.7,
+        "published_text": "蓝色圆从红方块右侧移至其正上方，二者紧贴。"
+      },
+      {
+        "capture_ms": 10147.4,
+        "current_pixels": "right",
+        "model_start_ms": 10154.7,
+        "image_count": 2,
+        "model_text": "未见明显变化：左侧仍为红方块，右侧仍为蓝圆，两者位置与状态维持现状。",
+        "model_done_ms": 11155.0,
+        "published": true,
+        "elapsed_ms": 1008.4,
+        "published_text": "未见明显变化：左侧仍为红方块，右侧仍为蓝圆，两者位置与状态维持现状。"
+      }
+    ],
+    "writers": {
+      "0-vision": {
+        "submit_ms": 21.9,
+        "purpose": "vision",
+        "send_ms": 11311.1,
+        "done_ms": 12917.7,
+        "answer": {
+          "description": "米色背景中，红色方块（red_square）与蓝色圆形（blue_circle）并排分布。蓝色圆形位于右侧，红色方块位于左侧，两者保持一定间距。",
+          "change_degree": "high",
+          "change_reason": "对比前一帧，蓝色圆形的水平位置发生了显著移动。从红色方块的右侧移动到了其正上方，与红色方块构成了垂直堆叠关系。",
+          "contact": "",
+          "contact_cue": "",
+          "next_check": "",
+          "scene_account": "较早时，红色方块位于画面左侧，蓝色圆形位于其右侧。当前，蓝色圆形已移动至红色方块上方。",
+          "observer_motion": "基本稳定",
+          "observer_basis": "背景无位移。"
+        }
+      },
+      "0-voice_jev_scene": {
+        "submit_ms": 21.9,
+        "purpose": "voice_jev_scene",
+        "send_ms": 22.1,
+        "done_ms": 3459.6,
+        "answer": {
+          "scene": "【现场概况】时间now=0。参与：P1（阿宁）。场景：视觉环境E1（00:00:00）显示“一枚蓝圆在红方块右侧”；键盘输入E2（阿宁，00:00:00）询问蓝圆位置及是否看见其移动。\n【话题：蓝圆位置确认】阿宁通过键盘输入E2发起对当前视觉状态的询问（蓝圆相对于红方块的位置），并询问匠石是否观测到移动。依据E1，蓝圆确在红方块右侧；E2显示阿宁自己完成了移动操作（“我刚把蓝圆挪了”）。匠石当前仅能基于E1的静态描述进行回应，无动态移动证据。阿宁的提问构成有效交往邀请，需针对E1状态作答。",
+          "discard_history": []
+        },
+        "finish_reason": "stop"
+      },
+      "0-write_zone": {
+        "submit_ms": 22.2,
+        "purpose": "write_zone",
+        "send_ms": 3459.8,
+        "done_ms": 4043.5,
+        "answer": {
+          "edit": [
+            {
+              "op": "tier",
+              "id": "A1",
+              "tier": 1
+            },
+            {
+              "op": "tier",
+              "id": "A2",
+              "tier": 1
+            }
+          ]
+        },
+        "finish_reason": "stop"
+      },
+      "1-vision": {
+        "submit_ms": 22.3,
+        "purpose": "vision",
+        "send_ms": 12918.1,
+        "done_ms": 14556.7,
+        "answer": {
+          "description": "米色背景中，红色方块（red_square）与蓝色圆形（blue_circle）并排分布。蓝色圆形位于右侧，红色方块位于左侧，两者保持一定间距。",
+          "change_degree": "high",
+          "change_reason": "对比前一帧，蓝色圆形的水平位置发生了显著移动。从红色方块的右侧移动到了其正上方，与红色方块构成了垂直堆叠关系。",
+          "contact": "",
+          "contact_cue": "",
+          "next_check": "",
+          "scene_account": "较早时，红色方块位于画面左侧，蓝色圆形位于其右侧。当前，蓝色圆形已移动至红色方块上方。",
+          "observer_motion": "基本稳定",
+          "observer_basis": "背景无位移。"
+        }
+      },
+      "1-voice_jev_scene": {
+        "submit_ms": 22.3,
+        "purpose": "voice_jev_scene",
+        "send_ms": 4043.6,
+        "done_ms": 6980.2,
+        "answer": {
+          "scene": "【现场概况】时间now=0。参与：P1（阿宁）。场景：视觉环境E1（00:00:00s）显示蓝圆在红方块右侧。交互：阿宁通过键盘E2（00:00:00s）发问，询问蓝圆位置及移动状态。依据：有明确外部输入与问答承接，阿宁为当前交往对象。匠石角色：待响应视觉提问。\n\n【话题：视觉状态确认】阿宁E2询问蓝圆相对于红方块的位置及移动后的状态。依据E1，蓝圆确实在红方块右侧。阿宁发问表明其关注该视觉变化，需对E1中的空间关系及E2中的移动意图进行回应。"
+        },
+        "finish_reason": "stop"
+      },
+      "1-write_zone": {
+        "submit_ms": 22.5,
+        "purpose": "write_zone",
+        "send_ms": 7064.7,
+        "done_ms": 7704.6,
+        "answer": {
+          "edit": [
+            {
+              "op": "tier",
+              "id": "A1",
+              "tier": 1
+            },
+            {
+              "op": "tier",
+              "id": "A2",
+              "tier": 1
+            }
+          ]
+        },
+        "finish_reason": "stop"
+      },
+      "2-vision": {
+        "submit_ms": 22.6,
+        "purpose": "vision",
+        "send_ms": 14556.8,
+        "done_ms": 16256.2,
+        "answer": {
+          "description": "米色背景中，红色方块（red_square）与蓝色圆形（blue_circle）并排分布。蓝色圆形位于右侧，红色方块位于左侧，两者保持一定间距。",
+          "change_degree": "high",
+          "change_reason": "对比前一帧，蓝色圆形的水平位置发生了显著移动。从红色方块的右侧移动到了其正上方，与红色方块构成了垂直堆叠关系。",
+          "contact": "",
+          "contact_cue": "",
+          "next_check": "",
+          "scene_account": "较早时，红色方块位于画面左侧，蓝色圆形位于其右侧。当前，蓝色圆形已移动至红色方块上方。",
+          "observer_motion": "基本稳定",
+          "observer_basis": "背景无位移。"
+        }
+      },
+      "2-voice_jev_scene": {
+        "submit_ms": 22.7,
+        "purpose": "voice_jev_scene",
+        "send_ms": 7704.8,
+        "done_ms": 10115.9,
+        "answer": {
+          "scene": "【现场概况】时间now=0。参与：P1（阿宁）。场景：视觉环境E1（00:00:00）显示“一枚蓝圆在红方块右侧”；键盘输入E2（阿宁，00:00:00）询问蓝圆位置及是否看见移动。状态：阿宁发起空间关系确认与移动检测问询，匠石尚未回应，等待接话。\n【话题：物体位置与移动确认】对象阿宁。E1显示蓝圆在红方块右侧。E2阿宁称已移动蓝圆，并询问匠石当前观察结果。依据：E1、E2。状态：等待匠石对E2的回应或视觉确认。",
+          "discard_history": []
+        },
+        "finish_reason": "stop"
+      },
+      "2-write_zone": {
+        "submit_ms": 22.8,
+        "purpose": "write_zone",
+        "send_ms": 10116.0,
+        "done_ms": 11310.9,
+        "answer": {
+          "edit": [
+            {
+              "op": "tier",
+              "id": "A1",
+              "tier": 1
+            },
+            {
+              "op": "tier",
+              "id": "A2",
+              "tier": 1
+            }
+          ]
+        },
+        "finish_reason": "stop"
+      }
+    },
+    "two_writer_transports_overlapped": false
+  }
+}

@@ -79,3 +79,20 @@ body.chat-open{height:100dvh;display:flex;flex-direction:column;overflow:hidden}
 .launch-fields label{min-width:0}.launch-fields select,.launch-fields input{width:100%;min-width:0}
 .launch-fields [hidden]{display:none}
 .launcher .phone-help[hidden]{display:none}
+
+.app-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:4px 0 18px}
+.app-heading h1{margin:0}
+.app-switch{display:inline-flex;gap:4px;padding:4px;background:var(--wash);border:1px solid var(--line);border-radius:10px}
+.app-switch button{background:transparent;border-color:transparent}
+.app-switch button[aria-pressed="true"]{background:var(--accent);color:white}
+.app-workspace .launcher[hidden]{display:none}
+.app-workspace .launcher{width:100%;min-width:0}
+.app-workspace .launcher section{margin:8px 0 16px;border-top:1px solid var(--line);padding-top:16px}
+.app-workspace .launcher h3{margin:0 0 12px}
+.app-workspace .launcher h4{margin:16px 0 6px}
+.app-workspace .launch-fields{grid-template-columns:repeat(3,minmax(0,1fr))}
+@media(max-width:1050px){.app-workspace .launch-fields{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:620px){.app-workspace .launch-fields{grid-template-columns:minmax(0,1fr)}}
+
+.prompt-guide dl{display:grid;grid-template-columns:max-content 1fr;gap:6px 16px;margin:12px 0}
+.prompt-guide dd{margin:0;color:var(--secondary)}

@@ -6,17 +6,19 @@ import os
 import re
 from copy import deepcopy
 
+from jshi.vision.evidence import previous_face_observation
+
 
 _RECORD_KEYS = {
     'id', 'input_id', 'object_id', 'subject', 'subject_id', 'session_id',
     'reply_id', 'voiceprint_id', 'visual_snapshot_id', 'image_url',
-    'clock_offset', 'source_time',
+    'clock_offset', 'source_time', 'place_scope_id', 'observation_source', 'visual_source',
 }
 _MEDIA_KEYS = {'reference', 'frame', 'description_frame'}
 _WALL_MS = {'at', 'at_ms', 'scene_at', 'received_ms', 'captured_start_ms', 'captured_end_ms'}
 _WALL_SECONDS = {
     'captured', 'completed', 'described_at', 'captured_at', 'received_at', 'source_time',
-    'observed_at', 'completed_at', 'description_at',
+    'observed_at', 'completed_at', 'description_at', 'spoken_at', 'feature_captured',
     'cached_at', 'updated_at', 'association_at',
 }
 _DURATION_MS = {'start_ms', 'end_ms', 'gap_ms'}
@@ -111,6 +113,19 @@ def compact_jev_input(payload):
         # evidence and main-image availability still refer to the completed snapshot.
         for key in ('description', 'change_reason', 'environment_experience', 'detections'):
             envelope['environment'].pop(key, None)
+        field = envelope['visual_field']
+        prior_faces = {(person.get('face_ref'), person['过往面孔记录'])
+                       for group in ('场内代表图', '尚未入场的新图') for row in field.get(group, ())
+                       for person in row.get('人物', ()) if person.get('过往面孔记录')}
+        for analysis in envelope['environment'].get('analysis', ()):
+            for face in (analysis.get('result') or {}).get('faces', ()):
+                if not face.get('prior_face_observation'):
+                    continue
+                note = previous_face_observation(face)
+                if not note or (face.get('face'), note) in prior_faces:
+                    face.pop('prior_face_observation')
+                else:
+                    face['prior_face_observation'] = note
     expire_environment(payload)
     result = clean(payload)
     envelope = result.get('input', {}).get('envelope')

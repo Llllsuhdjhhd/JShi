@@ -8,6 +8,7 @@ from uuid import uuid4
 from pathlib import Path
 from functools import wraps
 from threading import RLock, Lock
+from .spoken_names import SCHEMA as SPOKEN_NAME_SCHEMA, WRITTEN_OR_SPELLED, refresh_spellings
 
 
 _LOCKS={}
@@ -27,7 +28,7 @@ class AcquaintanceStore:
     def __init__(self, path):
         self.path = str(path)
         with self.connect() as db:
-            db.executescript("""
+            db.executescript(SPOKEN_NAME_SCHEMA + """
                 CREATE TABLE IF NOT EXISTS acquaintance_events(
                     subject TEXT NOT NULL, id TEXT NOT NULL, person TEXT NOT NULL,
                     kind TEXT NOT NULL, payload TEXT NOT NULL, at REAL NOT NULL,
@@ -86,20 +87,179 @@ class AcquaintanceStore:
 
     def context(self, subject, person):
         rows = self.events(subject,person)
-        names = [r['payload']['name'] for r in rows if r['kind']=='reported_name']
+        names = [(r['at'], r['payload']['name']) for r in rows if r['kind']=='reported_name']
+        with closing(self.connect()) as db:
+            claims = db.execute('SELECT name,certainty,at,basis FROM usable_spoken_names WHERE subject=? AND person=? '
+                                'AND person!="" ORDER BY at DESC', (subject, person)).fetchall()
+            names.extend((at, name) for name, certainty, at, basis in claims
+                         if certainty == 'confirmed' and basis not in ('spoken_nickname','manual_rename'))
+            verified = [(at,name) for name,certainty,at,basis in claims
+                        if certainty=='confirmed' and basis in WRITTEN_OR_SPELLED and basis!='manual_rename']
+            reported = max(verified or names)[1] if names else ''
+            spelling = max(verified)[1] if verified else ''
+            if reported and not spelling:
+                from .name_sound import similar_spoken_name
+                manual = next((name for name,certainty,_,basis in claims if basis=='manual_rename'
+                               and certainty=='confirmed' and similar_spoken_name(name,reported)), '')
+                if manual:
+                    reported = spelling = manual
+            possible = list(dict.fromkeys(name for name, certainty, _, _ in claims if certainty == 'possible'))
+            if (possible or reported and not spelling) and db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='object_profiles'").fetchone():
+                profile = db.execute('SELECT label,aliases,source FROM object_profiles WHERE object_id=?', (person,)).fetchone()
+                if profile:
+                    registered = {name.casefold() for name in (profile[0], *json.loads(profile[1]))}
+                    if reported.casefold() in registered and profile[2] not in ('voice_anonymous', 'voice_self_introduction'):
+                        spelling = reported
+                    possible = [name for name in possible if name.casefold() not in registered]
+            established = {name.casefold() for _, name in names}
+            possible = [name for name in possible if name.casefold() not in established]
+            options = self._spelling_options(db, subject, person)
         questions = [r for r in rows if r['kind'] in {'name_question_played','name_question_sent'}]
         visits = {r['payload'].get('session') for r in rows if r['kind']=='encounter'}
-        return {'recorded_encounters':len(visits), 'reported_name': names[-1] if names else '',
+        return {'recorded_encounters':len(visits), 'reported_name': reported,
+                **({'confirmed_name_spelling':spelling} if spelling else {}),
+                **({'possible_reported_names': possible[:3]} if possible else {}),
+                **({'name_spelling_question':f'同一称呼在语音里听出了不同的字。已有写法“{options[0]}”，字形待核。适合时主动问一次名字用的是哪个字。'} if options else {}),
                 'name_asked':bool(questions), 'name_declined':any(r['kind']=='name_declined' for r in rows), 'first_encounter_recorded':bool(visits),
                 'basis':'已记录的交往；无记录不证明从未相识'}
 
+    def record_name_claim(self, subject, session, input_id, name, original, basis, *, person='', certainty=''):
+        # Retries preserve subsequent speaker revisions. Preserve the actual utterance, too.
+        with closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            saved = db.execute('INSERT OR IGNORE INTO spoken_name_claims '
+                       '(subject,session,input_id,name,original_text,basis,person,certainty,at) '
+                       'VALUES(?,?,?,?,?,?,?,?,?)',
+                       (subject, session, input_id, name, original, basis, person, certainty, time()))
+            if not saved.rowcount and basis=='spelling_confirmation' and person and certainty=='confirmed':
+                old = db.execute("""SELECT basis FROM spoken_name_claims WHERE subject=? AND session=? AND input_id=?
+                                    AND original_text=? AND person=?""",(subject,session,input_id,original,person)).fetchone()
+                if old and old[0] not in WRITTEN_OR_SPELLED:
+                    db.execute('UPDATE spoken_name_claims SET name=?,basis=?,certainty=? WHERE subject=? AND session=? AND input_id=?',
+                               (name,basis,certainty,subject,session,input_id))
+                    refresh_spellings(db,subject,person)
+            if saved.rowcount and person:
+                refresh_spellings(db, subject, person)
+
+    def attribute_name_claim(self, subject, session, input_id, person, certainty):
+        with closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            before = self._utterance_name_owners(db, subject, session, [input_id])
+            self._set_name_owners(db, subject, session, before, dict.fromkeys(before, (person, certainty)))
+
+    @staticmethod
+    def _utterance_name_owners(db, subject, session, inputs):
+        owners = {}
+        for iid in inputs:
+            prefix = iid + ':nickname:'
+            rows = db.execute(
+                'SELECT input_id,person,certainty FROM spoken_name_claims WHERE subject=? AND session=? '
+                "AND (input_id=? OR (basis='spoken_nickname' AND substr(input_id,1,?)=?))",
+                (subject, session, iid, len(prefix), prefix))
+            owners.update((claim, (person, certainty)) for claim, person, certainty in rows)
+        return owners
+
+    @staticmethod
+    def _set_name_owners(db, subject, session, before, after):
+        people = set()
+        for claim, (person, certainty) in after.items():
+            if claim not in before or before[claim] == (person, certainty):
+                continue
+            db.execute('DELETE FROM spoken_spelling_holds WHERE subject=? AND session=? AND input_id=?',
+                       (subject, session, claim))
+            db.execute('UPDATE spoken_name_claims SET person=?,certainty=? WHERE subject=? AND session=? AND input_id=?',
+                       (person, certainty, subject, session, claim))
+            people.update((before[claim][0], person))
+        for owner in people - {''}:
+            refresh_spellings(db, subject, owner)
+
+    def link_name_claims(self, link, subject, session, inputs, target, *, active):
+        with closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            payload = json.loads(db.execute('SELECT payload FROM person_link_facts WHERE link=?', (link,)).fetchone()[0])
+            before = self._utterance_name_owners(db, subject, session, inputs)
+            saved = payload.get('prior_name_claims')
+            if saved is None:
+                # A revocation can reach a pending job before its first application.
+                if not active and 'prior_name_claims' in payload:
+                    return
+                saved = dict(before) if active else {}
+                # Earlier receipts grouped names under the main claim. If that
+                # write already ran, its recorded prior is all that survives.
+                for iid, previous in payload.get('prior_name_owners', {}).items():
+                    for claim, current in before.items():
+                        if claim == iid or claim.startswith(iid + ':nickname:'):
+                            saved[claim] = previous if claim == iid or current == (target, 'confirmed') else current
+                payload['prior_name_claims'] = saved
+                db.execute('UPDATE person_link_facts SET payload=? WHERE link=?',
+                           (json.dumps(payload, ensure_ascii=False), link))
+            after = dict.fromkeys(saved, (target, 'confirmed')) if active else saved
+            self._set_name_owners(db, subject, session, before, after)
+
+    @staticmethod
+    def _spelling_options(db, subject, person):
+        rows = db.execute("""SELECT h.established,c.name FROM spoken_spelling_holds h
+            JOIN spoken_name_claims c USING(subject,session,input_id)
+            WHERE c.subject=? AND c.person=? AND h.needs_check=1 ORDER BY c.at DESC,c.rowid DESC""",
+            (subject,person)).fetchall()
+        if not rows:
+            return ()
+        anchor = rows[0][0]
+        return tuple(dict.fromkeys([anchor, *(name for established,name in rows if established==anchor)]))[:3]
+
+    def spelling_options(self, subject, person):
+        with closing(self.connect()) as db:
+            return self._spelling_options(db, subject, person)
+
+    def established_spelling(self, subject, session, input_id):
+        with closing(self.connect()) as db:
+            row = db.execute('SELECT established FROM spoken_spelling_holds WHERE subject=? AND session=? AND input_id=?',
+                             (subject,session,input_id)).fetchone()
+        return row[0] if row else ''
+
+    def name_claim(self, subject, session, input_id):
+        with closing(self.connect()) as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute('SELECT * FROM spoken_name_claims WHERE subject=? AND session=? AND input_id=?',
+                             (subject, session, input_id)).fetchone()
+        return dict(row) if row else None
+
+    def possible_names_for(self, subject, people):
+        people = tuple(set(filter(None, people)))
+        if not people:
+            return {}
+        placeholders = ','.join('?' for _ in people)
+        with closing(self.connect()) as db:
+            candidates = db.execute("SELECT DISTINCT person FROM spoken_name_claims WHERE subject=? "
+                                    f"AND certainty='possible' AND person IN ({placeholders})",
+                                    (subject, *people)).fetchall()
+        return {person: names for (person,) in candidates
+                if (names := self.context(subject, person).get('possible_reported_names'))}
+
     @serialized
-    def link(self, subject, source, target, input_ids, *, basis, modules=(), link_id=None):
+    def link(self, subject, source, target, input_ids, *, basis, modules=(), link_id=None, facts=None):
         ids = tuple(dict.fromkeys(input_ids))
         if not source or not target or source==target or not ids or any(not isinstance(i,str) or not i for i in ids):
             raise ValueError('人物关联需要不同对象及明确输入范围')
         if basis not in {'manual_selection','manual_annotation','verified_voice'}:
             raise ValueError('自报姓名或语义猜测不能合并人物')
+        if basis == 'verified_voice':
+            evidence = (facts or {}).get('verified_voice_evidence') or {}
+            trigger = evidence.get('trigger') or {}
+            proofs = evidence.get('utterances') or {}
+            if (evidence.get('version') != 1 or trigger.get('method') != 'voiceprint_match'
+                    or trigger.get('target_person') != target or not trigger.get('input_id')
+                    or trigger['input_id'] in ids or set(proofs) != set(ids)):
+                raise ValueError('声纹关联需要触发句和每条旧句的独立归属依据')
+            for iid in ids:
+                proof = proofs[iid]
+                if (proof.get('input_id') != iid or proof.get('source_person') != source
+                        or proof.get('target_person') != target or not proof.get('original_text')
+                        or not proof.get('confirmation_rule') or not proof.get('voice_candidates')
+                        or proof.get('attribution_method') not in ('score_confirmation', 'jev_attribution')
+                        or proof['attribution_method'] == 'jev_attribution' and not proof.get('judgment')):
+                    raise ValueError('声纹关联的旧句缺少自己的声音或综合归属依据')
         key = link_id or uuid4().hex
         values = (key,subject,source,target,json.dumps(ids),basis)
         with self.connect() as db:
@@ -110,6 +270,9 @@ class AcquaintanceStore:
             if old and old != values:
                 raise ValueError('关联ID不能用于另一组证据')
             db.execute('INSERT OR IGNORE INTO person_links VALUES(?,?,?,?,?,?,1,?)',(*values,time()))
+            if facts is not None:
+                db.execute('INSERT OR IGNORE INTO person_link_facts VALUES(?,?)',
+                           (key, json.dumps(facts, ensure_ascii=False)))
             for module in modules:
                 db.execute("INSERT OR IGNORE INTO person_link_jobs VALUES(?,?,1,'pending','')",(key,module))
         return key

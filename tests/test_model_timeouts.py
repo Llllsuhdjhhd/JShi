@@ -94,7 +94,7 @@ def test_body_timeout_is_clear_and_single_attempt(delayed_server, records):
 
 @pytest.mark.parametrize('purpose,limit', [
     ('cognition', COGNITION_TIMEOUT_S), ('voice_jev', 7.0),
-    ('vision', 7.0), ('tool_wrap', 7.0), ('tool_plan', 45.0),
+    ('vision', 7.0), ('tool_wrap', 45.0), ('tool_plan', 45.0),
 ])
 def test_route_limits_do_not_slow_the_gate(purpose, limit):
     assert chain(purpose)[0].timeout == limit

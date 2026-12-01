@@ -3,6 +3,7 @@ const html=fs.readFileSync(require('node:path').join(__dirname,'../src/jshi/app/
 class Element {
   constructor(){this.children=[];this.style={};this.value='';this.textContent='';const classes=new Set();this.classList={add:x=>classes.add(x),remove:x=>classes.delete(x),contains:x=>classes.has(x)};}
   appendChild(x){x.parent=this;this.children.push(x);}
+  insertBefore(x,reference){assert.equal(reference.parent,this);x.parent=this;this.children.splice(this.children.indexOf(reference),0,x);}
   prepend(x){x.parent=this;this.children.unshift(x);}
   replaceChildren(...xs){this.children=[];xs.forEach(x=>this.appendChild(x));}
   add(x){this.appendChild(x);}
@@ -401,6 +402,39 @@ assert.equal(vm.runInContext(`inputRows.get('clock-new').p.modelUi.steps.has('fi
 assert.match(vm.runInContext(`wallClock(1793970000010)`,ctx),/^\d{2}:\d{2}:\d{2}$/);
 assert.ok(vm.runInContext(`inputRows.get('clock-old').p.modelUi.panelBody.textContent.indexOf('主引擎开始')<inputRows.get('clock-old').p.modelUi.panelBody.textContent.indexOf('本轮完成')`,ctx));
 console.log('Pipeline ownership: delayed completion stays with original input; full wall clock passed');
+// The final ASR slice arrived 38 ms late but was spoken before the sentence.
+vm.runInContext(`
+const capturedSpeaker={label:'待核',track_id:'7'};
+message({type:'timeline',input_id:'body',capture_id:'phone',start_ms:256321,end_ms:257821,received_at_ms:1796121265633,text:'你知道我跟你一起在哪里吗',speaker:capturedSpeaker});
+message({type:'timeline',input_id:'prefix',capture_id:'phone',start_ms:256161,end_ms:256242,received_at_ms:1796121265671,text:'那',speaker:capturedSpeaker});
+message({type:'model_status',call_id:'old-gate',input_ids:['body'],purpose:'接话判断',model:'fixture',state:'calling'});
+message({type:'jev_completeness',input_ids:['body'],route:'background',failed:true,failure_kind:'stale',stale_causes:['source']});
+message({type:'flow_phase',input_ids:['prefix','body'],lane:'input',stage:'prepare'});
+message({type:'jev_completeness',input_ids:['prefix','body'],route:'background',failed:true,failure_kind:'timeout',fallback_to_main:false});
+message({type:'model_status',call_id:'old-gate',input_ids:['body'],purpose:'接话判断',model:'fixture',state:'completed'});
+message({type:'turn_complete',input_ids:[],outcome:'completed'});
+message({type:'jev_reply',route:'self_reply',input_ids:[]});
+message({type:'model_status',call_id:'autonomous',input_ids:[],model:'background',state:'completed'});
+`,ctx);
+assert.equal(vm.runInContext("Array.from($('log').children).filter(p=>['prefix','body'].includes(p.inputId)).map(p=>p.inputId).join(',')",ctx),'prefix,body');
+assert.equal(vm.runInContext("latestModelInput.inputId",ctx),'body');
+for(const id of ['prefix','body']){
+  assert.equal(vm.runInContext(`inputRows.get('${id}').p.modelUi.button.textContent`,ctx),'模型 · 快思考超时 · 本次未交主认知');
+  assert.equal(vm.runInContext(`inputRows.get('${id}').p.modelUi.calls.has('autonomous')`,ctx),false);
+}
+assert.match(vm.runInContext("inputRows.get('body').p.modelUi.records.textContent",ctx),/快思考结果已过期/);
+assert.equal(vm.runInContext("inputRows.get('prefix').p.modelUi.calls.has('old-gate')",ctx),false);
+vm.runInContext(`
+message({type:'timeline',input_id:'other-capture',capture_id:'phone-2',start_ms:0,end_ms:10,text:'新采集',speaker:capturedSpeaker});
+message({type:'jev_completeness',input_ids:['other-capture'],route:'main',failed:true,failure_kind:'transport',fallback_to_main:true});
+`,ctx);
+assert.equal(vm.runInContext("latestModelInput.inputId",ctx),'other-capture');
+assert.equal(vm.runInContext("latestModelInput.modelUi.ended",ctx),null);
+assert.match(vm.runInContext("latestModelInput.modelUi.progress.textContent",ctx),/快思考失败 · 待主认知处理/);
+vm.runInContext("message({type:'turn_complete',input_ids:['other-capture'],outcome:'failed'})",ctx);
+assert.equal(vm.runInContext("latestModelInput.modelUi.button.textContent",ctx),'模型 · 处理失败');
+console.log('Late ASR prefix keeps separate evidence, recording order and scoped gate/main outcomes');
+
 
 // Match evidence and alignment restrictions must not be a blanket denial of identity.
 vm.runInContext(`

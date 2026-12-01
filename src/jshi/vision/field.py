@@ -4,9 +4,10 @@ import json
 
 from jshi.textutil import query_terms
 from .contact_sheet import sample_time
-from .evidence import visible_people
+from .evidence import face_basis, frame_faces, previous_face_observation, visible_people
 from .labels import annotation_revision, frame_evidence
 from .scene import layout_signature, place_experience
+from .familiarity import observation_note
 
 
 _OBSERVATIONS = """select f.id as frame,f.source,f.captured,f.asset,f.rowid as seq,f.field_stream,
@@ -14,7 +15,7 @@ _OBSERVATIONS = """select f.id as frame,f.source,f.captured,f.asset,f.rowid as s
     coalesce(s.detections,(select json_extract(e.data,'$.result.detections') from evidence e
         where e.frame=f.id and e.module='local_detection'),(select d.detections from snapshots d where d.frame=f.id
         and d.subject=f.subject and d.model='local' order by d.completed desc limit 1)) as detections,
-    s.field_record from frames f left join snapshots s on s.id=(
+    s.field_record,s.familiarity from frames f left join snapshots s on s.id=(
         select ss.id from snapshots ss where ss.frame=f.id and ss.subject=f.subject
         and ss.frame=ss.description_frame and ss.described_at>0 and ss.model!='local'
         and ss.reason not in ('observation_result','recall_image','main_image','sample','local_detection')
@@ -128,37 +129,20 @@ def _clip(text, size):
 
 
 def _frame_people(analysis, row, label, aliases):
-    # Review is asynchronous. Only a matching frame, sample time and face box can
-    # update a detector result. Unknown faces need distinct local references too.
-    faces = []
-    boxes = {}
-    for entry in analysis:
-        if (entry.get('module') not in {'face', 'face_review'} or entry.get('status') != 'completed'
-                or entry.get('frame') != row['frame'] or entry.get('observed_at') != row['captured']):
-            continue
-        for face in (entry.get('result') or {}).get('faces', ()):
-            box = tuple(face.get('box') or ())
-            if entry['module'] == 'face_review' and box in boxes:
-                index = boxes[box]
-                faces[index] = {**faces[index], **face}
-            else:
-                if box:
-                    boxes[box] = len(faces)
-                faces.append(face)
-    counts = Counter(face.get('face') for face in faces)
+    faces = frame_faces(analysis, row['frame'], row['captured'])
     people = []
     for index, face in enumerate(faces, 1):
         ref = face.get('face')
-        ambiguous = face.get('ambiguous') or (ref and counts[ref] > 1)
+        ambiguous = face.get('ambiguous')
         owner = '' if ambiguous else face.get('object_id') or ''
         known_ref = ref and not ambiguous
         if not known_ref:
             ref = f"图{row['seq']}面{index}"
+        basis = face_basis(face)
         if owner:
             name = label(owner) if label else None
             if not name:
                 name = aliases.setdefault(owner, '关联人物' + str(len(aliases) + 1))
-            basis = face.get('basis') or '本帧人脸与已关联参考照匹配'
             if face.get('association_basis'):
                 basis += '；' + face['association_basis']
                 if face.get('association_reason'):
@@ -167,13 +151,14 @@ def _frame_people(analysis, row, label, aliases):
                     basis += '（关联于' + sample_time(face['association_at']) + '）'
         else:
             name = ref
-            basis = '同一面孔参考，姓名未知' if known_ref else '只定位本帧面孔，跨帧归属未知'
         box = face.get('box') or ()
         if (len(box) == 4 and all(type(v) in (float, int) and 0 <= v <= 1 for v in box)
                 and box[0] < box[2] and box[1] < box[3]):
             x = (box[0] + box[2]) / 2
             basis += '，位于画面' + ('左侧' if x < 1/3 else '右侧' if x > 2/3 else '中部')
-        people.append({'label': name, 'face_ref': ref, 'basis': basis, 'object_id': owner})
+        prior = previous_face_observation(face)
+        people.append({'label': name, 'face_ref': ref, 'basis': basis, 'object_id': owner,
+                       **({'prior_face_observation':prior} if prior else {})})
     return people
 
 
@@ -182,7 +167,10 @@ def _labels(c, subject, row, label, aliases, face_enabled):
     people = _frame_people(frame_evidence(c, subject, frame), row, label, aliases) if face_enabled else []
     info = place_experience(c, subject, frame, json.loads(row['detections'] or '[]'))
     place = {'name':info['place'], 'status':info['status']} if info.get('place') else {}
-    return {'people':people, 'place':place}
+    result = {'people':people, 'place':place}
+    if row['familiarity'] and info['status'] in ('unknown','previously_reported'):
+        result['familiarity'] = observation_note(row['familiarity'])
+    return result
 
 
 def _local_cues(c, row):
@@ -285,6 +273,16 @@ def recent_field(store, subject, *, anchor_frame=None, label=None, include_ancho
             result['anchor_context'] = {'captured':anchor['captured'], 'source':anchor['source'],
                                          'local_cues':_local_cues(c,row),
                                          **_labels(c,subject,row,label,aliases,config.face_enabled)}
+            if cutoff:
+                reference = json.loads(boundary['field_record'] or '{}').get('comparison_anchor')
+                if reference:
+                    rows = _member_rows(c, subject, [reference])
+                    if rows and rows[0]['field_stream'] == anchor['field_stream']:
+                        row = rows[0]
+                        result['comparison_anchor'] = {
+                            'frame':reference, 'captured':row['captured'], 'source':row['source'],
+                            'description':row['description'], 'local_cues':_local_cues(c,row),
+                            **_labels(c,subject,row,label,aliases,config.face_enabled)}
         result['pending'] = [
             {'frame':row['frame'], 'captured':row['captured'], 'source':row['source'],
              'status':states.get(row['frame'], 'sampled'),
@@ -330,6 +328,8 @@ def recent_field(store, subject, *, anchor_frame=None, label=None, include_ancho
             if row['frame'] not in needed:
                 continue
             frame, captured = row['frame'], row['captured']
+            record = json.loads(row['field_record'] or '{}')
+            unresolved = bool(record.get('comparison_anchor'))
             labels = _labels(c,subject,row,label,aliases,config.face_enabled)
             people, place = labels['people'], labels['place']
             name = place.get('name')
@@ -337,6 +337,8 @@ def recent_field(store, subject, *, anchor_frame=None, label=None, include_ancho
             heading = '本帧' if captured == anchor['captured'] else f'{at:g}秒前'
             if captured < start:
                 heading += '（较早依据）'
+            if unresolved:
+                heading = '（与原场关系待核对）' + heading
             tags = [{'reported':'当时陈述', 'consistent':'布局支持', 'candidate':'地点候选'}.get(place['status'],place['status'])
                     + '：' + name] if name else []
             if people:
@@ -352,14 +354,17 @@ def recent_field(store, subject, *, anchor_frame=None, label=None, include_ancho
                 lines.append(_clip(heading + desc + tail, share))
             if frame not in pictures:
                 continue
-            record = json.loads(row['field_record'] or '{}')
             since = record.get('scene_since')
             has_reference = since in source_times and since <= captured
             motion = record.get('observer_motion', '无法判断') if has_reference else '无法判断'
             motion_basis = record.get('observer_basis', '') if has_reference else '当前场内缺少前后比较依据。'
             result['frames'].append({'frame': frame, 'captured': captured, 'source':row['source'], 'description': desc,
                                      'retention_rank':pictures[frame], 'change_degree': row['change_degree'], 'change_reason': reason,
+                                     **({'scene_relation':record['scene_relation'], 'within_scene_change':record['change_degree']}
+                                        if 'scene_relation' in record and 'change_degree' in record else {}),
+                                     **({'unresolved_scene':True} if unresolved else {}),
                                      'next_check':record.get('next_check',''), 'people': people, 'place': place,
+                                     **({'familiarity':labels['familiarity']} if labels.get('familiarity') else {}),
                                      'observer_motion':motion, 'observer_basis':motion_basis})
         result['description'] = '\n'.join(lines)[:config.field_text_chars]
     return result

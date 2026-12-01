@@ -127,10 +127,10 @@ $('read-field').onclick=async()=>{
   for(const row of rows){
    const line=document.createElement('p');line.style.whiteSpace='pre-wrap';
    line.textContent=[new Date(row.captured*1000).toLocaleString(),row.description,
-     '变化依据：'+row.change_reason,'交往线索：'+row.contact,
+     '变化依据：'+row.change_reason,...(row.contact?['交往线索：'+row.contact]:[]),
      ...(row.observer_motion?['观察点：'+row.observer_motion+' · '+row.observer_basis]:[]),
      ...(row.scene_account?['这段场景：'+row.scene_account]:[]),
-     '可能发展（推测）：'+(row.possible_next||'依据不足'),'下一步观察：'+(row.next_check||'暂无')].join('\n');
+     ...(row.next_check?['下一步观察：'+row.next_check]:[])].join('\n');
    container.append(line);
   }
   if(!rows.length)container.textContent='尚无场的观察记录';

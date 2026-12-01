@@ -63,7 +63,7 @@ def test_first_judgment_precedes_scene_and_main_receives_context(process):
             assert len(process.cognition.requests) == 1
             request = process.cognition.requests[0]
             user = build_user(request)
-            assert '【JEV情境参考】' in user and '两人在共同游戏' in user
+            assert '【交往片场】' in user and '两人在共同游戏' in user
             assert '这把木镐给你' in user
             assert '指向：可能对匠石说' not in user
             event = next(r['payload'] for r in c.jev_scene_store.snapshot()['events'] if r['payload'].get('text') == '这把木镐给你')

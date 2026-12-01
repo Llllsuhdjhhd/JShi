@@ -152,18 +152,11 @@ class Skill(ABC, Generic[T]):
         if request is not None and request.purpose == "subject_activity" and request.cognition_mode == "initiative":
             from jshi.subject.initiative import instruction as initiative_instruction
             instruction = initiative_instruction(request)
-        schema = self.schema
-        if request is not None:
-            persona_schema = getattr(request, "persona_schema", None)
-            if persona_schema:
-                schema = persona_schema
         if request is not None and getattr(request, 'light_finalize', False):
             from jshi.subject.preparation import LIGHT_INSTRUCTION
             instruction += '\n' + LIGHT_INSTRUCTION
-            schema = {'anyOf': [schema, {'type':'object', 'properties':{'need_deep':{'const':True}},
-                                        'required':['need_deep'], 'additionalProperties':False}]}
         schema_doc = json.dumps(
-            schema, ensure_ascii=False, separators=(",", ":")
+            self.output_schema(request), ensure_ascii=False, separators=(",", ":")
         )
         return (
             f"{instruction}\n"
@@ -171,6 +164,13 @@ class Skill(ABC, Generic[T]):
             "枚举字段必须取枚举值。\n"
             f"JSON Schema：{schema_doc}"
         )
+
+    def output_schema(self, request: ModelRequest | None) -> Mapping[str, Any]:
+        schema = getattr(request, "persona_schema", None) or self.schema
+        if getattr(request, 'light_finalize', False):
+            return {'anyOf': [schema, {'type':'object', 'properties':{'need_deep':{'const':True}},
+                                       'required':['need_deep'], 'additionalProperties':False}]}
+        return schema
 
     def _render_instruction(self, request: ModelRequest) -> str:
         """把 instruction 里的 ``{speaker_label}`` 等占位符替换为当前轮真实值。"""

@@ -12,10 +12,12 @@ class WakeSignal:
     expires: float = 0.
     first_snapshot: str = ""
     scene_scope: tuple = ()
+    review_anchor: str = ""
 
 class WakeQueue:
-    def __init__(self, *, clock=monotonic, seconds=None):
+    def __init__(self, *, clock=monotonic, seconds=None, notify=None):
         self.clock = clock
+        self.notify = notify
         self.seconds = max(1., float(seconds if seconds is not None else os.getenv("JSHI_IDLE_SECONDS", "180")))
         self.enabled = os.getenv("JSHI_IDLE_DISABLE", "").lower() not in {"true", "1", "yes", "on"}
         self.last_review = clock()
@@ -36,23 +38,30 @@ class WakeQueue:
         self.quiet_rounds = 0
         self.next_allowed = self.last_review + min(30., self.seconds)
         self.pending.pop('timer', None)
+        pending = self.pending.get('visual_contact')
+        if pending and pending.review_anchor:
+            self.pending.pop('visual_contact')
 
-    def offer(self, source, key, description, *, fingerprint=None, snapshot="", ttl=0., scene_scope=()):
+    def offer(self, source, key, description, *, fingerprint=None, snapshot="", ttl=0., scene_scope=(), review_anchor=""):
         # Evidence itself stays in shared scene; this is only a wakeup marker.
         if fingerprint is not None:
             if self.last_fingerprints.get(source) == fingerprint:
                 return
             self.last_fingerprints[source] = fingerprint
+        previous = self.pending.get(source)
+        now = self.clock()
+        pending = previous and (not previous.expires or now < previous.expires)
         first_snapshot = snapshot
         if source == 'visual_contact' and scene_scope:
-            previous = self.pending_contact()
-            if previous and previous.scene_scope == scene_scope and previous.description == description:
+            if previous and previous.expires > now and previous.scene_scope == scene_scope and previous.description == description:
                 first_snapshot = previous.first_snapshot
-        self.pending[source] = WakeSignal(source, key, description, snapshot, self.clock()+ttl if ttl else 0.,
-                                          first_snapshot, scene_scope)
+        self.pending[source] = WakeSignal(source, key, description, snapshot, now+ttl if ttl else 0.,
+                                          first_snapshot, scene_scope, review_anchor)
         if source != 'timer':
             self.quiet_rounds = 0
             self.pending.pop("timer", None)
+            if source == 'visual_contact' and self.enabled and self.notify and not pending:
+                self.notify()
 
     def claim(self, *, allow_timer=True):
         now = self.clock()
@@ -74,7 +83,7 @@ class WakeQueue:
             self.pending.pop('timer', None)
             batch = events
         else:
-            if not allow_timer or now < self.next_allowed:
+            if contact or not allow_timer or now < self.next_allowed:
                 return ()
             if now - self.last_review >= self.interval:
                 self.offer("timer", "timer", f"距上次交谈或审视约{int(now-self.last_review)}秒；本轮没有新增人物发言。")
@@ -85,7 +94,7 @@ class WakeQueue:
 
     def pending_contact(self):
         signal = self.pending.get('visual_contact')
-        return signal if signal and self.clock() < signal.expires else None
+        return signal if signal and not signal.review_anchor and self.clock() < signal.expires else None
 
     def cover_contact(self, signal):
         if signal is not None and self.pending_contact() is signal:
@@ -106,6 +115,14 @@ class WakeQueue:
                 if signal.source == 'timer' and now - self.last_review < self.interval:
                     continue  # A newer human turn/result has already reset this timer.
                 self.pending.setdefault(signal.source, signal)
+
+
+def review_reason(signals, *, conversation_active):
+    if any(signal.source != 'timer' for signal in signals):
+        reason = '交谈间隙，环境场有了更新。' if conversation_active else '环境场有了更新。'
+    else:
+        reason = '空闲定时审视。'
+    return '\n'.join([reason, *(signal.description for signal in signals)])
 
 
 def tool_mode(conversation_active):

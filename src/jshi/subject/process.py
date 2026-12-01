@@ -210,6 +210,10 @@ class AssembledCurrentState:
     on_reconsider: Callable | None = None
     screen_avatar: bool = False
     visual_material_note: str = ""
+    source_session_id: str = ""
+    current_place_note: str = ""
+    situation_snapshot: Mapping | None = None
+    question_snapshot: Mapping | None = None
 
 
 @dataclass(frozen=True)
@@ -300,6 +304,10 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         discovery_assistant=None,
     ) -> None:
         self.repository = repository
+        from jshi.situation import SituationStore
+        self.situation = SituationStore(repository.path)
+        from jshi.situation.questions import QuestionLedger
+        self.situation_questions = QuestionLedger(repository.path)
         self.vision = vision
         from jshi.vision.main_media import MainImageGate
         from uuid import uuid4
@@ -385,6 +393,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         )
         from jshi.reflection.memory_store import ReflectionMemoryStore
         self.reflection_memory = ReflectionMemoryStore(data_dir / 'reflection_memory.sqlite3')
+        self.reflection_memory.situation = self.situation
         if personal_world is None:
             from jshi.personalworld import InProcessPersonalWorld
 
@@ -412,7 +421,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                 MemorySource(
                     repository, memory=self.memory, profiles=self.profiles
                 ),
-                ManualInputSource(data_dir / "unknown_inputs.sqlite3"),
+                ManualInputSource(data_dir / "unknown_inputs.sqlite3", links_path=repository.path),
                 ToolSource(self.tool_service),
             ),
             chance=self.chance,
@@ -441,6 +450,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                 source.recall_flow = self.recall_flow
         if isinstance(self.memory, MemoryShell):
             self.memory.reflection_store = self.reflection_memory
+            self.memory.situation = self.situation
         self.reflection_executor = ReflectionExecutor(
             self, self.reflection, self.reflection_memory, introspection_model or cognition,
             discovery_assistant=discovery_assistant)
@@ -811,8 +821,9 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         level = valid_level(current.prompt_level)
         return PromptProfile(level, recall_memory=current.recall_memory)
 
-    def _apply_visual_associations(self, subject_id, current, response, *, allowed=True):
+    def _apply_visual_associations(self, subject_id, current, response, *, allowed=True, envelope=None):
         visible = []
+        recorded_place = False
         for item in response.response_plan.items:
             if item.channel == 'embodied' and item.text.strip().partition(' ')[0] in ('细看视觉焦点', '细看前帧焦点', '细看前图'):
                 continue  # Inspection was handled before the final external response.
@@ -841,8 +852,9 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                         (response.metadata or {}).get('presented_current_frame') != current.visual_snapshot['frame']
                     ):
                         continue
-                    self.vision.remember_scene_action(subject_id, current.visual_snapshot, item.text,
-                        current.media_source_ids, current.input_text)
+                    saved = self.vision.remember_scene_action(subject_id, current.visual_snapshot, item.text,
+                        current.media_source_ids, current.input_text, envelope=envelope)
+                    recorded_place |= bool(saved and item.text.startswith('记录地点 '))
                 continue
             match = re.fullmatch(r'关联面孔\s+(F\d+)\s+(P\d+)[：:]\s*(\S.*)', item.text.strip()) if item.channel == 'embodied' else None
             if not match:
@@ -850,6 +862,11 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                 continue
             # Internal reference bookkeeping must never become spoken robot actions.
             if not allowed or not self.vision or not current.visual_snapshot:
+                continue
+            if envelope and any(check.get('face_ref') == match[1] and any(
+                    u.input_id == check.get('input_id') for u in envelope.current_utterances)
+                    for call in envelope.jev_calls if (check := call.get('spoken_face_check'))):
+                # The spoken confirmation has already checked the question and answer frames.
                 continue
             object_id = next((oid for oid, code in current.object_codes if code == match[2]), None)
             if not object_id or not self.profiles.get(object_id):
@@ -862,6 +879,13 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                         'face':match[1], 'object_id':object_id, 'basis':match[3][:160]}))
             except (ValueError, KeyError) as exc:
                 self.vision.store.error(subject_id, str(exc))
+        if (not recorded_place and allowed and envelope and envelope.source == 'microphone' and current.visual_snapshot
+                and callable(complete := getattr(self.vision, 'complete_spoken_place', None))):
+            from jshi.voice.dialogue import dialogue_state
+            recorded_place = bool(complete(subject_id, current.visual_snapshot, envelope, response, lambda: dialogue_state(self)))
+        if recorded_place:
+            from .situation import link_spoken_place
+            link_spoken_place(self, subject_id, current, envelope)
         return replace(response,response_plan=replace(response.response_plan,items=tuple(visible)))
 
     def _material_chars(self, current: AssembledCurrentState) -> int:
@@ -927,23 +951,6 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             return
         for task_id in task_ids:
             service.revoke_delivery(task_id)
-
-    def _zone_body_chars_now(self, subject_id: str) -> int:
-        """片场正文口径的字数：**不含**块号后显示用的时间方括号。
-
-        预算按正文算，否则块一多，时间标签会把预算悄悄吃掉。
-        """
-        from jshi.models.prompt import relative_time_label
-
-        label_chars = sum(
-            len(label) + 2
-            for label in (
-                relative_time_label(block.at)
-                for block in self.zone_store.blocks(subject_id)
-            )
-            if label
-        )
-        return max(0, self.zone_store.body_chars(subject_id) - label_chars)
 
     def _tool_block_chars(self, subject_id: str) -> int:
         """片场里工具块的已用字数（单独一档预算；按正文算，不含时间标签）。"""
@@ -1140,21 +1147,30 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         now = datetime.now().astimezone()
         with self._write_lock:
             self._reconcile_pending_scene(current.subject_state.subject_id)
+            pending_rows = self.pending_scene.snapshot(current.subject_state.subject_id)
+            current = self._scope_old_utterances(current, pending_rows)
             current = replace(current, context_view=self.active_zone.load(current.subject_state.subject_id))
             if current.recall_batch is not None and current.recall_batch.request.mode == 2:
                 current = replace(current, context_view=_recall_context_projection(current.context_view))
             persona_user_text = (
                 self._persona_user_text(current, boot=False, now=now) if persona_instruction else ""
             )
-            pending_text = self.pending_scene.render(current.subject_state.subject_id)
+            pending_text = self.pending_scene.render(current.subject_state.subject_id, session_id=current.source_session_id)
         extra_context = ({"kind": "pending_scene", "content": pending_text},) if pending_text and not persona_instruction else ()
+        if not persona_instruction:
+            extra_context += tuple({'source': 'person_portrait', 'label': '人物称呼', 'content': note}
+                                   for note in self._address_notes(current))
         if current.interaction_scene and not persona_instruction:
             extra_context += ({'kind': 'jev_scene', 'content': current.interaction_scene},)
         from jshi.core.person_names import known_names
         person_names = known_names({code: oid for oid, code in current.object_codes}, self.profiles)
         from jshi.core.scene_updates import shared_update_context
+        from .situation import freeze_situation, situation_material
+        if current.situation_snapshot is None and getattr(self, 'situation', None) is not None:
+            current = freeze_situation(self, current)
         scene_corrections = shared_update_context(
-            self.pending_scene.shared_events(current.subject_state.subject_id), now.timestamp() * 1000)
+            (e for e in self.pending_scene.shared_events(current.subject_state.subject_id)
+             if not e.get('situation_revision')), now.timestamp() * 1000)
         request = ModelRequest(
             person_name_codes=tuple((name, code) for code, name in person_names.items()),
             purpose="subject_activity",
@@ -1175,7 +1191,11 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             persona_schema=persona_schema,
             persona_user_text=persona_user_text,
             tool_input=current.tool_input,
-            transport_context='\n\n'.join(filter(None, (scene_corrections, current.transport_context))),
+            transport_context='\n\n'.join(filter(None, (
+                situation_material(self, current) if current.situation_snapshot is not None else '',
+                scene_corrections, current.transport_context))),
+            current_place_note=current.current_place_note,
+            question_refs=tuple(current.question_snapshot['refs']) if current.question_snapshot is not None else None,
             tool_hot_state=current.tool_hot_state,
             input_review_text=current.input_review_text,
             processing_modes=current.processing_modes,
@@ -1210,13 +1230,22 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         if getattr(self, 'voice_dialogue', None) is not None:
             request = self.voice_dialogue.request(request)
         visible, reference_map = (), {}
-        if current.recall_batch is not None:
+        memory_fragments = [f for f in current.fragments if f.source == 'memory' and f.content.strip()]
+        if memory_fragments:
             from jshi.models.prompt import build_user
             rendered = build_user(request)
             shown_codes = set(re.findall(r'(?m)^(?:\[)?(M\d+)(?:\]|[（:\[：])', rendered))
-            memory_fragments = [f for f in current.fragments if f.source == 'memory']
             reference_map = {f'M{i}': f.id.removeprefix('memory:') for i, f in enumerate(memory_fragments, 1)
                              if f'M{i}' in shown_codes}
+        if current.situation_snapshot is not None:
+            from .situation import numbered_inputs
+            evidence = [code for code,item in numbered_inputs(current) if item.get('input_id')]
+            if (current.visual_snapshot or {}).get('id'):
+                evidence.append('V1')
+            request = replace(request, situation_refs={'scopes':tuple(current.situation_snapshot.get('scope_refs',())),
+                'reviews':tuple(current.situation_snapshot.get('review_refs',())),
+                'evidence':tuple(dict.fromkeys((*evidence,*reference_map)))})
+        if current.recall_batch is not None:
             visible_ids = set(reference_map.values())
             visible = tuple(item for item in current.recall_batch.candidates if item.event_id in visible_ids)
             try:
@@ -1339,6 +1368,11 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                 # it with a second, unplayed answer or claim its results delivered.
                 response = replace(response, tool_intent=intent, tool_handling=(), tool_consumed=())
         metadata = dict(response.metadata or {})
+        from .situation import cited_memories
+        linked = cited_memories(request, current, response.scene_updates)
+        metadata.pop('situation_cited_memories', None)
+        if linked:
+            metadata['situation_cited_memories'] = linked
         metadata.pop('presented_current_frame', None)
         if (current.visual_snapshot and current.visual_snapshot['frame'] in media.media_references
                 and sum(part.get('role') == 'current' for part in request.input_parts) == 1):
@@ -1374,7 +1408,8 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         with self._write_lock:
             if self._unknown_inputs is None:
                 from jshi.core.unknown_inputs import UnknownInputs
-                self._unknown_inputs = UnknownInputs(self.repository.path.parent / "unknown_inputs.sqlite3")
+                self._unknown_inputs = UnknownInputs(self.repository.path.parent / "unknown_inputs.sqlite3",
+                                                     links_path=self.repository.path)
             return self._unknown_inputs
 
     def _record_tool_intent(self, activity: Activity, response: ModelResponse) -> None:

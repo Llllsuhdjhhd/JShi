@@ -5,7 +5,7 @@ import pytest
 
 from jshi.voice.scene_material import audio_delivery_evidence, dialogue_row
 from jshi.voice.jev import VoiceJEV
-from tests.test_jev_split_modes import Model, entry, main_preparation
+from tests.test_jev_split_modes import Model, entry, preparation
 
 
 @pytest.mark.parametrize('timing', [
@@ -26,13 +26,12 @@ def test_delay_uses_arrival_interval_without_raw_clocks_or_precision():
 
 
 def test_actual_entry_and_main_support_keep_late_audio_without_extra_calls():
-    model = Model([entry(), main_preparation()])
+    model = Model([entry(front=preparation())])
     delay = {'recognition_delay_seconds': 119}
     result = VoiceJEV(model, mode='split', fallback_models=[]).decide_batch(
         'stone', [{'n': 1, 'who': 'P1', 'text': '匠石，帮我看看。',
                    'audio_delivery': delay}], [], {'state': 'completed'})
-    assert result.route == 'main' and len(model.requests) == 2
+    assert result.route == 'main' and len(model.requests) == 1
     assert '"recognition_delay_seconds":119' in model.requests[0].input_text
-    assert '"recognition_delay_seconds":119' in model.requests[1].input_text
     assert '119' in json.dumps(result.entry_support, ensure_ascii=False)
     assert dialogue_row({'text': '原话', 'audio_delivery': delay})['audio_delivery'] == delay

@@ -87,7 +87,7 @@ def test_spoken_name_keeps_voice_and_memories_across_restart(process):
     assert known_names({'P1': old.object_id}, process.profiles) == {'P1': '小宁'}
     event = restarted.acquaintance.events('stone', old.object_id)[-1]
     assert event['payload']['status'] == 'self_reported'
-    corrected, _ = restarted.introduce('b', '小林')
+    corrected, _ = restarted.introduce('b', '小林', speaker=matched)
     assert corrected.object_id == old.object_id
     assert restarted.resolve('c', voiceprint_id='local:test:ning').label == '小林'
 
@@ -109,3 +109,149 @@ def test_same_named_voices_remain_separate_and_duplicates_are_recorded(process):
         assert ids.resolve('new-'+key, voiceprint_id='local:test:'+key).object_id == oid
     record = ids.acquaintance.events('stone', people[-1])[-1]
     assert set(record['payload']['same_name_people']) == set(people[:2])
+
+
+def test_name_declaration_in_natural_speech():
+    from jshi.voice.jev import explicit_name
+    assert explicit_name('哈喽哈喽，我是陆信，我们又见面了。') == '陆信'
+    assert explicit_name('我就是陆兴啊。') == '陆兴'
+    assert explicit_name('我是陆信啊。') == '陆信'
+    for text in ('你之前说“我是陆信”。', '我是陆信吗？', '我就是你的老师', '我是第一次来。'):
+        assert not explicit_name(text)
+
+
+def test_independent_confirmation_supersedes_weak_name_only_while_supported(process):
+    state = AcquaintanceStore(process.repository.path)
+    state.record_name_claim('stone', 'speech', 'audio', '陆信', '我是陆信啊。', 'explicit_self_introduction',
+                            person='lux-id', certainty='possible')
+    state.record_name_claim('stone', 'typed', 'written', '陆信', '我叫陆信。', 'text_self_report',
+                            person='lux-id', certainty='confirmed')
+    assert state.context('stone', 'lux-id')['reported_name'] == '陆信'
+    assert 'possible_reported_names' not in state.context('stone', 'lux-id')
+    assert not state.possible_names_for('stone', ['lux-id'])
+    assert state.name_claim('stone', 'speech', 'audio')['certainty'] == 'possible'
+    state.attribute_name_claim('stone', 'typed', 'written', '', '')
+    assert state.context('stone', 'lux-id')['reported_name'] == ''
+    assert state.possible_names_for('stone', ['lux-id']) == {'lux-id': ['陆信']}
+
+
+def test_confirmed_self_report_from_weak_track_is_findable_and_revisable(process):
+    from dataclasses import replace
+    from jshi.voice.identity import VoiceIdentities
+    from jshi.recognition import CarrierEntry, ObjectProfileRepository
+    ids = VoiceIdentities(process.profiles, 'stone', 'one', process.repository)
+    weak = replace(ids.resolve('0', cluster_id='local'), method='voice_continuity')
+    ids.introduce('0', '陆兴', speaker=weak, input_id='report', original_text='我就是陆兴啊。')
+    assert process.profiles.get(weak.object_id).label.startswith('未命名访客')
+    process.profiles.add_carrier('lux-id', CarrierEntry('voiceprint', 'local:lux'))
+    strong = ids.resolve('another-track', voiceprint_id='local:lux', confidence=.9)
+    ids.attribute_name_claim('report', replace(strong, method='score_confirmation'))
+    reloaded = ObjectProfileRepository(process.repository.path)
+    stored, = reloaded.find_by_names('陆兴')
+    assert stored.object_id == 'lux-id' and stored.label == 'lux' and stored.aliases == ('陆兴',)
+    assert reloaded.find_by_carrier('voiceprint', 'local:lux') == stored
+    ids.introduce('0', '陆兴', speaker=weak, input_id='report', original_text='我就是陆兴啊。')
+    assert ids.acquaintance.context('stone', 'lux-id')['reported_name'] == '陆兴'
+    ids.attribute_name_claim('report', ids.unassigned)
+    assert not reloaded.find_by_names('陆兴')
+    claim = ids.acquaintance.name_claim('stone', 'one', 'report')
+    assert claim['name'] == '陆兴' and claim['original_text'] == '我就是陆兴啊。' and not claim['person']
+
+
+def test_possible_self_report_reaches_next_fast_and_slow_request_without_binding(process):
+    import asyncio
+    from dataclasses import replace
+    from jshi.app.voice import VoiceConversation
+    from jshi.core.envelope import SceneUtterance, SpeakerEvidence, InputEnvelope, InputPart
+    from jshi.models.prompt import build_user
+    from jshi.voice.identity import VoiceIdentities
+    from jshi.voice.jev import VoiceJEV
+    from tests.test_jev_split_modes import entry, Model
+    from tests.test_voice import FakeCloud
+
+    ids = VoiceIdentities(process.profiles, 'stone', 'prior', process.repository)
+    unassigned = ids.resolve('0', uncertain=True)
+    ids.introduce('0', '陆信啊', input_id='first', original_text='我是陆信啊。', speaker=unassigned)
+    # An unrelated self-introduction on the same microphone must retain its own evidence.
+    ids.introduce('0', '小宁', input_id='second', original_text='我叫小宁。', speaker=unassigned)
+    possible = SpeakerEvidence('0', 'lux-id', 'lux', 'provisional', 'jev_attribution')
+    ids.attribute_name_claim('first', possible)
+    assert ids.acquaintance.name_claim('stone', 'prior', 'second')['person'] == ''
+    assert not process.profiles.find_by_names('陆信') and not process.profiles.get('lux-id').carriers
+
+    async def run():
+        async def send(_):
+            pass
+        model = Model([entry('background','keep')])
+        c = VoiceConversation(process, 'stone', FakeCloud(), send,
+                              jev=VoiceJEV(model, mode='split', fallback_models=[]))
+        try:
+            text = '我们接着聊吧。'
+            heard = SceneUtterance(text, c.identities.unassigned, 0, 1200, input_id='next')
+            c.candidate_cache['next'] = [{'object_id':'lux-id', 'label':'lux', 'source':'voiceprint', 'score':.1}]
+            await c._judge((heard,), heard.speaker, False)
+            material = model.requests[0].input_text.split('【相识情况】')[1].split('【')[0]
+            assert 'possible_reported_names' in material and '陆信' in material and '小宁' not in material
+            current = replace(heard, speaker=possible)
+            envelope = InputEnvelope(c.session_id, 'microphone', (InputPart('text', text),), possible,
+                                     current_utterances=(current,))
+            for style in ('wood','smith'):
+                process.style_packs.set('stone', style)
+                process.experience('stone', text, resolved_speaker=c.identities.candidate(possible),
+                                   envelope=envelope, defer_write=True)
+                user = build_user(process.cognition.requests[-1])
+                assert '此前可能是此人自报的称呼：陆信' in user
+        finally:
+            await c.close()
+    asyncio.run(run())
+
+
+def test_spelled_name_survives_recurring_asr_variants_and_person_reassignment(process):
+    from jshi.recognition import ObjectProfile, ObjectProfileRepository
+    from jshi.voice.identity import VoiceIdentities
+    from jshi.core.envelope import SpeakerEvidence
+
+    state = AcquaintanceStore(process.repository.path)
+    who = 'lux-id'
+    voice = SpeakerEvidence('a', who, 'lux', 'recognized', 'voiceprint_match')
+    ids = VoiceIdentities(process.profiles,'stone','visit',process.repository)
+    for iid, name in [('first','陆信'),('second','陆兴')]:
+        ids.introduce('a',name,input_id=iid,original_text=f'我叫{name}。',speaker=voice)
+    assert state.spelling_options('stone',who)==('陆信','陆兴')
+    assert process.profiles.get(who).aliases==('陆信',)
+    state.record_name_claim('stone','visit','spelled','陆兴','高兴的兴','spelling_confirmation',person=who,certainty='confirmed')
+    for iid, name in [('asr1','录信'),('asr2','陆欣'),('asr3','陆信')]:
+        ids.introduce('a',name,input_id=iid,original_text=f'我是{name}。',speaker=voice)
+    reopened = ObjectProfileRepository(process.repository.path)
+    assert reopened.get(who).aliases==('陆兴',)
+    assert not reopened.find_by_names('陆信') and not reopened.find_by_names('录信')
+    assert state.context('stone',who)['reported_name']=='陆兴'
+    assert 'name_spelling_question' not in state.context('stone',who)
+    assert state.name_claim('stone','visit','asr1')['original_text']=='我是录信。'
+    process.profiles.create(ObjectProfile('other-flattened-name','陆信',status='confirmed'))
+    state.attribute_name_claim('stone','visit','asr1','other-flattened-name','confirmed')
+    assert reopened.get(who).aliases==('陆兴',)
+    assert tuple(p.object_id for p in reopened.find_by_names('陆信'))==('other-flattened-name',)
+    assert not state.spelling_options('stone','other-flattened-name')
+    state.attribute_name_claim('stone','visit','spelled','','')
+    assert reopened.get(who).aliases==('陆信',)
+    assert state.spelling_options('stone',who)[0]=='陆信'
+
+
+def test_anonymous_voice_keeps_one_spelling_and_explicit_correction_after_reopen(process):
+    from jshi.voice.identity import VoiceIdentities
+    from jshi.core.envelope import SpeakerEvidence
+    ids=VoiceIdentities(process.profiles,'stone','visit',process.repository)
+    person=ids.resolve('speaker',cluster_id='group')
+    first,_=ids.introduce('speaker','陆信',speaker=person,input_id='one',original_text='我叫陆信。')
+    again,_=ids.introduce('speaker','陆兴',speaker=first,input_id='two',original_text='我是陆兴。')
+    assert first.object_id==again.object_id and again.label=='陆信'
+    state=ids.acquaintance
+    assert state.spelling_options('stone',person.object_id)==('陆信','陆兴')
+    state.record_name_claim('stone','visit','clarify','陆兴','高兴的兴','spelling_confirmation',
+                            person=person.object_id,certainty='confirmed')
+    assert not process.profiles.find_by_names('陆信')
+    saved,=process.profiles.find_by_names('陆兴')
+    assert saved.object_id==person.object_id and saved.label=='陆兴'
+    state.attribute_name_claim('stone','visit','clarify','','')
+    assert process.profiles.get(person.object_id).label=='陆信'

@@ -25,6 +25,20 @@ def similarity(a, b):
     return len(left & right) / max(1, len(left | right))
 
 
+def _experience_dependencies(item):
+    refs = item['source_refs']
+    if item.get('kind') != 'observation' or item['scope'] != 'place' or item['person_ids']:
+        return refs
+    sources = {ref.get('source') for ref in refs}
+    if 'vision_snapshot' not in sources or not sources <= {'vision_snapshot', 'historical_situation'}:
+        return refs
+    # This archive describes the physical surroundings directly from retained frames.
+    # Some earlier situation rows cited the same frames when judging people.
+    from jshi.situation import SPATIAL_SCOPE
+    return [ref if ref['source'] == 'vision_snapshot' else {**ref, 'fields':[SPATIAL_SCOPE]}
+            for ref in refs if ref['source'] == 'vision_snapshot' or SPATIAL_SCOPE in (ref.get('fields') or ())]
+
+
 def evaluation_enabled(row):
     """Legacy observations remain eligible; shadow/disabled runs never feed back."""
     return (not row['run_id'] or
@@ -35,6 +49,7 @@ def evaluation_enabled(row):
 class ReflectionMemoryStore:
     def __init__(self, path: Path):
         self.path = Path(path)
+        self.situation = None
         self.questions = QuestionStore(self)
         self.discovery_supported = True
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -71,6 +86,15 @@ class ReflectionMemoryStore:
             CREATE TABLE IF NOT EXISTS thought_jobs (
                 id INTEGER PRIMARY KEY, subject TEXT, mode TEXT, payload TEXT,
                 theme TEXT, created REAL, done INTEGER DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS situation_reviews (
+                subject TEXT, scope TEXT, scope_key TEXT, revision INTEGER,
+                PRIMARY KEY(subject,scope,scope_key));
+            CREATE TABLE IF NOT EXISTS situation_review_cursors (
+                subject TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS situation_experiences (
+                subject TEXT, scope TEXT, scope_key TEXT, content TEXT, revision INTEGER,
+                source_refs TEXT, person_ids TEXT, place_ids TEXT,
+                PRIMARY KEY(subject,scope,scope_key,content));
             """)
             self.questions.initialize(db)
             db.execute('BEGIN IMMEDIATE')
@@ -107,6 +131,74 @@ class ReflectionMemoryStore:
                 yield db
         finally:
             db.close()
+
+    def situation_experiences(self, subject, scope, key, *, limit=3, people=None, places=None):
+        with self.connect() as db:
+            result = []
+            if limit <= 0:
+                return result
+            for row in db.execute("""SELECT * FROM situation_experiences WHERE subject=?
+                    AND scope=? AND scope_key=? ORDER BY revision DESC, rowid DESC""",
+                    (subject, scope, key)):
+                item = dict(row)
+                for name in ("source_refs", "person_ids", "place_ids"):
+                    item[name] = json.loads(item[name])
+                if item["source_refs"] and all(isinstance(ref, dict) and ref.get("kind") == "archived_observation"
+                                               for ref in item["source_refs"]):
+                    item["kind"] = "observation"
+                if ((people is not None and not set(item["person_ids"]).issubset(people)) or
+                        (places is not None and not set(item["place_ids"]).issubset(places))):
+                    continue
+                if self.situation is not None:
+                    dependencies = _experience_dependencies(item)
+                    refs = [ref for ref in dependencies if isinstance(ref, dict) and
+                            isinstance(ref.get("revision"), int)]
+                    for old_ref in (ref for ref in dependencies if isinstance(ref, str)):
+                        refs.extend(self.situation.for_sources(subject, [old_ref]))
+                    disputed = self.situation.invalidated_fields(subject, [ref["revision"] for ref in refs])
+                    if any(disputed.get(ref["revision"]) and
+                           (not ref.get("fields") or disputed[ref["revision"]].intersection(ref["fields"]))
+                           for ref in refs):
+                        continue
+                result.append(item)
+                if len(result) >= limit:
+                    break
+            if (scope=='place' and self.situation is not None and len(result)<limit
+                    and (places is None or key in places)):
+                observed = self.situation.witnessed_place(subject,key)
+                if observed and all(item['content']!=observed['content'] for item in result):
+                    result.append(observed)
+            return result
+
+    def situation_review_revision(self, subject, scope, key):
+        with self.connect() as db:
+            row = db.execute("SELECT revision FROM situation_reviews WHERE subject=? AND scope=? AND scope_key=?",
+                             (subject, scope, key)).fetchone()
+            return row[0] if row else 0
+
+    def situation_cursor(self, subject, advance=0):
+        with self.connect() as db:
+            if advance:
+                db.execute("""INSERT INTO situation_review_cursors VALUES (?,?) ON CONFLICT(subject)
+                    DO UPDATE SET revision=max(revision, excluded.revision)""", (subject, advance))
+            row = db.execute("SELECT revision FROM situation_review_cursors WHERE subject=?", (subject,)).fetchone()
+            return row[0] if row else 0
+
+    def save_situation_review(self, subject, scope, key, revision, items):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("""INSERT INTO situation_reviews VALUES (?,?,?,?)
+                    ON CONFLICT(subject,scope,scope_key) DO UPDATE SET revision=excluded.revision
+                    WHERE revision < excluded.revision""", (subject, scope, key, revision)).rowcount:
+                return
+            for item in items:
+                db.execute("""INSERT INTO situation_experiences VALUES (?,?,?,?,?,?,?,?)
+                    ON CONFLICT(subject,scope,scope_key,content) DO UPDATE SET
+                    revision=excluded.revision,source_refs=excluded.source_refs,
+                    person_ids=excluded.person_ids,place_ids=excluded.place_ids
+                    WHERE revision <= excluded.revision""", (
+                    subject, item['scope'], item['key'], item['content'], revision,
+                    dump(item['source_refs']), dump(item['person_ids']), dump(item['place_ids'])))
 
     def discovery_mode(self, connection=None):
         """A newer on-disk overlay owns the routing watermark across process restarts."""

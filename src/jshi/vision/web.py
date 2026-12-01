@@ -22,23 +22,53 @@ def install_vision(app, process, subject_id, deliver, *, captures):
     async def page(request):
         return web.FileResponse(Path(__file__).with_name('vision_ui.html'))
 
+    def live_field(owner, environment):
+        from .store import image_current
+        source = (environment.get('envelope') or {}).get('source')
+        if owner.source.kind == 'phone':
+            prefix = 'phone-' + owner.source.device_id + '-'
+            if source not in (prefix+'user', prefix+'environment'):
+                return None
+        elif owner.source != DESKTOP or source != 'browser':
+            return None
+        if not image_current(environment, time()):
+            return None
+        frame = environment['frame']
+        if not vision.store.frame_is_live(subject_id, frame, owner.capture_id):
+            return None
+        field = vision.store.recent_field(subject_id, anchor_frame=frame)
+        # The capture can switch cameras while the narrative is being assembled.
+        if field['as_of'] != environment['captured'] or not vision.store.frame_is_live(subject_id, frame, owner.capture_id):
+            return None
+        return {'description':field['description'], 'formed_at':(field['formed_through'] or {}).get('captured'),
+                'as_of':field['as_of']}
+
     async def state(request):
         owner = captures.active
-        environment = await asyncio.to_thread(vision.store.latest_sample, subject_id)
+        include_field = request.query.get('include_field') == '1'
+        environment = await asyncio.to_thread(vision.store.latest_sample, subject_id, read_only=include_field)
+        if environment and (environment.get('envelope') or {}).get('source') != 'photo':
+            brief = await asyncio.to_thread(vision.store.jev_background, subject_id, environment['frame'])
+            if brief and brief['kind'] != 'same' and brief['captured'] > (environment.get('described_at') or 0):
+                environment['recent_brief'] = {key: brief[key] for key in ('captured', 'text')}
         errors = await asyncio.to_thread(vision.store.errors, subject_id)
         profiles = getattr(process, 'profiles', None)
         people = await asyncio.to_thread(profiles.list) if profiles else ()
+        preference = await asyncio.to_thread(vision.store.field_preference, subject_id)
+        field = None
+        if include_field and owner and owner.accepting and environment:
+            field = await asyncio.to_thread(live_field, owner, environment)
         active = captures.active
         if active is not owner or (active and not active.accepting):
-            environment = None
+            environment = field = None
         capture = {'kind':active.source.kind, 'id':active.capture_id} if active and active.accepting else None
-        return web.json_response({'environment':environment,
+        return web.json_response({'environment':environment, **({'environment_field':field} if include_field else {}),
             'video_review':video.capability,
             'people':[{'object_id':p.object_id,'label':p.label} for p in people],
             'face_enabled':vision.config.face_enabled, 'portrait_enabled':vision.config.portrait_enabled,
             'cognition_images':vision.config.cognition_images,
             'jev_field_mode':'text',
-            'jev_field_preference': await asyncio.to_thread(vision.store.field_preference, subject_id),
+            'jev_field_preference': preference,
             'sample_seconds':vision.config.sample_seconds, 'model':vision.model_name,
             'refresh_strategy':'adaptive' if vision.local_model and vision.config.refresh_strategy=='auto' else 'change',
             'detector':vision.config.detector,
@@ -261,9 +291,9 @@ def install_vision(app, process, subject_id, deliver, *, captures):
 
     async def watch():
         while True:
-            _, environment = await queue.get()
+            _, environment, quiet = await queue.get()
             try:
-                await deliver(environment, {})
+                await deliver(environment, {'observation_only':True} if quiet else {})
             except Exception as exc:
                 await asyncio.to_thread(vision.store.error, subject_id, exc)
             finally:
@@ -272,25 +302,29 @@ def install_vision(app, process, subject_id, deliver, *, captures):
     async def start(app):
         nonlocal job
         loop = asyncio.get_running_loop()
-        def enqueue(s):
+        def enqueue(s, quiet=False):
             if job is None or job.done():
                 return
             session = captures.active
             capture_id = session.capture_id if session else None
             if queue.full():
-                previous_capture, pending = queue.get_nowait()
+                previous_capture, pending, pending_quiet = queue.get_nowait()
                 queue.task_done()
-                if ((pending.get('field') or {}).get('initiative') and not (s.get('field') or {}).get('initiative')
+                if quiet and not pending_quiet and capture_id == previous_capture:
+                    s, quiet = pending, False
+                elif ((pending.get('field') or {}).get('initiative') and not (s.get('field') or {}).get('initiative')
                         and (pending.get('envelope') or {}).get('source') == (s.get('envelope') or {}).get('source')
                         and capture_id == previous_capture and time()-pending['captured'] < 12):
-                    s = pending
-            queue.put_nowait((capture_id, s))
+                    s, quiet = pending, pending_quiet
+            queue.put_nowait((capture_id, s, quiet))
         vision.on_update = lambda s: loop.call_soon_threadsafe(enqueue, s)
+        vision.on_quiet_observation = lambda s: loop.call_soon_threadsafe(enqueue, s, True)
         job = asyncio.create_task(watch())
 
     async def close(app):
         vision.wants_scene_followup = None
         vision.on_update = None
+        vision.on_quiet_observation = None
         if job:
             job.cancel()
             await asyncio.gather(job, return_exceptions=True)

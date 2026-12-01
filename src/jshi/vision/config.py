@@ -1,8 +1,20 @@
 from dataclasses import dataclass
 import os
+from urllib.parse import urlsplit
 
 MLX_MODEL = 'mlx-community/Qwen3.6-35B-A3B-4bit'
 MLX_ENDPOINT = 'http://127.0.0.1:18765/v1'
+
+
+def mlx_deployment():
+    """One managed chat/vision server; per-purpose application routes choose its model."""
+    model = os.getenv('JSHI_MLX_MODEL') or MLX_MODEL
+    endpoint = (os.getenv('JSHI_MLX_ENDPOINT') or MLX_ENDPOINT).rstrip('/')
+    url = urlsplit(endpoint)
+    if (url.scheme != 'http' or url.hostname not in {'localhost', '127.0.0.1', '::1'} or
+            not url.port or url.path != '/v1' or url.username or url.password or url.query or url.fragment):
+        raise ValueError('JSHI_MLX_ENDPOINT 须为本机 HTTP 地址并包含端口和 /v1')
+    return model, endpoint
 
 
 @dataclass(frozen=True)
@@ -37,7 +49,7 @@ class VisionConfig:
     brief_enabled: bool = True
     brief_model: str = ""
     brief_endpoint: str = ""
-    brief_deadline_seconds: float = 1.7
+    brief_deadline_seconds: float = 1.5
     brief_text_chars: int = 900
     max_image_bytes: int = 8 * 1024 * 1024
     timeout_seconds: float = 45
@@ -79,6 +91,7 @@ class VisionConfig:
     @classmethod
     def from_env(cls):
         defaults = cls()
+        local_model, local_endpoint = mlx_deployment()
         values = {}
         for name in cls.__dataclass_fields__:
             raw = os.getenv("JSHI_VISION_" + name.upper())
@@ -88,10 +101,11 @@ class VisionConfig:
         if not values.get("api_key"):
             values["api_key"] = os.getenv("JSHI_API_DEEPSEEK_API_KEY", "")
         # Preserve explicitly configured cloud deployments and their legacy defaults.
-        if values.get('model', MLX_MODEL) != MLX_MODEL:
-            values.setdefault('endpoint', os.getenv('JSHI_API_DEEPSEEK_ENDPOINT') or 'https://api.deepseek.com/chat/completions')
-        elif 'endpoint' in values and 'model' not in values and not cls(endpoint=values['endpoint']).local_mlx:
-            values['model'] = 'deepseek-flash'
+        if 'endpoint' not in values:
+            values['endpoint'] = (local_endpoint if values.get('model', local_model) in {MLX_MODEL, local_model} else
+                                  os.getenv('JSHI_API_DEEPSEEK_ENDPOINT') or 'https://api.deepseek.com/chat/completions')
+        if 'model' not in values:
+            values['model'] = local_model if cls(model=local_model, endpoint=values['endpoint']).local_mlx else 'deepseek-flash'
         return cls(**values)
 
     @property
@@ -101,5 +115,7 @@ class VisionConfig:
 
     @property
     def local_mlx(self):
-        from urllib.parse import urlsplit
-        return self.model == MLX_MODEL and urlsplit(self.endpoint).hostname in {'127.0.0.1', 'localhost', '::1'}
+        from .model import local_vision_endpoint
+        # A loopback URL may also proxy a cloud model that needs its API key.
+        return (self.model in {MLX_MODEL, os.getenv('JSHI_MLX_MODEL') or MLX_MODEL}
+                and bool(local_vision_endpoint(self.model, self.endpoint)))

@@ -103,7 +103,7 @@ def test_anonymous_scope_and_legacy_header_projection():
 
 def test_self_report_predicates_are_not_names():
     from jshi.voice.jev import explicit_name
-    for phrase in ('我是这么觉得', '我是说', '我是做销售的', '我是工程师'):
+    for phrase in ('我是这么觉得', '我是说', '我是做销售的', '我是工程师', '我是你爹，你知道这个就好了。', '我是他的老师'):
         assert explicit_name(phrase) == ''
     for phrase, expected in [('我是lux', 'lux'), ('我叫一鸣', '一鸣'), ('我是小林', '小林')]:
         assert explicit_name(phrase) == expected

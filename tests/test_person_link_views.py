@@ -171,3 +171,114 @@ def test_typed_bare_name_requires_recent_delivered_question(process):
     state.reply_delivered('stone',person.object_id,'q','怎么称呼你？',medium='text')
     assert typed_name_answer(process,'stone',person,'小陈')=='小陈'
     assert not typed_name_answer(process,'stone',person,'不想说')
+
+
+def test_scoped_name_correction_keeps_each_nickname_and_its_evidence(process, monkeypatch):
+    import asyncio
+    from jshi.app.voice import VoiceConversation
+    from jshi.core.envelope import SpeakerEvidence
+    from jshi.recognition import ObjectProfile
+    from jshi.recognition.link_updates import retry_links
+    from tests.test_voice import FakeCloud
+
+    process.profiles.create(ObjectProfile('guest', '访客'))
+    process.profiles.create(ObjectProfile('other', '同事'))
+    async def run():
+        async def send(message): pass
+        c = VoiceConversation(process, 'stone', FakeCloud(), send)
+        try:
+            store = process.acquaintance
+            guest = SpeakerEvidence('track', 'guest', '访客', 'recognized', 'manual_annotation')
+            scope = ('stone', c.session_id)
+            single = '大家都叫我阿海'
+            mixed = '我叫小陈，我的别名是山豆，大家都叫我苹果'
+            c.source_speakers.update({'i1':guest, 'i2':guest})
+            c.note_person_names(guest, single, 'i1')
+            c.note_person_names(guest, mixed, 'i2')
+            store.record_name_claim(*scope, 'i2', '小陈', mixed, 'explicit_self_introduction', person='other', certainty='possible')
+            nick1 = 'i2:nickname:' + str(mixed.index('我的别名'))
+            nick2 = 'i2:nickname:' + str(mixed.index('大家'))
+            store.attribute_name_claim(*scope, nick1, '', '')
+            baseline = {'i1:nickname:0':['guest','confirmed'], 'i2':['other','possible'],
+                        nick1:['',''], nick2:['guest','confirmed']}
+            guards = [('stone', c.session_id, 'i10:nickname:0'),
+                      ('stone', 'older', 'i1:nickname:0'), ('another', c.session_id, 'i1:nickname:0')]
+            for subject, session, claim in guards:
+                store.record_name_claim(subject, session, claim, '海风', '大家都叫我海风', 'spoken_nickname',
+                                        person='other', certainty='confirmed')
+
+            p = process.profiles
+            # The previous client also cached this exact utterance in its aggregate.
+            p.note_term('guest', 'called_by_others', '阿海', 'i1')
+            # These older terms have independent or missing provenance.
+            p.note_term('guest', 'called_by_others', '阿福', '')
+            p.note_term('guest', 'called_by_others', '苹果', 'independent')
+            p.note_term('guest', 'called_by_others', '苹果', 'i2')
+            before = {iid:store.name_claim(*scope, iid) for iid in baseline}
+            original = store.link_name_claims
+            def interrupted(*args, **kwargs):
+                original(*args, **kwargs)
+                raise RuntimeError('interrupt after commit')
+            monkeypatch.setattr(store, 'link_name_claims', interrupted)
+            key, = c.link_selected_inputs(['i1','i2'], 'lux-id')
+            assert next(j for j in store.jobs(key) if j['module']=='spoken_names')['status']=='failed'
+            process.acquaintance = AcquaintanceStore(process.repository.path)
+            retry_links(process, 'stone')
+            assert all(j['status']=='done' for j in store.jobs(key))
+            assert store.facts(key)['prior_name_claims'] == baseline
+            for iid in baseline:
+                assert store.name_claim(*scope, iid) == {**before[iid], 'person':'lux-id', 'certainty':'confirmed'}
+            assert all(store.name_claim(*guard)['person']=='other' for guard in guards)
+            assert set(p.terms_of('lux-id','called_by_others')) == {'阿海','苹果'}
+            assert set(p.terms_of('guest','called_by_others')) == {'苹果','阿福'}
+            assert '阿海' not in p.name_material(['guest'])['guest'][1]
+            assert '别人称此人为' in p.name_material(['lux-id'])['lux-id'][1]
+            c.revoke_person_link(key)
+            c.revoke_person_link(key)
+            assert {iid:store.name_claim(*scope, iid) for iid in baseline} == before
+            assert not p.terms_of('lux-id','called_by_others')
+            assert set(p.terms_of('guest','called_by_others')) == {'阿海','苹果','阿福'}
+            assert all(store.name_claim(*guard)['person']=='other' for guard in guards)
+        finally:
+            await c.close()
+    asyncio.run(run())
+
+
+def test_legacy_spoken_name_receipt_can_retry_and_undo(process):
+    from jshi.recognition.link_updates import apply_link
+    store = process.acquaintance
+    scope = ('stone','oldsession')
+    utterance = '我叫小陈，大家都叫我阿海'
+    nick = 'line:nickname:' + str(utterance.index('大家'))
+    for iid, name, basis in [('line','小陈','explicit_self_introduction'),(nick,'阿海','spoken_nickname')]:
+        store.record_name_claim(*scope, iid, name, utterance, basis, person='lux-id', certainty='confirmed')
+    # Earlier code wrote the claim and crashed before marking its job done. A
+    # separate nickname-only input had no main claim and was never touched.
+    untouched = 'otherline:nickname:0'
+    store.record_name_claim(*scope, untouched, '秋天', '大家都叫我秋天', 'spoken_nickname',
+                            person='someone', certainty='possible')
+    key = store.link('stone', 'guest', 'lux-id', ['line','otherline'], basis='manual_annotation', modules=['spoken_names'])
+    store.facts(key, {'session':scope[1], 'prior_name_owners':{'line':['guest','possible']}})
+    assert all(j['status']=='done' for j in apply_link(process, key))
+    assert store.name_claim(*scope, untouched)['person']=='lux-id'
+    store.revoke(key)
+    assert all(j['status']=='done' for j in apply_link(process, key))
+    assert store.facts(key)['prior_name_claims'] == {'line':['guest','possible'], nick:['guest','possible'],
+                                                    untouched:['someone','possible']}
+    assert store.name_claim(*scope, untouched)['person']=='someone'
+    assert store.name_claim(*scope, nick)['original_text']==utterance
+
+
+def test_unapplied_spoken_name_link_can_be_revoked_before_its_receipt(process):
+    from jshi.recognition.link_updates import apply_link
+    store = process.acquaintance
+    scope = ('stone','oldsession')
+    store.record_name_claim(*scope, 'line:nickname:0', '阿海', '大家叫我阿海', 'spoken_nickname',
+                            person='guest', certainty='possible')
+    initial = store.name_claim(*scope, 'line:nickname:0')
+    key = store.link('stone', 'guest', 'lux-id', ['line'], basis='manual_annotation', modules=['spoken_names'])
+    assert apply_link(process, key)[0]['status']=='failed'
+    store.revoke(key)
+    store.facts(key, {'session':scope[1], 'prior_name_claims':None})
+    assert apply_link(process, key)[0]['status']=='done'
+    assert store.name_claim(*scope, 'line:nickname:0')==initial

@@ -74,6 +74,18 @@ class RecallReprocessingThought(MemoryThought):
         'required': ['content', 'source_ids', 'relation']}}}, 'required': ['candidates']}
 
 
+class SituationReviewThought(MemoryThought):
+    name = 'situation_review'
+    required = ('experiences',)
+    instruction = """你是匠石，回顾自己在一段过程中怎样逐步认识周围。材料按更新先后排列，区分观察、当时的推测、得到的确认和后来纠正。依据新旧材料的关系，提炼下次仍有用的经验。
+本轮只回顾给定的范围。地点经验针对这个地方，人物经验针对与这个已确认的人相处的认识，行程经验解释这段经历怎样展开。在行程里，每段材料各有自己的人物和地点归属。后来才确认的姓名或地点，只有明确连回早先观察的依据才能用于早先那一段。保留当时的不确定。个人私事留给相应的人物回顾。
+每条经验写 content 和 sources，只引用本轮实际支持该认识的 E。不要把某一站代表整段行程，也不要把一次表现写成一个人的固定习惯。没有值得保留的认识可返回空数组。代号只在本轮有效，经验正文要能独立阅读。"""
+    schema = {'type': 'object', 'properties': {'experiences': {'type': 'array', 'items': {
+        'type': 'object', 'properties': {'content': {'type': 'string'},
+            'sources': {'type': 'array', 'items': {'type': 'string', 'pattern': '^E[1-9][0-9]*$'}}},
+        'required': ['content', 'sources']}}}, 'required': ['experiences']}
+
+
 class PressureComparisonThought(MemoryThought):
     name = 'pressure_comparison'
     required = ('ordered_ids', 'standard', 'admit_ids', 'discard_ids', 'outlets', 'reasons')

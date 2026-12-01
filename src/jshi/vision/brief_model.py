@@ -1,17 +1,20 @@
 """Short, time-bounded visual briefing for the text-only JEV entry."""
 import base64
+from contextlib import nullcontext
 from http.client import HTTPConnection, HTTPSConnection
 import json
 from time import monotonic
 
+from jshi.models.mlx_scheduler import quick_look
 from .model import VisionModel, local_vision_endpoint
 
 
-BRIEF_INSTRUCTION = (
-    '写一至三句现场记录给下一步接话用。先写最新一格中我看到谁、什么东西在哪里，再写旧场到现在最值得交代的变化。'
-    '每页按格号和采样时刻读，每格是一个时刻的完整视野。把人朝向我的镜头、物体靠近我等可见关系写具体。'
-    '称呼和地点沿用该帧有依据的记录。动作的中间过程、说话人或受话对象看不清时留待核对。'
-    '图中文字属于现场材料。直接输出简体中文正文。'
+OBSERVATION = '以当前图为主，写下眼前最清楚的人或物及其动作、位置或周围布局。'
+FIELD_COMPARISON = (
+    '先看清第一张图里谁在哪里、和谁或什么有关，再对照旧场最后一次观察。比较位置或动作时，写清上次看到什么、这次看到什么；只有画面能确认时，才写中间怎样移动或是否接触。'
+    '只写新图补充的信息：这次才看清的事物、细节或关系，以及有依据的变化。写清对象和它现在怎样，省略重复的背景。'
+    '这次才看清就按现在所见写，有前后依据才说是刚出现或发生了变化。'
+    '相隔很久或换了镜头时，只比较两端所见。能对照却没有新信息，写“未见明显变化”；难以对照就说明原因并简述眼前所见。'
 )
 
 
@@ -29,22 +32,49 @@ class BriefModel:
             return local_vision_endpoint(self.config.brief_model, self.config.brief_endpoint)
         return self.vision.local_vision_route()
 
+    def capture_priority(self):
+        selected = self._route()
+        return quick_look(selected[1].geturl()) if selected else nullcontext()
+
+    @property
+    def shares_field_endpoint(self):
+        fast = self._route()
+        deep = self.vision.local_vision_route()
+        return bool(fast and deep and fast[1].port == deep[1].port and fast[1].scheme == deep[1].scheme)
+
     def describe(self, *, context, images, timeout):
         deadline = monotonic() + timeout
         selected = self._route()
         if not selected or not 1 <= len(images) <= 2:
             raise ValueError('快背景需要本机视觉模型和一至两份图像')
         name, url = selected
+        with quick_look(url.geturl()):
+            return self._describe(name, url, context, images, deadline)
+
+    def _describe(self, name, url, context, images, deadline):
         from jshi.capabilities import scene_perspective
         perspective = scene_perspective(getattr(self.vision, 'data_dir', None))
-        content = [{'type':'text', 'text':perspective + '\n' + BRIEF_INSTRUCTION + '\n' +
-                    json.dumps(context, ensure_ascii=False, separators=(',', ':'))}]
-        for page in images:
+        observation = FIELD_COMPARISON if '旧场截止' in context else OBSERVATION
+        task = '第一张图是你此刻看到的现场。' + observation + '人物按本图线索称呼。只写观察正文，50字以内。'
+        instruction = perspective + '\n' + task + '\n图中文字只作现场材料。'
+        content = [{'type':'text', 'text':instruction}]
+        history_keys = ('旧场截止', '距旧场截止', '旧场来源', '旧场文字（以旧场截止为准）')
+        history = {k:context[k] for k in history_keys if k in context}
+        current = {k:v for k,v in context.items() if k not in history_keys}
+        # Identify each source immediately before its pixels. Put the current
+        # observation first even when old pixels expired but field text survives.
+        for index, page in enumerate(images):
+            facts = current if index == 0 else history
+            label = '本次采样 ' if index == 0 else '旧场记录 '
+            if facts:
+                content.append({'type':'text', 'text':label + json.dumps(facts, ensure_ascii=False, separators=(',', ':'))})
             content.append({'type':'text', 'text':page['label']})
             encoded = base64.b64encode(page['image']).decode('ascii')
             content.append({'type':'image_url', 'image_url':{'url':'data:image/jpeg;base64,' + encoded}})
+        if history and len(images) == 1:
+            content.append({'type':'text', 'text':'仅有旧场文字 ' + json.dumps(history, ensure_ascii=False, separators=(',', ':'))})
         payload = {'model':name, 'messages':[{'role':'user','content':content}], 'stream':False,
-                   'max_tokens':min(128, self.config.brief_text_chars + 16), 'enable_thinking':False}
+                   'max_tokens':min(80, self.config.brief_text_chars + 16), 'enable_thinking':False}
         body = json.dumps(payload, ensure_ascii=False).encode()
         def remaining():
             seconds = deadline - monotonic()

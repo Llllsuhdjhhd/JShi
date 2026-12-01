@@ -34,9 +34,20 @@ class JShiVisionChat {
     if(copyLabel)copy.appendChild(copyLabel);
     const meta=this.element('div','media-meta'),status=this.element('div','media-meta');status.hidden=true;copy.appendChild(description);copy.appendChild(meta);copy.appendChild(status);
     const uploadStatus=this.element('div','media-meta');uploadStatus.hidden=true;copy.appendChild(uploadStatus);
+    let environmentField;
+    if(pinned){
+      const details=this.element('details','media-field'),summary=this.element('summary','');
+      const title=this.element('span','media-field-label','环境场'),preview=this.element('span','media-field-preview');
+      const full=this.element('div','media-field-text'),basis=this.element('div','media-meta');basis.hidden=true;
+      preview.textContent='等待环境描述';full.textContent=preview.textContent;
+      summary.appendChild(title);summary.appendChild(preview);
+      details.appendChild(summary);details.appendChild(full);details.appendChild(basis);copy.appendChild(details);
+      environmentField={preview,full,basis};
+    }
     body.appendChild(video);body.appendChild(copy);card.appendChild(header);card.appendChild(body);
     if(pinned&&this.options.pin)this.options.pin(card);else this.options.insert(card);
-    return {node:card,label,body,video,description,meta,status,uploadStatus,pinned,copyLabel,openedAt:Date.now()/1000};
+    return {node:card,label,body,video,description,meta,status,uploadStatus,pinned,copyLabel,environmentField,
+      pollNumber:0,renderedPoll:0,openedAt:Date.now()/1000};
   }
   get active(){return !!(this.stream||this.remote);}
   deviceState(m){
@@ -158,10 +169,14 @@ class JShiVisionChat {
   async poll(card=this.card) {
     const token=this.options.captureToken(),epoch=this.epoch;
     const captureId=this.options.captureId?.();
+    const number=card?++card.pollNumber:0;
     try {
-      const start=Date.now()/1000,r=await this.options.request('/api/vision',{cache:'no-store'});
+      const start=Date.now()/1000;
+      const url=card?.pinned?'/api/vision?include_field=1':'/api/vision';
+      const r=await this.options.request(url,{cache:'no-store'});
       if(!r.ok)return;const data=await r.json(),end=Date.now()/1000;
-      if(token!==this.options.captureToken()||epoch!==this.epoch)return;
+      if(token!==this.options.captureToken()||epoch!==this.epoch||(card&&number<card.renderedPoll))return;
+      if(card)card.renderedPoll=number;
       this.videoReview=data.video_review?.supported;
       this.interval=(data.sample_seconds||2)*1000;this.offset=data.server_time-(start+end)/2;this.uncertainty=(end-start)/2;
       if(this.active&&(!data.voice_active||(captureId&&data.capture?.id&&captureId!==data.capture.id))){
@@ -171,7 +186,18 @@ class JShiVisionChat {
       if(!card)return;
       const s=data.environment;
       const source=s?.envelope?.source;
-      if(source && !(card.pinned&&this.remote?source.startsWith('phone-'+this.remote+'-'):source===(card.pinned?'browser':'photo')))return;
+      const matchingSource=!source||(card.pinned&&this.remote?source.startsWith('phone-'+this.remote+'-'):source===(card.pinned?'browser':'photo'));
+      if(card.environmentField){
+        const field=matchingSource?data.environment_field:null;
+        const text=field?.description||'尚未形成环境描述';
+        card.environmentField.preview.textContent=text;
+        card.environmentField.full.textContent=text;
+        const basis=card.environmentField.basis;
+        basis.hidden=!field?.as_of;
+        if(!basis.hidden)basis.textContent='时间以 '+new Date(field.as_of*1000).toLocaleTimeString('zh-CN',{hour12:false})+' 的采样为准';
+      }
+      if(!matchingSource)return;
+      let showingObservation=false;
       if(s){this.latestURL=s.image_available?'/api/vision/photo/'+s.frame:'';
         if(this.remote&&card.pinned&&this.latestURL)card.video.poster=this.latestURL;
         card.description.textContent=s.described_at?s.description:'正在采样，环境描述尚未完成';
@@ -180,15 +206,31 @@ class JShiVisionChat {
         if(card.copyLabel)card.copyLabel.textContent=stale?'画面描述 · 新画面待更新':'画面描述';
         const basis=s.described_at?'描述依据 '+new Date(s.described_at*1000).toLocaleTimeString('zh-CN',{hour12:false}):'尚无描述';
         const model=s.description_model?' · '+s.description_model:'';
-        if(card.pinned)card.meta.textContent=this.sampleLabel(card.lastCaptured||s.captured)+' · '+basis+model+(stale?' · 暂用上次描述':'');else if(s.described_at)card.meta.textContent=basis+model;}
+        if(card.pinned)card.meta.textContent=this.sampleLabel(card.lastCaptured||s.captured)+' · '+basis+model+(stale?' · 暂用上次描述':'');else if(s.described_at)card.meta.textContent=basis+model;
+        if(card.pinned && (stale || !s.described_at)){
+          const face=s.analysis?.find(r=>r.module==='face' && r.status==='completed' &&
+            r.frame===s.frame && r.observed_at===s.captured);
+          const count=face?.result?.faces?.length;
+          const brief=s.recent_brief;
+          if(count || brief){
+            const lines=[];
+            if(count)lines.push('这帧检测到 '+count+' 张人脸。');
+            if(brief)lines.push('快看（'+new Date(brief.captured*1000).toLocaleTimeString('zh-CN',{hour12:false})+'）'+brief.text);
+            card.description.textContent=lines.join(' ');
+            card.copyLabel.textContent='最近画面观察';
+            card.meta.textContent=this.sampleLabel(s.captured);
+            showingObservation=true;
+          }
+        }
+      }
       const latestError=data.errors?.[0];
       const currentError = latestError && latestError.at >= card.openedAt + this.offset
         && (!s?.described_at || latestError.at > s.described_at);
       const error = currentError ? latestError.message : '';
       card.status.hidden=!error;card.status.textContent='';
       if(error){const reason=error.includes('API_KEY')?'视觉模型未配置':error.includes('未返回有效描述')?'模型未返回描述':'环境更新失败';
-        card.status.textContent=s?.described_at?'最近更新失败，沿用已有描述（'+reason+'）':reason+'，尚无成功的环境描述';card.status.title=error;}
-      if(card.pinned&&s?.described_at){card.description.title=s.description+'\n描述依据 '+new Date(s.described_at*1000).toLocaleTimeString('zh-CN',{hour12:false});}
+        card.status.textContent=showingObservation?'环境场整理失败（'+reason+'）':s?.described_at?'最近更新失败，沿用已有描述（'+reason+'）':reason+'，尚无成功的环境描述';card.status.title=error;}
+      if(card.pinned&&s?.described_at){card.description.title=(showingObservation?'上次环境场描述：':'')+s.description+'\n描述依据 '+new Date(s.described_at*1000).toLocaleTimeString('zh-CN',{hour12:false});}
     }catch{}
   }
   async attachPhoto(file) {

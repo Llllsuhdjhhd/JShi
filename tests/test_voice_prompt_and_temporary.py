@@ -166,7 +166,7 @@ def test_recognized_temporary_voice_can_introduce_its_existing_name(process):
     before = process.profiles.get('temp-id')
     old = ids.resolve('A', voiceprint_id='local:test:temp', cluster_id='temp')
     assert old.status == 'recognized'
-    introduced, _ = ids.introduce('A', 'lux', cluster_id='temp')
+    introduced, _ = ids.introduce('A', 'lux', cluster_id='temp', speaker=old)
     assert introduced.object_id == 'temp-id' and introduced.label == 'lux'
     assert introduced.status == old.status
     assert ids.associations['temp-id'].object_id == 'temp-id'

@@ -206,3 +206,39 @@ def test_only_manually_selected_unknown_history_is_loaded_for_named_person(tmp_p
     assert '人工已将此句关联为user；原话：我以前提过蓝色雨伞' in text
     assert '别人的私人安排' not in text
     assert store.read('unselected')['manual_object_id'] is None
+
+
+def test_old_cluster_links_remain_readable_with_original_scope_and_actual_source(tmp_path):
+    import json
+    from jshi.core.envelope import SceneUtterance, SpeakerEvidence
+    from jshi.recognition.acquaintance import acquaintance_store
+    from jshi.voice.person_review import PersonReviewer
+
+    reply = RecordingReply()
+    process, _ = runtime(tmp_path, reply, WriteModel())
+    inputs = process.unknown_inputs
+    for iid, words in [('old', '旧话说的是雨伞'), ('hand', '真正手选的原话')]:
+        inputs.append(iid, 'temporary', words, 'session', 0, 1000)
+        inputs.bind([iid], 'OBJ-USER')
+    ledger = acquaintance_store(process)
+    # A pre-upgrade cluster link had no per-utterance evidence receipt.
+    with ledger.connect() as db:
+        db.execute('INSERT INTO person_links VALUES(?,?,?,?,?,?,?,?)',
+                   ('before-upgrade', 'stone', 'temporary', 'OBJ-USER', '["old"]', 'verified_voice', 1, 1.0))
+    assert [(row['input_id'], row['binding_source']) for row in inputs.for_person('OBJ-USER', '雨伞')] == [
+        ('old', 'legacy_voice'), ('hand', 'manual')]
+    process.experience('stone', '说说雨伞', object_ref='user', defer_write=True)
+    prompt = build_user(reply.requests[-1])
+    assert '旧版凭声簇推测来自user；原话：旧话说的是雨伞' in prompt
+    assert '人工已将此句关联为user；原话：真正手选的原话' in prompt
+
+    snapshot = {'current': (SceneUtterance('雨伞', SpeakerEvidence('A', 'temporary', '待核'), 0, 1200),),
+                'candidate_codes': {'OBJ-USER': 'P1'}, 'payload': {}}
+    candidate, = json.loads(build_user(PersonReviewer(reply, process).request('stone', snapshot)))['candidate_knowledge']
+    assert candidate['manual_history'] == [{'input_id': 'hand', 'text': '真正手选的原话'}]
+    assert candidate['voice_link_history'] == [{'text': '旧话说的是雨伞', 'basis': '旧版声音聚类关联，当句归属待核'}]
+
+    process.style_packs.set('stone', SMITH)
+    process.experience('stone', '再看看', object_ref='user', defer_write=True)
+    assert '旧版凭声簇推测来自' not in build_user(reply.requests[-1])
+    assert '人工已将此句关联为' not in build_user(reply.requests[-1])

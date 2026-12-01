@@ -18,7 +18,7 @@ def test_brief_can_use_a_dedicated_local_endpoint_with_its_own_deadline():
         VisionConfig(brief_model='fast-local', brief_endpoint='https://example.com/v1')
 
 
-def test_brief_runs_alongside_the_field_and_coalesces_only_waiting_work(tmp_path):
+def test_fast_description_precedes_deep_and_coalesces_waiting_work(tmp_path):
     slow_field, finish_field = Event(), Event()
     first_brief, finish_first, last_brief, finish_last = [Event() for _ in range(4)]
 
@@ -52,7 +52,7 @@ def test_brief_runs_alongside_the_field_and_coalesces_only_waiting_work(tmp_path
         return store.input_observation('stone')[1]
     try:
         first = submit('red')
-        assert first_brief.wait(2) and slow_field.wait(2)
+        assert first_brief.wait(2) and not slow_field.is_set()
         assert store.jev_background('stone',first) is None
         middle, latest = submit('green'),submit('blue')
         finish_first.set()
@@ -65,9 +65,10 @@ def test_brief_runs_alongside_the_field_and_coalesces_only_waiting_work(tmp_path
         finish_last.set()
         future.result(timeout=2)
         newest = store.jev_background('stone',latest)
-        assert newest['frame']==latest and newest['frames']==[first,middle,latest]
+        assert newest['frame']==latest and newest['frames']==[latest]
         assert newest['text']=='手朝镜头摆动。'
         assert store.jev_background('stone',middle)==older
+        assert slow_field.wait(3)
         assert len(writer.calls)==2 and all(0<t<config.brief_deadline_seconds for _,_,t in writer.calls)
         assert all(all(set(page)=={'label','image'} and page['image'].startswith(b'\xff\xd8')
                        for page in pages) for _,pages,_ in writer.calls)
@@ -200,3 +201,69 @@ def test_field_and_brief_requests_use_the_host_camera_relation(tmp_path, monkeyp
     for text in (field_text, brief_text):
         assert '隔离场景终端' in text and '我从桌沿朝向门口观察' in text
         assert '不能操作实物' in text
+
+
+def test_repeated_frames_keep_last_observation_at_its_original_time(tmp_path):
+    from jshi.vision.brief_sheet import SAME_VIEW
+    from jshi.vision.jev_field import jev_field
+    from types import SimpleNamespace
+    cfg = VisionConfig(field_image_limit=2)
+    store = VisionStore(tmp_path/'vision',cfg)
+    store.set_capture('s','run')
+    at = time()-5
+    frames = [store.add_frame('s',image(),at+i,'browser',capture_id='run') for i in range(5)]
+    store.save_jev_background('s',frames[0],'窗边有两个人。',[frames[0]],at,0,monotonic()+1,kind='initial')
+    for i in range(1,len(frames)):
+        assert store.save_jev_background('s',frames[i],SAME_VIEW,frames[i-1:i+1],at+i-1,0,
+                                         monotonic()+1,kind='same')
+    latest = store.jev_background('s',frames[-1])
+    assert latest['prior'] == {'captured':at,'text':'窗边有两个人。'}
+    material, parts = jev_field(SimpleNamespace(store=store,config=cfg),'s',frames[-1])
+    assert not parts and material['此前的视觉观察']['描述'] == '窗边有两个人。'
+    assert material['背景依据']['来源'] == '相同采样图核对'
+
+
+def test_capture_budget_reserves_one_quarter_even_with_long_configured_timeout(tmp_path):
+    class Brief:
+        def describe(self, **kwargs):
+            raise AssertionError('an expired capture reached the model')
+    config = VisionConfig(sample_seconds=2, brief_deadline_seconds=20, cloud_enabled=False)
+    store = VisionStore(tmp_path/'vision',config)
+    service = VisionService(store,config,brief_model=Brief())
+    try:
+        assert service.submit('s',image(),time()-1.6)
+        assert service.brief_worker.future is None
+        assert store.jev_background('s',store.input_observation('s')[1]) is None
+    finally:
+        service.close()
+
+
+def test_observation_request_binds_each_time_and_image_to_its_own_view():
+    import json
+    from unittest.mock import patch
+    import pytest
+    from jshi.vision.brief_model import BriefModel, FIELD_COMPARISON, OBSERVATION
+
+    writer = BriefModel(VisionConfig())
+    current = {'label':'当前图', 'image':image('red')}
+    history = {'label':'旧场拼图', 'image':image('blue')}
+    previous = {'旧场截止':'昨天 16:20', '旧场文字（以旧场截止为准）':'旧场里的窗台'}
+    def packet(context, images):
+        with patch('jshi.vision.brief_model.HTTPConnection') as connection:
+            client = connection.return_value
+            client.request.side_effect = TimeoutError
+            with pytest.raises(TimeoutError):
+                writer.describe(context={'当前采样':'今天 08:10', **context},images=images,timeout=1)
+            payload = json.loads(client.request.call_args.kwargs['body'])
+            return [p.get('text','<图>') for p in payload['messages'][0]['content']]
+    single = packet({}, [current])
+    assert OBSERVATION in single[0] and FIELD_COMPARISON not in single[0]
+    assert single[-2:]==['当前图','<图>']
+    only_old_text = packet(previous, [current])
+    assert FIELD_COMPARISON in only_old_text[0] and only_old_text[-1].startswith('仅有旧场文字')
+    with_sheet = packet(previous,[current, history])
+    for compared in (only_old_text, with_sheet):
+        assert FIELD_COMPARISON in compared[0] and OBSERVATION not in compared[0]
+    assert '今天 08:10' in with_sheet[1] and '旧场里的窗台' not in with_sheet[1]
+    assert with_sheet[2:4]==['当前图','<图>'] and '昨天 16:20' in with_sheet[4]
+    assert with_sheet[-2:]==['旧场拼图','<图>']

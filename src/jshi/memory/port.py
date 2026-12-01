@@ -75,6 +75,8 @@ class RecalledFragment:
     supersedes: tuple[str, ...] = ()  # Explicit source-backed correction links only.
     origin_object_id: str | None = None  # Retrieval projection only; persisted source is unchanged.
     identity_basis: str = ""  # Provenance-backed link, independent of voice confidence.
+    source_session_id: str = ""
+    source_utterance_ids: tuple[str, ...] = ()
 
 
 class MemoryPort(Protocol):
@@ -183,8 +185,12 @@ class InProcessHistoryMemory:
         if not chosen:
             chosen = [record for _, record in scored[:cap]]
         scores_by_id = {record.id: score for score, record in scored}
-        return tuple(
-            RecalledFragment(
+        recalled = []
+        for record in chosen:
+            envelope = record.content.get('envelope')
+            if not isinstance(envelope, dict):
+                envelope = {}
+            recalled.append(RecalledFragment(
                 event_id=record.id,
                 event_type=record.event_type,
                 text=str(record.content.get("text", "")),
@@ -211,8 +217,10 @@ class InProcessHistoryMemory:
                     else None
                 ),
                 source_ids=(record.id, *record.source_ids),
+                source_session_id=envelope.get('session_id', ''),
+                source_utterance_ids=tuple(u['input_id'] for u in envelope.get('current_utterances', ())
+                                           if isinstance(u, dict) and u.get('input_id')),
                 score=scores_by_id.get(record.id, 0.0),
                 occurred_at=_record_occurred_at(record),
-            )
-            for record in chosen
-        )
+            ))
+        return tuple(recalled)

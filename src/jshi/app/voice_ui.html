@@ -85,7 +85,7 @@
   #composer{margin:0;padding:12px 14px;background:#fff;border:1px solid #dfe5ee;border-radius:16px;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px 12px;box-shadow:0 3px 16px #243b5e04}
   .composer-top{grid-column:1/-1;display:flex;align-items:center;gap:8px}.composer-top label{margin:0;font-size:12px;color:#8390a1;white-space:nowrap}#composer select{width:auto;max-width:250px;flex:0 1 220px;min-width:120px;border:0;background:#f5f7fa;padding:6px 10px;font-size:12px}#composer #text-people-refresh{background:transparent;color:#8a95a6;font-size:12px;padding:5px 9px}
   #composer textarea{grid-column:1;min-height:48px;max-height:160px;resize:vertical;border:0;padding:4px 0;font-size:14px;outline:none}#composer #send-text{grid-column:2;align-self:end;border-radius:10px;padding:8px 18px;background:var(--accent);color:#fff}#text-status{margin:5px 12px 0;font-size:11px}
-  #toggle-inspector{display:flex;gap:6px;background:#edf0f5;color:#576477;font-size:12px;padding:8px 12px}.view-controls #toggle-conversation{display:none}
+  .view-controls #toggle-conversation{display:none}
   .dialog-header{display:flex;align-items:center;justify-content:space-between;padding:16px 20px;background:#fff;border-bottom:1px solid #e5e9f0;gap:12px}.dialog-header h2{font-size:16px;margin:0;font-weight:600}.dialog-header p{margin:3px 0 0;color:#8b95a4;font-size:12px}.dialog-close{background:#f2f4f7;color:#667285;margin:0;font-size:12px;padding:7px 10px}
   .inspector{position:static;border:0;padding:22px 24px;max-height:calc(100% - 84px);overflow:auto;display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start}.inspector>.panel{margin:0;padding:18px;border:1px solid #e2e7ef}.inspector>.debug{grid-column:1/-1}.inspector a,.inspector a:visited{color:#45668d;text-decoration:none}.inspector a:hover{color:#286ad5}.inspector .tip{font-size:12px;line-height:1.8}.inspector .panel>summary{font-size:14px}
   .data-shortcuts{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:14px}.data-shortcuts button{margin:0;text-align:left;background:#f4f7fb;color:#506887;padding:12px;font-size:12px}.data-shortcuts button:hover{background:#eaf1fc;color:#286ad5}.data-shortcuts .all-data{grid-column:1/-1;background:#edf3ff;color:#3567bc}.registry-link{display:inline-block;background:#f4f7fb;padding:8px 12px;border-radius:8px;font-size:12px}
@@ -145,8 +145,60 @@
   #avatar-status{position:absolute;inset:auto 8px 5px;text-align:center;font-size:12px;color:#4a4c54;pointer-events:none}
   .conversation:has(#vision-dock:not([hidden])) .avatar-stage{flex-basis:clamp(88px,14dvh,150px)}
   @media(max-height:620px){.avatar-stage{flex-basis:100px}}
+  .field-workspace{display:flex;align-items:stretch;gap:16px;flex:1;min-height:0}
+  .field-workspace>.workspace{min-width:0}
+  .edge-tab{position:fixed;z-index:6;top:clamp(120px,27dvh,260px);display:flex;align-items:center;gap:9px;
+    margin:0;padding:12px 5px;background:#f8f9fc;border:solid #cbd3df;border-width:0;color:#617086;
+    font-family:inherit;font-weight:500;font-size:12px;line-height:1.25;letter-spacing:.12em;writing-mode:vertical-rl}
+  .edge-tab::after{content:'';width:5px;height:5px;border-top:1.5px solid;border-right:1.5px solid;transform:rotate(45deg)}
+  .edge-tab.left{left:0;border-left-width:2px;border-radius:0 4px 4px 0}
+  .edge-tab.right{right:0;border-right-width:2px;border-radius:4px 0 0 4px}
+  .edge-tab.right::after,.edge-tab.left[aria-expanded=true]::after{transform:rotate(225deg)}
+  .edge-tab.right[aria-expanded=true]::after{transform:rotate(45deg)}
+  button.edge-tab:hover:not(:disabled),.edge-tab[aria-expanded=true]{color:#345781;background:#eaf0f7;border-color:#6e8cad}
+  .edge-tab:focus-visible{outline:2px solid #527aaf;outline-offset:-2px}
+  #situation-panel{width:clamp(250px,23vw,340px);flex:none;overflow:auto;padding:16px;background:#fff;border:1px solid #e1e6ee;border-radius:14px;font-size:13px}
+  @media(min-width:961px){
+    main:has(#situation-panel:not([hidden])),main:has(.debug-open){max-width:none}
+    .field-workspace .conversation{max-width:1096px;margin-inline:auto;min-width:0}
+    .workspace.debug-open{grid-template-columns:clamp(300px,27vw,490px) minmax(0,1fr)}
+    .workspace.debug-full{grid-template-columns:minmax(340px,1.15fr) minmax(0,.85fr)}
+    .debug-open>.debug-workspace{order:-1}
+  }
+  @media(min-width:1850px){
+    main:has(.debug-open):not(:has(.debug-full)),main:has(#situation-panel:not([hidden])):not(:has(.debug-full)){max-width:1160px}
+    .workspace.debug-open:not(.debug-full){display:flex}
+    .workspace.debug-open:not(.debug-full)>.debug-workspace,main:not(:has(.debug-full)) #situation-panel{
+      position:fixed;top:24px;bottom:16px;width:min(390px,calc((100vw - 1160px)/2 - 44px))}
+    .workspace.debug-open:not(.debug-full)>.debug-workspace{left:32px}
+    main:not(:has(.debug-full)) #situation-panel{right:32px}
+  }
+  #situation-panel h2{margin:0;font-size:15px}#situation-panel h3{margin:18px 0 5px;color:#617086;font-size:12px}
+  #situation-panel dl{margin:0}#situation-panel dt{margin-top:9px;font-weight:600}#situation-panel dd{margin:2px 0 0;white-space:pre-wrap;overflow-wrap:anywhere}
+  #situation-status{margin:3px 0 0;color:#788497;font-size:12px}
+  #vision-dock .media-copy{overflow-y:auto}#vision-dock .media-description{min-height:2em}
+  .media-field{flex:none;margin-top:8px;padding-top:7px;border-top:1px solid #dfe5ee;color:#46566d}
+  .media-field[open]{max-height:65%;overflow:auto}
+  .media-field>summary{cursor:pointer;font-size:12px;font-weight:600}
+  .media-field-preview,.media-field-text{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;line-height:1.65;font-weight:400}
+  .media-field-preview{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  .media-field[open] .media-field-preview{display:none}
+  .media-field-text{margin-top:3px}
+  @media(max-width:960px){
+    main{padding-inline:28px}
+    .workspace.debug-open{display:flex}
+    .workspace.debug-open>.debug-workspace,#situation-panel{position:fixed;z-index:5;top:12px;bottom:12px;
+      max-height:calc(100dvh - 24px);box-shadow:0 4px 24px #25334b22}
+    .workspace.debug-open>.debug-workspace{left:28px;width:min(460px,calc(100% - 56px))}
+    #situation-panel{right:28px;width:min(340px,calc(100% - 56px))}
+  }
+  @media(max-width:700px){#vision-dock .media-copy{max-height:min(170px,22dvh)}}
 </style>
 <main>
+  <nav aria-label="侧栏">
+    <button id="toggle-inspector" type="button" class="edge-tab left" aria-controls="debug-workspace" aria-expanded="false">设置与调试</button>
+    <button id="toggle-situation" type="button" class="edge-tab right" aria-controls="situation-panel" aria-expanded="false">当前认识场</button>
+  </nav>
   <header class="page-header"><h1><span class="brand-mark" aria-hidden="true">匠</span>和匠石说话</h1>
     <div class="header-actions">
       <label id="source-picker" title="收音、摄像和匠石的播报均使用所选设备">来源 <select id="capture-source" aria-label="采集来源"><option disabled selected>正在读取来源…</option></select></label>
@@ -160,7 +212,6 @@
     <nav class="view-controls" aria-label="面板显示">
       <button id="toggle-avatar" hidden class="view-toggle" aria-controls="avatar-stage" aria-pressed="true">人物形象</button>
       <button id="toggle-conversation" class="view-toggle" aria-label="隐藏对话区" aria-controls="conversation" aria-expanded="true" aria-pressed="false" title="隐藏对话区"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/><path d="M5 7h2v10H5z" fill="currentColor" stroke="none"/></svg></button>
-      <button id="toggle-inspector" class="view-toggle" aria-label="打开设置与调试" aria-controls="debug-workspace" aria-expanded="false" title="设置与调试"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16M4 10h16M4 15h16M4 20h16"/></svg>设置与调试</button>
     </nav></div></header>
   <div class="state-row" aria-label="当前状态">
     <span id="status" role="status" aria-live="polite">尚未连接</span>
@@ -170,12 +221,12 @@
 
   </div>
   <p id="layout-empty" class="layout-empty" hidden>对话与检查面板已隐藏，点击右上角图标恢复。</p>
-  <div class="workspace" id="workspace"><section class="conversation" id="conversation" aria-label="对话">
+  <div class="field-workspace"><div class="workspace" id="workspace"><section class="conversation" id="conversation" aria-label="对话">
   <section id="avatar-stage" hidden class="avatar-stage" aria-label="匠石的屏幕形象"><div id="avatar-view"></div><span id="avatar-status" role="status">正在载入形象…</span></section>
   <div id="vision-dock" hidden aria-label="实时画面"></div>
   <div class="flow-status" aria-live="polite"><span id="flow-input"></span><span id="flow-main"></span><span id="flow-write"></span></div>
   <div class="message-region"><div class="message-scroll" id="message-scroll" tabindex="0" aria-label="聊天记录"><div id="live"></div><section id="log" aria-live="polite"><div class="empty" id="empty"><strong>在这里，和匠石聊聊</strong><span>开启语音，或在下方切换文字输入</span></div></section><p id="rename-ask" hidden></p></div><button id="jump-latest" type="button" aria-label="回到最新消息" title="回到最新消息" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M5 13l7 7 7-7"/></svg></button></div>
-  <div class="input-dock"><div class="input-modes" aria-label="输入方式"><button id="mode-voice" hidden aria-pressed="false">语音</button><button id="mode-text" aria-pressed="false">文字</button><button id="mode-vision" aria-pressed="false" hidden>视觉</button><span class="dock-help">登记、记忆与调试在右上角</span></div>
+  <div class="input-dock"><div class="input-modes" aria-label="输入方式"><button id="mode-voice" hidden aria-pressed="false">语音</button><button id="mode-text" aria-pressed="false">文字</button><button id="mode-vision" aria-pressed="false" hidden>视觉</button></div>
   <div class="voice-dock" id="voice-dock" hidden><span class="voice-dot"></span><span id="voice-hint">点击右上角「开始对话」，开启语音输入</span></div>
   <div id="text-dock" hidden><form id="composer" aria-label="文字对话"><div class="composer-top"><label for="text-person">发言人物</label><select id="text-person" aria-label="选择文字输入人物"><option value="">请选择人物</option></select><button id="text-people-refresh" type="button" class="secondary">刷新</button><button id="attach-photo" type="button" class="secondary" hidden>图片</button><input id="photo-file" type="file" accept="image/*" hidden></div><textarea id="typed" maxlength="2000" placeholder="写点什么…  Enter 发送，Shift + Enter 换行"></textarea><button id="send-text">发送</button></form>
   <p id="text-status" class="tip" role="status" aria-live="polite">选择发言人物后即可发送。Enter 发送，Shift + Enter 换行。</p>
@@ -243,10 +294,66 @@
     <p class="tip">先听一下：声音应清楚、无明显杂音。双发射器可分别检查两个通道。试听只留在当前网页，播放时请结束对话。</p>
     <small id="backend">尚未连接语音后端</small>
   </details>
-  </aside></div><div id="data-pane" hidden><iframe id="data-frame" title="保存数据与调试工作台"></iframe></div></section></div></main><dialog id="media-view"><button id="close-media" type="button" class="secondary">关闭</button><video id="media-video" muted playsinline hidden></video><img id="media-large" alt="查看聊天图片"><p id="media-caption"></p></dialog>
+  </aside></div><div id="data-pane" hidden><iframe id="data-frame" title="保存数据与调试工作台"></iframe></div></section></div>
+  <aside id="situation-panel" hidden aria-labelledby="situation-title"><h2 id="situation-title">当前认识场</h2><p id="situation-status" role="status"></p><div id="situation-content"></div></aside>
+  </div></main><dialog id="media-view"><button id="close-media" type="button" class="secondary">关闭</button><video id="media-video" muted playsinline hidden></video><img id="media-large" alt="查看聊天图片"><p id="media-caption"></p></dialog>
 
 <script>
 const $ = id => document.getElementById(id);
+const situationPanel=$('situation-panel'),situationToggle=$('toggle-situation');
+let situationRequest=null,situationTimer=null,lastSituation='';
+function renderSituation(data){
+  const status=$('situation-status'),signature=JSON.stringify(data);
+  status.textContent=data.revision?'第 '+data.revision+' 版':'尚未形成认识';
+  if(signature===lastSituation)return;
+  lastSituation=signature;
+  const groups=new Map();
+  const space=data.fields.find(field=>field.name==='所处空间');
+  groups.set('所处空间',space?[[space.group,space.value]]:[['待了解','还没有单独记下对这个地方的认识。']]);
+  for(const field of data.fields){
+    if(field===space)continue;
+    if(!groups.has(field.group))groups.set(field.group,[]);
+    groups.get(field.group).push([field.name,field.value]);
+  }
+  if(data.questions.length)groups.set('还想弄清的事',data.questions.map(q=>[q.state,q.text]));
+  const content=document.createDocumentFragment();
+  for(const [title,items] of groups){
+    const heading=document.createElement('h3'),list=document.createElement('dl');
+    heading.textContent=title;content.append(heading,list);
+    for(const [name,value] of items){
+      const label=document.createElement('dt'),text=document.createElement('dd');
+      label.textContent=name;text.textContent=value;list.append(label,text);
+    }
+  }
+  $('situation-content').replaceChildren(content);
+}
+async function refreshSituation(){
+  clearTimeout(situationTimer);
+  situationRequest?.abort();situationRequest=null;
+  if(situationPanel.hidden||document.hidden)return;
+  const request=new AbortController();situationRequest=request;
+  try{
+    const response=await fetch('/api/situation',{cache:'no-store',signal:request.signal});
+    if(!response.ok)throw Error();
+    const data=await response.json();
+    if(request===situationRequest)renderSituation(data);
+  }catch{
+    if(request===situationRequest)$('situation-status').textContent=lastSituation?'更新失败，显示上次读取的认识':'暂时无法读取当前认识场';
+  }finally{
+    if(request===situationRequest)situationTimer=setTimeout(refreshSituation,3000);
+  }
+}
+function showSituation(open){
+  situationPanel.hidden=!open;
+  situationToggle.setAttribute('aria-expanded',String(open));
+  if(open&&!lastSituation)$('situation-status').textContent='正在读取…';
+  if(open&&matchMedia('(max-width:960px)').matches&&panelVisibility.inspector){
+    panelVisibility.inspector=false;refreshPanels();
+  }
+  refreshSituation();
+}
+situationToggle.addEventListener('click',()=>showSituation(situationPanel.hidden));
+document.addEventListener('visibilitychange',refreshSituation);
 const launchParams = new URLSearchParams(location.search);
 for (const [param, id] of [['asr','asr'], ['tts','tts-backend'], ['speaker','speaker-model']]) {
   const control = $(id), value = launchParams.get(param);
@@ -343,6 +450,7 @@ const panelVisibility={conversation:true,inspector:false};
 let latestModelInput=null;
 let debugFull=false,debugView='settings';
 function refreshPanels(){
+  if(panelVisibility.inspector&&!situationPanel.hidden&&matchMedia('(max-width:960px)').matches)showSituation(false);
   $('conversation').hidden=!panelVisibility.conversation;
   $('debug-workspace').hidden=!panelVisibility.inspector;
   $('workspace').classList[panelVisibility.inspector?'add':'remove']('debug-open');
@@ -607,34 +715,39 @@ function refreshIdentityConflict(row,comparison){
 }
 function send(message) { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message)); }
 const modelCallOwners=new Map();
-function modelInput(p){
+function modelInput(p,foreground=true){
   const {extra,toggle}=inputDetails(p),button=document.createElement('button'),records=document.createElement('div'),panel=document.createElement('div'),panelTitle=document.createElement('span'),panelBody=document.createElement('span'),elapsed=document.createElement('small');
   button.className='model-toggle';button.textContent='模型 · 待调用';button.ariaExpanded='false';button.title='点击查看本条输入的模型调用';
   records.className='model-records';records.textContent='本条尚无模型调用记录。';
   const callDetails=document.createElement('details'),callSummary=document.createElement('summary');callSummary.textContent='完整模型调用记录';callDetails.appendChild(callSummary);callDetails.appendChild(records);extra.appendChild(callDetails);p.appendChild(button);
   button.onclick=()=>{toggle.onclick();button.ariaExpanded=String(!extra.hidden);};
   panel.className='model-live';panelTitle.className='model-live-title';panelTitle.textContent='本条处理 · 准备中';panelBody.className='model-live-body';panelBody.textContent='等待模型调用信息';elapsed.className='jev-detail';panel.appendChild(panelTitle);panel.appendChild(elapsed);panel.appendChild(panelBody);p.appendChild(panel);
-  if(latestModelInput){clearInterval(latestModelInput.modelUi.timer);latestModelInput.modelUi.panel.hidden=true;latestModelInput.modelUi.button.hidden=true;latestModelInput.modelUi.extra.hidden=true;latestModelInput.inputDetails.toggle.textContent='详情';latestModelInput.inputDetails.toggle.ariaExpanded='false';latestModelInput.modelUi.button.ariaExpanded='false';}
-  p.modelUi={button,records,extra,panel,panelTitle,panelBody,calls:new Map(),steps:new Map(),outcome:'',history:[],follow:true,elapsed,started:Date.now(),ended:null};latestModelInput=p;
-  p.modelUi.timer=setInterval(()=>{updateModelPanel(p);},1000);p.modelUi.timer?.unref?.();
+  if(foreground&&latestModelInput){clearInterval(latestModelInput.modelUi.timer);latestModelInput.modelUi.panel.hidden=true;latestModelInput.modelUi.button.hidden=true;latestModelInput.modelUi.extra.hidden=true;latestModelInput.inputDetails.toggle.textContent='详情';latestModelInput.inputDetails.toggle.ariaExpanded='false';latestModelInput.modelUi.button.ariaExpanded='false';}
+  p.modelUi={button,records,extra,panel,panelTitle,panelBody,calls:new Map(),steps:new Map(),outcome:'',history:[],follow:true,elapsed,started:Date.now(),ended:null};
+  if(foreground){
+    latestModelInput=p;
+    p.modelUi.timer=setInterval(()=>updateModelPanel(p),1000);p.modelUi.timer?.unref?.();
+  }else{panel.hidden=true;button.hidden=true;}
   panel.addEventListener('wheel',event=>{if(event.deltaY<0)p.modelUi.follow=false;},{passive:true});
   panel.addEventListener('scroll',()=>{if(panel.scrollHeight-panel.clientHeight-panel.scrollTop<=32)p.modelUi.follow=true;},{passive:true});
   modelHistory(p,'准备处理本条输入');modelStep(p,'received','收到输入','完成');updateModelPanel(p);
 }
 function modelCallStatus(event,row=null){
   if(!event.call_id)return;
-  const owner=modelCallOwners.get(event.call_id)||row||latestModelInput;
-  if(!owner?.modelUi)return;
-  modelCallOwners.set(event.call_id,owner);
+  const owners=row?[row]:modelCallOwners.get(event.call_id)||progressOwners(event);
+  if(!owners.length)return;
+  modelCallOwners.set(event.call_id,owners);
   while(modelCallOwners.size>256)modelCallOwners.delete(modelCallOwners.keys().next().value);
+  for(const owner of owners)updateModelCall(owner,event);
+}
+function updateModelCall(owner,event){
   const ui=owner.modelUi;ui.calls.set(event.call_id,event);
   const states={calling:'调用中',completed:'完成',failed:'失败',cancelled:'已取消'};
   modelHistory(owner,(event.purpose||'模型')+' · '+event.model+' · '+(states[event.state]||event.state)+(event.state!=='calling'&&Number.isFinite(event.elapsed_ms)?' · '+(event.elapsed_ms/1000).toFixed(2)+'秒':''));
   const step=modelStage(event.purpose||'');
-  // Unscoped global model callbacks may belong to another simultaneous turn.
-  if(step&&(row||event.input_ids?.length||!ui.pipeline))modelStep(owner,...step,states[event.state]||event.state,event);
+  if(step)modelStep(owner,...step,states[event.state]||event.state,event);
   const active=[...ui.calls.values()].filter(call=>call.state==='calling');
-  ui.button.textContent='模型 · '+(ui.outcome==='处理失败'?ui.outcome:active.length?'调用中':states[event.state]||event.state);
+  ui.button.textContent='模型 · '+(ui.outcome||(active.length?'调用中':states[event.state]||event.state));
   ui.button.title=ui.records.textContent;
   updateModelPanel(owner);
   refreshMessageScroll();
@@ -642,16 +755,21 @@ function modelCallStatus(event,row=null){
 function progressOwners(event){
   // Explicit empty ownership (e.g. visual observation) is not the latest voice.
   if(Array.isArray(event.input_ids))return [...new Set(event.input_ids.map(id=>inputRows.get(id)?.p).filter(Boolean))];
-  return latestModelInput?.modelUi?.pipeline?[]:[latestModelInput].filter(Boolean);
+  return latestModelInput?.inputId||latestModelInput?.modelUi?.pipeline?[]:[latestModelInput].filter(Boolean);
 }
-function modelProgress(row,stage,terminal=false,atMs=null){
+function modelProgress(row,stage,terminal=false,atMs=null,entryDisposition=false){
   if(!row?.modelUi)return;
   const ui=row.modelUi;
   const label=phaseNames[stage]||stage;
+  if(stage==='prepare'||stage==='jev')ui.jevResult='';
+  if(ui.outcome&&(stage==='prepare'||stage==='jev'||stage==='resolve')){
+    ui.outcome='';ui.ended=null;ui.steps.delete('finished');
+    if(row===latestModelInput){clearInterval(ui.timer);ui.timer=setInterval(()=>updateModelPanel(row),1000);ui.timer?.unref?.();}
+  }
   if(!ui.progress){ui.progress=document.createElement('small');ui.progress.className='jev-detail';ui.extra.appendChild(ui.progress);}
   ui.progress.textContent='处理状态：'+label;
   modelHistory(row,label);
-  const mapped=phaseSteps[stage]||modelStage(label);
+  const mapped=phaseSteps[stage]||(terminal||entryDisposition?null:modelStage(label));
   if(mapped&&phaseSteps[stage]){
     const end=atMs??Date.now();
     for(const step of ui.steps.values())if(step.key!==mapped[0]&&!step.calls.size&&step.state==='进行中'){
@@ -661,10 +779,11 @@ function modelProgress(row,stage,terminal=false,atMs=null){
   if(mapped)modelStep(row,...mapped,/结束|完成|judged/.test(stage)?'完成':'进行中',null,atMs);
   if(terminal){
     for(const step of ui.steps.values())if(!step.calls.size&&step.state==='进行中'){step.state=stage==='处理失败'?'中断':'完成';step.ended=atMs??Date.now();}
-    modelStep(row,'finished',stage==='处理失败'?'处理失败':'本轮完成',stage==='处理失败'?'失败':'完成',null,atMs);
+    const endLabel=stage==='已完成'?'本轮完成':stage;
+    modelStep(row,'finished',endLabel,stage==='处理失败'?'失败':'结束',null,atMs);
   }
   if(terminal){ui.outcome=stage;ui.ended=atMs??Date.now();clearInterval(ui.timer);}
-  if(terminal||!ui.calls.size)ui.button.textContent='模型 · '+label;
+  if(terminal||entryDisposition||!ui.calls.size)ui.button.textContent='模型 · '+(ui.outcome||label);
   updateModelPanel(row);
   refreshMessageScroll();
 }
@@ -750,7 +869,8 @@ function updateModelPanel(row){
     const time=wallClock(step.at)+(step.state!=='进行中'&&Number.isFinite(spanEnd)&&spanEnd>step.at&&['jev','main'].includes(step.key)?' → '+wallClock(spanEnd):'');
     const duration=step.calls.size?[...step.calls.values()].reduce((sum,c)=>sum+(Number.isFinite(c.elapsed_ms)?c.elapsed_ms:((c.ended??Date.now())-c.started)),0):(step.ended??(step.state==='进行中'?Date.now():step.at))-step.at;
     const wait=Number.isFinite(duration)&&duration>0?' · '+(duration/1000).toFixed(1)+'秒':'';
-    return time+'  '+step.label+(['前一轮结束','语音起点送达','末尾音频送达','识别结果到达','文字发出','过渡语发出','回复发出','收到输入','本轮完成','处理失败'].includes(step.label)?'':' · '+step.state)+wait;
+    const state=step.key==='jev'&&ui.jevResult?ui.jevResult:step.state;
+    return time+'  '+step.label+(['前一轮结束','语音起点送达','末尾音频送达','识别结果到达','文字发出','过渡语发出','回复发出','收到输入','本轮完成','处理失败'].includes(step.label)?'':' · '+state)+wait;
   }).join('\n');
   if((row.p||row)===latestModelInput){positionModelPanel();if(ui.follow)ui.panel.scrollTop=ui.panel.scrollHeight;}
 }
@@ -789,7 +909,7 @@ function connectionNote(text){
   history.appendChild(row);
   if(history.children.length>24)history.firstChild.remove();
 }
-function log(text, kind='notice', atMs=null) {
+function log(text, kind='notice', atMs=null, before=null) {
   // Also recognize model notices from a server that has not yet restarted.
   if(kind==='notice' && /：正在调用(?:可能计费的百炼模型|付费DeepSeek)（/.test(text))kind='model-info';
   if($('empty') && $('empty').remove) $('empty').remove();
@@ -797,13 +917,21 @@ function log(text, kind='notice', atMs=null) {
   if(kind==='model-info'){p.className='notice model-info';p.textContent='';const detail=document.createElement('details'),summary=document.createElement('summary'),body=document.createElement('span');summary.textContent='模型调用信息';body.textContent=text;detail.open=modelInfoVisible;detail.appendChild(summary);detail.appendChild(body);p.appendChild(detail);}
   if(kind==='notice' && text.length>140){p.textContent=text.slice(0,90)+'…';const details=document.createElement('details'),summary=document.createElement('summary'),body=document.createElement('span');summary.textContent='查看完整信息';body.textContent=text;details.appendChild(summary);details.appendChild(body);p.appendChild(details);}
   const time=document.createElement('time');time.textContent=(kind==='input' ? '收到 ' : kind==='reply' ? '生成 ' : '')+new Date(atMs || Date.now()).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});p.prepend(time);
-  $('log').appendChild(p); while ($('log').children.length > 100) {
+  if(before)$('log').insertBefore(p,before);else $('log').appendChild(p);
+  while ($('log').children.length > 100) {
     const old=$('log').firstChild;
     if(old.inputId){inputRows.delete(old.inputId);selectedInputs.delete(old.inputId);selectionChanged();}
     old.remove();
   }
-  if(kind==='input')modelInput(p);
+  if(kind==='input')modelInput(p,!before);
   return p;
+}
+// A live recognizer can publish a leading fragment after the rest of the sentence.
+function audioRowOrder(m){
+  if(m.speaker.method==='user_selected'||m.pipeline?.audio_timing_expected===false)return null;
+  const capture=m.capture_id||captureId, absolute=m.recorded_start_at_ms;
+  if(capture&&Number.isFinite(m.start_ms))return {axis:'capture:'+capture,start:m.start_ms};
+  return Number.isFinite(absolute)?{axis:'recorded',start:absolute}:null;
 }
 const utteranceUpdates = new Map();
 function refreshUtteranceGroups(){
@@ -1070,11 +1198,11 @@ function message(m) {
     ask.appendChild(yes);ask.appendChild(no);return;
   }
   else if(m.type==='renamed'){speakerLabels.set(m.object_id,m.label);$('rename-ask').hidden=true;}
-  else if(m.type==='model_notice') {if(latestModelInput)modelNotice(latestModelInput,m.text);else log(m.text,'model-info');}
-  else if(m.type==='notice') {if(/(?:主流程调用失败|语音轮次失败)/.test(m.text))modelProgress(latestModelInput,'处理失败',true);log(m.text);}
-  else if(m.type==='write_failed') {$('retry-write').hidden=false;$('flow-write').textContent='记忆整理：失败，可重试';if(latestModelInput){modelStep(latestModelInput,'memory','记忆整理','失败');updateModelPanel(latestModelInput);}}
-  else if(m.type==='write_started') {$('flow-write').textContent='记忆整理：后台写入中';if(latestModelInput){modelStep(latestModelInput,'memory','记忆整理','进行中');updateModelPanel(latestModelInput);}}
-  else if(m.type==='write_completed') {$('retry-write').hidden=true;$('flow-write').textContent='记忆整理：已完成';if(latestModelInput){modelStep(latestModelInput,'memory','记忆整理','完成');updateModelPanel(latestModelInput);}}
+  else if(m.type==='model_notice') {const owners=progressOwners(m);if(owners.length)for(const owner of owners)modelNotice(owner,m.text);else log(m.text,'model-info');}
+  else if(m.type==='notice') {if(/(?:主流程调用失败|语音轮次失败)/.test(m.text))for(const owner of progressOwners(m))modelProgress(owner,'处理失败',true);log(m.text);}
+  else if(m.type==='write_failed') {$('retry-write').hidden=false;$('flow-write').textContent='记忆整理：失败，可重试';for(const owner of progressOwners(m)){modelStep(owner,'memory','记忆整理','失败');updateModelPanel(owner);}}
+  else if(m.type==='write_started') {$('flow-write').textContent='记忆整理：后台写入中';for(const owner of progressOwners(m)){modelStep(owner,'memory','记忆整理','进行中');updateModelPanel(owner);}}
+  else if(m.type==='write_completed') {$('retry-write').hidden=true;$('flow-write').textContent='记忆整理：已完成';for(const owner of progressOwners(m)){modelStep(owner,'memory','记忆整理','完成');updateModelPanel(owner);}}
   else if(m.type==='turn_analysis') {
     const held=(m.decisions||[]).some(d=>d.state==='incomplete');
     $('live').textContent=(held?'已转写，等待接续：':'已转写，准备判断：')+(m.text||'');
@@ -1144,7 +1272,11 @@ function message(m) {
     outcomeHint=m.replied?'':m.source==='visual_environment'?'观察完成，无需开口':m.mode==='wait'?'本轮选择等待':m.mode==='think'?'本轮只思考':'本轮未开口';
     if(!m.replied&&m.source!=='visual_environment')log(outcomeHint+(m.reason?'：'+m.reason:''),'notice');
   }
-  else if(m.type==='turn_complete') {for(const owner of progressOwners(m))modelProgress(owner,'已完成',true,m.at_ms);mainBusy=false;$('flow-main').textContent='主流程：已完成'+(outcomeHint?' · '+outcomeHint:'');refreshStatus();}
+  else if(m.type==='turn_complete') {
+    const label={failed:'处理失败',cancelled:'已中断',skipped:'本轮已结束'}[m.outcome]||'已完成';
+    if(m.outcome!=='skipped')for(const owner of progressOwners(m))modelProgress(owner,label,true,m.at_ms);
+    mainBusy=false;$('flow-main').textContent='主流程：'+label+(label==='已完成'&&outcomeHint?' · '+outcomeHint:'');refreshStatus();
+  }
   else if(m.type==='input_pending') $('judge').textContent='主流程忙碌，新发言正在合并为下一批输入。';
   else if(m.type==='speaker') {
     const basis={self_introduction:'本次自我介绍关联',voiceprint_match:'已登记声纹匹配',personal_classifier:'个人声音辅助模型命中',unidentified:'身份未知',unassigned_audio:'本句暂不能归属，未新增访客',anonymous_voice_cluster:'匿名声纹轨迹，姓名未确认',voice_continuity:'沿用会话对象 · 本句姓名未确认',voice_scene:'多人现场',manual_annotation:'手动关联',context_attribution:'上下文推测，声纹未确认'};
@@ -1182,7 +1314,10 @@ function message(m) {
     speakerLabels.set(m.speaker.object_id,m.speaker.label);
     const time=ms=>Math.floor(ms/60000)+':'+((ms%60000)/1000).toFixed(1).padStart(4,'0');
     const wall=ms=>new Date(ms).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});
-    const stamp='音频 +'+time(m.start_ms)+'–'+time(m.end_ms), p=log('','input',m.received_at_ms),meta=document.createElement('span'),body=document.createElement('span');
+    const audioOrder=audioRowOrder(m);
+    const before=audioOrder&&Array.from($('log').children).find(row=>row.audioOrder?.axis===audioOrder.axis&&row.audioOrder.start>audioOrder.start);
+    const stamp='音频 +'+time(m.start_ms)+'–'+time(m.end_ms), p=log('','input',m.received_at_ms,before),meta=document.createElement('span'),body=document.createElement('span');
+    p.audioOrder=audioOrder;
     meta.textContent=personLabel(m.speaker.label)+' · 轨迹 '+m.speaker.track_id+(m.overlap ? ' · 声音重叠' : '')+' · 声纹初判，等待 JEV';meta.className='message-meta';meta.title=stamp;
     const who=document.createElement('span');who.className='input-person';who.textContent=displayedSpeaker(m.speaker,'',[],m.identity_display)+'：';who.title=(m.identity_display?.label||m.speaker.label)+'：'+(m.identity_display?.reason||'');body.textContent=m.text;body.className='message-body';p.appendChild(who);p.appendChild(body);
     const {extra,toggle}=inputDetails(p);extra.appendChild(meta);
@@ -1200,7 +1335,7 @@ function message(m) {
     if(m.input_id){const button=document.createElement('button');button.className='select-input';button.textContent=m.overlap ? '重叠，无法登记' : '选择声音';button.disabled=!!m.overlap;
       button.onclick=()=>{if(selectedInputs.has(m.input_id)){selectedInputs.delete(m.input_id);p.classList.remove('selected');button.textContent='选择声音';}
         else if(selectedInputs.size<32){selectedInputs.set(m.input_id,true);p.classList.add('selected');button.textContent='已选择 ✓';}selectionChanged();};
-      extra.appendChild(button);p.inputId=m.input_id;const row={p,meta,body,button,who,extra,toggle,ranking,jevNote,time:stamp,overlap:m.overlap,voiceprintCandidates:trainingCandidates,identityView:m.identity_display,identityComparison:m.identity_comparison,modelUi:p.modelUi};inputRows.set(m.input_id,row);trainingLabel(row,m.input_id,trainingCandidates,m.personal_prediction,m.identity_comparison);attachIdentityDetails(row,m.input_id);latestInputId=m.input_id;
+      extra.appendChild(button);p.inputId=m.input_id;const row={p,meta,body,button,who,extra,toggle,ranking,jevNote,time:stamp,overlap:m.overlap,voiceprintCandidates:trainingCandidates,identityView:m.identity_display,identityComparison:m.identity_comparison,modelUi:p.modelUi};inputRows.set(m.input_id,row);trainingLabel(row,m.input_id,trainingCandidates,m.personal_prediction,m.identity_comparison);attachIdentityDetails(row,m.input_id);if(!before)latestInputId=m.input_id;
       const pipelineLine=document.createElement('small');pipelineLine.className='jev-detail';pipelineLine.style.whiteSpace='pre-line';extra.appendChild(pipelineLine);row.pipelineLine=pipelineLine;
       const timing=document.createElement('small');timing.className='jev-detail';timing.style.whiteSpace='pre-line';timing.textContent=voiceLatencyText(m.voice_latency);extra.appendChild(timing);row.voiceLatency=timing;
       applyPipeline(row,{audio_timing_expected:true,asr_returned_at_ms:m.received_at_ms,...(m.pipeline||{})});
@@ -1237,11 +1372,21 @@ function message(m) {
   else if(m.type==='jev_completeness') {
     const labels={complete:'表达完整',incomplete:'表达未完，保留接续',uncertain:'完整度不确定'};
     $('judge').textContent='JEV：'+(labels[m.utterance_complete] || labels.uncertain);
-    if(m.failed||['background','wait'].includes(m.route))
-      for(const owner of progressOwners(m))modelProgress(owner,m.failed?'处理失败':'已完成',true,m.at_ms);
+    for(const owner of progressOwners(m)){
+      if(m.failed||m.failure_kind||m.stale_causes?.length){
+        const stale=m.failure_kind==='stale'||m.stale_causes?.length;
+        const cause=stale?'快思考结果已过期':m.failure_kind==='timeout'?'快思考超时':'快思考失败';
+        owner.modelUi.jevResult=stale?'已过期':m.failure_kind==='timeout'?'超时':'失败';
+        const selected=m.route==='main'&&(m.fallback_to_main||!m.main_input_ids?.length||m.main_input_ids.includes(owner.inputId));
+        const route=selected?'待主认知处理':m.route==='self_reply'?'等待直接作答':'本次未交主认知';
+        modelProgress(owner,cause+' · '+route,!selected&&m.route!=='self_reply',m.at_ms,true);
+      }else if(['background','wait'].includes(m.route)){
+        modelProgress(owner,m.route==='wait'?'等待接续':'本次未交主认知',true,m.at_ms);
+      }
+    }
   }
   else if(m.type==='jev') {const labels={ignore:'只记录现场',resume:'继续当前状态',stop:'停止',respond:'接话',clarify:'澄清'}; $('judge').textContent='JEV：'+(m.direct_reply?'我回答':(labels[m.action] || m.action))+' · '+m.reason;}
-  else if(m.type==='jev_reply') {if(m.route==='self_reply')modelProgress(latestModelInput,'已完成',true);$('judge').textContent=m.route==='waiting_ack'?'JEV短答 · 主认知正在处理':'JEV直接回答 · 本轮未进入主认知和记忆写入';}
+  else if(m.type==='jev_reply') {if(m.route==='self_reply')for(const owner of progressOwners(m))modelProgress(owner,'快思考已直接作答',true);$('judge').textContent=m.route==='waiting_ack'?'JEV短答 · 主认知正在处理':'JEV直接回答 · 本轮未进入主认知和记忆写入';}
   else if(m.type==='reply') {
     clearPlayback(); replyId=m.reply_id; paused=m.paused;audioDone=false;refreshStatus();
     const clockEntry={generated:m.generated_at_ms,nodes:[]};playbackClocks.set(replyId,clockEntry);
@@ -1364,13 +1509,23 @@ for(const id of ['debug-part','debug-purpose']) $(id).onchange=()=>requestDebug(
 $('debug-extra').onchange=()=>{if($('debug-extra').value)requestDebug($('debug-extra').value);};
 $('debug-copy').onclick=async()=>{try{await navigator.clipboard.writeText($('debug-content').textContent);$('debug-title').textContent='已复制当前内容';}catch(e){$('debug-title').textContent='复制失败：'+e.message;}};
 let textSending=false,pendingTyped=null;
+function acknowledgeShownQuestion(activity,text,row){
+ if(!activity||!text||!row)return;
+ function acknowledge(){
+   if(document.hidden||!row.isConnected)return;
+   fetch('/question-displayed',{method:'POST',headers:{'Content-Type':'application/json'},
+     body:JSON.stringify({activity_id:activity,text})}).catch(()=>{});
+ }
+ if(document.hidden)document.addEventListener('visibilitychange',()=>requestAnimationFrame(acknowledge),{once:true});
+ else requestAnimationFrame(acknowledge);
+}
 let initiativePolling=false;
 setInterval(async()=>{
  if(initiativePolling||textSending||document.hidden||ready||$('text-dock').hidden||(ws&&ws.readyState===WebSocket.OPEN)||$('typed').value.trim()||!$('text-person').value)return;
  const owner=$('text-person').value;initiativePolling=true;
  try{
   const response=await fetch('/initiative-results',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({object_id:owner,screen_avatar:avatarVisible()})});
-  if(response.ok){const data=await response.json();if(owner===$('text-person').value){const row=data.reply?log('匠石：'+data.reply,'reply',Date.now()):null;showActions(data.actions,row);}}
+  if(response.ok){const data=await response.json();if(owner===$('text-person').value){const row=data.reply?log('匠石：'+data.reply,'reply',Date.now()):null;showActions(data.actions,row);if(row)acknowledgeShownQuestion(data.activity_id,data.reply,row);}}
  }catch{}finally{initiativePolling=false;}
 },1000);
 
@@ -1402,7 +1557,7 @@ $('composer').onsubmit=async event=>{
  const actor=Array.from($('text-person').options).find(p=>p.value===object_id)?.textContent||speakerLabels.get(object_id)||'对方';
  const row=log(actor+'（文字）：'+text,'input',submitted),badge=document.createElement('span');badge.className='send-state';badge.textContent='正在发送…';row.appendChild(badge);const extra=typedDetails(row,actor);modelProgress(row,'准备中');$('typed').value='';$('typed').focus();
  if(viaVoice){pendingTyped={text,badge,row};$('text-status').textContent='已显示输入，等待接收确认。';return;}
- let phase='正在生成回应',started=Date.now(),timer,shown=false,complete=false,replyRow;
+ let phase='正在生成回应',started=Date.now(),timer,shown=false,complete=false,replyRow,shownWords='';
  function progress(){const seconds=Math.floor((Date.now()-started)/1000);$('text-status').textContent=phase+(seconds?' · 已用时 '+seconds+' 秒':'…');timer=setTimeout(progress,1000);}progress();
  function eventReceived(d){
   if(d.type==='model_status'){modelCallStatus(d,row);return;}
@@ -1417,9 +1572,9 @@ $('composer').onsubmit=async event=>{
     modelHistory(row,'入口判断失败（'+reason+'），转交主认知');return;
   }
   if(d.type==='waiting_ack'){log('匠石 → '+(d.label||actor)+'：'+d.text,'reply');phase='匠石正在处理';$('text-status').textContent=phase;return;}
-  if(d.reply&&!shown){replyRow=log('匠石 → '+(d.label||actor)+'：'+d.reply,'reply');shown=true;}
+  if(d.reply&&!shown){replyRow=log('匠石 → '+(d.label||actor)+'：'+d.reply,'reply');shown=true;shownWords=d.reply;}
   if(d.type==='reply'){phase=shown?'回复已显示，正在完成本轮处理':'正在完成本轮处理';badge.textContent='已接收';$('text-status').textContent=phase;}
-  if(d.type==='complete'){modelProgress(row,'已完成',true);if(d.timing&&timingSummary(d.timing)){modelHistory(row,'服务端耗时：'+timingSummary(d.timing));updateModelPanel(row);}detailLine(extra,(d.route==='self_reply'?'JEV直接回答，未进入主认知。':d.route==='control'?'入口判断结束，本轮未进入主认知。':d.jev_fallback?'入口判断失败后，已转交主认知处理。':'已进入主认知。')+(d.timing&&timingSummary(d.timing)?'\n'+timingSummary(d.timing):''));showActions(d.actions,replyRow);complete=true;badge.textContent=d.route==='self_reply'?'JEV直接回答':d.route==='control'?'未进入主认知':'已处理';phase=d.route==='self_reply'?'短时聊天，本轮未进入主流程和记忆写入。':(shown?'本轮已完成。':'本轮已完成，未开口（'+d.mode+'）。')+(d.scene_write==='background'?'记忆在后台整理，可继续发送。':'');}
+  if(d.type==='complete'){if(shown)acknowledgeShownQuestion(d.activity_id,shownWords,replyRow);modelProgress(row,'已完成',true);if(d.timing&&timingSummary(d.timing)){modelHistory(row,'服务端耗时：'+timingSummary(d.timing));updateModelPanel(row);}detailLine(extra,(d.route==='self_reply'?'JEV直接回答，未进入主认知。':d.route==='control'?'入口判断结束，本轮未进入主认知。':d.jev_fallback?'入口判断失败后，已转交主认知处理。':'已进入主认知。')+(d.timing&&timingSummary(d.timing)?'\n'+timingSummary(d.timing):''));showActions(d.actions,replyRow);complete=true;badge.textContent=d.route==='self_reply'?'JEV直接回答':d.route==='control'?'未进入主认知':'已处理';phase=d.route==='self_reply'?'短时聊天，本轮未进入主流程和记忆写入。':(shown?'本轮已完成。':'本轮已完成，未开口（'+d.mode+'）。')+(d.scene_write==='background'?'记忆在后台整理，可继续发送。':'');}
  }
  try{const r=await textRequest;if(!r.ok)throw Error(await r.text());
   if((r.headers.get('Content-Type')||'').includes('application/x-ndjson')){const reader=r.body.getReader(),decoder=new TextDecoder();let buffer='';while(true){const chunk=await reader.read();if(chunk.done)break;buffer+=decoder.decode(chunk.value,{stream:true});let end;while((end=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,end);buffer=buffer.slice(end+1);if(line.trim())eventReceived(JSON.parse(line));}}buffer+=decoder.decode();if(buffer.trim())eventReceived(JSON.parse(buffer));if(!complete)throw Error('连接中断，未收到处理完成确认');}
@@ -1683,6 +1838,6 @@ $('start').onclick=()=>ready||connectionPromise?end():startVoice();
 </script>
 <script src="/recent_video.js"></script>
 <script src="/device_preview.js"></script>
-<script src="/vision_chat.js?v=capture-session-2"></script>
+<script src="/vision_chat.js?v=environment-field-1"></script>
 <script src="/model_settings.js?v=20261105-effort"></script>
 </html>

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 from jshi.core.envelope import SceneUtterance, SpeakerEvidence
 from jshi.core.envelope_sources import judging_envelope, typed_envelope
-from jshi.core.environment_scene import EnvironmentScene, subject_scene
+from jshi.core.environment_scene import EnvironmentScene, subject_quick_look_scope, subject_scene
 from jshi.core.inputpack import pack_input, packet
 from jshi.vision.config import VisionConfig
 from jshi.vision.faces import FaceReferences
@@ -32,7 +32,10 @@ def test_speech_scopes_freeze_new_input_and_identity_corrections():
     assert rows[0]['归属更新']['人物代号'] == 'P2'
     assert rows[0]['归属更新']['依据'] == '用户指认此句'
     assert rows[1]['复核建议']['人物'] == '小夏'
-    assert '复核建议' not in subject_scene(following.environment_scene)['本批输入及新到的材料'][1]
+    main = subject_scene(following.environment_scene)
+    assert '复核建议' not in main['本批输入及新到的材料'][1]
+    assert main['视觉观察文字'] == following.environment_scene['视觉场与新图'] == visual
+    assert '视觉场与新图' not in main
     assert field.freeze(first, {}).environment_scene == first.environment_scene
     assert '归属更新' not in first.environment_scene['本批输入及新到的材料'][0]
 
@@ -52,10 +55,29 @@ def test_typed_input_freezes_pending_latest_picture_without_voice_evidence(tmp_p
     assert [p.kind for p in packed.parts] == ['text', 'image']
     scene = EnvironmentScene().freeze(packed, packet(packed, vision, 'stone')['visual_field'])
     visual = scene.environment_scene['视觉场与新图']
-    assert '杯子在桌面' in visual['场的描述']
+    assert '杯子在桌面' in visual['已整理的环境']
     assert visual['尚未入场的新图'][-1]['本帧背景'] == '尚无本帧独立描述'
     row, = scene.environment_scene['本批输入及新到的材料']
     assert row['来源'] == '键入' and row['归属依据'] == 'user_selected' and '匿名声纹' not in row
+
+
+def test_frozen_quick_look_keeps_its_own_scope_when_newer_cues_arrive():
+    older = {'较早采样的快看结果': '桌上有杯子。', '背景依据': {'范围': '截至较早采样'}}
+    pending = {'本帧背景': '尚无本帧独立描述', '距本次最新采样秒数': 0}
+    field = {**older, '尚未入场的新图': [pending]}
+    prior_scope = subject_quick_look_scope(field)
+    assert prior_scope == '冻结环境场含较早采样的快看文字'
+    detected = {**pending, '本地检测线索': '检出一张脸'}
+    mixed = {**older, '尚未入场的新图': [detected]}
+    shown = subject_scene({'视觉场与新图': mixed})['视觉观察文字']
+    assert subject_quick_look_scope(shown) == prior_scope
+    assert shown['较早采样的快看结果'] == {'采样时所见': '桌上有杯子。', '此后的画面': '本条没有后续观察，无法判断是否变化或变成什么样。'}
+    assert mixed['较早采样的快看结果'] == '桌上有杯子。'
+    assert shown['尚未入场的新图'] == [detected]
+    assert not subject_quick_look_scope({'尚未入场的新图': [detected]})
+    current = {'相同采样图核对': '最新采样与此前相同。'}
+    assert subject_scene({'视觉场与新图': current})['视觉观察文字'] == current
+    assert subject_quick_look_scope(current) == '冻结环境场的快看涵盖本次最新采样'
 
 
 def test_face_reference_persists_and_only_the_selected_face_gets_a_name(tmp_path):

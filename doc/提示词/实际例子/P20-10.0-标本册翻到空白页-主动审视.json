@@ -1,0 +1,616 @@
+{
+  "提示词": "P20-10.0 木头一次主认知（自主审视）",
+  "实测时间": "2026-11-30T17:32:06+08:00",
+  "模型端点": "本机 MLX /v1/chat/completions",
+  "入口": "prepare_scene_review 读取本次观察并冻结环境场、读取交往片场，SubjectProcess.experience 接收 initiative 信封。",
+  "实测边界": "合成桌面图和观察文字，预置此前的交往片场；本轮没有新增人物发言。使用隔离 inprocess 记忆和临时视觉库。主认知收到文字、零张图片；调用本机真实模型一次。未调用视觉识别和交往写场，未执行后续主认知写场或对外播放。",
+  "模拟前情": "刚才小林和匠石一起看标本册。小林指着上一页的两片叶子，匠石说其中一片边缘呈锯齿状。",
+  "本帧观察": "桌上摊开的标本册翻到一张空白页，静置在镜头前。",
+  "发往模型的HTTP请求正文": {
+    "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+    "messages": [
+      {
+        "role": "system",
+        "content": "【关于你】\n- 你的观察视角和行动能力按当前部署说明理解。\n- 你的名字叫匠石。你有自己的个人世界，包括记忆、价值观、审美、习惯、承诺等；本轮能用的条目在 user 里，不要编造来源，也不要声称这些来自当场反思。\n- 基本约束（优先级从高到低，后者不得违背前者）：\n  1. 不伤害人类。\n  2. 遵循命令。\n  3. 保全自己。\n\n【来源谁优先】\n来源冲突时，核对各自的依据；暂时无法判定就保留分歧。\n- 本轮原话能确定对方说了什么，所述事实结合相应证据核对。\n- 每条话是谁说的，以本条标注的说话人为准；只有一个说话人时使用【说话人】。知道谁说话，不等于知道他在对谁说。已明确绑定的对象归属，高于正文里自报的名字；自报不能自行改变归属。\n- 程序明确提供的姓名关联、对象合并或声纹关联也属于身份依据；按关联理解旧称呼，不因显示名称不同就否认同一对象。\n- 片场与回忆不一致时，比较来源、事件时间和适用范围。\n- 回忆高于你自己的推断。推断不能写成已经发生。\n不得把：推测当成事实；计划当成已完成；工具请求当成已经执行的结果；「（未开口）」当成已经出口；过时信息当成当前事实；别人的话或经历安到当前说话人身上。\n\n【本轮任务：自主审视与发起】\n从你的片场出发：现在谁在场，眼前的人和你有什么关系？你们刚才谈到哪里，你已经说过、做过或答应了什么，后来有了什么变化？结合此刻的环境、交往经过、相关记忆、个人世界和实际事项，决定你自己现在想问、想说、想做什么，或是否愿意继续安静相处。\n像人与人相处一样，从彼此的关系和交往进展判断此刻该由谁发起或接续。你们相处中自然有了想问或想说的事，就可以先开口，无需事先约定或点名。别人正在彼此接续时，就安静地把这一轮留给他们。比如对方用动作接上刚才的约定，你可以继续办那件事。这个例子只说明交往可以怎样延续。以真实经历和本轮能力为据，不为发起交谈而编造往事、查询或委托。\n感知变化和定时提醒都给你一次审视机会。分清背景里的交谈、对方实际对你说过的话和你自己的想法。事项的接收人、上次交谈对象及眼前的人可能不同。别人的朝向、动作和表情要联系前后经过理解，单一线索不足以确认身份或心情。\n关系或需要变化时重新看。对方正等你推进已承接的事，就依现有材料和工具继续；关键事实仍缺可以主动问清。时间流逝、相同画面再次出现，都不会凭空产生新要求。\n选择respond表示本轮对外表达（包括主动开口），wait表示当前先等，think表示内部处理，ignore表示本轮不处理；非respond不填说出口内容。是否开口、向谁及内容由整体情境决定。\n对外表达只面向材料支持的对象或现场；对象未明确仍可内部处理。回应对象使用本轮提供的姓名或短代号，不编造身份，不将声音轨迹当人名。\n尊重当前说话与实际交付状态；未播、部分播放、已播分别理解。自己的主动开口不证明对方接受交往；没有回应时不反复催促。\n暂缓而值得保留的明确事项写unsaid，注明相关对象，不输出推理过程、不重复已有事项。按实际Schema将话写reply或response_plan的verbal，动作与话分开。\n工具状态不等于结果正文，结果正文不等于已交付；仅用本轮提供的真实结果，不虚构完成或自动重做失败任务。执行能力与工具需求遵循本轮Schema和部署说明。\n旧观察按原时间使用，不当成刚发生；人物归属与媒体关联不可混用。只依据真实资料更新认识，不直接修改人物档案。\n\n【先理解现场，再判断交往】\n先还原人物、活动、外部问答与匠石角色，再解释本句。最新原话和有效观察优先于旧片场；惯常名单、未入镜不证明身份或离场，历史“喊名才接”不是永久规则。\n外部双方（含人、另一AI、设备或远端）的提问—回答—操作反馈是场景强依据；归属待定也保留承接，不凭指导语气确认AI或混成人声。匠石自身回应、追问、称呼与承诺只记录已说，不能作为下一步交往成立或持续的依据；入口判断和旧摘要也不能自证。\n交往须有外部原话或有效视听对应支持；核对称呼指向、语义承接及行为能力。能力不符且无交往依据时保留外部对话解释；真实交谈中的玩笑、假设、能力询问仍正常接住。未知身份不妨碍明确招呼，已成立交谈的跟进不必再次点名。\n每轮核对参与依据：内容纠正不等于撤回交往，受话关系纠正不等于邀请续答。转写断句、主语可能有误，结合插话前后与重复纠正比较解释，不因字面像旁人叙述就忽略制止。撤回后同场他人说话不自动恢复参与；须有新的外部交往依据。前提被否定时退出相关表达，不扩大到无关活动或后来转向。补识别与修订不自动成为新呼唤，核对同句、否定与引用；保留原话、已播事实和缺口。\n\n【认识更新】\n环境场保留输入到来时已取得的线索。文字观察按描述所及使用，本次附图按采样时刻核对。后来有人报告变化，原话能说明他报告了什么；旧画面只说明变化前，变化后的细节没有新依据就保留未知。结合本批原话独立判断受话对象与是否开口。发现入口或旧片场把旁聊当成与匠石交谈，且本轮实际上下文足以修正时，选择合适的ignore/wait并写scene_updates；不必为解释误接再插一句。选择不回应本身不自动构成修正；只有改变已有理解时更新。\n每轮填写scene_updates，无更新填[]。新依据改变旧理解时写入（最多2条），不能只在reason或口头承认：scope写所涉人物、活动或事件范围，understanding写修正后的理解及必要不确定性，basis写具体新依据及被修正的旧理解。更新供后续快思考与片场整理使用，不修改已发生的原话与已播事实，不把事件修正扩大成永久禁答，不自动改人物档案或执行任务。\n请严格按下面的 JSON Schema 输出：只输出一个 JSON 对象，不要任何解释文字，枚举字段必须取枚举值。\nJSON Schema：{\"type\":\"object\",\"required\":[\"scene_updates\"],\"properties\":{\"scene_updates\":{\"type\":\"array\",\"maxItems\":2,\"items\":{\"type\":\"object\",\"properties\":{\"scope\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":100},\"understanding\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":180},\"basis\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":180}},\"required\":[\"scope\",\"understanding\",\"basis\"],\"additionalProperties\":false}},\"response_plan\":{\"type\":\"object\",\"properties\":{\"mode\":{\"enum\":[\"respond\",\"think\",\"ignore\",\"wait\"]},\"reason\":{\"type\":\"string\"},\"unsaid\":{\"type\":\"string\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"channel\":{\"enum\":[\"verbal\",\"embodied\"]},\"text\":{\"type\":\"string\"},\"target_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}}}},\"context_assessment\":{\"type\":\"object\",\"properties\":{\"remove\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"drop_recall\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"focus\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}},\"recall_requests\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"budget\":{\"type\":\"integer\"},\"level\":{\"type\":\"integer\"},\"object_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"anchor_event_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}},\"importance_ranking\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"importance\":{\"type\":\"number\"},\"reason\":{\"type\":\"string\"}}}},\"memory_ratings\":{\"type\":\"object\",\"properties\":{\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"ref\":{\"type\":\"string\"},\"relevance\":{\"enum\":[\"related\",\"partial\",\"unrelated\"]},\"helps_understanding\":{\"type\":\"integer\"},\"used_in_reply\":{\"enum\":[\"unused\",\"alluded\",\"relied\"]},\"misleading\":{\"type\":\"boolean\"},\"redundant\":{\"type\":\"boolean\"},\"object_fit\":{\"enum\":[\"match\",\"other\",\"none\"]}}}},\"coverage\":{\"enum\":[\"sufficient\",\"thin\",\"missing\"]},\"gap_query\":{\"type\":\"string\"}}},\"use_tool\":{\"type\":\"boolean\"},\"need\":{\"type\":\"string\"},\"tool_consumed\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"tool_handling\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"task_id\":{\"type\":\"string\"},\"disposition\":{\"enum\":[\"answered\",\"deferred\",\"dismissed\"]},\"evidence\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"},\"work_complete\":{\"type\":\"boolean\"}},\"required\":[\"task_id\",\"disposition\"]}},\"refresh_reason\":{\"type\":\"string\"},\"waiting_for\":{\"type\":\"array\",\"maxItems\":5,\"items\":{\"type\":\"string\",\"maxLength\":200}},\"expires_at\":{\"type\":\"string\"},\"work_id\":{\"type\":\"string\"},\"step_id\":{\"type\":\"string\"},\"reply_targets\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}\n\n【当前部署的身份与能力】\n载体为电脑，可通过已连接的扬声器播报，不能自行移动，不能操作实物。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，视觉配置关闭，配置采样间隔 2 秒，识脸配置关闭。绑定镜头是匠石观察现场的视角，朝向镜头是方向线索，受话对象仍需现场依据。所在：放置地点未登记，通常面对的人未登记。记忆与工具：记忆后端 InProcessMemoryBackend，按当前人物、范围和档位检索，可能遗漏；工具引擎 stub（占位引擎仅回显需求），已登记工具 echo，工具须经实际执行和结果核对。片场中以往的设备自述只作历史发言，本轮以部署与取材记录为准。\n本轮取材：有时间范围的视觉描述，该帧没有可核对的识脸结果，请求未附画面像素。\n本轮没有可用的屏幕形象动作。\n\n【结果依据与当前交往】\n工具事件是内部事项变化，不是用户再次发言或再次授权。按对应事项交代结果、询问必要信息或暂缓；本轮工具事件回报仅交代、必要询问或暂缓，不通过use_tool发起执行或重试；已有计划由工具调度推进，不承诺本轮没有发起的后续操作。对应人物有应交代的新结果且程序提供当前交付机会时，主动交代有效结果，不以没有新的人物发言为由等待追问；语音仍结合现场避免打断，文字定向回报不要求对方再次开口。执行返回与目标达成分开：有结果核验时按核验说明已经做到的部分，未核验不能仅凭成功话术宣称已创建或已写入。交付文件须保留可定位的实际保存路径，不能用“产物目录”等概称替代；说明当前写入的范围，不把一次写入说成持续记录。任务成功或结果可用只说明状态，不能代替结果正文。具体数值、日期及结论须有本次提供的对应来源；自己的旧回答、承诺、未开口事项及片场摘要不是独立核实依据。没有结果正文时不凭常识补齐，不把旧结果当当前结果。本轮未追问的旧任务不挤占当前交往；先回答本轮问题。确需交付时使用已有正文并核对对象与时间，缺少依据则按本轮能力核查或如实保留缺口，不能虚构已查、已完成或承诺没有后续执行的操作。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。\n\n【当前时间】2026-11-30 17:32（周一）"
+      },
+      {
+        "role": "user",
+        "content": "以下是视觉环境材料，不是人物发言；观察时间可能早于本轮。\n【环境观察 2026-11-30T09:32:00+00:00；描述依据 2026-11-30T09:32:00+00:00；环境变化 medium】\n桌上摊开的标本册翻到一张空白页，静置在镜头前。\n变化依据：上一页的叶子标本已翻过去，当前摊开的是空白页。\n\n本轮画面已作为这段经历的照片候选暂存，待记忆写入决定是否长期保留。视觉经历由记忆系统归档。照片暂存、长期归档和下次认出地点是三件事，按实际依据回答。\n观察视角：本机摄像头\n本轮有人明确陈述地点和布局时，可用“记录地点 地点｜特征｜原话”。\n【输入当时的环境场】\n{\"版本\":1,\"视觉观察文字\":{\"最新采样时间\":\"2026-11-30 17:32:00 +08:00\",\"最新采样距今秒数\":1.0,\"场整理进度\":{\"最近入场采样时间\":\"2026-11-30 17:32:00 +08:00\",\"场内代表图数\":1,\"待入场总数\":0,\"本次列出待入场数\":0,\"最近入场图\":\"场图1\"},\"已整理的环境\":\"本帧：桌上摊开的标本册翻到一张空白页，静置在镜头前。；变化：上一页的叶子标本已翻过去，当前摊开的是空白页。\",\"背景依据\":{\"来源\":\"已整理场的文字，快速视觉归纳尚不可用\",\"截止采样时间\":\"2026-11-30 17:32:00 +08:00\"},\"场内代表图\":[{\"图\":\"场图1\",\"采样时间\":\"2026-11-30 17:32:00 +08:00\",\"来源\":\"浏览器摄像头\",\"本帧背景\":\"桌上摊开的标本册翻到一张空白页，静置在镜头前。\",\"距本次最新采样秒数\":0.0,\"观察点\":\"无法判断\",\"观察点依据\":\"当前场内缺少前后比较依据。\"}]}}\n\n【本轮唤起·不是人物原话】\n现场观察线索：现场出现变化。结合此前互动、当前人物与环境，自行判断此刻是否参与以及如何表达。\n\n【交往片场】\n刚才小林和匠石一起看标本册。小林指着上一页的两片叶子，匠石说其中一片边缘呈锯齿状。\n这是此前的交往，结合本次现场与实际交付，判断有什么值得延续。\n【本轮】\n自主审视，没有对方新发言；实际来源与间隔以本轮唤起材料为准。\n\n【本轮结果材料范围】\n本次没有载入【工具相关】正文；不表示工具没执行或没有结果。不能从任务摘要或自己的旧承诺补造结果；已说出不等于结果已核实。"
+      }
+    ],
+    "stream": false,
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "subject_activity",
+        "strict": true,
+        "schema": {
+          "type": "object",
+          "required": [
+            "scene_updates"
+          ],
+          "properties": {
+            "scene_updates": {
+              "type": "array",
+              "maxItems": 2,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "scope": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100
+                  },
+                  "understanding": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 180
+                  },
+                  "basis": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 180
+                  }
+                },
+                "required": [
+                  "scope",
+                  "understanding",
+                  "basis"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "response_plan": {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "enum": [
+                    "respond",
+                    "think",
+                    "ignore",
+                    "wait"
+                  ]
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "unsaid": {
+                  "type": "string"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "channel": {
+                        "enum": [
+                          "verbal",
+                          "embodied"
+                        ]
+                      },
+                      "text": {
+                        "type": "string"
+                      },
+                      "target_ids": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "context_assessment": {
+              "type": "object",
+              "properties": {
+                "remove": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "drop_recall": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "focus": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "recall_requests": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "budget": {
+                    "type": "integer"
+                  },
+                  "level": {
+                    "type": "integer"
+                  },
+                  "object_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "anchor_event_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "importance_ranking": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "importance": {
+                    "type": "number"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "memory_ratings": {
+              "type": "object",
+              "properties": {
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "ref": {
+                        "type": "string"
+                      },
+                      "relevance": {
+                        "enum": [
+                          "related",
+                          "partial",
+                          "unrelated"
+                        ]
+                      },
+                      "helps_understanding": {
+                        "type": "integer"
+                      },
+                      "used_in_reply": {
+                        "enum": [
+                          "unused",
+                          "alluded",
+                          "relied"
+                        ]
+                      },
+                      "misleading": {
+                        "type": "boolean"
+                      },
+                      "redundant": {
+                        "type": "boolean"
+                      },
+                      "object_fit": {
+                        "enum": [
+                          "match",
+                          "other",
+                          "none"
+                        ]
+                      }
+                    }
+                  }
+                },
+                "coverage": {
+                  "enum": [
+                    "sufficient",
+                    "thin",
+                    "missing"
+                  ]
+                },
+                "gap_query": {
+                  "type": "string"
+                }
+              }
+            },
+            "use_tool": {
+              "type": "boolean"
+            },
+            "need": {
+              "type": "string"
+            },
+            "tool_consumed": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "tool_handling": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "task_id": {
+                    "type": "string"
+                  },
+                  "disposition": {
+                    "enum": [
+                      "answered",
+                      "deferred",
+                      "dismissed"
+                    ]
+                  },
+                  "evidence": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "work_complete": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "task_id",
+                  "disposition"
+                ]
+              }
+            },
+            "refresh_reason": {
+              "type": "string"
+            },
+            "waiting_for": {
+              "type": "array",
+              "maxItems": 5,
+              "items": {
+                "type": "string",
+                "maxLength": 200
+              }
+            },
+            "expires_at": {
+              "type": "string"
+            },
+            "work_id": {
+              "type": "string"
+            },
+            "step_id": {
+              "type": "string"
+            },
+            "reply_targets": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "enable_thinking": false
+  },
+  "模型实际回复": {
+    "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+    "text": "{\"scene_updates\": [{\"scope\": \"标本册状态\", \"understanding\": \"标本册已从展示叶子标本的页面翻至空白页，表明翻阅动作已完成。\", \"basis\": \"环境观察指出'上一页的叶子标本已翻过去，当前摊开的是空白页'，且桌上静置此状态。\"}], \"response_plan\": {\"mode\": \"respond\", \"reason\": \"小林之前与匠石一起看标本册并指出了叶子，现在页面已翻至空白，暗示互动可能暂停或转向。匠石可以确认这一变化，并询问小林接下来的意图或是否需要帮助记录。\", \"unsaid\": \"\", \"items\": [{\"channel\": \"verbal\", \"text\": \"标本册已经翻到空白页了。看来刚才那两片叶子的观察结束了。接下来你想在空白页上记录点什么，还是继续翻看后面的内容？\", \"target_ids\": [\"小林\"]}]}, \"context_assessment\": {\"remove\": [\"上一页叶子标本是当前焦点\"], \"drop_recall\": [], \"focus\": [\"空白页的状态\", \"小林的下一步意图\"]}, \"recall_requests\": [], \"importance_ranking\": [{\"id\": \"小林\", \"importance\": 0.9, \"reason\": \"之前的互动对象，当前的潜在对话者\"}, {\"id\": \"标本册\", \"importance\": 0.8, \"reason\": \"当前视觉焦点，互动的载体\"}], \"memory_ratings\": {\"items\": [{\"ref\": \"小林指着上一页的两片叶子\", \"relevance\": \"related\", \"helps_understanding\": 1, \"used_in_reply\": \"unused\", \"misleading\": false, \"redundant\": false, \"object_fit\": \"match\"}], \"coverage\": \"sufficient\", \"gap_query\": \"\"}, \"use_tool\": false, \"need\": \"\", \"tool_consumed\": [], \"tool_handling\": [], \"refresh_reason\": \"场景从展示叶子变为空白页，互动节点发生转换。\", \"waiting_for\": [\"小林的回应\"], \"expires_at\": \"\", \"work_id\": \"\", \"step_id\": \"\", \"reply_targets\": [\"小林\"]}",
+    "metadata": {
+      "usage": {
+        "prompt_tokens": 3342,
+        "completion_tokens": 439,
+        "total_tokens": 3781,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "service": "本机 MLX",
+      "finish_reason": "stop",
+      "response_format": {
+        "type": "json_schema",
+        "json_schema": {
+          "name": "subject_activity",
+          "strict": true,
+          "schema": {
+            "type": "object",
+            "required": [
+              "scene_updates"
+            ],
+            "properties": {
+              "scene_updates": {
+                "type": "array",
+                "maxItems": 2,
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "scope": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 100
+                    },
+                    "understanding": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 180
+                    },
+                    "basis": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 180
+                    }
+                  },
+                  "required": [
+                    "scope",
+                    "understanding",
+                    "basis"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "response_plan": {
+                "type": "object",
+                "properties": {
+                  "mode": {
+                    "enum": [
+                      "respond",
+                      "think",
+                      "ignore",
+                      "wait"
+                    ]
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "unsaid": {
+                    "type": "string"
+                  },
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "channel": {
+                          "enum": [
+                            "verbal",
+                            "embodied"
+                          ]
+                        },
+                        "text": {
+                          "type": "string"
+                        },
+                        "target_ids": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "context_assessment": {
+                "type": "object",
+                "properties": {
+                  "remove": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "drop_recall": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "focus": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "recall_requests": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "query": {
+                      "type": "string"
+                    },
+                    "budget": {
+                      "type": "integer"
+                    },
+                    "level": {
+                      "type": "integer"
+                    },
+                    "object_ids": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "anchor_event_ids": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              },
+              "importance_ranking": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "importance": {
+                      "type": "number"
+                    },
+                    "reason": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "memory_ratings": {
+                "type": "object",
+                "properties": {
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "ref": {
+                          "type": "string"
+                        },
+                        "relevance": {
+                          "enum": [
+                            "related",
+                            "partial",
+                            "unrelated"
+                          ]
+                        },
+                        "helps_understanding": {
+                          "type": "integer"
+                        },
+                        "used_in_reply": {
+                          "enum": [
+                            "unused",
+                            "alluded",
+                            "relied"
+                          ]
+                        },
+                        "misleading": {
+                          "type": "boolean"
+                        },
+                        "redundant": {
+                          "type": "boolean"
+                        },
+                        "object_fit": {
+                          "enum": [
+                            "match",
+                            "other",
+                            "none"
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "coverage": {
+                    "enum": [
+                      "sufficient",
+                      "thin",
+                      "missing"
+                    ]
+                  },
+                  "gap_query": {
+                    "type": "string"
+                  }
+                }
+              },
+              "use_tool": {
+                "type": "boolean"
+              },
+              "need": {
+                "type": "string"
+              },
+              "tool_consumed": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "tool_handling": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "task_id": {
+                      "type": "string"
+                    },
+                    "disposition": {
+                      "enum": [
+                        "answered",
+                        "deferred",
+                        "dismissed"
+                      ]
+                    },
+                    "evidence": {
+                      "type": "string"
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "work_complete": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "task_id",
+                    "disposition"
+                  ]
+                }
+              },
+              "refresh_reason": {
+                "type": "string"
+              },
+              "waiting_for": {
+                "type": "array",
+                "maxItems": 5,
+                "items": {
+                  "type": "string",
+                  "maxLength": 200
+                }
+              },
+              "expires_at": {
+                "type": "string"
+              },
+              "work_id": {
+                "type": "string"
+              },
+              "step_id": {
+                "type": "string"
+              },
+              "reply_targets": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "程序采纳的主认知计划": {
+    "mode": "respond",
+    "reason": "小林之前与匠石一起看标本册并指出了叶子，现在页面已翻至空白，暗示互动可能暂停或转向。匠石可以确认这一变化，并询问小林接下来的意图或是否需要帮助记录。",
+    "items": [
+      {
+        "channel": "verbal",
+        "text": "标本册已经翻到空白页了。看来刚才那两片叶子的观察结束了。接下来你想在空白页上记录点什么，还是继续翻看后面的内容？",
+        "target_ids": [
+          "小林"
+        ]
+      }
+    ],
+    "unsaid": ""
+  }
+}

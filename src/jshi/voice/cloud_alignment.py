@@ -64,10 +64,29 @@ async def complete_alignment(alignment, row, executor, budget_s, on_slow, *, rep
              loop_resume_ms=round((now-finished)*1000, 3) if finished is not None else None)
 
 
-def unknown(row, reason):
+def attribution_scope(transcript):
+    """Distinguish missing coverage of one voice from possible mixed speech."""
+    try:
+        note = json.loads(getattr(transcript, 'identity_note', '') or '{}')
+    except (TypeError, ValueError):
+        return ''
+    if not isinstance(note, dict) or note.get('person_scope') != 'unaligned_cloud_span':
+        return ''
+    single_source = note.get('grouping_basis') in {
+        'single_partial_segment', 'provider_single_local_uncertain_prefix', 'provider_single_local_uncertain_span'}
+    # Older captures recorded the measured coverage only in this producer's diagnostic.
+    if not note.get('grouping_basis'):
+        single_source = str(note.get('reason', '')).startswith('单一声音段仅覆盖整句时间范围的')
+    if (single_source and not getattr(transcript, 'overlap', False) and not note.get('local_overlap_ranges')
+            and not (note.get('provider_evidence') or {}).get('overlap')):
+        return 'scene_only'
+    return 'unaligned_cloud_span'
+
+
+def unknown(row, reason, **details):
     return replace(row, track_id=f'unidentified-{row.start_ms}', voiceprint_id='', confidence=None,
                    speaker_cluster_id='', identity_uncertain=True, identity_tentative=False,
-                   identity_note=json.dumps({'reason': reason, 'person_scope': 'unaligned_cloud_span'}, ensure_ascii=False))
+                   identity_note=json.dumps({'reason': reason, 'person_scope': 'unaligned_cloud_span', **details}, ensure_ascii=False))
 
 
 def _attributed(row, segment, text=None, start=None, end=None, words=None):
@@ -100,7 +119,7 @@ def align_words(row, segments):
             if segments[0].overlap:
                 return (unknown(row, '声音段存在重叠且缺少可靠字词时间戳，不能将整段归给一个人'),)
             return (unknown(row, f'单一声音段仅覆盖整句时间范围的{covered / max(1, row.end_ms-row.start_ms):.1%}，'
-                            '未达80%且缺少可靠字词时间戳，不能确认整句归属'),)
+                            '未达80%且缺少可靠字词时间戳，不能确认整句归属', grouping_basis='single_partial_segment'),)
         return (unknown(row, '存在多个声音段但缺少可靠字词时间戳，不能将整段归给一个人'),)
     # Locate provider tokens in the actual transcript, preserving all text and spaces.
     positioned = []

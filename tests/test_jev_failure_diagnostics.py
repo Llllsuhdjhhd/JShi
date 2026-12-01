@@ -48,13 +48,41 @@ def test_billing_failure_cools_down_without_a_second_model_call():
     assert len(model.requests) == 1
 
 
-def test_second_stage_transport_failure_does_not_report_first_stage_raw():
-    model = Model([entry(), URLError('closed')])
+def test_bad_answer_preserves_entry_control_scope_and_original_raw():
+    first = entry(front={'route': 'self_reply', 'reply': '字段不足，不能交付'})
+    model = Model([first, TimeoutError('handoff timeout')])
     result = VoiceJEV(model, mode='split', fallback_models=[]).decide_batch(
         'stone', [{'n': 1, 'who': 'P1', 'text': 'hello'}], [], {})
-    assert result.stage_records[-1]['error_kind'] == 'transport'
-    assert result.stage_records[-1]['raw'] == ''
-    assert result.stage_records[-1]['stage'] == 'voice_jev_prepare'
+    assert not result.model_error and result.control == 'redirect' and result.route == 'main'
+    assert result.process_refs == ('I1',) and not result.direct_reply and not result.waiting_reply
+    assert [request.purpose for request in model.requests] == ['voice_jev_entry', 'voice_jev_handoff']
+    assert any(stage.get('error_kind') == 'timeout' and stage['stage'] == 'voice_jev_handoff' for stage in result.stage_records)
+    assert result.stage_records[0]['discarded_preparation']
+    assert json.loads(result.stage_records[0]['raw']) == first
+
+
+@pytest.mark.parametrize('mode,field', [('split', 'front'), ('combined', 'preparation')])
+def test_eligible_answer_does_not_need_to_repeat_entry_reason(mode, field):
+    short = preparation(route='self_reply', level=3, reply='你好。')
+    del short['reason']
+    model = Model([entry(**{field: short})])
+    result = VoiceJEV(model, mode=mode, fallback_models=[]).decide_batch(
+        'stone', [{'n': 1, 'who': 'P1', 'text': '匠石，你好', 'source': 'web_text'}], [],
+        {'state': 'completed', 'short_chat': {'allowed': True, 'person_code': 'P1'}})
+    assert result.route == 'self_reply' and result.direct_reply == '你好。'
+    assert result.decision_reason == '当前明确向匠石交往' and len(model.requests) == 1
+
+
+@pytest.mark.parametrize('route,control', [('wait', 'keep'), ('background', 'stop')])
+def test_invalid_unsolicited_front_cannot_erase_a_valid_control_or_wait(route, control):
+    first = entry(route=route, control=control, front={'reply': '未经许可'})
+    model = Model([first])
+    result = VoiceJEV(model, mode='split', fallback_models=[]).decide_batch(
+        'stone', [{'n': 1, 'who': 'P1', 'text': '匠石，等一下。', 'source': 'voice'}], [],
+        {'state': 'playing'})
+    assert result.route == route and result.control == control and not result.model_error
+    assert result.pending_refs == (('I1',) if route == 'wait' else ())
+    assert not result.direct_reply and len(model.requests) == 1
 
 
 def test_empty_optional_history_list_is_accepted_without_history(tmp_path):
@@ -150,4 +178,32 @@ def test_background_scene_schema_failure_keeps_raw_and_request_link(process):
         assert "extra=['unexpected']" in rows[0]['error']
         assert json.loads(rows[0]['model_raw'])['unexpected'] == []
         assert rows[0]['prompt_activity_id'].startswith('jev-scene-text-')
+    asyncio.run(run())
+
+
+def test_failed_spoken_gate_reports_only_its_own_inputs_without_handoff(process):
+    from jshi.app.voice import VoiceConversation
+    from jshi.core.envelope import SceneUtterance, SpeakerEvidence
+    from tests.test_tool_lifecycle import FakeCloud
+
+    async def run():
+        messages = []
+
+        async def send(message):
+            messages.append(message)
+
+        gate = VoiceJEV(Model([TimeoutError('fixture timeout')]), mode='split', fallback_models=[])
+        conversation = VoiceConversation(process, 'stone', FakeCloud(), send, jev=gate)
+        try:
+            speaker = SpeakerEvidence('track1', 'guest', '访客', 'unknown', 'unassigned_audio')
+            row = SceneUtterance('你知道我跟你一起在哪里吗', speaker, 256321, 257821, input_id='body')
+            decision, record, items = await conversation._judge((row,), speaker, False)
+            proceed, _ = await conversation._settle_judgment((row,), decision, record, items, origin='speech')
+            event = next(message for message in messages if message['type'] == 'jev_completeness')
+            assert event['failed'] and event['failure_kind'] == record['failure_kind'] == 'timeout'
+            assert event['input_ids'] == ['body'] and not event['main_input_ids']
+            assert event['route'] == 'background' and not event['fallback_to_main'] and not proceed
+        finally:
+            await conversation.close()
+
     asyncio.run(run())

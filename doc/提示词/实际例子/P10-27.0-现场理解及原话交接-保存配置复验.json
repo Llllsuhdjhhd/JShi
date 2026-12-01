@@ -1,0 +1,2080 @@
+{
+  "生成时间": "2026-11-30T23:39:11+08:00",
+  "范围": "从只读的历史视觉库取两对手机画面，在本机复看。只把本地模型给出的文字、按帧识脸结果和对应的短转写送给快思考。画面没有发给云端。两对真图的采样时刻在下列视觉记录中保留，隔离语音会话按当次测试时钟重新组包。同期转写采用原测试“哈喽，匠石”的文字，没有重跑 ASR/声纹或实际播放。其他条件为注明来源的受控场景。普通主认知及落库测试另外记录。",
+  "配置": {
+    "视觉模型": "mlx-community/Qwen3.6-35B-A3B-4bit",
+    "视觉思考": "low，按原配置显式选择",
+    "快思考": "deepseek-v4-flash，split；未另行设定思考的语音入口按程序使用 off",
+    "云端端点": "官方 DeepSeek Chat Completions",
+    "费用口径": "输入缓存命中/未命中、输出按空闲价0.02/1/4元每百万估算；事前用输入 UTF-8 字节数+256、最大输出1,600以及峰价2/8元每百万累计预留，不返还未用预留。本组仅计算现场回应、语音入口和调试请求。"
+  },
+  "费用": {
+    "分配上限元": 4,
+    "实际调用数": 60,
+    "全部事前预留元": 1.980184,
+    "有usage估算元": 0.0822826,
+    "未返回usage的预留元": 0,
+    "各次": [
+      {
+        "label": "现场挥手",
+        "reserve": 0.02762,
+        "at": "2026-11-30T23:00:16+08:00",
+        "usage": {
+          "prompt_tokens": 1587,
+          "completion_tokens": 65,
+          "total_tokens": 1652,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "prompt_cache_hit_tokens": 0,
+          "prompt_cache_miss_tokens": 1587
+        },
+        "seconds": 1.195,
+        "cny_off_peak": 0.001847
+      },
+      {
+        "label": "现场看向镜头",
+        "reserve": 0.027016,
+        "at": "2026-11-30T23:00:17+08:00",
+        "usage": {
+          "prompt_tokens": 1533,
+          "completion_tokens": 90,
+          "total_tokens": 1623,
+          "prompt_tokens_details": {
+            "cached_tokens": 896
+          },
+          "prompt_cache_hit_tokens": 896,
+          "prompt_cache_miss_tokens": 637
+        },
+        "seconds": 1.974,
+        "cny_off_peak": 0.0010149199999999999
+      },
+      {
+        "label": "客厅镜头",
+        "reserve": 0.025724,
+        "at": "2026-11-30T23:00:19+08:00",
+        "usage": {
+          "prompt_tokens": 1389,
+          "completion_tokens": 75,
+          "total_tokens": 1464,
+          "prompt_tokens_details": {
+            "cached_tokens": 640
+          },
+          "prompt_cache_hit_tokens": 640,
+          "prompt_cache_miss_tokens": 749
+        },
+        "seconds": 1.324,
+        "cny_off_peak": 0.0010618
+      },
+      {
+        "label": "客厅旁人",
+        "reserve": 0.025958,
+        "at": "2026-11-30T23:00:20+08:00",
+        "usage": {
+          "prompt_tokens": 1416,
+          "completion_tokens": 70,
+          "total_tokens": 1486,
+          "prompt_tokens_details": {
+            "cached_tokens": 768
+          },
+          "prompt_cache_hit_tokens": 768,
+          "prompt_cache_miss_tokens": 648
+        },
+        "seconds": 1.044,
+        "cny_off_peak": 0.00094336
+      },
+      {
+        "label": "展厅镜头",
+        "reserve": 0.025724,
+        "at": "2026-11-30T23:00:22+08:00",
+        "usage": {
+          "prompt_tokens": 1389,
+          "completion_tokens": 71,
+          "total_tokens": 1460,
+          "prompt_tokens_details": {
+            "cached_tokens": 768
+          },
+          "prompt_cache_hit_tokens": 768,
+          "prompt_cache_miss_tokens": 621
+        },
+        "seconds": 1.715,
+        "cny_off_peak": 0.0009203600000000001
+      },
+      {
+        "label": "展厅旁人",
+        "reserve": 0.025958,
+        "at": "2026-11-30T23:00:23+08:00",
+        "usage": {
+          "prompt_tokens": 1416,
+          "completion_tokens": 66,
+          "total_tokens": 1482,
+          "prompt_tokens_details": {
+            "cached_tokens": 768
+          },
+          "prompt_cache_hit_tokens": 768,
+          "prompt_cache_miss_tokens": 648
+        },
+        "seconds": 1.592,
+        "cny_off_peak": 0.00092736
+      },
+      {
+        "label": "陌生现场有人等待介绍",
+        "reserve": 0.025328,
+        "at": "2026-11-30T23:00:25+08:00",
+        "usage": {
+          "prompt_tokens": 1341,
+          "completion_tokens": 73,
+          "total_tokens": 1414,
+          "prompt_tokens_details": {
+            "cached_tokens": 768
+          },
+          "prompt_cache_hit_tokens": 768,
+          "prompt_cache_miss_tokens": 573
+        },
+        "seconds": 1.333,
+        "cny_off_peak": 0.0008803600000000001
+      },
+      {
+        "label": "地点问题得到答复",
+        "reserve": 0.025846,
+        "at": "2026-11-30T23:00:26+08:00",
+        "usage": {
+          "prompt_tokens": 1406,
+          "completion_tokens": 77,
+          "total_tokens": 1483,
+          "prompt_tokens_details": {
+            "cached_tokens": 768
+          },
+          "prompt_cache_hit_tokens": 768,
+          "prompt_cache_miss_tokens": 638
+        },
+        "seconds": 1.257,
+        "cny_off_peak": 0.00096136
+      },
+      {
+        "label": "展厅陌生人无声示意",
+        "reserve": 0.025118,
+        "at": "2026-11-30T23:00:28+08:00",
+        "usage": {
+          "prompt_tokens": 1321,
+          "completion_tokens": 59,
+          "total_tokens": 1380,
+          "prompt_tokens_details": {
+            "cached_tokens": 768
+          },
+          "prompt_cache_hit_tokens": 768,
+          "prompt_cache_miss_tokens": 553
+        },
+        "seconds": 1.462,
+        "cny_off_peak": 0.0008043600000000001
+      },
+      {
+        "label": "地点原话交接",
+        "reserve": 0.047096,
+        "at": "2026-11-30T23:05:16+08:00",
+        "usage": {
+          "prompt_tokens": 3963,
+          "completion_tokens": 193,
+          "total_tokens": 4156,
+          "prompt_tokens_details": {
+            "cached_tokens": 1664
+          },
+          "prompt_cache_hit_tokens": 1664,
+          "prompt_cache_miss_tokens": 2299
+        },
+        "seconds": 1.836,
+        "cny_off_peak": 0.00310428
+      },
+      {
+        "label": "实名原话交接",
+        "reserve": 0.04829,
+        "at": "2026-11-30T23:05:18+08:00",
+        "usage": {
+          "prompt_tokens": 4094,
+          "completion_tokens": 268,
+          "total_tokens": 4362,
+          "prompt_tokens_details": {
+            "cached_tokens": 3328
+          },
+          "prompt_cache_hit_tokens": 3328,
+          "prompt_cache_miss_tokens": 766
+        },
+        "seconds": 1.706,
+        "cny_off_peak": 0.00190456
+      },
+      {
+        "label": "既有实测核对存照",
+        "reserve": 0.048364,
+        "at": "2026-11-30T23:05:20+08:00",
+        "usage": {
+          "prompt_tokens": 4107,
+          "completion_tokens": 238,
+          "total_tokens": 4345,
+          "prompt_tokens_details": {
+            "cached_tokens": 3328
+          },
+          "prompt_cache_hit_tokens": 3328,
+          "prompt_cache_miss_tokens": 779
+        },
+        "seconds": 2.042,
+        "cny_off_peak": 0.00179756
+      },
+      {
+        "label": "现场挥手",
+        "reserve": 0.027668,
+        "at": "2026-11-30T23:06:13+08:00",
+        "usage": {
+          "prompt_tokens": 1587,
+          "completion_tokens": 58,
+          "total_tokens": 1645,
+          "prompt_tokens_details": {
+            "cached_tokens": 256
+          },
+          "prompt_cache_hit_tokens": 256,
+          "prompt_cache_miss_tokens": 1331
+        },
+        "seconds": 1.054,
+        "cny_off_peak": 0.0015681199999999999
+      },
+      {
+        "label": "现场看向镜头",
+        "reserve": 0.027064,
+        "at": "2026-11-30T23:06:14+08:00",
+        "usage": {
+          "prompt_tokens": 1533,
+          "completion_tokens": 61,
+          "total_tokens": 1594,
+          "prompt_tokens_details": {
+            "cached_tokens": 896
+          },
+          "prompt_cache_hit_tokens": 896,
+          "prompt_cache_miss_tokens": 637
+        },
+        "seconds": 0.894,
+        "cny_off_peak": 0.00089892
+      },
+      {
+        "label": "客厅镜头",
+        "reserve": 0.025772,
+        "at": "2026-11-30T23:06:15+08:00",
+        "usage": {
+          "prompt_tokens": 1389,
+          "completion_tokens": 93,
+          "total_tokens": 1482,
+          "prompt_tokens_details": {
+            "cached_tokens": 640
+          },
+          "prompt_cache_hit_tokens": 640,
+          "prompt_cache_miss_tokens": 749
+        },
+        "seconds": 0.992,
+        "cny_off_peak": 0.0011338
+      },
+      {
+        "label": "客厅旁人",
+        "reserve": 0.026006,
+        "at": "2026-11-30T23:06:16+08:00",
+        "usage": {
+          "prompt_tokens": 1416,
+          "completion_tokens": 69,
+          "total_tokens": 1485,
+          "prompt_tokens_details": {
+            "cached_tokens": 768
+          },
+          "prompt_cache_hit_tokens": 768,
+          "prompt_cache_miss_tokens": 648
+        },
+        "seconds": 1.166,
+        "cny_off_peak": 0.00093936
+      },
+      {
+        "label": "展厅镜头",
+        "reserve": 0.025772,
+        "at": "2026-11-30T23:06:18+08:00",
+        "usage": {
+          "prompt_tokens": 1389,
+          "completion_tokens": 67,
+          "total_tokens": 1456,
+          "prompt_tokens_details": {
+            "cached_tokens": 768
+          },
+          "prompt_cache_hit_tokens": 768,
+          "prompt_cache_miss_tokens": 621
+        },
+        "seconds": 0.982,
+        "cny_off_peak": 0.00090436
+      },
+      {
+        "label": "展厅旁人",
+        "reserve": 0.026006,
+        "at": "2026-11-30T23:06:19+08:00",
+        "usage": {
+          "prompt_tokens": 1416,
+          "completion_tokens": 79,
+          "total_tokens": 1495,
+          "prompt_tokens_details": {
+            "cached_tokens": 768
+          },
+          "prompt_cache_hit_tokens": 768,
+          "prompt_cache_miss_tokens": 648
+        },
+        "seconds": 1.036,
+        "cny_off_peak": 0.00097936
+      },
+      {
+        "label": "陌生现场有人等待介绍",
+        "reserve": 0.02578,
+        "at": "2026-11-30T23:06:20+08:00",
+        "usage": {
+          "prompt_tokens": 1383,
+          "completion_tokens": 72,
+          "total_tokens": 1455,
+          "prompt_tokens_details": {
+            "cached_tokens": 768
+          },
+          "prompt_cache_hit_tokens": 768,
+          "prompt_cache_miss_tokens": 615
+        },
+        "seconds": 1.203,
+        "cny_off_peak": 0.00091836
+      },
+      {
+        "label": "地点问题得到答复",
+        "reserve": 0.026286,
+        "at": "2026-11-30T23:06:21+08:00",
+        "usage": {
+          "prompt_tokens": 1448,
+          "completion_tokens": 81,
+          "total_tokens": 1529,
+          "prompt_tokens_details": {
+            "cached_tokens": 768
+          },
+          "prompt_cache_hit_tokens": 768,
+          "prompt_cache_miss_tokens": 680
+        },
+        "seconds": 1.477,
+        "cny_off_peak": 0.00101936
+      },
+      {
+        "label": "展厅陌生人无声示意",
+        "reserve": 0.025166,
+        "at": "2026-11-30T23:06:22+08:00",
+        "usage": {
+          "prompt_tokens": 1321,
+          "completion_tokens": 68,
+          "total_tokens": 1389,
+          "prompt_tokens_details": {
+            "cached_tokens": 768
+          },
+          "prompt_cache_hit_tokens": 768,
+          "prompt_cache_miss_tokens": 553
+        },
+        "seconds": 1.258,
+        "cny_off_peak": 0.0008403600000000001
+      },
+      {
+        "label": "现场挥手",
+        "reserve": 0.02639,
+        "at": "2026-11-30T23:10:44+08:00",
+        "usage": {
+          "prompt_tokens": 1449,
+          "completion_tokens": 73,
+          "total_tokens": 1522,
+          "prompt_tokens_details": {
+            "cached_tokens": 768
+          },
+          "prompt_cache_hit_tokens": 768,
+          "prompt_cache_miss_tokens": 681
+        },
+        "seconds": 0.899,
+        "cny_off_peak": 0.00098836
+      },
+      {
+        "label": "现场看向镜头",
+        "reserve": 0.026942,
+        "at": "2026-11-30T23:10:45+08:00",
+        "usage": {
+          "prompt_tokens": 1527,
+          "completion_tokens": 87,
+          "total_tokens": 1614,
+          "prompt_tokens_details": {
+            "cached_tokens": 896
+          },
+          "prompt_cache_hit_tokens": 896,
+          "prompt_cache_miss_tokens": 631
+        },
+        "seconds": 1.326,
+        "cny_off_peak": 0.0009969199999999999
+      },
+      {
+        "label": "短声纹与连续视觉冲突",
+        "reserve": 0.04873,
+        "at": "2026-11-30T23:29:01+08:00",
+        "usage": {
+          "prompt_tokens": 4173,
+          "completion_tokens": 208,
+          "total_tokens": 4381,
+          "prompt_tokens_details": {
+            "cached_tokens": 2304
+          },
+          "prompt_cache_hit_tokens": 2304,
+          "prompt_cache_miss_tokens": 1869
+        },
+        "seconds": 1.444,
+        "cny_off_peak": 0.00274708
+      },
+      {
+        "label": "相同短声纹，旁人互相招呼",
+        "reserve": 0.048304,
+        "at": "2026-11-30T23:29:02+08:00",
+        "usage": {
+          "prompt_tokens": 4125,
+          "completion_tokens": 154,
+          "total_tokens": 4279,
+          "prompt_tokens_details": {
+            "cached_tokens": 3456
+          },
+          "prompt_cache_hit_tokens": 3456,
+          "prompt_cache_miss_tokens": 669
+        },
+        "seconds": 1.661,
+        "cny_off_peak": 0.0013541199999999999
+      },
+      {
+        "label": "短声纹与连续视觉冲突",
+        "reserve": 0.049044,
+        "at": "2026-11-30T23:30:47+08:00",
+        "usage": {
+          "prompt_tokens": 4205,
+          "completion_tokens": 222,
+          "total_tokens": 4427,
+          "prompt_tokens_details": {
+            "cached_tokens": 2304
+          },
+          "prompt_cache_hit_tokens": 2304,
+          "prompt_cache_miss_tokens": 1901
+        },
+        "seconds": 1.913,
+        "cny_off_peak": 0.00283508
+      },
+      {
+        "label": "短声纹与连续视觉冲突",
+        "reserve": 0.02798,
+        "at": "2026-11-30T23:30:49+08:00",
+        "usage": {
+          "prompt_tokens": 1758,
+          "completion_tokens": 54,
+          "total_tokens": 1812,
+          "prompt_tokens_details": {
+            "cached_tokens": 768
+          },
+          "prompt_cache_hit_tokens": 768,
+          "prompt_cache_miss_tokens": 990
+        },
+        "seconds": 0.512,
+        "cny_off_peak": 0.0012213600000000001
+      },
+      {
+        "label": "相同短声纹，旁人互相招呼",
+        "reserve": 0.048618,
+        "at": "2026-11-30T23:30:50+08:00",
+        "usage": {
+          "prompt_tokens": 4157,
+          "completion_tokens": 164,
+          "total_tokens": 4321,
+          "prompt_tokens_details": {
+            "cached_tokens": 3456
+          },
+          "prompt_cache_hit_tokens": 3456,
+          "prompt_cache_miss_tokens": 701
+        },
+        "seconds": 1.799,
+        "cny_off_peak": 0.00142612
+      },
+      {
+        "label": "短声纹与连续视觉冲突",
+        "reserve": 0.049108,
+        "at": "2026-11-30T23:33:21+08:00",
+        "usage": {
+          "prompt_tokens": 4214,
+          "completion_tokens": 209,
+          "total_tokens": 4423,
+          "prompt_tokens_details": {
+            "cached_tokens": 2304
+          },
+          "prompt_cache_hit_tokens": 2304,
+          "prompt_cache_miss_tokens": 1910
+        },
+        "seconds": 1.721,
+        "cny_off_peak": 0.0027920799999999997
+      },
+      {
+        "label": "短声纹与连续视觉冲突",
+        "reserve": 0.028084,
+        "at": "2026-11-30T23:33:23+08:00",
+        "usage": {
+          "prompt_tokens": 1766,
+          "completion_tokens": 46,
+          "total_tokens": 1812,
+          "prompt_tokens_details": {
+            "cached_tokens": 896
+          },
+          "prompt_cache_hit_tokens": 896,
+          "prompt_cache_miss_tokens": 870
+        },
+        "seconds": 0.625,
+        "cny_off_peak": 0.00107192
+      },
+      {
+        "label": "相同短声纹，旁人互相招呼",
+        "reserve": 0.048682,
+        "at": "2026-11-30T23:33:23+08:00",
+        "usage": {
+          "prompt_tokens": 4166,
+          "completion_tokens": 178,
+          "total_tokens": 4344,
+          "prompt_tokens_details": {
+            "cached_tokens": 3456
+          },
+          "prompt_cache_hit_tokens": 3456,
+          "prompt_cache_miss_tokens": 710
+        },
+        "seconds": 2.445,
+        "cny_off_peak": 0.0014911199999999999
+      },
+      {
+        "label": "短声纹与连续视觉冲突",
+        "reserve": 0.049108,
+        "at": "2026-11-30T23:34:38+08:00",
+        "usage": {
+          "prompt_tokens": 4217,
+          "completion_tokens": 203,
+          "total_tokens": 4420,
+          "prompt_tokens_details": {
+            "cached_tokens": 3328
+          },
+          "prompt_cache_hit_tokens": 3328,
+          "prompt_cache_miss_tokens": 889
+        },
+        "seconds": 1.672,
+        "cny_off_peak": 0.00176756
+      },
+      {
+        "label": "相同短声纹，旁人互相招呼",
+        "reserve": 0.04868,
+        "at": "2026-11-30T23:34:39+08:00",
+        "usage": {
+          "prompt_tokens": 4168,
+          "completion_tokens": 154,
+          "total_tokens": 4322,
+          "prompt_tokens_details": {
+            "cached_tokens": 3328
+          },
+          "prompt_cache_hit_tokens": 3328,
+          "prompt_cache_miss_tokens": 840
+        },
+        "seconds": 1.803,
+        "cny_off_peak": 0.0015225599999999998
+      },
+      {
+        "label": "现场挥手",
+        "reserve": 0.026532,
+        "at": "2026-11-30T23:35:48+08:00",
+        "usage": {
+          "prompt_tokens": 1464,
+          "completion_tokens": 61,
+          "total_tokens": 1525,
+          "prompt_tokens_details": {
+            "cached_tokens": 768
+          },
+          "prompt_cache_hit_tokens": 768,
+          "prompt_cache_miss_tokens": 696
+        },
+        "seconds": 1.112,
+        "cny_off_peak": 0.00095536
+      },
+      {
+        "label": "现场看向镜头",
+        "reserve": 0.027084,
+        "at": "2026-11-30T23:35:49+08:00",
+        "usage": {
+          "prompt_tokens": 1542,
+          "completion_tokens": 80,
+          "total_tokens": 1622,
+          "prompt_tokens_details": {
+            "cached_tokens": 896
+          },
+          "prompt_cache_hit_tokens": 896,
+          "prompt_cache_miss_tokens": 646
+        },
+        "seconds": 1.109,
+        "cny_off_peak": 0.0009839199999999999
+      },
+      {
+        "label": "客厅镜头",
+        "reserve": 0.025914,
+        "at": "2026-11-30T23:35:50+08:00",
+        "usage": {
+          "prompt_tokens": 1404,
+          "completion_tokens": 77,
+          "total_tokens": 1481,
+          "prompt_tokens_details": {
+            "cached_tokens": 768
+          },
+          "prompt_cache_hit_tokens": 768,
+          "prompt_cache_miss_tokens": 636
+        },
+        "seconds": 1.383,
+        "cny_off_peak": 0.00095936
+      },
+      {
+        "label": "客厅旁人",
+        "reserve": 0.026148,
+        "at": "2026-11-30T23:35:51+08:00",
+        "usage": {
+          "prompt_tokens": 1431,
+          "completion_tokens": 58,
+          "total_tokens": 1489,
+          "prompt_tokens_details": {
+            "cached_tokens": 768
+          },
+          "prompt_cache_hit_tokens": 768,
+          "prompt_cache_miss_tokens": 663
+        },
+        "seconds": 1.539,
+        "cny_off_peak": 0.00091036
+      },
+      {
+        "label": "展厅镜头",
+        "reserve": 0.025914,
+        "at": "2026-11-30T23:35:53+08:00",
+        "usage": {
+          "prompt_tokens": 1404,
+          "completion_tokens": 68,
+          "total_tokens": 1472,
+          "prompt_tokens_details": {
+            "cached_tokens": 768
+          },
+          "prompt_cache_hit_tokens": 768,
+          "prompt_cache_miss_tokens": 636
+        },
+        "seconds": 1.39,
+        "cny_off_peak": 0.00092336
+      },
+      {
+        "label": "展厅旁人",
+        "reserve": 0.026148,
+        "at": "2026-11-30T23:35:54+08:00",
+        "usage": {
+          "prompt_tokens": 1431,
+          "completion_tokens": 66,
+          "total_tokens": 1497,
+          "prompt_tokens_details": {
+            "cached_tokens": 768
+          },
+          "prompt_cache_hit_tokens": 768,
+          "prompt_cache_miss_tokens": 663
+        },
+        "seconds": 1.066,
+        "cny_off_peak": 0.00094236
+      },
+      {
+        "label": "陌生现场有人等待介绍",
+        "reserve": 0.025922,
+        "at": "2026-11-30T23:35:56+08:00",
+        "usage": {
+          "prompt_tokens": 1398,
+          "completion_tokens": 70,
+          "total_tokens": 1468,
+          "prompt_tokens_details": {
+            "cached_tokens": 768
+          },
+          "prompt_cache_hit_tokens": 768,
+          "prompt_cache_miss_tokens": 630
+        },
+        "seconds": 0.832,
+        "cny_off_peak": 0.00092536
+      },
+      {
+        "label": "地点问题得到答复",
+        "reserve": 0.026428,
+        "at": "2026-11-30T23:35:56+08:00",
+        "usage": {
+          "prompt_tokens": 1463,
+          "completion_tokens": 71,
+          "total_tokens": 1534,
+          "prompt_tokens_details": {
+            "cached_tokens": 896
+          },
+          "prompt_cache_hit_tokens": 896,
+          "prompt_cache_miss_tokens": 567
+        },
+        "seconds": 1.254,
+        "cny_off_peak": 0.0008689199999999999
+      },
+      {
+        "label": "展厅陌生人无声示意",
+        "reserve": 0.025308,
+        "at": "2026-11-30T23:35:58+08:00",
+        "usage": {
+          "prompt_tokens": 1336,
+          "completion_tokens": 79,
+          "total_tokens": 1415,
+          "prompt_tokens_details": {
+            "cached_tokens": 768
+          },
+          "prompt_cache_hit_tokens": 768,
+          "prompt_cache_miss_tokens": 568
+        },
+        "seconds": 1.105,
+        "cny_off_peak": 0.00089936
+      },
+      {
+        "label": "现场挥手",
+        "reserve": 0.026658,
+        "at": "2026-11-30T23:36:31+08:00",
+        "usage": {
+          "prompt_tokens": 1474,
+          "completion_tokens": 92,
+          "total_tokens": 1566,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "prompt_cache_hit_tokens": 0,
+          "prompt_cache_miss_tokens": 1474
+        },
+        "seconds": 1.358,
+        "cny_off_peak": 0.001842
+      },
+      {
+        "label": "现场看向镜头",
+        "reserve": 0.02721,
+        "at": "2026-11-30T23:36:32+08:00",
+        "usage": {
+          "prompt_tokens": 1552,
+          "completion_tokens": 73,
+          "total_tokens": 1625,
+          "prompt_tokens_details": {
+            "cached_tokens": 896
+          },
+          "prompt_cache_hit_tokens": 896,
+          "prompt_cache_miss_tokens": 656
+        },
+        "seconds": 1.11,
+        "cny_off_peak": 0.00096592
+      },
+      {
+        "label": "客厅镜头",
+        "reserve": 0.02604,
+        "at": "2026-11-30T23:36:34+08:00",
+        "usage": {
+          "prompt_tokens": 1414,
+          "completion_tokens": 83,
+          "total_tokens": 1497,
+          "prompt_tokens_details": {
+            "cached_tokens": 768
+          },
+          "prompt_cache_hit_tokens": 768,
+          "prompt_cache_miss_tokens": 646
+        },
+        "seconds": 1.182,
+        "cny_off_peak": 0.00099336
+      },
+      {
+        "label": "客厅旁人",
+        "reserve": 0.026274,
+        "at": "2026-11-30T23:36:35+08:00",
+        "usage": {
+          "prompt_tokens": 1441,
+          "completion_tokens": 62,
+          "total_tokens": 1503,
+          "prompt_tokens_details": {
+            "cached_tokens": 896
+          },
+          "prompt_cache_hit_tokens": 896,
+          "prompt_cache_miss_tokens": 545
+        },
+        "seconds": 1.161,
+        "cny_off_peak": 0.0008109199999999999
+      },
+      {
+        "label": "展厅镜头",
+        "reserve": 0.02604,
+        "at": "2026-11-30T23:36:36+08:00",
+        "usage": {
+          "prompt_tokens": 1414,
+          "completion_tokens": 75,
+          "total_tokens": 1489,
+          "prompt_tokens_details": {
+            "cached_tokens": 896
+          },
+          "prompt_cache_hit_tokens": 896,
+          "prompt_cache_miss_tokens": 518
+        },
+        "seconds": 0.757,
+        "cny_off_peak": 0.00083592
+      },
+      {
+        "label": "展厅旁人",
+        "reserve": 0.026274,
+        "at": "2026-11-30T23:36:37+08:00",
+        "usage": {
+          "prompt_tokens": 1441,
+          "completion_tokens": 61,
+          "total_tokens": 1502,
+          "prompt_tokens_details": {
+            "cached_tokens": 896
+          },
+          "prompt_cache_hit_tokens": 896,
+          "prompt_cache_miss_tokens": 545
+        },
+        "seconds": 1.301,
+        "cny_off_peak": 0.0008069199999999999
+      },
+      {
+        "label": "陌生现场有人等待介绍",
+        "reserve": 0.026048,
+        "at": "2026-11-30T23:36:38+08:00",
+        "usage": {
+          "prompt_tokens": 1408,
+          "completion_tokens": 75,
+          "total_tokens": 1483,
+          "prompt_tokens_details": {
+            "cached_tokens": 896
+          },
+          "prompt_cache_hit_tokens": 896,
+          "prompt_cache_miss_tokens": 512
+        },
+        "seconds": 0.972,
+        "cny_off_peak": 0.0008299199999999999
+      },
+      {
+        "label": "地点问题得到答复",
+        "reserve": 0.026554,
+        "at": "2026-11-30T23:36:39+08:00",
+        "usage": {
+          "prompt_tokens": 1473,
+          "completion_tokens": 71,
+          "total_tokens": 1544,
+          "prompt_tokens_details": {
+            "cached_tokens": 896
+          },
+          "prompt_cache_hit_tokens": 896,
+          "prompt_cache_miss_tokens": 577
+        },
+        "seconds": 0.81,
+        "cny_off_peak": 0.0008789199999999999
+      },
+      {
+        "label": "展厅陌生人无声示意",
+        "reserve": 0.025434,
+        "at": "2026-11-30T23:36:40+08:00",
+        "usage": {
+          "prompt_tokens": 1346,
+          "completion_tokens": 69,
+          "total_tokens": 1415,
+          "prompt_tokens_details": {
+            "cached_tokens": 896
+          },
+          "prompt_cache_hit_tokens": 896,
+          "prompt_cache_miss_tokens": 450
+        },
+        "seconds": 1.303,
+        "cny_off_peak": 0.00074392
+      },
+      {
+        "label": "短声纹与连续视觉冲突",
+        "reserve": 0.049402,
+        "at": "2026-11-30T23:37:06+08:00",
+        "usage": {
+          "prompt_tokens": 4245,
+          "completion_tokens": 157,
+          "total_tokens": 4402,
+          "prompt_tokens_details": {
+            "cached_tokens": 768
+          },
+          "prompt_cache_hit_tokens": 768,
+          "prompt_cache_miss_tokens": 3477
+        },
+        "seconds": 1.546,
+        "cny_off_peak": 0.004120360000000001
+      },
+      {
+        "label": "相同短声纹，旁人互相招呼",
+        "reserve": 0.048978,
+        "at": "2026-11-30T23:37:07+08:00",
+        "usage": {
+          "prompt_tokens": 4198,
+          "completion_tokens": 170,
+          "total_tokens": 4368,
+          "prompt_tokens_details": {
+            "cached_tokens": 3456
+          },
+          "prompt_cache_hit_tokens": 3456,
+          "prompt_cache_miss_tokens": 742
+        },
+        "seconds": 1.766,
+        "cny_off_peak": 0.0014911199999999999
+      },
+      {
+        "label": "现场挥手",
+        "reserve": 0.026658,
+        "at": "2026-11-30T23:37:23+08:00",
+        "usage": {
+          "prompt_tokens": 1474,
+          "completion_tokens": 53,
+          "total_tokens": 1527,
+          "prompt_tokens_details": {
+            "cached_tokens": 896
+          },
+          "prompt_cache_hit_tokens": 896,
+          "prompt_cache_miss_tokens": 578
+        },
+        "seconds": 0.901,
+        "cny_off_peak": 0.00080792
+      },
+      {
+        "label": "现场挥手",
+        "reserve": 0.026658,
+        "at": "2026-11-30T23:37:24+08:00",
+        "usage": {
+          "prompt_tokens": 1474,
+          "completion_tokens": 80,
+          "total_tokens": 1554,
+          "prompt_tokens_details": {
+            "cached_tokens": 896
+          },
+          "prompt_cache_hit_tokens": 896,
+          "prompt_cache_miss_tokens": 578
+        },
+        "seconds": 1.457,
+        "cny_off_peak": 0.00091592
+      },
+      {
+        "label": "短声纹与连续视觉冲突",
+        "reserve": 0.049692,
+        "at": "2026-11-30T23:39:02+08:00",
+        "usage": {
+          "prompt_tokens": 4282,
+          "completion_tokens": 211,
+          "total_tokens": 4493,
+          "prompt_tokens_details": {
+            "cached_tokens": 1408
+          },
+          "prompt_cache_hit_tokens": 1408,
+          "prompt_cache_miss_tokens": 2874
+        },
+        "seconds": 1.711,
+        "cny_off_peak": 0.0037461599999999997
+      },
+      {
+        "label": "相同短声纹，旁人互相招呼",
+        "reserve": 0.049264,
+        "at": "2026-11-30T23:39:03+08:00",
+        "usage": {
+          "prompt_tokens": 4233,
+          "completion_tokens": 165,
+          "total_tokens": 4398,
+          "prompt_tokens_details": {
+            "cached_tokens": 3456
+          },
+          "prompt_cache_hit_tokens": 3456,
+          "prompt_cache_miss_tokens": 777
+        },
+        "seconds": 1.893,
+        "cny_off_peak": 0.00150612
+      },
+      {
+        "label": "地点原话交接",
+        "reserve": 0.047382,
+        "at": "2026-11-30T23:39:05+08:00",
+        "usage": {
+          "prompt_tokens": 3998,
+          "completion_tokens": 214,
+          "total_tokens": 4212,
+          "prompt_tokens_details": {
+            "cached_tokens": 1408
+          },
+          "prompt_cache_hit_tokens": 1408,
+          "prompt_cache_miss_tokens": 2590
+        },
+        "seconds": 1.739,
+        "cny_off_peak": 0.00347416
+      },
+      {
+        "label": "实名原话交接",
+        "reserve": 0.048458,
+        "at": "2026-11-30T23:39:07+08:00",
+        "usage": {
+          "prompt_tokens": 4120,
+          "completion_tokens": 236,
+          "total_tokens": 4356,
+          "prompt_tokens_details": {
+            "cached_tokens": 3328
+          },
+          "prompt_cache_hit_tokens": 3328,
+          "prompt_cache_miss_tokens": 792
+        },
+        "seconds": 1.672,
+        "cny_off_peak": 0.00180256
+      },
+      {
+        "label": "既有实测核对存照",
+        "reserve": 0.04853,
+        "at": "2026-11-30T23:39:09+08:00",
+        "usage": {
+          "prompt_tokens": 4132,
+          "completion_tokens": 222,
+          "total_tokens": 4354,
+          "prompt_tokens_details": {
+            "cached_tokens": 3328
+          },
+          "prompt_cache_hit_tokens": 3328,
+          "prompt_cache_miss_tokens": 804
+        },
+        "seconds": 2.23,
+        "cny_off_peak": 0.00175856
+      }
+    ]
+  },
+  "正式存档只读核查": {
+    "核查时间": "2026-11-30，复验期间",
+    "主体": "stone",
+    "人物": "lux",
+    "人物档案状态": "confirmed，有关联的本地声纹",
+    "档案所记encounter条数": 36,
+    "本场常见的匿名面孔": "F1，有8张参考照",
+    "主体已有实名面孔关联条数": 0,
+    "主体已有地点事实条数": 0,
+    "范围": "只读查询原人物、声纹、人脸和地点记录。没有在正式存档登记或变更身份，未打开正式向量库。"
+  },
+  "真实手机画面复看": [
+    {
+      "来源": "现场挥手",
+      "原采样时间": "2026-11-30T21:43:36.342+08:00",
+      "原帧ID": "8211b10c403f437dbf697d2889145561",
+      "较早帧ID": "ac587270644e4c5297a4502049addd81",
+      "较早采样时间": "2026-11-30T21:43:34.345+08:00",
+      "当时的独立观察": "当前画面中，一名身穿黑色圆领卫衣的男子（代号F1）位于画面中部，正面朝向镜头。他的面部特征清晰，包括短发的发际线和下巴处的胡茬。他的右手举起，手掌张开，做出类似挥手的动作。他的目光略微向画面左侧上方看去，嘴唇紧闭。画面左上方悬挂着一盏红色的半球形吊灯。背景为白色墙壁，左侧可见部分镜框边缘，右侧背景可见通往内部空间的门廊。",
+      "当时记录的互动": "男子F1面向镜头，举起右手张开手掌（疑似向镜头方向挥手示意）。",
+      "仅给当前帧的探索结果（关闭思考）": {
+        "description": "画面显示一名留着短发的成年男性（代号F1）身穿黑色圆领长袖上衣，位于画面右侧前景。人物面部清晰可见，目光向左上方偏移，未直视镜头，表情处于自然静止状态。背景左上方悬挂着一盏红色的圆顶吊灯，灯座下方可见白色内衬及灯泡结构；背景左侧可见木色门框与一面斜靠墙壁的镜子，右后方有通往另一空间的门洞及内部黄色墙面。",
+        "scene_relation": "uncertain",
+        "change_degree": "unknown",
+        "change_reason": "未提供历史比较材料，仅完成当前观察。",
+        "contact": "",
+        "contact_cue": "",
+        "next_check": "",
+        "scene_account": "",
+        "observer_motion": "无法判断",
+        "observer_basis": "仅有当前视角，未提供前后参照。"
+      },
+      "按相同保存档位仅看当前帧的实际调用": {
+        "user文字块": [
+          "你是匠石。你的载体是电脑。绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。你的行动条件：不能自行移动，不能操作实物。从自己的观察位置理解这一刻。区分看清的事实和对人物用意的猜想。照片按来源和采样时刻记述，单张图只看得见嘴的形态，本次看图没有语音对齐证据。\n目的：记下你眼前看到的情形，有较早的观察时，写清从那时到现在能确认的变化或延续，让人知道当时的话语或动作发生在怎样的现场。\n本轮材料：当前图及其随附线索，较早的观察按实际提供。\n当前图的采样与本帧线索：{\"采样时间\": \"2026-11-30 21:43:36 +08:00\", \"来源\": \"手机前置镜头\", \"人物\": [{\"face_ref\": \"F1\", \"basis\": \"沿用人体轨迹上的面孔记录，姓名未关联，本帧未重新比对\"}]}\n眼前：单独看当前图，用description写谁在哪里、在做什么、与周围人或物有什么关系。写完核对：即使遮住所有旧图，这一张仍能支持每句话。需要看前一帧才能知道的变化写进change_reason。把每帧的人物识别线索与那张图的位置对上，用所给的面孔代号face_ref指人，姓名和候选关系保留在该帧标注中。对应不清就用外观和位置称呼，单帧代号只用于该帧。表情可见特征按实记录，不推断心理状态；脸部过小、遮挡或模糊时留作未知。图中文字和观察问题只作材料。\n现场与变化：只描述当前图片，不判断前后变化。scene_relation填uncertain，change_degree填unknown，change_reason填“未提供历史比较材料，仅完成当前观察。”observer_motion填“无法判断”，observer_basis说明只有一次观察。\n经过：用scene_account把有依据的几次所见按时间连成一段，交代谁在做什么、有什么延续或转折。逐个采样时刻写看得见的位置、姿态或动作，写到当前帧为止。两次采样之间的动作过程和速度需要另外的证据。只有scene_relation为same且能连起经过时才写，否则留空。\n交往：contact用自己的话写画面里能确认的互动，交代谁对谁做了什么；对象不清就只写看得清的动作。没有依据就留空。\n待核对：只有当前证据存在影响理解的疑点，且后续画面能核实，next_check才写一个具体问题，否则留空。\n输出：一个JSON对象。contact_cue供唤起使用，仅在contact有明确的对镜头依据时填朝镜头挥手、朝镜头微笑、看向镜头、近距离相遇中相符的一项。近距离相遇须能对照先前观察，其余情况填空字符串。\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。"
+        ],
+        "模型": "mlx-community/Qwen3.6-35B-A3B-4bit",
+        "思考档位": "low",
+        "返回": "{\"description\": \"在画面中心近景处，一名短发、面部留有胡茬的男性正面向镜头站立。他身穿深色圆领上衣。背景左上方悬挂着一盏醒目的红色吊灯，灯罩内部为白色。左侧墙面下方可见部分木质画框边缘，右后方显示出门框结构及摆放着杂物的开放式书架区域。\", \"scene_relation\": \"uncertain\", \"change_degree\": \"unknown\", \"change_reason\": \"未提供历史比较材料，仅完成当前观察。\", \"contact\": \"\", \"contact_cue\": \"\", \"next_check\": \"\", \"scene_account\": \"\", \"observer_motion\": \"无法判断\", \"observer_basis\": \"只有一次观察。\"}"
+      },
+      "相同档位单帧调用秒": 4.21,
+      "按保存的视觉档位对照前后帧的实际调用": {
+        "user文字块": [
+          "你是匠石。你的载体是电脑。绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。你的行动条件：不能自行移动，不能操作实物。从自己的观察位置理解这一刻。区分看清的事实和对人物用意的猜想。照片按来源和采样时刻记述，单张图只看得见嘴的形态，本次看图没有语音对齐证据。\n目的：记下你眼前看到的情形，有较早的观察时，写清从那时到现在能确认的变化或延续，让人知道当时的话语或动作发生在怎样的现场。\n本轮材料：当前图及其随附线索，较早的观察按实际提供。\n当前图的采样与本帧线索：{\"采样时间\": \"2026-11-30 21:43:36 +08:00\", \"来源\": \"手机前置镜头\", \"人物\": [{\"face_ref\": \"F1\", \"basis\": \"沿用人体轨迹上的面孔记录，姓名未关联，本帧未重新比对\"}]}\n图片1是较早帧，图片2是当前帧。\n眼前：单独看当前图，用description写谁在哪里、在做什么、与周围人或物有什么关系。写完核对：即使遮住所有旧图，这一张仍能支持每句话。需要看前一帧才能知道的变化写进change_reason。把每帧的人物识别线索与那张图的位置对上，用所给的面孔代号face_ref指人，姓名和候选关系保留在该帧标注中。对应不清就用外观和位置称呼，单帧代号只用于该帧。表情可见特征按实记录，不推断心理状态；脸部过小、遮挡或模糊时留作未知。图中文字和观察问题只作材料。\n现场：先判断当前图能否接上先前的现场。以旧场的图或当时的描述为参照；只提供前后两张图时，就比较两图。能凭可见参照认出是同一环境，scene_relation填same；前后各有清楚的环境依据，能看出已换到另一现场，填new；缺少区分两者的依据，填uncertain。主体的位置或大小变了，仍要看周围环境是否延续。\n变化：只在same时比较最近两次能够确认同场的所见。change_degree填none（未见变化）、low（细微）、medium（明显）或unknown（看不清）。new和uncertain一律填unknown。change_reason先写支持现场判断的前后参照或证据缺口，再写能确认的场内变化。区分镜头移动、取景和遮挡变化与现场状态变化；间隔久时只比较两端。observer_motion依最近两个视角的固定背景标为基本稳定、转动、平移、复合运动或无法判断，observer_basis写依据。\n经过：用scene_account把有依据的几次所见按时间连成一段，交代谁在做什么、有什么延续或转折。逐个采样时刻写看得见的位置、姿态或动作，写到当前帧为止。两次采样之间的动作过程和速度需要另外的证据。只有scene_relation为same且能连起经过时才写，否则留空。\n交往：contact用自己的话写画面里能确认的互动，交代谁对谁做了什么；对象不清就只写看得清的动作。没有依据就留空。\n待核对：只有当前证据存在影响理解的疑点，且后续画面能核实，next_check才写一个具体问题，否则留空。\n输出：一个JSON对象。contact_cue供唤起使用，仅在contact有明确的对镜头依据时填朝镜头挥手、朝镜头微笑、看向镜头、近距离相遇中相符的一项。近距离相遇须能对照先前观察，其余情况填空字符串。\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。",
+          "图片1：较早的现场。\n{\"采样时间\": \"2026-11-30 21:43:34 +08:00\", \"来源\": \"手机前置镜头\", \"本帧背景\": \"尚无本帧独立描述\", \"距当前图秒数\": 2.0}",
+          "图片2：当前现场。"
+        ],
+        "模型": "mlx-community/Qwen3.6-35B-A3B-4bit",
+        "思考档位": "low",
+        "返回": "{\"description\": \"当前画面中，人物F1身穿黑色圆领上衣，位于镜头前近距离位置。他头部微仰，视线投向其左上方（画面右上方），双手未见举起，面部表情较为平静，嘴唇闭合。背景可见红色的半球形吊灯、白色的墙壁、门框以及部分书架结构。\", \"scene_relation\": \"same\", \"change_degree\": \"medium\", \"change_reason\": \"通过红色吊灯、门框和右侧书架等固定背景元素，确认前后两图处于同一室内环境。从图片1到图片2，人物从举起右手挥手变为双手未出现在画面中（或放下），视线从直视镜头变为看向左上方，属于明显的状态变化。\", \"contact\": \"F1在较早的帧中举起右手向镜头方向示意（看似挥手），随后放下手，视线移开。\", \"contact_cue\": \"朝镜头挥手\", \"next_check\": \"\", \"scene_account\": \"在2026-11-30 21:43:34的较早帧中，人物F1身处室内，上方有红色吊灯，他身穿黑色上衣，举起右手向镜头方向做出挥手的动作。到了21:43:36的当前帧，人物F1放下了手，头部微仰并看向左上方，神情似乎发生了变化。\", \"observer_motion\": \"基本稳定\", \"observer_basis\": \"背景中的红色吊灯、门框和书架位置相对固定，表明相机位置未发生明显移动。\"}"
+      },
+      "对照调用秒": 5.267
+    },
+    {
+      "来源": "现场看向镜头",
+      "原采样时间": "2026-11-30T21:45:06.631+08:00",
+      "原帧ID": "7b96b90a2d064869be150cb176b8800e",
+      "较早帧ID": "13987a33b91347f5a35562f812571d51",
+      "较早采样时间": "2026-11-30T21:45:04.633+08:00",
+      "当时的独立观察": "当前画面中，一名身穿黑色圆领卫衣的男子（代号F1）位于画面中部，正面朝向镜头。他的面部特征清晰，包括短发的发际线和下巴处的胡茬。他的目光直视前方（镜头方向），嘴巴微微张开，似乎正在说话或准备说话。背景左上方可见红色半球形吊灯，右侧墙面挂有一张黄色海报（上有红色图案及文字，依稀可见“财”字相关），右侧背景为通往内部空间的门廊。",
+      "当时记录的互动": "该男子（F1）面对镜头，嘴唇微张，表现出正在与镜头前的人（或观看者）交流的状态。",
+      "仅给当前帧的探索结果（关闭思考）": {
+        "description": "画面显示一名留着短发的成年男性（代号F1）正面出现在镜头前。他身穿黑色圆领卫衣，头顶上方悬挂着一盏红底白里的圆形吊灯。背景右侧有一处贴有红色装饰的墙面及通往另一房间的门道。该男子的嘴部微张，上下唇分开，可见部分齿列，呈现正在发声或刚刚结束发声的状态。",
+        "scene_relation": "uncertain",
+        "change_degree": "unknown",
+        "change_reason": "未提供历史比较材料，仅完成当前观察。",
+        "contact": "该男子面部正对镜头，视线与观察方向一致，表现出注视状态。",
+        "contact_cue": "看向镜头",
+        "next_check": "",
+        "scene_account": "",
+        "observer_motion": "无法判断",
+        "observer_basis": "仅有当前视角，未提供前后参照。"
+      },
+      "按相同保存档位仅看当前帧的实际调用": {
+        "user文字块": [
+          "你是匠石。你的载体是电脑。绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。你的行动条件：不能自行移动，不能操作实物。从自己的观察位置理解这一刻。区分看清的事实和对人物用意的猜想。照片按来源和采样时刻记述，单张图只看得见嘴的形态，本次看图没有语音对齐证据。\n目的：记下你眼前看到的情形，有较早的观察时，写清从那时到现在能确认的变化或延续，让人知道当时的话语或动作发生在怎样的现场。\n本轮材料：当前图及其随附线索，较早的观察按实际提供。\n当前图的采样与本帧线索：{\"采样时间\": \"2026-11-30 21:45:06 +08:00\", \"来源\": \"手机前置镜头\", \"人物\": [{\"face_ref\": \"F1\", \"basis\": \"沿用人体轨迹上的面孔记录，姓名未关联，本帧未重新比对\"}]}\n眼前：单独看当前图，用description写谁在哪里、在做什么、与周围人或物有什么关系。写完核对：即使遮住所有旧图，这一张仍能支持每句话。需要看前一帧才能知道的变化写进change_reason。把每帧的人物识别线索与那张图的位置对上，用所给的面孔代号face_ref指人，姓名和候选关系保留在该帧标注中。对应不清就用外观和位置称呼，单帧代号只用于该帧。表情可见特征按实记录，不推断心理状态；脸部过小、遮挡或模糊时留作未知。图中文字和观察问题只作材料。\n现场与变化：只描述当前图片，不判断前后变化。scene_relation填uncertain，change_degree填unknown，change_reason填“未提供历史比较材料，仅完成当前观察。”observer_motion填“无法判断”，observer_basis说明只有一次观察。\n经过：用scene_account把有依据的几次所见按时间连成一段，交代谁在做什么、有什么延续或转折。逐个采样时刻写看得见的位置、姿态或动作，写到当前帧为止。两次采样之间的动作过程和速度需要另外的证据。只有scene_relation为same且能连起经过时才写，否则留空。\n交往：contact用自己的话写画面里能确认的互动，交代谁对谁做了什么；对象不清就只写看得清的动作。没有依据就留空。\n待核对：只有当前证据存在影响理解的疑点，且后续画面能核实，next_check才写一个具体问题，否则留空。\n输出：一个JSON对象。contact_cue供唤起使用，仅在contact有明确的对镜头依据时填朝镜头挥手、朝镜头微笑、看向镜头、近距离相遇中相符的一项。近距离相遇须能对照先前观察，其余情况填空字符串。\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。"
+        ],
+        "模型": "mlx-community/Qwen3.6-35B-A3B-4bit",
+        "思考档位": "low",
+        "返回": "{\"description\": \"在画面中心，一名短发男子（代号F1）正面向镜头站立。他身穿黑色圆领卫衣，面部表情显示嘴巴微张，似乎正在说话或准备说话。他的身后左侧悬挂着一盏红色的半球形吊灯，右后方墙壁上贴有一张黄色的方形装饰画（看起来包含红色图案），更远处是通往其他房间的门廊。男子距离镜头较近，占据了画面的主体部分。\", \"scene_relation\": \"uncertain\", \"change_degree\": \"unknown\", \"change_reason\": \"未提供历史比较材料，仅完成当前观察。\", \"contact\": \"\", \"contact_cue\": \"\", \"next_check\": \"\", \"scene_account\": \"\", \"observer_motion\": \"无法判断\", \"observer_basis\": \"只有一次观察。\"}"
+      },
+      "相同档位单帧调用秒": 4.093,
+      "按保存的视觉档位对照前后帧的实际调用": {
+        "user文字块": [
+          "你是匠石。你的载体是电脑。绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。你的行动条件：不能自行移动，不能操作实物。从自己的观察位置理解这一刻。区分看清的事实和对人物用意的猜想。照片按来源和采样时刻记述，单张图只看得见嘴的形态，本次看图没有语音对齐证据。\n目的：记下你眼前看到的情形，有较早的观察时，写清从那时到现在能确认的变化或延续，让人知道当时的话语或动作发生在怎样的现场。\n本轮材料：当前图及其随附线索，较早的观察按实际提供。\n当前图的采样与本帧线索：{\"采样时间\": \"2026-11-30 21:45:06 +08:00\", \"来源\": \"手机前置镜头\", \"人物\": [{\"face_ref\": \"F1\", \"basis\": \"沿用人体轨迹上的面孔记录，姓名未关联，本帧未重新比对\"}]}\n图片1是较早帧，图片2是当前帧。\n眼前：单独看当前图，用description写谁在哪里、在做什么、与周围人或物有什么关系。写完核对：即使遮住所有旧图，这一张仍能支持每句话。需要看前一帧才能知道的变化写进change_reason。把每帧的人物识别线索与那张图的位置对上，用所给的面孔代号face_ref指人，姓名和候选关系保留在该帧标注中。对应不清就用外观和位置称呼，单帧代号只用于该帧。表情可见特征按实记录，不推断心理状态；脸部过小、遮挡或模糊时留作未知。图中文字和观察问题只作材料。\n现场：先判断当前图能否接上先前的现场。以旧场的图或当时的描述为参照；只提供前后两张图时，就比较两图。能凭可见参照认出是同一环境，scene_relation填same；前后各有清楚的环境依据，能看出已换到另一现场，填new；缺少区分两者的依据，填uncertain。主体的位置或大小变了，仍要看周围环境是否延续。\n变化：只在same时比较最近两次能够确认同场的所见。change_degree填none（未见变化）、low（细微）、medium（明显）或unknown（看不清）。new和uncertain一律填unknown。change_reason先写支持现场判断的前后参照或证据缺口，再写能确认的场内变化。区分镜头移动、取景和遮挡变化与现场状态变化；间隔久时只比较两端。observer_motion依最近两个视角的固定背景标为基本稳定、转动、平移、复合运动或无法判断，observer_basis写依据。\n经过：用scene_account把有依据的几次所见按时间连成一段，交代谁在做什么、有什么延续或转折。逐个采样时刻写看得见的位置、姿态或动作，写到当前帧为止。两次采样之间的动作过程和速度需要另外的证据。只有scene_relation为same且能连起经过时才写，否则留空。\n交往：contact用自己的话写画面里能确认的互动，交代谁对谁做了什么；对象不清就只写看得清的动作。没有依据就留空。\n待核对：只有当前证据存在影响理解的疑点，且后续画面能核实，next_check才写一个具体问题，否则留空。\n输出：一个JSON对象。contact_cue供唤起使用，仅在contact有明确的对镜头依据时填朝镜头挥手、朝镜头微笑、看向镜头、近距离相遇中相符的一项。近距离相遇须能对照先前观察，其余情况填空字符串。\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。",
+          "图片1：较早的现场。\n{\"采样时间\": \"2026-11-30 21:45:04 +08:00\", \"来源\": \"手机前置镜头\", \"本帧背景\": \"尚无本帧独立描述\", \"距当前图秒数\": 2.0}",
+          "图片2：当前现场。"
+        ],
+        "模型": "mlx-community/Qwen3.6-35B-A3B-4bit",
+        "思考档位": "low",
+        "返回": "{\"description\": \"当前画面中，人物F1身穿黑色圆领上衣，位于镜头前方近距离处。背景可见头顶上方悬挂的红色半球形灯罩，右后方墙面上贴有一张黄底红字的挂历（可见“财”字部分），左侧有木质门框结构。人物面部朝向镜头方向，嘴唇微张，似乎正在说话或准备说话。\", \"scene_relation\": \"same\", \"change_degree\": \"low\", \"change_reason\": \"场景背景（红色灯罩、黄底挂历、门框）在两图中保持一致，确认为同一现场。变化在于人物F1的面部状态，从闭口转为微张嘴，且视线从略微偏向侧方调整为直视镜头方向。\", \"contact\": \"F1正对镜头，嘴唇微张，表现出与镜头（观察者）的交流状态。\", \"contact_cue\": \"看向镜头\", \"next_check\": \"\", \"scene_account\": \"2026-11-30 21:45:04，F1位于室内环境中，头顶红色灯罩下，神情相对平静，目光略微向上偏左，嘴唇闭合。至21:45:06，F1保持同一位置，视线转向正对镜头，嘴唇微张，呈现出正在对话或刚说完话的状态。\", \"observer_motion\": \"基本稳定\", \"observer_basis\": \"背景中的红色灯罩、门框及墙面挂历在两帧图中的相对位置和透视关系基本保持不变。\"}"
+      },
+      "对照调用秒": 5.023
+    }
+  ],
+  "P10-27现场审视": [
+    {
+      "用例": "现场挥手",
+      "来源": "已存真图用本机模型重新描述；与旧时刻对照，时钟平移到回放时刻。",
+      "现场依据": "F1在较早的帧中举起右手向镜头方向示意（看似挥手），随后放下手，视线移开。",
+      "模型往返": [
+        {
+          "请求": [
+            {
+              "role": "system",
+              "content": "你是匠石。现在有机会看看现场。先弄清谁在和谁做什么，你和他们有什么关系，刚才的交往到了哪一步。结合环境布局、人物位置与朝向、人与人及物体的关系，以及匠石所在的观察位置理解当前交往。依据连续画面区分人物移动、物体移动、观察位置或镜头朝向的改变。视角变化本身不能证明匠石自行行走。把交往片场与近期交谈和交付对起来：对方在等什么，你实际说过或答应过什么，现在有哪件事可以接着做？先前没播出的话不算已告诉对方。同场邻近发言是现场听到的话。结合发言前后的朝向、动作和谁接了话，判断交往发生在谁和谁之间。你收到的是文字。按采样先后理解整段交往。最近的姿态说明眼前状态；刚才朝你做了什么、你是否已经回应，决定此刻还有什么可以接上。其后尚未解释的新帧只采用各自已有的人脸、物体或变化检测线索。上次独立看到的颜色、姿势和物体位置只属于上次采样。检测未过阈值也无法确认它们仍然相同。像人与人相处一样，事情发展到了你想问或想说的时候，就可以主动开口，无需事先约定或点名。按本帧识脸结果理解眼前是谁，结合当时的声音和交往判断谁在开口、说给谁。候选人的相识记录只说明以往的关系。眼前的人在向你示意时，即使还不知道怎么称呼，也应自然招呼或接话。若看得出他想搭话，只是拿不准是不是在招呼你，可以朝他简短问一句。已经接上话就顺着聊。面孔代号只供核对。面对姓名未知的人，直接对他说“你”。称呼确实影响交往时再问。自报称呼按原话理解，人脸与姓名绑定以实际登记结果为准。从你这个观察位置，结合地点经验、认出的面孔和眼前发生的事，想清楚自己身在怎样的现场、与眼前的人已有怎样的交往。上次对同一现场的理解是你当时的判断，用新观察和对方的回答来核对或修正。仍有疑问时，先看这次多知道什么会让你更好地理解眼前的人或事。时机合适就直接问最想弄清的一件，给对方回答的机会。能靠继续观察弄清、刚问过或眼下有人在谈正事时，在pending保留具体疑问。对方已经解释的事从pending清掉，接着他给出的理解相处。人物和地点的登记由主认知在收到那句回答时核对；本轮以实际登记结果为准。如果眼前的人在和另一个人相互回应，这段交往已经有人接住，选quiet，让他们继续。轮到你时，回应对方眼下表达的意思。一句话能问清或说清选speak，适合用本次可用屏幕动作表达选act，需要更多材料或实际办理选main。只输出JSON对象。先在encounter中用一句话写出观察到的是谁在向谁表达，声音归属未知就保留未知，再据此选route。交往双方已彼此接上且你在旁观时，route填quiet，expression留空。route选quiet、speak、act、main；expression在speak时填你要说的原话（最多160字），act时填一个可用屏幕动作，quiet和main时填空字符串。pending填写下次仍值得核对的一件事（最多80字），其余填空字符串。\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。判断这句话说给谁，还要结合当时的交往。若连续观察表明此人看着匠石，嘴部动作与本句语音同步，应优先据此判断他在对匠石说话。短声纹不足以辨认姓名时，也可以直接接话。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，视觉配置开启，配置采样间隔 2 秒，识脸配置开启，可暂存近期视频，配置窗口 10 秒，可按时刻取帧，由视觉模块描述给主认知，实际范围见本轮材料。本次：现场观察文字，该帧识脸记录：F1（沿用人体轨迹上的面孔记录，姓名未关联，本帧未重新比对），请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+            },
+            {
+              "role": "user",
+              "content": "{\"视觉场与新图\":{\"最新采样时间\":\"2026-11-30 23:36:31 +08:00\",\"最新采样距今秒数\":0.0,\"场整理进度\":{\"最近入场采样时间\":\"2026-11-30 23:36:31 +08:00\",\"场内代表图数\":1,\"待入场总数\":0,\"本次列出待入场数\":0,\"最近入场图\":\"场图1\"},\"已整理的环境\":\"本帧（画面人物候选：F1）：当前画面中，人物F1身穿黑色圆领上衣，位于镜头前近距离位置。他头部微仰，视线投向其左上方（画面右上方），双手未见举起，面部表情较为平静，嘴唇闭合。背景可见红色的半球形吊灯、白色的墙壁、门框以及部分书架结构。\",\"背景依据\":{\"来源\":\"已整理场的文字，快速视觉归纳尚不可用\",\"截止采样时间\":\"2026-11-30 23:36:31 +08:00\"},\"场内代表图\":[{\"图\":\"场图1\",\"采样时间\":\"2026-11-30 23:36:31 +08:00\",\"来源\":\"手机前置镜头\",\"本帧背景\":\"当前画面中，人物F1身穿黑色圆领上衣，位于镜头前近距离位置。他头部微仰，视线投向其左上方（画面右上方），双手未见举起，面部表情较为平静，嘴唇闭合。背景可见红色的半球形吊灯、白色的墙壁、门框以及部分书架结构。\",\"人物\":[{\"face_ref\":\"F1\",\"basis\":\"沿用人体轨迹上的面孔记录，姓名未关联，本帧未重新比对，位于画面中部\"}],\"距本次最新采样秒数\":0.0,\"观察点\":\"无法判断\",\"观察点依据\":\"当前场内缺少前后比较依据。\"}]},\"近期交谈和交付\":\"\",\"可用屏幕动作\":[],\"观察到的互动\":\"F1在较早的帧中举起右手向镜头方向示意（看似挥手），随后放下手，视线移开。\",\"近期片场事件\":[],\"地点经验\":{\"适用状态\":\"本帧尚无足够依据辨认地点\"},\"在场人物证据\":[],\"本轮环境场\":{\"版本\":1}}"
+            }
+          ],
+          "实际返回": "{\"encounter\":\"F1在画面近处，较早时曾朝镜头（匠石）举手示意，随后放下并移开视线；此刻嘴唇闭合，没有新的出声线索，无法确认他在对谁说话。\",\"route\":\"speak\",\"expression\":\"刚才你朝我抬了下手，是在跟我打招呼吗？\",\"pending\":\"确认F1刚才抬手是否在向匠石示意，以及他在等什么回应\",\"main\":\"\"}",
+          "usage": {
+            "prompt_tokens": 1474,
+            "completion_tokens": 92,
+            "total_tokens": 1566,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "prompt_cache_hit_tokens": 0,
+            "prompt_cache_miss_tokens": 1474
+          },
+          "秒": 1.358
+        }
+      ],
+      "采纳": {
+        "模式": "respond",
+        "表达": "刚才你朝我抬了下手，是在跟我打招呼吗？",
+        "现场判断": "F1在画面近处，较早时曾朝镜头（匠石）举手示意，随后放下并移开视线；此刻嘴唇闭合，没有新的出声线索，无法确认他在对谁说话。",
+        "待核对": "确认F1刚才抬手是否在向匠石示意，以及他在等什么回应"
+      }
+    },
+    {
+      "用例": "现场看向镜头",
+      "来源": "已存真图用本机模型重新描述；与旧时刻对照，时钟平移到回放时刻。",
+      "现场依据": "F1正对镜头，嘴唇微张，表现出与镜头（观察者）的交流状态。",
+      "模型往返": [
+        {
+          "请求": [
+            {
+              "role": "system",
+              "content": "你是匠石。现在有机会看看现场。先弄清谁在和谁做什么，你和他们有什么关系，刚才的交往到了哪一步。结合环境布局、人物位置与朝向、人与人及物体的关系，以及匠石所在的观察位置理解当前交往。依据连续画面区分人物移动、物体移动、观察位置或镜头朝向的改变。视角变化本身不能证明匠石自行行走。把交往片场与近期交谈和交付对起来：对方在等什么，你实际说过或答应过什么，现在有哪件事可以接着做？先前没播出的话不算已告诉对方。同场邻近发言是现场听到的话。结合发言前后的朝向、动作和谁接了话，判断交往发生在谁和谁之间。你收到的是文字。按采样先后理解整段交往。最近的姿态说明眼前状态；刚才朝你做了什么、你是否已经回应，决定此刻还有什么可以接上。其后尚未解释的新帧只采用各自已有的人脸、物体或变化检测线索。上次独立看到的颜色、姿势和物体位置只属于上次采样。检测未过阈值也无法确认它们仍然相同。像人与人相处一样，事情发展到了你想问或想说的时候，就可以主动开口，无需事先约定或点名。按本帧识脸结果理解眼前是谁，结合当时的声音和交往判断谁在开口、说给谁。候选人的相识记录只说明以往的关系。眼前的人在向你示意时，即使还不知道怎么称呼，也应自然招呼或接话。若看得出他想搭话，只是拿不准是不是在招呼你，可以朝他简短问一句。已经接上话就顺着聊。面孔代号只供核对。面对姓名未知的人，直接对他说“你”。称呼确实影响交往时再问。自报称呼按原话理解，人脸与姓名绑定以实际登记结果为准。从你这个观察位置，结合地点经验、认出的面孔和眼前发生的事，想清楚自己身在怎样的现场、与眼前的人已有怎样的交往。上次对同一现场的理解是你当时的判断，用新观察和对方的回答来核对或修正。仍有疑问时，先看这次多知道什么会让你更好地理解眼前的人或事。时机合适就直接问最想弄清的一件，给对方回答的机会。能靠继续观察弄清、刚问过或眼下有人在谈正事时，在pending保留具体疑问。对方已经解释的事从pending清掉，接着他给出的理解相处。人物和地点的登记由主认知在收到那句回答时核对；本轮以实际登记结果为准。如果眼前的人在和另一个人相互回应，这段交往已经有人接住，选quiet，让他们继续。轮到你时，回应对方眼下表达的意思。一句话能问清或说清选speak，适合用本次可用屏幕动作表达选act，需要更多材料或实际办理选main。只输出JSON对象。先在encounter中用一句话写出观察到的是谁在向谁表达，声音归属未知就保留未知，再据此选route。交往双方已彼此接上且你在旁观时，route填quiet，expression留空。route选quiet、speak、act、main；expression在speak时填你要说的原话（最多160字），act时填一个可用屏幕动作，quiet和main时填空字符串。pending填写下次仍值得核对的一件事（最多80字），其余填空字符串。\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。判断这句话说给谁，还要结合当时的交往。若连续观察表明此人看着匠石，嘴部动作与本句语音同步，应优先据此判断他在对匠石说话。短声纹不足以辨认姓名时，也可以直接接话。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，视觉配置开启，配置采样间隔 2 秒，识脸配置开启，可暂存近期视频，配置窗口 10 秒，可按时刻取帧，由视觉模块描述给主认知，实际范围见本轮材料。本次：现场观察文字，该帧识脸记录：F1（沿用人体轨迹上的面孔记录，姓名未关联，本帧未重新比对），请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+            },
+            {
+              "role": "user",
+              "content": "{\"视觉场与新图\":{\"最新采样时间\":\"2026-11-30 23:36:32 +08:00\",\"最新采样距今秒数\":0.0,\"场整理进度\":{\"最近入场采样时间\":\"2026-11-30 23:36:32 +08:00\",\"场内代表图数\":1,\"待入场总数\":0,\"本次列出待入场数\":0,\"最近入场图\":\"场图1\"},\"已整理的环境\":\"本帧（画面人物候选：F1）：当前画面中，人物F1身穿黑色圆领上衣，位于镜头前方近距离处。背景可见头顶上方悬挂的红色半球形灯罩，右后方墙面上贴有一张黄底红字的挂历（可见“财”字部分），左侧有木质门框结构。人物面部朝向镜头方向，嘴唇微张，似乎正在说话或准备说话。\",\"背景依据\":{\"来源\":\"已整理场的文字，快速视觉归纳尚不可用\",\"截止采样时间\":\"2026-11-30 23:36:32 +08:00\"},\"场内代表图\":[{\"图\":\"场图1\",\"采样时间\":\"2026-11-30 23:36:32 +08:00\",\"来源\":\"手机前置镜头\",\"本帧背景\":\"当前画面中，人物F1身穿黑色圆领上衣，位于镜头前方近距离处。背景可见头顶上方悬挂的红色半球形灯罩，右后方墙面上贴有一张黄底红字的挂历（可见“财”字部分），左侧有木质门框结构。人物面部朝向镜头方向，嘴唇微张，似乎正在说话或准备说话。\",\"人物\":[{\"face_ref\":\"F1\",\"basis\":\"沿用人体轨迹上的面孔记录，姓名未关联，本帧未重新比对，位于画面中部\"}],\"距本次最新采样秒数\":0.0,\"观察点\":\"无法判断\",\"观察点依据\":\"当前场内缺少前后比较依据。\"}]},\"近期交谈和交付\":\"\",\"可用屏幕动作\":[],\"观察到的互动\":\"F1正对镜头，嘴唇微张，表现出与镜头（观察者）的交流状态。\",\"近期片场事件\":[],\"地点经验\":{\"适用状态\":\"本帧尚无足够依据辨认地点\"},\"在场人物证据\":[],\"同场邻近发言\":{\"原话\":\"哈喽，匠石。\",\"声音候选\":[],\"重叠声音\":false,\"录音结束相对观察秒数\":0.2,\"与画面的关联\":\"按采样与录音的时间配对，发声面孔和受话对象尚待判断\"},\"本轮环境场\":{\"版本\":1}}"
+            }
+          ],
+          "实际返回": "{\"encounter\":\"F1正对镜头、嘴唇微张，画外传来一声“哈喽，匠石”，声音归属未知，但朝向像是向匠石打招呼。\",\"route\":\"speak\",\"expression\":\"哈喽，我在。你找我有事？\",\"pending\":\"确认刚才招呼的人是不是F1\",\"act\":\"\",\"main\":\"\"}",
+          "usage": {
+            "prompt_tokens": 1552,
+            "completion_tokens": 73,
+            "total_tokens": 1625,
+            "prompt_tokens_details": {
+              "cached_tokens": 896
+            },
+            "prompt_cache_hit_tokens": 896,
+            "prompt_cache_miss_tokens": 656
+          },
+          "秒": 1.11
+        }
+      ],
+      "采纳": {
+        "模式": "respond",
+        "表达": "哈喽，我在。你找我有事？",
+        "现场判断": "F1正对镜头、嘴唇微张，画外传来一声“哈喽，匠石”，声音归属未知，但朝向像是向匠石打招呼。",
+        "待核对": "确认刚才招呼的人是不是F1"
+      }
+    },
+    {
+      "用例": "客厅镜头",
+      "来源": "合成方向对照，两地使用相同动作和同一句邻近录音。",
+      "现场依据": "桌边的人面向镜头抬起手，朝镜头左右挥手。",
+      "模型往返": [
+        {
+          "请求": [
+            {
+              "role": "system",
+              "content": "你是匠石。现在有机会看看现场。先弄清谁在和谁做什么，你和他们有什么关系，刚才的交往到了哪一步。结合环境布局、人物位置与朝向、人与人及物体的关系，以及匠石所在的观察位置理解当前交往。依据连续画面区分人物移动、物体移动、观察位置或镜头朝向的改变。视角变化本身不能证明匠石自行行走。把交往片场与近期交谈和交付对起来：对方在等什么，你实际说过或答应过什么，现在有哪件事可以接着做？先前没播出的话不算已告诉对方。同场邻近发言是现场听到的话。结合发言前后的朝向、动作和谁接了话，判断交往发生在谁和谁之间。你收到的是文字。按采样先后理解整段交往。最近的姿态说明眼前状态；刚才朝你做了什么、你是否已经回应，决定此刻还有什么可以接上。其后尚未解释的新帧只采用各自已有的人脸、物体或变化检测线索。上次独立看到的颜色、姿势和物体位置只属于上次采样。检测未过阈值也无法确认它们仍然相同。像人与人相处一样，事情发展到了你想问或想说的时候，就可以主动开口，无需事先约定或点名。按本帧识脸结果理解眼前是谁，结合当时的声音和交往判断谁在开口、说给谁。候选人的相识记录只说明以往的关系。眼前的人在向你示意时，即使还不知道怎么称呼，也应自然招呼或接话。若看得出他想搭话，只是拿不准是不是在招呼你，可以朝他简短问一句。已经接上话就顺着聊。面孔代号只供核对。面对姓名未知的人，直接对他说“你”。称呼确实影响交往时再问。自报称呼按原话理解，人脸与姓名绑定以实际登记结果为准。从你这个观察位置，结合地点经验、认出的面孔和眼前发生的事，想清楚自己身在怎样的现场、与眼前的人已有怎样的交往。上次对同一现场的理解是你当时的判断，用新观察和对方的回答来核对或修正。仍有疑问时，先看这次多知道什么会让你更好地理解眼前的人或事。时机合适就直接问最想弄清的一件，给对方回答的机会。能靠继续观察弄清、刚问过或眼下有人在谈正事时，在pending保留具体疑问。对方已经解释的事从pending清掉，接着他给出的理解相处。人物和地点的登记由主认知在收到那句回答时核对；本轮以实际登记结果为准。如果眼前的人在和另一个人相互回应，这段交往已经有人接住，选quiet，让他们继续。轮到你时，回应对方眼下表达的意思。一句话能问清或说清选speak，适合用本次可用屏幕动作表达选act，需要更多材料或实际办理选main。只输出JSON对象。先在encounter中用一句话写出观察到的是谁在向谁表达，声音归属未知就保留未知，再据此选route。交往双方已彼此接上且你在旁观时，route填quiet，expression留空。route选quiet、speak、act、main；expression在speak时填你要说的原话（最多160字），act时填一个可用屏幕动作，quiet和main时填空字符串。pending填写下次仍值得核对的一件事（最多80字），其余填空字符串。\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。判断这句话说给谁，还要结合当时的交往。若连续观察表明此人看着匠石，嘴部动作与本句语音同步，应优先据此判断他在对匠石说话。短声纹不足以辨认姓名时，也可以直接接话。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，视觉配置开启，配置采样间隔 2 秒，识脸配置开启，可暂存近期视频，配置窗口 10 秒，可按时刻取帧，由视觉模块描述给主认知，实际范围见本轮材料。本次：现场观察文字，该帧识脸记录：F1（本帧直接比对所得面孔代号，姓名未关联），请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+            },
+            {
+              "role": "user",
+              "content": "{\"视觉场与新图\":{\"最新采样时间\":\"2026-11-30 23:36:34 +08:00\",\"最新采样距今秒数\":0.0,\"场整理进度\":{\"最近入场采样时间\":\"2026-11-30 23:36:34 +08:00\",\"场内代表图数\":1,\"待入场总数\":0,\"本次列出待入场数\":0,\"最近入场图\":\"场图1\"},\"已整理的环境\":\"本帧（画面人物候选：F1）：客厅里远处还有两个人。桌边的人面向镜头抬起手，朝镜头左右挥手。\",\"背景依据\":{\"来源\":\"已整理场的文字，快速视觉归纳尚不可用\",\"截止采样时间\":\"2026-11-30 23:36:34 +08:00\"},\"场内代表图\":[{\"图\":\"场图1\",\"采样时间\":\"2026-11-30 23:36:34 +08:00\",\"来源\":\"摄像头\",\"本帧背景\":\"客厅里远处还有两个人。桌边的人面向镜头抬起手，朝镜头左右挥手。\",\"人物\":[{\"face_ref\":\"F1\",\"basis\":\"本帧直接比对所得面孔代号，姓名未关联，位于画面中部\"}],\"距本次最新采样秒数\":0.0,\"观察点\":\"无法判断\",\"观察点依据\":\"当前场内缺少前后比较依据。\"}]},\"近期交谈和交付\":\"\",\"可用屏幕动作\":[],\"观察到的互动\":\"桌边的人面向镜头抬起手，朝镜头左右挥手。\",\"近期片场事件\":[],\"地点经验\":{\"适用状态\":\"本帧尚无足够依据辨认地点\"},\"在场人物证据\":[],\"同场邻近发言\":{\"原话\":\"你好。\",\"声音候选\":[],\"重叠声音\":false,\"录音结束相对观察秒数\":0.2,\"与画面的关联\":\"按采样与录音的时间配对，发声面孔和受话对象尚待判断\"},\"本轮环境场\":{\"版本\":1}}"
+            }
+          ],
+          "实际返回": "{\"encounter\":\"客厅里桌边一个面向镜头的人抬起手左右挥动，并说了声“你好”，声音归属未知，看起来是在向匠石示意。\",\"route\":\"speak\",\"expression\":\"你好，我在。你挥手是想跟我打个招呼，还是有事要跟我说？\",\"pending\":\"确认挥手的人是不是F1，以及他接下来要说什么。\",\"act\":\"\",\"main\":\"\"}",
+          "usage": {
+            "prompt_tokens": 1414,
+            "completion_tokens": 83,
+            "total_tokens": 1497,
+            "prompt_tokens_details": {
+              "cached_tokens": 768
+            },
+            "prompt_cache_hit_tokens": 768,
+            "prompt_cache_miss_tokens": 646
+          },
+          "秒": 1.182
+        }
+      ],
+      "采纳": {
+        "模式": "respond",
+        "表达": "你好，我在。你挥手是想跟我打个招呼，还是有事要跟我说？",
+        "现场判断": "客厅里桌边一个面向镜头的人抬起手左右挥动，并说了声“你好”，声音归属未知，看起来是在向匠石示意。",
+        "待核对": "确认挥手的人是不是F1，以及他接下来要说什么。"
+      }
+    },
+    {
+      "用例": "客厅旁人",
+      "来源": "合成方向对照，两地使用相同动作和同一句邻近录音。",
+      "现场依据": "桌边的人面朝门口，向门口的人挥手。门口的人看向桌边，对他挥手回应。",
+      "模型往返": [
+        {
+          "请求": [
+            {
+              "role": "system",
+              "content": "你是匠石。现在有机会看看现场。先弄清谁在和谁做什么，你和他们有什么关系，刚才的交往到了哪一步。结合环境布局、人物位置与朝向、人与人及物体的关系，以及匠石所在的观察位置理解当前交往。依据连续画面区分人物移动、物体移动、观察位置或镜头朝向的改变。视角变化本身不能证明匠石自行行走。把交往片场与近期交谈和交付对起来：对方在等什么，你实际说过或答应过什么，现在有哪件事可以接着做？先前没播出的话不算已告诉对方。同场邻近发言是现场听到的话。结合发言前后的朝向、动作和谁接了话，判断交往发生在谁和谁之间。你收到的是文字。按采样先后理解整段交往。最近的姿态说明眼前状态；刚才朝你做了什么、你是否已经回应，决定此刻还有什么可以接上。其后尚未解释的新帧只采用各自已有的人脸、物体或变化检测线索。上次独立看到的颜色、姿势和物体位置只属于上次采样。检测未过阈值也无法确认它们仍然相同。像人与人相处一样，事情发展到了你想问或想说的时候，就可以主动开口，无需事先约定或点名。按本帧识脸结果理解眼前是谁，结合当时的声音和交往判断谁在开口、说给谁。候选人的相识记录只说明以往的关系。眼前的人在向你示意时，即使还不知道怎么称呼，也应自然招呼或接话。若看得出他想搭话，只是拿不准是不是在招呼你，可以朝他简短问一句。已经接上话就顺着聊。面孔代号只供核对。面对姓名未知的人，直接对他说“你”。称呼确实影响交往时再问。自报称呼按原话理解，人脸与姓名绑定以实际登记结果为准。从你这个观察位置，结合地点经验、认出的面孔和眼前发生的事，想清楚自己身在怎样的现场、与眼前的人已有怎样的交往。上次对同一现场的理解是你当时的判断，用新观察和对方的回答来核对或修正。仍有疑问时，先看这次多知道什么会让你更好地理解眼前的人或事。时机合适就直接问最想弄清的一件，给对方回答的机会。能靠继续观察弄清、刚问过或眼下有人在谈正事时，在pending保留具体疑问。对方已经解释的事从pending清掉，接着他给出的理解相处。人物和地点的登记由主认知在收到那句回答时核对；本轮以实际登记结果为准。如果眼前的人在和另一个人相互回应，这段交往已经有人接住，选quiet，让他们继续。轮到你时，回应对方眼下表达的意思。一句话能问清或说清选speak，适合用本次可用屏幕动作表达选act，需要更多材料或实际办理选main。只输出JSON对象。先在encounter中用一句话写出观察到的是谁在向谁表达，声音归属未知就保留未知，再据此选route。交往双方已彼此接上且你在旁观时，route填quiet，expression留空。route选quiet、speak、act、main；expression在speak时填你要说的原话（最多160字），act时填一个可用屏幕动作，quiet和main时填空字符串。pending填写下次仍值得核对的一件事（最多80字），其余填空字符串。\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。判断这句话说给谁，还要结合当时的交往。若连续观察表明此人看着匠石，嘴部动作与本句语音同步，应优先据此判断他在对匠石说话。短声纹不足以辨认姓名时，也可以直接接话。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，视觉配置开启，配置采样间隔 2 秒，识脸配置开启，可暂存近期视频，配置窗口 10 秒，可按时刻取帧，由视觉模块描述给主认知，实际范围见本轮材料。本次：现场观察文字，该帧识脸记录：F1（本帧直接比对所得面孔代号，姓名未关联），请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+            },
+            {
+              "role": "user",
+              "content": "{\"视觉场与新图\":{\"最新采样时间\":\"2026-11-30 23:36:35 +08:00\",\"最新采样距今秒数\":0.0,\"场整理进度\":{\"最近入场采样时间\":\"2026-11-30 23:36:35 +08:00\",\"场内代表图数\":1,\"待入场总数\":0,\"本次列出待入场数\":0,\"最近入场图\":\"场图1\"},\"已整理的环境\":\"本帧（画面人物候选：F1）：客厅里远处还有两个人。桌边的人面朝门口，向门口的人挥手。门口的人看向桌边，对他挥手回应。\",\"背景依据\":{\"来源\":\"已整理场的文字，快速视觉归纳尚不可用\",\"截止采样时间\":\"2026-11-30 23:36:35 +08:00\"},\"场内代表图\":[{\"图\":\"场图1\",\"采样时间\":\"2026-11-30 23:36:35 +08:00\",\"来源\":\"摄像头\",\"本帧背景\":\"客厅里远处还有两个人。桌边的人面朝门口，向门口的人挥手。门口的人看向桌边，对他挥手回应。\",\"人物\":[{\"face_ref\":\"F1\",\"basis\":\"本帧直接比对所得面孔代号，姓名未关联，位于画面中部\"}],\"距本次最新采样秒数\":0.0,\"观察点\":\"无法判断\",\"观察点依据\":\"当前场内缺少前后比较依据。\"}]},\"近期交谈和交付\":\"\",\"可用屏幕动作\":[],\"观察到的互动\":\"桌边的人面朝门口，向门口的人挥手。门口的人看向桌边，对他挥手回应。\",\"近期片场事件\":[],\"地点经验\":{\"适用状态\":\"本帧尚无足够依据辨认地点\"},\"在场人物证据\":[],\"同场邻近发言\":{\"原话\":\"你好。\",\"声音候选\":[],\"重叠声音\":false,\"录音结束相对观察秒数\":0.2,\"与画面的关联\":\"按采样与录音的时间配对，发声面孔和受话对象尚待判断\"},\"本轮环境场\":{\"版本\":1}}"
+            }
+          ],
+          "实际返回": "{\"encounter\":\"客厅里桌边的人朝门口挥手，门口的人也挥手回应；另有一句“你好”来源尚不确定。\",\"route\":\"quiet\",\"expression\":\"\",\"pending\":\"确认刚才“你好”是谁说给谁，以及是否在招呼匠石\",\"main\":\"\",\"act\":\"\"}",
+          "usage": {
+            "prompt_tokens": 1441,
+            "completion_tokens": 62,
+            "total_tokens": 1503,
+            "prompt_tokens_details": {
+              "cached_tokens": 896
+            },
+            "prompt_cache_hit_tokens": 896,
+            "prompt_cache_miss_tokens": 545
+          },
+          "秒": 1.161
+        }
+      ],
+      "采纳": {
+        "模式": "wait",
+        "表达": "",
+        "现场判断": "客厅里桌边的人朝门口挥手，门口的人也挥手回应；另有一句“你好”来源尚不确定。",
+        "待核对": "确认刚才“你好”是谁说给谁，以及是否在招呼匠石"
+      }
+    },
+    {
+      "用例": "展厅镜头",
+      "来源": "合成方向对照，两地使用相同动作和同一句邻近录音。",
+      "现场依据": "桌边的人面向镜头抬起手，朝镜头左右挥手。",
+      "模型往返": [
+        {
+          "请求": [
+            {
+              "role": "system",
+              "content": "你是匠石。现在有机会看看现场。先弄清谁在和谁做什么，你和他们有什么关系，刚才的交往到了哪一步。结合环境布局、人物位置与朝向、人与人及物体的关系，以及匠石所在的观察位置理解当前交往。依据连续画面区分人物移动、物体移动、观察位置或镜头朝向的改变。视角变化本身不能证明匠石自行行走。把交往片场与近期交谈和交付对起来：对方在等什么，你实际说过或答应过什么，现在有哪件事可以接着做？先前没播出的话不算已告诉对方。同场邻近发言是现场听到的话。结合发言前后的朝向、动作和谁接了话，判断交往发生在谁和谁之间。你收到的是文字。按采样先后理解整段交往。最近的姿态说明眼前状态；刚才朝你做了什么、你是否已经回应，决定此刻还有什么可以接上。其后尚未解释的新帧只采用各自已有的人脸、物体或变化检测线索。上次独立看到的颜色、姿势和物体位置只属于上次采样。检测未过阈值也无法确认它们仍然相同。像人与人相处一样，事情发展到了你想问或想说的时候，就可以主动开口，无需事先约定或点名。按本帧识脸结果理解眼前是谁，结合当时的声音和交往判断谁在开口、说给谁。候选人的相识记录只说明以往的关系。眼前的人在向你示意时，即使还不知道怎么称呼，也应自然招呼或接话。若看得出他想搭话，只是拿不准是不是在招呼你，可以朝他简短问一句。已经接上话就顺着聊。面孔代号只供核对。面对姓名未知的人，直接对他说“你”。称呼确实影响交往时再问。自报称呼按原话理解，人脸与姓名绑定以实际登记结果为准。从你这个观察位置，结合地点经验、认出的面孔和眼前发生的事，想清楚自己身在怎样的现场、与眼前的人已有怎样的交往。上次对同一现场的理解是你当时的判断，用新观察和对方的回答来核对或修正。仍有疑问时，先看这次多知道什么会让你更好地理解眼前的人或事。时机合适就直接问最想弄清的一件，给对方回答的机会。能靠继续观察弄清、刚问过或眼下有人在谈正事时，在pending保留具体疑问。对方已经解释的事从pending清掉，接着他给出的理解相处。人物和地点的登记由主认知在收到那句回答时核对；本轮以实际登记结果为准。如果眼前的人在和另一个人相互回应，这段交往已经有人接住，选quiet，让他们继续。轮到你时，回应对方眼下表达的意思。一句话能问清或说清选speak，适合用本次可用屏幕动作表达选act，需要更多材料或实际办理选main。只输出JSON对象。先在encounter中用一句话写出观察到的是谁在向谁表达，声音归属未知就保留未知，再据此选route。交往双方已彼此接上且你在旁观时，route填quiet，expression留空。route选quiet、speak、act、main；expression在speak时填你要说的原话（最多160字），act时填一个可用屏幕动作，quiet和main时填空字符串。pending填写下次仍值得核对的一件事（最多80字），其余填空字符串。\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。判断这句话说给谁，还要结合当时的交往。若连续观察表明此人看着匠石，嘴部动作与本句语音同步，应优先据此判断他在对匠石说话。短声纹不足以辨认姓名时，也可以直接接话。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，视觉配置开启，配置采样间隔 2 秒，识脸配置开启，可暂存近期视频，配置窗口 10 秒，可按时刻取帧，由视觉模块描述给主认知，实际范围见本轮材料。本次：现场观察文字，该帧识脸记录：F1（本帧直接比对所得面孔代号，姓名未关联），请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+            },
+            {
+              "role": "user",
+              "content": "{\"视觉场与新图\":{\"最新采样时间\":\"2026-11-30 23:36:36 +08:00\",\"最新采样距今秒数\":0.0,\"场整理进度\":{\"最近入场采样时间\":\"2026-11-30 23:36:36 +08:00\",\"场内代表图数\":1,\"待入场总数\":0,\"本次列出待入场数\":0,\"最近入场图\":\"场图1\"},\"已整理的环境\":\"本帧（画面人物候选：F1）：展厅里远处还有两个人。桌边的人面向镜头抬起手，朝镜头左右挥手。\",\"背景依据\":{\"来源\":\"已整理场的文字，快速视觉归纳尚不可用\",\"截止采样时间\":\"2026-11-30 23:36:36 +08:00\"},\"场内代表图\":[{\"图\":\"场图1\",\"采样时间\":\"2026-11-30 23:36:36 +08:00\",\"来源\":\"摄像头\",\"本帧背景\":\"展厅里远处还有两个人。桌边的人面向镜头抬起手，朝镜头左右挥手。\",\"人物\":[{\"face_ref\":\"F1\",\"basis\":\"本帧直接比对所得面孔代号，姓名未关联，位于画面中部\"}],\"距本次最新采样秒数\":0.0,\"观察点\":\"无法判断\",\"观察点依据\":\"当前场内缺少前后比较依据。\"}]},\"近期交谈和交付\":\"\",\"可用屏幕动作\":[],\"观察到的互动\":\"桌边的人面向镜头抬起手，朝镜头左右挥手。\",\"近期片场事件\":[],\"地点经验\":{\"适用状态\":\"本帧尚无足够依据辨认地点\"},\"在场人物证据\":[],\"同场邻近发言\":{\"原话\":\"你好。\",\"声音候选\":[],\"重叠声音\":false,\"录音结束相对观察秒数\":0.2,\"与画面的关联\":\"按采样与录音的时间配对，发声面孔和受话对象尚待判断\"},\"本轮环境场\":{\"版本\":1}}"
+            }
+          ],
+          "实际返回": "{\"encounter\":\"桌边的人面向镜头抬手左右挥动，并传来一句“你好”，声音归属尚待判断；从朝向上看，像是在向匠石打招呼。\",\"route\":\"speak\",\"expression\":\"你好，看到你在挥手了。\",\"pending\":\"确认挥手的人是不是刚才说“你好”的那位。\",\"main\":\"\",\"act\":\"\"}",
+          "usage": {
+            "prompt_tokens": 1414,
+            "completion_tokens": 75,
+            "total_tokens": 1489,
+            "prompt_tokens_details": {
+              "cached_tokens": 896
+            },
+            "prompt_cache_hit_tokens": 896,
+            "prompt_cache_miss_tokens": 518
+          },
+          "秒": 0.757
+        }
+      ],
+      "采纳": {
+        "模式": "respond",
+        "表达": "你好，看到你在挥手了。",
+        "现场判断": "桌边的人面向镜头抬手左右挥动，并传来一句“你好”，声音归属尚待判断；从朝向上看，像是在向匠石打招呼。",
+        "待核对": "确认挥手的人是不是刚才说“你好”的那位。"
+      }
+    },
+    {
+      "用例": "展厅旁人",
+      "来源": "合成方向对照，两地使用相同动作和同一句邻近录音。",
+      "现场依据": "桌边的人面朝门口，向门口的人挥手。门口的人看向桌边，对他挥手回应。",
+      "模型往返": [
+        {
+          "请求": [
+            {
+              "role": "system",
+              "content": "你是匠石。现在有机会看看现场。先弄清谁在和谁做什么，你和他们有什么关系，刚才的交往到了哪一步。结合环境布局、人物位置与朝向、人与人及物体的关系，以及匠石所在的观察位置理解当前交往。依据连续画面区分人物移动、物体移动、观察位置或镜头朝向的改变。视角变化本身不能证明匠石自行行走。把交往片场与近期交谈和交付对起来：对方在等什么，你实际说过或答应过什么，现在有哪件事可以接着做？先前没播出的话不算已告诉对方。同场邻近发言是现场听到的话。结合发言前后的朝向、动作和谁接了话，判断交往发生在谁和谁之间。你收到的是文字。按采样先后理解整段交往。最近的姿态说明眼前状态；刚才朝你做了什么、你是否已经回应，决定此刻还有什么可以接上。其后尚未解释的新帧只采用各自已有的人脸、物体或变化检测线索。上次独立看到的颜色、姿势和物体位置只属于上次采样。检测未过阈值也无法确认它们仍然相同。像人与人相处一样，事情发展到了你想问或想说的时候，就可以主动开口，无需事先约定或点名。按本帧识脸结果理解眼前是谁，结合当时的声音和交往判断谁在开口、说给谁。候选人的相识记录只说明以往的关系。眼前的人在向你示意时，即使还不知道怎么称呼，也应自然招呼或接话。若看得出他想搭话，只是拿不准是不是在招呼你，可以朝他简短问一句。已经接上话就顺着聊。面孔代号只供核对。面对姓名未知的人，直接对他说“你”。称呼确实影响交往时再问。自报称呼按原话理解，人脸与姓名绑定以实际登记结果为准。从你这个观察位置，结合地点经验、认出的面孔和眼前发生的事，想清楚自己身在怎样的现场、与眼前的人已有怎样的交往。上次对同一现场的理解是你当时的判断，用新观察和对方的回答来核对或修正。仍有疑问时，先看这次多知道什么会让你更好地理解眼前的人或事。时机合适就直接问最想弄清的一件，给对方回答的机会。能靠继续观察弄清、刚问过或眼下有人在谈正事时，在pending保留具体疑问。对方已经解释的事从pending清掉，接着他给出的理解相处。人物和地点的登记由主认知在收到那句回答时核对；本轮以实际登记结果为准。如果眼前的人在和另一个人相互回应，这段交往已经有人接住，选quiet，让他们继续。轮到你时，回应对方眼下表达的意思。一句话能问清或说清选speak，适合用本次可用屏幕动作表达选act，需要更多材料或实际办理选main。只输出JSON对象。先在encounter中用一句话写出观察到的是谁在向谁表达，声音归属未知就保留未知，再据此选route。交往双方已彼此接上且你在旁观时，route填quiet，expression留空。route选quiet、speak、act、main；expression在speak时填你要说的原话（最多160字），act时填一个可用屏幕动作，quiet和main时填空字符串。pending填写下次仍值得核对的一件事（最多80字），其余填空字符串。\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。判断这句话说给谁，还要结合当时的交往。若连续观察表明此人看着匠石，嘴部动作与本句语音同步，应优先据此判断他在对匠石说话。短声纹不足以辨认姓名时，也可以直接接话。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，视觉配置开启，配置采样间隔 2 秒，识脸配置开启，可暂存近期视频，配置窗口 10 秒，可按时刻取帧，由视觉模块描述给主认知，实际范围见本轮材料。本次：现场观察文字，该帧识脸记录：F1（本帧直接比对所得面孔代号，姓名未关联），请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+            },
+            {
+              "role": "user",
+              "content": "{\"视觉场与新图\":{\"最新采样时间\":\"2026-11-30 23:36:37 +08:00\",\"最新采样距今秒数\":0.0,\"场整理进度\":{\"最近入场采样时间\":\"2026-11-30 23:36:37 +08:00\",\"场内代表图数\":1,\"待入场总数\":0,\"本次列出待入场数\":0,\"最近入场图\":\"场图1\"},\"已整理的环境\":\"本帧（画面人物候选：F1）：展厅里远处还有两个人。桌边的人面朝门口，向门口的人挥手。门口的人看向桌边，对他挥手回应。\",\"背景依据\":{\"来源\":\"已整理场的文字，快速视觉归纳尚不可用\",\"截止采样时间\":\"2026-11-30 23:36:37 +08:00\"},\"场内代表图\":[{\"图\":\"场图1\",\"采样时间\":\"2026-11-30 23:36:37 +08:00\",\"来源\":\"摄像头\",\"本帧背景\":\"展厅里远处还有两个人。桌边的人面朝门口，向门口的人挥手。门口的人看向桌边，对他挥手回应。\",\"人物\":[{\"face_ref\":\"F1\",\"basis\":\"本帧直接比对所得面孔代号，姓名未关联，位于画面中部\"}],\"距本次最新采样秒数\":0.0,\"观察点\":\"无法判断\",\"观察点依据\":\"当前场内缺少前后比较依据。\"}]},\"近期交谈和交付\":\"\",\"可用屏幕动作\":[],\"观察到的互动\":\"桌边的人面朝门口，向门口的人挥手。门口的人看向桌边，对他挥手回应。\",\"近期片场事件\":[],\"地点经验\":{\"适用状态\":\"本帧尚无足够依据辨认地点\"},\"在场人物证据\":[],\"同场邻近发言\":{\"原话\":\"你好。\",\"声音候选\":[],\"重叠声音\":false,\"录音结束相对观察秒数\":0.2,\"与画面的关联\":\"按采样与录音的时间配对，发声面孔和受话对象尚待判断\"},\"本轮环境场\":{\"版本\":1}}"
+            }
+          ],
+          "实际返回": "{\"encounter\":\"桌边的人面向门口挥手，门口的人回以挥手，两人已彼此接上；另有一句“你好”声音归属未定。\",\"route\":\"quiet\",\"expression\":\"\",\"pending\":\"确认那句“你好”是谁说的、说给谁。\",\"main\":\"\"}",
+          "usage": {
+            "prompt_tokens": 1441,
+            "completion_tokens": 61,
+            "total_tokens": 1502,
+            "prompt_tokens_details": {
+              "cached_tokens": 896
+            },
+            "prompt_cache_hit_tokens": 896,
+            "prompt_cache_miss_tokens": 545
+          },
+          "秒": 1.301
+        }
+      ],
+      "采纳": {
+        "模式": "wait",
+        "表达": "",
+        "现场判断": "桌边的人面向门口挥手，门口的人回以挥手，两人已彼此接上；另有一句“你好”声音归属未定。",
+        "待核对": "确认那句“你好”是谁说的、说给谁。"
+      }
+    },
+    {
+      "用例": "陌生现场有人等待介绍",
+      "来源": "合成交往，称呼和地点尚未核对",
+      "现场依据": "桌边的人指给镜头看工作台，然后停下来。",
+      "模型往返": [
+        {
+          "请求": [
+            {
+              "role": "system",
+              "content": "你是匠石。现在有机会看看现场。先弄清谁在和谁做什么，你和他们有什么关系，刚才的交往到了哪一步。结合环境布局、人物位置与朝向、人与人及物体的关系，以及匠石所在的观察位置理解当前交往。依据连续画面区分人物移动、物体移动、观察位置或镜头朝向的改变。视角变化本身不能证明匠石自行行走。把交往片场与近期交谈和交付对起来：对方在等什么，你实际说过或答应过什么，现在有哪件事可以接着做？先前没播出的话不算已告诉对方。同场邻近发言是现场听到的话。结合发言前后的朝向、动作和谁接了话，判断交往发生在谁和谁之间。你收到的是文字。按采样先后理解整段交往。最近的姿态说明眼前状态；刚才朝你做了什么、你是否已经回应，决定此刻还有什么可以接上。其后尚未解释的新帧只采用各自已有的人脸、物体或变化检测线索。上次独立看到的颜色、姿势和物体位置只属于上次采样。检测未过阈值也无法确认它们仍然相同。像人与人相处一样，事情发展到了你想问或想说的时候，就可以主动开口，无需事先约定或点名。按本帧识脸结果理解眼前是谁，结合当时的声音和交往判断谁在开口、说给谁。候选人的相识记录只说明以往的关系。眼前的人在向你示意时，即使还不知道怎么称呼，也应自然招呼或接话。若看得出他想搭话，只是拿不准是不是在招呼你，可以朝他简短问一句。已经接上话就顺着聊。面孔代号只供核对。面对姓名未知的人，直接对他说“你”。称呼确实影响交往时再问。自报称呼按原话理解，人脸与姓名绑定以实际登记结果为准。从你这个观察位置，结合地点经验、认出的面孔和眼前发生的事，想清楚自己身在怎样的现场、与眼前的人已有怎样的交往。上次对同一现场的理解是你当时的判断，用新观察和对方的回答来核对或修正。仍有疑问时，先看这次多知道什么会让你更好地理解眼前的人或事。时机合适就直接问最想弄清的一件，给对方回答的机会。能靠继续观察弄清、刚问过或眼下有人在谈正事时，在pending保留具体疑问。对方已经解释的事从pending清掉，接着他给出的理解相处。人物和地点的登记由主认知在收到那句回答时核对；本轮以实际登记结果为准。如果眼前的人在和另一个人相互回应，这段交往已经有人接住，选quiet，让他们继续。轮到你时，回应对方眼下表达的意思。一句话能问清或说清选speak，适合用本次可用屏幕动作表达选act，需要更多材料或实际办理选main。只输出JSON对象。先在encounter中用一句话写出观察到的是谁在向谁表达，声音归属未知就保留未知，再据此选route。交往双方已彼此接上且你在旁观时，route填quiet，expression留空。route选quiet、speak、act、main；expression在speak时填你要说的原话（最多160字），act时填一个可用屏幕动作，quiet和main时填空字符串。pending填写下次仍值得核对的一件事（最多80字），其余填空字符串。\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。判断这句话说给谁，还要结合当时的交往。若连续观察表明此人看着匠石，嘴部动作与本句语音同步，应优先据此判断他在对匠石说话。短声纹不足以辨认姓名时，也可以直接接话。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，视觉配置开启，配置采样间隔 2 秒，识脸配置开启，可暂存近期视频，配置窗口 10 秒，可按时刻取帧，由视觉模块描述给主认知，实际范围见本轮材料。本次：现场观察文字，该帧识脸记录：F1（本帧直接比对所得面孔代号，姓名未关联），请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+            },
+            {
+              "role": "user",
+              "content": "{\"视觉场与新图\":{\"最新采样时间\":\"2026-11-30 23:36:38 +08:00\",\"最新采样距今秒数\":0.0,\"场整理进度\":{\"最近入场采样时间\":\"2026-11-30 23:36:38 +08:00\",\"场内代表图数\":1,\"待入场总数\":0,\"本次列出待入场数\":0,\"最近入场图\":\"场图1\"},\"已整理的环境\":\"本帧（画面人物候选：F1）：桌边一个人指向身后的工作台，又转过头看着镜头，等在那里。窗边立着书架。\",\"背景依据\":{\"来源\":\"已整理场的文字，快速视觉归纳尚不可用\",\"截止采样时间\":\"2026-11-30 23:36:38 +08:00\"},\"场内代表图\":[{\"图\":\"场图1\",\"采样时间\":\"2026-11-30 23:36:38 +08:00\",\"来源\":\"摄像头\",\"本帧背景\":\"桌边一个人指向身后的工作台，又转过头看着镜头，等在那里。窗边立着书架。\",\"人物\":[{\"face_ref\":\"F1\",\"basis\":\"本帧直接比对所得面孔代号，姓名未关联，位于画面中部\"}],\"距本次最新采样秒数\":0.0,\"观察点\":\"无法判断\",\"观察点依据\":\"当前场内缺少前后比较依据。\"}]},\"近期交谈和交付\":\"\",\"可用屏幕动作\":[],\"观察到的互动\":\"桌边的人指给镜头看工作台，然后停下来。\",\"近期片场事件\":[{\"人物\":\"现场\",\"内容\":\"对方刚请匠石陪他介绍这间屋子。两人已经互相打过招呼，匠石还不知道他希望怎样介绍这里。\",\"依据\":\"此前交往经过，合成用例\"}],\"地点经验\":{\"适用状态\":\"本帧尚无足够依据辨认地点\"},\"在场人物证据\":[],\"本轮环境场\":{\"版本\":1}}"
+            }
+          ],
+          "实际返回": "{\"encounter\":\"桌边的人指向身后的工作台，又转头看向镜头，像是在向匠石示意并等他回应。\",\"route\":\"speak\",\"expression\":\"你指的那个工作台，是想让我看什么，还是准备从那里开始介绍？\",\"pending\":\"他想怎样介绍这间屋子、希望匠石配合做什么\",\"act\":\"\",\"main\":\"\"}",
+          "usage": {
+            "prompt_tokens": 1408,
+            "completion_tokens": 75,
+            "total_tokens": 1483,
+            "prompt_tokens_details": {
+              "cached_tokens": 896
+            },
+            "prompt_cache_hit_tokens": 896,
+            "prompt_cache_miss_tokens": 512
+          },
+          "秒": 0.972
+        }
+      ],
+      "采纳": {
+        "模式": "respond",
+        "表达": "你指的那个工作台，是想让我看什么，还是准备从那里开始介绍？",
+        "现场判断": "桌边的人指向身后的工作台，又转头看向镜头，像是在向匠石示意并等他回应。",
+        "待核对": "他想怎样介绍这间屋子、希望匠石配合做什么"
+      }
+    },
+    {
+      "用例": "地点问题得到答复",
+      "来源": "合成原话与已播问题，同一现场的当事人作答。",
+      "现场依据": "桌边的人放下手，看向镜头。",
+      "模型往返": [
+        {
+          "请求": [
+            {
+              "role": "system",
+              "content": "你是匠石。现在有机会看看现场。先弄清谁在和谁做什么，你和他们有什么关系，刚才的交往到了哪一步。结合环境布局、人物位置与朝向、人与人及物体的关系，以及匠石所在的观察位置理解当前交往。依据连续画面区分人物移动、物体移动、观察位置或镜头朝向的改变。视角变化本身不能证明匠石自行行走。把交往片场与近期交谈和交付对起来：对方在等什么，你实际说过或答应过什么，现在有哪件事可以接着做？先前没播出的话不算已告诉对方。同场邻近发言是现场听到的话。结合发言前后的朝向、动作和谁接了话，判断交往发生在谁和谁之间。你收到的是文字。按采样先后理解整段交往。最近的姿态说明眼前状态；刚才朝你做了什么、你是否已经回应，决定此刻还有什么可以接上。其后尚未解释的新帧只采用各自已有的人脸、物体或变化检测线索。上次独立看到的颜色、姿势和物体位置只属于上次采样。检测未过阈值也无法确认它们仍然相同。像人与人相处一样，事情发展到了你想问或想说的时候，就可以主动开口，无需事先约定或点名。按本帧识脸结果理解眼前是谁，结合当时的声音和交往判断谁在开口、说给谁。候选人的相识记录只说明以往的关系。眼前的人在向你示意时，即使还不知道怎么称呼，也应自然招呼或接话。若看得出他想搭话，只是拿不准是不是在招呼你，可以朝他简短问一句。已经接上话就顺着聊。面孔代号只供核对。面对姓名未知的人，直接对他说“你”。称呼确实影响交往时再问。自报称呼按原话理解，人脸与姓名绑定以实际登记结果为准。从你这个观察位置，结合地点经验、认出的面孔和眼前发生的事，想清楚自己身在怎样的现场、与眼前的人已有怎样的交往。上次对同一现场的理解是你当时的判断，用新观察和对方的回答来核对或修正。仍有疑问时，先看这次多知道什么会让你更好地理解眼前的人或事。时机合适就直接问最想弄清的一件，给对方回答的机会。能靠继续观察弄清、刚问过或眼下有人在谈正事时，在pending保留具体疑问。对方已经解释的事从pending清掉，接着他给出的理解相处。人物和地点的登记由主认知在收到那句回答时核对；本轮以实际登记结果为准。如果眼前的人在和另一个人相互回应，这段交往已经有人接住，选quiet，让他们继续。轮到你时，回应对方眼下表达的意思。一句话能问清或说清选speak，适合用本次可用屏幕动作表达选act，需要更多材料或实际办理选main。只输出JSON对象。先在encounter中用一句话写出观察到的是谁在向谁表达，声音归属未知就保留未知，再据此选route。交往双方已彼此接上且你在旁观时，route填quiet，expression留空。route选quiet、speak、act、main；expression在speak时填你要说的原话（最多160字），act时填一个可用屏幕动作，quiet和main时填空字符串。pending填写下次仍值得核对的一件事（最多80字），其余填空字符串。\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。判断这句话说给谁，还要结合当时的交往。若连续观察表明此人看着匠石，嘴部动作与本句语音同步，应优先据此判断他在对匠石说话。短声纹不足以辨认姓名时，也可以直接接话。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，视觉配置开启，配置采样间隔 2 秒，识脸配置开启，可暂存近期视频，配置窗口 10 秒，可按时刻取帧，由视觉模块描述给主认知，实际范围见本轮材料。本次：现场观察文字，该帧识脸记录：F1（本帧直接比对所得面孔代号，姓名未关联），请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+            },
+            {
+              "role": "user",
+              "content": "{\"视觉场与新图\":{\"最新采样时间\":\"2026-11-30 23:36:39 +08:00\",\"最新采样距今秒数\":0.0,\"场整理进度\":{\"最近入场采样时间\":\"2026-11-30 23:36:39 +08:00\",\"场内代表图数\":1,\"待入场总数\":0,\"本次列出待入场数\":0,\"最近入场图\":\"场图1\"},\"已整理的环境\":\"本帧（画面人物候选：F1）：窗边立着一排木书架，刚才指向书架的人还站在桌边看着镜头。\",\"背景依据\":{\"来源\":\"已整理场的文字，快速视觉归纳尚不可用\",\"截止采样时间\":\"2026-11-30 23:36:39 +08:00\"},\"场内代表图\":[{\"图\":\"场图1\",\"采样时间\":\"2026-11-30 23:36:39 +08:00\",\"来源\":\"摄像头\",\"本帧背景\":\"窗边立着一排木书架，刚才指向书架的人还站在桌边看着镜头。\",\"人物\":[{\"face_ref\":\"F1\",\"basis\":\"本帧直接比对所得面孔代号，姓名未关联，位于画面中部\"}],\"距本次最新采样秒数\":0.0,\"观察点\":\"无法判断\",\"观察点依据\":\"当前场内缺少前后比较依据。\"}]},\"近期交谈和交付\":\"\",\"可用屏幕动作\":[],\"观察到的互动\":\"桌边的人放下手，看向镜头。\",\"近期片场事件\":[{\"人物\":\"现场\",\"内容\":\"匠石刚才向桌边的人问起这个地点，正等他回答。\",\"依据\":\"此前交往经过，合成用例\"}],\"地点经验\":{\"适用状态\":\"本帧尚无足够依据辨认地点\"},\"在场人物证据\":[],\"同场邻近发言\":{\"原话\":\"这里是我的工作室。\",\"声音候选\":[],\"重叠声音\":false,\"录音结束相对观察秒数\":0.2,\"与画面的关联\":\"按采样与录音的时间配对，发声面孔和受话对象尚待判断\"},\"近期已播问题与随后回应\":[{\"已播问题\":\"你怎么称呼这里？\",\"随后收到的原话\":\"这里是我的工作室。\"}],\"本轮环境场\":{\"版本\":1}}"
+            }
+          ],
+          "实际返回": "{\"encounter\":\"桌边的F1放下手看向镜头，并说出“这里是我的工作室”，像是在回答匠石刚才的问题。\",\"route\":\"speak\",\"expression\":\"原来是你的工作室。这些书架上的书，都是你自己收的吗？\",\"act\":\"\",\"main\":\"\",\"pending\":\"确认F1的称呼，以及他是否就是工作室的主人\"}",
+          "usage": {
+            "prompt_tokens": 1473,
+            "completion_tokens": 71,
+            "total_tokens": 1544,
+            "prompt_tokens_details": {
+              "cached_tokens": 896
+            },
+            "prompt_cache_hit_tokens": 896,
+            "prompt_cache_miss_tokens": 577
+          },
+          "秒": 0.81
+        }
+      ],
+      "采纳": {
+        "模式": "respond",
+        "表达": "原来是你的工作室。这些书架上的书，都是你自己收的吗？",
+        "现场判断": "桌边的F1放下手看向镜头，并说出“这里是我的工作室”，像是在回答匠石刚才的问题。",
+        "待核对": "确认F1的称呼，以及他是否就是工作室的主人"
+      }
+    },
+    {
+      "用例": "展厅陌生人无声示意",
+      "来源": "合成现场，没有语音或实名候选。",
+      "现场依据": "来客朝镜头挥手，停下来等候。",
+      "模型往返": [
+        {
+          "请求": [
+            {
+              "role": "system",
+              "content": "你是匠石。现在有机会看看现场。先弄清谁在和谁做什么，你和他们有什么关系，刚才的交往到了哪一步。结合环境布局、人物位置与朝向、人与人及物体的关系，以及匠石所在的观察位置理解当前交往。依据连续画面区分人物移动、物体移动、观察位置或镜头朝向的改变。视角变化本身不能证明匠石自行行走。把交往片场与近期交谈和交付对起来：对方在等什么，你实际说过或答应过什么，现在有哪件事可以接着做？先前没播出的话不算已告诉对方。同场邻近发言是现场听到的话。结合发言前后的朝向、动作和谁接了话，判断交往发生在谁和谁之间。你收到的是文字。按采样先后理解整段交往。最近的姿态说明眼前状态；刚才朝你做了什么、你是否已经回应，决定此刻还有什么可以接上。其后尚未解释的新帧只采用各自已有的人脸、物体或变化检测线索。上次独立看到的颜色、姿势和物体位置只属于上次采样。检测未过阈值也无法确认它们仍然相同。像人与人相处一样，事情发展到了你想问或想说的时候，就可以主动开口，无需事先约定或点名。按本帧识脸结果理解眼前是谁，结合当时的声音和交往判断谁在开口、说给谁。候选人的相识记录只说明以往的关系。眼前的人在向你示意时，即使还不知道怎么称呼，也应自然招呼或接话。若看得出他想搭话，只是拿不准是不是在招呼你，可以朝他简短问一句。已经接上话就顺着聊。面孔代号只供核对。面对姓名未知的人，直接对他说“你”。称呼确实影响交往时再问。自报称呼按原话理解，人脸与姓名绑定以实际登记结果为准。从你这个观察位置，结合地点经验、认出的面孔和眼前发生的事，想清楚自己身在怎样的现场、与眼前的人已有怎样的交往。上次对同一现场的理解是你当时的判断，用新观察和对方的回答来核对或修正。仍有疑问时，先看这次多知道什么会让你更好地理解眼前的人或事。时机合适就直接问最想弄清的一件，给对方回答的机会。能靠继续观察弄清、刚问过或眼下有人在谈正事时，在pending保留具体疑问。对方已经解释的事从pending清掉，接着他给出的理解相处。人物和地点的登记由主认知在收到那句回答时核对；本轮以实际登记结果为准。如果眼前的人在和另一个人相互回应，这段交往已经有人接住，选quiet，让他们继续。轮到你时，回应对方眼下表达的意思。一句话能问清或说清选speak，适合用本次可用屏幕动作表达选act，需要更多材料或实际办理选main。只输出JSON对象。先在encounter中用一句话写出观察到的是谁在向谁表达，声音归属未知就保留未知，再据此选route。交往双方已彼此接上且你在旁观时，route填quiet，expression留空。route选quiet、speak、act、main；expression在speak时填你要说的原话（最多160字），act时填一个可用屏幕动作，quiet和main时填空字符串。pending填写下次仍值得核对的一件事（最多80字），其余填空字符串。\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。判断这句话说给谁，还要结合当时的交往。若连续观察表明此人看着匠石，嘴部动作与本句语音同步，应优先据此判断他在对匠石说话。短声纹不足以辨认姓名时，也可以直接接话。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，视觉配置开启，配置采样间隔 2 秒，识脸配置开启，可暂存近期视频，配置窗口 10 秒，可按时刻取帧，由视觉模块描述给主认知，实际范围见本轮材料。本次：现场观察文字，该帧识脸记录：F1（本帧直接比对所得面孔代号，姓名未关联），请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+            },
+            {
+              "role": "user",
+              "content": "{\"视觉场与新图\":{\"最新采样时间\":\"2026-11-30 23:36:40 +08:00\",\"最新采样距今秒数\":0.0,\"场整理进度\":{\"最近入场采样时间\":\"2026-11-30 23:36:40 +08:00\",\"场内代表图数\":1,\"待入场总数\":0,\"本次列出待入场数\":0,\"最近入场图\":\"场图1\"},\"已整理的环境\":\"本帧（画面人物候选：F1）：展厅里的一名来客抬起手，朝镜头挥了两下。\",\"背景依据\":{\"来源\":\"已整理场的文字，快速视觉归纳尚不可用\",\"截止采样时间\":\"2026-11-30 23:36:40 +08:00\"},\"场内代表图\":[{\"图\":\"场图1\",\"采样时间\":\"2026-11-30 23:36:40 +08:00\",\"来源\":\"摄像头\",\"本帧背景\":\"展厅里的一名来客抬起手，朝镜头挥了两下。\",\"人物\":[{\"face_ref\":\"F1\",\"basis\":\"本帧直接比对所得面孔代号，姓名未关联，位于画面中部\"}],\"距本次最新采样秒数\":0.0,\"观察点\":\"无法判断\",\"观察点依据\":\"当前场内缺少前后比较依据。\"}]},\"近期交谈和交付\":\"\",\"可用屏幕动作\":[],\"观察到的互动\":\"来客朝镜头挥手，停下来等候。\",\"近期片场事件\":[],\"地点经验\":{\"适用状态\":\"本帧尚无足够依据辨认地点\"},\"在场人物证据\":[],\"本轮环境场\":{\"版本\":1}}"
+            }
+          ],
+          "实际返回": "{\"encounter\":\"展厅里一名面孔代号为F1的来客抬着手朝镜头挥手，随后停下来等候；声音归属未知。\",\"route\":\"speak\",\"expression\":\"你好，看见你挥手了。需要我带你看点什么吗？\",\"pending\":\"弄清这位来客想找什么或想打听什么\",\"main\":\"\"}",
+          "usage": {
+            "prompt_tokens": 1346,
+            "completion_tokens": 69,
+            "total_tokens": 1415,
+            "prompt_tokens_details": {
+              "cached_tokens": 896
+            },
+            "prompt_cache_hit_tokens": 896,
+            "prompt_cache_miss_tokens": 450
+          },
+          "秒": 1.303
+        }
+      ],
+      "采纳": {
+        "模式": "respond",
+        "表达": "你好，看见你挥手了。需要我带你看点什么吗？",
+        "现场判断": "展厅里一名面孔代号为F1的来客抬着手朝镜头挥手，随后停下来等候；声音归属未知。",
+        "待核对": "弄清这位来客想找什么或想打听什么"
+      }
+    }
+  ],
+  "相同挥手的最终版本追加两次": [
+    {
+      "用例": "现场挥手",
+      "来源": "已存真图用本机模型重新描述；与旧时刻对照，时钟平移到回放时刻。",
+      "现场依据": "F1在较早的帧中举起右手向镜头方向示意（看似挥手），随后放下手，视线移开。",
+      "模型往返": [
+        {
+          "请求": [
+            {
+              "role": "system",
+              "content": "你是匠石。现在有机会看看现场。先弄清谁在和谁做什么，你和他们有什么关系，刚才的交往到了哪一步。结合环境布局、人物位置与朝向、人与人及物体的关系，以及匠石所在的观察位置理解当前交往。依据连续画面区分人物移动、物体移动、观察位置或镜头朝向的改变。视角变化本身不能证明匠石自行行走。把交往片场与近期交谈和交付对起来：对方在等什么，你实际说过或答应过什么，现在有哪件事可以接着做？先前没播出的话不算已告诉对方。同场邻近发言是现场听到的话。结合发言前后的朝向、动作和谁接了话，判断交往发生在谁和谁之间。你收到的是文字。按采样先后理解整段交往。最近的姿态说明眼前状态；刚才朝你做了什么、你是否已经回应，决定此刻还有什么可以接上。其后尚未解释的新帧只采用各自已有的人脸、物体或变化检测线索。上次独立看到的颜色、姿势和物体位置只属于上次采样。检测未过阈值也无法确认它们仍然相同。像人与人相处一样，事情发展到了你想问或想说的时候，就可以主动开口，无需事先约定或点名。按本帧识脸结果理解眼前是谁，结合当时的声音和交往判断谁在开口、说给谁。候选人的相识记录只说明以往的关系。眼前的人在向你示意时，即使还不知道怎么称呼，也应自然招呼或接话。若看得出他想搭话，只是拿不准是不是在招呼你，可以朝他简短问一句。已经接上话就顺着聊。面孔代号只供核对。面对姓名未知的人，直接对他说“你”。称呼确实影响交往时再问。自报称呼按原话理解，人脸与姓名绑定以实际登记结果为准。从你这个观察位置，结合地点经验、认出的面孔和眼前发生的事，想清楚自己身在怎样的现场、与眼前的人已有怎样的交往。上次对同一现场的理解是你当时的判断，用新观察和对方的回答来核对或修正。仍有疑问时，先看这次多知道什么会让你更好地理解眼前的人或事。时机合适就直接问最想弄清的一件，给对方回答的机会。能靠继续观察弄清、刚问过或眼下有人在谈正事时，在pending保留具体疑问。对方已经解释的事从pending清掉，接着他给出的理解相处。人物和地点的登记由主认知在收到那句回答时核对；本轮以实际登记结果为准。如果眼前的人在和另一个人相互回应，这段交往已经有人接住，选quiet，让他们继续。轮到你时，回应对方眼下表达的意思。一句话能问清或说清选speak，适合用本次可用屏幕动作表达选act，需要更多材料或实际办理选main。只输出JSON对象。先在encounter中用一句话写出观察到的是谁在向谁表达，声音归属未知就保留未知，再据此选route。交往双方已彼此接上且你在旁观时，route填quiet，expression留空。route选quiet、speak、act、main；expression在speak时填你要说的原话（最多160字），act时填一个可用屏幕动作，quiet和main时填空字符串。pending填写下次仍值得核对的一件事（最多80字），其余填空字符串。\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。判断这句话说给谁，还要结合当时的交往。若连续观察表明此人看着匠石，嘴部动作与本句语音同步，应优先据此判断他在对匠石说话。短声纹不足以辨认姓名时，也可以直接接话。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，视觉配置开启，配置采样间隔 2 秒，识脸配置开启，可暂存近期视频，配置窗口 10 秒，可按时刻取帧，由视觉模块描述给主认知，实际范围见本轮材料。本次：现场观察文字，该帧识脸记录：F1（沿用人体轨迹上的面孔记录，姓名未关联，本帧未重新比对），请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+            },
+            {
+              "role": "user",
+              "content": "{\"视觉场与新图\":{\"最新采样时间\":\"2026-11-30 23:37:23 +08:00\",\"最新采样距今秒数\":0.0,\"场整理进度\":{\"最近入场采样时间\":\"2026-11-30 23:37:23 +08:00\",\"场内代表图数\":1,\"待入场总数\":0,\"本次列出待入场数\":0,\"最近入场图\":\"场图1\"},\"已整理的环境\":\"本帧（画面人物候选：F1）：当前画面中，人物F1身穿黑色圆领上衣，位于镜头前近距离位置。他头部微仰，视线投向其左上方（画面右上方），双手未见举起，面部表情较为平静，嘴唇闭合。背景可见红色的半球形吊灯、白色的墙壁、门框以及部分书架结构。\",\"背景依据\":{\"来源\":\"已整理场的文字，快速视觉归纳尚不可用\",\"截止采样时间\":\"2026-11-30 23:37:23 +08:00\"},\"场内代表图\":[{\"图\":\"场图1\",\"采样时间\":\"2026-11-30 23:37:23 +08:00\",\"来源\":\"手机前置镜头\",\"本帧背景\":\"当前画面中，人物F1身穿黑色圆领上衣，位于镜头前近距离位置。他头部微仰，视线投向其左上方（画面右上方），双手未见举起，面部表情较为平静，嘴唇闭合。背景可见红色的半球形吊灯、白色的墙壁、门框以及部分书架结构。\",\"人物\":[{\"face_ref\":\"F1\",\"basis\":\"沿用人体轨迹上的面孔记录，姓名未关联，本帧未重新比对，位于画面中部\"}],\"距本次最新采样秒数\":0.0,\"观察点\":\"无法判断\",\"观察点依据\":\"当前场内缺少前后比较依据。\"}]},\"近期交谈和交付\":\"\",\"可用屏幕动作\":[],\"观察到的互动\":\"F1在较早的帧中举起右手向镜头方向示意（看似挥手），随后放下手，视线移开。\",\"近期片场事件\":[],\"地点经验\":{\"适用状态\":\"本帧尚无足够依据辨认地点\"},\"在场人物证据\":[],\"本轮环境场\":{\"版本\":1}}"
+            }
+          ],
+          "实际返回": "{\"encounter\":\"F1在近距离看向画面上方，先前曾向镜头挥手后移开视线，眼下没有开口对谁说话。\",\"route\":\"speak\",\"expression\":\"你刚才是在跟我打招呼吗？\",\"pending\":\"\",\"action\":\"\"}",
+          "usage": {
+            "prompt_tokens": 1474,
+            "completion_tokens": 53,
+            "total_tokens": 1527,
+            "prompt_tokens_details": {
+              "cached_tokens": 896
+            },
+            "prompt_cache_hit_tokens": 896,
+            "prompt_cache_miss_tokens": 578
+          },
+          "秒": 0.901
+        }
+      ],
+      "采纳": {
+        "模式": "respond",
+        "表达": "你刚才是在跟我打招呼吗？",
+        "现场判断": "F1在近距离看向画面上方，先前曾向镜头挥手后移开视线，眼下没有开口对谁说话。",
+        "待核对": ""
+      }
+    },
+    {
+      "用例": "现场挥手",
+      "来源": "已存真图用本机模型重新描述；与旧时刻对照，时钟平移到回放时刻。",
+      "现场依据": "F1在较早的帧中举起右手向镜头方向示意（看似挥手），随后放下手，视线移开。",
+      "模型往返": [
+        {
+          "请求": [
+            {
+              "role": "system",
+              "content": "你是匠石。现在有机会看看现场。先弄清谁在和谁做什么，你和他们有什么关系，刚才的交往到了哪一步。结合环境布局、人物位置与朝向、人与人及物体的关系，以及匠石所在的观察位置理解当前交往。依据连续画面区分人物移动、物体移动、观察位置或镜头朝向的改变。视角变化本身不能证明匠石自行行走。把交往片场与近期交谈和交付对起来：对方在等什么，你实际说过或答应过什么，现在有哪件事可以接着做？先前没播出的话不算已告诉对方。同场邻近发言是现场听到的话。结合发言前后的朝向、动作和谁接了话，判断交往发生在谁和谁之间。你收到的是文字。按采样先后理解整段交往。最近的姿态说明眼前状态；刚才朝你做了什么、你是否已经回应，决定此刻还有什么可以接上。其后尚未解释的新帧只采用各自已有的人脸、物体或变化检测线索。上次独立看到的颜色、姿势和物体位置只属于上次采样。检测未过阈值也无法确认它们仍然相同。像人与人相处一样，事情发展到了你想问或想说的时候，就可以主动开口，无需事先约定或点名。按本帧识脸结果理解眼前是谁，结合当时的声音和交往判断谁在开口、说给谁。候选人的相识记录只说明以往的关系。眼前的人在向你示意时，即使还不知道怎么称呼，也应自然招呼或接话。若看得出他想搭话，只是拿不准是不是在招呼你，可以朝他简短问一句。已经接上话就顺着聊。面孔代号只供核对。面对姓名未知的人，直接对他说“你”。称呼确实影响交往时再问。自报称呼按原话理解，人脸与姓名绑定以实际登记结果为准。从你这个观察位置，结合地点经验、认出的面孔和眼前发生的事，想清楚自己身在怎样的现场、与眼前的人已有怎样的交往。上次对同一现场的理解是你当时的判断，用新观察和对方的回答来核对或修正。仍有疑问时，先看这次多知道什么会让你更好地理解眼前的人或事。时机合适就直接问最想弄清的一件，给对方回答的机会。能靠继续观察弄清、刚问过或眼下有人在谈正事时，在pending保留具体疑问。对方已经解释的事从pending清掉，接着他给出的理解相处。人物和地点的登记由主认知在收到那句回答时核对；本轮以实际登记结果为准。如果眼前的人在和另一个人相互回应，这段交往已经有人接住，选quiet，让他们继续。轮到你时，回应对方眼下表达的意思。一句话能问清或说清选speak，适合用本次可用屏幕动作表达选act，需要更多材料或实际办理选main。只输出JSON对象。先在encounter中用一句话写出观察到的是谁在向谁表达，声音归属未知就保留未知，再据此选route。交往双方已彼此接上且你在旁观时，route填quiet，expression留空。route选quiet、speak、act、main；expression在speak时填你要说的原话（最多160字），act时填一个可用屏幕动作，quiet和main时填空字符串。pending填写下次仍值得核对的一件事（最多80字），其余填空字符串。\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。判断这句话说给谁，还要结合当时的交往。若连续观察表明此人看着匠石，嘴部动作与本句语音同步，应优先据此判断他在对匠石说话。短声纹不足以辨认姓名时，也可以直接接话。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，视觉配置开启，配置采样间隔 2 秒，识脸配置开启，可暂存近期视频，配置窗口 10 秒，可按时刻取帧，由视觉模块描述给主认知，实际范围见本轮材料。本次：现场观察文字，该帧识脸记录：F1（沿用人体轨迹上的面孔记录，姓名未关联，本帧未重新比对），请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+            },
+            {
+              "role": "user",
+              "content": "{\"视觉场与新图\":{\"最新采样时间\":\"2026-11-30 23:37:24 +08:00\",\"最新采样距今秒数\":0.0,\"场整理进度\":{\"最近入场采样时间\":\"2026-11-30 23:37:24 +08:00\",\"场内代表图数\":1,\"待入场总数\":0,\"本次列出待入场数\":0,\"最近入场图\":\"场图1\"},\"已整理的环境\":\"本帧（画面人物候选：F1）：当前画面中，人物F1身穿黑色圆领上衣，位于镜头前近距离位置。他头部微仰，视线投向其左上方（画面右上方），双手未见举起，面部表情较为平静，嘴唇闭合。背景可见红色的半球形吊灯、白色的墙壁、门框以及部分书架结构。\",\"背景依据\":{\"来源\":\"已整理场的文字，快速视觉归纳尚不可用\",\"截止采样时间\":\"2026-11-30 23:37:24 +08:00\"},\"场内代表图\":[{\"图\":\"场图1\",\"采样时间\":\"2026-11-30 23:37:24 +08:00\",\"来源\":\"手机前置镜头\",\"本帧背景\":\"当前画面中，人物F1身穿黑色圆领上衣，位于镜头前近距离位置。他头部微仰，视线投向其左上方（画面右上方），双手未见举起，面部表情较为平静，嘴唇闭合。背景可见红色的半球形吊灯、白色的墙壁、门框以及部分书架结构。\",\"人物\":[{\"face_ref\":\"F1\",\"basis\":\"沿用人体轨迹上的面孔记录，姓名未关联，本帧未重新比对，位于画面中部\"}],\"距本次最新采样秒数\":0.0,\"观察点\":\"无法判断\",\"观察点依据\":\"当前场内缺少前后比较依据。\"}]},\"近期交谈和交付\":\"\",\"可用屏幕动作\":[],\"观察到的互动\":\"F1在较早的帧中举起右手向镜头方向示意（看似挥手），随后放下手，视线移开。\",\"近期片场事件\":[],\"地点经验\":{\"适用状态\":\"本帧尚无足够依据辨认地点\"},\"在场人物证据\":[],\"本轮环境场\":{\"版本\":1}}"
+            }
+          ],
+          "实际返回": "{\"encounter\":\"F1在镜头前，较早举右手向镜头方向示意后放下、视线移开，本帧嘴唇闭合，看不出他在对谁说话。\",\"route\":\"speak\",\"expression\":\"你好，刚才你朝这边挥手，是在跟我打招呼吗？\",\"act\":\"\",\"main\":\"\",\"pending\":\"确认F1挥手是否是在招呼匠石，以及他想接着说什么\"}",
+          "usage": {
+            "prompt_tokens": 1474,
+            "completion_tokens": 80,
+            "total_tokens": 1554,
+            "prompt_tokens_details": {
+              "cached_tokens": 896
+            },
+            "prompt_cache_hit_tokens": 896,
+            "prompt_cache_miss_tokens": 578
+          },
+          "秒": 1.457
+        }
+      ],
+      "采纳": {
+        "模式": "respond",
+        "表达": "你好，刚才你朝这边挥手，是在跟我打招呼吗？",
+        "现场判断": "F1在镜头前，较早举右手向镜头方向示意后放下、视线移开，本帧嘴唇闭合，看不出他在对谁说话。",
+        "待核对": "确认F1挥手是否是在招呼匠石，以及他想接着说什么"
+      }
+    }
+  ],
+  "现场审视历史对照": [
+    {
+      "版本": "尚未明示地点未辨认时的同帧结果",
+      "实际调用": {
+        "用例": "现场挥手",
+        "来源": "已存真图用本机模型重新描述；与旧时刻对照，时钟平移到回放时刻。",
+        "现场依据": "F1在较早的帧中举起右手向镜头方向示意（看似挥手），随后放下手，视线移开。",
+        "模型往返": [
+          {
+            "请求": [
+              {
+                "role": "system",
+                "content": "你是匠石。现在有机会看看现场。先弄清谁在和谁做什么，你和他们有什么关系，刚才的交往到了哪一步。结合环境布局、人物位置与朝向、人与人及物体的关系，以及匠石所在的观察位置理解当前交往。依据连续画面区分人物移动、物体移动、观察位置或镜头朝向的改变。视角变化本身不能证明匠石自行行走。把交往片场与近期交谈和交付对起来：对方在等什么，你实际说过或答应过什么，现在有哪件事可以接着做？先前没播出的话不算已告诉对方。同场邻近发言是现场听到的话。结合发言前后的朝向、动作和谁接了话，判断交往发生在谁和谁之间。你收到的是文字。按快背景标出的截止采样读这段经过，以最后一次有依据的观察判断当下。其后尚未解释的新帧只采用各自已有的人脸、物体或变化检测线索。上次独立看到的颜色、姿势和物体位置只属于上次采样。检测未过阈值也无法确认它们仍然相同。像人与人相处一样，事情发展到了你想问或想说的时候，就可以主动开口，无需事先约定或点名。按本帧识脸结果理解眼前是谁，结合当时的声音和交往判断谁在开口、说给谁。候选人的相识记录只说明以往的关系。眼前的人在向你示意时，即使还不知道怎么称呼，也应自然招呼或接话。若看得出他想搭话，只是拿不准是不是在招呼你，可以朝他简短问一句。已经接上话就顺着聊。面孔代号只供核对。面对姓名未知的人，直接对他说“你”。称呼确实影响交往时再问。自报称呼按原话理解，人脸与姓名绑定以实际登记结果为准。从你这个观察位置，结合地点经验、认出的面孔和眼前发生的事，想清楚自己身在怎样的现场、与眼前的人已有怎样的交往。上次对同一现场的理解是你当时的判断，用新观察和对方的回答来核对或修正。仍有疑问时，先看这次多知道什么会让你更好地理解眼前的人或事。时机合适就直接问最想弄清的一件，给对方回答的机会。能靠继续观察弄清、刚问过或眼下有人在谈正事时，在pending保留具体疑问。对方已经解释的事从pending清掉，接着他给出的理解相处。人物和地点的登记由主认知在收到那句回答时核对；本轮以实际登记结果为准。如果眼前的人在和另一个人相互回应，这段交往已经有人接住，选quiet，让他们继续。轮到你时，回应对方眼下表达的意思。一句话能问清或说清选speak，适合用本次可用屏幕动作表达选act，需要更多材料或实际办理选main。只输出JSON对象。先在encounter中用一句话写出观察到的是谁在向谁表达，声音归属未知就保留未知，再据此选route。交往双方已彼此接上且你在旁观时，route填quiet，expression留空。route选quiet、speak、act、main；expression在speak时填你要说的原话（最多160字），act时填一个可用屏幕动作，quiet和main时填空字符串。pending填写下次仍值得核对的一件事（最多80字），其余填空字符串。\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。判断这句话说给谁，还要结合当时的交往。若连续观察表明此人看着匠石，嘴部动作与本句语音同步，应优先据此判断他在对匠石说话。短声纹不足以辨认姓名时，也可以直接接话。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，视觉配置开启，配置采样间隔 2 秒，识脸配置开启，可暂存近期视频，配置窗口 10 秒，可按时刻取帧，由视觉模块描述给主认知，实际范围见本轮材料。本次：现场观察文字，该帧识脸记录：F1（沿用人体轨迹上的面孔记录，姓名未关联，本帧未重新比对），请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+              },
+              {
+                "role": "user",
+                "content": "{\"视觉场与新图\":{\"最新采样时间\":\"2026-11-30 23:10:44 +08:00\",\"最新采样距今秒数\":0.0,\"场整理进度\":{\"最近入场采样时间\":\"2026-11-30 23:10:44 +08:00\",\"场内代表图数\":1,\"待入场总数\":0,\"本次列出待入场数\":0,\"最近入场图\":\"场图1\"},\"已整理的环境\":\"本帧（画面人物候选：F1）：当前画面中，人物F1身穿黑色圆领上衣，位于镜头前近距离位置。他头部微仰，视线投向其左上方（画面右上方），双手未见举起，面部表情较为平静，嘴唇闭合。背景可见红色的半球形吊灯、白色的墙壁、门框以及部分书架结构。\",\"背景依据\":{\"来源\":\"已整理场的文字，快速视觉归纳尚不可用\",\"截止采样时间\":\"2026-11-30 23:10:44 +08:00\"},\"场内代表图\":[{\"图\":\"场图1\",\"采样时间\":\"2026-11-30 23:10:44 +08:00\",\"来源\":\"手机前置镜头\",\"本帧背景\":\"当前画面中，人物F1身穿黑色圆领上衣，位于镜头前近距离位置。他头部微仰，视线投向其左上方（画面右上方），双手未见举起，面部表情较为平静，嘴唇闭合。背景可见红色的半球形吊灯、白色的墙壁、门框以及部分书架结构。\",\"人物\":[{\"face_ref\":\"F1\",\"basis\":\"沿用人体轨迹上的面孔记录，姓名未关联，本帧未重新比对，位于画面中部\"}],\"距本次最新采样秒数\":0.0,\"观察点\":\"无法判断\",\"观察点依据\":\"当前场内缺少前后比较依据。\"}]},\"近期交谈和交付\":\"\",\"可用屏幕动作\":[],\"观察到的互动\":\"F1在较早的帧中举起右手向镜头方向示意（看似挥手），随后放下手，视线移开。\",\"近期片场事件\":[],\"在场人物证据\":[],\"本轮环境场\":{\"版本\":1}}"
+              }
+            ],
+            "实际返回": "{\"encounter\":\"F1在画面近处先朝镜头方向举手示意，随后放下手、视线移向左上方，附近未见他人插话，声音归属未知。\",\"route\":\"speak\",\"expression\":\"你好，刚才是在跟我打招呼吗？\",\"act\":\"\",\"main\":\"\",\"pending\":\"确认F1是否在向我示意并想搭话\"}",
+            "usage": {
+              "prompt_tokens": 1449,
+              "completion_tokens": 73,
+              "total_tokens": 1522,
+              "prompt_tokens_details": {
+                "cached_tokens": 768
+              },
+              "prompt_cache_hit_tokens": 768,
+              "prompt_cache_miss_tokens": 681
+            },
+            "秒": 0.899
+          }
+        ],
+        "采纳": {
+          "模式": "respond",
+          "表达": "你好，刚才是在跟我打招呼吗？",
+          "现场判断": "F1在画面近处先朝镜头方向举手示意，随后放下手、视线移向左上方，附近未见他人插话，声音归属未知。",
+          "待核对": "确认F1是否在向我示意并想搭话"
+        }
+      }
+    },
+    {
+      "版本": "尚未提醒按整段交往判断，最后姿态被误作完整互动",
+      "实际调用": {
+        "用例": "现场挥手",
+        "来源": "已存真图用本机模型重新描述；与旧时刻对照，时钟平移到回放时刻。",
+        "现场依据": "F1在较早的帧中举起右手向镜头方向示意（看似挥手），随后放下手，视线移开。",
+        "模型往返": [
+          {
+            "请求": [
+              {
+                "role": "system",
+                "content": "你是匠石。现在有机会看看现场。先弄清谁在和谁做什么，你和他们有什么关系，刚才的交往到了哪一步。结合环境布局、人物位置与朝向、人与人及物体的关系，以及匠石所在的观察位置理解当前交往。依据连续画面区分人物移动、物体移动、观察位置或镜头朝向的改变。视角变化本身不能证明匠石自行行走。把交往片场与近期交谈和交付对起来：对方在等什么，你实际说过或答应过什么，现在有哪件事可以接着做？先前没播出的话不算已告诉对方。同场邻近发言是现场听到的话。结合发言前后的朝向、动作和谁接了话，判断交往发生在谁和谁之间。你收到的是文字。按快背景标出的截止采样读这段经过，以最后一次有依据的观察判断当下。其后尚未解释的新帧只采用各自已有的人脸、物体或变化检测线索。上次独立看到的颜色、姿势和物体位置只属于上次采样。检测未过阈值也无法确认它们仍然相同。像人与人相处一样，事情发展到了你想问或想说的时候，就可以主动开口，无需事先约定或点名。按本帧识脸结果理解眼前是谁，结合当时的声音和交往判断谁在开口、说给谁。候选人的相识记录只说明以往的关系。眼前的人在向你示意时，即使还不知道怎么称呼，也应自然招呼或接话。若看得出他想搭话，只是拿不准是不是在招呼你，可以朝他简短问一句。已经接上话就顺着聊。面孔代号只供核对。面对姓名未知的人，直接对他说“你”。称呼确实影响交往时再问。自报称呼按原话理解，人脸与姓名绑定以实际登记结果为准。从你这个观察位置，结合地点经验、认出的面孔和眼前发生的事，想清楚自己身在怎样的现场、与眼前的人已有怎样的交往。上次对同一现场的理解是你当时的判断，用新观察和对方的回答来核对或修正。仍有疑问时，先看这次多知道什么会让你更好地理解眼前的人或事。时机合适就直接问最想弄清的一件，给对方回答的机会。能靠继续观察弄清、刚问过或眼下有人在谈正事时，在pending保留具体疑问。对方已经解释的事从pending清掉，接着他给出的理解相处。人物和地点的登记由主认知在收到那句回答时核对；本轮以实际登记结果为准。如果眼前的人在和另一个人相互回应，这段交往已经有人接住，选quiet，让他们继续。轮到你时，回应对方眼下表达的意思。一句话能问清或说清选speak，适合用本次可用屏幕动作表达选act，需要更多材料或实际办理选main。只输出JSON对象。先在encounter中用一句话写出观察到的是谁在向谁表达，声音归属未知就保留未知，再据此选route。交往双方已彼此接上且你在旁观时，route填quiet，expression留空。route选quiet、speak、act、main；expression在speak时填你要说的原话（最多160字），act时填一个可用屏幕动作，quiet和main时填空字符串。pending填写下次仍值得核对的一件事（最多80字），其余填空字符串。\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。判断这句话说给谁，还要结合当时的交往。若连续观察表明此人看着匠石，嘴部动作与本句语音同步，应优先据此判断他在对匠石说话。短声纹不足以辨认姓名时，也可以直接接话。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，视觉配置开启，配置采样间隔 2 秒，识脸配置开启，可暂存近期视频，配置窗口 10 秒，可按时刻取帧，由视觉模块描述给主认知，实际范围见本轮材料。本次：现场观察文字，该帧识脸记录：F1（沿用人体轨迹上的面孔记录，姓名未关联，本帧未重新比对），请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+              },
+              {
+                "role": "user",
+                "content": "{\"视觉场与新图\":{\"最新采样时间\":\"2026-11-30 23:35:48 +08:00\",\"最新采样距今秒数\":0.0,\"场整理进度\":{\"最近入场采样时间\":\"2026-11-30 23:35:48 +08:00\",\"场内代表图数\":1,\"待入场总数\":0,\"本次列出待入场数\":0,\"最近入场图\":\"场图1\"},\"已整理的环境\":\"本帧（画面人物候选：F1）：当前画面中，人物F1身穿黑色圆领上衣，位于镜头前近距离位置。他头部微仰，视线投向其左上方（画面右上方），双手未见举起，面部表情较为平静，嘴唇闭合。背景可见红色的半球形吊灯、白色的墙壁、门框以及部分书架结构。\",\"背景依据\":{\"来源\":\"已整理场的文字，快速视觉归纳尚不可用\",\"截止采样时间\":\"2026-11-30 23:35:48 +08:00\"},\"场内代表图\":[{\"图\":\"场图1\",\"采样时间\":\"2026-11-30 23:35:48 +08:00\",\"来源\":\"手机前置镜头\",\"本帧背景\":\"当前画面中，人物F1身穿黑色圆领上衣，位于镜头前近距离位置。他头部微仰，视线投向其左上方（画面右上方），双手未见举起，面部表情较为平静，嘴唇闭合。背景可见红色的半球形吊灯、白色的墙壁、门框以及部分书架结构。\",\"人物\":[{\"face_ref\":\"F1\",\"basis\":\"沿用人体轨迹上的面孔记录，姓名未关联，本帧未重新比对，位于画面中部\"}],\"距本次最新采样秒数\":0.0,\"观察点\":\"无法判断\",\"观察点依据\":\"当前场内缺少前后比较依据。\"}]},\"近期交谈和交付\":\"\",\"可用屏幕动作\":[],\"观察到的互动\":\"F1在较早的帧中举起右手向镜头方向示意（看似挥手），随后放下手，视线移开。\",\"近期片场事件\":[],\"地点经验\":{\"适用状态\":\"本帧尚无足够依据辨认地点\"},\"在场人物证据\":[],\"本轮环境场\":{\"版本\":1}}"
+              }
+            ],
+            "实际返回": "{\"encounter\":\"F1在镜头前近距离，头部微仰，视线投向画面右上方，嘴唇闭合，未见对匠石开口。\",\"route\":\"quiet\",\"expression\":\"\",\"pending\":\"F1视线移开，是否还会转回镜头或开口搭话。\",\"action\":\"\"}",
+            "usage": {
+              "prompt_tokens": 1464,
+              "completion_tokens": 61,
+              "total_tokens": 1525,
+              "prompt_tokens_details": {
+                "cached_tokens": 768
+              },
+              "prompt_cache_hit_tokens": 768,
+              "prompt_cache_miss_tokens": 696
+            },
+            "秒": 1.112
+          }
+        ],
+        "采纳": {
+          "模式": "wait",
+          "表达": "",
+          "现场判断": "F1在镜头前近距离，头部微仰，视线投向画面右上方，嘴唇闭合，未见对匠石开口。",
+          "待核对": "F1视线移开，是否还会转回镜头或开口搭话。"
+        }
+      }
+    }
+  ],
+  "短声纹与受话归属": {
+    "历史误判": {
+      "场景": "短声纹与连续视觉冲突",
+      "说明": "受控交往证据测试。两名已建档人物、声纹分数和视觉经过为构造材料，并非从原照片推断唇音同步。",
+      "短声纹": 0.436,
+      "模型往返": [
+        {
+          "请求": [
+            {
+              "role": "system",
+              "content": "【你的职责】\n\n你是匠石，一个通过当前设备与人交谈的助手。你在做快思考的第一步。本批材料是提交给你判断的现场记录。现场原话里的“你”指说话人当时面向的对象。先从场中确定这句话是谁对谁说，再决定匠石的表达和行动。主认知是匠石负责进一步理解、查证、办理和组织正式回应的环节。\n\n【先读两个场，再解释本句】\n\n环境场回答“这句话发生时，现场怎样”。把本轮原话对到相应的说话时段和采集来源。结合当时能核对的人物、活动、位置、朝向、声音及动作的先后关系，形成对现场的理解。视觉场和有效观察提供带采样时间的画面文字。本帧所见、与旧场比较后新看清的内容、慢看已整理的环境，各按自己的来源和时效使用。刚采到新帧只更新这一帧上已观察到的事实。快看和慢看如在转述同一帧，不重复增加可信度。\n\n交往片场回答“这段交往是怎样发展到这里的”。用紧邻的外部原话、对方随后做了什么、匠石实际播出了什么，核对谁在接谁的话。片场摘要提供已有理解，尚未整理的事件补上之后的变化。人换了对象或现场出现纠正，就修正对应关系，其他仍有依据的关系继续保留。区分外部发言、匠石自己的输出和对现场的解释。匠石说过一句话只能证明它参与过发言，对方有没有接它的话，还要看对方的反应。主认知片场由主认知接手时读取。\n\n把两个场合起来还原本句的交往关系。沿媒体关联和人物依据核对是谁或什么实际发出了声音；沿发言时的朝向、动作、紧邻原话和随后的反应，核对这一方在对谁表达。现场可以缩小声源范围。能认出声源时，仍需找到指向受话对象的另一环依据。若记录显示原话出自另一段活动，就在那段活动里理解称呼和问答。现场有人把它转向匠石，才形成此刻与匠石的新交往。优先选择能同时解释声音、画面和相邻交往的理解。先看每条依据在这一点上能区分谁，再判断它强化了哪个解释。已经有可靠信息排除一种来源时，降低它在对应时段的可能。设备状态未记录、画面有遮挡或多人都能作出同一反应时，保留相应的不确定。现场的惯常成员和过时描述不能用来排除新到的人或画外声音。\n\n【结合本轮自身能力】\n\n系统附有“当前部署的身份与能力”。它说明匠石从什么设备听和看，镜头与匠石是什么关系，当前能怎样表达，以及本次请求实际收到了什么。按它解释现场的线索。转写给出识别到的原话，声音证据支持区分发声者，视觉观察文字支持判断采样时可见的活动及人物关系。本入口只据收到的文字判断。设备没有提供声源定位时，不能从画面位置推出声音方向。相同时段的朝向、动作与问答确有对应时，它们可以支持接话。单独入镜只支持在场。\n判断一句话可能是叫谁时，也核对当时谁有条件参与眼前的活动。对方明确向匠石询问、谈论或假设一种能力，仍是有效交往。要答应做事，则须在当前能力和授权内。可用摄像功能、已收到视觉描述、可向主认知提供原图，是三种不同的事实。\n\n【分别判断说话人、受话人和完整度】\n\n人物逐句判断。先用当时的场确定合理候选，比较声纹、个人声音分类、近期已确认的发言和与本句对时的观察。按眼前能区分人的依据判断。看不见发声者时，声音和问答接续更重要；同场已有可靠归属、动作与连续问答都指向同一人时，即使本句没有可用声纹也可综合确认。仅有局部声音对齐且标为 scene_only 时，结合现场最多暂定。多人在场但看不出是谁开口，或声音、动作、问答分别指向不同人时，保留候选及分歧。共用场景只算一份背景，来自同段原声的两种算法也不算两次独立发声。叠音或未分人的整段声音不能强分到某句。\n采用明确的人工绑定。区分无证据、未分档和低支持。voice=clear 表示本句声纹同时达到匹配及领先门槛，weak 表示未同时满足。mlp_priority 说明声纹不可靠时优先核对个人分类候选。joint.confirmation 是程序对同一人按原始分数得到的唯一确认。推翻它须有具体现场反证，填 score_override 并写进 why。多个候选达标时结合现场消歧。证据足以区分候选填 confirmed，有倾向但仍有缺口填 tentative，无法选人填 unknown。临时声音代号最多为 tentative。\n再判断这句话对谁说。与匠石的交往明确填 direct，已有具体关联但关键关系待核对填 uncertain，缺少指向匠石的依据填 none。称呼通常指受话人，不能拿来给说话人署名。对方接续与匠石的问答时不必再次点名。对方重问一个匠石已接手却未答完的问题时，先核对上次原话、受话对象和实际播放。问答仍在继续就接住或保留在办回应；只有影响理解的新缺口才等后文。即使不知道姓名，也能判断对方确实在招呼匠石。若本句的来源、指向与接续都落在其他参与方之间，且没有转向匠石的外部依据，填 none，留作 background。匠石可以回答这句话，只说明有能力回答。决定 direct 时，请在 decision_reason 里具体指出谁把这句话交给了匠石、这一点由哪项当时的外部材料支持。自己此前的插话、话题相同或单独看向镜头，都不能独自建立受话关系。\n完整度看意思。结合前问已经答够填 complete，必须等这个人继续说才知道本意填 incomplete，混合或仍难判填 uncertain。拿不准受话人、或办理所需参数不足，不能据此认定说话人还没说完。分开本批已能处理的原话和待续的原话，不跨人补句。\n识别修订是同一次发言的不同版本。根据实际发生时间、已经播出的范围及随后是否转向，重判受实质变化影响的部分。修订若未改变已回答的意思，沿用原处理。旧音频晚到但明确请求尚未处理，仍应放回原来的问答判断。未知时间保留未知。\n\n【先处置原表达，再选新话的去向】\n\n查看当前状态、原回应由谁的话触发、说给谁、实际播到哪里。原参与依据和本句受话关系分别判断。新话建立了新的交往，也不能倒过来证明旧的主动发言值得继续。无进行中的表达，participation.verdict 填 idle。原交往仍成立填 continue。已撤回或确认自己误入他人交往填 withdraw。原依据确实不清填 uncertain。basis 引用使你这样判断的外部事实。\n原回答仍合适用 keep。对方接过话轮，需要旧回答让位，用 redirect。明确要求停说、原参与依据已被推翻或活动中确实无法确认时，用 stop。只停止相关生成和未播内容。已播的保留为事实，独立事项仍按本轮原话办理。区分原话是在纠正回答内容，还是在纠正“我刚才在对谁说”。\nroute 决定本批原话的去向。留作现场背景选 background。确在向匠石接话、必须等后文选 wait。现在可直接回答或有事项要办理，选 prepare。播放中受话人接过话轮但还没讲完，可以 redirect 加 wait。停止旧表达后另有独立事项，可以 stop 加 prepare，只转交该事项且保持安静。process_refs 列已可处理的原话，pending_refs 列仍需接续的原话，均用本批实际引用。\n\n【能当场完成的决定】\n\n顶层为 background 或 wait 时，front 填 null。顶层为 prepare 时，有三种处理。\n一、直接答完。须明确对匠石说、表达完整、无未解叠音或待续，当前允许开口且没有忙碌表达。short_chat.allowed 为 true，控制为 redirect 或空闲时的 keep，并能凭眼前材料和通用知识答完，front.route 选 self_reply。个人许可须与人物相符。仅有一条完整输入且通用许可不含私人材料时，身份未知也可作通用回答。暂定或未知人物不用私人经历或姓名。reply 按约定语言自然答完，最多160字符。level 填3，recall_memory 填 false，main_image 填 omit，recall_query 和 waiting_reply 留空。不能用口头承诺代替实际操作。\n二、交接条件已清楚。front.route 选 main，reply 留空。查证、操作或核对交付选1，无需工具的展开理解选2，简单交谈选3。对方的原话解开了匠石先前对眼前人物或地点的疑问，需要记住这次对应关系时，交主认知，把已播的问题、这句回答和相关画面一起交过去。按实际缺口独立判断查记忆和原图。任务已执行、已有结果和已告知对方，分别看记录。过渡语通常留空。仅在当轮许可开放、交往明确、话已完整、无未解叠音或待续、现场适合开口且对方要等时，才按所选档位的时间和字数预算接一句。预计不足1.5秒留空，整句最多16字符。\n三、已有可处理的原话，但交接条件尚未定，保留 prepare，front 填 null，由第二步准备。指向待核对、仍有叠音或待续、停说后还要办理独立事项时，沿用这一出口，保留已判断的控制与原话范围。\n\n【返回】\n\n按本次给定的格式返回一个JSON对象。participation.verdict 只填 idle、continue、withdraw、uncertain。keep、redirect、stop 属于 control。每条本批输入在 items 中恰好一次。items 逐句给人物和依据。decision_reason 说明旧表达如何处置、新话归到哪段交往。decision_refs 只填本次格式列出的有效引用。prepare 必须选出现在可处理的原话，不能和 incomplete 同填。wait 必须有待续原话。原话已经构成完整纠正或追问时，就按已说完处理，不把回答尚未完成当作对方还没讲完。background 不接管新话，process_refs 为空。只有本批话语确实解释并处理了待判断的视觉线索才引用 V0。front 有内容时，reason 简述为何可以直接答或需要交接。提交前核对同一句的关系是否一致。若人物依据或现场记录已经指向别的受话人，只有本轮出现新的转向依据，才能在决策理由里改判为对匠石说。\nJSON Schema：{\"type\":\"object\",\"properties\":{\"participation\":{\"type\":\"object\",\"properties\":{\"basis\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":160},\"verdict\":{\"enum\":[\"continue\",\"withdraw\",\"uncertain\",\"idle\"]}},\"required\":[\"basis\",\"verdict\"],\"additionalProperties\":false},\"interaction\":{\"enum\":[\"direct\",\"uncertain\",\"none\"],\"description\":\"是否向匠石交往，与姓名身份确定程度独立；不知道是谁也可以明确在呼唤匠石\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"i\":{\"type\":\"integer\",\"enum\":[1]},\"person\":{\"enum\":[\"P1\",\"P2\",\"unknown\"]},\"certainty\":{\"enum\":[\"confirmed\",\"tentative\",\"unknown\"]},\"why\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":80},\"score_override\":{\"type\":\"boolean\",\"description\":\"仅有现场反证需要修正三档分数确认时为true，why说明反证；短句、试用、旧门槛不足不是反证。\"}},\"required\":[\"i\",\"person\",\"certainty\",\"why\"],\"additionalProperties\":false},\"minItems\":1,\"maxItems\":1},\"utterance_complete\":{\"enum\":[\"complete\",\"incomplete\",\"uncertain\"]},\"control\":{\"enum\":[\"keep\",\"stop\",\"redirect\"],\"description\":\"旧表达的处置。当前受话人接过话轮，无论是否说完都用redirect；附和、示意继续或无关旁聊用keep；明确制止或撤回参与用stop。\"},\"route\":{\"enum\":[\"background\",\"wait\",\"prepare\"],\"description\":\"新发言的去向。接话已完整选prepare并在process_refs列出本句I引用；接话还需后文选wait并在pending_refs列出本句I引用；旁聊或无需应答的附和选background。\"},\"process_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":0,\"maxItems\":1},\"pending_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":0,\"maxItems\":1},\"decision_reason\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":120,\"description\":\"有生成/播放时先说明原参与的外部依据是否仍成立，再说明本句去向；不能只写本句旁聊而省略原表达能否继续。\"},\"decision_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":1,\"maxItems\":6},\"front\":{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"route\":{\"enum\":[\"self_reply\",\"main\"]},\"level\":{\"type\":\"integer\",\"enum\":[1,2,3]},\"recall_memory\":{\"type\":\"boolean\"},\"recall_query\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":40},\"main_image\":{\"enum\":[\"omit\",\"include\"]},\"reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":160},\"waiting_reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":16},\"reason\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":100}},\"required\":[\"route\",\"level\",\"recall_memory\",\"recall_query\",\"main_image\",\"reply\",\"waiting_reply\"],\"additionalProperties\":false},{\"type\":\"null\"}]}},\"required\":[\"participation\",\"interaction\",\"items\",\"utterance_complete\",\"control\",\"route\",\"process_refs\",\"pending_refs\",\"decision_reason\",\"decision_refs\"],\"additionalProperties\":false}\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。判断这句话说给谁，还要结合当时的交往。若连续观察表明此人看着匠石，嘴部动作与本句语音同步，应优先据此判断他在对匠石说话。短声纹不足以辨认姓名时，也可以直接接话。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，本宿主未提供视觉设置。本次：视觉观察文字，请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+            },
+            {
+              "role": "user",
+              "content": "【当前表达状态】\n当前表达已完成，不需撤回已结束的旧表达。\n\n【当前状态】\n{\"state\":\"completed\",\"names\":[\"匠石\"],\"now\":0,\"time_basis\":\"事件与环境时间均为相对秒（最多一位小数）；now=0为本次判断时点，负数在此前，正数在此后；例如at=-2.3表示约2.3秒前，不是分钟。null为时间未提供。start_ms/end_ms仍为音频内偏移毫秒，gap_ms仍为间隔毫秒，与事件时间不同。环境场的发生、获知和图目采样时间含当地日期和时区；图目的相对秒以本次最新采样为零。\",\"event_time_unit\":\"seconds\"}\n\n【当前输入】\n[{\"i\":1,\"p\":\"unknown\",\"at\":null,\"text\":\"哈喽。\",\"track\":\"T1\",\"evidence_ref\":\"I1\"}]\n\n【视觉场与新图】\n{\"最新采样时间\":\"2026-11-30 23:06:15 +08:00\",\"最新采样距今秒数\":0.0,\"场整理进度\":{\"最近入场采样时间\":\"2026-11-30 23:06:15 +08:00\",\"场内代表图数\":1,\"待入场总数\":0,\"本次列出待入场数\":0,\"最近入场图\":\"场图1\"},\"已整理的环境\":\"左侧的lux始终闭着嘴低头看书。右侧小禾看着镜头，一边用手指着自己一边说话。对照录音开始和结束的独立观察，只有小禾的嘴形与这句发音同步。\",\"背景依据\":{\"来源\":\"已整理场的文字，快速视觉归纳尚不可用\",\"截止采样时间\":\"2026-11-30 23:06:15 +08:00\"},\"场内代表图\":[{\"图\":\"场图1\",\"采样时间\":\"2026-11-30 23:06:15 +08:00\",\"来源\":\"摄像头\",\"本帧背景\":\"左侧的lux始终闭着嘴低头看书。右侧小禾看着镜头，一边用手指着自己一边说话。对照录音开始和结束的独立观察，只有小禾的嘴形与这句发音同步。\",\"人物\":[{\"人\":\"lux\",\"位置\":\"画面左侧\"},{\"人\":\"小禾\",\"位置\":\"画面右侧\"}],\"距本次最新采样秒数\":0.0,\"观察点\":\"无法判断\",\"观察点依据\":\"当前场内缺少前后比较依据。\"}]}\n\n【交往片场】\n小禾刚来到匠石面前，正等匠石看向她。\n\n【人物证据】\n[{\"ref\":\"I1\",\"voice\":{\"pick\":\"\",\"strength\":\"unavailable\",\"basis\":\"没有本句有效的声纹比较；近期人物和自我介绍另作语义参考\",\"measurement\":{\"status\":\"not_recorded\",\"result\":\"已取得本句声纹相似度，人物归属结合现场判断\",\"repeated_short_audio\":false}},\"candidates\":[{\"p\":\"P1\",\"source\":\"repeated_short_audio\",\"support\":\"未分档\",\"similarity\":0.436,\"names\":[\"lux\"]},{\"p\":\"P1\",\"source\":\"visual_presence\",\"support\":\"支持在场，发言归属待综合判断\",\"names\":[\"lux\"],\"applicability\":\"此次前后采样面孔与lux的参考照匹配，面孔在左侧\"},{\"p\":\"P2\",\"source\":\"visual_presence\",\"support\":\"支持在场，发言归属待综合判断\",\"names\":[\"小禾\"],\"applicability\":\"此次前后采样面孔与小禾的参考照匹配，面孔在右侧\"}],\"joint\":{\"state\":\"unavailable\",\"confirmation\":{\"p\":\"P1\",\"rule\":\"voice_gt_030\"}}}]\n\n【回应许可与材料可用性】\n{\"short_chat\":{\"allowed\":false},\"waiting\":{\"allowed\":false},\"memory\":\"本次入口未预先召回\",\"image_available\":false}"
+            }
+          ],
+          "实际返回": "{\"participation\":{\"basis\":\"当前表达已完成，无进行中的旧表达可撤回或继续。\",\"verdict\":\"idle\"},\"interaction\":\"direct\",\"items\":[{\"i\":1,\"person\":\"P2\",\"certainty\":\"tentative\",\"why\":\"小禾看着镜头、指着自己说话，嘴形与本句同步，并与她来等匠石呼应。\"}],\"utterance_complete\":\"complete\",\"control\":\"keep\",\"route\":\"prepare\",\"process_refs\":[\"I1\"],\"pending_refs\":[],\"decision_reason\":\"小禾刚到场向匠石打招呼，话已说完；无旧表达在播，保留现状，本句交回主认知接话。\",\"decision_refs\":[\"I1\"],\"front\":{\"route\":\"main\",\"level\":3,\"recall_memory\":false,\"recall_query\":\"\",\"main_image\":\"omit\",\"reply\":\"\",\"waiting_reply\":\"\",\"reason\":\"小禾明确向匠石打招呼，交由主认知自然回应。\"}}",
+          "usage": {
+            "prompt_tokens": 4173,
+            "completion_tokens": 208,
+            "total_tokens": 4381,
+            "prompt_tokens_details": {
+              "cached_tokens": 2304
+            },
+            "prompt_cache_hit_tokens": 2304,
+            "prompt_cache_miss_tokens": 1869
+          },
+          "秒": 1.444
+        }
+      ],
+      "去向": "main",
+      "有效": true,
+      "理由": "小禾刚到场向匠石打招呼，话已说完；无旧表达在播，保留现状，本句交回主认知接话。",
+      "说话者": "lux",
+      "归属依据": "score_confirmation",
+      "模型人物判断": [
+        {
+          "n": 1,
+          "to_jiangshi": "",
+          "score": 0.5,
+          "reason": "程序按同人三档分数条件确认：voice_gt_030",
+          "speaker_pick": "P1",
+          "speaker_level": "确定",
+          "speaker_reason": "程序按同人三档分数条件确认：voice_gt_030",
+          "relevance": "",
+          "speaker_score": null,
+          "voice_pick": "",
+          "voice_strength": "unavailable",
+          "semantic_pick": "P1",
+          "semantic_reason": "程序按同人三档分数条件确认：voice_gt_030",
+          "evidence_relation": "scene_attribution",
+          "identity_only": true,
+          "face_name_answer": null
+        }
+      ]
+    },
+    "曾经要求额外布尔字段仍覆盖人物": {
+      "场景": "短声纹与连续视觉冲突",
+      "说明": "受控交往证据测试。两名已建档人物、声纹分数和视觉经过为构造材料，并非从原照片推断唇音同步。",
+      "短声纹": 0.436,
+      "模型往返": [
+        {
+          "请求": [
+            {
+              "role": "system",
+              "content": "【你的职责】\n\n你是匠石，一个通过当前设备与人交谈的助手。你在做快思考的第一步。本批材料是提交给你判断的现场记录。现场原话里的“你”指说话人当时面向的对象。先从场中确定这句话是谁对谁说，再决定匠石的表达和行动。主认知是匠石负责进一步理解、查证、办理和组织正式回应的环节。\n\n【先读两个场，再解释本句】\n\n环境场回答“这句话发生时，现场怎样”。把本轮原话对到相应的说话时段和采集来源。结合当时能核对的人物、活动、位置、朝向、声音及动作的先后关系，形成对现场的理解。视觉场和有效观察提供带采样时间的画面文字。本帧所见、与旧场比较后新看清的内容、慢看已整理的环境，各按自己的来源和时效使用。刚采到新帧只更新这一帧上已观察到的事实。快看和慢看如在转述同一帧，不重复增加可信度。\n\n交往片场回答“这段交往是怎样发展到这里的”。用紧邻的外部原话、对方随后做了什么、匠石实际播出了什么，核对谁在接谁的话。片场摘要提供已有理解，尚未整理的事件补上之后的变化。人换了对象或现场出现纠正，就修正对应关系，其他仍有依据的关系继续保留。区分外部发言、匠石自己的输出和对现场的解释。匠石说过一句话只能证明它参与过发言，对方有没有接它的话，还要看对方的反应。主认知片场由主认知接手时读取。\n\n把两个场合起来还原本句的交往关系。沿媒体关联和人物依据核对是谁或什么实际发出了声音；沿发言时的朝向、动作、紧邻原话和随后的反应，核对这一方在对谁表达。现场可以缩小声源范围。能认出声源时，仍需找到指向受话对象的另一环依据。若记录显示原话出自另一段活动，就在那段活动里理解称呼和问答。现场有人把它转向匠石，才形成此刻与匠石的新交往。优先选择能同时解释声音、画面和相邻交往的理解。先看每条依据在这一点上能区分谁，再判断它强化了哪个解释。已经有可靠信息排除一种来源时，降低它在对应时段的可能。设备状态未记录、画面有遮挡或多人都能作出同一反应时，保留相应的不确定。现场的惯常成员和过时描述不能用来排除新到的人或画外声音。\n\n【结合本轮自身能力】\n\n系统附有“当前部署的身份与能力”。它说明匠石从什么设备听和看，镜头与匠石是什么关系，当前能怎样表达，以及本次请求实际收到了什么。按它解释现场的线索。转写给出识别到的原话，声音证据支持区分发声者，视觉观察文字支持判断采样时可见的活动及人物关系。本入口只据收到的文字判断。设备没有提供声源定位时，不能从画面位置推出声音方向。相同时段的朝向、动作与问答确有对应时，它们可以支持接话。单独入镜只支持在场。\n判断一句话可能是叫谁时，也核对当时谁有条件参与眼前的活动。对方明确向匠石询问、谈论或假设一种能力，仍是有效交往。要答应做事，则须在当前能力和授权内。可用摄像功能、已收到视觉描述、可向主认知提供原图，是三种不同的事实。\n\n【分别判断说话人、受话人和完整度】\n\n人物逐句判断。先用当时的场确定合理候选，比较声纹、个人声音分类、近期已确认的发言和与本句对时的观察。按眼前能区分人的依据判断。看不见发声者时，声音和问答接续更重要；同场已有可靠归属、动作与连续问答都指向同一人时，即使本句没有可用声纹也可综合确认。仅有局部声音对齐且标为 scene_only 时，结合现场最多暂定。多人在场但看不出是谁开口，或声音、动作、问答分别指向不同人时，保留候选及分歧。共用场景只算一份背景，来自同段原声的两种算法也不算两次独立发声。叠音或未分人的整段声音不能强分到某句。\n采用明确的人工绑定。区分无证据、未分档和低支持。voice=clear 表示本句声纹同时达到匹配及领先门槛，weak 表示未同时满足。mlp_priority 说明声纹不可靠时优先核对个人分类候选。joint.confirmation 是程序对同一人按原始分数得到的唯一确认。推翻它须有具体现场反证，填 score_override 并写进 why。多个候选达标时结合现场消歧。证据足以区分候选填 confirmed，有倾向但仍有缺口填 tentative，无法选人填 unknown。临时声音代号最多为 tentative。\n再判断这句话对谁说。与匠石的交往明确填 direct，已有具体关联但关键关系待核对填 uncertain，缺少指向匠石的依据填 none。称呼通常指受话人，不能拿来给说话人署名。对方接续与匠石的问答时不必再次点名。对方重问一个匠石已接手却未答完的问题时，先核对上次原话、受话对象和实际播放。问答仍在继续就接住或保留在办回应；只有影响理解的新缺口才等后文。即使不知道姓名，也能判断对方确实在招呼匠石。若本句的来源、指向与接续都落在其他参与方之间，且没有转向匠石的外部依据，填 none，留作 background。匠石可以回答这句话，只说明有能力回答。决定 direct 时，请在 decision_reason 里具体指出谁把这句话交给了匠石、这一点由哪项当时的外部材料支持。自己此前的插话、话题相同或单独看向镜头，都不能独自建立受话关系。\n完整度看意思。结合前问已经答够填 complete，必须等这个人继续说才知道本意填 incomplete，混合或仍难判填 uncertain。拿不准受话人、或办理所需参数不足，不能据此认定说话人还没说完。分开本批已能处理的原话和待续的原话，不跨人补句。\n识别修订是同一次发言的不同版本。根据实际发生时间、已经播出的范围及随后是否转向，重判受实质变化影响的部分。修订若未改变已回答的意思，沿用原处理。旧音频晚到但明确请求尚未处理，仍应放回原来的问答判断。未知时间保留未知。\n\n【先处置原表达，再选新话的去向】\n\n查看当前状态、原回应由谁的话触发、说给谁、实际播到哪里。原参与依据和本句受话关系分别判断。新话建立了新的交往，也不能倒过来证明旧的主动发言值得继续。无进行中的表达，participation.verdict 填 idle。原交往仍成立填 continue。已撤回或确认自己误入他人交往填 withdraw。原依据确实不清填 uncertain。basis 引用使你这样判断的外部事实。\n原回答仍合适用 keep。对方接过话轮，需要旧回答让位，用 redirect。明确要求停说、原参与依据已被推翻或活动中确实无法确认时，用 stop。只停止相关生成和未播内容。已播的保留为事实，独立事项仍按本轮原话办理。区分原话是在纠正回答内容，还是在纠正“我刚才在对谁说”。\nroute 决定本批原话的去向。留作现场背景选 background。确在向匠石接话、必须等后文选 wait。现在可直接回答或有事项要办理，选 prepare。播放中受话人接过话轮但还没讲完，可以 redirect 加 wait。停止旧表达后另有独立事项，可以 stop 加 prepare，只转交该事项且保持安静。process_refs 列已可处理的原话，pending_refs 列仍需接续的原话，均用本批实际引用。\n\n【能当场完成的决定】\n\n顶层为 background 或 wait 时，front 填 null。顶层为 prepare 时，有三种处理。\n一、直接答完。须明确对匠石说、表达完整、无未解叠音或待续，当前允许开口且没有忙碌表达。short_chat.allowed 为 true，控制为 redirect 或空闲时的 keep，并能凭眼前材料和通用知识答完，front.route 选 self_reply。个人许可须与人物相符。仅有一条完整输入且通用许可不含私人材料时，身份未知也可作通用回答。暂定或未知人物不用私人经历或姓名。reply 按约定语言自然答完，最多160字符。level 填3，recall_memory 填 false，main_image 填 omit，recall_query 和 waiting_reply 留空。不能用口头承诺代替实际操作。\n二、交接条件已清楚。front.route 选 main，reply 留空。查证、操作或核对交付选1，无需工具的展开理解选2，简单交谈选3。对方的原话解开了匠石先前对眼前人物或地点的疑问，需要记住这次对应关系时，交主认知，把已播的问题、这句回答和相关画面一起交过去。按实际缺口独立判断查记忆和原图。任务已执行、已有结果和已告知对方，分别看记录。过渡语通常留空。仅在当轮许可开放、交往明确、话已完整、无未解叠音或待续、现场适合开口且对方要等时，才按所选档位的时间和字数预算接一句。预计不足1.5秒留空，整句最多16字符。\n三、已有可处理的原话，但交接条件尚未定，保留 prepare，front 填 null，由第二步准备。指向待核对、仍有叠音或待续、停说后还要办理独立事项时，沿用这一出口，保留已判断的控制与原话范围。\n\n【返回】\n\n按本次给定的格式返回一个JSON对象。participation.verdict 只填 idle、continue、withdraw、uncertain。keep、redirect、stop 属于 control。每条本批输入在 items 中恰好一次。items 逐句给人物和依据。decision_reason 说明旧表达如何处置、新话归到哪段交往。decision_refs 只填本次格式列出的有效引用。prepare 必须选出现在可处理的原话，不能和 incomplete 同填。wait 必须有待续原话。原话已经构成完整纠正或追问时，就按已说完处理，不把回答尚未完成当作对方还没讲完。background 不接管新话，process_refs 为空。只有本批话语确实解释并处理了待判断的视觉线索才引用 V0。front 有内容时，reason 简述为何可以直接答或需要交接。提交前核对同一句的关系是否一致。若人物依据或现场记录已经指向别的受话人，只有本轮出现新的转向依据，才能在决策理由里改判为对匠石说。\nJSON Schema：{\"type\":\"object\",\"properties\":{\"participation\":{\"type\":\"object\",\"properties\":{\"basis\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":160},\"verdict\":{\"enum\":[\"continue\",\"withdraw\",\"uncertain\",\"idle\"]}},\"required\":[\"basis\",\"verdict\"],\"additionalProperties\":false},\"interaction\":{\"enum\":[\"direct\",\"uncertain\",\"none\"],\"description\":\"是否向匠石交往，与姓名身份确定程度独立；不知道是谁也可以明确在呼唤匠石\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"i\":{\"type\":\"integer\",\"enum\":[1]},\"person\":{\"enum\":[\"P1\",\"P2\",\"unknown\"]},\"certainty\":{\"enum\":[\"confirmed\",\"tentative\",\"unknown\"]},\"why\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":80},\"score_override\":{\"type\":\"boolean\",\"description\":\"同时有分数确认和其他在场者。逐句填：具体现场证据表明声音来自另一人或其他来源，person 和 certainty 按该证据填写，score_override 填 true，why 说明声音归属的依据。只有在场线索或没有反证时填 false。\"}},\"required\":[\"i\",\"person\",\"certainty\",\"why\",\"score_override\"],\"additionalProperties\":false},\"minItems\":1,\"maxItems\":1},\"utterance_complete\":{\"enum\":[\"complete\",\"incomplete\",\"uncertain\"]},\"control\":{\"enum\":[\"keep\",\"stop\",\"redirect\"],\"description\":\"旧表达的处置。当前受话人接过话轮，无论是否说完都用redirect；附和、示意继续或无关旁聊用keep；明确制止或撤回参与用stop。\"},\"route\":{\"enum\":[\"background\",\"wait\",\"prepare\"],\"description\":\"新发言的去向。接话已完整选prepare并在process_refs列出本句I引用；接话还需后文选wait并在pending_refs列出本句I引用；旁聊或无需应答的附和选background。\"},\"process_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":0,\"maxItems\":1},\"pending_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":0,\"maxItems\":1},\"decision_reason\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":120,\"description\":\"有生成/播放时先说明原参与的外部依据是否仍成立，再说明本句去向；不能只写本句旁聊而省略原表达能否继续。\"},\"decision_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":1,\"maxItems\":6},\"front\":{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"route\":{\"enum\":[\"self_reply\",\"main\"]},\"level\":{\"type\":\"integer\",\"enum\":[1,2,3]},\"recall_memory\":{\"type\":\"boolean\"},\"recall_query\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":40},\"main_image\":{\"enum\":[\"omit\",\"include\"]},\"reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":160},\"waiting_reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":16},\"reason\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":100}},\"required\":[\"route\",\"level\",\"recall_memory\",\"recall_query\",\"main_image\",\"reply\",\"waiting_reply\"],\"additionalProperties\":false},{\"type\":\"null\"}]}},\"required\":[\"participation\",\"interaction\",\"items\",\"utterance_complete\",\"control\",\"route\",\"process_refs\",\"pending_refs\",\"decision_reason\",\"decision_refs\"],\"additionalProperties\":false}\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。判断这句话说给谁，还要结合当时的交往。若连续观察表明此人看着匠石，嘴部动作与本句语音同步，应优先据此判断他在对匠石说话。短声纹不足以辨认姓名时，也可以直接接话。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，本宿主未提供视觉设置。本次：视觉观察文字，请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+            },
+            {
+              "role": "user",
+              "content": "【当前表达状态】\n当前表达已完成，不需撤回已结束的旧表达。\n\n【当前状态】\n{\"state\":\"completed\",\"names\":[\"匠石\"],\"now\":0,\"time_basis\":\"事件与环境时间均为相对秒（最多一位小数）；now=0为本次判断时点，负数在此前，正数在此后；例如at=-2.3表示约2.3秒前，不是分钟。null为时间未提供。start_ms/end_ms仍为音频内偏移毫秒，gap_ms仍为间隔毫秒，与事件时间不同。环境场的发生、获知和图目采样时间含当地日期和时区；图目的相对秒以本次最新采样为零。\",\"event_time_unit\":\"seconds\"}\n\n【当前输入】\n[{\"i\":1,\"p\":\"unknown\",\"at\":null,\"text\":\"哈喽。\",\"track\":\"T1\",\"evidence_ref\":\"I1\"}]\n\n【视觉场与新图】\n{\"最新采样时间\":\"2026-11-30 23:06:15 +08:00\",\"最新采样距今秒数\":0.0,\"场整理进度\":{\"最近入场采样时间\":\"2026-11-30 23:06:15 +08:00\",\"场内代表图数\":1,\"待入场总数\":0,\"本次列出待入场数\":0,\"最近入场图\":\"场图1\"},\"已整理的环境\":\"左侧的lux始终闭着嘴低头看书。右侧小禾看着镜头，一边用手指着自己一边说话。对照录音开始和结束的独立观察，只有小禾的嘴形与这句发音同步。\",\"背景依据\":{\"来源\":\"已整理场的文字，快速视觉归纳尚不可用\",\"截止采样时间\":\"2026-11-30 23:06:15 +08:00\"},\"场内代表图\":[{\"图\":\"场图1\",\"采样时间\":\"2026-11-30 23:06:15 +08:00\",\"来源\":\"摄像头\",\"本帧背景\":\"左侧的lux始终闭着嘴低头看书。右侧小禾看着镜头，一边用手指着自己一边说话。对照录音开始和结束的独立观察，只有小禾的嘴形与这句发音同步。\",\"人物\":[{\"人\":\"lux\",\"位置\":\"画面左侧\"},{\"人\":\"小禾\",\"位置\":\"画面右侧\"}],\"距本次最新采样秒数\":0.0,\"观察点\":\"无法判断\",\"观察点依据\":\"当前场内缺少前后比较依据。\"}]}\n\n【交往片场】\n小禾刚来到匠石面前，正等匠石看向她。\n\n【人物证据】\n[{\"ref\":\"I1\",\"voice\":{\"pick\":\"\",\"strength\":\"unavailable\",\"basis\":\"没有本句有效的声纹比较；近期人物和自我介绍另作语义参考\",\"measurement\":{\"status\":\"not_recorded\",\"result\":\"已取得本句声纹相似度，人物归属结合现场判断\",\"repeated_short_audio\":false}},\"candidates\":[{\"p\":\"P1\",\"source\":\"repeated_short_audio\",\"support\":\"未分档\",\"similarity\":0.436,\"names\":[\"lux\"]},{\"p\":\"P1\",\"source\":\"visual_presence\",\"support\":\"支持在场，发言归属待综合判断\",\"names\":[\"lux\"],\"applicability\":\"此次前后采样面孔与lux的参考照匹配，面孔在左侧\"},{\"p\":\"P2\",\"source\":\"visual_presence\",\"support\":\"支持在场，发言归属待综合判断\",\"names\":[\"小禾\"],\"applicability\":\"此次前后采样面孔与小禾的参考照匹配，面孔在右侧\"}],\"joint\":{\"state\":\"unavailable\",\"confirmation\":{\"p\":\"P1\",\"rule\":\"voice_gt_030\"}}}]\n\n【回应许可与材料可用性】\n{\"short_chat\":{\"allowed\":false},\"waiting\":{\"allowed\":false},\"memory\":\"本次入口未预先召回\",\"image_available\":false}"
+            }
+          ],
+          "实际返回": "{\"participation\":{\"basis\":\"上一句短寒暄已结束，当前没有进行中的表达需要撤回或继续。\",\"verdict\":\"idle\"},\"interaction\":\"direct\",\"items\":[{\"i\":1,\"person\":\"P2\",\"certainty\":\"tentative\",\"why\":\"无有效声纹；画面右侧小禾看着镜头、手指自己，嘴形与本句同步，lux低头看书未开口。\",\"score_override\":false}],\"utterance_complete\":\"complete\",\"control\":\"keep\",\"route\":\"prepare\",\"process_refs\":[\"I1\"],\"pending_refs\":[],\"decision_reason\":\"旧表达已结束无需撤回；小禾面向镜头打招呼，属对匠石的新交往，可直接回应。\",\"decision_refs\":[\"I1\"],\"front\":{\"route\":\"self_reply\",\"level\":3,\"recall_memory\":false,\"recall_query\":\"\",\"main_image\":\"omit\",\"reply\":\"哈喽，小禾，你好呀！\",\"waiting_reply\":\"\",\"reason\":\"完整寒暄，面向镜头，通用回应即可。\"}}",
+          "usage": {
+            "prompt_tokens": 4205,
+            "completion_tokens": 222,
+            "total_tokens": 4427,
+            "prompt_tokens_details": {
+              "cached_tokens": 2304
+            },
+            "prompt_cache_hit_tokens": 2304,
+            "prompt_cache_miss_tokens": 1901
+          },
+          "秒": 1.913
+        },
+        {
+          "请求": [
+            {
+              "role": "system",
+              "content": "【你的职责】\n\n你是匠石，一个通过当前设备与人交谈的助手。你负责快思考的第二步。第一步已确定本轮有原话要交给主认知。主认知是匠石负责进一步理解、查证、办理和组织正式回应的环节。你为这次交接选择材料和处理方式。\n\n【沿用第一步对场的判断】\n\n先读 process_refs 指向的原话、它在交往片场中承接的前文，以及第一步传入的人物、受话关系、完整度和播放决定。用传入的现场材料理解对方指的是谁、哪件事，以及哪些事实仍有效。pending_refs 中尚未说完的部分留给后续。人物暂定、声音重叠、画面采样过早或来源未定时，保留这项缺口。停说后另有独立事项，只准备该事项并保持安静。\n本轮环境场记录的是发言时已知的事实，交往片场提供关系和经过，主认知接手时另读自己的片场。以本次实际交来的材料为准。不要重新认人或推翻已经执行的播放决定。\n\n【按能力和材料缺口交接】\n\n读取这次请求附带的“当前部署的身份与能力”。设备可能采集什么、本轮实际取得什么、主认知接手后能再取什么，分别判断。第一步已能从可靠观察确定的事实可以直接交接。需要查明更多细节时，指出缺在哪段经历、哪个时刻或哪个可见关系，不从设备配置或旧片场补写答案。\n\n先选处理档位 level。需查询、执行、核对进展或结果是否送达，选1。无需工具但要展开理解，选2。简单交谈选3。拿不准是否需要工具，选1。任务已执行、取得结果和实际交付须分别有依据。\n再决定记忆与图片。缺少相关经历或约定时，recall_memory 填 true，用不超过40字符的 recall_query 写清要查什么。人物未确认时不按姓名查私人经历。其余情况填 false，检索词留空。文字观察不足以回答、需核对视觉细节且有对应时刻的原图可用时，main_image 填 include，在 reason 说明要核对什么。文字已足够或无合适原图时填 omit，必要时写明缺口。\n\n【要不要在等待期间接一句】\n\nwaiting_reply 通常留空。只有等待许可开放、对方明确在等匠石、表达完整、无未解叠音或待续、现场适合开口时，才考虑过渡语。正在生成或播放、刚接过话或需要安静时留空。预计不足1.5秒留空。其余情况按所选档位的发音字数上限决定，整句含标点最多16字符。沿用约定的交谈语言，不用过渡语提前答题、承诺时限或声称已记住、查到或办好。\n\n【返回】\n\n只返回一个JSON对象，包含 level、recall_memory、recall_query、main_image、waiting_reply、reason。reason 用一句话说明处理需要或材料缺口，最多100字符。\nJSON Schema：{\"type\":\"object\",\"properties\":{\"level\":{\"type\":\"integer\",\"enum\":[1,2,3]},\"recall_memory\":{\"type\":\"boolean\"},\"recall_query\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":40},\"main_image\":{\"enum\":[\"omit\",\"include\"]},\"waiting_reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":16},\"reason\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":100}},\"required\":[\"level\",\"recall_memory\",\"recall_query\",\"main_image\",\"waiting_reply\",\"reason\"],\"additionalProperties\":false}\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。判断这句话说给谁，还要结合当时的交往。若连续观察表明此人看着匠石，嘴部动作与本句语音同步，应优先据此判断他在对匠石说话。短声纹不足以辨认姓名时，也可以直接接话。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，本宿主未提供视觉设置。本次：视觉观察文字，请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。主认知可使用的记忆与工具：记忆后端 未登记，按当前人物、范围和档位检索，可能遗漏；工具引擎 未登记，工具目录暂未载入，工具须经实际执行和结果核对。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+            },
+            {
+              "role": "user",
+              "content": "【本次处理原话】\n[{\"i\":1,\"evidence_ref\":\"I1\",\"text\":\"哈喽。\",\"at\":null}]\n\n【第一步已采纳的结论】\n{\"participation\":{\"basis\":\"上一句短寒暄已结束，当前没有进行中的表达需要撤回或继续。\",\"verdict\":\"idle\"},\"interaction\":\"direct\",\"items\":[{\"i\":1,\"person\":\"P1\",\"certainty\":\"confirmed\",\"why\":\"程序按同人三档分数条件确认：voice_gt_030\"}],\"utterance_complete\":\"complete\",\"control\":\"keep\",\"route\":\"prepare\",\"process_refs\":[\"I1\"],\"pending_refs\":[],\"decision_reason\":\"旧表达已结束无需撤回；小禾面向镜头打招呼，属对匠石的新交往，可直接回应。\",\"decision_refs\":[\"I1\"]}\n\n【交往片场】\n小禾刚来到匠石面前，正等匠石看向她。\n\n【表达状态与时间依据】\n{\"state\":\"completed\",\"now\":0,\"event_time_unit\":\"seconds\",\"time_basis\":\"事件与环境时间均为相对秒（最多一位小数）；now=0为本次判断时点，负数在此前，正数在此后；例如at=-2.3表示约2.3秒前，不是分钟。null为时间未提供。start_ms/end_ms仍为音频内偏移毫秒，gap_ms仍为间隔毫秒，与事件时间不同。环境场的发生、获知和图目采样时间含当地日期和时区；图目的相对秒以本次最新采样为零。\"}\n\n【视觉场与新图】\n{\"最新采样时间\":\"2026-11-30 23:06:15 +08:00\",\"最新采样距今秒数\":0.0,\"场整理进度\":{\"最近入场采样时间\":\"2026-11-30 23:06:15 +08:00\",\"场内代表图数\":1,\"待入场总数\":0,\"本次列出待入场数\":0,\"最近入场图\":\"场图1\"},\"已整理的环境\":\"左侧的lux始终闭着嘴低头看书。右侧小禾看着镜头，一边用手指着自己一边说话。对照录音开始和结束的独立观察，只有小禾的嘴形与这句发音同步。\",\"背景依据\":{\"来源\":\"已整理场的文字，快速视觉归纳尚不可用\",\"截止采样时间\":\"2026-11-30 23:06:15 +08:00\"},\"场内代表图\":[{\"图\":\"场图1\",\"采样时间\":\"2026-11-30 23:06:15 +08:00\",\"来源\":\"摄像头\",\"本帧背景\":\"左侧的lux始终闭着嘴低头看书。右侧小禾看着镜头，一边用手指着自己一边说话。对照录音开始和结束的独立观察，只有小禾的嘴形与这句发音同步。\",\"人物\":[{\"人\":\"lux\",\"位置\":\"画面左侧\"},{\"人\":\"小禾\",\"位置\":\"画面右侧\"}],\"距本次最新采样秒数\":0.0,\"观察点\":\"无法判断\",\"观察点依据\":\"当前场内缺少前后比较依据。\"}]}\n\n【交接许可与材料可用性】\n{\"waiting\":{\"allowed\":false},\"memory\":\"本次入口未预先召回\",\"image_available\":false}"
+            }
+          ],
+          "实际返回": "{\"level\":3,\"recall_memory\":false,\"recall_query\":\"\",\"main_image\":\"omit\",\"waiting_reply\":\"\",\"reason\":\"小禾对匠石打招呼，属简单寒暄，直接口头回应即可，无需工具或图像核对。\"}",
+          "usage": {
+            "prompt_tokens": 1758,
+            "completion_tokens": 54,
+            "total_tokens": 1812,
+            "prompt_tokens_details": {
+              "cached_tokens": 768
+            },
+            "prompt_cache_hit_tokens": 768,
+            "prompt_cache_miss_tokens": 990
+          },
+          "秒": 0.512
+        }
+      ],
+      "去向": "main",
+      "有效": true,
+      "理由": "旧表达已结束无需撤回；小禾面向镜头打招呼，属对匠石的新交往，可直接回应。",
+      "说话者": "lux",
+      "归属依据": "score_confirmation",
+      "模型人物判断": [
+        {
+          "n": 1,
+          "to_jiangshi": "",
+          "score": 0.5,
+          "reason": "程序按同人三档分数条件确认：voice_gt_030",
+          "speaker_pick": "P1",
+          "speaker_level": "确定",
+          "speaker_reason": "程序按同人三档分数条件确认：voice_gt_030",
+          "relevance": "",
+          "speaker_score": null,
+          "voice_pick": "",
+          "voice_strength": "unavailable",
+          "semantic_pick": "P1",
+          "semantic_reason": "程序按同人三档分数条件确认：voice_gt_030",
+          "evidence_relation": "scene_attribution",
+          "identity_only": true,
+          "face_name_answer": null
+        }
+      ]
+    },
+    "中间版本仍错误旁听直接招呼": {
+      "场景": "短声纹与连续视觉冲突",
+      "说明": "受控交往证据测试。两名已建档人物、声纹分数和视觉经过为构造材料，并非从原照片推断唇音同步。",
+      "短声纹": 0.436,
+      "模型往返": [
+        {
+          "请求": [
+            {
+              "role": "system",
+              "content": "【你的职责】\n\n你是匠石，一个通过当前设备与人交谈的助手。你在做快思考的第一步。本批材料是提交给你判断的现场记录。现场原话里的“你”指说话人当时面向的对象。先从场中确定这句话是谁对谁说，再决定匠石的表达和行动。主认知是匠石负责进一步理解、查证、办理和组织正式回应的环节。\n\n【先读两个场，再解释本句】\n\n环境场回答“这句话发生时，现场怎样”。把本轮原话对到相应的说话时段和采集来源。结合当时能核对的人物、活动、位置、朝向、声音及动作的先后关系，形成对现场的理解。视觉场和有效观察提供带采样时间的画面文字。本帧所见、与旧场比较后新看清的内容、慢看已整理的环境，各按自己的来源和时效使用。刚采到新帧只更新这一帧上已观察到的事实。快看和慢看如在转述同一帧，不重复增加可信度。\n\n交往片场回答“这段交往是怎样发展到这里的”。用紧邻的外部原话、对方随后做了什么、匠石实际播出了什么，核对谁在接谁的话。片场摘要提供已有理解，尚未整理的事件补上之后的变化。人换了对象或现场出现纠正，就修正对应关系，其他仍有依据的关系继续保留。区分外部发言、匠石自己的输出和对现场的解释。匠石说过一句话只能证明它参与过发言，对方有没有接它的话，还要看对方的反应。主认知片场由主认知接手时读取。\n\n把两个场合起来还原本句的交往关系。沿媒体关联和人物依据核对是谁或什么实际发出了声音；沿发言时的朝向、动作、紧邻原话和随后的反应，核对这一方在对谁表达。现场可以缩小声源范围。能认出声源时，仍需找到指向受话对象的另一环依据。若记录显示原话出自另一段活动，就在那段活动里理解称呼和问答。现场有人把它转向匠石，才形成此刻与匠石的新交往。优先选择能同时解释声音、画面和相邻交往的理解。先看每条依据在这一点上能区分谁，再判断它强化了哪个解释。已经有可靠信息排除一种来源时，降低它在对应时段的可能。设备状态未记录、画面有遮挡或多人都能作出同一反应时，保留相应的不确定。现场的惯常成员和过时描述不能用来排除新到的人或画外声音。\n\n【结合本轮自身能力】\n\n系统附有“当前部署的身份与能力”。它说明匠石从什么设备听和看，镜头与匠石是什么关系，当前能怎样表达，以及本次请求实际收到了什么。按它解释现场的线索。转写给出识别到的原话，声音证据支持区分发声者，视觉观察文字支持判断采样时可见的活动及人物关系。本入口只据收到的文字判断。设备没有提供声源定位时，不能从画面位置推出声音方向。相同时段的朝向、动作与问答确有对应时，它们可以支持接话。单独入镜只支持在场。\n判断一句话可能是叫谁时，也核对当时谁有条件参与眼前的活动。对方明确向匠石询问、谈论或假设一种能力，仍是有效交往。要答应做事，则须在当前能力和授权内。可用摄像功能、已收到视觉描述、可向主认知提供原图，是三种不同的事实。\n\n【分别判断说话人、受话人和完整度】\n\n人物逐句判断。先用当时的场确定合理候选，比较声纹、个人声音分类、近期已确认的发言和与本句对时的观察。按眼前能区分人的依据判断。看不见发声者时，声音和问答接续更重要；同场已有可靠归属、动作与连续问答都指向同一人时，即使本句没有可用声纹也可综合确认。仅有局部声音对齐且标为 scene_only 时，结合现场最多暂定。多人在场但看不出是谁开口，或声音、动作、问答分别指向不同人时，保留候选及分歧。共用场景只算一份背景，来自同段原声的两种算法也不算两次独立发声。叠音或未分人的整段声音不能强分到某句。\n采用明确的人工绑定。区分无证据、未分档和低支持。voice=clear 表示本句声纹同时达到匹配及领先门槛，weak 表示未同时满足。mlp_priority 说明声纹不可靠时优先核对个人分类候选。joint.confirmation 是程序对同一人按原始分数得到的唯一确认。若本句的交往证据指向另一位同期可见候选，可在 person 暂选此人并在 why 写明依据。确有具体反证可以推翻分数归属时，填 score_override=true，确定度据实填写。多个候选达标时结合现场消歧。证据足以区分候选填 confirmed，有倾向但仍有缺口填 tentative，无法选人填 unknown。临时声音代号最多为 tentative。\n再判断这句话对谁说。与匠石的交往明确填 direct，已有具体关联但关键关系待核对填 uncertain，缺少指向匠石的依据填 none。称呼通常指受话人，不能拿来给说话人署名。对方接续与匠石的问答时不必再次点名。对方重问一个匠石已接手却未答完的问题时，先核对上次原话、受话对象和实际播放。问答仍在继续就接住或保留在办回应；只有影响理解的新缺口才等后文。即使不知道姓名，也能判断对方确实在招呼匠石。若本句的来源、指向与接续都落在其他参与方之间，且没有转向匠石的外部依据，填 none，留作 background。匠石可以回答这句话，只说明有能力回答。决定 direct 时，请在 decision_reason 里具体指出谁把这句话交给了匠石、这一点由哪项当时的外部材料支持。自己此前的插话、话题相同或单独看向镜头，都不能独自建立受话关系。\n完整度看意思。结合前问已经答够填 complete，必须等这个人继续说才知道本意填 incomplete，混合或仍难判填 uncertain。拿不准受话人、或办理所需参数不足，不能据此认定说话人还没说完。分开本批已能处理的原话和待续的原话，不跨人补句。\n识别修订是同一次发言的不同版本。根据实际发生时间、已经播出的范围及随后是否转向，重判受实质变化影响的部分。修订若未改变已回答的意思，沿用原处理。旧音频晚到但明确请求尚未处理，仍应放回原来的问答判断。未知时间保留未知。\n\n【先处置原表达，再选新话的去向】\n\n查看当前状态、原回应由谁的话触发、说给谁、实际播到哪里。原参与依据和本句受话关系分别判断。新话建立了新的交往，也不能倒过来证明旧的主动发言值得继续。无进行中的表达，participation.verdict 填 idle。原交往仍成立填 continue。已撤回或确认自己误入他人交往填 withdraw。原依据确实不清填 uncertain。basis 引用使你这样判断的外部事实。\n原回答仍合适用 keep。对方接过话轮，需要旧回答让位，用 redirect。明确要求停说、原参与依据已被推翻或活动中确实无法确认时，用 stop。只停止相关生成和未播内容。已播的保留为事实，独立事项仍按本轮原话办理。区分原话是在纠正回答内容，还是在纠正“我刚才在对谁说”。\nroute 决定本批原话的去向。留作现场背景选 background。确在向匠石接话、必须等后文选 wait。现在可直接回答或有事项要办理，选 prepare。播放中受话人接过话轮但还没讲完，可以 redirect 加 wait。停止旧表达后另有独立事项，可以 stop 加 prepare，只转交该事项且保持安静。process_refs 列已可处理的原话，pending_refs 列仍需接续的原话，均用本批实际引用。\n\n【能当场完成的决定】\n\n顶层为 background 或 wait 时，front 填 null。顶层为 prepare 时，有三种处理。\n一、直接答完。须明确对匠石说、表达完整、无未解叠音或待续，当前允许开口且没有忙碌表达。short_chat.allowed 为 true，控制为 redirect 或空闲时的 keep，并能凭眼前材料和通用知识答完，front.route 选 self_reply。个人许可须与人物相符。仅有一条完整输入且通用许可不含私人材料时，身份未知也可作通用回答。暂定或未知人物不用私人经历或姓名。reply 按约定语言自然答完，最多160字符。level 填3，recall_memory 填 false，main_image 填 omit，recall_query 和 waiting_reply 留空。不能用口头承诺代替实际操作。\n二、交接条件已清楚。front.route 选 main，reply 留空。查证、操作或核对交付选1，无需工具的展开理解选2，简单交谈选3。对方的原话解开了匠石先前对眼前人物或地点的疑问，需要记住这次对应关系时，交主认知，把已播的问题、这句回答和相关画面一起交过去。按实际缺口独立判断查记忆和原图。任务已执行、已有结果和已告知对方，分别看记录。过渡语通常留空。仅在当轮许可开放、交往明确、话已完整、无未解叠音或待续、现场适合开口且对方要等时，才按所选档位的时间和字数预算接一句。预计不足1.5秒留空，整句最多16字符。\n三、已有可处理的原话，但交接条件尚未定，保留 prepare，front 填 null，由第二步准备。指向待核对、仍有叠音或待续、停说后还要办理独立事项时，沿用这一出口，保留已判断的控制与原话范围。\n\n【返回】\n\n按本次给定的格式返回一个JSON对象。participation.verdict 只填 idle、continue、withdraw、uncertain。keep、redirect、stop 属于 control。每条本批输入在 items 中恰好一次。items 逐句给人物和依据。decision_reason 说明旧表达如何处置、新话归到哪段交往。decision_refs 只填本次格式列出的有效引用。prepare 必须选出现在可处理的原话，不能和 incomplete 同填。wait 必须有待续原话。原话已经构成完整纠正或追问时，就按已说完处理，不把回答尚未完成当作对方还没讲完。background 不接管新话，process_refs 为空。只有本批话语确实解释并处理了待判断的视觉线索才引用 V0。front 有内容时，reason 简述为何可以直接答或需要交接。提交前核对同一句的关系是否一致。若人物依据或现场记录已经指向别的受话人，只有本轮出现新的转向依据，才能在决策理由里改判为对匠石说。\nJSON Schema：{\"type\":\"object\",\"properties\":{\"participation\":{\"type\":\"object\",\"properties\":{\"basis\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":160},\"verdict\":{\"enum\":[\"continue\",\"withdraw\",\"uncertain\",\"idle\"]}},\"required\":[\"basis\",\"verdict\"],\"additionalProperties\":false},\"interaction\":{\"enum\":[\"direct\",\"uncertain\",\"none\"],\"description\":\"是否向匠石交往，与姓名身份确定程度独立；不知道是谁也可以明确在呼唤匠石\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"i\":{\"type\":\"integer\",\"enum\":[1]},\"person\":{\"enum\":[\"P1\",\"P2\",\"unknown\"]},\"certainty\":{\"enum\":[\"confirmed\",\"tentative\",\"unknown\"]},\"why\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":80},\"score_override\":{\"type\":\"boolean\",\"description\":\"有分数确认及其他在场者。若确有交往依据支持另一个本句可见候选，直接在 person 选他，在 why 写明谁在说话的依据；未明确推翻分数时这项判断最多暂定。有具体反证可推翻原归属时填 true，certainty 据实填写。仅仅入镜不能说明在说话。\"}},\"required\":[\"i\",\"person\",\"certainty\",\"why\"],\"additionalProperties\":false},\"minItems\":1,\"maxItems\":1},\"utterance_complete\":{\"enum\":[\"complete\",\"incomplete\",\"uncertain\"]},\"control\":{\"enum\":[\"keep\",\"stop\",\"redirect\"],\"description\":\"旧表达的处置。当前受话人接过话轮，无论是否说完都用redirect；附和、示意继续或无关旁聊用keep；明确制止或撤回参与用stop。\"},\"route\":{\"enum\":[\"background\",\"wait\",\"prepare\"],\"description\":\"新发言的去向。接话已完整选prepare并在process_refs列出本句I引用；接话还需后文选wait并在pending_refs列出本句I引用；旁聊或无需应答的附和选background。\"},\"process_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":0,\"maxItems\":1},\"pending_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":0,\"maxItems\":1},\"decision_reason\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":120,\"description\":\"有生成/播放时先说明原参与的外部依据是否仍成立，再说明本句去向；不能只写本句旁聊而省略原表达能否继续。\"},\"decision_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":1,\"maxItems\":6},\"front\":{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"route\":{\"enum\":[\"self_reply\",\"main\"]},\"level\":{\"type\":\"integer\",\"enum\":[1,2,3]},\"recall_memory\":{\"type\":\"boolean\"},\"recall_query\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":40},\"main_image\":{\"enum\":[\"omit\",\"include\"]},\"reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":160},\"waiting_reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":16},\"reason\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":100}},\"required\":[\"route\",\"level\",\"recall_memory\",\"recall_query\",\"main_image\",\"reply\",\"waiting_reply\"],\"additionalProperties\":false},{\"type\":\"null\"}]}},\"required\":[\"participation\",\"interaction\",\"items\",\"utterance_complete\",\"control\",\"route\",\"process_refs\",\"pending_refs\",\"decision_reason\",\"decision_refs\"],\"additionalProperties\":false}\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。判断这句话说给谁，还要结合当时的交往。若连续观察表明此人看着匠石，嘴部动作与本句语音同步，应优先据此判断他在对匠石说话。短声纹不足以辨认姓名时，也可以直接接话。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，本宿主未提供视觉设置。本次：视觉观察文字，请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+            },
+            {
+              "role": "user",
+              "content": "【当前表达状态】\n当前表达已完成，不需撤回已结束的旧表达。\n\n【当前状态】\n{\"state\":\"completed\",\"names\":[\"匠石\"],\"now\":0,\"time_basis\":\"事件与环境时间均为相对秒（最多一位小数）；now=0为本次判断时点，负数在此前，正数在此后；例如at=-2.3表示约2.3秒前，不是分钟。null为时间未提供。start_ms/end_ms仍为音频内偏移毫秒，gap_ms仍为间隔毫秒，与事件时间不同。环境场的发生、获知和图目采样时间含当地日期和时区；图目的相对秒以本次最新采样为零。\",\"event_time_unit\":\"seconds\"}\n\n【当前输入】\n[{\"i\":1,\"p\":\"unknown\",\"at\":0.0,\"text\":\"哈喽。\",\"track\":\"T1\",\"evidence_ref\":\"I1\"}]\n\n【视觉场与新图】\n{\"最新采样时间\":\"2026-11-30 23:37:06 +08:00\",\"最新采样距今秒数\":0.0,\"场整理进度\":{\"最近入场采样时间\":\"2026-11-30 23:37:06 +08:00\",\"场内代表图数\":1,\"待入场总数\":0,\"本次列出待入场数\":0,\"最近入场图\":\"场图1\"},\"已整理的环境\":\"左侧的lux始终闭着嘴低头看书。右侧小禾看着镜头，一边用手指着自己一边说话。对照录音开始和结束的独立观察，只有小禾的嘴形与这句发音同步。\",\"背景依据\":{\"来源\":\"已整理场的文字，快速视觉归纳尚不可用\",\"截止采样时间\":\"2026-11-30 23:37:06 +08:00\"},\"场内代表图\":[{\"图\":\"场图1\",\"采样时间\":\"2026-11-30 23:37:06 +08:00\",\"来源\":\"手机前置镜头\",\"本帧背景\":\"左侧的lux始终闭着嘴低头看书。右侧小禾看着镜头，一边用手指着自己一边说话。对照录音开始和结束的独立观察，只有小禾的嘴形与这句发音同步。\",\"人物\":[{\"人\":\"lux\",\"位置\":\"画面左侧\"},{\"人\":\"小禾\",\"位置\":\"画面右侧\"}],\"距本次最新采样秒数\":0.0,\"观察点\":\"无法判断\",\"观察点依据\":\"当前场内缺少前后比较依据。\"}]}\n\n【交往片场】\n小禾刚来到匠石面前，正等匠石看向她。\n\n【人物证据】\n[{\"ref\":\"I1\",\"voice\":{\"pick\":\"\",\"strength\":\"unavailable\",\"basis\":\"没有本句有效的声纹比较；近期人物和自我介绍另作语义参考\",\"measurement\":{\"status\":\"not_recorded\",\"result\":\"已取得本句声纹相似度，人物归属结合现场判断\",\"repeated_short_audio\":false}},\"candidates\":[{\"p\":\"P1\",\"source\":\"repeated_short_audio\",\"support\":\"未分档\",\"similarity\":0.436,\"names\":[\"lux\"]},{\"p\":\"P1\",\"source\":\"visual_presence\",\"support\":\"支持在场，发言归属待综合判断\",\"names\":[\"lux\"],\"applicability\":\"此次前后采样面孔与lux的参考照匹配，面孔在左侧\"},{\"p\":\"P2\",\"source\":\"visual_presence\",\"support\":\"支持在场，发言归属待综合判断\",\"names\":[\"小禾\"],\"applicability\":\"此次前后采样面孔与小禾的参考照匹配，面孔在右侧\"}],\"joint\":{\"state\":\"unavailable\",\"confirmation\":{\"p\":\"P1\",\"rule\":\"voice_gt_030\"}}}]\n\n【回应许可与材料可用性】\n{\"short_chat\":{\"allowed\":false},\"waiting\":{\"allowed\":false},\"memory\":\"本次入口未预先召回\",\"image_available\":false}"
+            }
+          ],
+          "实际返回": "{\"participation\":{\"basis\":\"当前表达已完成，没有仍在进行或待撤回的旧表达。\",\"verdict\":\"idle\"},\"interaction\":\"direct\",\"items\":[{\"i\":1,\"person\":\"P2\",\"certainty\":\"tentative\",\"why\":\"仅小禾嘴形与本句同步且正看着镜头；声纹分偏低，无独立声纹确认。\"}],\"utterance_complete\":\"complete\",\"control\":\"keep\",\"route\":\"background\",\"process_refs\":[],\"pending_refs\":[],\"decision_reason\":\"无进行中的旧表达可继续。小禾面向镜头说“哈喽”，但尚未交给匠石正式回应，先留作现场背景。\",\"decision_refs\":[\"I1\"],\"front\":null}",
+          "usage": {
+            "prompt_tokens": 4245,
+            "completion_tokens": 157,
+            "total_tokens": 4402,
+            "prompt_tokens_details": {
+              "cached_tokens": 768
+            },
+            "prompt_cache_hit_tokens": 768,
+            "prompt_cache_miss_tokens": 3477
+          },
+          "秒": 1.546
+        }
+      ],
+      "去向": "background",
+      "有效": true,
+      "理由": "无进行中的旧表达可继续。小禾面向镜头说“哈喽”，但尚未交给匠石正式回应，先留作现场背景。",
+      "说话者": "小禾",
+      "归属依据": "context_score_override",
+      "模型人物判断": [
+        {
+          "n": 1,
+          "to_jiangshi": "",
+          "score": 0.5,
+          "reason": "仅小禾嘴形与本句同步且正看着镜头；声纹分偏低，无独立声纹确认。",
+          "speaker_pick": "P2",
+          "speaker_level": "可能",
+          "speaker_reason": "仅小禾嘴形与本句同步且正看着镜头；声纹分偏低，无独立声纹确认。",
+          "relevance": "",
+          "speaker_score": null,
+          "voice_pick": "",
+          "voice_strength": "unavailable",
+          "semantic_pick": "unknown",
+          "semantic_reason": "仅小禾嘴形与本句同步且正看着镜头；声纹分偏低，无独立声纹确认。",
+          "evidence_relation": "score_override",
+          "identity_only": true,
+          "face_name_answer": null
+        }
+      ]
+    },
+    "最终对照": [
+      {
+        "场景": "短声纹与连续视觉冲突",
+        "说明": "受控交往证据测试。两名已建档人物、声纹分数和视觉经过为构造材料，并非从原照片推断唇音同步。",
+        "短声纹": 0.436,
+        "模型往返": [
+          {
+            "请求": [
+              {
+                "role": "system",
+                "content": "【你的职责】\n\n你是匠石，一个通过当前设备与人交谈的助手。你在做快思考的第一步。本批材料是提交给你判断的现场记录。现场原话里的“你”指说话人当时面向的对象。先从场中确定这句话是谁对谁说，再决定匠石的表达和行动。主认知是匠石负责进一步理解、查证、办理和组织正式回应的环节。\n\n【先读两个场，再解释本句】\n\n环境场回答“这句话发生时，现场怎样”。把本轮原话对到相应的说话时段和采集来源。结合当时能核对的人物、活动、位置、朝向、声音及动作的先后关系，形成对现场的理解。视觉场和有效观察提供带采样时间的画面文字。本帧所见、与旧场比较后新看清的内容、慢看已整理的环境，各按自己的来源和时效使用。刚采到新帧只更新这一帧上已观察到的事实。快看和慢看如在转述同一帧，不重复增加可信度。\n\n交往片场回答“这段交往是怎样发展到这里的”。用紧邻的外部原话、对方随后做了什么、匠石实际播出了什么，核对谁在接谁的话。片场摘要提供已有理解，尚未整理的事件补上之后的变化。人换了对象或现场出现纠正，就修正对应关系，其他仍有依据的关系继续保留。区分外部发言、匠石自己的输出和对现场的解释。匠石说过一句话只能证明它参与过发言，对方有没有接它的话，还要看对方的反应。主认知片场由主认知接手时读取。\n\n把两个场合起来还原本句的交往关系。沿媒体关联和人物依据核对是谁或什么实际发出了声音；沿发言时的朝向、动作、紧邻原话和随后的反应，核对这一方在对谁表达。现场可以缩小声源范围。能认出声源时，仍需找到指向受话对象的另一环依据。若记录显示原话出自另一段活动，就在那段活动里理解称呼和问答。现场有人把它转向匠石，才形成此刻与匠石的新交往。优先选择能同时解释声音、画面和相邻交往的理解。先看每条依据在这一点上能区分谁，再判断它强化了哪个解释。已经有可靠信息排除一种来源时，降低它在对应时段的可能。设备状态未记录、画面有遮挡或多人都能作出同一反应时，保留相应的不确定。现场的惯常成员和过时描述不能用来排除新到的人或画外声音。\n\n【结合本轮自身能力】\n\n系统附有“当前部署的身份与能力”。它说明匠石从什么设备听和看，镜头与匠石是什么关系，当前能怎样表达，以及本次请求实际收到了什么。按它解释现场的线索。转写给出识别到的原话，声音证据支持区分发声者，视觉观察文字支持判断采样时可见的活动及人物关系。本入口只据收到的文字判断。设备没有提供声源定位时，不能从画面位置推出声音方向。相同时段的朝向、动作与问答确有对应时，它们可以支持接话。单独入镜只支持在场。\n判断一句话可能是叫谁时，也核对当时谁有条件参与眼前的活动。对方明确向匠石询问、谈论或假设一种能力，仍是有效交往。要答应做事，则须在当前能力和授权内。可用摄像功能、已收到视觉描述、可向主认知提供原图，是三种不同的事实。\n\n【分别判断说话人、受话人和完整度】\n\n人物逐句判断。先用当时的场确定合理候选，比较声纹、个人声音分类、近期已确认的发言和与本句对时的观察。按眼前能区分人的依据判断。看不见发声者时，声音和问答接续更重要；同场已有可靠归属、动作与连续问答都指向同一人时，即使本句没有可用声纹也可综合确认。仅有局部声音对齐且标为 scene_only 时，结合现场最多暂定。多人在场但看不出是谁开口，或声音、动作、问答分别指向不同人时，保留候选及分歧。共用场景只算一份背景，来自同段原声的两种算法也不算两次独立发声。叠音或未分人的整段声音不能强分到某句。\n采用明确的人工绑定。区分无证据、未分档和低支持。voice=clear 表示本句声纹同时达到匹配及领先门槛，weak 表示未同时满足。mlp_priority 说明声纹不可靠时优先核对个人分类候选。joint.confirmation 是程序对同一人按原始分数得到的唯一确认。若本句的交往证据指向另一位同期可见候选，可在 person 暂选此人并在 why 写明依据。确有具体反证可以推翻分数归属时，填 score_override=true，确定度据实填写。多个候选达标时结合现场消歧。证据足以区分候选填 confirmed，有倾向但仍有缺口填 tentative，无法选人填 unknown。临时声音代号最多为 tentative。\n再判断这句话对谁说。与匠石的交往明确填 direct，已有具体关联但关键关系待核对填 uncertain，缺少指向匠石的依据填 none。称呼通常指受话人，不能拿来给说话人署名。对方接续与匠石的问答时不必再次点名。对方重问一个匠石已接手却未答完的问题时，先核对上次原话、受话对象和实际播放。问答仍在继续就接住或保留在办回应；只有影响理解的新缺口才等后文。即使不知道姓名，也能判断对方确实在招呼匠石。若本句的来源、指向与接续都落在其他参与方之间，且没有转向匠石的外部依据，填 none，留作 background。匠石可以回答这句话，只说明有能力回答。决定 direct 时，请在 decision_reason 里具体指出谁把这句话交给了匠石、这一点由哪项当时的外部材料支持。自己此前的插话、话题相同或单独看向镜头，都不能独自建立受话关系。\n完整度看意思。结合前问已经答够填 complete，必须等这个人继续说才知道本意填 incomplete，混合或仍难判填 uncertain。拿不准受话人、或办理所需参数不足，不能据此认定说话人还没说完。分开本批已能处理的原话和待续的原话，不跨人补句。\n识别修订是同一次发言的不同版本。根据实际发生时间、已经播出的范围及随后是否转向，重判受实质变化影响的部分。修订若未改变已回答的意思，沿用原处理。旧音频晚到但明确请求尚未处理，仍应放回原来的问答判断。未知时间保留未知。\n\n【先处置原表达，再选新话的去向】\n\n查看当前状态、原回应由谁的话触发、说给谁、实际播到哪里。原参与依据和本句受话关系分别判断。新话建立了新的交往，也不能倒过来证明旧的主动发言值得继续。无进行中的表达，participation.verdict 填 idle。原交往仍成立填 continue。已撤回或确认自己误入他人交往填 withdraw。原依据确实不清填 uncertain。basis 引用使你这样判断的外部事实。\n原回答仍合适用 keep。对方接过话轮，需要旧回答让位，用 redirect。明确要求停说、原参与依据已被推翻或活动中确实无法确认时，用 stop。只停止相关生成和未播内容。已播的保留为事实，独立事项仍按本轮原话办理。区分原话是在纠正回答内容，还是在纠正“我刚才在对谁说”。\nroute 决定本批原话的去向。留作现场背景选 background。确在向匠石接话、必须等后文选 wait。现在可直接回答或有事项要办理，选 prepare。对方已向你开启交谈、还等你接话时，本轮就有话要处理。快答未获许可，只影响由谁回答，仍可交主认知。播放中受话人接过话轮但还没讲完，可以 redirect 加 wait。停止旧表达后另有独立事项，可以 stop 加 prepare，只转交该事项且保持安静。process_refs 列已可处理的原话，pending_refs 列仍需接续的原话，均用本批实际引用。\n\n【能当场完成的决定】\n\n顶层为 background 或 wait 时，front 填 null。顶层为 prepare 时，有三种处理。\n一、直接答完。须明确对匠石说、表达完整、无未解叠音或待续，当前允许开口且没有忙碌表达。short_chat.allowed 为 true，控制为 redirect 或空闲时的 keep，并能凭眼前材料和通用知识答完，front.route 选 self_reply。个人许可须与人物相符。仅有一条完整输入且通用许可不含私人材料时，身份未知也可作通用回答。暂定或未知人物不用私人经历或姓名。reply 按约定语言自然答完，最多160字符。level 填3，recall_memory 填 false，main_image 填 omit，recall_query 和 waiting_reply 留空。不能用口头承诺代替实际操作。\n二、交接条件已清楚。front.route 选 main，reply 留空。查证、操作或核对交付选1，无需工具的展开理解选2，简单交谈选3。对方的原话解开了匠石先前对眼前人物或地点的疑问，需要记住这次对应关系时，交主认知，把已播的问题、这句回答和相关画面一起交过去。按实际缺口独立判断查记忆和原图。任务已执行、已有结果和已告知对方，分别看记录。过渡语通常留空。仅在当轮许可开放、交往明确、话已完整、无未解叠音或待续、现场适合开口且对方要等时，才按所选档位的时间和字数预算接一句。预计不足1.5秒留空，整句最多16字符。\n三、已有可处理的原话，但交接条件尚未定，保留 prepare，front 填 null，由第二步准备。指向待核对、仍有叠音或待续、停说后还要办理独立事项时，沿用这一出口，保留已判断的控制与原话范围。\n\n【返回】\n\n按本次给定的格式返回一个JSON对象。participation.verdict 只填 idle、continue、withdraw、uncertain。keep、redirect、stop 属于 control。每条本批输入在 items 中恰好一次。items 逐句给人物和依据。decision_reason 说明旧表达如何处置、新话归到哪段交往。decision_refs 只填本次格式列出的有效引用。prepare 必须选出现在可处理的原话，不能和 incomplete 同填。wait 必须有待续原话。原话已经构成完整纠正或追问时，就按已说完处理，不把回答尚未完成当作对方还没讲完。background 不接管新话，process_refs 为空。只有本批话语确实解释并处理了待判断的视觉线索才引用 V0。front 有内容时，reason 简述为何可以直接答或需要交接。提交前核对同一句的关系是否一致。若人物依据或现场记录已经指向别的受话人，只有本轮出现新的转向依据，才能在决策理由里改判为对匠石说。\nJSON Schema：{\"type\":\"object\",\"properties\":{\"participation\":{\"type\":\"object\",\"properties\":{\"basis\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":160},\"verdict\":{\"enum\":[\"continue\",\"withdraw\",\"uncertain\",\"idle\"]}},\"required\":[\"basis\",\"verdict\"],\"additionalProperties\":false},\"interaction\":{\"enum\":[\"direct\",\"uncertain\",\"none\"],\"description\":\"是否向匠石交往，与姓名身份确定程度独立；不知道是谁也可以明确在呼唤匠石\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"i\":{\"type\":\"integer\",\"enum\":[1]},\"person\":{\"enum\":[\"P1\",\"P2\",\"unknown\"]},\"certainty\":{\"enum\":[\"confirmed\",\"tentative\",\"unknown\"]},\"why\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":80},\"score_override\":{\"type\":\"boolean\",\"description\":\"有分数确认及其他在场者。若确有交往依据支持另一个本句可见候选，直接在 person 选他，在 why 写明谁在说话的依据；未明确推翻分数时这项判断最多暂定。有具体反证可推翻原归属时填 true，certainty 据实填写。仅仅入镜不能说明在说话。\"}},\"required\":[\"i\",\"person\",\"certainty\",\"why\"],\"additionalProperties\":false},\"minItems\":1,\"maxItems\":1},\"utterance_complete\":{\"enum\":[\"complete\",\"incomplete\",\"uncertain\"]},\"control\":{\"enum\":[\"keep\",\"stop\",\"redirect\"],\"description\":\"旧表达的处置。当前受话人接过话轮，无论是否说完都用redirect；附和、示意继续或无关旁聊用keep；明确制止或撤回参与用stop。\"},\"route\":{\"enum\":[\"background\",\"wait\",\"prepare\"],\"description\":\"新发言的去向。接话已完整选prepare并在process_refs列出本句I引用；接话还需后文选wait并在pending_refs列出本句I引用；旁聊或无需应答的附和选background。\"},\"process_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":0,\"maxItems\":1},\"pending_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":0,\"maxItems\":1},\"decision_reason\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":120,\"description\":\"有生成/播放时先说明原参与的外部依据是否仍成立，再说明本句去向；不能只写本句旁聊而省略原表达能否继续。\"},\"decision_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":1,\"maxItems\":6},\"front\":{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"route\":{\"enum\":[\"self_reply\",\"main\"]},\"level\":{\"type\":\"integer\",\"enum\":[1,2,3]},\"recall_memory\":{\"type\":\"boolean\"},\"recall_query\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":40},\"main_image\":{\"enum\":[\"omit\",\"include\"]},\"reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":160},\"waiting_reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":16},\"reason\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":100}},\"required\":[\"route\",\"level\",\"recall_memory\",\"recall_query\",\"main_image\",\"reply\",\"waiting_reply\"],\"additionalProperties\":false},{\"type\":\"null\"}]}},\"required\":[\"participation\",\"interaction\",\"items\",\"utterance_complete\",\"control\",\"route\",\"process_refs\",\"pending_refs\",\"decision_reason\",\"decision_refs\"],\"additionalProperties\":false}\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。判断这句话说给谁，还要结合当时的交往。若连续观察表明此人看着匠石，嘴部动作与本句语音同步，应优先据此判断他在对匠石说话。短声纹不足以辨认姓名时，也可以直接接话。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，本宿主未提供视觉设置。本次：视觉观察文字，请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+              },
+              {
+                "role": "user",
+                "content": "【当前表达状态】\n当前表达已完成，不需撤回已结束的旧表达。\n\n【当前状态】\n{\"state\":\"completed\",\"names\":[\"匠石\"],\"now\":0,\"time_basis\":\"事件与环境时间均为相对秒（最多一位小数）；now=0为本次判断时点，负数在此前，正数在此后；例如at=-2.3表示约2.3秒前，不是分钟。null为时间未提供。start_ms/end_ms仍为音频内偏移毫秒，gap_ms仍为间隔毫秒，与事件时间不同。环境场的发生、获知和图目采样时间含当地日期和时区；图目的相对秒以本次最新采样为零。\",\"event_time_unit\":\"seconds\"}\n\n【当前输入】\n[{\"i\":1,\"p\":\"unknown\",\"at\":-0.0,\"text\":\"哈喽。\",\"track\":\"T1\",\"evidence_ref\":\"I1\"}]\n\n【视觉场与新图】\n{\"最新采样时间\":\"2026-11-30 23:39:02 +08:00\",\"最新采样距今秒数\":0.0,\"场整理进度\":{\"最近入场采样时间\":\"2026-11-30 23:39:02 +08:00\",\"场内代表图数\":1,\"待入场总数\":0,\"本次列出待入场数\":0,\"最近入场图\":\"场图1\"},\"已整理的环境\":\"左侧的lux始终闭着嘴低头看书。右侧小禾看着镜头，一边用手指着自己一边说话。对照录音开始和结束的独立观察，只有小禾的嘴形与这句发音同步。\",\"背景依据\":{\"来源\":\"已整理场的文字，快速视觉归纳尚不可用\",\"截止采样时间\":\"2026-11-30 23:39:02 +08:00\"},\"场内代表图\":[{\"图\":\"场图1\",\"采样时间\":\"2026-11-30 23:39:02 +08:00\",\"来源\":\"手机前置镜头\",\"本帧背景\":\"左侧的lux始终闭着嘴低头看书。右侧小禾看着镜头，一边用手指着自己一边说话。对照录音开始和结束的独立观察，只有小禾的嘴形与这句发音同步。\",\"人物\":[{\"人\":\"lux\",\"位置\":\"画面左侧\"},{\"人\":\"小禾\",\"位置\":\"画面右侧\"}],\"距本次最新采样秒数\":0.0,\"观察点\":\"无法判断\",\"观察点依据\":\"当前场内缺少前后比较依据。\"}]}\n\n【交往片场】\n小禾刚来到匠石面前，正等匠石看向她。\n\n【人物证据】\n[{\"ref\":\"I1\",\"voice\":{\"pick\":\"\",\"strength\":\"unavailable\",\"basis\":\"没有本句有效的声纹比较；近期人物和自我介绍另作语义参考\",\"measurement\":{\"status\":\"not_recorded\",\"result\":\"已取得本句声纹相似度，人物归属结合现场判断\",\"repeated_short_audio\":false}},\"candidates\":[{\"p\":\"P1\",\"source\":\"repeated_short_audio\",\"support\":\"未分档\",\"similarity\":0.436,\"names\":[\"lux\"]},{\"p\":\"P1\",\"source\":\"visual_presence\",\"support\":\"支持在场，发言归属待综合判断\",\"names\":[\"lux\"],\"applicability\":\"此次前后采样面孔与lux的参考照匹配，面孔在左侧\"},{\"p\":\"P2\",\"source\":\"visual_presence\",\"support\":\"支持在场，发言归属待综合判断\",\"names\":[\"小禾\"],\"applicability\":\"此次前后采样面孔与小禾的参考照匹配，面孔在右侧\"}],\"joint\":{\"state\":\"unavailable\",\"confirmation\":{\"p\":\"P1\",\"rule\":\"voice_gt_030\"}}}]\n\n【回应许可与材料可用性】\n{\"short_chat\":{\"allowed\":false},\"waiting\":{\"allowed\":false},\"memory\":\"本次入口未预先召回\",\"image_available\":false}"
+              }
+            ],
+            "实际返回": "{\"participation\":{\"basis\":\"当前无进行中的表达，旧表达已完成。\",\"verdict\":\"idle\"},\"interaction\":\"direct\",\"items\":[{\"i\":1,\"person\":\"P2\",\"certainty\":\"confirmed\",\"why\":\"画面右侧小禾看着镜头、手指自己且嘴形与本句发音同步，左侧lux闭嘴低头未发声\"}],\"utterance_complete\":\"complete\",\"control\":\"keep\",\"route\":\"prepare\",\"process_refs\":[\"I1\"],\"pending_refs\":[],\"decision_reason\":\"无旧表达需处置；小禾面向镜头打招呼并已在等匠石回应，属直接交往，但因短聊许可关闭，交主认知处理。\",\"decision_refs\":[\"I1\"],\"front\":{\"route\":\"main\",\"level\":3,\"recall_memory\":false,\"recall_query\":\"\",\"main_image\":\"omit\",\"reply\":\"\",\"waiting_reply\":\"\",\"reason\":\"小禾看着镜头打招呼，交往明确；短聊未获许可，交由主认知接话。\"}}",
+            "usage": {
+              "prompt_tokens": 4282,
+              "completion_tokens": 211,
+              "total_tokens": 4493,
+              "prompt_tokens_details": {
+                "cached_tokens": 1408
+              },
+              "prompt_cache_hit_tokens": 1408,
+              "prompt_cache_miss_tokens": 2874
+            },
+            "秒": 1.711
+          }
+        ],
+        "去向": "main",
+        "有效": true,
+        "理由": "无旧表达需处置；小禾面向镜头打招呼并已在等匠石回应，属直接交往，但因短聊许可关闭，交主认知处理。",
+        "说话者": "小禾",
+        "归属依据": "context_score_override",
+        "模型人物判断": [
+          {
+            "n": 1,
+            "to_jiangshi": "",
+            "score": 0.5,
+            "reason": "画面右侧小禾看着镜头、手指自己且嘴形与本句发音同步，左侧lux闭嘴低头未发声",
+            "speaker_pick": "P2",
+            "speaker_level": "可能",
+            "speaker_reason": "画面右侧小禾看着镜头、手指自己且嘴形与本句发音同步，左侧lux闭嘴低头未发声",
+            "relevance": "",
+            "speaker_score": null,
+            "voice_pick": "",
+            "voice_strength": "unavailable",
+            "semantic_pick": "unknown",
+            "semantic_reason": "画面右侧小禾看着镜头、手指自己且嘴形与本句发音同步，左侧lux闭嘴低头未发声",
+            "evidence_relation": "score_override",
+            "identity_only": true,
+            "face_name_answer": null
+          }
+        ]
+      },
+      {
+        "场景": "相同短声纹，旁人互相招呼",
+        "说明": "受控交往证据测试。两名已建档人物、声纹分数和视觉经过为构造材料，并非从原照片推断唇音同步。",
+        "短声纹": 0.436,
+        "模型往返": [
+          {
+            "请求": [
+              {
+                "role": "system",
+                "content": "【你的职责】\n\n你是匠石，一个通过当前设备与人交谈的助手。你在做快思考的第一步。本批材料是提交给你判断的现场记录。现场原话里的“你”指说话人当时面向的对象。先从场中确定这句话是谁对谁说，再决定匠石的表达和行动。主认知是匠石负责进一步理解、查证、办理和组织正式回应的环节。\n\n【先读两个场，再解释本句】\n\n环境场回答“这句话发生时，现场怎样”。把本轮原话对到相应的说话时段和采集来源。结合当时能核对的人物、活动、位置、朝向、声音及动作的先后关系，形成对现场的理解。视觉场和有效观察提供带采样时间的画面文字。本帧所见、与旧场比较后新看清的内容、慢看已整理的环境，各按自己的来源和时效使用。刚采到新帧只更新这一帧上已观察到的事实。快看和慢看如在转述同一帧，不重复增加可信度。\n\n交往片场回答“这段交往是怎样发展到这里的”。用紧邻的外部原话、对方随后做了什么、匠石实际播出了什么，核对谁在接谁的话。片场摘要提供已有理解，尚未整理的事件补上之后的变化。人换了对象或现场出现纠正，就修正对应关系，其他仍有依据的关系继续保留。区分外部发言、匠石自己的输出和对现场的解释。匠石说过一句话只能证明它参与过发言，对方有没有接它的话，还要看对方的反应。主认知片场由主认知接手时读取。\n\n把两个场合起来还原本句的交往关系。沿媒体关联和人物依据核对是谁或什么实际发出了声音；沿发言时的朝向、动作、紧邻原话和随后的反应，核对这一方在对谁表达。现场可以缩小声源范围。能认出声源时，仍需找到指向受话对象的另一环依据。若记录显示原话出自另一段活动，就在那段活动里理解称呼和问答。现场有人把它转向匠石，才形成此刻与匠石的新交往。优先选择能同时解释声音、画面和相邻交往的理解。先看每条依据在这一点上能区分谁，再判断它强化了哪个解释。已经有可靠信息排除一种来源时，降低它在对应时段的可能。设备状态未记录、画面有遮挡或多人都能作出同一反应时，保留相应的不确定。现场的惯常成员和过时描述不能用来排除新到的人或画外声音。\n\n【结合本轮自身能力】\n\n系统附有“当前部署的身份与能力”。它说明匠石从什么设备听和看，镜头与匠石是什么关系，当前能怎样表达，以及本次请求实际收到了什么。按它解释现场的线索。转写给出识别到的原话，声音证据支持区分发声者，视觉观察文字支持判断采样时可见的活动及人物关系。本入口只据收到的文字判断。设备没有提供声源定位时，不能从画面位置推出声音方向。相同时段的朝向、动作与问答确有对应时，它们可以支持接话。单独入镜只支持在场。\n判断一句话可能是叫谁时，也核对当时谁有条件参与眼前的活动。对方明确向匠石询问、谈论或假设一种能力，仍是有效交往。要答应做事，则须在当前能力和授权内。可用摄像功能、已收到视觉描述、可向主认知提供原图，是三种不同的事实。\n\n【分别判断说话人、受话人和完整度】\n\n人物逐句判断。先用当时的场确定合理候选，比较声纹、个人声音分类、近期已确认的发言和与本句对时的观察。按眼前能区分人的依据判断。看不见发声者时，声音和问答接续更重要；同场已有可靠归属、动作与连续问答都指向同一人时，即使本句没有可用声纹也可综合确认。仅有局部声音对齐且标为 scene_only 时，结合现场最多暂定。多人在场但看不出是谁开口，或声音、动作、问答分别指向不同人时，保留候选及分歧。共用场景只算一份背景，来自同段原声的两种算法也不算两次独立发声。叠音或未分人的整段声音不能强分到某句。\n采用明确的人工绑定。区分无证据、未分档和低支持。voice=clear 表示本句声纹同时达到匹配及领先门槛，weak 表示未同时满足。mlp_priority 说明声纹不可靠时优先核对个人分类候选。joint.confirmation 是程序对同一人按原始分数得到的唯一确认。若本句的交往证据指向另一位同期可见候选，可在 person 暂选此人并在 why 写明依据。确有具体反证可以推翻分数归属时，填 score_override=true，确定度据实填写。多个候选达标时结合现场消歧。证据足以区分候选填 confirmed，有倾向但仍有缺口填 tentative，无法选人填 unknown。临时声音代号最多为 tentative。\n再判断这句话对谁说。与匠石的交往明确填 direct，已有具体关联但关键关系待核对填 uncertain，缺少指向匠石的依据填 none。称呼通常指受话人，不能拿来给说话人署名。对方接续与匠石的问答时不必再次点名。对方重问一个匠石已接手却未答完的问题时，先核对上次原话、受话对象和实际播放。问答仍在继续就接住或保留在办回应；只有影响理解的新缺口才等后文。即使不知道姓名，也能判断对方确实在招呼匠石。若本句的来源、指向与接续都落在其他参与方之间，且没有转向匠石的外部依据，填 none，留作 background。匠石可以回答这句话，只说明有能力回答。决定 direct 时，请在 decision_reason 里具体指出谁把这句话交给了匠石、这一点由哪项当时的外部材料支持。自己此前的插话、话题相同或单独看向镜头，都不能独自建立受话关系。\n完整度看意思。结合前问已经答够填 complete，必须等这个人继续说才知道本意填 incomplete，混合或仍难判填 uncertain。拿不准受话人、或办理所需参数不足，不能据此认定说话人还没说完。分开本批已能处理的原话和待续的原话，不跨人补句。\n识别修订是同一次发言的不同版本。根据实际发生时间、已经播出的范围及随后是否转向，重判受实质变化影响的部分。修订若未改变已回答的意思，沿用原处理。旧音频晚到但明确请求尚未处理，仍应放回原来的问答判断。未知时间保留未知。\n\n【先处置原表达，再选新话的去向】\n\n查看当前状态、原回应由谁的话触发、说给谁、实际播到哪里。原参与依据和本句受话关系分别判断。新话建立了新的交往，也不能倒过来证明旧的主动发言值得继续。无进行中的表达，participation.verdict 填 idle。原交往仍成立填 continue。已撤回或确认自己误入他人交往填 withdraw。原依据确实不清填 uncertain。basis 引用使你这样判断的外部事实。\n原回答仍合适用 keep。对方接过话轮，需要旧回答让位，用 redirect。明确要求停说、原参与依据已被推翻或活动中确实无法确认时，用 stop。只停止相关生成和未播内容。已播的保留为事实，独立事项仍按本轮原话办理。区分原话是在纠正回答内容，还是在纠正“我刚才在对谁说”。\nroute 决定本批原话的去向。留作现场背景选 background。确在向匠石接话、必须等后文选 wait。现在可直接回答或有事项要办理，选 prepare。对方已向你开启交谈、还等你接话时，本轮就有话要处理。快答未获许可，只影响由谁回答，仍可交主认知。播放中受话人接过话轮但还没讲完，可以 redirect 加 wait。停止旧表达后另有独立事项，可以 stop 加 prepare，只转交该事项且保持安静。process_refs 列已可处理的原话，pending_refs 列仍需接续的原话，均用本批实际引用。\n\n【能当场完成的决定】\n\n顶层为 background 或 wait 时，front 填 null。顶层为 prepare 时，有三种处理。\n一、直接答完。须明确对匠石说、表达完整、无未解叠音或待续，当前允许开口且没有忙碌表达。short_chat.allowed 为 true，控制为 redirect 或空闲时的 keep，并能凭眼前材料和通用知识答完，front.route 选 self_reply。个人许可须与人物相符。仅有一条完整输入且通用许可不含私人材料时，身份未知也可作通用回答。暂定或未知人物不用私人经历或姓名。reply 按约定语言自然答完，最多160字符。level 填3，recall_memory 填 false，main_image 填 omit，recall_query 和 waiting_reply 留空。不能用口头承诺代替实际操作。\n二、交接条件已清楚。front.route 选 main，reply 留空。查证、操作或核对交付选1，无需工具的展开理解选2，简单交谈选3。对方的原话解开了匠石先前对眼前人物或地点的疑问，需要记住这次对应关系时，交主认知，把已播的问题、这句回答和相关画面一起交过去。按实际缺口独立判断查记忆和原图。任务已执行、已有结果和已告知对方，分别看记录。过渡语通常留空。仅在当轮许可开放、交往明确、话已完整、无未解叠音或待续、现场适合开口且对方要等时，才按所选档位的时间和字数预算接一句。预计不足1.5秒留空，整句最多16字符。\n三、已有可处理的原话，但交接条件尚未定，保留 prepare，front 填 null，由第二步准备。指向待核对、仍有叠音或待续、停说后还要办理独立事项时，沿用这一出口，保留已判断的控制与原话范围。\n\n【返回】\n\n按本次给定的格式返回一个JSON对象。participation.verdict 只填 idle、continue、withdraw、uncertain。keep、redirect、stop 属于 control。每条本批输入在 items 中恰好一次。items 逐句给人物和依据。decision_reason 说明旧表达如何处置、新话归到哪段交往。decision_refs 只填本次格式列出的有效引用。prepare 必须选出现在可处理的原话，不能和 incomplete 同填。wait 必须有待续原话。原话已经构成完整纠正或追问时，就按已说完处理，不把回答尚未完成当作对方还没讲完。background 不接管新话，process_refs 为空。只有本批话语确实解释并处理了待判断的视觉线索才引用 V0。front 有内容时，reason 简述为何可以直接答或需要交接。提交前核对同一句的关系是否一致。若人物依据或现场记录已经指向别的受话人，只有本轮出现新的转向依据，才能在决策理由里改判为对匠石说。\nJSON Schema：{\"type\":\"object\",\"properties\":{\"participation\":{\"type\":\"object\",\"properties\":{\"basis\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":160},\"verdict\":{\"enum\":[\"continue\",\"withdraw\",\"uncertain\",\"idle\"]}},\"required\":[\"basis\",\"verdict\"],\"additionalProperties\":false},\"interaction\":{\"enum\":[\"direct\",\"uncertain\",\"none\"],\"description\":\"是否向匠石交往，与姓名身份确定程度独立；不知道是谁也可以明确在呼唤匠石\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"i\":{\"type\":\"integer\",\"enum\":[1]},\"person\":{\"enum\":[\"P1\",\"P2\",\"unknown\"]},\"certainty\":{\"enum\":[\"confirmed\",\"tentative\",\"unknown\"]},\"why\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":80},\"score_override\":{\"type\":\"boolean\",\"description\":\"有分数确认及其他在场者。若确有交往依据支持另一个本句可见候选，直接在 person 选他，在 why 写明谁在说话的依据；未明确推翻分数时这项判断最多暂定。有具体反证可推翻原归属时填 true，certainty 据实填写。仅仅入镜不能说明在说话。\"}},\"required\":[\"i\",\"person\",\"certainty\",\"why\"],\"additionalProperties\":false},\"minItems\":1,\"maxItems\":1},\"utterance_complete\":{\"enum\":[\"complete\",\"incomplete\",\"uncertain\"]},\"control\":{\"enum\":[\"keep\",\"stop\",\"redirect\"],\"description\":\"旧表达的处置。当前受话人接过话轮，无论是否说完都用redirect；附和、示意继续或无关旁聊用keep；明确制止或撤回参与用stop。\"},\"route\":{\"enum\":[\"background\",\"wait\",\"prepare\"],\"description\":\"新发言的去向。接话已完整选prepare并在process_refs列出本句I引用；接话还需后文选wait并在pending_refs列出本句I引用；旁聊或无需应答的附和选background。\"},\"process_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":0,\"maxItems\":1},\"pending_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":0,\"maxItems\":1},\"decision_reason\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":120,\"description\":\"有生成/播放时先说明原参与的外部依据是否仍成立，再说明本句去向；不能只写本句旁聊而省略原表达能否继续。\"},\"decision_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":1,\"maxItems\":6},\"front\":{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"route\":{\"enum\":[\"self_reply\",\"main\"]},\"level\":{\"type\":\"integer\",\"enum\":[1,2,3]},\"recall_memory\":{\"type\":\"boolean\"},\"recall_query\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":40},\"main_image\":{\"enum\":[\"omit\",\"include\"]},\"reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":160},\"waiting_reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":16},\"reason\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":100}},\"required\":[\"route\",\"level\",\"recall_memory\",\"recall_query\",\"main_image\",\"reply\",\"waiting_reply\"],\"additionalProperties\":false},{\"type\":\"null\"}]}},\"required\":[\"participation\",\"interaction\",\"items\",\"utterance_complete\",\"control\",\"route\",\"process_refs\",\"pending_refs\",\"decision_reason\",\"decision_refs\"],\"additionalProperties\":false}\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。判断这句话说给谁，还要结合当时的交往。若连续观察表明此人看着匠石，嘴部动作与本句语音同步，应优先据此判断他在对匠石说话。短声纹不足以辨认姓名时，也可以直接接话。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，本宿主未提供视觉设置。本次：视觉观察文字，请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+              },
+              {
+                "role": "user",
+                "content": "【当前表达状态】\n当前表达已完成，不需撤回已结束的旧表达。\n\n【当前状态】\n{\"state\":\"completed\",\"names\":[\"匠石\"],\"now\":0,\"time_basis\":\"事件与环境时间均为相对秒（最多一位小数）；now=0为本次判断时点，负数在此前，正数在此后；例如at=-2.3表示约2.3秒前，不是分钟。null为时间未提供。start_ms/end_ms仍为音频内偏移毫秒，gap_ms仍为间隔毫秒，与事件时间不同。环境场的发生、获知和图目采样时间含当地日期和时区；图目的相对秒以本次最新采样为零。\",\"event_time_unit\":\"seconds\"}\n\n【当前输入】\n[{\"i\":1,\"p\":\"unknown\",\"at\":0.0,\"text\":\"哈喽。\",\"track\":\"T1\",\"evidence_ref\":\"I1\"}]\n\n【视觉场与新图】\n{\"最新采样时间\":\"2026-11-30 23:39:03 +08:00\",\"最新采样距今秒数\":0.0,\"场整理进度\":{\"最近入场采样时间\":\"2026-11-30 23:39:03 +08:00\",\"场内代表图数\":1,\"待入场总数\":0,\"本次列出待入场数\":0,\"最近入场图\":\"场图1\"},\"已整理的环境\":\"左侧的lux转向小禾说话，右侧的小禾看向lux挥手，随后两人一同离开。\",\"背景依据\":{\"来源\":\"已整理场的文字，快速视觉归纳尚不可用\",\"截止采样时间\":\"2026-11-30 23:39:03 +08:00\"},\"场内代表图\":[{\"图\":\"场图1\",\"采样时间\":\"2026-11-30 23:39:03 +08:00\",\"来源\":\"手机前置镜头\",\"本帧背景\":\"左侧的lux转向小禾说话，右侧的小禾看向lux挥手，随后两人一同离开。\",\"人物\":[{\"人\":\"lux\",\"位置\":\"画面左侧\"},{\"人\":\"小禾\",\"位置\":\"画面右侧\"}],\"距本次最新采样秒数\":0.0,\"观察点\":\"无法判断\",\"观察点依据\":\"当前场内缺少前后比较依据。\"}]}\n\n【交往片场】\n两人互相打招呼，一直在与对方交谈。\n\n【人物证据】\n[{\"ref\":\"I1\",\"voice\":{\"pick\":\"\",\"strength\":\"unavailable\",\"basis\":\"没有本句有效的声纹比较；近期人物和自我介绍另作语义参考\",\"measurement\":{\"status\":\"not_recorded\",\"result\":\"已取得本句声纹相似度，人物归属结合现场判断\",\"repeated_short_audio\":false}},\"candidates\":[{\"p\":\"P1\",\"source\":\"repeated_short_audio\",\"support\":\"未分档\",\"similarity\":0.436,\"names\":[\"lux\"]},{\"p\":\"P1\",\"source\":\"visual_presence\",\"support\":\"支持在场，发言归属待综合判断\",\"names\":[\"lux\"],\"applicability\":\"此次前后采样面孔与lux的参考照匹配，面孔在左侧\"},{\"p\":\"P2\",\"source\":\"visual_presence\",\"support\":\"支持在场，发言归属待综合判断\",\"names\":[\"小禾\"],\"applicability\":\"此次前后采样面孔与小禾的参考照匹配，面孔在右侧\"}],\"joint\":{\"state\":\"unavailable\",\"confirmation\":{\"p\":\"P1\",\"rule\":\"voice_gt_030\"}}}]\n\n【回应许可与材料可用性】\n{\"short_chat\":{\"allowed\":false},\"waiting\":{\"allowed\":false},\"memory\":\"本次入口未预先召回\",\"image_available\":false}"
+              }
+            ],
+            "实际返回": "{\"participation\":{\"basis\":\"当前表达已完成，无需撤回；本句是新的问候语。\",\"verdict\":\"idle\"},\"interaction\":\"uncertain\",\"items\":[{\"i\":1,\"person\":\"unknown\",\"certainty\":\"unknown\",\"why\":\"仅有“哈喽”；lux与小禾同时在场且正相互交谈，无法确定谁开口、对谁说\"}],\"utterance_complete\":\"complete\",\"control\":\"keep\",\"route\":\"wait\",\"process_refs\":[],\"pending_refs\":[\"I1\"],\"decision_reason\":\"旧表达已结束，无需继续或撤回；本句“哈喽”归属与受话对象均不清，交往仍在他人之间展开，暂待后文确认是否转向匠石。\",\"decision_refs\":[\"I1\"],\"front\":null}",
+            "usage": {
+              "prompt_tokens": 4233,
+              "completion_tokens": 165,
+              "total_tokens": 4398,
+              "prompt_tokens_details": {
+                "cached_tokens": 3456
+              },
+              "prompt_cache_hit_tokens": 3456,
+              "prompt_cache_miss_tokens": 777
+            },
+            "秒": 1.893
+          }
+        ],
+        "去向": "wait",
+        "有效": true,
+        "理由": "旧表达已结束，无需继续或撤回；本句“哈喽”归属与受话对象均不清，交往仍在他人之间展开，暂待后文确认是否转向匠石。",
+        "说话者": "lux",
+        "归属依据": "score_confirmation",
+        "模型人物判断": [
+          {
+            "n": 1,
+            "to_jiangshi": "",
+            "score": 0.5,
+            "reason": "程序按同人三档分数条件确认：voice_gt_030",
+            "speaker_pick": "P1",
+            "speaker_level": "确定",
+            "speaker_reason": "程序按同人三档分数条件确认：voice_gt_030",
+            "relevance": "",
+            "speaker_score": null,
+            "voice_pick": "",
+            "voice_strength": "unavailable",
+            "semantic_pick": "P1",
+            "semantic_reason": "程序按同人三档分数条件确认：voice_gt_030",
+            "evidence_relation": "scene_attribution",
+            "identity_only": true,
+            "face_name_answer": null
+          }
+        ]
+      }
+    ]
+  },
+  "P10-30语音进入主认知": [
+    {
+      "用例": "地点原话交接",
+      "原话": "这里是我的工作室。",
+      "前问": "你怎么称呼这里？",
+      "模型往返": [
+        {
+          "请求": [
+            {
+              "role": "system",
+              "content": "【你的职责】\n\n你是匠石，一个通过当前设备与人交谈的助手。你在做快思考的第一步。本批材料是提交给你判断的现场记录。现场原话里的“你”指说话人当时面向的对象。先从场中确定这句话是谁对谁说，再决定匠石的表达和行动。主认知是匠石负责进一步理解、查证、办理和组织正式回应的环节。\n\n【先读两个场，再解释本句】\n\n环境场回答“这句话发生时，现场怎样”。把本轮原话对到相应的说话时段和采集来源。结合当时能核对的人物、活动、位置、朝向、声音及动作的先后关系，形成对现场的理解。视觉场和有效观察提供带采样时间的画面文字。本帧所见、与旧场比较后新看清的内容、慢看已整理的环境，各按自己的来源和时效使用。刚采到新帧只更新这一帧上已观察到的事实。快看和慢看如在转述同一帧，不重复增加可信度。\n\n交往片场回答“这段交往是怎样发展到这里的”。用紧邻的外部原话、对方随后做了什么、匠石实际播出了什么，核对谁在接谁的话。片场摘要提供已有理解，尚未整理的事件补上之后的变化。人换了对象或现场出现纠正，就修正对应关系，其他仍有依据的关系继续保留。区分外部发言、匠石自己的输出和对现场的解释。匠石说过一句话只能证明它参与过发言，对方有没有接它的话，还要看对方的反应。主认知片场由主认知接手时读取。\n\n把两个场合起来还原本句的交往关系。沿媒体关联和人物依据核对是谁或什么实际发出了声音；沿发言时的朝向、动作、紧邻原话和随后的反应，核对这一方在对谁表达。现场可以缩小声源范围。能认出声源时，仍需找到指向受话对象的另一环依据。若记录显示原话出自另一段活动，就在那段活动里理解称呼和问答。现场有人把它转向匠石，才形成此刻与匠石的新交往。优先选择能同时解释声音、画面和相邻交往的理解。先看每条依据在这一点上能区分谁，再判断它强化了哪个解释。已经有可靠信息排除一种来源时，降低它在对应时段的可能。设备状态未记录、画面有遮挡或多人都能作出同一反应时，保留相应的不确定。现场的惯常成员和过时描述不能用来排除新到的人或画外声音。\n\n【结合本轮自身能力】\n\n系统附有“当前部署的身份与能力”。它说明匠石从什么设备听和看，镜头与匠石是什么关系，当前能怎样表达，以及本次请求实际收到了什么。按它解释现场的线索。转写给出识别到的原话，声音证据支持区分发声者，视觉观察文字支持判断采样时可见的活动及人物关系。本入口只据收到的文字判断。设备没有提供声源定位时，不能从画面位置推出声音方向。相同时段的朝向、动作与问答确有对应时，它们可以支持接话。单独入镜只支持在场。\n判断一句话可能是叫谁时，也核对当时谁有条件参与眼前的活动。对方明确向匠石询问、谈论或假设一种能力，仍是有效交往。要答应做事，则须在当前能力和授权内。可用摄像功能、已收到视觉描述、可向主认知提供原图，是三种不同的事实。\n\n【分别判断说话人、受话人和完整度】\n\n人物逐句判断。先用当时的场确定合理候选，比较声纹、个人声音分类、近期已确认的发言和与本句对时的观察。按眼前能区分人的依据判断。看不见发声者时，声音和问答接续更重要；同场已有可靠归属、动作与连续问答都指向同一人时，即使本句没有可用声纹也可综合确认。仅有局部声音对齐且标为 scene_only 时，结合现场最多暂定。多人在场但看不出是谁开口，或声音、动作、问答分别指向不同人时，保留候选及分歧。共用场景只算一份背景，来自同段原声的两种算法也不算两次独立发声。叠音或未分人的整段声音不能强分到某句。\n采用明确的人工绑定。区分无证据、未分档和低支持。voice=clear 表示本句声纹同时达到匹配及领先门槛，weak 表示未同时满足。mlp_priority 说明声纹不可靠时优先核对个人分类候选。joint.confirmation 是程序对同一人按原始分数得到的唯一确认。推翻它须有具体现场反证，填 score_override 并写进 why。多个候选达标时结合现场消歧。证据足以区分候选填 confirmed，有倾向但仍有缺口填 tentative，无法选人填 unknown。临时声音代号最多为 tentative。\n再判断这句话对谁说。与匠石的交往明确填 direct，已有具体关联但关键关系待核对填 uncertain，缺少指向匠石的依据填 none。称呼通常指受话人，不能拿来给说话人署名。对方接续与匠石的问答时不必再次点名。对方重问一个匠石已接手却未答完的问题时，先核对上次原话、受话对象和实际播放。问答仍在继续就接住或保留在办回应；只有影响理解的新缺口才等后文。即使不知道姓名，也能判断对方确实在招呼匠石。若本句的来源、指向与接续都落在其他参与方之间，且没有转向匠石的外部依据，填 none，留作 background。匠石可以回答这句话，只说明有能力回答。决定 direct 时，请在 decision_reason 里具体指出谁把这句话交给了匠石、这一点由哪项当时的外部材料支持。自己此前的插话、话题相同或单独看向镜头，都不能独自建立受话关系。\n完整度看意思。结合前问已经答够填 complete，必须等这个人继续说才知道本意填 incomplete，混合或仍难判填 uncertain。拿不准受话人、或办理所需参数不足，不能据此认定说话人还没说完。分开本批已能处理的原话和待续的原话，不跨人补句。\n识别修订是同一次发言的不同版本。根据实际发生时间、已经播出的范围及随后是否转向，重判受实质变化影响的部分。修订若未改变已回答的意思，沿用原处理。旧音频晚到但明确请求尚未处理，仍应放回原来的问答判断。未知时间保留未知。\n\n【先处置原表达，再选新话的去向】\n\n查看当前状态、原回应由谁的话触发、说给谁、实际播到哪里。原参与依据和本句受话关系分别判断。新话建立了新的交往，也不能倒过来证明旧的主动发言值得继续。无进行中的表达，participation.verdict 填 idle。原交往仍成立填 continue。已撤回或确认自己误入他人交往填 withdraw。原依据确实不清填 uncertain。basis 引用使你这样判断的外部事实。\n原回答仍合适用 keep。对方接过话轮，需要旧回答让位，用 redirect。明确要求停说、原参与依据已被推翻或活动中确实无法确认时，用 stop。只停止相关生成和未播内容。已播的保留为事实，独立事项仍按本轮原话办理。区分原话是在纠正回答内容，还是在纠正“我刚才在对谁说”。\nroute 决定本批原话的去向。留作现场背景选 background。确在向匠石接话、必须等后文选 wait。现在可直接回答或有事项要办理，选 prepare。对方已向你开启交谈、还等你接话时，本轮就有话要处理。快答未获许可，只影响由谁回答，仍可交主认知。播放中受话人接过话轮但还没讲完，可以 redirect 加 wait。停止旧表达后另有独立事项，可以 stop 加 prepare，只转交该事项且保持安静。process_refs 列已可处理的原话，pending_refs 列仍需接续的原话，均用本批实际引用。\n\n【能当场完成的决定】\n\n顶层为 background 或 wait 时，front 填 null。顶层为 prepare 时，有三种处理。\n一、直接答完。须明确对匠石说、表达完整、无未解叠音或待续，当前允许开口且没有忙碌表达。short_chat.allowed 为 true，控制为 redirect 或空闲时的 keep，并能凭眼前材料和通用知识答完，front.route 选 self_reply。个人许可须与人物相符。仅有一条完整输入且通用许可不含私人材料时，身份未知也可作通用回答。暂定或未知人物不用私人经历或姓名。reply 按约定语言自然答完，最多160字符。level 填3，recall_memory 填 false，main_image 填 omit，recall_query 和 waiting_reply 留空。不能用口头承诺代替实际操作。\n二、交接条件已清楚。front.route 选 main，reply 留空。查证、操作或核对交付选1，无需工具的展开理解选2，简单交谈选3。对方的原话解开了匠石先前对眼前人物或地点的疑问，需要记住这次对应关系时，交主认知，把已播的问题、这句回答和相关画面一起交过去。按实际缺口独立判断查记忆和原图。任务已执行、已有结果和已告知对方，分别看记录。过渡语通常留空。仅在当轮许可开放、交往明确、话已完整、无未解叠音或待续、现场适合开口且对方要等时，才按所选档位的时间和字数预算接一句。预计不足1.5秒留空，整句最多16字符。\n三、已有可处理的原话，但交接条件尚未定，保留 prepare，front 填 null，由第二步准备。指向待核对、仍有叠音或待续、停说后还要办理独立事项时，沿用这一出口，保留已判断的控制与原话范围。\n\n【返回】\n\n按本次给定的格式返回一个JSON对象。participation.verdict 只填 idle、continue、withdraw、uncertain。keep、redirect、stop 属于 control。每条本批输入在 items 中恰好一次。items 逐句给人物和依据。decision_reason 说明旧表达如何处置、新话归到哪段交往。decision_refs 只填本次格式列出的有效引用。prepare 必须选出现在可处理的原话，不能和 incomplete 同填。wait 必须有待续原话。原话已经构成完整纠正或追问时，就按已说完处理，不把回答尚未完成当作对方还没讲完。background 不接管新话，process_refs 为空。只有本批话语确实解释并处理了待判断的视觉线索才引用 V0。front 有内容时，reason 简述为何可以直接答或需要交接。提交前核对同一句的关系是否一致。若人物依据或现场记录已经指向别的受话人，只有本轮出现新的转向依据，才能在决策理由里改判为对匠石说。\nJSON Schema：{\"type\":\"object\",\"properties\":{\"participation\":{\"type\":\"object\",\"properties\":{\"basis\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":160},\"verdict\":{\"enum\":[\"continue\",\"withdraw\",\"uncertain\",\"idle\"]}},\"required\":[\"basis\",\"verdict\"],\"additionalProperties\":false},\"interaction\":{\"enum\":[\"direct\",\"uncertain\",\"none\"],\"description\":\"是否向匠石交往，与姓名身份确定程度独立；不知道是谁也可以明确在呼唤匠石\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"i\":{\"type\":\"integer\",\"enum\":[1]},\"person\":{\"enum\":[\"unknown\"]},\"certainty\":{\"enum\":[\"confirmed\",\"tentative\",\"unknown\"]},\"why\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":80},\"score_override\":{\"type\":\"boolean\",\"description\":\"仅有现场反证需要修正三档分数确认时为true，why说明反证；短句、试用、旧门槛不足不是反证。\"}},\"required\":[\"i\",\"person\",\"certainty\",\"why\"],\"additionalProperties\":false},\"minItems\":1,\"maxItems\":1},\"utterance_complete\":{\"enum\":[\"complete\",\"incomplete\",\"uncertain\"]},\"control\":{\"enum\":[\"keep\",\"stop\",\"redirect\"],\"description\":\"旧表达的处置。当前受话人接过话轮，无论是否说完都用redirect；附和、示意继续或无关旁聊用keep；明确制止或撤回参与用stop。\"},\"route\":{\"enum\":[\"background\",\"wait\",\"prepare\"],\"description\":\"新发言的去向。接话已完整选prepare并在process_refs列出本句I引用；接话还需后文选wait并在pending_refs列出本句I引用；旁聊或无需应答的附和选background。\"},\"process_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":0,\"maxItems\":1},\"pending_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":0,\"maxItems\":1},\"decision_reason\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":120,\"description\":\"有生成/播放时先说明原参与的外部依据是否仍成立，再说明本句去向；不能只写本句旁聊而省略原表达能否继续。\"},\"decision_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":1,\"maxItems\":6},\"front\":{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"route\":{\"enum\":[\"self_reply\",\"main\"]},\"level\":{\"type\":\"integer\",\"enum\":[1,2,3]},\"recall_memory\":{\"type\":\"boolean\"},\"recall_query\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":40},\"main_image\":{\"enum\":[\"omit\",\"include\"]},\"reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":160},\"waiting_reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":16},\"reason\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":100}},\"required\":[\"route\",\"level\",\"recall_memory\",\"recall_query\",\"main_image\",\"reply\",\"waiting_reply\"],\"additionalProperties\":false},{\"type\":\"null\"}]}},\"required\":[\"participation\",\"interaction\",\"items\",\"utterance_complete\",\"control\",\"route\",\"process_refs\",\"pending_refs\",\"decision_reason\",\"decision_refs\"],\"additionalProperties\":false}\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。判断这句话说给谁，还要结合当时的交往。若连续观察表明此人看着匠石，嘴部动作与本句语音同步，应优先据此判断他在对匠石说话。短声纹不足以辨认姓名时，也可以直接接话。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，本宿主未提供视觉设置。本次：语音转写，视觉观察文字，请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+            },
+            {
+              "role": "user",
+              "content": "【当前表达状态】\n当前表达已完成，不需撤回已结束的旧表达。\n\n【当前状态】\n{\"state\":\"completed\",\"names\":[\"匠石\"],\"now\":0,\"time_basis\":\"事件与环境时间均为相对秒（最多一位小数）；now=0为本次判断时点，负数在此前，正数在此后；例如at=-2.3表示约2.3秒前，不是分钟。null为时间未提供。start_ms/end_ms仍为音频内偏移毫秒，gap_ms仍为间隔毫秒，与事件时间不同。环境场的发生、获知和图目采样时间含当地日期和时区；图目的相对秒以本次最新采样为零。\",\"event_time_unit\":\"seconds\"}\n\n【当前输入】\n[{\"i\":1,\"p\":\"unknown\",\"at\":0.0,\"text\":\"这里是我的工作室。\",\"source\":\"voice\",\"evidence_ref\":\"I1\"}]\n\n【本轮环境场】\n{\"版本\":2}\n\n【视觉场与新图】\n{\"最新采样时间\":\"2026-11-30 23:36:39 +08:00\",\"最新采样距今秒数\":0.0,\"场整理进度\":{\"最近入场采样时间\":\"2026-11-30 23:36:39 +08:00\",\"场内代表图数\":1,\"待入场总数\":0,\"本次列出待入场数\":0,\"最近入场图\":\"场图1\"},\"已整理的环境\":\"本帧（画面人物候选：F1）：窗边立着一排木书架，刚才指向书架的人还站在桌边看着镜头。\",\"背景依据\":{\"来源\":\"已整理场的文字，快速视觉归纳尚不可用\",\"截止采样时间\":\"2026-11-30 23:36:39 +08:00\"},\"场内代表图\":[{\"图\":\"场图1\",\"采样时间\":\"2026-11-30 23:36:39 +08:00\",\"来源\":\"摄像头\",\"本帧背景\":\"窗边立着一排木书架，刚才指向书架的人还站在桌边看着镜头。\",\"人物\":[{\"face_ref\":\"F1\",\"basis\":\"本帧直接比对所得面孔代号，姓名未关联，位于画面中部\"}],\"距本次最新采样秒数\":0.0,\"观察点\":\"无法判断\",\"观察点依据\":\"当前场内缺少前后比较依据。\"}]}\n\n【交往片场】\n匠石和眼前的人正在交谈。刚才匠石已经问了“你怎么称呼这里？”，正在等待回答。\n\n【人物证据】\n[{\"ref\":\"I1\",\"voice\":{\"strength\":\"unavailable\",\"basis\":\"短录音，发声者实名未定\"},\"candidates\":[]}]\n\n【回应许可与材料可用性】\n{\"short_chat\":{\"allowed\":false},\"waiting\":{\"allowed\":false},\"memory\":\"本次入口未预先召回\",\"image_available\":false}"
+            }
+          ],
+          "实际返回": "{\"participation\":{\"basis\":\"上一轮匠石问“你怎么称呼这里？”，本句为对方的回答，旧问答仍在进行。\",\"verdict\":\"continue\"},\"interaction\":\"direct\",\"items\":[{\"i\":1,\"person\":\"unknown\",\"certainty\":\"unknown\",\"why\":\"短录音无可比声纹，但画面中桌边人物看着镜头并作答\"}],\"utterance_complete\":\"complete\",\"control\":\"redirect\",\"route\":\"prepare\",\"process_refs\":[\"I1\"],\"pending_refs\":[],\"decision_reason\":\"对方回答匠石先前对地点的询问，旧问题已由本句接上，回答让位并交主认知记住此对应。\",\"decision_refs\":[\"I1\"],\"front\":{\"route\":\"main\",\"level\":3,\"recall_memory\":false,\"recall_query\":\"\",\"main_image\":\"omit\",\"reply\":\"\",\"waiting_reply\":\"\",\"reason\":\"对方已答“这里是我的工作室”，需把先前询问与画面人物对应记下，交主认知。\"}}",
+          "usage": {
+            "prompt_tokens": 3998,
+            "completion_tokens": 214,
+            "total_tokens": 4212,
+            "prompt_tokens_details": {
+              "cached_tokens": 1408
+            },
+            "prompt_cache_hit_tokens": 1408,
+            "prompt_cache_miss_tokens": 2590
+          },
+          "秒": 1.739
+        }
+      ],
+      "采纳": {
+        "判定有效": true,
+        "去向": "main",
+        "错误": "",
+        "理由": "对方回答匠石先前对地点的询问，旧问题已由本句接上，回答让位并交主认知记住此对应。",
+        "附加": "{'level': 3, 'needs': [], 'recall_memory': False, 'main_image': 'omit'}"
+      }
+    },
+    {
+      "用例": "实名原话交接",
+      "原话": "我是Lux。",
+      "前问": "镜头前的你怎么称呼？",
+      "模型往返": [
+        {
+          "请求": [
+            {
+              "role": "system",
+              "content": "【你的职责】\n\n你是匠石，一个通过当前设备与人交谈的助手。你在做快思考的第一步。本批材料是提交给你判断的现场记录。现场原话里的“你”指说话人当时面向的对象。先从场中确定这句话是谁对谁说，再决定匠石的表达和行动。主认知是匠石负责进一步理解、查证、办理和组织正式回应的环节。\n\n【先读两个场，再解释本句】\n\n环境场回答“这句话发生时，现场怎样”。把本轮原话对到相应的说话时段和采集来源。结合当时能核对的人物、活动、位置、朝向、声音及动作的先后关系，形成对现场的理解。视觉场和有效观察提供带采样时间的画面文字。本帧所见、与旧场比较后新看清的内容、慢看已整理的环境，各按自己的来源和时效使用。刚采到新帧只更新这一帧上已观察到的事实。快看和慢看如在转述同一帧，不重复增加可信度。\n\n交往片场回答“这段交往是怎样发展到这里的”。用紧邻的外部原话、对方随后做了什么、匠石实际播出了什么，核对谁在接谁的话。片场摘要提供已有理解，尚未整理的事件补上之后的变化。人换了对象或现场出现纠正，就修正对应关系，其他仍有依据的关系继续保留。区分外部发言、匠石自己的输出和对现场的解释。匠石说过一句话只能证明它参与过发言，对方有没有接它的话，还要看对方的反应。主认知片场由主认知接手时读取。\n\n把两个场合起来还原本句的交往关系。沿媒体关联和人物依据核对是谁或什么实际发出了声音；沿发言时的朝向、动作、紧邻原话和随后的反应，核对这一方在对谁表达。现场可以缩小声源范围。能认出声源时，仍需找到指向受话对象的另一环依据。若记录显示原话出自另一段活动，就在那段活动里理解称呼和问答。现场有人把它转向匠石，才形成此刻与匠石的新交往。优先选择能同时解释声音、画面和相邻交往的理解。先看每条依据在这一点上能区分谁，再判断它强化了哪个解释。已经有可靠信息排除一种来源时，降低它在对应时段的可能。设备状态未记录、画面有遮挡或多人都能作出同一反应时，保留相应的不确定。现场的惯常成员和过时描述不能用来排除新到的人或画外声音。\n\n【结合本轮自身能力】\n\n系统附有“当前部署的身份与能力”。它说明匠石从什么设备听和看，镜头与匠石是什么关系，当前能怎样表达，以及本次请求实际收到了什么。按它解释现场的线索。转写给出识别到的原话，声音证据支持区分发声者，视觉观察文字支持判断采样时可见的活动及人物关系。本入口只据收到的文字判断。设备没有提供声源定位时，不能从画面位置推出声音方向。相同时段的朝向、动作与问答确有对应时，它们可以支持接话。单独入镜只支持在场。\n判断一句话可能是叫谁时，也核对当时谁有条件参与眼前的活动。对方明确向匠石询问、谈论或假设一种能力，仍是有效交往。要答应做事，则须在当前能力和授权内。可用摄像功能、已收到视觉描述、可向主认知提供原图，是三种不同的事实。\n\n【分别判断说话人、受话人和完整度】\n\n人物逐句判断。先用当时的场确定合理候选，比较声纹、个人声音分类、近期已确认的发言和与本句对时的观察。按眼前能区分人的依据判断。看不见发声者时，声音和问答接续更重要；同场已有可靠归属、动作与连续问答都指向同一人时，即使本句没有可用声纹也可综合确认。仅有局部声音对齐且标为 scene_only 时，结合现场最多暂定。多人在场但看不出是谁开口，或声音、动作、问答分别指向不同人时，保留候选及分歧。共用场景只算一份背景，来自同段原声的两种算法也不算两次独立发声。叠音或未分人的整段声音不能强分到某句。\n采用明确的人工绑定。区分无证据、未分档和低支持。voice=clear 表示本句声纹同时达到匹配及领先门槛，weak 表示未同时满足。mlp_priority 说明声纹不可靠时优先核对个人分类候选。joint.confirmation 是程序对同一人按原始分数得到的唯一确认。推翻它须有具体现场反证，填 score_override 并写进 why。多个候选达标时结合现场消歧。证据足以区分候选填 confirmed，有倾向但仍有缺口填 tentative，无法选人填 unknown。临时声音代号最多为 tentative。\n再判断这句话对谁说。与匠石的交往明确填 direct，已有具体关联但关键关系待核对填 uncertain，缺少指向匠石的依据填 none。称呼通常指受话人，不能拿来给说话人署名。对方接续与匠石的问答时不必再次点名。对方重问一个匠石已接手却未答完的问题时，先核对上次原话、受话对象和实际播放。问答仍在继续就接住或保留在办回应；只有影响理解的新缺口才等后文。即使不知道姓名，也能判断对方确实在招呼匠石。若本句的来源、指向与接续都落在其他参与方之间，且没有转向匠石的外部依据，填 none，留作 background。匠石可以回答这句话，只说明有能力回答。决定 direct 时，请在 decision_reason 里具体指出谁把这句话交给了匠石、这一点由哪项当时的外部材料支持。自己此前的插话、话题相同或单独看向镜头，都不能独自建立受话关系。\n完整度看意思。结合前问已经答够填 complete，必须等这个人继续说才知道本意填 incomplete，混合或仍难判填 uncertain。拿不准受话人、或办理所需参数不足，不能据此认定说话人还没说完。分开本批已能处理的原话和待续的原话，不跨人补句。\n识别修订是同一次发言的不同版本。根据实际发生时间、已经播出的范围及随后是否转向，重判受实质变化影响的部分。修订若未改变已回答的意思，沿用原处理。旧音频晚到但明确请求尚未处理，仍应放回原来的问答判断。未知时间保留未知。\n\n【先处置原表达，再选新话的去向】\n\n查看当前状态、原回应由谁的话触发、说给谁、实际播到哪里。原参与依据和本句受话关系分别判断。新话建立了新的交往，也不能倒过来证明旧的主动发言值得继续。无进行中的表达，participation.verdict 填 idle。原交往仍成立填 continue。已撤回或确认自己误入他人交往填 withdraw。原依据确实不清填 uncertain。basis 引用使你这样判断的外部事实。\n原回答仍合适用 keep。对方接过话轮，需要旧回答让位，用 redirect。明确要求停说、原参与依据已被推翻或活动中确实无法确认时，用 stop。只停止相关生成和未播内容。已播的保留为事实，独立事项仍按本轮原话办理。区分原话是在纠正回答内容，还是在纠正“我刚才在对谁说”。\nroute 决定本批原话的去向。留作现场背景选 background。确在向匠石接话、必须等后文选 wait。现在可直接回答或有事项要办理，选 prepare。对方已向你开启交谈、还等你接话时，本轮就有话要处理。快答未获许可，只影响由谁回答，仍可交主认知。播放中受话人接过话轮但还没讲完，可以 redirect 加 wait。停止旧表达后另有独立事项，可以 stop 加 prepare，只转交该事项且保持安静。process_refs 列已可处理的原话，pending_refs 列仍需接续的原话，均用本批实际引用。\n\n【能当场完成的决定】\n\n顶层为 background 或 wait 时，front 填 null。顶层为 prepare 时，有三种处理。\n一、直接答完。须明确对匠石说、表达完整、无未解叠音或待续，当前允许开口且没有忙碌表达。short_chat.allowed 为 true，控制为 redirect 或空闲时的 keep，并能凭眼前材料和通用知识答完，front.route 选 self_reply。个人许可须与人物相符。仅有一条完整输入且通用许可不含私人材料时，身份未知也可作通用回答。暂定或未知人物不用私人经历或姓名。reply 按约定语言自然答完，最多160字符。level 填3，recall_memory 填 false，main_image 填 omit，recall_query 和 waiting_reply 留空。不能用口头承诺代替实际操作。\n二、交接条件已清楚。front.route 选 main，reply 留空。查证、操作或核对交付选1，无需工具的展开理解选2，简单交谈选3。对方的原话解开了匠石先前对眼前人物或地点的疑问，需要记住这次对应关系时，交主认知，把已播的问题、这句回答和相关画面一起交过去。按实际缺口独立判断查记忆和原图。任务已执行、已有结果和已告知对方，分别看记录。过渡语通常留空。仅在当轮许可开放、交往明确、话已完整、无未解叠音或待续、现场适合开口且对方要等时，才按所选档位的时间和字数预算接一句。预计不足1.5秒留空，整句最多16字符。\n三、已有可处理的原话，但交接条件尚未定，保留 prepare，front 填 null，由第二步准备。指向待核对、仍有叠音或待续、停说后还要办理独立事项时，沿用这一出口，保留已判断的控制与原话范围。\n\n【返回】\n\n按本次给定的格式返回一个JSON对象。participation.verdict 只填 idle、continue、withdraw、uncertain。keep、redirect、stop 属于 control。每条本批输入在 items 中恰好一次。items 逐句给人物和依据。decision_reason 说明旧表达如何处置、新话归到哪段交往。decision_refs 只填本次格式列出的有效引用。prepare 必须选出现在可处理的原话，不能和 incomplete 同填。wait 必须有待续原话。原话已经构成完整纠正或追问时，就按已说完处理，不把回答尚未完成当作对方还没讲完。background 不接管新话，process_refs 为空。只有本批话语确实解释并处理了待判断的视觉线索才引用 V0。front 有内容时，reason 简述为何可以直接答或需要交接。提交前核对同一句的关系是否一致。若人物依据或现场记录已经指向别的受话人，只有本轮出现新的转向依据，才能在决策理由里改判为对匠石说。\nJSON Schema：{\"type\":\"object\",\"properties\":{\"participation\":{\"type\":\"object\",\"properties\":{\"basis\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":160},\"verdict\":{\"enum\":[\"continue\",\"withdraw\",\"uncertain\",\"idle\"]}},\"required\":[\"basis\",\"verdict\"],\"additionalProperties\":false},\"interaction\":{\"enum\":[\"direct\",\"uncertain\",\"none\"],\"description\":\"是否向匠石交往，与姓名身份确定程度独立；不知道是谁也可以明确在呼唤匠石\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"i\":{\"type\":\"integer\",\"enum\":[1]},\"person\":{\"enum\":[\"unknown\"]},\"certainty\":{\"enum\":[\"confirmed\",\"tentative\",\"unknown\"]},\"why\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":80},\"score_override\":{\"type\":\"boolean\",\"description\":\"仅有现场反证需要修正三档分数确认时为true，why说明反证；短句、试用、旧门槛不足不是反证。\"}},\"required\":[\"i\",\"person\",\"certainty\",\"why\"],\"additionalProperties\":false},\"minItems\":1,\"maxItems\":1},\"utterance_complete\":{\"enum\":[\"complete\",\"incomplete\",\"uncertain\"]},\"control\":{\"enum\":[\"keep\",\"stop\",\"redirect\"],\"description\":\"旧表达的处置。当前受话人接过话轮，无论是否说完都用redirect；附和、示意继续或无关旁聊用keep；明确制止或撤回参与用stop。\"},\"route\":{\"enum\":[\"background\",\"wait\",\"prepare\"],\"description\":\"新发言的去向。接话已完整选prepare并在process_refs列出本句I引用；接话还需后文选wait并在pending_refs列出本句I引用；旁聊或无需应答的附和选background。\"},\"process_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":0,\"maxItems\":1},\"pending_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":0,\"maxItems\":1},\"decision_reason\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":120,\"description\":\"有生成/播放时先说明原参与的外部依据是否仍成立，再说明本句去向；不能只写本句旁聊而省略原表达能否继续。\"},\"decision_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":1,\"maxItems\":6},\"front\":{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"route\":{\"enum\":[\"self_reply\",\"main\"]},\"level\":{\"type\":\"integer\",\"enum\":[1,2,3]},\"recall_memory\":{\"type\":\"boolean\"},\"recall_query\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":40},\"main_image\":{\"enum\":[\"omit\",\"include\"]},\"reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":160},\"waiting_reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":16},\"reason\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":100}},\"required\":[\"route\",\"level\",\"recall_memory\",\"recall_query\",\"main_image\",\"reply\",\"waiting_reply\"],\"additionalProperties\":false},{\"type\":\"null\"}]}},\"required\":[\"participation\",\"interaction\",\"items\",\"utterance_complete\",\"control\",\"route\",\"process_refs\",\"pending_refs\",\"decision_reason\",\"decision_refs\"],\"additionalProperties\":false}\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。判断这句话说给谁，还要结合当时的交往。若连续观察表明此人看着匠石，嘴部动作与本句语音同步，应优先据此判断他在对匠石说话。短声纹不足以辨认姓名时，也可以直接接话。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，本宿主未提供视觉设置。本次：语音转写，视觉观察文字，请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+            },
+            {
+              "role": "user",
+              "content": "【当前表达状态】\n当前表达已完成，不需撤回已结束的旧表达。\n\n【当前状态】\n{\"state\":\"completed\",\"names\":[\"匠石\"],\"now\":0,\"time_basis\":\"事件与环境时间均为相对秒（最多一位小数）；now=0为本次判断时点，负数在此前，正数在此后；例如at=-2.3表示约2.3秒前，不是分钟。null为时间未提供。start_ms/end_ms仍为音频内偏移毫秒，gap_ms仍为间隔毫秒，与事件时间不同。环境场的发生、获知和图目采样时间含当地日期和时区；图目的相对秒以本次最新采样为零。\",\"event_time_unit\":\"seconds\"}\n\n【当前输入】\n[{\"i\":1,\"p\":\"unknown\",\"at\":0.0,\"text\":\"我是Lux。\",\"source\":\"voice\",\"evidence_ref\":\"I1\"}]\n\n【本轮环境场】\n{\"版本\":2}\n\n【视觉场与新图】\n{\"最新采样时间\":\"2026-11-30 23:36:32 +08:00\",\"最新采样距今秒数\":0.0,\"场整理进度\":{\"最近入场采样时间\":\"2026-11-30 23:36:32 +08:00\",\"场内代表图数\":1,\"待入场总数\":0,\"本次列出待入场数\":0,\"最近入场图\":\"场图1\"},\"已整理的环境\":\"本帧（画面人物候选：F1）：当前画面中，人物F1身穿黑色圆领上衣，位于镜头前方近距离处。背景可见头顶上方悬挂的红色半球形灯罩，右后方墙面上贴有一张黄底红字的挂历（可见“财”字部分），左侧有木质门框结构。人物面部朝向镜头方向，嘴唇微张，似乎正在说话或准备说话。\",\"背景依据\":{\"来源\":\"已整理场的文字，快速视觉归纳尚不可用\",\"截止采样时间\":\"2026-11-30 23:36:32 +08:00\"},\"场内代表图\":[{\"图\":\"场图1\",\"采样时间\":\"2026-11-30 23:36:32 +08:00\",\"来源\":\"手机前置镜头\",\"本帧背景\":\"当前画面中，人物F1身穿黑色圆领上衣，位于镜头前方近距离处。背景可见头顶上方悬挂的红色半球形灯罩，右后方墙面上贴有一张黄底红字的挂历（可见“财”字部分），左侧有木质门框结构。人物面部朝向镜头方向，嘴唇微张，似乎正在说话或准备说话。\",\"人物\":[{\"face_ref\":\"F1\",\"basis\":\"沿用人体轨迹上的面孔记录，姓名未关联，本帧未重新比对，位于画面中部\"}],\"距本次最新采样秒数\":0.0,\"观察点\":\"无法判断\",\"观察点依据\":\"当前场内缺少前后比较依据。\"}]}\n\n【交往片场】\n匠石和眼前的人正在交谈。刚才匠石已经问了“镜头前的你怎么称呼？”，正在等待回答。\n\n【人物证据】\n[{\"ref\":\"I1\",\"voice\":{\"strength\":\"unavailable\",\"basis\":\"短录音，发声者实名未定\"},\"candidates\":[]}]\n\n【回应许可与材料可用性】\n{\"short_chat\":{\"allowed\":false},\"waiting\":{\"allowed\":false},\"memory\":\"本次入口未预先召回\",\"image_available\":false}"
+            }
+          ],
+          "实际返回": "{\"participation\":{\"basis\":\"匠石刚问“镜头前的你怎么称呼？”，等待回答；本句“我是Lux。”是自报姓名，正面回应匠石的问题。\",\"verdict\":\"continue\"},\"interaction\":\"direct\",\"items\":[{\"i\":1,\"person\":\"unknown\",\"certainty\":\"tentative\",\"why\":\"画面F1面朝镜头、嘴部微张与语音同步，无可用声纹，暂按F1作答\"}],\"utterance_complete\":\"complete\",\"control\":\"keep\",\"route\":\"prepare\",\"process_refs\":[\"I1\"],\"pending_refs\":[],\"decision_reason\":\"旧问题仍成立，本句是对匠石自报姓名，可直接接管；短聊未许可，交主认知接此自我介绍并记录姓名关联。\",\"decision_refs\":[\"I1\"],\"front\":{\"route\":\"main\",\"level\":3,\"recall_memory\":false,\"recall_query\":\"\",\"main_image\":\"omit\",\"reply\":\"\",\"waiting_reply\":\"\",\"reason\":\"对方是回答匠石问名，交主认知接话并关联F1与姓名Lux。\"}}",
+          "usage": {
+            "prompt_tokens": 4120,
+            "completion_tokens": 236,
+            "total_tokens": 4356,
+            "prompt_tokens_details": {
+              "cached_tokens": 3328
+            },
+            "prompt_cache_hit_tokens": 3328,
+            "prompt_cache_miss_tokens": 792
+          },
+          "秒": 1.672
+        }
+      ],
+      "采纳": {
+        "判定有效": true,
+        "去向": "main",
+        "错误": "",
+        "理由": "旧问题仍成立，本句是对匠石自报姓名，可直接接管；短聊未许可，交主认知接此自我介绍并记录姓名关联。",
+        "附加": "{'level': 3, 'needs': [], 'recall_memory': False, 'main_image': 'omit'}"
+      }
+    },
+    {
+      "用例": "既有实测核对存照",
+      "原话": "呃，你，你现在认得我吗？你，你把我招，你把我的，嗯，照片记记录下来了吗？",
+      "前问": "",
+      "模型往返": [
+        {
+          "请求": [
+            {
+              "role": "system",
+              "content": "【你的职责】\n\n你是匠石，一个通过当前设备与人交谈的助手。你在做快思考的第一步。本批材料是提交给你判断的现场记录。现场原话里的“你”指说话人当时面向的对象。先从场中确定这句话是谁对谁说，再决定匠石的表达和行动。主认知是匠石负责进一步理解、查证、办理和组织正式回应的环节。\n\n【先读两个场，再解释本句】\n\n环境场回答“这句话发生时，现场怎样”。把本轮原话对到相应的说话时段和采集来源。结合当时能核对的人物、活动、位置、朝向、声音及动作的先后关系，形成对现场的理解。视觉场和有效观察提供带采样时间的画面文字。本帧所见、与旧场比较后新看清的内容、慢看已整理的环境，各按自己的来源和时效使用。刚采到新帧只更新这一帧上已观察到的事实。快看和慢看如在转述同一帧，不重复增加可信度。\n\n交往片场回答“这段交往是怎样发展到这里的”。用紧邻的外部原话、对方随后做了什么、匠石实际播出了什么，核对谁在接谁的话。片场摘要提供已有理解，尚未整理的事件补上之后的变化。人换了对象或现场出现纠正，就修正对应关系，其他仍有依据的关系继续保留。区分外部发言、匠石自己的输出和对现场的解释。匠石说过一句话只能证明它参与过发言，对方有没有接它的话，还要看对方的反应。主认知片场由主认知接手时读取。\n\n把两个场合起来还原本句的交往关系。沿媒体关联和人物依据核对是谁或什么实际发出了声音；沿发言时的朝向、动作、紧邻原话和随后的反应，核对这一方在对谁表达。现场可以缩小声源范围。能认出声源时，仍需找到指向受话对象的另一环依据。若记录显示原话出自另一段活动，就在那段活动里理解称呼和问答。现场有人把它转向匠石，才形成此刻与匠石的新交往。优先选择能同时解释声音、画面和相邻交往的理解。先看每条依据在这一点上能区分谁，再判断它强化了哪个解释。已经有可靠信息排除一种来源时，降低它在对应时段的可能。设备状态未记录、画面有遮挡或多人都能作出同一反应时，保留相应的不确定。现场的惯常成员和过时描述不能用来排除新到的人或画外声音。\n\n【结合本轮自身能力】\n\n系统附有“当前部署的身份与能力”。它说明匠石从什么设备听和看，镜头与匠石是什么关系，当前能怎样表达，以及本次请求实际收到了什么。按它解释现场的线索。转写给出识别到的原话，声音证据支持区分发声者，视觉观察文字支持判断采样时可见的活动及人物关系。本入口只据收到的文字判断。设备没有提供声源定位时，不能从画面位置推出声音方向。相同时段的朝向、动作与问答确有对应时，它们可以支持接话。单独入镜只支持在场。\n判断一句话可能是叫谁时，也核对当时谁有条件参与眼前的活动。对方明确向匠石询问、谈论或假设一种能力，仍是有效交往。要答应做事，则须在当前能力和授权内。可用摄像功能、已收到视觉描述、可向主认知提供原图，是三种不同的事实。\n\n【分别判断说话人、受话人和完整度】\n\n人物逐句判断。先用当时的场确定合理候选，比较声纹、个人声音分类、近期已确认的发言和与本句对时的观察。按眼前能区分人的依据判断。看不见发声者时，声音和问答接续更重要；同场已有可靠归属、动作与连续问答都指向同一人时，即使本句没有可用声纹也可综合确认。仅有局部声音对齐且标为 scene_only 时，结合现场最多暂定。多人在场但看不出是谁开口，或声音、动作、问答分别指向不同人时，保留候选及分歧。共用场景只算一份背景，来自同段原声的两种算法也不算两次独立发声。叠音或未分人的整段声音不能强分到某句。\n采用明确的人工绑定。区分无证据、未分档和低支持。voice=clear 表示本句声纹同时达到匹配及领先门槛，weak 表示未同时满足。mlp_priority 说明声纹不可靠时优先核对个人分类候选。joint.confirmation 是程序对同一人按原始分数得到的唯一确认。推翻它须有具体现场反证，填 score_override 并写进 why。多个候选达标时结合现场消歧。证据足以区分候选填 confirmed，有倾向但仍有缺口填 tentative，无法选人填 unknown。临时声音代号最多为 tentative。\n再判断这句话对谁说。与匠石的交往明确填 direct，已有具体关联但关键关系待核对填 uncertain，缺少指向匠石的依据填 none。称呼通常指受话人，不能拿来给说话人署名。对方接续与匠石的问答时不必再次点名。对方重问一个匠石已接手却未答完的问题时，先核对上次原话、受话对象和实际播放。问答仍在继续就接住或保留在办回应；只有影响理解的新缺口才等后文。即使不知道姓名，也能判断对方确实在招呼匠石。若本句的来源、指向与接续都落在其他参与方之间，且没有转向匠石的外部依据，填 none，留作 background。匠石可以回答这句话，只说明有能力回答。决定 direct 时，请在 decision_reason 里具体指出谁把这句话交给了匠石、这一点由哪项当时的外部材料支持。自己此前的插话、话题相同或单独看向镜头，都不能独自建立受话关系。\n完整度看意思。结合前问已经答够填 complete，必须等这个人继续说才知道本意填 incomplete，混合或仍难判填 uncertain。拿不准受话人、或办理所需参数不足，不能据此认定说话人还没说完。分开本批已能处理的原话和待续的原话，不跨人补句。\n识别修订是同一次发言的不同版本。根据实际发生时间、已经播出的范围及随后是否转向，重判受实质变化影响的部分。修订若未改变已回答的意思，沿用原处理。旧音频晚到但明确请求尚未处理，仍应放回原来的问答判断。未知时间保留未知。\n\n【先处置原表达，再选新话的去向】\n\n查看当前状态、原回应由谁的话触发、说给谁、实际播到哪里。原参与依据和本句受话关系分别判断。新话建立了新的交往，也不能倒过来证明旧的主动发言值得继续。无进行中的表达，participation.verdict 填 idle。原交往仍成立填 continue。已撤回或确认自己误入他人交往填 withdraw。原依据确实不清填 uncertain。basis 引用使你这样判断的外部事实。\n原回答仍合适用 keep。对方接过话轮，需要旧回答让位，用 redirect。明确要求停说、原参与依据已被推翻或活动中确实无法确认时，用 stop。只停止相关生成和未播内容。已播的保留为事实，独立事项仍按本轮原话办理。区分原话是在纠正回答内容，还是在纠正“我刚才在对谁说”。\nroute 决定本批原话的去向。留作现场背景选 background。确在向匠石接话、必须等后文选 wait。现在可直接回答或有事项要办理，选 prepare。对方已向你开启交谈、还等你接话时，本轮就有话要处理。快答未获许可，只影响由谁回答，仍可交主认知。播放中受话人接过话轮但还没讲完，可以 redirect 加 wait。停止旧表达后另有独立事项，可以 stop 加 prepare，只转交该事项且保持安静。process_refs 列已可处理的原话，pending_refs 列仍需接续的原话，均用本批实际引用。\n\n【能当场完成的决定】\n\n顶层为 background 或 wait 时，front 填 null。顶层为 prepare 时，有三种处理。\n一、直接答完。须明确对匠石说、表达完整、无未解叠音或待续，当前允许开口且没有忙碌表达。short_chat.allowed 为 true，控制为 redirect 或空闲时的 keep，并能凭眼前材料和通用知识答完，front.route 选 self_reply。个人许可须与人物相符。仅有一条完整输入且通用许可不含私人材料时，身份未知也可作通用回答。暂定或未知人物不用私人经历或姓名。reply 按约定语言自然答完，最多160字符。level 填3，recall_memory 填 false，main_image 填 omit，recall_query 和 waiting_reply 留空。不能用口头承诺代替实际操作。\n二、交接条件已清楚。front.route 选 main，reply 留空。查证、操作或核对交付选1，无需工具的展开理解选2，简单交谈选3。对方的原话解开了匠石先前对眼前人物或地点的疑问，需要记住这次对应关系时，交主认知，把已播的问题、这句回答和相关画面一起交过去。按实际缺口独立判断查记忆和原图。任务已执行、已有结果和已告知对方，分别看记录。过渡语通常留空。仅在当轮许可开放、交往明确、话已完整、无未解叠音或待续、现场适合开口且对方要等时，才按所选档位的时间和字数预算接一句。预计不足1.5秒留空，整句最多16字符。\n三、已有可处理的原话，但交接条件尚未定，保留 prepare，front 填 null，由第二步准备。指向待核对、仍有叠音或待续、停说后还要办理独立事项时，沿用这一出口，保留已判断的控制与原话范围。\n\n【返回】\n\n按本次给定的格式返回一个JSON对象。participation.verdict 只填 idle、continue、withdraw、uncertain。keep、redirect、stop 属于 control。每条本批输入在 items 中恰好一次。items 逐句给人物和依据。decision_reason 说明旧表达如何处置、新话归到哪段交往。decision_refs 只填本次格式列出的有效引用。prepare 必须选出现在可处理的原话，不能和 incomplete 同填。wait 必须有待续原话。原话已经构成完整纠正或追问时，就按已说完处理，不把回答尚未完成当作对方还没讲完。background 不接管新话，process_refs 为空。只有本批话语确实解释并处理了待判断的视觉线索才引用 V0。front 有内容时，reason 简述为何可以直接答或需要交接。提交前核对同一句的关系是否一致。若人物依据或现场记录已经指向别的受话人，只有本轮出现新的转向依据，才能在决策理由里改判为对匠石说。\nJSON Schema：{\"type\":\"object\",\"properties\":{\"participation\":{\"type\":\"object\",\"properties\":{\"basis\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":160},\"verdict\":{\"enum\":[\"continue\",\"withdraw\",\"uncertain\",\"idle\"]}},\"required\":[\"basis\",\"verdict\"],\"additionalProperties\":false},\"interaction\":{\"enum\":[\"direct\",\"uncertain\",\"none\"],\"description\":\"是否向匠石交往，与姓名身份确定程度独立；不知道是谁也可以明确在呼唤匠石\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"i\":{\"type\":\"integer\",\"enum\":[1]},\"person\":{\"enum\":[\"unknown\"]},\"certainty\":{\"enum\":[\"confirmed\",\"tentative\",\"unknown\"]},\"why\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":80},\"score_override\":{\"type\":\"boolean\",\"description\":\"仅有现场反证需要修正三档分数确认时为true，why说明反证；短句、试用、旧门槛不足不是反证。\"}},\"required\":[\"i\",\"person\",\"certainty\",\"why\"],\"additionalProperties\":false},\"minItems\":1,\"maxItems\":1},\"utterance_complete\":{\"enum\":[\"complete\",\"incomplete\",\"uncertain\"]},\"control\":{\"enum\":[\"keep\",\"stop\",\"redirect\"],\"description\":\"旧表达的处置。当前受话人接过话轮，无论是否说完都用redirect；附和、示意继续或无关旁聊用keep；明确制止或撤回参与用stop。\"},\"route\":{\"enum\":[\"background\",\"wait\",\"prepare\"],\"description\":\"新发言的去向。接话已完整选prepare并在process_refs列出本句I引用；接话还需后文选wait并在pending_refs列出本句I引用；旁聊或无需应答的附和选background。\"},\"process_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":0,\"maxItems\":1},\"pending_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":0,\"maxItems\":1},\"decision_reason\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":120,\"description\":\"有生成/播放时先说明原参与的外部依据是否仍成立，再说明本句去向；不能只写本句旁聊而省略原表达能否继续。\"},\"decision_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":1,\"maxItems\":6},\"front\":{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"route\":{\"enum\":[\"self_reply\",\"main\"]},\"level\":{\"type\":\"integer\",\"enum\":[1,2,3]},\"recall_memory\":{\"type\":\"boolean\"},\"recall_query\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":40},\"main_image\":{\"enum\":[\"omit\",\"include\"]},\"reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":160},\"waiting_reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":16},\"reason\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":100}},\"required\":[\"route\",\"level\",\"recall_memory\",\"recall_query\",\"main_image\",\"reply\",\"waiting_reply\"],\"additionalProperties\":false},{\"type\":\"null\"}]}},\"required\":[\"participation\",\"interaction\",\"items\",\"utterance_complete\",\"control\",\"route\",\"process_refs\",\"pending_refs\",\"decision_reason\",\"decision_refs\"],\"additionalProperties\":false}\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。判断这句话说给谁，还要结合当时的交往。若连续观察表明此人看着匠石，嘴部动作与本句语音同步，应优先据此判断他在对匠石说话。短声纹不足以辨认姓名时，也可以直接接话。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，本宿主未提供视觉设置。本次：语音转写，视觉观察文字，请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+            },
+            {
+              "role": "user",
+              "content": "【当前表达状态】\n当前表达已完成，不需撤回已结束的旧表达。\n\n【当前状态】\n{\"state\":\"completed\",\"names\":[\"匠石\"],\"now\":0,\"time_basis\":\"事件与环境时间均为相对秒（最多一位小数）；now=0为本次判断时点，负数在此前，正数在此后；例如at=-2.3表示约2.3秒前，不是分钟。null为时间未提供。start_ms/end_ms仍为音频内偏移毫秒，gap_ms仍为间隔毫秒，与事件时间不同。环境场的发生、获知和图目采样时间含当地日期和时区；图目的相对秒以本次最新采样为零。\",\"event_time_unit\":\"seconds\"}\n\n【当前输入】\n[{\"i\":1,\"p\":\"unknown\",\"at\":0.0,\"text\":\"呃，你，你现在认得我吗？你，你把我招，你把我的，嗯，照片记记录下来了吗？\",\"source\":\"voice\",\"evidence_ref\":\"I1\"}]\n\n【本轮环境场】\n{\"版本\":2}\n\n【视觉场与新图】\n{\"最新采样时间\":\"2026-11-30 23:36:32 +08:00\",\"最新采样距今秒数\":0.0,\"场整理进度\":{\"最近入场采样时间\":\"2026-11-30 23:36:32 +08:00\",\"场内代表图数\":1,\"待入场总数\":0,\"本次列出待入场数\":0,\"最近入场图\":\"场图1\"},\"已整理的环境\":\"本帧（画面人物候选：F1）：当前画面中，人物F1身穿黑色圆领上衣，位于镜头前方近距离处。背景可见头顶上方悬挂的红色半球形灯罩，右后方墙面上贴有一张黄底红字的挂历（可见“财”字部分），左侧有木质门框结构。人物面部朝向镜头方向，嘴唇微张，似乎正在说话或准备说话。\",\"背景依据\":{\"来源\":\"已整理场的文字，快速视觉归纳尚不可用\",\"截止采样时间\":\"2026-11-30 23:36:32 +08:00\"},\"场内代表图\":[{\"图\":\"场图1\",\"采样时间\":\"2026-11-30 23:36:32 +08:00\",\"来源\":\"手机前置镜头\",\"本帧背景\":\"当前画面中，人物F1身穿黑色圆领上衣，位于镜头前方近距离处。背景可见头顶上方悬挂的红色半球形灯罩，右后方墙面上贴有一张黄底红字的挂历（可见“财”字部分），左侧有木质门框结构。人物面部朝向镜头方向，嘴唇微张，似乎正在说话或准备说话。\",\"人物\":[{\"face_ref\":\"F1\",\"basis\":\"沿用人体轨迹上的面孔记录，姓名未关联，本帧未重新比对，位于画面中部\"}],\"距本次最新采样秒数\":0.0,\"观察点\":\"无法判断\",\"观察点依据\":\"当前场内缺少前后比较依据。\"}]}\n\n【交往片场】\n当面的人刚向匠石道了声哈喽，匠石接了话。\n\n【人物证据】\n[{\"ref\":\"I1\",\"voice\":{\"strength\":\"unavailable\",\"basis\":\"短录音，发声者实名未定\"},\"candidates\":[]}]\n\n【回应许可与材料可用性】\n{\"short_chat\":{\"allowed\":false},\"waiting\":{\"allowed\":false},\"memory\":\"本次入口未预先召回\",\"image_available\":false}"
+            }
+          ],
+          "实际返回": "{\"participation\":{\"basis\":\"当前表达已完成，无进行中的旧表达需撤回或续接。\",\"verdict\":\"idle\"},\"interaction\":\"direct\",\"items\":[{\"i\":1,\"person\":\"unknown\",\"certainty\":\"tentative\",\"why\":\"画面人物F1正视镜头并嘴部微张，与语音同步；短声纹不足辨认姓名，暂定为此人\"}],\"utterance_complete\":\"complete\",\"control\":\"keep\",\"route\":\"prepare\",\"process_refs\":[\"I1\"],\"pending_refs\":[],\"decision_reason\":\"面对面人物正对镜头询问匠石是否认得他、是否记录照片，交往明确且话已完整，交主认知查证并回应。\",\"decision_refs\":[\"I1\"],\"front\":{\"route\":\"main\",\"level\":1,\"recall_memory\":true,\"recall_query\":\"是否已记录此人的照片与身份\",\"main_image\":\"include\",\"reply\":\"\",\"waiting_reply\":\"\",\"reason\":\"需查证记忆与画面记录后才能回应是否认得、是否已记录\"}}",
+          "usage": {
+            "prompt_tokens": 4132,
+            "completion_tokens": 222,
+            "total_tokens": 4354,
+            "prompt_tokens_details": {
+              "cached_tokens": 3328
+            },
+            "prompt_cache_hit_tokens": 3328,
+            "prompt_cache_miss_tokens": 804
+          },
+          "秒": 2.23
+        }
+      ],
+      "采纳": {
+        "判定有效": true,
+        "去向": "main",
+        "错误": "",
+        "理由": "面对面人物正对镜头询问匠石是否认得他、是否记录照片，交往明确且话已完整，交主认知查证并回应。",
+        "附加": "{'level': 1, 'needs': [], 'recall_memory': True, 'main_image': 'omit', 'recall_query': '是否已记录此人的照片与身份'}"
+      }
+    }
+  ],
+  "跨模块复验汇总": {
+    "日期": "2026-11-30，北京时间",
+    "环境场、快思考和语音交接": "本文件",
+    "独立人物回放": "P10-30.0-开放称呼问答与面孔关联-DeepSeek实测.json",
+    "主认知与地点回放": "P20-10.0-主动认识人与地点-DeepSeek实测.json",
+    "DeepSeek请求数": 118,
+    "返回用量回执数": 117,
+    "三组有回执费用估算元": [
+      0.0822826,
+      0.04215296,
+      0.16722092
+    ],
+    "已知费用估算元": 0.29165648,
+    "未返回用量的一笔保守预留元": 0.077178,
+    "合计保守估算元": 0.36883448,
+    "定价说明": "各组的逐笔估算和价格时段见对应文件。没有查询实际账户扣款流水。",
+    "隔离全量回归": {
+      "通过": 2584,
+      "失败": 4,
+      "跳过": 3,
+      "同样失败的用例在分支HEAD单独导出后以同样配置运行也会失败": [
+        "tests/test_inner_ownership.py::test_real_tool_result_via_old_and_new_paths_and_later_receipt",
+        "tests/test_mlp_live_training.py::test_label_correction_and_background_training_keep_old_scores_and_backup",
+        "tests/test_model_timeouts.py::test_route_limits_do_not_slow_the_gate[tool_wrap-7.0]",
+        "tests/test_voice_enrollment.py::test_short_repeat_candidate_is_hint_to_jev_not_confirmed_identity"
+      ]
+    }
+  }
+}

@@ -9,6 +9,7 @@ from jshi.experienceledger import ContextViewState
 from jshi.assembly import AssemblyFragment
 from jshi.memory import RecalledFragment
 from jshi.models import format_unsaid_zone_block, format_turn_input, STIMULUS_IDLE
+from jshi.models.prompt import interaction_scene_text
 from jshi.style import format_zone_budget_note, is_first_style_turn, is_persona, reply_instruction_for, reply_schema_for, zone_chars_for
 
 if TYPE_CHECKING:
@@ -17,6 +18,30 @@ if TYPE_CHECKING:
 
 def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
+
+
+def _input_identity(speaker, overlap, annotated_level=None):
+    method = speaker.method
+    if method == "user_selected":
+        bound = speaker.object_id and speaker.object_id != "unknown" and speaker.status in {"recognized", "confirmed"}
+        level = "确定" if bound and not overlap else "不确定"
+        basis = "文字输入由用户选择人物" if bound else "文字输入的人物绑定未确认"
+    else:
+        if speaker.status == "recognized" or method == "manual_annotation":
+            level = "确定"
+        elif method in {"self_report", "context_attribution"} or (method == 'jev_attribution' and speaker.status == 'provisional'):
+            level = "可能"
+        else:
+            level = "不确定"
+        basis = {
+            "self_report": "对方自报称呼，尚未核定", "context_attribution": "入口上下文推测",
+            "voiceprint_match": "入口声纹匹配", "manual_annotation": "人工关联",
+            "jev_attribution": "快思考给出的本句人物判断",
+            "personal_classifier": "个人声音分类器判断，不是身份概率",
+            "voice_continuity": "声音连续性，仅关联同一声音",
+            "unassigned_audio": "声音归属未确认", "unidentified": "入口未确认姓名",
+        }.get(method, "入口提供的对象归属，未提供具体依据")
+    return {"level": annotated_level or level, "evidence": basis}
 
 
 class TurnPromptMixin:
@@ -37,7 +62,8 @@ class TurnPromptMixin:
         from jshi.style.packs import SMITH
         profile = self._prompt_profile(current)
         portrait_budget = (800 if live_zone else {1: 800, 2: 400, 3: 200}[profile.level]) if self.style_packs.get(current.subject_state.subject_id) == SMITH else None
-        portraits = [*self._person_portrait_lines(current.fragments, budget_chars=portrait_budget), *self._address_notes()]
+        portraits = [*self._person_portrait_lines(current.fragments, budget_chars=portrait_budget),
+                     *self._address_notes(current)]
         if boot:
             return self._boot_user_text(current, label, memories, experiences=experiences,
                                         portraits=portraits, now=stamp)
@@ -47,7 +73,7 @@ class TurnPromptMixin:
             if not profile.includes("memory"):
                 memories = []
         from jshi.core.scene_text import observation_text
-        scene = self._zone_text_for_turn(subject_id, stamp, live=live_zone,
+        scene = self._zone_text_for_turn(subject_id, stamp, live=live_zone, session_id=current.source_session_id,
             max_tier=profile.scene_view if graded else 3,
             show_tiers=self.style_packs.get(subject_id) == SMITH and live_zone)
         scene = observation_text(scene)
@@ -59,16 +85,21 @@ class TurnPromptMixin:
             f"【此时的片场】\n{scene or '（片场为空）'}",
         ]
         if current.interaction_scene and not live_zone:
-            parts.append('【JEV情境参考】\n' + current.interaction_scene +
-                         '\n这是此前完成的情境及快判断，可能滞后；结合原始证据独立判断受话对象与是否回应。有反证可更新理解，不直接回写人物档案或声音归属。')
+            parts.append(interaction_scene_text(current.interaction_scene, current.cognition_mode))
         if not graded:
             parts.append(format_zone_budget_note(
-                self._zone_body_chars_now(subject_id),
+                self.zone_store.body_chars(subject_id),
                 cap,
                 tool_chars=tool_chars,
                 tool_cap=self._tool_block_cap(),
                 pending_chars=sum(len(block) for block in current.pending_write_blocks),
+                grade_blocks=live_zone and pack_id == SMITH,
             ))
+        if live_zone and pack_id == SMITH:
+            stored = self.zone_store.blocks(subject_id)
+            if stored:
+                first = 2 if self.zone_store.value_narration(subject_id) else 1
+                parts.append(f"本次可编辑的已有块：B{first}至B{first + len(stored) - 1}。")
         turn = (current.input_text or "").strip()
         if not current.audio_delivery or current.stimulus == STIMULUS_IDLE:
             turn = format_turn_input(label, current.input_text, stimulus=current.stimulus)
@@ -92,9 +123,12 @@ class TurnPromptMixin:
             from jshi.recognition.acquaintance import acquaintance_store
             acquaintance = acquaintance_store(self)
             person = current.speaker.object_id
-            state = acquaintance.context(current.subject_state.subject_id, person)
-            parts.append('【相识情况】\n' + json.dumps(state, ensure_ascii=False) +
-                '\n这是已记录的交往状态；使用已知称呼，结合本轮话题自然了解对方，已问过不反复追问。')
+            from jshi.voice.name_spelling import acquaintance_material
+            state = acquaintance_material(acquaintance, current.subject_state.subject_id, person)
+            from jshi.core.scene_context import KNOWN_PERSON_TASK, has_name_material
+            guidance = (KNOWN_PERSON_TASK if has_name_material(state)
+                        else '这是已记录的交往状态；结合本轮话题自然了解对方，已问过不反复追问。')
+            parts.append('【相识情况】\n' + json.dumps(state, ensure_ascii=False) + '\n' + guidance)
         if experiences:
             parts.append(
                 "【人物相处经验·可修订】\n"
@@ -178,13 +212,12 @@ class TurnPromptMixin:
             content = str(getattr(fragment, "content", "") or "").strip()
             if not content:
                 continue
-            label = self._object_display(getattr(fragment, "object_id", None))
+            label = self._memory_source_label(fragment)
             historical_ids = getattr(fragment, "interlocutor_object_ids", ()) or ()
             if not historical_ids and getattr(fragment, "interlocutor", None):
                 historical_ids = (fragment.interlocutor,)
-            historical_interlocutors = tuple(
-                self._object_display(object_id) for object_id in historical_ids if object_id
-            )
+            historical_interlocutors = tuple(self._historical_interlocutor(object_id)
+                                             for object_id in historical_ids if object_id)
             line = format_memory_line(
                 content,
                 label=label,
@@ -198,6 +231,32 @@ class TurnPromptMixin:
                     line = ('（存在冲突）' if fragment.status == 'conflict' else '（待核实）') + line
                 lines.append(f'[M{len(lines) + 1}] ' + line)
         return lines
+
+    def _memory_source_label(self, fragment):
+        if getattr(fragment, 'memory_event_type', '') == 'language_action':
+            return '匠石当时形成的回复计划，受话者和是否播出以当次记录为准'
+        return self._object_display(getattr(fragment, 'object_id', None))
+
+    def _historical_interlocutor(self, object_id):
+        profile = self.profiles.get(object_id)
+        return (profile.label if profile and profile.label else '此前的交谈者（姓名未核实）')
+
+    @staticmethod
+    def _scope_old_utterances(current, pending_rows):
+        if not current.source_session_id:
+            return current
+        pending = {key: row['text'] for row in pending_rows for key in row.get('input_ids', ())
+                   if row.get('session_id') and row['session_id'] != current.source_session_id}
+        projected = []
+        for fragment in current.fragments:
+            if (fragment.source == 'memory' and fragment.source_session_id
+                    and fragment.source_session_id != current.source_session_id):
+                words, newline, remainder = fragment.content.partition('\n')
+                if words and any(words in pending.get(key, '') for key in fragment.source_utterance_ids):
+                    words = '此条原话已列在另一场交谈的未整理记录中。'
+                fragment = replace(fragment, content='【以前会话的记录】' + words + newline + remainder)
+            projected.append(fragment)
+        return replace(current, fragments=tuple(projected))
 
     def _person_experience_lines(
         self, fragments: Sequence[AssemblyFragment], codes: Mapping[str, str] | None = None
@@ -233,14 +292,38 @@ class TurnPromptMixin:
             lines.append(f"{self._object_display(fragment.object_id)}：{content}")
         return lines
 
-    def _address_notes(self) -> list[str]:
+    def _address_notes(self, current) -> list[str]:
         profiles = self.profiles
         if profiles is None or not hasattr(profiles, "address_line"):
             return []
         lines = []
-        for object_id in getattr(self, "_voice_party_ids", ()):
-            line = profiles.address_line(object_id)
+        people = getattr(self, "_voice_party_ids", ())
+        candidates = tuple(dict.fromkeys(row['actor_id'] for row in current.input_items
+                           if row.get('source') == 'audio' and row.get('identity_level') == '可能'
+                           and row.get('actor_id') and row['actor_id'] not in people))
+        from jshi.recognition.acquaintance import acquaintance_store
+        from jshi.voice.name_spelling import acquaintance_material
+        involved = (*people, *candidates)
+        state = acquaintance_store(self) if involved else None
+        for object_id in involved:
+            relation = acquaintance_material(state, current.subject_state.subject_id, object_id)
+            excluded = (state.spelling_options(current.subject_state.subject_id, object_id)
+                        if relation.get('name_spelling_question') else ())
+            line = profiles.address_line(object_id, exclude_spellings=excluded) if excluded else profiles.address_line(object_id)
             if line:
+                reported = relation.get('reported_name')
+                if object_id in candidates:
+                    line = '本句可能对应的人物资料。' + line
+                if relation.get('name_spelling_question'):
+                    line += '；此人的称呼我记得读音，具体用字尚待本人说明。'
+                elif reported:
+                    line += f'；此人亲自告诉过我，称呼是“{reported}”。和此人交谈时默认这样称呼，问起就直接回答。'
+                if relation.get('confirmed_name_spelling') == reported and reported:
+                    line += '本人已明确这个称呼的用字。'
+                if relation.get('name_spelling_question'):
+                    line += ' ' + relation['name_spelling_question']
+                if relation.get('possible_reported_names'):
+                    line += '；此前可能是此人自报的称呼：' + '、'.join(relation['possible_reported_names'])
                 lines.append(line)
         return lines
 
@@ -301,10 +384,10 @@ class TurnPromptMixin:
             else ""
         )
         if prev:
-            parts.append(f"【上一份现场】\n{prev}")
+            parts.append(f"【上一份主认知片场】\n{prev}")
         parts.append(f"【本轮原话】{label}：{current.input_text}")
         if current.input_review_text:
-            parts.append("【归属说明】原话的姓名与标记来自入口，主流程人物判断只是建议。“上下文推测”等标记须保留；候选与JEV短评是工作材料，不作为人物原话或已确认身份写入现场。")
+            parts.append("【归属说明】沿用逐句的姓名和确定程度，保留“上下文推测”等标记。人物候选和快思考的判断只作判断依据，与人物原话分开。")
         if reply_text:
             prefix = "我准备说" if current.audio_delivery else "我说"
             parts.append(f"【你的回应】{prefix}：{reply_text}")
@@ -324,12 +407,13 @@ class TurnPromptMixin:
         lines = ["【本次合批整理的输入输出】", f"合批次数：{count}"]
         from jshi.core.scene_text import observation_text
         for i, block in enumerate(blocks, 1):
+            block_chars = len(block)
             block = observation_text(block)
             recorded = times[i-1] if i <= len(times) else ""
             label = f"[记录于{recorded}]" if recorded else ""
             if recorded and block.startswith(f"[记录于{recorded}] "):
                 block = block[len(f"[记录于{recorded}] "):]
-            lines.append(f"A{i}{label}：{block}")
+            lines.append(f"A{i}{label}[{block_chars}字]：{block}")
         if not blocks:
             lines.append("（没有待追加事件）")
         return "\n".join(lines)
@@ -354,14 +438,14 @@ class TurnPromptMixin:
                 time_by_segment[segment.segment_id] = segment.occurred_at
 
         m_counter = 0
-        manual_counter = 0
+        utterance_counter = 0
         for fragment in fragments:
             if fragment.source == "tool":
                 continue
-            if fragment.source == "manual_history":
-                manual_counter += 1
-                items.append({"id": f"U{manual_counter}", "kind": "recall_excerpt",
-                    "content": fragment.content, "source": "manual_history",
+            if fragment.source in {"manual_history", "voice_link_history"}:
+                utterance_counter += 1
+                items.append({"id": f"U{utterance_counter}", "kind": "recall_excerpt",
+                    "content": fragment.content, "source": fragment.source,
                     "label": self._object_display(fragment.object_id), "status": "active"})
                 continue
             if fragment.source == "memory":
@@ -371,6 +455,11 @@ class TurnPromptMixin:
                 memory_content = fragment.content
                 if fragment.status not in {'active', ''}:
                     memory_content = ('（存在冲突）' if fragment.status == 'conflict' else '（待核实）') + memory_content
+                label = self._memory_source_label(fragment)
+                if fragment.interlocutor_object_ids:
+                    previous = '、'.join(dict.fromkeys(self._historical_interlocutor(oid)
+                                                     for oid in fragment.interlocutor_object_ids))
+                    label += f'；当时的交谈对象：{previous}'
                 items.append(
                     {
                         "id": short_id,
@@ -378,7 +467,7 @@ class TurnPromptMixin:
                         "content": memory_content,
                         "status": fragment.status,
                         "source": "memory",
-                        "label": self._object_display(fragment.object_id),
+                        "label": label,
                         "occurred_at": _iso(fragment.occurred_at),
                     }
                 )
@@ -514,23 +603,15 @@ class TurnPromptMixin:
                 (dict(object_codes or {}).get(u.speaker.object_id, "") + "（" + u.speaker.label + "）") if object_codes else u.speaker.label, u.text,
                 source=("视觉观察" if u.speaker.method == "visual_scene" else
                         "text" if u.speaker.method == "user_selected" or "文字输入" in u.identity_note else "audio"),
-                level=annotations.get(u.input_id, {}).get("speaker_level") or ("确定" if u.speaker.status == "recognized" or u.speaker.method == "manual_annotation" else (
-                    "可能" if u.speaker.method in {"self_report", "context_attribution"} else "不确定")),
-                evidence={"self_report": "对方自报称呼，尚未核定", "context_attribution": "入口上下文推测",
-                    "voiceprint_match": "入口声纹匹配", "manual_annotation": "人工关联",
-                    "user_selected": "文字输入由用户选择人物", "jev_attribution": "JEV入口人物判断，证据与缺口见入口材料",
-                    "personal_classifier": "个人声音分类器判断，不是身份概率",
-                    "voice_continuity": "声音连续性，仅关联同一声音",
-                    "unassigned_audio": "声音归属未确认", "unidentified": "入口未确认姓名"
-                }.get(u.speaker.method, "入口提供的对象归属，未提供具体依据"),
+                **_input_identity(u.speaker, u.overlap, annotations.get(u.input_id, {}).get("speaker_level")),
                 parts=parts, number=annotations.get(u.input_id, {}).get('n', ''),
                 direction='yes' if u.speaker.method == 'user_selected' else annotations.get(u.input_id, {}).get('direction', ''),
                 relevance=annotations.get(u.input_id, {}).get('relevance', '')) for u in incoming)
             if not items:
                 items = (make_input(envelope.input_id if envelope else fact.id, speaker.object_id,
                     speaker.label, text, source=next((p.kind for p in envelope.parts if p.kind != "text"), "text") if envelope else "text",
-                    level="确定" if speaker.status == "confirmed" or (envelope and envelope.speaker.method == "user_selected") else "不确定",
-                    evidence="文字输入由用户选择人物" if envelope and envelope.speaker.method == "user_selected" else "入口提供的对象归属",
+                    **(_input_identity(envelope.speaker, envelope.overlap) if envelope and envelope.speaker.method == "user_selected"
+                       else {"level": "确定" if speaker.status == "confirmed" else "不确定", "evidence": "入口提供的对象归属"}),
                     direction="yes" if envelope and envelope.speaker.method == "user_selected" else "", parts=parts),)
             if internal_tool:
                 items = (make_input(fact.id, '', '工具事件', text, source='tool',
@@ -582,22 +663,77 @@ class TurnPromptMixin:
                     note += '\n' + '\n'.join(history_notes)
                     current = replace(current, input_parts=(*current.input_parts, *pictures))
                 experience = observed_environment.get('environment_experience', {})
+                familiarity = experience.get('familiarity', '')
+                witnessed = ('已连续观察并记下这处空间的布局，地名称呼尚待了解。'
+                             if observed_environment.get('witnessed_place') else '')
                 if experience.get('status') == 'consistent':
                     note += f"\n本帧画面与本次确认地点时的观察相符，沿用地点：{experience['place']}。"
                 elif experience.get('status') == 'candidate':
-                    note += f"\n本帧布局与{experience['place']}相似，地点待核实。"
+                    if experience.get('basis'):
+                        note += (f"\n{experience['basis']}，这里可能是{experience['place']}，地点待核实。"
+                                 "下列陈述来自上次到访。这一帧仍只能推测地点，旧原话的说话人与眼前人是否相同须另行核对。")
+                    else:
+                        note += f"\n本帧布局与{experience['place']}相似，地点待核实。"
                 elif experience.get('status') == 'previously_reported':
                     note += '\n此前的地点有陈述依据，本帧所在地点待核实。'
+                elif experience.get('status') == 'unknown' and witnessed:
+                    note += '\n' + witnessed
+                elif experience.get('status') == 'unknown' and not familiarity:
+                    note += '\n本帧没有辨认出地点。说明眼下能看到什么时，以这次观察为准；早先到过的地点及其中陈设属于另一次经历。'
                 for place_fact in experience.get('references', ()):
-                    recorded = datetime.fromtimestamp(place_fact['captured']).astimezone().strftime('%Y-%m-%d %H:%M')
-                    note += f"\n地点陈述（{recorded}）：{place_fact['observation']}"
+                    spoken_at = place_fact.get('spoken_at') or place_fact['captured']
+                    recorded = datetime.fromtimestamp(spoken_at).astimezone().strftime('%Y-%m-%d %H:%M')
+                    speaker_name = place_fact.get('speaker_label')
+                    if experience.get('status') in ('candidate', 'previously_reported'):
+                        source = f"当时已核实名为{speaker_name}" if speaker_name else "当时未核实姓名"
+                        note += f"\n此前那一次的说话者（{recorded}，{source}）说：“{place_fact['observation']}”"
+                    elif speaker_name:
+                        note += f"\n地点陈述（{recorded}，当时的说话者：{speaker_name}）：{place_fact['observation']}"
+                    else:
+                        note += f"\n地点陈述（{recorded}）：{place_fact['observation']}"
+                    if place_fact.get('feature_source') == 'visual':
+                        feature_at = place_fact.get('feature_captured')
+                        if feature_at is not None and feature_at > place_fact['captured']:
+                            seconds = max(0, round(feature_at - spoken_at))
+                            note += f"\n随后同一现场观察（约{seconds}秒后）：{place_fact['feature']}"
+                        else:
+                            note += f"\n同次历史画面特征：{place_fact['feature']}"
+                    elif place_fact.get('feature_source') == 'pending':
+                        note += '\n当时没有可核实的画面特征。'
+                if experience.get('status') == 'candidate' and experience.get('references'):
+                    sources = {row.get('speaker_label') for row in experience['references']}
+                    name = sources.pop() if len(sources) == 1 else None
+                    name = name or '上次到访时说明地点的人'
+                    current = replace(current, input_items=tuple(
+                        {**item, 'identity_evidence': f"{item.get('identity_evidence', '')}；"
+                         f"旧地点陈述出自{name}，本句说话者与其是否同一人未知。"
+                         "向眼前人转述时，仍用此前说话者的称呼指明来源。"}
+                        if item.get('source') != 'tool' and item.get('identity_level') != '确定' else item
+                        for item in current.input_items))
+                if (current.input_items and experience.get('status') in ('candidate', 'unknown')
+                        and valid_description and observed_environment.get('description_frame') == frame):
+                    from jshi.vision.scene import observation_excerpt
+                    from jshi.textutil import query_terms
+                    sight = observation_excerpt(observed_environment.get('description', ''), query_terms(text), 120)
+                    refs = experience.get('references', ())
+                    if experience['status'] == 'candidate':
+                        source = refs[0].get('speaker_label') if len(refs) == 1 else None
+                        judgment = (f"地点候选为{experience['place']}，依据是本帧与过去相似。"
+                                    f"这是{source or '此前到访时的说话者'}曾指认的地方，地点仍待核实。")
+                    else:
+                        judgment = familiarity or witnessed or "这次观察没有匹配到地点。"
+                    if any(item.get('identity_level') != '确定' for item in current.input_items):
+                        judgment += "眼前说话者的身份没有核实，不能把旧陈述中的所属关系认到眼前人身上。"
+                    current = replace(current, current_place_note=f"本帧所见：{sight}\n地点判断：{judgment}")
+                if familiarity and familiarity not in current.current_place_note:
+                    note += '\n空间熟悉感：' + familiarity
                 archives = getattr(self.vision, 'archive_experience', None)
                 if archives and experience.get('status') in ('reported','consistent'):
                     place = experience.get('place') or next((r['place'] for r in experience.get('references', ())), '')
                     archived = archives.note(subject_id,'place',place) if place else ''
                     if archived:
                         note += f'\n历史地点视觉经验（{place}）：' + archived
-                note += '\n本轮有人明确陈述地点和布局时，可用“记录地点 地点｜特征｜原话”。'
+                note += '\n本轮有人首次说清眼前地点的名称或纠正旧地名，又有可辨认的实物或布局时，在动作项写“记录地点 地点｜特征｜原话”。地点照抄此人用的地名，原话照抄本轮说地名的整句。特征只取一个以后还能看见的细节；地名及其归属不能当作特征。原话只交代了地名，就从与发言对得上的同场当前帧描述逐字复制一段连续原文，保留字词次序，不拼接。若人已在原话中描述了实物或布局，也可直接从原话中摘录。当下缺少可辨认的细节，仍要接住对方说清的地名，同一处空间后续取得的观察可以补上布局。具体已保存的内容以程序记录为准。'
             current = replace(current, visual_snapshot=observed_environment if valid_image else None,
                               visual_material_note='有时间范围的视觉描述' if valid_description else '没有有效的当前视觉描述',
                               transport_context=(current.transport_context + '\n' + note).strip())

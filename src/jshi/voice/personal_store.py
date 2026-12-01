@@ -1,7 +1,7 @@
 """Persistent, independently labelled audio for personal speaker classifiers."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import math
@@ -24,6 +24,22 @@ DEFAULTS = {
 
 
 class PersonalStore:
+    @staticmethod
+    def subject_root(data_dir, subject_id):
+        return data_dir / 'personal_speakers' / hashlib.sha256(subject_id.encode()).hexdigest()[:16]
+
+    @classmethod
+    def conflicting_manual_inputs(cls, path, session_id, input_ids, target):
+        """Read existing labels only, including the explicit 'other voice' negative category."""
+        if not path.is_file():
+            return set()
+        sample_ids = [cls.sample_id(session_id, iid) for iid in input_ids]
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+            rows = db.execute("""SELECT input_id FROM samples
+                WHERE id IN (SELECT value FROM json_each(?)) AND source='manual' AND object_id!=?""",
+                (json.dumps(sample_ids), target))
+            return {iid for iid, in rows}
+
     def __init__(self, root: Path):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)

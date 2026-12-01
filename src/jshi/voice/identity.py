@@ -27,23 +27,36 @@ def internal_name(profiles) -> str:
 def normalize_reported_name(name: str) -> str:
     """Remove naming-answer particles, retaining the original utterance elsewhere."""
     name = name.strip().strip('。！!，, ')
-    return re.sub(r'(?:就好|就行|即可)$', '', name).strip() or name
+    name = re.sub(r'(?:就好|就行|即可)$', '', name).strip()
+    return re.sub(r'^([\u4e00-\u9fff]{2,5}|[A-Za-z][A-Za-z ]*)[啊呀啦]$', r'\1', name)
 
 
 def save_reported_name(profiles, state, subject, object_id, name, *, event_id, basis, **details):
     """A name labels this person; duplicates never select or merge another person."""
     name = normalize_reported_name(name)
+    from jshi.recognition.name_sound import similar_spoken_name
+    from jshi.recognition.spoken_names import WRITTEN_OR_SPELLED
+    profile = profiles.get(object_id)
+    if profile and basis not in WRITTEN_OR_SPELLED:
+        close = next((n for n in (profile.label,*profile.aliases) if n!=name and similar_spoken_name(n,name)), '')
+        if close and name not in (profile.label,*profile.aliases):
+            if state:
+                state.record_name_claim(subject, details.get('session',''), details.get('input_id') or event_id,
+                    name, details.get('original_text',name), basis, person=object_id, certainty='confirmed')
+            return close
     duplicates = [p.object_id for p in profiles.find_by_names(name)
                   if p.object_id != object_id and p.status != 'rejected']
     if state is not None:
         state.record(subject, event_id, object_id, 'reported_name',
                      {'name': name, 'basis': basis, 'status': 'self_reported',
                       'same_name_people': duplicates, **details})
-    profile = profiles.get(object_id)
     if profile is None:
         profiles.create(ObjectProfile(object_id, name, status='provisional', source='voice_anonymous'))
     elif profile.label != name:
-        profiles.rename(object_id, name, keep_alias=True)
+        profiles.rename(object_id, name, keep_alias=not similar_spoken_name(profile.label,name))
+    if state and basis in WRITTEN_OR_SPELLED:
+        state.record_name_claim(subject, details.get('session',''), details.get('input_id') or event_id,
+            name, details.get('original_text',name), basis, person=object_id, certainty='confirmed')
     return name
 
 
@@ -142,6 +155,18 @@ class VoiceIdentities:
     def canonical(self, profile):
         return canonical_voice_profile(self.profiles, profile)
 
+    def attribute_name_claim(self, input_id, speaker):
+        """Follow a revision of this specific utterance without modifying biometric evidence."""
+        if self.acquaintance is None or not input_id:
+            return
+        person, certainty = '', ''
+        if speaker.method != 'unassigned_audio' and speaker.status in {'recognized', 'introduced', 'provisional'}:
+            profile = self.profiles.get(speaker.object_id)
+            if profile and profile.status != 'rejected' and profile.source != 'voice_scene':
+                person = profile.object_id
+                certainty = 'possible' if speaker.status == 'provisional' else 'confirmed'
+        self.acquaintance.attribute_name_claim(self.subject_id, self.session_id, input_id, person, certainty)
+
     def resolve(self, track_id: str, *, voiceprint_id: str = "", confidence: float | None = None, cluster_id: str = "", uncertain: bool = False, tentative: bool = False, local_confirmation_threshold: float | None = None) -> SpeakerEvidence:
         # Weak evidence must not be upgraded to recognized, even if a voiceprint
         # carrier hits. confidence is None means upstream already trusted the match.
@@ -169,7 +194,6 @@ class VoiceIdentities:
                 evidence = self.associated(evidence)
                 self.tracks[track_id] = evidence
                 if cluster_id:
-                    old = self.clusters.get(cluster_id)
                     self.clusters[cluster_id] = evidence
                 return evidence
         if uncertain or track_id.startswith(('unidentified-', 'overlap-')):
@@ -179,7 +203,8 @@ class VoiceIdentities:
                 if cluster_id not in self.clusters:
                     count = sum(e.label.startswith('待定声音 ') for e in self.clusters.values()) + 1
                     self.clusters[cluster_id] = SpeakerEvidence(track_id, new_object_id(), f'待定声音 {count}', 'unknown', 'voice_continuity')
-                evidence = replace(self.associated(self.clusters[cluster_id]), track_id=track_id)
+                evidence = replace(self.associated(self.clusters[cluster_id]), track_id=track_id,
+                                   status='unknown', method='voice_continuity', confidence=None, voiceprint_id='')
                 self.tracks[track_id] = evidence
                 return evidence
             pending = self.clusters.get(cluster_id)
@@ -191,7 +216,9 @@ class VoiceIdentities:
                 profile = self.profiles.create(ObjectProfile(new_object_id(), label, status='provisional', source='voice_anonymous'))
                 self.clusters[cluster_id] = SpeakerEvidence(track_id, profile.object_id, label, 'unknown', 'anonymous_voice_cluster')
             evidence = replace(self.associated(self.clusters[cluster_id]), track_id=track_id)
-            if weak:
+            # A successful voiceprint comparison returned above. Anything inherited
+            # from the cluster is only a candidate for this new utterance.
+            if weak or evidence.method == 'voiceprint_match':
                 evidence = replace(evidence, status='unknown', method='voice_continuity', confidence=None, voiceprint_id='')
             self.tracks[track_id] = evidence
             return evidence
@@ -200,43 +227,67 @@ class VoiceIdentities:
             # reuse the preceding speaker merely because it is the same microphone.
             self.tracks[track_id] = SpeakerEvidence(track_id, new_object_id())
         evidence = self.tracks[track_id]
-        if weak and evidence.method == 'voiceprint_match':
+        if evidence.method == 'voiceprint_match':
             evidence = replace(evidence, status='unknown', method='voice_continuity', confidence=None, voiceprint_id='')
             self.tracks[track_id] = evidence
         return evidence
 
-    def introduce(self, track_id: str, name: str, *, basis: str = 'explicit_self_introduction', cluster_id: str = '', uncertain: bool = False, input_id: str = '') -> tuple[SpeakerEvidence, str]:
+    def introduce(self, track_id: str, name: str, *, basis: str = 'explicit_self_introduction', cluster_id: str = '', uncertain: bool = False, input_id: str = '', original_text: str = '', speaker: SpeakerEvidence | None = None) -> tuple[SpeakerEvidence, str]:
         name = normalize_reported_name(name)
-        old = self.resolve(track_id, cluster_id=cluster_id, uncertain=uncertain)
+        old = speaker or self.resolve(track_id, cluster_id=cluster_id, uncertain=uncertain)
         if basis == 'name_answer' and old.method == 'unassigned_audio':
             previous = self.tracks.get(track_id)
             if previous and monotonic()-self.name_questions.get(previous.object_id, -1e20) <= 8:
                 old = previous
         if basis != 'manual_selection':
-            if old.status in {'recognized', 'introduced'} and not (self.profiles.get(old.object_id) and self.profiles.get(old.object_id).source == 'voice_anonymous'):
-                known = self.profiles.get(old.object_id)
-                if known and name not in (known.label, *known.aliases):
-                    return old, "自报姓名与入口归属冲突，保留两种证据，待礼貌核对。"
-                return old, "自报姓名与当前声纹归属一致；不更改档案。"
+            known = self.profiles.get(old.object_id)
+            if old.method in {'unassigned_audio', 'voice_continuity'} or (known and known.source != 'voice_anonymous'):
+                person = known.object_id if known and old.method != 'unassigned_audio' else ''
+                # A reused track may carry an earlier annotation. Only independent evidence
+                # for this utterance can resolve a collision with another established name.
+                conflict = bool(person and name not in (known.label, *known.aliases)
+                                and any(p.object_id != person and p.status == 'confirmed'
+                                        for p in self.profiles.find_by_names(name))
+                                and not speaker)
+                certain = bool(person and old.status in {'introduced', 'recognized'} and not conflict)
+                if self.acquaintance is not None:
+                    iid = input_id or uuid4().hex
+                    self.acquaintance.record_name_claim(self.subject_id, self.session_id, iid,
+                        name, original_text, basis, person=person, certainty=('confirmed' if certain else 'possible') if person else '')
+                    if person and (spelling := self.acquaintance.established_spelling(self.subject_id,self.session_id,iid)):
+                        return old, f'沿用已有称呼{spelling}。'
+                elif certain:
+                    from jshi.recognition.name_sound import similar_spoken_name
+                    if basis in {'text_self_report','typed_correction'} or not any(
+                            similar_spoken_name(n,name) for n in (known.label,*known.aliases)):
+                        self.profiles.add_alias(person, name)
+                if conflict:
+                    return old, '自报称呼与另一人物档案冲突，已保存本句线索。'
+                if certain:
+                    return old, f'已把自报称呼{name}记在{known.label}的人物档案。'
+                if old.method != 'unassigned_audio':
+                    return old, f'已记下本句自报称呼{name}，保留当前说话人线索。'
             # A reported name belongs to this temporary person, never to a same-name stranger.
             if old.method != 'unassigned_audio':
                 name = save_reported_name(self.profiles, self.acquaintance, self.subject_id,
                     old.object_id, name, event_id='name:'+self.session_id+':'+old.object_id+':'+(input_id or uuid4().hex),
-                    basis=basis, session=self.session_id, input_id=input_id)
+                    basis=basis, session=self.session_id, input_id=input_id, original_text=original_text)
             # Naming changes neither acoustic evidence nor the person's stable key.
             updated = replace(old, label=name)
             if old.method != 'unassigned_audio':
                 self.tracks[track_id] = updated
                 self.associations[old.object_id] = updated
-            if cluster_id:
+            if cluster_id and old.method != 'unassigned_audio':
                 self.clusters[cluster_id] = updated
             self.name_questions.pop(old.object_id, None)
             if self.repository is not None:
                 self.repository.add_history(HistoryRecord(
                     subject_id=self.subject_id, kind=HistoryKind.FACT,
                     event_type='voice_identity_clue',
-                    content={'session_id': self.session_id, 'object_id': old.object_id,
-                             'reported_name': name, 'basis': basis, 'scope': 'person_name'}, source_ids=()))
+                    content={'session_id': self.session_id,
+                             'object_id': ('input:'+input_id if old.method == 'unassigned_audio' and input_id else old.object_id),
+                             'reported_name': name, 'basis': basis, 'scope': 'utterance_only' if old.method == 'unassigned_audio' else 'person_name',
+                             'input_id': input_id}, source_ids=(input_id,) if input_id else ()))
             return updated, (f"本句自报称呼{name}；声音归属待定，不迁移历史。" if old.method == "unassigned_audio"
                              else f"对方称呼为{name}，后续使用这个称呼。")
         matches = tuple(p for p in self.profiles.find_by_names(name) if p.status != "rejected")
@@ -284,7 +335,8 @@ class VoiceIdentities:
 
     def rename(self, object_id: str, name: str, previous: str, *, basis: str) -> SpeakerEvidence:
         """Correct a name in place; person id, voiceprints and memories stay linked."""
-        profile = self.profiles.rename(object_id, name, expected_label=previous, keep_alias=True)
+        from jshi.recognition.name_sound import similar_spoken_name
+        profile = self.profiles.rename(object_id, name, expected_label=previous, keep_alias=not similar_spoken_name(previous,name))
         save_reported_name(self.profiles, self.acquaintance, self.subject_id, object_id, name,
             event_id='rename:'+self.session_id+':'+object_id+':'+uuid4().hex, basis=basis)
         for table in (self.tracks, self.clusters, self.associations):
@@ -306,7 +358,7 @@ class VoiceIdentities:
         return SpeakerCandidate(
             self.subject_id, evidence.object_id, evidence.label,
             aliases=profile.aliases if profile else (), confidence=0.7,
-            status="provisional" if evidence.status == "unknown" else (profile.status if profile else "provisional"),
+            status="provisional" if evidence.status in {"unknown", "provisional"} else (profile.status if profile else "provisional"),
             reason="voice_pending" if evidence.method == "voice_continuity" and evidence.label.startswith('待定声音 ') else ("voice_scene" if evidence.method == "voice_scene" else ("voice_unknown" if evidence.status == "unknown" else evidence.method)),
         )
 

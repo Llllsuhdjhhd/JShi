@@ -82,6 +82,21 @@ def test_tier_metadata_passes_skill_and_program_append_without_duplicate_text(pr
     process._apply_zone_edit('stone', reply, current, parsed)
     assert process.zone_store.get('stone') == ('既有事实', '本轮原话', '我准备说：回应')
     assert [b.tier for b in process.zone_store.blocks('stone')] == [2, 1, 3]
-    schema = write_schema_for('smith')['properties']['edit']['items']['properties']
-    assert 'tier' in schema['op']['enum'] and schema['tier']['enum'] == [1, 2, 3]
+    schema = write_schema_for('smith')
+    assert schema['required'] == ['edit'] and schema['additionalProperties'] is False
+    item = schema['properties']['edit']['items']
+    assert item['required'] == ['op'] and item['additionalProperties'] is False
+    assert 'tier' in item['properties']['op']['enum']
+    assert item['properties']['tier']['enum'] == [1, 2, 3]
     assert '不输出长、中、短三份正文' in write_instruction_for('smith')
+
+
+def test_writer_contract_matches_available_blocks_and_fixed_intro():
+    edits = write_schema_for('smith', append_only_ids=('A1', 'A2'))['properties']['edit']
+    props = edits['items']['properties']
+    assert set(props['op']['enum']) == {'tier', 'del'}
+    assert props['id']['enum'] == ['A1', 'A2'] and 'text' not in props
+    assert write_schema_for('smith', append_only_ids=())['properties']['edit']['maxItems'] == 0
+    assert 'add' in write_schema_for('smith')['properties']['edit']['items']['properties']['op']['enum']
+    assert '已有场景块从 B1 起编号' in write_instruction_for('suxipo')
+    assert 'B1 是固定自我介绍' in write_instruction_for('suxipo', has_fixed_intro=True)

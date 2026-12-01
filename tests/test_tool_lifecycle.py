@@ -186,6 +186,10 @@ def test_invalid_gate_does_not_drop_explicit_text_in_voice_page(process):
             decision, record, _=await c._judge((row,),speaker,False)
             assert decision.action=='respond' and record['fallback_to_main']
             assert record['route']=='main' and record['model_error']
+            event=next(m for m in messages if m['type']=='jev_completeness')
+            assert event['failed'] and event['failure_kind']==record['failure_kind']
+            assert event['route']=='main' and event['fallback_to_main']
+            assert event['input_ids']==event['main_input_ids']==['actual-start']
             assert any('交主认知复核' in m.get('text','') for m in messages)
         finally:await c.close()
     asyncio.run(run())

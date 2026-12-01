@@ -1,107 +1,156 @@
-"""Bounded visual inputs for the background writer. JEV only consumes its text."""
-from .contact_sheet import contact_sheet, frame_context, sample_time, SHEET_SIZE
+"""Build a dated reference sheet from the last formed visual field and one current view."""
+from dataclasses import dataclass
+
+from .contact_sheet import contact_sheet, frame_person, sample_time, source_name
+from .field import _clip, _frame_people
+from .labels import frame_evidence
 from .scene import encoded_view
 
 MAX_BRIEF_BYTES = 256 * 1024
-OLD_SIDE = 144
-RECENT_SIDE = 384
+SAME_VIEW = '前后两次采样的画面相同。'
 
 
-def _load(store, subject, priority, limit):
-    chosen = []
-    for index, row in priority:
-        try:
-            pixels = store.image(row['frame'], subject)
-        except KeyError:
-            continue
-        chosen.append((index, row, pixels))
-        if len(chosen) == limit:
-            break
-    return sorted(chosen, key=lambda item: item[0])
+@dataclass
+class BriefInputs:
+    kind: str
+    context: dict
+    images: list
+    frames: list
+    since: float
+    owners: set
+    history_frame: str | None
 
 
-def _render(samples, *, recent, cutoff, budget):
-    """Shrink the page first. If it still cannot fit, preserve the latest sample."""
-    if budget <= 0:
+def _references(store, subject, frame, scope, names):
+    with store.db() as conn:
+        conn.execute('begin')
+        current = conn.execute('select id as frame, rowid as seq, * from frames where id=? and subject=?',
+                               (frame, subject)).fetchone()
+        if current is None:
+            return None
+        people = (_frame_people(frame_evidence(conn, subject, frame), current, names.get, {})
+                  if store.config.face_enabled else [])
+        previous = history = None
+        if current['source'] != 'photo':
+            # A camera switch ends a stream, but its formed field can still be
+            # compared as explicitly historical evidence. Standalone uploads
+            # have no known exposure time and never serve as a live-camera field.
+            earlier = """from frames f where f.subject=? and f.sample_ready=1 and f.source!='photo'
+                and (f.captured,f.rowid)<(?,?)"""
+            bounds = (subject, current['captured'], current['seq'])
+            latest = ' order by f.captured desc,f.rowid desc limit 1'
+            previous = conn.execute('select f.* ' + earlier + latest, bounds).fetchone()
+            history = conn.execute('select f.* ' + earlier + """ and f.rowid>=? and exists (
+                select 1 from snapshots s where s.subject=f.subject and s.frame=f.id and s.description_frame=f.id
+                and s.described_at>0 and s.model!='local' and s.reason not in
+                ('recall_image','main_image','sample','local_detection','observation_result'))""" + latest,
+                (*bounds, scope['start_seq'])).fetchone()
+        return current, people, previous, history
+
+
+def _excerpt(text, limit=240):
+    if len(text) <= limit:
+        return text
+    # Keep the original time heading on each excerpt, including the middle change.
+    lines = text.splitlines()
+    if len(lines) == 1:
+        return _clip(text, limit)
+    positions = [0, len(lines)-1]
+    if len(lines) > 2:
+        middle = next((i for i in range(len(lines)-2, 0, -1) if '；变化：' in lines[i]), len(lines)//2)
+        positions.insert(1, middle)
+    separators = ['']
+    for previous, current in zip(positions, positions[1:]):
+        separators.append('\n' if current == previous+1 else '\n…\n')
+    remaining = limit - sum(map(len, separators))
+    excerpts = {}
+    # Spend unused space from short observations on the longer ones.
+    for count, pos in enumerate(sorted(positions, key=lambda p: len(lines[p]))):
+        excerpts[pos] = _clip(lines[pos], remaining // (len(positions)-count))
+        remaining -= len(excerpts[pos])
+    return ''.join(sep + excerpts[pos] for sep, pos in zip(separators, positions))
+
+
+def _interval(seconds):
+    if seconds < 60:
+        return f'{round(seconds, 1):g}秒'
+    minutes = int(seconds // 60)
+    if minutes < 60:
+        return f'{minutes}分{int(seconds % 60)}秒'
+    hours, minutes = divmod(minutes, 60)
+    days, hours = divmod(hours, 24)
+    return (f'{days}天' if days else '') + f'{hours}小时{minutes}分'
+
+
+def prepare_brief_inputs(store, subject, frame, scope, names, *, max_bytes=MAX_BRIEF_BYTES):
+    refs = _references(store, subject, frame, scope, names)
+    if refs is None:
         return None
-    samples = list(samples)
-    while samples:
-        tiles = [(pixels, round(cutoff-row['captured'], 1)) for _,row,pixels in samples]
-        clocks = [sample_time(row['captured'])[11:19] or '?' for _,row,_ in samples]
-        side = RECENT_SIDE if recent else OLD_SIDE
-        while True:
-            picture = (encoded_view(tiles[0][0], side=side) if len(tiles)==1 else
-                       contact_sheet(tiles, side=side, captions=clocks))
-            if len(picture) <= budget:
-                return picture, samples
-            if side <= 96:
-                break
-            side = max(96, side//2)
-        if recent:
-            samples.pop(0)
+    current, people, previous, history = refs
+    captured = current['captured']
+    history_frame = history['id'] if history else None
+    owners = {p['object_id'] for p in people if p.get('object_id')}
+    context = {'当前采样':sample_time(captured), '来源':source_name(current['source'])}
+    if previous:
+        gap = captured - previous['captured']
+        context['距上次采样'] = _interval(gap)
+        if current['field_stream'] != previous['field_stream'] or gap > 2 * store.config.sample_seconds:
+            context['观察间断'] = '前后是两次独立所见，中间经过未知'
+        if (current['field_stream'] == previous['field_stream'] and gap <= 2 * store.config.sample_seconds
+                and previous['asset'] == previous['source_asset'] == current['asset'] == current['source_asset']):
+            last = store.jev_background(subject, frame)
+            if (last and last['frame'] == previous['id'] and last['history_frame'] == history_frame
+                    and (last['kind'] != 'same' or last.get('prior'))):
+                return BriefInputs('same', context, [], [previous['id'], frame], previous['captured'], owners, history_frame)
+    if people:
+        context['当前图人物线索'] = [frame_person(person, brief=True) for person in people]
+    try:
+        pixels = store.image(frame, subject)
+    except KeyError:
+        return None
+
+    since = captured
+    tiles, frames, clocks = [], [], []
+    if history:
+        field = store.recent_field(subject, anchor_frame=history_frame, label=names.get)
+        if field['as_of'] is not None and field['label_revision'] != scope['revision']:
+            return None
+        text = _excerpt(field['description'])
+        for row in field['frames']:
+            try:
+                image = store.image(row['frame'], subject)
+            except KeyError:
+                continue
+            tiles.append((image, captured-row['captured']))
+            frames.append(row['frame'])
+            clocks.append(sample_time(row['captured']))
+            since = min(since, row['captured'])
+        if text:
+            context['旧场文字（以旧场截止为准）'] = text
+            if field['text_start'] is not None:
+                since = min(since, field['text_start'])
+            owners.update(o for o, name in names.items() if name and name in text)
+        if text or tiles:
+            context['旧场截止'] = sample_time(history['captured'])
+            context['距旧场截止'] = _interval(captured-history['captured'])
+            context['旧场来源'] = source_name(history['source'])
+            if current['source'] != history['source']:
+                context['取景'] = '镜头来源已切换'
+            elif current['capture_id'] != history['capture_id']:
+                context['取景'] = '采集已重新开始'
+            elif current['field_stream'] != history['field_stream']:
+                context['取景'] = '重新取得这一视角'
+            if '取景' in context or captured-history['captured'] > store.config.recent_scene_seconds:
+                context['观察间断'] = '前后是两次独立所见，中间经过未知'
         else:
-            samples.remove(max(samples, key=lambda item: item[1]['retention_rank']))
+            history_frame = None
+    budget = min(store.config.max_image_bytes, MAX_BRIEF_BYTES, max_bytes)
+    for side, tile_side in ((272, 88), (192, 72), (144, 64), (96, 48), (64, 32)):
+        images = [{'label':'当前图（此刻的完整视野）', 'image':encoded_view(pixels, side=side)}]
+        if tiles:
+            sheet = contact_sheet(tiles, side=tile_side, captions=clocks, overview=True)
+            images.append({'label':'旧场拼图（逐行从早到晚，每格标日期、时刻和距当前的秒数）', 'image':sheet})
+        if sum(len(p['image']) for p in images) <= budget:
+            return BriefInputs('change' if history_frame else 'scene', context, images, [*frames, frame],
+                               since, owners, history_frame)
     return None
-
-
-def prepare_brief_inputs(store, subject, field, anchor_frame=None, *, max_bytes=None):
-    """Return the writer's public legend and JPEG pages with host-only original references."""
-    history, pending = field['frames'], field['pending']
-    cutoff = field['as_of']
-    if cutoff is None or not (history or pending):
-        return {}, []
-    latest = pending[-1] if pending else history[-1]
-    if anchor_frame is not None and anchor_frame != latest['frame']:
-        return {}, []
-    total_budget = min(store.config.max_image_bytes, MAX_BRIEF_BYTES)
-    if max_bytes is not None:
-        total_budget = min(total_budget, max(0, max_bytes))
-    if not total_budget:
-        return {}, []
-    boundary = field['formed_through']
-    candidates = pending or [latest]
-    if not pending and boundary and boundary['frame'] == latest['frame']:
-        candidates = [{**latest, **boundary}]
-    newest_first = sorted(enumerate(candidates),
-        key=lambda item: (item[1]['frame']==latest['frame'], item[1].get('status')=='observing', item[0]), reverse=True)
-    recent = _load(store, subject, newest_first, min(3,store.config.field_capacity))
-    if not recent or recent[-1][1]['frame'] != latest['frame']:
-        return {}, []
-    current_page = _render(recent, recent=True, cutoff=cutoff, budget=total_budget)
-    if not current_page:
-        return {}, []
-    current_pixels, current_samples = current_page
-    old_limit = min(SHEET_SIZE, store.config.field_capacity-len(current_samples))
-    old_page = None
-    if old_limit:
-        old_candidates = [(i,row) for i,row in enumerate(history) if row['frame'] != latest['frame']]
-        old = _load(store, subject, sorted(old_candidates,key=lambda item:item[1]['retention_rank']), old_limit)
-        old_page = _render(old, recent=False, cutoff=cutoff, budget=total_budget-len(current_pixels))
-
-    context = {'最新采样时间':sample_time(cutoff),
-               '场整理至采样时间':sample_time(boundary['captured']) if boundary else '尚无已入场图',
-               '场内代表图数':len(history), '待入场总数':field['pending_total'],
-               '读图顺序':'各页按下列顺序；每页从左到右、从上到下，按采样先后排列。同一时刻按采集顺序排列。',
-               '图页':[]}
-    if field['description']:
-        context['场的描述'] = field['description']
-    images = []
-    for name, page in [('旧场代表图', old_page), ('最新采样图', current_page)]:
-        if not page:
-            continue
-        picture, samples = page
-        rows, refs = [], []
-        for cell, (_, row, _) in enumerate(samples, 1):
-            entry = {'格号':cell, **frame_context(row), '距最新采样秒数':round(cutoff-row['captured'],1)}
-            if row.get('observer_motion'):
-                entry['观察点'] = row['observer_motion']
-                if row.get('observer_basis'):
-                    entry['观察点依据'] = row['observer_basis']
-            entry['处理状态'] = {'queued':'等待独立看图','observing':'正在独立看图',
-                               'sampled':'已采样，尚无独立描述'}.get(row.get('status'), '已入场')
-            rows.append(entry)
-            refs.append({'frame':row['frame'], 'captured':row['captured'], 'cell':cell})
-        context['图页'].append({'附件':name, '张数':len(rows), '逐格':rows})
-        images.append({'label':name, 'image':picture, 'source_frames':refs})
-    context['附件数'] = len(images)
-    return context, images

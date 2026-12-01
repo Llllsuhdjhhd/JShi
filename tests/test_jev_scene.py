@@ -62,12 +62,13 @@ def test_background_only_inputs_refresh_scene_without_starting_main(process, mon
             await c.accept(Transcript('媒体台词二', 'A', 1000, 2000, True))
             await asyncio.wait_for(c.queue.join(), 2)
             async def wait_scene():
-                while not c.jev_scene_store.snapshot()['version']:
+                while not (rows := [r for r in process.repository.list_history('stone')
+                                     if r.event_type == 'voice_jev_scene']):
                     await asyncio.sleep(.02)
-            await asyncio.wait_for(wait_scene(), 3)
+                return rows[-1]
+            record = await asyncio.wait_for(wait_scene(), 3)
             assert not process.cognition.requests
-            rows = [r for r in process.repository.list_history('stone') if r.event_type == 'voice_jev_scene']
-            assert rows[-1].content['trigger'] == 'idle_input_count'
+            assert record.content['accepted'] and record.content['trigger'] == 'idle_input_count'
             assert not c.jev_scene_store.snapshot()['events']
         finally:
             await c.close()
@@ -208,8 +209,8 @@ def test_short_audio_context_confirmation_reaches_final_identity_and_ui(process)
             c.source_speakers['short']=initial
             c.candidate_cache['short']=[{'object_id':'lux-id','source':'repeated_short_audio'}]
             item=VoiceJEV(mode='legacy')._from_current([dict(i=1,person=code,certainty='confirmed',to='yes',keep='related',
-                why='辅助比较lux明显领先，紧接lux的假期感受，无换人线索')],
-                [dict(n=1,who='待定声音',voice_evidence={'pick':'','strength':'unavailable'},candidates=[{'who':code}])],'').items[0]
+                independent_basis=1, why='辅助比较lux明显领先，紧接lux的假期感受，无换人线索')],
+                [dict(n=1,who='待定声音',speaker_evidence=['此前已归给lux的发言：这次假期我过得不好。'],voice_evidence={'pick':'','strength':'unavailable'},candidates=[{'who':code,'source':'repeated_short_audio'}])],'').items[0]
             final=c._apply_attribution([u],[item])
             assert final[0].speaker.object_id=='lux-id'
             assert final[0].speaker.status=='recognized'

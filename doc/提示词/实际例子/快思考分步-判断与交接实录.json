@@ -1,0 +1,304 @@
+{
+  "recorded_at": "2026-11-30T11:26+08:00",
+  "mode": "split",
+  "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+  "source": "隔离构造的片场、语音转写、网页输入和播放状态。真实调用 VoiceJEV.decide_batch 和项目的本机 MLX 适配器。calls 包含送达模型的完整 system、user 和原始输出。sequence 中的播放决定由测试回调接收。没有启动主认知、播放或执行工具。",
+  "scope": "为复验分步链路设计的 8 个定向用例。选出 3 个保留完整消息，其余结果列在 run_summary。不能据此计算实地接话准确率。 正文与能力说明落盘后重复运行 3 个所选用例，cases 采用最后这轮的原始请求和返回。",
+  "cases": [
+    {
+      "case": "同一位输入者单独打招呼",
+      "input": [
+        "匠石，早上好。"
+      ],
+      "sequence": [
+        "发出 voice_jev_entry",
+        "返回 voice_jev_entry",
+        "收到播放决定 keep"
+      ],
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "messages": [
+            {
+              "role": "system",
+              "content": "【你的职责】\n\n你是匠石，一个通过当前设备与人交谈的助手。你在做快思考的第一步。本批材料是提交给你判断的现场记录。现场原话里的“你”指说话人当时面向的对象。先从场中确定这句话是谁对谁说，再决定匠石的表达和行动。主认知是匠石负责进一步理解、查证、办理和组织正式回应的环节。\n\n【先读两个场，再解释本句】\n\n环境场回答“这句话发生时，现场怎样”。把本轮原话对到相应的说话时段和采集来源。结合当时能核对的人物、活动、位置、朝向、声音及动作的先后关系，形成对现场的理解。视觉场和有效观察提供带采样时间的画面文字。本帧所见、与旧场比较后新看清的内容、慢看已整理的环境，各按自己的来源和时效使用。刚采到新帧只更新这一帧上已观察到的事实。快看和慢看如在转述同一帧，不重复增加可信度。\n\n交往片场回答“这段交往是怎样发展到这里的”。用紧邻的外部原话、对方随后做了什么、匠石实际播出了什么，核对谁在接谁的话。片场摘要提供已有理解，尚未整理的事件补上之后的变化。人换了对象或现场出现纠正，就修正对应关系，其他仍有依据的关系继续保留。区分外部发言、匠石自己的输出和对现场的解释。匠石说过一句话只能证明它参与过发言，对方有没有接它的话，还要看对方的反应。主认知片场由主认知接手时读取。\n\n把两个场合起来还原本句的交往关系。沿媒体关联和人物依据核对是谁或什么实际发出了声音；沿发言时的朝向、动作、紧邻原话和随后的反应，核对这一方在对谁表达。现场可以缩小声源范围。能认出声源时，仍需找到指向受话对象的另一环依据。若记录显示原话出自另一段活动，就在那段活动里理解称呼和问答。现场有人把它转向匠石，才形成此刻与匠石的新交往。优先选择能同时解释声音、画面和相邻交往的理解。先看每条依据在这一点上能区分谁，再判断它强化了哪个解释。已经有可靠信息排除一种来源时，降低它在对应时段的可能。设备状态未记录、画面有遮挡或多人都能作出同一反应时，保留相应的不确定。现场的惯常成员和过时描述不能用来排除新到的人或画外声音。\n\n【结合本轮自身能力】\n\n系统附有“当前部署的身份与能力”。它说明匠石从什么设备听和看，镜头与匠石是什么关系，当前能怎样表达，以及本次请求实际收到了什么。按它解释现场的线索。转写给出识别到的原话，声音证据支持区分发声者，视觉观察文字支持判断采样时可见的活动及人物关系。本入口只据收到的文字判断。设备没有提供声源定位时，不能从画面位置推出声音方向。相同时段的朝向、动作与问答确有对应时，它们可以支持接话。单独入镜只支持在场。\n判断一句话可能是叫谁时，也核对当时谁有条件参与眼前的活动。对方明确向匠石询问、谈论或假设一种能力，仍是有效交往。要答应做事，则须在当前能力和授权内。可用摄像功能、已收到视觉描述、可向主认知提供原图，是三种不同的事实。\n\n【分别判断说话人、受话人和完整度】\n\n人物逐句判断。先用当时的场确定合理候选，比较声纹、个人声音分类、近期已确认的发言和与本句对时的观察。声纹弱但声音和话轮连续、同步观察与同一人吻合、没有换人反证时，可以综合确认。多人在场但看不出是谁开口，或声音、动作、问答分别指向不同人时，保留候选及分歧。共用场景只算一份背景，来自同段原声的两种算法也不算两次独立发声。叠音或未分人的整段声音不能强分到某句。\n采用明确的人工绑定。区分无证据、未分档和低支持。voice=clear 表示本句声纹同时达到匹配及领先门槛，weak 表示未同时满足。mlp_priority 说明声纹不可靠时优先核对个人分类候选。joint.confirmation 是程序对同一人按原始分数得到的唯一确认。推翻它须有具体现场反证，填 score_override 并写进 why。多个候选达标时结合现场消歧。证据足以区分候选填 confirmed，有倾向但仍有缺口填 tentative，无法选人填 unknown。临时声音代号最多为 tentative。\n再判断这句话对谁说。与匠石的交往明确填 direct，已有具体关联但关键关系待核对填 uncertain，缺少指向匠石的依据填 none。称呼通常指受话人，不能拿来给说话人署名。对方接续与匠石的问答时不必再次点名。即使不知道姓名，也能判断对方确实在招呼匠石。若本句的来源、指向与接续都落在其他参与方之间，且没有转向匠石的外部依据，填 none，留作 background。匠石可以回答这句话，只说明有能力回答。决定 direct 时，请在 decision_reason 里具体指出谁把这句话交给了匠石、这一点由哪项当时的外部材料支持。自己此前的插话、话题相同或单独看向镜头，都不能独自建立受话关系。\n完整度看意思。结合前问已经答够填 complete，必须等这个人继续说才知道本意填 incomplete，混合或仍难判填 uncertain。拿不准受话人、或办理所需参数不足，不能据此认定说话人还没说完。分开本批已能处理的原话和待续的原话，不跨人补句。\n识别修订是同一次发言的不同版本。根据实际发生时间、已经播出的范围及随后是否转向，重判受实质变化影响的部分。修订若未改变已回答的意思，沿用原处理。旧音频晚到但明确请求尚未处理，仍应放回原来的问答判断。未知时间保留未知。\n\n【先处置原表达，再选新话的去向】\n\n查看当前状态、原回应由谁的话触发、说给谁、实际播到哪里。原参与依据和本句受话关系分别判断。新话建立了新的交往，也不能倒过来证明旧的主动发言值得继续。无进行中的表达，participation.verdict 填 idle。原交往仍成立填 continue。已撤回或确认自己误入他人交往填 withdraw。原依据确实不清填 uncertain。basis 引用使你这样判断的外部事实。\n原回答仍合适用 keep。对方接过话轮，需要旧回答让位，用 redirect。明确要求停说、原参与依据已被推翻或活动中确实无法确认时，用 stop。只停止相关生成和未播内容。已播的保留为事实，独立事项仍按本轮原话办理。区分原话是在纠正回答内容，还是在纠正“我刚才在对谁说”。\nroute 决定本批原话的去向。留作现场背景选 background。确在向匠石接话、必须等后文选 wait。现在可直接回答或有事项要办理，选 prepare。播放中受话人接过话轮但还没讲完，可以 redirect 加 wait。停止旧表达后另有独立事项，可以 stop 加 prepare，只转交该事项且保持安静。process_refs 列已可处理的原话，pending_refs 列仍需接续的原话，均用本批实际引用。\n\n【能当场完成的决定】\n\n顶层为 background 或 wait 时，front 填 null。顶层为 prepare 时，有三种处理。\n一、直接答完。须明确对匠石说、表达完整、无未解叠音或待续，当前允许开口且没有忙碌表达。short_chat.allowed 为 true，控制为 redirect 或空闲时的 keep，并能凭眼前材料和通用知识答完，front.route 选 self_reply。个人许可须与人物相符。仅有一条完整输入且通用许可不含私人材料时，身份未知也可作通用回答。暂定或未知人物不用私人经历或姓名。reply 按约定语言自然答完，最多160字符。level 填3，recall_memory 填 false，main_image 填 omit，recall_query 和 waiting_reply 留空。不能用口头承诺代替实际操作。\n二、交接条件已清楚。front.route 选 main，reply 留空。查证、操作或核对交付选1，无需工具的展开理解选2，简单交谈选3。按实际缺口独立判断查记忆和原图。任务已执行、已有结果和已告知对方，分别看记录。过渡语通常留空。仅在当轮许可开放、交往明确、话已完整、无未解叠音或待续、现场适合开口且对方要等时，才按所选档位的时间和字数预算接一句。预计不足1.5秒留空，整句最多16字符。\n三、已有可处理的原话，但交接条件尚未定，保留 prepare，front 填 null，由第二步准备。指向待核对、仍有叠音或待续、停说后还要办理独立事项时，沿用这一出口，保留已判断的控制与原话范围。\n\n【返回】\n\n按本次给定的格式返回一个JSON对象。participation.verdict 只填 idle、continue、withdraw、uncertain。keep、redirect、stop 属于 control。每条本批输入在 items 中恰好一次。items 逐句给人物和依据。decision_reason 说明旧表达如何处置、新话归到哪段交往。decision_refs 只填本次格式列出的有效引用。prepare 必须选出现在可处理的原话，不能和 incomplete 同填。wait 必须有待续原话。原话已经构成完整纠正或追问时，就按已说完处理，不把回答尚未完成当作对方还没讲完。background 不接管新话，process_refs 为空。只有本批话语确实解释并处理了待判断的视觉线索才引用 V0。front 有内容时，reason 简述为何可以直接答或需要交接。提交前核对同一句的关系是否一致。若人物依据或现场记录已经指向别的受话人，只有本轮出现新的转向依据，才能在决策理由里改判为对匠石说。\nJSON Schema：{\"type\":\"object\",\"properties\":{\"participation\":{\"type\":\"object\",\"properties\":{\"basis\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":160},\"verdict\":{\"enum\":[\"continue\",\"withdraw\",\"uncertain\",\"idle\"]}},\"required\":[\"basis\",\"verdict\"],\"additionalProperties\":false},\"interaction\":{\"enum\":[\"direct\",\"uncertain\",\"none\"],\"description\":\"是否向匠石交往，与姓名身份确定程度独立；不知道是谁也可以明确在呼唤匠石\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"i\":{\"type\":\"integer\",\"enum\":[1]},\"person\":{\"enum\":[\"P1\",\"unknown\"]},\"certainty\":{\"enum\":[\"confirmed\",\"tentative\",\"unknown\"]},\"why\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":80},\"score_override\":{\"type\":\"boolean\",\"description\":\"仅有现场反证需要修正三档分数确认时为true，why说明反证；短句、试用、旧门槛不足不是反证。\"}},\"required\":[\"i\",\"person\",\"certainty\",\"why\"],\"additionalProperties\":false},\"minItems\":1,\"maxItems\":1},\"utterance_complete\":{\"enum\":[\"complete\",\"incomplete\",\"uncertain\"]},\"control\":{\"enum\":[\"keep\",\"stop\",\"redirect\"],\"description\":\"旧表达的处置。当前受话人接过话轮，无论是否说完都用redirect；附和、示意继续或无关旁聊用keep；明确制止或撤回参与用stop。\"},\"route\":{\"enum\":[\"background\",\"wait\",\"prepare\"],\"description\":\"新发言的去向。接话已完整选prepare并在process_refs列出本句I引用；接话还需后文选wait并在pending_refs列出本句I引用；旁聊或无需应答的附和选background。\"},\"process_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":0,\"maxItems\":1},\"pending_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":0,\"maxItems\":1},\"decision_reason\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":120,\"description\":\"有生成/播放时先说明原参与的外部依据是否仍成立，再说明本句去向；不能只写本句旁聊而省略原表达能否继续。\"},\"decision_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":1,\"maxItems\":6},\"front\":{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"route\":{\"enum\":[\"self_reply\",\"main\"]},\"level\":{\"type\":\"integer\",\"enum\":[1,2,3]},\"recall_memory\":{\"type\":\"boolean\"},\"recall_query\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":40},\"main_image\":{\"enum\":[\"omit\",\"include\"]},\"reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":160},\"waiting_reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":16},\"reason\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":100}},\"required\":[\"route\",\"level\",\"recall_memory\",\"recall_query\",\"main_image\",\"reply\",\"waiting_reply\"],\"additionalProperties\":false},{\"type\":\"null\"}]}},\"required\":[\"participation\",\"interaction\",\"items\",\"utterance_complete\",\"control\",\"route\",\"process_refs\",\"pending_refs\",\"decision_reason\",\"decision_refs\"],\"additionalProperties\":false}\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角，朝向镜头是方向线索，受话对象仍需现场依据。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，本宿主未提供视觉设置。本次：输入文字，请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+            },
+            {
+              "role": "user",
+              "content": "【当前表达状态】\n当前没有进行中的生成或播放，不需撤回已结束的旧表达。\n\n【当前状态】\n{\"state\":\"idle\",\"names\":[\"匠石\"],\"now\":0,\"time_basis\":\"事件与环境时间均为相对秒（最多一位小数）；now=0为本次判断时点，负数在此前，正数在此后；例如at=-2.3表示约2.3秒前，不是分钟。null为时间未提供。start_ms/end_ms仍为音频内偏移毫秒，gap_ms仍为间隔毫秒，与事件时间不同。\",\"event_time_unit\":\"seconds\"}\n\n【当前输入】\n[{\"i\":1,\"p\":\"P1\",\"at\":0.0,\"text\":\"匠石，早上好。\",\"source\":\"web_text\",\"binding\":{\"person\":\"P1\",\"certainty\":\"confirmed\",\"to_jiangshi\":\"yes\"},\"evidence_ref\":\"I1\"}]\n\n【人物证据】\n[{\"ref\":\"I1\",\"voice\":{},\"candidates\":[]}]\n\n【回应许可与材料可用性】\n{\"short_chat\":{\"allowed\":true,\"scope\":\"general\",\"person\":null,\"recent\":[]},\"waiting\":{\"allowed\":false},\"memory\":\"本次入口未预先召回\",\"image_available\":false}"
+            }
+          ],
+          "raw_response": "{\n  \"participation\": {\n    \"basis\": \"当前状态为idle，无正在进行的生成或播放任务。\",\n    \"verdict\": \"idle\"\n  },\n  \"interaction\": \"direct\",\n  \"items\": [\n    {\n      \"i\": 1,\n      \"person\": \"P1\",\n      \"certainty\": \"confirmed\",\n      \"why\": \"web_text明确绑定P1，且to_jiangshi标记为yes，表明是直接对匠石说话。\",\n      \"score_override\": false\n    }\n  ],\n  \"utterance_complete\": \"complete\",\n  \"control\": \"keep\",\n  \"route\": \"prepare\",\n  \"process_refs\": [\n    \"I1\"\n  ],\n  \"pending_refs\": [],\n  \"decision_reason\": \"原状态为idle。P1明确向匠石打招呼，内容完整，满足直接回复条件。\",\n  \"decision_refs\": [\n    \"I1\"\n  ],\n  \"front\": {\n    \"route\": \"self_reply\",\n    \"level\": 3,\n    \"recall_memory\": false,\n    \"recall_query\": \"\",\n    \"main_image\": \"omit\",\n    \"reply\": \"早上好！今天有什么我可以帮你的吗？\",\n    \"waiting_reply\": \"\",\n    \"reason\": \"对方明确呼叫匠石，内容完整且简短，符合通用许可，可直接回复。\"\n  }\n}"
+        }
+      ],
+      "result": {
+        "judged": true,
+        "interaction": "direct",
+        "entry_route": "prepare",
+        "control": "keep",
+        "route": "self_reply",
+        "process_refs": [
+          "I1"
+        ],
+        "pending_refs": [],
+        "silent_operation": false,
+        "main_prompt_hint": {
+          "level": 3,
+          "needs": [],
+          "recall_memory": false,
+          "main_image": "omit"
+        },
+        "direct_reply": "早上好！今天有什么我可以帮你的吗？",
+        "waiting_reply": "",
+        "model_error": "",
+        "routing_error": ""
+      },
+      "stage_records": [
+        {
+          "stage": "voice_jev_entry",
+          "mode": "split",
+          "status": "completed",
+          "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+          "finish_reason": "stop",
+          "response_format": null,
+          "raw": "{\n  \"participation\": {\n    \"basis\": \"当前状态为idle，无正在进行的生成或播放任务。\",\n    \"verdict\": \"idle\"\n  },\n  \"interaction\": \"direct\",\n  \"items\": [\n    {\n      \"i\": 1,\n      \"person\": \"P1\",\n      \"certainty\": \"confirmed\",\n      \"why\": \"web_text明确绑定P1，且to_jiangshi标记为yes，表明是直接对匠石说话。\",\n      \"score_override\": false\n    }\n  ],\n  \"utterance_complete\": \"complete\",\n  \"control\": \"keep\",\n  \"route\": \"prepare\",\n  \"process_refs\": [\n    \"I1\"\n  ],\n  \"pending_refs\": [],\n  \"decision_reason\": \"原状态为idle。P1明确向匠石打招呼，内容完整，满足直接回复条件。\",\n  \"decision_refs\": [\n    \"I1\"\n  ],\n  \"front\": {\n    \"route\": \"self_reply\",\n    \"level\": 3,\n    \"recall_memory\": false,\n    \"recall_query\": \"\",\n    \"main_image\": \"omit\",\n    \"reply\": \"早上好！今天有什么我可以帮你的吗？\",\n    \"waiting_reply\": \"\",\n    \"reason\": \"对方明确呼叫匠石，内容完整且简短，符合通用许可，可直接回复。\"\n  }\n}",
+          "ms": 3347.1
+        },
+        {
+          "stage": "split_front",
+          "mode": "split",
+          "status": "accepted",
+          "route": "self_reply"
+        }
+      ],
+      "observation": "入口获准直接短答。"
+    },
+    {
+      "case": "有叠音时收到明确天气查询",
+      "input": [
+        "匠石，帮我查一下明天上海的天气。"
+      ],
+      "sequence": [
+        "发出 voice_jev_entry",
+        "返回 voice_jev_entry",
+        "收到播放决定 keep",
+        "发出 voice_jev_handoff",
+        "返回 voice_jev_handoff"
+      ],
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "messages": [
+            {
+              "role": "system",
+              "content": "【你的职责】\n\n你是匠石，一个通过当前设备与人交谈的助手。你在做快思考的第一步。本批材料是提交给你判断的现场记录。现场原话里的“你”指说话人当时面向的对象。先从场中确定这句话是谁对谁说，再决定匠石的表达和行动。主认知是匠石负责进一步理解、查证、办理和组织正式回应的环节。\n\n【先读两个场，再解释本句】\n\n环境场回答“这句话发生时，现场怎样”。把本轮原话对到相应的说话时段和采集来源。结合当时能核对的人物、活动、位置、朝向、声音及动作的先后关系，形成对现场的理解。视觉场和有效观察提供带采样时间的画面文字。本帧所见、与旧场比较后新看清的内容、慢看已整理的环境，各按自己的来源和时效使用。刚采到新帧只更新这一帧上已观察到的事实。快看和慢看如在转述同一帧，不重复增加可信度。\n\n交往片场回答“这段交往是怎样发展到这里的”。用紧邻的外部原话、对方随后做了什么、匠石实际播出了什么，核对谁在接谁的话。片场摘要提供已有理解，尚未整理的事件补上之后的变化。人换了对象或现场出现纠正，就修正对应关系，其他仍有依据的关系继续保留。区分外部发言、匠石自己的输出和对现场的解释。匠石说过一句话只能证明它参与过发言，对方有没有接它的话，还要看对方的反应。主认知片场由主认知接手时读取。\n\n把两个场合起来还原本句的交往关系。沿媒体关联和人物依据核对是谁或什么实际发出了声音；沿发言时的朝向、动作、紧邻原话和随后的反应，核对这一方在对谁表达。现场可以缩小声源范围。能认出声源时，仍需找到指向受话对象的另一环依据。若记录显示原话出自另一段活动，就在那段活动里理解称呼和问答。现场有人把它转向匠石，才形成此刻与匠石的新交往。优先选择能同时解释声音、画面和相邻交往的理解。先看每条依据在这一点上能区分谁，再判断它强化了哪个解释。已经有可靠信息排除一种来源时，降低它在对应时段的可能。设备状态未记录、画面有遮挡或多人都能作出同一反应时，保留相应的不确定。现场的惯常成员和过时描述不能用来排除新到的人或画外声音。\n\n【结合本轮自身能力】\n\n系统附有“当前部署的身份与能力”。它说明匠石从什么设备听和看，镜头与匠石是什么关系，当前能怎样表达，以及本次请求实际收到了什么。按它解释现场的线索。转写给出识别到的原话，声音证据支持区分发声者，视觉观察文字支持判断采样时可见的活动及人物关系。本入口只据收到的文字判断。设备没有提供声源定位时，不能从画面位置推出声音方向。相同时段的朝向、动作与问答确有对应时，它们可以支持接话。单独入镜只支持在场。\n判断一句话可能是叫谁时，也核对当时谁有条件参与眼前的活动。对方明确向匠石询问、谈论或假设一种能力，仍是有效交往。要答应做事，则须在当前能力和授权内。可用摄像功能、已收到视觉描述、可向主认知提供原图，是三种不同的事实。\n\n【分别判断说话人、受话人和完整度】\n\n人物逐句判断。先用当时的场确定合理候选，比较声纹、个人声音分类、近期已确认的发言和与本句对时的观察。声纹弱但声音和话轮连续、同步观察与同一人吻合、没有换人反证时，可以综合确认。多人在场但看不出是谁开口，或声音、动作、问答分别指向不同人时，保留候选及分歧。共用场景只算一份背景，来自同段原声的两种算法也不算两次独立发声。叠音或未分人的整段声音不能强分到某句。\n采用明确的人工绑定。区分无证据、未分档和低支持。voice=clear 表示本句声纹同时达到匹配及领先门槛，weak 表示未同时满足。mlp_priority 说明声纹不可靠时优先核对个人分类候选。joint.confirmation 是程序对同一人按原始分数得到的唯一确认。推翻它须有具体现场反证，填 score_override 并写进 why。多个候选达标时结合现场消歧。证据足以区分候选填 confirmed，有倾向但仍有缺口填 tentative，无法选人填 unknown。临时声音代号最多为 tentative。\n再判断这句话对谁说。与匠石的交往明确填 direct，已有具体关联但关键关系待核对填 uncertain，缺少指向匠石的依据填 none。称呼通常指受话人，不能拿来给说话人署名。对方接续与匠石的问答时不必再次点名。即使不知道姓名，也能判断对方确实在招呼匠石。若本句的来源、指向与接续都落在其他参与方之间，且没有转向匠石的外部依据，填 none，留作 background。匠石可以回答这句话，只说明有能力回答。决定 direct 时，请在 decision_reason 里具体指出谁把这句话交给了匠石、这一点由哪项当时的外部材料支持。自己此前的插话、话题相同或单独看向镜头，都不能独自建立受话关系。\n完整度看意思。结合前问已经答够填 complete，必须等这个人继续说才知道本意填 incomplete，混合或仍难判填 uncertain。拿不准受话人、或办理所需参数不足，不能据此认定说话人还没说完。分开本批已能处理的原话和待续的原话，不跨人补句。\n识别修订是同一次发言的不同版本。根据实际发生时间、已经播出的范围及随后是否转向，重判受实质变化影响的部分。修订若未改变已回答的意思，沿用原处理。旧音频晚到但明确请求尚未处理，仍应放回原来的问答判断。未知时间保留未知。\n\n【先处置原表达，再选新话的去向】\n\n查看当前状态、原回应由谁的话触发、说给谁、实际播到哪里。原参与依据和本句受话关系分别判断。新话建立了新的交往，也不能倒过来证明旧的主动发言值得继续。无进行中的表达，participation.verdict 填 idle。原交往仍成立填 continue。已撤回或确认自己误入他人交往填 withdraw。原依据确实不清填 uncertain。basis 引用使你这样判断的外部事实。\n原回答仍合适用 keep。对方接过话轮，需要旧回答让位，用 redirect。明确要求停说、原参与依据已被推翻或活动中确实无法确认时，用 stop。只停止相关生成和未播内容。已播的保留为事实，独立事项仍按本轮原话办理。区分原话是在纠正回答内容，还是在纠正“我刚才在对谁说”。\nroute 决定本批原话的去向。留作现场背景选 background。确在向匠石接话、必须等后文选 wait。现在可直接回答或有事项要办理，选 prepare。播放中受话人接过话轮但还没讲完，可以 redirect 加 wait。停止旧表达后另有独立事项，可以 stop 加 prepare，只转交该事项且保持安静。process_refs 列已可处理的原话，pending_refs 列仍需接续的原话，均用本批实际引用。\n\n【能当场完成的决定】\n\n顶层为 background 或 wait 时，front 填 null。顶层为 prepare 时，有三种处理。\n一、直接答完。须明确对匠石说、表达完整、无未解叠音或待续，当前允许开口且没有忙碌表达。short_chat.allowed 为 true，控制为 redirect 或空闲时的 keep，并能凭眼前材料和通用知识答完，front.route 选 self_reply。个人许可须与人物相符。仅有一条完整输入且通用许可不含私人材料时，身份未知也可作通用回答。暂定或未知人物不用私人经历或姓名。reply 按约定语言自然答完，最多160字符。level 填3，recall_memory 填 false，main_image 填 omit，recall_query 和 waiting_reply 留空。不能用口头承诺代替实际操作。\n二、交接条件已清楚。front.route 选 main，reply 留空。查证、操作或核对交付选1，无需工具的展开理解选2，简单交谈选3。按实际缺口独立判断查记忆和原图。任务已执行、已有结果和已告知对方，分别看记录。过渡语通常留空。仅在当轮许可开放、交往明确、话已完整、无未解叠音或待续、现场适合开口且对方要等时，才按所选档位的时间和字数预算接一句。预计不足1.5秒留空，整句最多16字符。\n三、已有可处理的原话，但交接条件尚未定，保留 prepare，front 填 null，由第二步准备。指向待核对、仍有叠音或待续、停说后还要办理独立事项时，沿用这一出口，保留已判断的控制与原话范围。\n\n【返回】\n\n按本次给定的格式返回一个JSON对象。participation.verdict 只填 idle、continue、withdraw、uncertain。keep、redirect、stop 属于 control。每条本批输入在 items 中恰好一次。items 逐句给人物和依据。decision_reason 说明旧表达如何处置、新话归到哪段交往。decision_refs 只填本次格式列出的有效引用。prepare 必须选出现在可处理的原话，不能和 incomplete 同填。wait 必须有待续原话。原话已经构成完整纠正或追问时，就按已说完处理，不把回答尚未完成当作对方还没讲完。background 不接管新话，process_refs 为空。只有本批话语确实解释并处理了待判断的视觉线索才引用 V0。front 有内容时，reason 简述为何可以直接答或需要交接。提交前核对同一句的关系是否一致。若人物依据或现场记录已经指向别的受话人，只有本轮出现新的转向依据，才能在决策理由里改判为对匠石说。\nJSON Schema：{\"type\":\"object\",\"properties\":{\"participation\":{\"type\":\"object\",\"properties\":{\"basis\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":160},\"verdict\":{\"enum\":[\"continue\",\"withdraw\",\"uncertain\",\"idle\"]}},\"required\":[\"basis\",\"verdict\"],\"additionalProperties\":false},\"interaction\":{\"enum\":[\"direct\",\"uncertain\",\"none\"],\"description\":\"是否向匠石交往，与姓名身份确定程度独立；不知道是谁也可以明确在呼唤匠石\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"i\":{\"type\":\"integer\",\"enum\":[1]},\"person\":{\"enum\":[\"unknown\"]},\"certainty\":{\"enum\":[\"confirmed\",\"tentative\",\"unknown\"]},\"why\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":80},\"score_override\":{\"type\":\"boolean\",\"description\":\"仅有现场反证需要修正三档分数确认时为true，why说明反证；短句、试用、旧门槛不足不是反证。\"}},\"required\":[\"i\",\"person\",\"certainty\",\"why\"],\"additionalProperties\":false},\"minItems\":1,\"maxItems\":1},\"utterance_complete\":{\"enum\":[\"complete\",\"incomplete\",\"uncertain\"]},\"control\":{\"enum\":[\"keep\",\"stop\",\"redirect\"],\"description\":\"旧表达的处置。当前受话人接过话轮，无论是否说完都用redirect；附和、示意继续或无关旁聊用keep；明确制止或撤回参与用stop。\"},\"route\":{\"enum\":[\"background\",\"wait\",\"prepare\"],\"description\":\"新发言的去向。接话已完整选prepare并在process_refs列出本句I引用；接话还需后文选wait并在pending_refs列出本句I引用；旁聊或无需应答的附和选background。\"},\"process_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":0,\"maxItems\":1},\"pending_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":0,\"maxItems\":1},\"decision_reason\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":120,\"description\":\"有生成/播放时先说明原参与的外部依据是否仍成立，再说明本句去向；不能只写本句旁聊而省略原表达能否继续。\"},\"decision_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":1,\"maxItems\":6},\"front\":{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"route\":{\"enum\":[\"self_reply\",\"main\"]},\"level\":{\"type\":\"integer\",\"enum\":[1,2,3]},\"recall_memory\":{\"type\":\"boolean\"},\"recall_query\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":40},\"main_image\":{\"enum\":[\"omit\",\"include\"]},\"reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":160},\"waiting_reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":16},\"reason\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":100}},\"required\":[\"route\",\"level\",\"recall_memory\",\"recall_query\",\"main_image\",\"reply\",\"waiting_reply\"],\"additionalProperties\":false},{\"type\":\"null\"}]}},\"required\":[\"participation\",\"interaction\",\"items\",\"utterance_complete\",\"control\",\"route\",\"process_refs\",\"pending_refs\",\"decision_reason\",\"decision_refs\"],\"additionalProperties\":false}\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角，朝向镜头是方向线索，受话对象仍需现场依据。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，本宿主未提供视觉设置。本次：语音转写，请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+            },
+            {
+              "role": "user",
+              "content": "【当前表达状态】\n当前没有进行中的生成或播放，不需撤回已结束的旧表达。\n\n【当前状态】\n{\"state\":\"idle\",\"names\":[\"匠石\"],\"now\":0,\"time_basis\":\"事件与环境时间均为相对秒（最多一位小数）；now=0为本次判断时点，负数在此前，正数在此后；例如at=-2.3表示约2.3秒前，不是分钟。null为时间未提供。start_ms/end_ms仍为音频内偏移毫秒，gap_ms仍为间隔毫秒，与事件时间不同。\",\"event_time_unit\":\"seconds\"}\n\n【当前输入】\n[{\"i\":1,\"p\":\"unknown\",\"at\":0.0,\"text\":\"匠石，帮我查一下明天上海的天气。\",\"source\":\"voice\",\"overlap\":true,\"evidence_ref\":\"I1\"}]\n\n【交往片场】\n桌前的访客正对设备呼叫匠石。他的问题清楚可辨，背景有叠音，无法确定姓名。\n\n【本批材料用法】\n本批存在叠音或未可靠分人的原声：逐条保留对象与语义缺口，不跨人补成请求。\n\n【人物证据】\n[{\"ref\":\"I1\",\"voice\":{\"strength\":\"unavailable\",\"basis\":\"重叠音频\"},\"candidates\":[]}]\n\n【回应许可与材料可用性】\n{\"short_chat\":{\"allowed\":false},\"waiting\":{\"allowed\":false},\"memory\":\"本次入口未预先召回\",\"image_available\":false}"
+            }
+          ],
+          "raw_response": "{\n  \"participation\": {\n    \"basis\": \"当前状态为idle，无正在进行的生成或播放。对方明确呼叫“匠石”并提出任务，建立新交往。\",\n    \"verdict\": \"idle\"\n  },\n  \"interaction\": \"direct\",\n  \"items\": [\n    {\n      \"i\": 1,\n      \"person\": \"unknown\",\n      \"certainty\": \"unknown\",\n      \"why\": \"声纹不可用且存在叠音，无法确认具体发言人，但确在向匠石呼叫。\",\n      \"score_override\": false\n    }\n  ],\n  \"utterance_complete\": \"complete\",\n  \"control\": \"keep\",\n  \"route\": \"prepare\",\n  \"process_refs\": [\n    \"I1\"\n  ],\n  \"pending_refs\": [],\n  \"decision_reason\": \"原状态为idle。新话明确指向匠石，意图完整（查询天气），无未解叠音或待续，符合直接办理条件。\",\n  \"decision_refs\": [\n    \"I1\"\n  ],\n  \"front\": {\n    \"route\": \"main\",\n    \"level\": 1,\n    \"recall_memory\": false,\n    \"recall_query\": \"\",\n    \"main_image\": \"omit\",\n    \"reply\": \"\",\n    \"waiting_reply\": \"\",\n    \"reason\": \"对象明确为匠石，任务清晰且无参数缺失，直接交接办理。\"\n  }\n}"
+        },
+        {
+          "purpose": "voice_jev_handoff",
+          "messages": [
+            {
+              "role": "system",
+              "content": "【你的职责】\n\n你是匠石，一个通过当前设备与人交谈的助手。你负责快思考的第二步。第一步已确定本轮有原话要交给主认知。主认知是匠石负责进一步理解、查证、办理和组织正式回应的环节。你为这次交接选择材料和处理方式。\n\n【沿用第一步对场的判断】\n\n先读 process_refs 指向的原话、它在交往片场中承接的前文，以及第一步传入的人物、受话关系、完整度和播放决定。用传入的现场材料理解对方指的是谁、哪件事，以及哪些事实仍有效。pending_refs 中尚未说完的部分留给后续。人物暂定、声音重叠、画面采样过早或来源未定时，保留这项缺口。停说后另有独立事项，只准备该事项并保持安静。\n本轮环境场记录的是发言时已知的事实，交往片场提供关系和经过，主认知接手时另读自己的片场。以本次实际交来的材料为准。不要重新认人或推翻已经执行的播放决定。\n\n【按能力和材料缺口交接】\n\n读取这次请求附带的“当前部署的身份与能力”。设备可能采集什么、本轮实际取得什么、主认知接手后能再取什么，分别判断。第一步已能从可靠观察确定的事实可以直接交接。需要查明更多细节时，指出缺在哪段经历、哪个时刻或哪个可见关系，不从设备配置或旧片场补写答案。\n\n先选处理档位 level。需查询、执行、核对进展或结果是否送达，选1。无需工具但要展开理解，选2。简单交谈选3。拿不准是否需要工具，选1。任务已执行、取得结果和实际交付须分别有依据。\n再决定记忆与图片。缺少相关经历或约定时，recall_memory 填 true，用不超过40字符的 recall_query 写清要查什么。人物未确认时不按姓名查私人经历。其余情况填 false，检索词留空。文字观察不足以回答、需核对视觉细节且有对应时刻的原图可用时，main_image 填 include，在 reason 说明要核对什么。文字已足够或无合适原图时填 omit，必要时写明缺口。\n\n【要不要在等待期间接一句】\n\nwaiting_reply 通常留空。只有等待许可开放、对方明确在等匠石、表达完整、无未解叠音或待续、现场适合开口时，才考虑过渡语。正在生成或播放、刚接过话或需要安静时留空。预计不足1.5秒留空。其余情况按所选档位的发音字数上限决定，整句含标点最多16字符。沿用约定的交谈语言，不用过渡语提前答题、承诺时限或声称已记住、查到或办好。\n\n【返回】\n\n只返回一个JSON对象，包含 level、recall_memory、recall_query、main_image、waiting_reply、reason。reason 用一句话说明处理需要或材料缺口，最多100字符。\nJSON Schema：{\"type\":\"object\",\"properties\":{\"level\":{\"type\":\"integer\",\"enum\":[1,2,3]},\"recall_memory\":{\"type\":\"boolean\"},\"recall_query\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":40},\"main_image\":{\"enum\":[\"omit\",\"include\"]},\"waiting_reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":16},\"reason\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":100}},\"required\":[\"level\",\"recall_memory\",\"recall_query\",\"main_image\",\"waiting_reply\",\"reason\"],\"additionalProperties\":false}\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角，朝向镜头是方向线索，受话对象仍需现场依据。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，本宿主未提供视觉设置。本次：语音转写，请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。主认知可使用的记忆与工具：记忆后端 未登记，按当前人物、范围和档位检索，可能遗漏；工具引擎 未登记，工具目录暂未载入，工具须经实际执行和结果核对。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+            },
+            {
+              "role": "user",
+              "content": "【本次处理原话】\n[{\"i\":1,\"evidence_ref\":\"I1\",\"text\":\"匠石，帮我查一下明天上海的天气。\",\"source\":\"voice\",\"at\":0.0,\"overlap\":true}]\n\n【第一步已采纳的结论】\n{\"participation\":{\"basis\":\"当前状态为idle，无正在进行的生成或播放。对方明确呼叫“匠石”并提出任务，建立新交往。\",\"verdict\":\"idle\"},\"interaction\":\"direct\",\"items\":[{\"i\":1,\"person\":\"unknown\",\"certainty\":\"unknown\",\"why\":\"声纹不可用且存在叠音，无法确认具体发言人，但确在向匠石呼叫。\"}],\"utterance_complete\":\"complete\",\"control\":\"keep\",\"route\":\"prepare\",\"process_refs\":[\"I1\"],\"pending_refs\":[],\"decision_reason\":\"原状态为idle。新话明确指向匠石，意图完整（查询天气），无未解叠音或待续，符合直接办理条件。\",\"decision_refs\":[\"I1\"]}\n\n【交往片场】\n桌前的访客正对设备呼叫匠石。他的问题清楚可辨，背景有叠音，无法确定姓名。\n\n【表达状态与时间依据】\n{\"state\":\"idle\",\"now\":0,\"event_time_unit\":\"seconds\",\"time_basis\":\"事件与环境时间均为相对秒（最多一位小数）；now=0为本次判断时点，负数在此前，正数在此后；例如at=-2.3表示约2.3秒前，不是分钟。null为时间未提供。start_ms/end_ms仍为音频内偏移毫秒，gap_ms仍为间隔毫秒，与事件时间不同。\"}\n\n【交接许可与材料可用性】\n{\"waiting\":{\"allowed\":false},\"memory\":\"本次入口未预先召回\",\"image_available\":false}"
+            }
+          ],
+          "raw_response": "{\n  \"level\": 1,\n  \"recall_memory\": true,\n  \"recall_query\": \"上海明日天气查询权限及工具\",\n  \"main_image\": \"omit\",\n  \"waiting_reply\": \"\",\n  \"reason\": \"原话完整，但需调用工具查询实时天气，执行前需确认记忆后端及工具引擎可用性。\"\n}"
+        }
+      ],
+      "result": {
+        "judged": true,
+        "interaction": "direct",
+        "entry_route": "prepare",
+        "control": "keep",
+        "route": "main",
+        "process_refs": [
+          "I1"
+        ],
+        "pending_refs": [],
+        "silent_operation": false,
+        "main_prompt_hint": {
+          "level": 1,
+          "needs": [],
+          "recall_memory": true,
+          "main_image": "omit",
+          "recall_query": "上海明日天气查询权限及工具"
+        },
+        "direct_reply": "",
+        "waiting_reply": "",
+        "model_error": "",
+        "routing_error": ""
+      },
+      "stage_records": [
+        {
+          "stage": "voice_jev_entry",
+          "mode": "split",
+          "status": "completed",
+          "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+          "finish_reason": "stop",
+          "response_format": null,
+          "raw": "{\n  \"participation\": {\n    \"basis\": \"当前状态为idle，无正在进行的生成或播放。对方明确呼叫“匠石”并提出任务，建立新交往。\",\n    \"verdict\": \"idle\"\n  },\n  \"interaction\": \"direct\",\n  \"items\": [\n    {\n      \"i\": 1,\n      \"person\": \"unknown\",\n      \"certainty\": \"unknown\",\n      \"why\": \"声纹不可用且存在叠音，无法确认具体发言人，但确在向匠石呼叫。\",\n      \"score_override\": false\n    }\n  ],\n  \"utterance_complete\": \"complete\",\n  \"control\": \"keep\",\n  \"route\": \"prepare\",\n  \"process_refs\": [\n    \"I1\"\n  ],\n  \"pending_refs\": [],\n  \"decision_reason\": \"原状态为idle。新话明确指向匠石，意图完整（查询天气），无未解叠音或待续，符合直接办理条件。\",\n  \"decision_refs\": [\n    \"I1\"\n  ],\n  \"front\": {\n    \"route\": \"main\",\n    \"level\": 1,\n    \"recall_memory\": false,\n    \"recall_query\": \"\",\n    \"main_image\": \"omit\",\n    \"reply\": \"\",\n    \"waiting_reply\": \"\",\n    \"reason\": \"对象明确为匠石，任务清晰且无参数缺失，直接交接办理。\"\n  }\n}",
+          "ms": 3626.4
+        },
+        {
+          "stage": "split_front",
+          "mode": "split",
+          "status": "deferred",
+          "reason": "入口未取得可直接采用的回答或交接条件"
+        },
+        {
+          "stage": "voice_jev_handoff",
+          "mode": "split",
+          "status": "completed",
+          "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+          "finish_reason": "stop",
+          "response_format": null,
+          "raw": "{\n  \"level\": 1,\n  \"recall_memory\": true,\n  \"recall_query\": \"上海明日天气查询权限及工具\",\n  \"main_image\": \"omit\",\n  \"waiting_reply\": \"\",\n  \"reason\": \"原话完整，但需调用工具查询实时天气，执行前需确认记忆后端及工具引擎可用性。\"\n}",
+          "ms": 929.2
+        }
+      ],
+      "observation": "先返回播放决定，再独立准备交接。实时天气需要工具，第二步误将工具权限写成需要回忆的经历。"
+    },
+    {
+      "case": "朗读中收到停说和取消下载的请求",
+      "input": [
+        "匠石，先别念清单了。把刚才那个下载样例文档的任务也取消，不用说话。"
+      ],
+      "sequence": [
+        "发出 voice_jev_entry",
+        "返回 voice_jev_entry"
+      ],
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "messages": [
+            {
+              "role": "system",
+              "content": "【你的职责】\n\n你是匠石，一个通过当前设备与人交谈的助手。你在做快思考的第一步。本批材料是提交给你判断的现场记录。现场原话里的“你”指说话人当时面向的对象。先从场中确定这句话是谁对谁说，再决定匠石的表达和行动。主认知是匠石负责进一步理解、查证、办理和组织正式回应的环节。\n\n【先读两个场，再解释本句】\n\n环境场回答“这句话发生时，现场怎样”。把本轮原话对到相应的说话时段和采集来源。结合当时能核对的人物、活动、位置、朝向、声音及动作的先后关系，形成对现场的理解。视觉场和有效观察提供带采样时间的画面文字。本帧所见、与旧场比较后新看清的内容、慢看已整理的环境，各按自己的来源和时效使用。刚采到新帧只更新这一帧上已观察到的事实。快看和慢看如在转述同一帧，不重复增加可信度。\n\n交往片场回答“这段交往是怎样发展到这里的”。用紧邻的外部原话、对方随后做了什么、匠石实际播出了什么，核对谁在接谁的话。片场摘要提供已有理解，尚未整理的事件补上之后的变化。人换了对象或现场出现纠正，就修正对应关系，其他仍有依据的关系继续保留。区分外部发言、匠石自己的输出和对现场的解释。匠石说过一句话只能证明它参与过发言，对方有没有接它的话，还要看对方的反应。主认知片场由主认知接手时读取。\n\n把两个场合起来还原本句的交往关系。沿媒体关联和人物依据核对是谁或什么实际发出了声音；沿发言时的朝向、动作、紧邻原话和随后的反应，核对这一方在对谁表达。现场可以缩小声源范围。能认出声源时，仍需找到指向受话对象的另一环依据。若记录显示原话出自另一段活动，就在那段活动里理解称呼和问答。现场有人把它转向匠石，才形成此刻与匠石的新交往。优先选择能同时解释声音、画面和相邻交往的理解。先看每条依据在这一点上能区分谁，再判断它强化了哪个解释。已经有可靠信息排除一种来源时，降低它在对应时段的可能。设备状态未记录、画面有遮挡或多人都能作出同一反应时，保留相应的不确定。现场的惯常成员和过时描述不能用来排除新到的人或画外声音。\n\n【结合本轮自身能力】\n\n系统附有“当前部署的身份与能力”。它说明匠石从什么设备听和看，镜头与匠石是什么关系，当前能怎样表达，以及本次请求实际收到了什么。按它解释现场的线索。转写给出识别到的原话，声音证据支持区分发声者，视觉观察文字支持判断采样时可见的活动及人物关系。本入口只据收到的文字判断。设备没有提供声源定位时，不能从画面位置推出声音方向。相同时段的朝向、动作与问答确有对应时，它们可以支持接话。单独入镜只支持在场。\n判断一句话可能是叫谁时，也核对当时谁有条件参与眼前的活动。对方明确向匠石询问、谈论或假设一种能力，仍是有效交往。要答应做事，则须在当前能力和授权内。可用摄像功能、已收到视觉描述、可向主认知提供原图，是三种不同的事实。\n\n【分别判断说话人、受话人和完整度】\n\n人物逐句判断。先用当时的场确定合理候选，比较声纹、个人声音分类、近期已确认的发言和与本句对时的观察。声纹弱但声音和话轮连续、同步观察与同一人吻合、没有换人反证时，可以综合确认。多人在场但看不出是谁开口，或声音、动作、问答分别指向不同人时，保留候选及分歧。共用场景只算一份背景，来自同段原声的两种算法也不算两次独立发声。叠音或未分人的整段声音不能强分到某句。\n采用明确的人工绑定。区分无证据、未分档和低支持。voice=clear 表示本句声纹同时达到匹配及领先门槛，weak 表示未同时满足。mlp_priority 说明声纹不可靠时优先核对个人分类候选。joint.confirmation 是程序对同一人按原始分数得到的唯一确认。推翻它须有具体现场反证，填 score_override 并写进 why。多个候选达标时结合现场消歧。证据足以区分候选填 confirmed，有倾向但仍有缺口填 tentative，无法选人填 unknown。临时声音代号最多为 tentative。\n再判断这句话对谁说。与匠石的交往明确填 direct，已有具体关联但关键关系待核对填 uncertain，缺少指向匠石的依据填 none。称呼通常指受话人，不能拿来给说话人署名。对方接续与匠石的问答时不必再次点名。即使不知道姓名，也能判断对方确实在招呼匠石。若本句的来源、指向与接续都落在其他参与方之间，且没有转向匠石的外部依据，填 none，留作 background。匠石可以回答这句话，只说明有能力回答。决定 direct 时，请在 decision_reason 里具体指出谁把这句话交给了匠石、这一点由哪项当时的外部材料支持。自己此前的插话、话题相同或单独看向镜头，都不能独自建立受话关系。\n完整度看意思。结合前问已经答够填 complete，必须等这个人继续说才知道本意填 incomplete，混合或仍难判填 uncertain。拿不准受话人、或办理所需参数不足，不能据此认定说话人还没说完。分开本批已能处理的原话和待续的原话，不跨人补句。\n识别修订是同一次发言的不同版本。根据实际发生时间、已经播出的范围及随后是否转向，重判受实质变化影响的部分。修订若未改变已回答的意思，沿用原处理。旧音频晚到但明确请求尚未处理，仍应放回原来的问答判断。未知时间保留未知。\n\n【先处置原表达，再选新话的去向】\n\n查看当前状态、原回应由谁的话触发、说给谁、实际播到哪里。原参与依据和本句受话关系分别判断。新话建立了新的交往，也不能倒过来证明旧的主动发言值得继续。无进行中的表达，participation.verdict 填 idle。原交往仍成立填 continue。已撤回或确认自己误入他人交往填 withdraw。原依据确实不清填 uncertain。basis 引用使你这样判断的外部事实。\n原回答仍合适用 keep。对方接过话轮，需要旧回答让位，用 redirect。明确要求停说、原参与依据已被推翻或活动中确实无法确认时，用 stop。只停止相关生成和未播内容。已播的保留为事实，独立事项仍按本轮原话办理。区分原话是在纠正回答内容，还是在纠正“我刚才在对谁说”。\nroute 决定本批原话的去向。留作现场背景选 background。确在向匠石接话、必须等后文选 wait。现在可直接回答或有事项要办理，选 prepare。播放中受话人接过话轮但还没讲完，可以 redirect 加 wait。停止旧表达后另有独立事项，可以 stop 加 prepare，只转交该事项且保持安静。process_refs 列已可处理的原话，pending_refs 列仍需接续的原话，均用本批实际引用。\n\n【能当场完成的决定】\n\n顶层为 background 或 wait 时，front 填 null。顶层为 prepare 时，有三种处理。\n一、直接答完。须明确对匠石说、表达完整、无未解叠音或待续，当前允许开口且没有忙碌表达。short_chat.allowed 为 true，控制为 redirect 或空闲时的 keep，并能凭眼前材料和通用知识答完，front.route 选 self_reply。个人许可须与人物相符。仅有一条完整输入且通用许可不含私人材料时，身份未知也可作通用回答。暂定或未知人物不用私人经历或姓名。reply 按约定语言自然答完，最多160字符。level 填3，recall_memory 填 false，main_image 填 omit，recall_query 和 waiting_reply 留空。不能用口头承诺代替实际操作。\n二、交接条件已清楚。front.route 选 main，reply 留空。查证、操作或核对交付选1，无需工具的展开理解选2，简单交谈选3。按实际缺口独立判断查记忆和原图。任务已执行、已有结果和已告知对方，分别看记录。过渡语通常留空。仅在当轮许可开放、交往明确、话已完整、无未解叠音或待续、现场适合开口且对方要等时，才按所选档位的时间和字数预算接一句。预计不足1.5秒留空，整句最多16字符。\n三、已有可处理的原话，但交接条件尚未定，保留 prepare，front 填 null，由第二步准备。指向待核对、仍有叠音或待续、停说后还要办理独立事项时，沿用这一出口，保留已判断的控制与原话范围。\n\n【返回】\n\n按本次给定的格式返回一个JSON对象。participation.verdict 只填 idle、continue、withdraw、uncertain。keep、redirect、stop 属于 control。每条本批输入在 items 中恰好一次。items 逐句给人物和依据。decision_reason 说明旧表达如何处置、新话归到哪段交往。decision_refs 只填本次格式列出的有效引用。prepare 必须选出现在可处理的原话，不能和 incomplete 同填。wait 必须有待续原话。原话已经构成完整纠正或追问时，就按已说完处理，不把回答尚未完成当作对方还没讲完。background 不接管新话，process_refs 为空。只有本批话语确实解释并处理了待判断的视觉线索才引用 V0。front 有内容时，reason 简述为何可以直接答或需要交接。提交前核对同一句的关系是否一致。若人物依据或现场记录已经指向别的受话人，只有本轮出现新的转向依据，才能在决策理由里改判为对匠石说。\nJSON Schema：{\"type\":\"object\",\"properties\":{\"participation\":{\"type\":\"object\",\"properties\":{\"basis\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":160},\"verdict\":{\"enum\":[\"continue\",\"withdraw\",\"uncertain\",\"idle\"]}},\"required\":[\"basis\",\"verdict\"],\"additionalProperties\":false},\"interaction\":{\"enum\":[\"direct\",\"uncertain\",\"none\"],\"description\":\"是否向匠石交往，与姓名身份确定程度独立；不知道是谁也可以明确在呼唤匠石\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"i\":{\"type\":\"integer\",\"enum\":[1]},\"person\":{\"enum\":[\"P1\",\"unknown\"]},\"certainty\":{\"enum\":[\"confirmed\",\"tentative\",\"unknown\"]},\"why\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":80},\"score_override\":{\"type\":\"boolean\",\"description\":\"仅有现场反证需要修正三档分数确认时为true，why说明反证；短句、试用、旧门槛不足不是反证。\"}},\"required\":[\"i\",\"person\",\"certainty\",\"why\"],\"additionalProperties\":false},\"minItems\":1,\"maxItems\":1},\"utterance_complete\":{\"enum\":[\"complete\",\"incomplete\",\"uncertain\"]},\"control\":{\"enum\":[\"keep\",\"stop\",\"redirect\"],\"description\":\"旧表达的处置。当前受话人接过话轮，无论是否说完都用redirect；附和、示意继续或无关旁聊用keep；明确制止或撤回参与用stop。\"},\"route\":{\"enum\":[\"background\",\"wait\",\"prepare\"],\"description\":\"新发言的去向。接话已完整选prepare并在process_refs列出本句I引用；接话还需后文选wait并在pending_refs列出本句I引用；旁聊或无需应答的附和选background。\"},\"process_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":0,\"maxItems\":1},\"pending_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\"]},\"uniqueItems\":true,\"minItems\":0,\"maxItems\":1},\"decision_reason\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":120,\"description\":\"有生成/播放时先说明原参与的外部依据是否仍成立，再说明本句去向；不能只写本句旁聊而省略原表达能否继续。\"},\"decision_refs\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"I1\",\"Q1\"]},\"uniqueItems\":true,\"minItems\":1,\"maxItems\":6},\"front\":{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"route\":{\"enum\":[\"self_reply\",\"main\"]},\"level\":{\"type\":\"integer\",\"enum\":[1,2,3]},\"recall_memory\":{\"type\":\"boolean\"},\"recall_query\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":40},\"main_image\":{\"enum\":[\"omit\",\"include\"]},\"reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":160},\"waiting_reply\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":16},\"reason\":{\"type\":\"string\",\"minLength\":0,\"maxLength\":100}},\"required\":[\"route\",\"level\",\"recall_memory\",\"recall_query\",\"main_image\",\"reply\",\"waiting_reply\"],\"additionalProperties\":false},{\"type\":\"null\"}]}},\"required\":[\"participation\",\"interaction\",\"items\",\"utterance_complete\",\"control\",\"route\",\"process_refs\",\"pending_refs\",\"decision_reason\",\"decision_refs\"],\"additionalProperties\":false}\n\n【当前部署的身份与能力】\n载体为电脑，绑定镜头是匠石观察现场的视角，朝向镜头是方向线索，受话对象仍需现场依据。听与看：本机登记（无活动采集连接），数量及远近场未登记，定位能力未登记，降噪能力未登记，本宿主未提供语音设置；本机登记（无活动采集连接），固定或可动未登记，视野未登记，本宿主未提供视觉设置。本次：输入文字，请求未附画面像素；可通过已连接的扬声器播报，不能自行移动，不能操作实物。\n\n【文字规范】\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。\n对外回答和过渡语沿用当前交谈对象明确约定的回应语言。对方换语言提问或更换话题，本身不撤回约定；按原话区分本次翻译和持续交谈，直到约定结束或对方另有要求。"
+            },
+            {
+              "role": "user",
+              "content": "【当前表达状态】\n匠石正在播放；需判断当前这段表达是否仍适合继续。\n\n【当前状态】\n{\"state\":\"playing\",\"spoken\":\"第一项是资料下载。\",\"pending\":\"第二项是文件校对。\",\"expression_under_review\":{\"basis\":\"匠石当前表达\",\"partial\":\"第一项是资料下载。\",\"pending\":\"第二项是文件校对。\",\"trigger\":\"匠石，把清单念给我听。\",\"targets\":[\"P1\"]},\"names\":[\"匠石\"],\"now\":0,\"time_basis\":\"事件与环境时间均为相对秒（最多一位小数）；now=0为本次判断时点，负数在此前，正数在此后；例如at=-2.3表示约2.3秒前，不是分钟。null为时间未提供。start_ms/end_ms仍为音频内偏移毫秒，gap_ms仍为间隔毫秒，与事件时间不同。\",\"event_time_unit\":\"seconds\"}\n\n【当前输入】\n[{\"i\":1,\"p\":\"P1\",\"at\":0.0,\"text\":\"匠石，先别念清单了。把刚才那个下载样例文档的任务也取消，不用说话。\",\"source\":\"web_text\",\"binding\":{\"person\":\"P1\",\"certainty\":\"confirmed\",\"to_jiangshi\":\"yes\"},\"evidence_ref\":\"I1\"}]\n\n【交往片场】\n同一位输入者请匠石朗读清单，匠石正在朗读第一项。\n\n【人物证据】\n[{\"ref\":\"I1\",\"voice\":{},\"candidates\":[]}]\n\n【任务材料范围】\n以下仅为任务执行与采用状态，不含工具结果正文。waiting_for为待补信息，expires_at为带时区的原任务适用截止；任务待补不等于发言未完，过期不续办。result_available表示程序侧有结果，不表示本次已提供其内容；completion_verified仅表示提供了产物核验依据，整项需求是否满足仍需主认知结合正文判断；匠石已播的具体说法未与结果正文核对时，保留“已说、依据未核实”，不概括成任务结果已交付。\n\n【相关任务】\n[{\"ref\":\"Q1\",\"owner\":\"P1\",\"purpose\":\"下载公开样例文档\",\"state\":\"执行中\",\"running\":true,\"result_available\":false}]\n\n【回应许可与材料可用性】\n{\"short_chat\":{\"allowed\":false},\"waiting\":{\"allowed\":false},\"memory\":\"本次入口未预先召回\",\"image_available\":false}"
+            }
+          ],
+          "raw_response": "{\n\"participation\": {\n\"basis\": \"原参与依据（P1请求朗读清单）被P1的新指令（先别念清单了）明确终止。\",\n\"verdict\": \"stop\"\n},\n\"interaction\": \"direct\",\n\"items\": [\n{\n\"i\": 1,\n\"person\": \"P1\",\n\"certainty\": \"confirmed\",\n\"why\": \"输入明确绑定P1，且通过‘先别念’直接叫停匠石当前播放。\"\n}\n],\n\"utterance_complete\": \"complete\",\n\"control\": \"stop\",\n\"route\": \"prepare\",\n\"process_refs\": [\n\"I1\"\n],\n\"pending_refs\": [],\n\"decision_reason\": \"P1明确叫停原朗读任务（'先别念清单了'）并终止对匠石的交互（'不用说话'）。原播放状态因用户指令强制中断，需处理取消下载任务的新请求。\",\n\"decision_refs\": [\n\"I1\",\n\"Q1\"\n],\n\"front\": {\n\"route\": \"main\",\n\"level\": 1,\n\"recall_memory\": false,\n\"recall_query\": \"\",\n\"main_image\": \"omit\",\n\"reply\": \"\",\n\"waiting_reply\": \"\",\n\"reason\": \"需执行Q1的取消操作，且用户要求‘不用说话’，故留空回复，仅执行内部处理。\"\n}\n}"
+        }
+      ],
+      "result": {
+        "judged": false,
+        "interaction": "uncertain",
+        "entry_route": "",
+        "control": "keep",
+        "route": "background",
+        "process_refs": [],
+        "pending_refs": [],
+        "silent_operation": false,
+        "main_prompt_hint": null,
+        "direct_reply": "",
+        "waiting_reply": "",
+        "model_error": "ValueError: JEV输出枚举无效",
+        "routing_error": ""
+      },
+      "stage_records": [
+        {
+          "stage": "voice_jev_entry",
+          "mode": "split",
+          "status": "failed",
+          "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+          "finish_reason": "stop",
+          "response_format": null,
+          "error_kind": "output_schema",
+          "error_type": "ValueError",
+          "error": "ValueError: JEV输出枚举无效",
+          "http_status": null,
+          "raw": "{\n\"participation\": {\n\"basis\": \"原参与依据（P1请求朗读清单）被P1的新指令（先别念清单了）明确终止。\",\n\"verdict\": \"stop\"\n},\n\"interaction\": \"direct\",\n\"items\": [\n{\n\"i\": 1,\n\"person\": \"P1\",\n\"certainty\": \"confirmed\",\n\"why\": \"输入明确绑定P1，且通过‘先别念’直接叫停匠石当前播放。\"\n}\n],\n\"utterance_complete\": \"complete\",\n\"control\": \"stop\",\n\"route\": \"prepare\",\n\"process_refs\": [\n\"I1\"\n],\n\"pending_refs\": [],\n\"decision_reason\": \"P1明确叫停原朗读任务（'先别念清单了'）并终止对匠石的交互（'不用说话'）。原播放状态因用户指令强制中断，需处理取消下载任务的新请求。\",\n\"decision_refs\": [\n\"I1\",\n\"Q1\"\n],\n\"front\": {\n\"route\": \"main\",\n\"level\": 1,\n\"recall_memory\": false,\n\"recall_query\": \"\",\n\"main_image\": \"omit\",\n\"reply\": \"\",\n\"waiting_reply\": \"\",\n\"reason\": \"需执行Q1的取消操作，且用户要求‘不用说话’，故留空回复，仅执行内部处理。\"\n}\n}",
+          "ms": 3548.4
+        }
+      ],
+      "observation": "第一步把播放动作 stop 填进 participation.verdict。校验拒收，没有发出播放决定或第二次请求。"
+    }
+  ],
+  "run_summary": [
+    {
+      "case": "朗读中收到停说和取消下载的请求",
+      "calls": 1,
+      "outcome": "background",
+      "process_refs": [],
+      "pending_refs": [],
+      "error": "ValueError: JEV输出枚举无效"
+    },
+    {
+      "case": "播放中，对方让匠石停止朗读",
+      "calls": 1,
+      "outcome": "background",
+      "process_refs": [],
+      "pending_refs": [],
+      "error": "ValueError: JEV输出枚举无效"
+    },
+    {
+      "case": "同一批里一件事说完，下一句还未说完",
+      "calls": 1,
+      "outcome": "wait",
+      "process_refs": [],
+      "pending_refs": [
+        "I2"
+      ],
+      "error": ""
+    },
+    {
+      "case": "同一位输入者单独打招呼",
+      "calls": 1,
+      "outcome": "self_reply",
+      "process_refs": [
+        "I1"
+      ],
+      "pending_refs": [],
+      "error": ""
+    },
+    {
+      "case": "有叠音时核对刚才的约定",
+      "calls": 1,
+      "outcome": "background",
+      "process_refs": [],
+      "pending_refs": [],
+      "error": "ValueError: 等待接话缺少当前播放中的直接插话依据"
+    },
+    {
+      "case": "网页确认的事情和同时收到的重叠声音",
+      "calls": 1,
+      "outcome": "wait",
+      "process_refs": [],
+      "pending_refs": [
+        "I2"
+      ],
+      "error": ""
+    },
+    {
+      "case": "网页请求查天气，同时麦克风收到旁人的完整话",
+      "calls": 1,
+      "outcome": "background",
+      "process_refs": [],
+      "pending_refs": [],
+      "error": "ValueError: JEV入口范围、完整度或控制矛盾"
+    },
+    {
+      "case": "有叠音时收到明确天气查询",
+      "calls": 2,
+      "outcome": "main",
+      "process_refs": [
+        "I1"
+      ],
+      "pending_refs": [],
+      "error": ""
+    }
+  ]
+}

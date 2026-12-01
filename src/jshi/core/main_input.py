@@ -70,6 +70,11 @@ def entry_assessments(calls, input_ids):
         # are local to another request and must not collide with main references.
         reason = re.sub(r'(?<![A-Za-z0-9])[CEQ]\d+(?![A-Za-z0-9])', '入口所见历史材料', reason)
         rows.append('第' + '、'.join(selected) + '条：' + relation + '；入口解释（待原文核实）：' + reason)
+        check = call.get('spoken_face_check') or {}
+        if check.get('input_id') in numbers and check.get('status') in {'confirmed', 'unconfirmed'}:
+            result = (f'已将这张面孔与“{check["name"]}”关联' if check.get('status') == 'confirmed'
+                      else '这次问答未确认面孔与姓名的关联')
+            evidence.append(f'第{numbers[check["input_id"]]}条现场登记结果：{result}。')
         for support in call.get('entry_support', ()):
             index = support.get('n', 0) - 1
             ids = call.get('input_ids', ())

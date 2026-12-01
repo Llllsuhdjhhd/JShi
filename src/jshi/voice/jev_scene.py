@@ -276,17 +276,20 @@ class JEVSceneStore:
                 'codes': state['codes'], 'labels': state['labels'], 'reason': 'before_correction'})
             state["generation"] += 1
             state["version"] += 1
-            # Preserve unrelated activities; old identity claims are now provisional.
-            notice = "【人工纠正优先】" + str(payload.get('text', '人物归属已更新'))
-            base = state.get('scene_before_correction', state['scene'])
-            state['scene_before_correction'] = base
-            state["scene"] = notice + "\n【纠正前情境参考，仅相关身份待复核】\n" + base
+            # Voice links report corroboration of an existing per-utterance decision.
+            # Keep that decision (and its original evidence) on both link and undo.
+            voice_link = payload.get('basis') in ('verified_voice', 'verified_voice_undo')
+            if not voice_link:
+                notice = "【人工纠正优先】" + str(payload.get('text', '人物归属已更新'))
+                base = state.get('scene_before_correction', state['scene'])
+                state['scene_before_correction'] = base
+                state["scene"] = notice + "\n【纠正前情境参考，仅相关身份待复核】\n" + base
             corrected = {r['ref']: r for r in payload.get('corrected_events', []) if r.get('ref')}
             for event_id in corrected:
                 state['event_refs'].setdefault(event_id, f'E{len(state["event_refs"])+1}')
             for row in state['events'] + [r for rev in state.get('revisions', []) for r in rev.get('events', [])]:
                 change = corrected.get(row['id'])
-                if change:
+                if change and not voice_link:
                     row['payload']['p'] = change.get('person', 'unknown')
                     row['payload']['basis'] = payload.get('basis', 'manual_annotation')
                     row['payload']['judgment'] = {'person': change.get('person', 'unknown'),
@@ -436,6 +439,11 @@ def recent_material(snapshot, main_scene, cap=RECENT_MATERIAL_CHARS):
     return rows, reference
 
 
+def scene_model_for(process, jev):
+    return (getattr(process, 'interaction_scene_model', None)
+            or getattr(process, 'person_review_model', None) or getattr(jev, 'model', None))
+
+
 class JEVSceneWriter:
     def __init__(self, model, *, process=None):
         self.capability_process = process
@@ -481,9 +489,9 @@ class JEVSceneWriter:
         from .jev_input import compact_jev_input
         from .jev_material import blocks, TASK_MATERIAL_SCOPE
         material = compact_jev_input(payload)
-        user = blocks([('上一版当前现场', {'scene': material['scene'], 'scene_at': material['scene_at']} if material['scene'] else None),
+        user = blocks([('上一版交往片场', {'scene': material['scene'], 'scene_at': material['scene_at']} if material['scene'] else None),
             ('本批新事件', material['input_output']), ('前序依据', material['recent_context']),
-            ('人物依据', material['identity_evidence']), ('主认知参考', material['main_scene']),
+            ('人物依据', material['identity_evidence']), ('主认知片场参考', material['main_scene']),
             ('任务材料范围', TASK_MATERIAL_SCOPE if material['task_context'] else None),
             ('相关任务', material['task_context']),
             ('人物映射', material['people']), ('历史候选', material.get('history_candidates')),
@@ -492,16 +500,39 @@ class JEVSceneWriter:
                         'time_basis': material.get('time_basis'), **material['window']})])
         from jshi.core.person_names import PersonNames
         names = PersonNames(snapshot.get('named_people', {}))
-        user = names.material(user)
+        from .situation import Evidence, read, instructions, output_properties
+        refs = {}
+        included = set(snapshot['material_window']['model_input_ids'])
+        for event in snapshot['events']:
+            data = event['payload']
+            stamp = data.get('recorded_end_at_ms') or data.get('at')
+            if event['id'] not in included or not isinstance(stamp,(float,int)) or not data.get('text'):
+                continue
+            code = data.get('p')
+            trusted = data.get('status')=='recognized' or data.get('basis') in {'user_selected','manual_annotation'} or data.get('source')=='web_text'
+            owner = snapshot['codes'].get(code) if trusted else None
+            ref = snapshot.get('event_refs',{}).get(event['id'],f"E{event['seq']}")
+            refs[ref] = Evidence(event['id'],stamp/1000,tuple(data.get('_observed_people',())) or ((owner,) if owner else ()),
+                data.get('_observed_place',''),tuple(data.get('_observed_sources',())) or tuple(filter(None,(data.get('input_id'),))),
+                visual=data.get('kind')=='visual_observation')
+        reading = read(self.capability_process,subject_id,snapshot.get('situation_session',''),refs)
         schema = deepcopy(SCENE_SCHEMA)
+        instruction = SCENE_INSTRUCTION
+        if reading:
+            extra = reading.material()
+            user += '\n\n' + blocks([('已有认识与本轮依据',extra)])
+            instruction += '\n\n'+instructions(extra,boundary=True)
+            schema['properties'].update(output_properties(extra,boundary=True))
+        user = names.material(user)
         history_codes = [row['h'] for row in snapshot.get('history_candidates', [])]
         # The instruction allows an empty array even without history candidates.
         schema['properties']['discard_history'] = {'type': 'array', 'uniqueItems': True,
             'maxItems': len(history_codes),
             'items': {'type': 'string', **({'enum': history_codes} if history_codes else {})}}
         request = ModelRequest(purpose="voice_jev_scene", input_text=user, persona_user_text=user,
-            subject_state=SubjectState(subject_id, "匠石", "整理JEV片场"),
-            system_extra=SCENE_INSTRUCTION + "\nJSON Schema：" + json.dumps(schema, ensure_ascii=False))
+            subject_state=SubjectState(subject_id, "匠石", "整理交往片场"),
+            output_schema=schema, json_output=True,
+            system_extra=instruction + "\nJSON Schema：" + json.dumps(schema, ensure_ascii=False))
         from jshi.capabilities import bind_gate
         request = bind_gate(request, self, facts=('交往片场与事件文字',))
         if on_request:
@@ -534,6 +565,16 @@ class JEVSceneWriter:
         if 'scene_at' in data:
             snapshot['ignored_output_fields'] = {'scene_at': data['scene_at']}
             data = {k: v for k, v in data.items() if k != 'scene_at'}
+        from .situation import optional_updates
+        optional_updates(data,schema['properties'])
         validate(data, schema)
+        if reading and (data.get('situation_update') or data.get('question_update')):
+            snapshot['_situation_write'] = (reading,data.get('situation_update'),data.get('question_update'))
         snapshot['discard_history'] = discarded
         return scene, raw
+
+def apply_scene_situation(snapshot, activity):
+    pending = snapshot.get('_situation_write')
+    if pending:
+        reading, update, question = pending
+        return reading.apply('interaction_writer',update,boundary=True,activity=activity,question=question)

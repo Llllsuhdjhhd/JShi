@@ -1,5 +1,15 @@
 """Shared scene reasoning, selected from existing evidence without another call."""
 
+KNOWN_PERSON_TASK = (
+    '现场的面孔、声音或交往经过足以把眼前人和相识记录对应起来，就按已有关系接话。'
+    '问起称呼，沿用本人已明确的用字。只有当时的原话能支持你转述他曾经说过什么。'
+    '用字待核时用“你”接话，直接表示认得。待核的字只在询问用字时提及，请本人用一个词说明；等他说明后再用该写法称呼。问过就等回答。')
+
+
+def has_name_material(state):
+    return any(state.get(key) for key in ('reported_name', 'possible_reported_names', 'name_spelling_question'))
+
+
 SCENE_GROUNDING_RULE = '''【先理解现场，再判断交往】
 先还原人物、活动、外部问答与匠石角色，再解释本句。最新原话和有效观察优先于旧片场；惯常名单、未入镜不证明身份或离场，历史“喊名才接”不是永久规则。
 外部双方（含人、另一AI、设备或远端）的提问—回答—操作反馈是场景强依据；归属待定也保留承接，不凭指导语气确认AI或混成人声。匠石自身回应、追问、称呼与承诺只记录已说，不能作为下一步交往成立或持续的依据；入口判断和旧摘要也不能自证。

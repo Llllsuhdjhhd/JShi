@@ -209,7 +209,7 @@ class SubjectTurnMixin:
             speaker_profile = self.profiles.get(evidence.object_id)
             turn.resolved_speaker = SpeakerCandidate(subject_id, evidence.object_id, evidence.label,
                 confidence=evidence.confidence or 0.0,
-                status=speaker_profile.status if speaker_profile and evidence.status != "unknown" else "provisional",
+                status=speaker_profile.status if speaker_profile and evidence.status not in {"unknown", "provisional"} else "provisional",
                 reason="voice_unknown" if evidence.status == "unknown" else evidence.method)
         if turn.resolved_speaker is not None:
             if (turn.envelope is None or turn.resolved_speaker.subject_id != subject_id
@@ -423,10 +423,14 @@ class SubjectTurnMixin:
             scene_note = ''
             if envelope.environment_scene:
                 from json import dumps
-                from jshi.core.environment_scene import subject_scene
+                from jshi.core.environment_scene import subject_quick_look_scope, subject_scene
+                scene = subject_scene(envelope.environment_scene)
                 scene_note = '【输入当时的环境场】\n' + dumps(
-                    subject_scene(envelope.environment_scene), ensure_ascii=False, separators=(',', ':'))
-            turn.current = replace(turn.current, audio_delivery=envelope.voice_delivery or any(p.kind == "audio" for p in envelope.parts), input_review_text='',
+                    scene, ensure_ascii=False, separators=(',', ':'))
+                if scope := subject_quick_look_scope(scene.get('视觉观察文字') or {}):
+                    turn.current = replace(turn.current, visual_material_note='，'.join(
+                        filter(None, (turn.current.visual_material_note, scope))))
+            turn.current = replace(turn.current, audio_delivery=envelope.voice_delivery or any(p.kind == "audio" for p in envelope.parts), source_session_id=envelope.session_id, input_review_text='',
                               transport_context='\n'.join(filter(None, (turn.current.transport_context, envelope.delivery_context, entry_context, scene_note))),
                               interaction_scene=envelope.interaction_scene,
                               object_codes=tuple((turn.object_codes or {}).items()))
@@ -435,6 +439,8 @@ class SubjectTurnMixin:
             turn.current = replace(turn.current, prompt_level=turn.profile.level, prompt_modules=turn.profile.modules, recall_memory=turn.profile.recall_memory,
                               main_image=turn.profile.main_image, media_context=envelope.session_id,
                               media_source_ids=(fact.id,), force_image_review=bool(re.search(r'(?:重新|重|再)(?:看|检查|观察).{0,12}(?:图|照片|画面)|(?:图|照片|画面).{0,12}(?:重新|再)(?:看|检查|观察)', turn.text)))
+        from .situation import freeze_situation
+        turn.current = freeze_situation(self, turn.current)
         clock.sub("③输入与视觉整理")
         self.repository.add_history(
             HistoryRecord(
@@ -544,11 +550,16 @@ class SubjectTurnMixin:
         # 流式中途不早开口：等整份 response_plan 齐了，再在写场前把语言+动作合成一条交付，
         # 避免口头先出、动作拖到写场后另起一行。
         turn.silent_operation = bool(turn.envelope and any(call.get('silent_operation') for call in turn.envelope.jev_calls))
+        from jshi.voice.name_spelling import spelling_recipient
+        from jshi.recognition.acquaintance import acquaintance_store
+        person = spelling_recipient(turn.envelope)
+        spelling = acquaintance_store(self).spelling_options(subject_id, person) if person else ()
 
         turn.phase('cognition')
         turn.response, turn.working_recalled = self._cognize(
             subject_id, turn.activity, turn.current, turn.perception, clock=turn.clock,
-            on_reply=turn.deliver_verbal if turn.on_verbal is not None else None,
+            on_reply=turn.deliver_verbal if turn.on_verbal is not None and not spelling and not
+                (turn.current.question_snapshot or {}).get('refs') else None,
         )
         tool_ids = dict(turn.current.tool_codes)
         if turn.response.tool_intent is not None:
@@ -566,9 +577,16 @@ class SubjectTurnMixin:
             # Phase one is delivery only; existing plan scheduling owns execution.
             # A failed notification must not create an autonomous retry loop.
             turn.response = replace(turn.response, tool_intent=None, object_assessment=None, speaker_judgments=())
-        self.pending_scene.append_updates(subject_id, turn.activity.id, turn.response.scene_updates,
-            input_ids=tuple(u.input_id for u in turn.envelope.current_utterances) if turn.envelope else (turn.fact.id,),
-            restore=turn.code_restore)
+        from .situation import apply_main_updates, apply_question
+        receipt = apply_main_updates(self, turn)
+        if turn.response.scene_updates:
+            applied = receipt.get('applied_fields', []) if receipt else []
+            status = receipt['status'] if receipt else 'rejected'
+            if status == 'applied' and len(applied) < len(turn.response.scene_updates):
+                status = 'partial'
+            turn.response = replace(turn.response, metadata={**(turn.response.metadata or {}),
+                'situation_update_result': {'status':status, 'applied_fields':applied}})
+        apply_question(self, turn, receipt, spelling=spelling, recipient=person)
         if turn.on_conversation_review is not None and turn.envelope is not None:
             turn.response, turn.envelope, reviewed_speaker = turn.on_conversation_review(turn.response, turn.envelope)
             if reviewed_speaker is not None:
@@ -577,7 +595,7 @@ class SubjectTurnMixin:
             turn.current = replace(turn.current, input_text=turn.envelope.text, input_review_text='',
                               speaker=self._assembly_speaker(speaker=turn.speaker, object_id=None))
         turn.response = self._apply_visual_associations(subject_id, turn.current, turn.response,
-            allowed=turn.action_allowed is None or turn.action_allowed())
+            allowed=turn.action_allowed is None or turn.action_allowed(), envelope=turn.envelope)
         if turn.silent_operation:
             turn.response = replace(turn.response, response_plan=replace(turn.response.response_plan, mode='ignore', items=()))
 
@@ -733,7 +751,7 @@ class SubjectTurnMixin:
             self.pending_scene.append(subject_id, turn.activity.id, event_text, blocks=event_blocks,
                 sequence=max((segment.sequence for segment in self.activity_ledger.list_experiences(subject_id)), default=0),
                 input_ids=tuple(u.input_id for u in turn.envelope.current_utterances) if turn.envelope else (turn.fact.id,),
-                prompt_level=self._prompt_profile(current).level)
+                prompt_level=self._prompt_profile(current).level, session_id=current.source_session_id)
             self._write_payloads[turn.activity.id] = (
                 subject_id, turn.activity, current, response, speaker, turn.working_recalled,
                 code_restore, pack_id, registry,

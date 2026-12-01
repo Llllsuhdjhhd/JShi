@@ -28,14 +28,14 @@ def score_confirmation(voices, classifier):
     if classifier.get('overlap'):
         return {}
     models = {r['object_id']: r['score'] for r in classifier.get('ranking', ())
-              if r.get('object_id') and not r.get('stale_labels')
+              if r.get('object_id') and not r.get('stale_labels') and not r.get('repeated_short_audio')
               and type(r.get('score')) in (int, float) and math.isfinite(r['score'])
               and 0 <= r['score'] <= 1}
     qualified = {}
     for row in voices:
         score = row.get('score')
         if (not row.get('object_id') or row.get('source', 'voiceprint') not in
-                {'voiceprint', 'voiceprint_match', 'repeated_short_audio'}
+                {'voiceprint', 'voiceprint_match'} or row.get('repeated_short_audio')
                 or type(score) not in (int, float) or not math.isfinite(score) or not -1 <= score <= 1):
             continue
         mlp = models.get(row['object_id'], 0)
@@ -123,6 +123,8 @@ def identity_display(speaker,comparison,*,certainty='',original=None,classifier=
             return view(speaker['label'],'MLP','确定',speaker.get('confidence'),'已验证个人分类器命中；分数不是身份概率')
         source='综合' if mlp.get('object_id')==selected and comparison.get('mlp_high') else 'JEV'
         return view(speaker['label'],source,'确定',reason='JEV最终确认；综合表示同时有MLP支持，无独立数值概率')
+    if method == 'jev_attribution' and speaker.get('status') == 'provisional':
+        return view(speaker.get('label', ''), 'JEV', '可能', reason='快思考综合现场材料暂定本句人物')
     if classifier and (classifier.get('overlap') or any(r.get('stale_labels') for r in classifier.get('ranking',[]))):
         mixed = compare_identity([], classifier)
         if mixed.get('mlp_priority') and (classifier.get('overlap') or any(
@@ -136,7 +138,7 @@ def identity_display(speaker,comparison,*,certainty='',original=None,classifier=
                 '混合录音中MLP单一高分领先，仅显示可能候选；未确认所有声音来自此人；分数不是身份概率')
     if comparison.get('mlp_priority'):
         return view(mlp.get('label',''),'MLP','可能',mlp['score'],
-            '短句重复拼接的MLP候选，最终身份由同一人物声纹与MLP三档条件及上下文判断；不是新增独立证据' if mlp.get('repeated_short_audio') else
+            '同一短句重复拼接仅给出候选，须另有此人正在说话的现场依据' if mlp.get('repeated_short_audio') else
             '声纹未可靠命中，MLP单一高分领先；句首仅显示优先候选，尚未确认；分数不是身份概率')
     if speaker.get('status')=='provisional' or certainty=='可能':
         source='JEV' if method in {'jev_attribution','context_attribution'} else 'MLP' if method.startswith('personal_classifier') else '声纹'

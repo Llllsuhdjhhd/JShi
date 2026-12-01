@@ -84,3 +84,29 @@ def test_retry_after_partial_face_rebind_preserves_independent_upload(store,monk
     assert store.annotation_revision('stone')[0]==revision
     assert {r['id'] for r in archive.list('stone','lux',confirmed_only=True)}=={direct}
     assert len(archive.list('stone','visitor',confirmed_only=True))==2
+
+
+def test_recognition_distinguishes_homonymous_places_and_keeps_same_view(store):
+    from jshi.vision.scene import current_place_id, place_name
+    at = time() - 10
+    def observe(capture, color, offset, label=False):
+        store.set_capture('stone', capture)
+        frame = store.add_frame('stone', image(color), at+offset, 'browser', capture_id=capture)
+        snap = store.publish('stone', frame, '一间室内空间', model='test')
+        if label:
+            store.record_place('stone', frame, '家', '房间', '这里是我家', frame)
+            snap = store.snapshot(snap['id'], 'stone')
+        return snap
+    first = observe('a', 'red', 0, True)
+    same = observe('a', 'red', 1)
+    other = observe('b', 'blue', 2, True)
+    assert current_place_id(first) == current_place_id(same)
+    assert current_place_id(first) != current_place_id(other)
+    assert {place_name(current_place_id(row)) for row in (first, same, other)} == {'家'}
+    assert all(ref['captured'] >= at+2 for ref in other['environment_experience']['references'])
+    # Existing facts without a place key receive a reproducible identity per named frame.
+    with store.db() as db:
+        db.execute("update place_facts set place_id=''")
+    reopened = type(store)(store.root, store.config)
+    for original in (first, other):
+        assert current_place_id(reopened.snapshot(original['id'], 'stone')) == current_place_id(original)

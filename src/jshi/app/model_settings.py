@@ -11,11 +11,11 @@ from urllib.parse import urlsplit
 
 from jshi.core.skillconfig import SkillConfigStore
 from jshi.models.base import ModelResponse
-from jshi.models.routing import ProviderModel, RoutedModel
-from jshi.vision.config import MLX_ENDPOINT, MLX_MODEL
+from jshi.models.routing import MLX_FIELD_ROUTES, MLX_FIELD_THINKING_TOKENS, ProviderModel, RoutedModel
+from jshi.vision.config import MLX_MODEL, mlx_deployment
 
-LABELS = {'cognition':'主认知／回应','voice_jev':'JEV入口判断','write_zone':'后台写场',
-          'introspection':'自省','vision':'视觉理解','tool_plan':'工具规划','tool_wrap':'工具结果整理','memory':'记忆整理与人物经验'}
+LABELS = {'cognition':'慢思考作答','voice_jev':'快思考作答','write_zone':'慢思考写场','voice_jev_scene':'快思考写场',
+          'introspection':'自省','vision':'视觉理解／环境场写场','tool_plan':'工具规划','tool_wrap':'工具结果整理','memory':'记忆整理与人物经验'}
 MODELS = {'openai':['gpt-4','gpt-4o'], 'mlx':[MLX_MODEL], 'deepseek':['deepseek-v4-flash','deepseek-v4-pro'],
           'qwen':['qwen3.5-flash','qwen3.5-flash-2026-02-23'],
           # Hot path prefers gemini-3-flash-preview (empirically ~1s); flash-lite is slow/fallback only.
@@ -40,9 +40,35 @@ COGNITION_TIMEOUT_S = 45.0
 PREWARM_INTERVAL_S = 5.0
 
 
-def effort_options(service, model):
+def saved_profiles(saved, routes, *, default_local_vision):
+    profiles = dict(saved.get('profiles', {}))
+    default = saved.get('global_profile')
+    if default:
+        for name in routes:
+            if name != 'voice_jev_scene' and (name != 'vision' or not default_local_vision):
+                profiles.setdefault(name, default)
+    return profiles
+
+
+def load_model_settings(path, mlx_model):
+    if not path.is_file():
+        return {}
+    saved = json.loads(path.read_text(encoding='utf-8'))
+    # Local choices point to the managed server, which loads one configured model.
+    for profile in [saved.get('global_profile'), *saved.get('profiles', {}).values()]:
+        for choice in (profile or {}).get('choices', []):
+            if choice.get('service') == 'mlx':
+                choice['model'] = mlx_model
+    return saved
+
+
+def effort_options(service, model, purpose=None):
     if service == 'mlx':
-        return {'off':'关闭思考'}
+        options = {'off':'关闭思考'}
+        if purpose in MLX_FIELD_ROUTES:
+            options.update({level: f'限量思考（最多 {budget} tokens）'
+                            for level, budget in MLX_FIELD_THINKING_TOKENS.items()})
+        return options
     if service == 'deepseek':
         return {'off':'不思考', 'low':'低（low）', 'high':'高（high）', 'max':'最高（max）'}
     if service == 'qwen':
@@ -57,6 +83,7 @@ def effort_options(service, model):
 class ModelSettings:
     def __init__(self, root, process, jev, on_paid=None, on_status=None):
         self.path = Path(root)/'model_settings.local.json'
+        self.mlx_model, mlx_endpoint = mlx_deployment()
         from jshi.models.call_log import configure
         configure(Path(root)/'model_calls.jsonl')
         self.lock = RLock()
@@ -74,6 +101,11 @@ class ModelSettings:
         if jev is not None and jev.model is not None:
             self.routes['voice_jev'] = RoutedModel(jev.model)
             jev.model = self.routes['voice_jev']
+        from jshi.voice.jev_scene import scene_model_for
+        scene_model = scene_model_for(process, jev)
+        if scene_model is not None:
+            self.routes['voice_jev_scene'] = RoutedModel(scene_model)
+            process.interaction_scene_model = self.routes['voice_jev_scene']
         tools=getattr(process,'tool_service',None)
         for name,skill in [('tool_plan',getattr(getattr(tools,'planner',None),'skill',None)),
                            ('tool_wrap',getattr(tools,'wrap_skill',None))]:
@@ -101,7 +133,7 @@ class ModelSettings:
             initial = OriginalVision()
             if getattr(visual.config, 'local_mlx', False):
                 initial = ProviderModel({'protocol':'mlx','label':'本机 MLX','endpoint':visual.config.endpoint},
-                                        MLX_MODEL, 'off', timeout=visual.config.timeout_seconds, route='vision')
+                                        visual.config.model, 'off', timeout=visual.config.timeout_seconds, route='vision')
             vision_route = RoutedModel(initial)
             visual.model.route = vision_route
             self.routes['vision'] = vision_route
@@ -152,7 +184,7 @@ class ModelSettings:
             route.on_paid = lambda model, name=name: on_paid(LABELS[name],model) if on_paid else None
         self.services = {'openai':{'label':'OpenAI GPT','paid':True,'protocol':'chat',
             'endpoint':'https://api.openai.com/v1','api_key':os.getenv('OPENAI_API_KEY','')},
-          'mlx':{'label':'本机 MLX', 'protocol':'mlx', 'endpoint':MLX_ENDPOINT},
+          'mlx':{'label':'本机 MLX', 'protocol':'mlx', 'endpoint':mlx_endpoint},
           'deepseek':{'label':'DeepSeek','paid':True,'protocol':'chat','thinking_supported':True,
             'endpoint':os.getenv('JSHI_API_DEEPSEEK_ENDPOINT') or os.getenv('JSHI_MODEL_ENDPOINT',''),
             'api_key':os.getenv('JSHI_API_DEEPSEEK_API_KEY') or os.getenv('JSHI_MODEL_API_KEY','')},
@@ -166,33 +198,30 @@ class ModelSettings:
           'openrouter':{'label':'OpenRouter免费','protocol':'chat','endpoint':'https://openrouter.ai/api/v1','api_key':''}}
         self.profiles = {}
         self.global_profile = None
-        default_local_vision = ('vision' in self.routes and getattr(visual.config, 'local_mlx', False)
-                                and visual.config.endpoint == MLX_ENDPOINT)
+        default_local_vision = 'vision' in self.routes and getattr(visual.config, 'local_mlx', False)
         if self.path.exists():
-            saved=json.loads(self.path.read_text(encoding='utf8'))
+            saved=load_model_settings(self.path, self.mlx_model)
             self.jev_mode = saved.get('jev_mode', self.jev_mode)
             if self.jev_mode not in {'split', 'combined', 'decision', 'legacy', 'serial'}:
                 self.jev_mode = 'split'
             if self.jev is not None:
                 self.jev.mode = self.jev_mode
-            self.services.update(saved.get('services',{}))
-            self.profiles=saved.get('profiles',{})
+            self.services.update({k:v for k,v in saved.get('services',{}).items() if k != 'mlx'})
             self.global_profile=saved.get('global_profile')
-            if self.global_profile:
-                self.profiles={**{name:self.global_profile for name in self.routes
-                                  if name != 'vision' or not default_local_vision}, **self.profiles}
+            self.profiles=saved_profiles(saved, self.routes, default_local_vision=default_local_vision)
             for name,profile in self.profiles.items():
                 if name in self.routes: self.routes[name].replace(self._chain(profile,self.services,name))
 
         if not self.global_profile and not self.profiles and self.services['deepseek'].get('api_key') and self.services['deepseek'].get('endpoint'):
             self.global_profile={'choices':[{'service':'deepseek','model':'deepseek-v4-flash'}],'effort':'low'}
             for name in self.routes:
-                if name == 'vision':
+                if name in {'vision', 'voice_jev_scene'}:
                     continue
                 self.profiles[name]=self.global_profile
                 self.routes[name].replace(self._chain(self.global_profile,self.services,name))
-        if default_local_vision and 'vision' not in self.profiles:
-            self.profiles['vision'] = {'choices':[{'service':'mlx','model':MLX_MODEL}], 'effort':'off'}
+        if (default_local_vision and (visual.config.model, visual.config.endpoint) == (self.mlx_model, mlx_endpoint)
+                and 'vision' not in self.profiles):
+            self.profiles['vision'] = {'choices':[{'service':'mlx','model':self.mlx_model}], 'effort':'off'}
 
     def public(self):
         with self.lock:
@@ -209,7 +238,10 @@ class ModelSettings:
                     'inherited':name not in self.profiles or self.profiles[name]==self.global_profile,
                     'effective_effort':getattr(route.chain[0], 'effort', effort),
                     'effective_timeout_s':getattr(route.chain[0], 'timeout', None)}
-            services={k:{field:v for field,v in s.items() if field!='api_key'}|{'has_key':bool(s.get('api_key')),'models':MODELS.get(k,[]),'efforts':{m:effort_options(k,m) for m in MODELS.get(k,[])}} for k,s in self.services.items()}
+                if name in MLX_FIELD_ROUTES:
+                    rows[name]['mlx_efforts'] = effort_options('mlx', self.mlx_model, name)
+            models = {**MODELS, 'mlx': [self.mlx_model]}
+            services={k:{field:v for field,v in s.items() if field!='api_key'}|{'has_key':bool(s.get('api_key')),'models':models.get(k,[]),'efforts':{m:effort_options(k,m) for m in models.get(k,[])}} for k,s in self.services.items()}
             return {'rows':rows,'services':services,'global_profile':self.global_profile, 'jev_mode':self.jev_mode,
                     'decision': self.decision.public()}
 
@@ -222,16 +254,18 @@ class ModelSettings:
         for index,choice in enumerate(choices):
             service=services.get(choice.get('service'))
             model=str(choice.get('model','')).strip()
-            if choice.get('service') == 'mlx' and model != MLX_MODEL: raise ValueError('未知本机模型')
+            if choice.get('service') == 'mlx' and model != self.mlx_model: raise ValueError('请选择本机服务当前配置的模型')
             if not service or (choice['service'] != 'mlx' and not service.get('api_key')) or not service.get('endpoint'): raise ValueError('请先配置服务地址和密钥')
             if not model or len(model)>160 or not re.fullmatch(r'[\w@/.:+\-]+',model): raise ValueError('模型名称无效')
             if choice['service']=='deepseek' and index!=len(choices)-1: raise ValueError('付费DeepSeek必须排在最后')
             if choice['service']=='openrouter' and not model.endswith(':free'): raise ValueError('OpenRouter备用只允许选择:free模型')
             if service['protocol']=='gemini' and model.startswith('gemini-3') and (effort=='off' or model=='gemini-3.8-flash' and effort=='minimal'):
                 raise ValueError('所选Gemini不支持该思考强度，请选轻量或充分')
-            selected='off' if choice['service']=='mlx' else effort
-            if profile.get('effort_explicit') and effort not in effort_options(choice['service'],model):
-                raise ValueError('所选模型不支持此思考档位，请重新选择；支持：'+ '、'.join(effort_options(choice['service'],model).values()))
+            explicit = profile.get('effort_explicit', False)
+            options = effort_options(choice['service'], model, purpose)
+            selected = 'off' if choice['service'] == 'mlx' and not explicit else effort
+            if explicit and effort not in options:
+                raise ValueError('所选模型不支持此思考档位，请重新选择；支持：'+ '、'.join(options.values()))
             if choice['service']=='deepseek' and effort=='minimal':
                 selected='off'  # Compatibility for historical profiles only; explicit saves reject this.
             # Entry judgment used to be non-thinking. Global model choice must
@@ -285,7 +319,7 @@ class ModelSettings:
         with self.lock:
             mode = data.get('jev_mode', self.jev_mode)
             if mode not in {'split', 'combined', 'decision', 'legacy', 'serial'}:
-                raise ValueError('JEV1模式无效')
+                raise ValueError('快思考模式无效')
             services={k:dict(v) for k,v in self.services.items()}
             for name,raw in data.get('services',{}).items():
                 if name not in MODELS: raise ValueError('未知服务')

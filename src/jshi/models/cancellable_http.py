@@ -25,7 +25,7 @@ def _worker(pipe, spec, timeout):
         pass
     except BaseException as exc:
         try:
-            pipe.send(("error", (type(exc).__name__, str(exc))))
+            pipe.send(("error", (type(exc).__name__, str(exc), getattr(exc, "transport", None))))
         except (EOFError, BrokenPipeError):
             pass
     finally:
@@ -64,6 +64,9 @@ class CancellableResponse:
             check()
             kind, value = self.pipe.recv()
             if kind == "error":
+                if value[0] == "TransportTimeout":
+                    from .http_pool import TransportTimeout
+                    raise TransportTimeout(value[1], value[2])
                 if value[0] in {"TimeoutError", "socket.timeout"}:
                     raise TimeoutError(value[1])
                 raise URLError(value[1])

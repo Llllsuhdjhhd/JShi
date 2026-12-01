@@ -214,6 +214,16 @@ def test_repeated_request_retains_only_pending_same_voice_answer(process):
             assert c._retain_repeated_requests([replace(repeated, speaker=replace(repeated.speaker, track_id='other'))])
             assert c._retain_repeated_requests([repeated]) == []
             assert c.input_records['b']['answer_reused_from'] == 'a'
+
+            old = replace(c.input_records['a']['transcript'], track_id='pending-first', speaker_cluster_id='acoustic-14')
+            c.input_records['a']['transcript'] = old
+            new = replace(old, track_id='unidentified-second', start_ms=5000, end_ms=5500)
+            c.input_records['b'] = {'transcript':new}
+            other_track = replace(repeated, speaker=replace(repeated.speaker, track_id=new.track_id))
+            assert c._retain_repeated_requests([other_track]) == []
+            c.input_records['b'] = {'transcript': replace(new, speaker_cluster_id='acoustic-15')}
+            assert c._retain_repeated_requests([other_track]) == [other_track]
+
             assert '不另生成' in c._answer_handling_context()
             c.answer_status[(0, 1)] = 'completed'
             assert c._retain_repeated_requests([repeated]) == [repeated]

@@ -1,0 +1,875 @@
+{
+  "scope": "主认知（慢思考）与环境场及快速看图共用本机 Qwen；未更改正式模型路由。",
+  "method": {
+    "cognition": "从 21 点 step_inputs 取一条斯密斯完整档、两条短档的正式 system/user 及其对应的 JSON Schema。主认知仅重放文字输入；使用与项目相同的本机结构化参数，无思考推理输出、非流式、45 秒网络超时；只做离线输出校验，不执行回答或工具。",
+    "cache": "预热启动器构建的对应人格及档位的 system 固定前缀，一次最多生成 1 token。各试验用不同的短回放编号置于 system 前，在同组预热请求重复这个编号，以隔离其他轮次的完整 user 缓存。warm.seconds 为一次性的预热成本，seconds 为随后的实际调用时间。",
+    "visual": "历史视觉材料及两秒节奏沿用上一份计时文件，先发送环境场，观测到在途后发主认知，再开始快看。审查快看从开始到结束是否落在两个长请求的在途区间，超时不代表测得完整推理时长。",
+    "timings": "主认知与环境场为整个模型请求往返。快看含组图、推理和同帧读回。均未包含手机、语音、播报。",
+    "baseline": "previous_same_visual_inputs 使用此前同三段录像的首次回放（只有环境场加快看），非同一时刻，同一服务使用正常缓存。",
+    "paired_control": "三项并行后又单独运行环境场＋快看，使用同段录像、同六张当前图和同组快看图片；这里记录与本次三项并行的环境场请求摘要是否完全相同。先后次序可能影响缓存。"
+  },
+  "formal": {
+    "19": {
+      "ok": 57,
+      "errors": {
+        "TurnCancelled": 8,
+        "URLError": 1
+      },
+      "prompt_tokens": {
+        "n": 57,
+        "mean": 14960.9,
+        "median": 14468,
+        "p90": 21505,
+        "max": 23015,
+        "min": 6752
+      },
+      "completion_tokens": {
+        "n": 57,
+        "mean": 498.8,
+        "median": 375,
+        "p90": 1045,
+        "max": 2369,
+        "min": 58
+      },
+      "total_ms": {
+        "n": 57,
+        "mean": 4756.7,
+        "median": 3690.4,
+        "p90": 8926.8,
+        "max": 19829.0,
+        "min": 1137.6
+      },
+      "completion_without_reported_reasoning": {
+        "n": 57,
+        "mean": 138.6,
+        "median": 121,
+        "p90": 230,
+        "max": 379,
+        "min": 58
+      },
+      "present_reasoning": 50
+    },
+    "21": {
+      "ok": 16,
+      "errors": {
+        "TurnCancelled": 1
+      },
+      "prompt_tokens": {
+        "n": 16,
+        "mean": 10918.8,
+        "median": 10241.0,
+        "p90": 13867,
+        "max": 20170,
+        "min": 5356
+      },
+      "completion_tokens": {
+        "n": 16,
+        "mean": 459.1,
+        "median": 287.0,
+        "p90": 1013,
+        "max": 1517,
+        "min": 81
+      },
+      "total_ms": {
+        "n": 16,
+        "mean": 4440.0,
+        "median": 3324.0,
+        "p90": 8781.6,
+        "max": 12706.3,
+        "min": 1176.1
+      },
+      "completion_without_reported_reasoning": {
+        "n": 16,
+        "mean": 137.3,
+        "median": 122.5,
+        "p90": 240,
+        "max": 274,
+        "min": 53
+      },
+      "present_reasoning": 12
+    }
+  },
+  "isolated_cognition": [
+    {
+      "profile": "smith-l1",
+      "at": "2026-11-30T13:47:29.278397+00:00",
+      "arm": "cold",
+      "output_limit": 2048,
+      "start": 7.08969309926033e-07,
+      "input": 14407,
+      "cached": 0,
+      "output": 145,
+      "finish": "stop",
+      "prefill_ms": 6364.808750979137,
+      "decode_ms": 1208.5810416889824,
+      "valid": true,
+      "mode": "respond",
+      "reply_chars": 20,
+      "keys": [
+        "mode",
+        "reply",
+        "action",
+        "unsaid",
+        "reason",
+        "reply_targets",
+        "scene_updates"
+      ],
+      "end": 7.791461833985522,
+      "seconds": 7.791
+    },
+    {
+      "profile": "smith-l1",
+      "at": "2026-11-30T13:47:29.278397+00:00",
+      "arm": "warm",
+      "output_limit": 2048,
+      "warm": {
+        "input": 5190,
+        "cached": 0,
+        "output": 1,
+        "finish": "length",
+        "prefill_ms": 2080.9236248605885,
+        "decode_ms": 0.0,
+        "seconds": 2.263
+      },
+      "start": 1.95804750546813e-06,
+      "input": 14407,
+      "cached": 5120,
+      "output": 143,
+      "finish": "stop",
+      "prefill_ms": 4324.506960110739,
+      "decode_ms": 1425.75682743705,
+      "valid": true,
+      "mode": "respond",
+      "reply_chars": 20,
+      "keys": [
+        "mode",
+        "reply",
+        "action",
+        "unsaid",
+        "reason",
+        "reply_targets",
+        "scene_updates"
+      ],
+      "end": 6.008585250005126,
+      "seconds": 6.009
+    },
+    {
+      "profile": "smith-l3",
+      "at": "2026-11-30T13:47:43.175821+00:00",
+      "arm": "warm",
+      "output_limit": 2048,
+      "warm": {
+        "input": 2613,
+        "cached": 0,
+        "output": 1,
+        "finish": "length",
+        "prefill_ms": 1177.4973330902867,
+        "decode_ms": 0.0,
+        "seconds": 1.343
+      },
+      "start": 1.1249794624745846e-06,
+      "input": 11142,
+      "cached": 2560,
+      "output": 175,
+      "finish": "stop",
+      "prefill_ms": 4095.125499065034,
+      "decode_ms": 1704.1272862283138,
+      "valid": true,
+      "mode": "respond",
+      "reply_chars": 5,
+      "keys": [
+        "mode",
+        "reply",
+        "action",
+        "unsaid",
+        "reason",
+        "reply_targets",
+        "scene_updates"
+      ],
+      "end": 6.040923541004304,
+      "seconds": 6.041
+    }
+  ],
+  "three_tasks": [
+    {
+      "field_anchor": "19:55:47.606",
+      "same_visual_materials": false,
+      "previous_same_visual_inputs": {
+        "mode": "overlap",
+        "trial": 1,
+        "quick": [
+          {
+            "frame": 1,
+            "start": 0.264,
+            "status": "TimeoutError",
+            "end": 1.7659,
+            "elapsed_ms": 1501.9,
+            "full_overlap": true
+          },
+          {
+            "frame": 2,
+            "start": 2.262,
+            "status": "published",
+            "end": 3.4135,
+            "elapsed_ms": 1151.5,
+            "full_overlap": true
+          },
+          {
+            "frame": 3,
+            "start": 4.2623,
+            "status": "published",
+            "end": 5.367,
+            "elapsed_ms": 1104.7,
+            "full_overlap": true
+          },
+          {
+            "frame": 4,
+            "start": 6.264,
+            "status": "published",
+            "end": 7.3578,
+            "elapsed_ms": 1093.8,
+            "full_overlap": true
+          },
+          {
+            "frame": 5,
+            "start": 8.264,
+            "status": "published",
+            "end": 9.407,
+            "elapsed_ms": 1143.0,
+            "full_overlap": true
+          },
+          {
+            "frame": 6,
+            "start": 10.2631,
+            "status": "published",
+            "end": 11.3519,
+            "elapsed_ms": 1088.8,
+            "full_overlap": true
+          }
+        ],
+        "field_start": 7.604202255606651e-05,
+        "field_seen_at": 0.058962374983821064,
+        "field_chars": 168,
+        "field_status": "ok",
+        "field_end": 13.926967209030408,
+        "field_seconds": 13.927
+      },
+      "now": {
+        "mode": "overlap",
+        "trial": 1,
+        "quick": [
+          {
+            "frame": 1,
+            "start": 0.2315,
+            "status": "TimeoutError",
+            "end": 1.7329,
+            "elapsed_ms": 1501.4,
+            "full_overlap": true,
+            "triple": true
+          },
+          {
+            "frame": 2,
+            "start": 2.2308,
+            "status": "TimeoutError",
+            "end": 3.7326,
+            "elapsed_ms": 1501.8,
+            "full_overlap": true,
+            "triple": true
+          },
+          {
+            "frame": 3,
+            "start": 4.2314,
+            "status": "TimeoutError",
+            "end": 5.7334,
+            "elapsed_ms": 1502.0,
+            "full_overlap": true,
+            "triple": true
+          },
+          {
+            "frame": 4,
+            "start": 6.2314,
+            "status": "TimeoutError",
+            "end": 7.7327,
+            "elapsed_ms": 1501.3,
+            "full_overlap": true,
+            "triple": true
+          },
+          {
+            "frame": 5,
+            "start": 8.2275,
+            "status": "TimeoutError",
+            "end": 9.7288,
+            "elapsed_ms": 1501.3,
+            "full_overlap": true,
+            "triple": true
+          },
+          {
+            "frame": 6,
+            "start": 10.2307,
+            "status": "TimeoutError",
+            "end": 11.7327,
+            "elapsed_ms": 1502.0,
+            "full_overlap": true,
+            "triple": true
+          }
+        ],
+        "field_start": 8.954200893640518e-05,
+        "field_seen_at": 0.0261515419697389,
+        "field_chars": 148,
+        "field_status": "ok",
+        "field_end": 18.506483374978416,
+        "cognition": {
+          "profile": "smith-l1",
+          "at": "2026-11-30T13:47:29.278397+00:00",
+          "arm": "triple",
+          "output_limit": 2048,
+          "warm": {
+            "input": 5190,
+            "cached": 0,
+            "output": 1,
+            "finish": "length",
+            "prefill_ms": 2197.824583912734,
+            "decode_ms": 0.0,
+            "seconds": 2.403
+          },
+          "start": 0.02621862496016547,
+          "input": 14407,
+          "cached": 5120,
+          "output": 171,
+          "finish": "stop",
+          "prefill_ms": 5688.008582103066,
+          "decode_ms": 5816.664288607974,
+          "valid": true,
+          "mode": "respond",
+          "reply_chars": 16,
+          "keys": [
+            "mode",
+            "reply",
+            "action",
+            "unsaid",
+            "reason",
+            "reply_targets",
+            "scene_updates"
+          ],
+          "end": 14.39082575001521,
+          "seconds": 14.365
+        }
+      },
+      "paired_control": {
+        "mode": "overlap",
+        "trial": 1,
+        "quick": [
+          {
+            "frame": 1,
+            "start": 0.2577,
+            "status": "TimeoutError",
+            "end": 1.7596,
+            "elapsed_ms": 1501.9,
+            "full_overlap": true
+          },
+          {
+            "frame": 2,
+            "start": 2.2531,
+            "status": "published",
+            "end": 3.3035,
+            "elapsed_ms": 1050.4,
+            "full_overlap": true
+          },
+          {
+            "frame": 3,
+            "start": 4.2533,
+            "status": "published",
+            "end": 5.2332,
+            "elapsed_ms": 979.9,
+            "full_overlap": true
+          },
+          {
+            "frame": 4,
+            "start": 6.2533,
+            "status": "published",
+            "end": 7.266,
+            "elapsed_ms": 1012.7,
+            "full_overlap": true
+          },
+          {
+            "frame": 5,
+            "start": 8.2577,
+            "status": "published",
+            "end": 9.2324,
+            "elapsed_ms": 974.7,
+            "full_overlap": true
+          },
+          {
+            "frame": 6,
+            "start": 10.2527,
+            "status": "published",
+            "end": 11.3012,
+            "elapsed_ms": 1048.5,
+            "full_overlap": true
+          }
+        ],
+        "field_start": 7.379200542345643e-05,
+        "field_seen_at": 0.052669291966594756,
+        "field_chars": 173,
+        "field_status": "ok",
+        "field_end": 12.505688707984518
+      },
+      "control_matches_images": true,
+      "control_matches_field_packet": true
+    },
+    {
+      "field_anchor": "19:57:12.030",
+      "same_visual_materials": false,
+      "previous_same_visual_inputs": {
+        "mode": "overlap",
+        "trial": 1,
+        "quick": [
+          {
+            "frame": 1,
+            "start": 0.2642,
+            "status": "TimeoutError",
+            "end": 1.7661,
+            "elapsed_ms": 1501.9,
+            "full_overlap": true
+          },
+          {
+            "frame": 2,
+            "start": 2.266,
+            "status": "published",
+            "end": 3.5121,
+            "elapsed_ms": 1246.1,
+            "full_overlap": true
+          },
+          {
+            "frame": 3,
+            "start": 4.2662,
+            "status": "published",
+            "end": 5.477,
+            "elapsed_ms": 1210.8,
+            "full_overlap": true
+          },
+          {
+            "frame": 4,
+            "start": 6.2645,
+            "status": "published",
+            "end": 7.3798,
+            "elapsed_ms": 1115.3,
+            "full_overlap": true
+          },
+          {
+            "frame": 5,
+            "start": 8.2646,
+            "status": "published",
+            "end": 9.3937,
+            "elapsed_ms": 1129.1,
+            "full_overlap": true
+          },
+          {
+            "frame": 6,
+            "start": 10.2662,
+            "status": "published",
+            "end": 11.3661,
+            "elapsed_ms": 1099.9,
+            "full_overlap": true
+          }
+        ],
+        "field_start": 9.704200783744454e-05,
+        "field_seen_at": 0.06115900003351271,
+        "field_chars": 144,
+        "field_status": "ok",
+        "field_end": 13.968381582992151,
+        "field_seconds": 13.968
+      },
+      "now": {
+        "mode": "overlap",
+        "trial": 1,
+        "quick": [
+          {
+            "frame": 1,
+            "start": 0.233,
+            "status": "TimeoutError",
+            "end": 1.7342,
+            "elapsed_ms": 1501.2,
+            "full_overlap": true,
+            "triple": true
+          },
+          {
+            "frame": 2,
+            "start": 2.2334,
+            "status": "TimeoutError",
+            "end": 3.7352,
+            "elapsed_ms": 1501.8,
+            "full_overlap": true,
+            "triple": true
+          },
+          {
+            "frame": 3,
+            "start": 4.2312,
+            "status": "TimeoutError",
+            "end": 5.733,
+            "elapsed_ms": 1501.8,
+            "full_overlap": true,
+            "triple": true
+          },
+          {
+            "frame": 4,
+            "start": 6.2312,
+            "status": "TimeoutError",
+            "end": 7.7327,
+            "elapsed_ms": 1501.5,
+            "full_overlap": true,
+            "triple": true
+          },
+          {
+            "frame": 5,
+            "start": 8.2297,
+            "status": "TimeoutError",
+            "end": 9.7312,
+            "elapsed_ms": 1501.5,
+            "full_overlap": true,
+            "triple": true
+          },
+          {
+            "frame": 6,
+            "start": 10.2312,
+            "status": "TimeoutError",
+            "end": 11.7327,
+            "elapsed_ms": 1501.5,
+            "full_overlap": true,
+            "triple": true
+          }
+        ],
+        "field_start": 0.00016316695837303996,
+        "field_seen_at": 0.027710750000551343,
+        "field_chars": 171,
+        "field_status": "ok",
+        "field_end": 25.80779262498254,
+        "cognition": {
+          "profile": "smith-l3",
+          "at": "2026-11-30T13:47:43.175821+00:00",
+          "arm": "triple",
+          "output_limit": 2048,
+          "warm": {
+            "input": 2613,
+            "cached": 0,
+            "output": 1,
+            "finish": "length",
+            "prefill_ms": 1090.7115428708494,
+            "decode_ms": 0.0,
+            "seconds": 1.263
+          },
+          "start": 0.027856624976266176,
+          "input": 11142,
+          "cached": 2560,
+          "output": 148,
+          "finish": "stop",
+          "prefill_ms": 3909.7314170212485,
+          "decode_ms": 12397.092136014317,
+          "valid": true,
+          "mode": "respond",
+          "reply_chars": 5,
+          "keys": [
+            "mode",
+            "reply",
+            "action",
+            "unsaid",
+            "reason",
+            "reply_targets",
+            "scene_updates"
+          ],
+          "end": 16.879294041951653,
+          "seconds": 16.851
+        }
+      },
+      "paired_control": {
+        "mode": "overlap",
+        "trial": 1,
+        "quick": [
+          {
+            "frame": 1,
+            "start": 0.2658,
+            "status": "TimeoutError",
+            "end": 1.7675,
+            "elapsed_ms": 1501.7,
+            "full_overlap": true
+          },
+          {
+            "frame": 2,
+            "start": 2.2658,
+            "status": "published",
+            "end": 3.2711,
+            "elapsed_ms": 1005.3,
+            "full_overlap": true
+          },
+          {
+            "frame": 3,
+            "start": 4.2641,
+            "status": "published",
+            "end": 5.2209,
+            "elapsed_ms": 956.8,
+            "full_overlap": true
+          },
+          {
+            "frame": 4,
+            "start": 6.2641,
+            "status": "published",
+            "end": 7.278,
+            "elapsed_ms": 1013.9,
+            "full_overlap": true
+          },
+          {
+            "frame": 5,
+            "start": 8.2658,
+            "status": "published",
+            "end": 9.3489,
+            "elapsed_ms": 1083.1,
+            "full_overlap": true
+          },
+          {
+            "frame": 6,
+            "start": 10.2645,
+            "status": "published",
+            "end": 11.0605,
+            "elapsed_ms": 796.0,
+            "full_overlap": false
+          }
+        ],
+        "field_start": 6.84160040691495e-05,
+        "field_seen_at": 0.060799958009738475,
+        "field_chars": 120,
+        "field_status": "ok",
+        "field_end": 10.155340166005772
+      },
+      "control_matches_images": true,
+      "control_matches_field_packet": true
+    },
+    {
+      "field_anchor": "19:51:00.964",
+      "same_visual_materials": false,
+      "previous_same_visual_inputs": {
+        "mode": "overlap",
+        "trial": 1,
+        "quick": [
+          {
+            "frame": 1,
+            "start": 0.2862,
+            "status": "TimeoutError",
+            "end": 1.788,
+            "elapsed_ms": 1501.8,
+            "full_overlap": true
+          },
+          {
+            "frame": 2,
+            "start": 2.2862,
+            "status": "published",
+            "end": 3.4105,
+            "elapsed_ms": 1124.3,
+            "full_overlap": true
+          },
+          {
+            "frame": 3,
+            "start": 4.2862,
+            "status": "published",
+            "end": 5.3716,
+            "elapsed_ms": 1085.4,
+            "full_overlap": true
+          },
+          {
+            "frame": 4,
+            "start": 6.2837,
+            "status": "published",
+            "end": 7.3259,
+            "elapsed_ms": 1042.2,
+            "full_overlap": true
+          },
+          {
+            "frame": 5,
+            "start": 8.2857,
+            "status": "published",
+            "end": 9.4292,
+            "elapsed_ms": 1143.5,
+            "full_overlap": true
+          },
+          {
+            "frame": 6,
+            "start": 10.2828,
+            "status": "published",
+            "end": 11.4157,
+            "elapsed_ms": 1132.9,
+            "full_overlap": true
+          }
+        ],
+        "field_start": 7.504201494157314e-05,
+        "field_seen_at": 0.08115958300186321,
+        "field_chars": 149,
+        "field_status": "ok",
+        "field_end": 12.322164083016105,
+        "field_seconds": 12.322
+      },
+      "now": {
+        "mode": "overlap",
+        "trial": 1,
+        "quick": [
+          {
+            "frame": 1,
+            "start": 0.2306,
+            "status": "TimeoutError",
+            "end": 1.7324,
+            "elapsed_ms": 1501.8,
+            "full_overlap": true,
+            "triple": true
+          },
+          {
+            "frame": 2,
+            "start": 2.2272,
+            "status": "TimeoutError",
+            "end": 3.7277,
+            "elapsed_ms": 1500.5,
+            "full_overlap": true,
+            "triple": true
+          },
+          {
+            "frame": 3,
+            "start": 4.2296,
+            "status": "TimeoutError",
+            "end": 5.7315,
+            "elapsed_ms": 1501.9,
+            "full_overlap": true,
+            "triple": true
+          },
+          {
+            "frame": 4,
+            "start": 6.2306,
+            "status": "TimeoutError",
+            "end": 7.7326,
+            "elapsed_ms": 1502.0,
+            "full_overlap": true,
+            "triple": true
+          },
+          {
+            "frame": 5,
+            "start": 8.2296,
+            "status": "TimeoutError",
+            "end": 9.7317,
+            "elapsed_ms": 1502.1,
+            "full_overlap": true,
+            "triple": true
+          },
+          {
+            "frame": 6,
+            "start": 10.2307,
+            "status": "published",
+            "end": 11.6771,
+            "elapsed_ms": 1446.4,
+            "full_overlap": true,
+            "triple": false
+          }
+        ],
+        "field_start": 0.00016995897749438882,
+        "field_seen_at": 0.02500787499593571,
+        "field_chars": 140,
+        "field_status": "ok",
+        "field_end": 15.41947166697355,
+        "cognition": {
+          "profile": "smith-l3",
+          "at": "2026-11-30T13:48:17.886156+00:00",
+          "arm": "triple",
+          "output_limit": 2048,
+          "warm": {
+            "input": 2613,
+            "cached": 0,
+            "output": 1,
+            "finish": "length",
+            "prefill_ms": 1183.8393338839526,
+            "decode_ms": 0.0,
+            "seconds": 1.381
+          },
+          "start": 0.025141333986539394,
+          "input": 10970,
+          "cached": 2560,
+          "output": 63,
+          "finish": "stop",
+          "prefill_ms": 4836.582005897071,
+          "decode_ms": 4290.036060503729,
+          "valid": true,
+          "mode": "respond",
+          "reply_chars": 15,
+          "keys": [
+            "mode",
+            "reply",
+            "action",
+            "unsaid",
+            "reason",
+            "reply_targets",
+            "scene_updates"
+          ],
+          "end": 11.548651834018528,
+          "seconds": 11.524
+        }
+      },
+      "paired_control": {
+        "mode": "overlap",
+        "trial": 1,
+        "quick": [
+          {
+            "frame": 1,
+            "start": 0.266,
+            "status": "TimeoutError",
+            "end": 1.7681,
+            "elapsed_ms": 1502.1,
+            "full_overlap": true
+          },
+          {
+            "frame": 2,
+            "start": 2.2653,
+            "status": "published",
+            "end": 3.3299,
+            "elapsed_ms": 1064.6,
+            "full_overlap": true
+          },
+          {
+            "frame": 3,
+            "start": 4.266,
+            "status": "published",
+            "end": 5.2517,
+            "elapsed_ms": 985.7,
+            "full_overlap": true
+          },
+          {
+            "frame": 4,
+            "start": 6.2649,
+            "status": "published",
+            "end": 7.2848,
+            "elapsed_ms": 1019.9,
+            "full_overlap": true
+          },
+          {
+            "frame": 5,
+            "start": 8.2644,
+            "status": "published",
+            "end": 9.3145,
+            "elapsed_ms": 1050.1,
+            "full_overlap": true
+          },
+          {
+            "frame": 6,
+            "start": 10.2653,
+            "status": "published",
+            "end": 11.0318,
+            "elapsed_ms": 766.5,
+            "full_overlap": false
+          }
+        ],
+        "field_start": 7.30419997125864e-05,
+        "field_seen_at": 0.060960875009186566,
+        "field_chars": 140,
+        "field_status": "ok",
+        "field_end": 10.207867833029013
+      },
+      "control_matches_images": true,
+      "control_matches_field_packet": true
+    }
+  ],
+  "peak_observed_server_inflight": 9,
+  "peak_observed_server_queue": 2
+}

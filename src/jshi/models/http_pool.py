@@ -23,6 +23,13 @@ _lock = threading.Lock()
 _context = ssl.create_default_context()
 
 
+class TransportTimeout(TimeoutError):
+    """A socket timed out before a response was available for logging."""
+    def __init__(self, message, transport):
+        super().__init__(message)
+        self.transport = transport
+
+
 class _PooledResponse:
     def __init__(self, key, conn, response, url, transport=None):
         self._key, self._conn, self._response, self.url = key, conn, response, url
@@ -161,19 +168,23 @@ def _urlopen_local(request: Request, timeout: float = 60):
         # The retry never takes another idle connection: it may be just as stale.
         conn, reused, idle_s = _connection(key, timeout) if attempt == 0 else (_new_connection(key, timeout), False, None)
         connect_ms = None
+        phase, phase_started = 'connect', monotonic()
         try:
             if not reused:
-                started = monotonic()
                 conn.connect()
-                connect_ms = round((monotonic() - started) * 1000, 1)
-            sent = monotonic()
+                connect_ms = round((monotonic() - phase_started) * 1000, 1)
+            phase, sent = 'request_send', monotonic()
+            phase_started = sent
             conn.request(request.get_method(), path, body=request.data, headers=headers)
+            phase, phase_started = 'response_headers', monotonic()
             response = conn.getresponse()
             headers_ms = round((monotonic() - sent) * 1000, 1)
         except (OSError, http.client.HTTPException) as exc:
             conn.close()
             if isinstance(exc, TimeoutError):
-                raise
+                raise TransportTimeout(str(exc), {'error_phase':phase, 'reused':reused, 'connect_ms':connect_ms,
+                    'failed_stage_ms':round((monotonic() - phase_started) * 1000, 1),
+                    'idle_s':round(idle_s, 1) if idle_s is not None else None, 'stale_retry':stale}) from exc
             # An idle kept-alive connection may have been closed by the server or a
             # gateway (reset, TLS EOF); retry once on a fresh one.
             if reused and attempt == 0:

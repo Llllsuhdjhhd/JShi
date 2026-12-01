@@ -24,7 +24,7 @@ class PendingScene:
         temp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         temp.replace(self.path)
 
-    def append(self, subject_id: str, event_id: str, text: str, *, blocks=(), sequence=0, input_ids=(), prompt_level=1, recorded_at=""):
+    def append(self, subject_id: str, event_id: str, text: str, *, blocks=(), sequence=0, input_ids=(), prompt_level=1, recorded_at="", session_id=""):
         if not recorded_at:
             from datetime import datetime, timezone, timedelta
             import re
@@ -38,7 +38,7 @@ class PendingScene:
                     pass
         with self.lock:
             if not any(row["id"] == event_id for row in self.rows):
-                self.rows.append({"subject_id": subject_id, "id": event_id, "text": text, "blocks": list(blocks) or [text], "sequence": sequence, "input_ids": list(input_ids), "prompt_level": prompt_level, "recorded_at": recorded_at})
+                self.rows.append({"subject_id": subject_id, "id": event_id, "text": text, "blocks": list(blocks) or [text], "sequence": sequence, "input_ids": list(input_ids), "prompt_level": prompt_level, "recorded_at": recorded_at, "session_id": session_id})
                 try:
                     self._save()
                 except Exception:
@@ -49,7 +49,8 @@ class PendingScene:
         with self.lock:
             return tuple(dict(row) for row in self.rows if row["subject_id"] == subject_id)
 
-    def append_updates(self, subject_id, activity_id, updates, *, input_ids=(), restore=None, source="main_cognition"):
+    def append_updates(self, subject_id, activity_id, updates, *, input_ids=(), restore=None, source="main_cognition",
+                       session_id="", situation_revision=0):
         """Publish one durable event to both scene consumers, without re-input."""
         from time import time
         from datetime import datetime, timezone, timedelta
@@ -67,15 +68,18 @@ class PendingScene:
                 if any(row['id'] == event_id for row in self.events):
                     continue
                 # Model-local P codes become stable display names before sharing.
-                restored = {k: restore(v) if restore else v for k, v in update.items()}
+                restored = {k: restore(update[k]) if restore else update[k]
+                            for k in ('scope', 'understanding', 'basis')}
                 text = render_update(restored, source=source)
                 event = {'id': event_id, 'subject_id': subject_id, 'kind': 'understanding_update',
                          'source': source, 'at': now, 'text': text,
                          'update': restored, 'input_ids': list(input_ids)}
+                if situation_revision:
+                    event['situation_revision'] = situation_revision
                 self.events.append(event)
                 self.rows.append({'subject_id': subject_id, 'id': event_id, 'text': text,
                                   'blocks': [text], 'input_ids': list(input_ids), 'sequence': 0,
-                                  'prompt_level': 1, 'recorded_at': recorded})
+                                  'prompt_level': 1, 'recorded_at': recorded, 'session_id': session_id})
             try:
                 self._save()
             except Exception:
@@ -109,12 +113,18 @@ class PendingScene:
                 self.rows = old
                 raise
 
-    def render(self, subject_id: str):
-        return self.render_rows(self.snapshot(subject_id))
+    def render(self, subject_id: str, *, session_id=""):
+        return self.render_rows(self.snapshot(subject_id), session_id=session_id)
 
     @staticmethod
-    def render_rows(rows):
+    def render_rows(rows, *, session_id=""):
         if not rows:
             return ""
         from jshi.core.scene_text import observation_text
-        return "【尚未整理的输入输出·不占片场正文额度】\n" + "\n\n".join(observation_text(row["text"]) for row in rows)
+        entries = []
+        for row in rows:
+            text = observation_text(row["text"])
+            if session_id and row.get("session_id") and row["session_id"] != session_id:
+                text = "此前另一场交谈（人称均指当时的参与者）\n" + text
+            entries.append(text)
+        return "【尚未整理的输入输出·不占片场正文额度】\n" + "\n\n".join(entries)

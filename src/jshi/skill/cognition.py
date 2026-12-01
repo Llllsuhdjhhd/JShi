@@ -279,6 +279,8 @@ def _to_model_response(data: Mapping[str, Any], model: str) -> ModelResponse:
         mode = "think"
     if mode in _SILENT_MODES:
         items = tuple(item for item in items if item.channel != "verbal")
+    elif mode == "respond" and not any(item.text.strip() for item in items):
+        mode = "think"
     response_plan = ResponsePlan(
         mode=mode,
         reason=str(plan_raw.get("reason", "")),
@@ -345,6 +347,7 @@ def _to_model_response(data: Mapping[str, Any], model: str) -> ModelResponse:
         importance_ranking=tuple(importance_ranking),
         memory_ratings=_parse_memory_ratings(data),
         scene_updates=data.get('scene_updates', ()),
+        question_update=data.get('question_update'),
         tool_intent=_parse_tool_intent(data),
         tool_consumed=_parse_tool_consumed(data),
         tool_handling=parse_tool_handling(data.get("tool_handling")),
@@ -484,6 +487,7 @@ def _persona_to_model_response(
             mode=mode, reason=reason, items=tuple(items), unsaid=unsaid
         ),
         scene_updates=data.get('scene_updates', ()),
+        question_update=data.get('question_update'),
         tool_intent=_parse_tool_intent(data),
         tool_consumed=_parse_tool_consumed(data),
         tool_handling=parse_tool_handling(data.get("tool_handling")),
@@ -543,12 +547,12 @@ class CognitionSkill(Skill[ModelResponse]):
 
 【材料及用途】
 - 【本轮】：本批新内容及入口人物标注，是本轮交往的主要依据；仅单人且无逐条标注时用【说话人】。视觉观察不是人物发言。
-- 【活跃区】及待写材料：近期已记录的事件和待整理接续；待写内容不当已整理结论，两者不当完整历史。
+- 【活跃区】是你的主认知片场。另列的待写材料是近期接续，尚待整理；本轮只展示部分经历。
 - 【回忆】：前置召回的相关历史经历，通常是摘要；引用用于关联，不证明真实或身份。
-- 【JEV情境参考】：此前的情境与人物复核建议，可能滞后，仅辅助理解。
+- 【交往片场】：快思考已整理的交往经过，帮助理解谁在跟谁说、上句接到哪里。
 - 【人物肖像·可修订】【人物相处经验·可修订】：历史认识与交往背景，不替代本轮表达，不证明本轮意图。
 - 【工具相关】：实际任务状态、进展和结果，用于回答及判断是否续办。
-- 信封、媒体关联、播放说明：来源与交付状态，不是人物原话；视觉按采集时间及描述依据使用，旧图不证明当前状态。
+- 信封与媒体关联标明来源，播放记录说明实际播到哪里。
 区分事件发生、记录写入和本轮载入时间，不把刚召回当刚发生或多日经历压成同一现场；其余归属和事实状态按下文规则处理。
 本次认知不直接查询或修改记忆，召回由前置流程和入口开关决定；主流程不执行同轮recall_requests。记忆评价与反馈仍按现有接口处理，回应、留存事项或后台建议不等于已写入长期记忆。
 
@@ -588,8 +592,33 @@ class CognitionSkill(Skill[ModelResponse]):
     def parse(self, data: Mapping[str, Any]) -> ModelResponse:
         return _to_model_response(data, model=self.model_tag)
 
+    def output_schema(self, request):
+        schema = super().output_schema(request)
+        if request is None or request.question_refs is None or request.boot:
+            return schema
+        from jshi.situation.questions import question_schema
+        from jshi.core.scene_updates import scoped_scene_schema
+        base = schema['anyOf'][0] if request.light_finalize else schema
+        base = {**base, 'properties': {**base['properties'], 'scene_updates':scoped_scene_schema(request.situation_refs),
+                                        'question_update': question_schema(request.question_refs)}}
+        return {**schema, 'anyOf': [base, *schema['anyOf'][1:]]} if request.light_finalize else base
+
+    def system_extra(self, request=None):
+        text = super().system_extra(request)
+        if request is not None and request.question_refs is not None and not request.boot:
+            from jshi.situation.questions import QUESTION_INSTRUCTION
+            from jshi.subject.situation import situation_instruction
+            delivery = ('决定开口或询问时选respond，在reply写出要说的原句；只有实际动作意图就填action。'
+                        if request.persona_schema else
+                        '决定开口或询问时选respond，在response_plan.items写入channel为verbal、text为要说的原句；'
+                        '只有实际动作意图就填embodied项。')
+            text = (situation_instruction(request.situation_refs) + '\n' + delivery + '只更新认识时可安静；reason只说明缘由。'
+                    + '\n\n' + QUESTION_INSTRUCTION + '\n\n' + text)
+        return text
+
     def run(self, request: ModelRequest) -> ModelResponse:
-        req = replace(request, system_extra=self.system_extra(request), json_output=True)
+        req = replace(request, system_extra=self.system_extra(request), json_output=True,
+                      output_schema=self.output_schema(request))
         raw = self._model.generate(req)
         raw_text = raw.text or ""
         try:
@@ -620,7 +649,7 @@ class CognitionSkill(Skill[ModelResponse]):
             from jshi.models.schema_check import validate
             from jshi.subject.preparation import NeedDeep
             try:
-                validate(data, request.persona_schema or self.schema)
+                validate(data, self.output_schema(replace(request, light_finalize=False)))
             except (ValueError, TypeError):
                 raise NeedDeep('轻量收尾输出不满足正式格式')
         if getattr(request, "boot", False):
@@ -651,11 +680,13 @@ class CognitionSkill(Skill[ModelResponse]):
             request, "boot", False
         )
         if not persona:
-            return super().run_stream(request, on_reply=on_reply)
+            return super().run_stream(replace(request, output_schema=self.output_schema(request)),
+                                      on_reply=on_reply)
         model = self._model
         if not hasattr(model, "generate_stream"):
             return self.run(request)
-        req = replace(request, system_extra=self.system_extra(request), json_output=True)
+        req = replace(request, system_extra=self.system_extra(request), json_output=True,
+                      output_schema=self.output_schema(request))
         raw: list[str] = []
 
         def _capture(chunks: Any) -> Any:

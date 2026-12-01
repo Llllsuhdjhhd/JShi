@@ -15,9 +15,10 @@
  const el=(tag,text)=>{const n=document.createElement(tag);if(text)n.textContent=text;return n;};
  async function request(data){const r=await fetch('/model-settings',data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{});const value=await r.json();if(!r.ok)throw Error(value.error||'保存未成功');return value;}
  const effortLabel=value=>({off:'直接回答（不思考）',minimal:'少量思考',low:'适度思考',medium:'中等思考',high:'高（high）',max:'最高（max）'}[value]||'思考程度未提供');
- const actualModelText=r=>{const c=r.profile?.choices?.[0],native=state.services[c?.service]?.efforts?.[c?.model]?.[r.effective_effort];return r.label+'：'+r.current+' · '+(native||effortLabel(r.effective_effort))+(r.last?.model?'；最近调用 '+r.last.model:'');};
- function fillEfforts(select,service,model,current,inherit=false){
-  const options=state.services[service]?.efforts?.[model];
+ const effortOptions=(service,model,row)=>service==='mlx'&&row?.mlx_efforts?row.mlx_efforts:state.services[service]?.efforts?.[model];
+ const actualModelText=r=>{const c=r.profile?.choices?.[0],native=effortOptions(c?.service,c?.model,r)?.[r.effective_effort];return r.label+'：'+r.current+' · '+(native||effortLabel(r.effective_effort))+(r.last?.model?'；最近调用 '+r.last.model:'');};
+ function fillEfforts(select,service,model,current,inherit=false,row=null){
+  const options=effortOptions(service,model,row);
   select.replaceChildren();if(inherit)select.append(new Option('跟随默认思考程度',''));
   for(const [v,label] of Object.entries(options||{off:'服务默认（未配置思考参数）'}))select.append(new Option(label,v));
   if(current!==undefined&&![...select.options].some(o=>o.value===current)){
@@ -25,7 +26,7 @@
   }
   select.value=current??select.options[0]?.value;
  }
- function showEntryRoute(decision){const r=decision?.entry_last,p=panel.querySelector('[data-entry-route]');if(p)p.textContent=r?.actual?'最近入口实际使用：'+(r.actual==='decision'?'决策模式':'拆分模式')+(r.reason?'；原因：'+({shadow:'仅观察',entry_disabled:'入口决策关闭',unsupported_scope:'本批需要完整判断',host_bridge_unavailable:'此入口尚未连接决策服务',uncertain_or_conflicting:'决策不确定或结果冲突',material_budget:'材料超出入口预算'}[r.reason]||'本批需要完整复核'):''):'最近入口尚无决策模式记录。';}
+ function showEntryRoute(decision){const r=decision?.entry_last,p=panel.querySelector('[data-entry-route]');if(p)p.textContent=r?.actual?'最近入口实际使用：'+(r.actual==='decision'?'决策模式':'默认快思考')+(r.reason?'；原因：'+({shadow:'仅观察',entry_disabled:'入口决策关闭',unsupported_scope:'本批需要完整判断',host_bridge_unavailable:'此入口尚未连接决策服务',uncertain_or_conflicting:'决策不确定或结果冲突',material_budget:'材料超出入口预算'}[r.reason]||'本批需要完整复核'):''):'最近入口尚无决策模式记录。';}
  function render(){
   const form=panel.querySelector('.model-form');form.replaceChildren();
   const conversation=el('section');conversation.className='model-card';conversation.append(el('h3','默认模型'),el('p','未单独设置的用途使用默认模型；展开下方可分别调整。'));form.append(conversation);
@@ -36,9 +37,9 @@
   display.onchange=()=>window.dispatchEvent(new CustomEvent('jshi-model-info',{detail:display.checked}));
   displayLabel.append(display,document.createTextNode(' 默认展开对话中的模型调用信息'));routing.append(displayLabel);
   const current=el('p','默认使用：'+(state.global_profile?.choices?.[0]?.model||row.current));current.className='model-current';conversation.append(current);
-  const jevMode=el('select');jevMode.append(new Option('两段串行：先判断入口，按需准备回应','split'),new Option('单次合并：一次完成入口与回应准备','combined'),new Option('决策模型：入口决策，按需准备回应','decision'));
+  const jevMode=el('select');jevMode.append(new Option('快思考（分步，默认）· 先判断，按需再调用一次准备交接','split'),new Option('快思考（合并格式）· 一次请求','combined'),new Option('决策模型 · 按需选择处理方式','decision'));
   jevMode.value=['combined','decision'].includes(state.jev_mode)?state.jev_mode:'split';
-  routing.append(el('p','决策模式需快速决策设置为参与调度；关闭或仅观察时实际执行拆分模式。复杂输入或判断失败可单批回退。页面文字只在决策模式下进入撞车判断。'));
+  routing.append(el('p','决策模式需快速决策设置为参与调度；关闭或仅观察时实际执行默认快思考。复杂输入或判断失败可单批回退。页面文字只在决策模式下进入撞车判断。'));
   const jevLabel=el('label','接话处理方式');jevLabel.append(jevMode);routing.append(jevLabel);routing.append(el('p','随“保存默认设置”一起保存。通常保持默认即可。'));
   const select=el('select');select.append(new Option('使用服务默认模型',''));
   for(const [service,s] of Object.entries(state.services))for(const model of s.models)select.append(new Option(model+' · '+s.label,service+'|'+model));
@@ -89,15 +90,16 @@
    const thought=el('select');thought.setAttribute('aria-label',row.label+'思考程度');
    for(const [v,t] of [['','跟随默认思考程度'],['off','直接回答'],['minimal','少量思考'],['low','适度思考'],['high','深入思考']])thought.append(new Option(t,v));
    const thoughtModel=choice||state.global_profile?.choices?.[0];
-   fillEfforts(thought,thoughtModel?.service,thoughtModel?.model,row.inherited?'':row.profile.effort,true);
-   model.onchange=()=>{const parts=model.value.split('|'),base=state.global_profile?.choices?.[0];fillEfforts(thought,parts[0]||base?.service,parts[1]||base?.model,thought.value,true);};
+   fillEfforts(thought,thoughtModel?.service,thoughtModel?.model,row.inherited?'':row.profile.effort,true,row);
+   model.onchange=()=>{const parts=model.value.split('|'),base=state.global_profile?.choices?.[0];fillEfforts(thought,parts[0]||base?.service,parts[1]||base?.model,thought.value,true,row);};
    const actual=el('small',actualModelText(row));
    const button=el('button','保存');button.className='save-purpose';
    button.onclick=async()=>{button.disabled=true;try{
     const base=state.global_profile?.choices?.[0];let selected=model.value?{service:model.value.split('|')[0],model:model.value.slice(model.value.indexOf('|')+1)}:base;
     if(thought.value&&!selected)throw Error('请先选择默认模型，再单独设置思考程度');
     const custom=Boolean(model.value||thought.value);
-    state=await request({name,profile:custom?{choices:[selected],effort:selected?.service==='mlx'?'off':thought.value||state.global_profile?.effort||'low',effort_explicit:true}:{choices:[]}});
+    const effort=thought.value||(selected?.service==='mlx'?'off':state.global_profile?.effort||'low');
+    state=await request({name,profile:custom?{choices:[selected],effort,effort_explicit:true}:{choices:[]}});
     render();status.textContent=row.label+'已保存';
    }catch(e){status.textContent=e.message;}finally{button.disabled=false;}};
    section.append(model,thought,button,actual);overrides.append(section);
@@ -130,7 +132,7 @@
    for(const [title,input] of fields){const label=el('label',title);input.style.width='100%';label.append(input);box.append(label);}
    const dhint=el('p');dhint.className='tip';box.append(dhint);
    function fillDecision(){const p=decision.providers[provider.value];dmodel.value=p.model;url.value=p.endpoint;keyenv.value=p.api_key_env;dhint.textContent=(p.credential_source==='existing_qwen_settings'?'使用已保存的百炼凭据。':p.has_key?'密钥环境变量已配置。':'未检测到密钥环境变量。')+' 决策接口不生成接话或答案；主认知模型单独选择。';}provider.onchange=fillDecision;fillDecision();
-   const flags={};for(const [name,label] of [['entry','决策模式入口判断'],['collision','JEV1撞车判断'],['collision_apply','采用撞车结果（阈值校准前只记录，不让旧判断等待）'],['continuation','后续表达影响判断'],['preparation','提前准备与分析（实验，仅本地识别的未完长句）']]){const line=el('label',label),input=el('input');input.type='checkbox';input.checked=decision[name];flags[name]=input;line.prepend(input);box.append(line);}
+   const flags={};for(const [name,label] of [['entry','决策模式入口判断'],['collision','快思考输入冲突判断'],['collision_apply','采用撞车结果（阈值校准前只记录，不让旧判断等待）'],['continuation','后续表达影响判断'],['preparation','提前准备与分析（实验，仅本地识别的未完长句）']]){const line=el('label',label),input=el('input');input.type='checkbox';input.checked=decision[name];flags[name]=input;line.prepend(input);box.append(line);}
    const dsave=el('button','保存决策设置'),test=el('button','测试已保存的决策连接');
    dsave.onclick=async()=>{dsave.disabled=true;try{const r=await fetch('/model-settings/decision',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({provider:provider.value,mode:mode.value,providers:{[provider.value]:{model:dmodel.value.trim(),endpoint:url.value.trim(),api_key_env:keyenv.value.trim()}},...Object.fromEntries(Object.entries(flags).map(([k,v])=>[k,v.checked]))})});const d=await r.json();if(!r.ok)throw Error(d.error);state.decision=d;render();status.textContent='决策设置已保存；下一次判断生效。';}catch(e){status.textContent=e.message;}finally{dsave.disabled=false;}};
    test.onclick=async()=>{test.disabled=true;try{const r=await fetch('/model-settings/decision/test',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();if(!r.ok)throw Error(d.error);status.textContent=d.status+' · '+d.model+' · '+d.elapsed_ms+'毫秒'+(d.reason?' · '+d.reason:'');}catch(e){status.textContent=e.message;}finally{test.disabled=false;}};

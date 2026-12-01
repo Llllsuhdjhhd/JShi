@@ -61,9 +61,13 @@ def test_format_zone_budget_note_over_and_under():
     assert "先 del 无关" in over
     assert "装不下就整块 del" in over
     assert "不要只删最旧的" not in over
-    under = format_zone_budget_note(800, 2000)
+    under = format_zone_budget_note(800, 2000, pending_chars=100)
     assert "未超限，还剩 1200 字" in under
     assert "可为 []" in under
+    assert "待追加材料" in under and "A块" not in under
+    graded = format_zone_budget_note(800, 2000, pending_chars=100, grade_blocks=True)
+    assert "保留的块仍按重要性分档" in graded and "新A块" in graded
+    assert "可为 []" not in graded
 
 
 def test_zone_store_body_chars_excludes_block_ids():
@@ -213,10 +217,10 @@ def test_persona_time_labels_taught_on_reply_write_and_boot():
         assert "记下这块产生的时间" in reply
         assert "[1年前]（lux）" in reply
         assert "黄山好些一直雾蒙蒙" in reply
-        assert "记下这块产生的时间" in write
-        assert "[1年前]（lux）" in write
-        assert "一年前的黄山之行" in write
-        assert "不要自写块号和这个方括号" in write
+        assert "已有块方括号内是记录时间，回忆方括号内是经历发生时间" in write
+        assert "事件时间和地点保留在正文中" in write
+        assert "正文中省略块号和记录时间标签" in write
+        assert "后到的标注只修正对应画面" in write
         assert "时间戳" not in boot
         assert "相对现在的时间" in boot
         assert "行首方括号同样是发生时间" in boot

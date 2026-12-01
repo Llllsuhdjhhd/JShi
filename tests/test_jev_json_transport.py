@@ -15,7 +15,7 @@ def request(purpose):
         subject_state=SubjectState('stone', '匠石', purpose), system_extra='只输出JSON对象')
 
 
-@pytest.mark.parametrize('purpose', ['voice_jev', 'voice_jev_entry', 'voice_jev_prepare', 'voice_jev_scene'])
+@pytest.mark.parametrize('purpose', ['voice_jev', 'voice_jev_entry', 'voice_jev_handoff', 'voice_jev_prepare', 'voice_jev_scene'])
 @pytest.mark.parametrize('adapter', ['base', 'routed', 'capped', 'stream'])
 def test_all_deepseek_jev_paths_enable_json_mode(purpose, adapter, monkeypatch):
     incoming = request(purpose)

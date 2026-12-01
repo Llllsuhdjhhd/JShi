@@ -10,6 +10,45 @@ def encoded_size(value):
     return len(json.dumps(value, ensure_ascii=False, separators=(',', ':')))
 
 
+def spatial_comparison(observation):
+    """Describe the vision module's comparison at this observation's capture time."""
+    field = observation.get('field') or {}
+    relation = {'same':'可接上原场', 'new':'已换到另一现场', 'uncertain':'两次取景关系待核'}.get(field.get('scene_relation'))
+    previous = field.get('previous_frame')
+    if not relation or not previous or previous == observation['frame']:
+        return {}
+    evidence = {'与先前取景':relation}
+    if reason := observation.get('change_reason'):
+        evidence['比较依据'] = reason[:220]
+    if field.get('scene_relation') == 'same' and field.get('observer_motion') and field.get('observer_basis'):
+        evidence['观察位置'] = field['observer_motion'] + '：' + field['observer_basis'][:160]
+    return evidence
+
+
+def place_clue(observation):
+    """Carry the name's source and certainty alongside the current visual observation."""
+    experience = observation.get('environment_experience') or {}
+    status, name = experience.get('status'), experience.get('place')
+    if name and status in ('reported','consistent','candidate'):
+        if status=='candidate':
+            basis = experience.get('basis') or '本帧布局与过去见过的地点相似'
+            text = f'{basis}，地点可能是{name}，待核实。'
+        elif status=='reported':
+            text = f'当时有人说明这里是{name}。'
+        else:
+            text = f'本次连续观察与已说明的地点{name}相符。'
+        references = experience.get('references') or ()
+        if references:
+            first = references[0]
+            if first.get('observation'):
+                text += f'当时的地点原话：“{first["observation"][:120]}”。'
+            if first.get('feature') and first.get('feature_source')=='visual':
+                text += f'同次独立取景见到“{first["feature"][:100]}”。'
+            return text, tuple(ref for key in ('observation_source','visual_source') if (ref:=first.get(key)))
+        return text, ()
+    return experience.get('familiarity') or '', ()
+
+
 def audio_delivery_evidence(record):
     """Only measured packet/ASR clocks establish delayed delivery, never sample time.
 
@@ -27,7 +66,7 @@ def audio_delivery_evidence(record):
 
 def dialogue_row(payload):
     keys = ('ref', 'p', 'text', 'at', 'basis', 'status', 'track', 'entry_status', 'entry_interaction', 'targets',
-            'scope', 'corrected_events', 'environment', 'kind', 'source', 'audio_delivery')
+            'scope', 'corrected_events', 'environment', 'kind', 'source', 'audio_delivery', '取景比较', '空间熟悉线索')
     row = {k: deepcopy(payload[k]) for k in keys if k in payload}
     judgment = payload.get('judgment') or {}
     if judgment:
@@ -39,7 +78,9 @@ def dialogue_row(payload):
 def mark_evidence_role(row):
     """Label provenance, never infer addressee or acoustic identity from text."""
     row = deepcopy(row)
-    if row.get('kind') == 'understanding_update':
+    if row.get('kind') == 'visual_observation':
+        row['evidence_role'] = 'visual_observation'
+    elif row.get('kind') == 'understanding_update':
         row['evidence_role'] = 'interpretation'
     elif row.get('p', row.get('who', row.get('speaker'))) == '匠石':
         row['evidence_role'] = 'self_output'

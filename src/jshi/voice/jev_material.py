@@ -31,6 +31,12 @@ def support_evidence(candidate):
                else '未分档' if numeric else '无有效证据')
     result = {'p': candidate.get('who', candidate.get('p', 'unknown')),
               'source': candidate.get('source', 'voice'), 'support': support}
+    if candidate.get('source') in {'recent_speaker', 'recent', 'scene'}:
+        result['support'] = '此前交往人物，本句归属待判断'
+    if candidate.get('source') == 'partial_audio':
+        result['support'] = '局部录音支持，本句最多暂定'
+    if candidate.get('source') == 'partial_audio_conflict':
+        result['support'] = '局部录音两项比较分歧'
     if candidate.get('source') == 'visual_presence':
         result['support'] = '支持在场，发言归属待综合判断'
     if numeric and candidate.get('source') in {'voiceprint', 'voiceprint_match', 'repeated_short_audio'}:
@@ -39,7 +45,7 @@ def support_evidence(candidate):
         result['validation'] = 'cross_session' if candidate['verified'] is True else 'limited'
     elif 'validation' in candidate:
         result['validation'] = candidate['validation']
-    for key in ('names', 'applicability', 'sample_limited', 'stale_labels'):
+    for key in ('names', 'applicability', 'visible_continuity', 'sample_limited', 'stale_labels'):
         if key in candidate:
             result[key] = deepcopy(candidate[key])
     return result
@@ -68,6 +74,8 @@ def build_snapshot(payload, batch, delivery, *, source_ids=None):
         brief = {k: voice[k] for k in ('pick', 'strength', 'basis', 'measurement') if k in voice}
         brief.update({k: round(voice[k], 3) for k in ('score', 'threshold', 'gap', 'margin')
                       if type(voice.get(k)) in (int, float) and math.isfinite(voice[k])})
+        if observation := (original.get('voice_evidence') or {}).get('frame_observation'):
+            brief['frame_observation'] = observation
         item = {'ref': row['evidence_ref'], 'voice': brief,
                 'candidates': [support_evidence(c) for c in candidates if c.get('source') != 'scene']}
         joint = row.get('joint_evidence', {})
@@ -267,7 +275,7 @@ def scene_task_context(process, subject_id, events, codes):
 
 
 def entry_text(snapshot):
-    from jshi.core.scene_context import scene_cautions
+    from jshi.core.scene_context import KNOWN_PERSON_TASK, has_name_material, scene_cautions
     updates = [r for r in snapshot['events'] if r.get('kind') == 'understanding_update']
     events = [r for r in snapshot['events'] if r.get('kind') != 'understanding_update']
     activity = {'thinking': '匠石正在生成回应，尚未等于已经说出。',
@@ -278,15 +286,97 @@ def entry_text(snapshot):
                 'completed': '当前表达已完成，不需撤回已结束的旧表达。',
                 'stopped': '此前表达已停止；新的交往须按当前外部证据判断。'}.get(
                     snapshot['state'].get('state'), '当前生成或播放状态未提供，不猜测正在说话。')
+    acquaintance = snapshot.get('acquaintance', {})
+    has_names = any(has_name_material(state) for state in acquaintance.values())
     return blocks([('当前表达状态', activity), ('当前状态', snapshot['state']),
                    ('当前输入', snapshot['lines']), ('现场认识更新·有范围的解释', updates),
-                   ('当前现场·JEV2已编排', snapshot['scene']), ('本轮环境场', snapshot.get('environment_scene')), ('有效观察', snapshot['environment']), ('视觉场与新图', snapshot.get('visual_field')),
-                   ('尚未编排的新事件', events), ('本批材料用法', scene_cautions(snapshot['lines'], snapshot['environment'])),
-                   ('相识情况', snapshot.get('acquaintance', {})), ('人物证据', snapshot['evidence']),
+                   ('本轮环境场', snapshot.get('environment_scene')), ('有效观察', snapshot['environment']),
+                   ('视觉场与新图', snapshot.get('visual_field')), ('交往片场', snapshot['scene']),
+                   ('交往片场尚未整理的事件', events), ('本批材料用法', scene_cautions(snapshot['lines'], snapshot['environment'])),
+                   ('相识情况', acquaintance), ('如何使用已有称呼', KNOWN_PERSON_TASK if has_names else None),
+                   ('人物证据', snapshot['evidence']),
                    ('媒体关联', snapshot['media']),
                    ('任务材料范围', TASK_MATERIAL_SCOPE if snapshot['task_context'] else None),
                    ('相关任务', snapshot['task_context']),
                    ('材料范围', snapshot['scope'])])
+
+
+def _waiting_budget(waiting):
+    """Expose the decision budget; its calibration and samples stay with the host."""
+    if waiting.get('allowed') is not True:
+        return {'allowed': False}
+    budgets = {level: {k: values[k] for k in ('expected_seconds', 'max_chars') if k in values}
+               for level, values in waiting.get('levels', {}).items()}
+    return {'allowed': True, 'levels': budgets}
+
+
+def apply_split_image_policy(snapshot, process):
+    """Constrain the frozen image choice to the host that will serve main cognition."""
+    if process is None:
+        return
+    config = getattr(getattr(process, 'vision', None), 'config', None)
+    if not getattr(config, 'cognition_images', False):
+        availability = snapshot['availability']
+        if availability['image_available']:
+            availability['原图范围'] = '本轮有关联采样，主认知未配置接收原图'
+        availability['image_available'] = False
+
+
+def split_entry_text(snapshot):
+    permissions = {'short_chat': snapshot['short_chat'], 'waiting': _waiting_budget(snapshot['waiting']),
+                   **snapshot['availability']}
+    return entry_text(snapshot) + '\n\n' + blocks([('回应许可与材料可用性', permissions)])
+
+
+def split_handoff_text(snapshot, entry):
+    """Use the frozen first-step evidence and its accepted scope, without re-attributing anyone."""
+    from jshi.core.environment_scene import ADDITIONS, HISTORY
+
+    process = set(entry['process_refs'])
+    pending = set(entry['pending_refs'])
+    cited = set(entry['decision_refs'])
+    relevant = process | pending
+    referenced_inputs = relevant | cited
+    lines = []
+    supporting = []
+    for row in snapshot['lines']:
+        ref = row['evidence_ref']
+        # The first step already adopted or corrected the initial speaker guess.
+        words = {k: row[k] for k in ('i', 'evidence_ref', 'text', 'source', 'at', 'overlap',
+                                     'asr_previous', 'person_scope', 'audio_delivery') if k in row}
+        if ref in process:
+            lines.append(words)
+        elif ref in cited and ref not in pending:
+            supporting.append(words)
+    conclusion = {**entry, 'items': [{k: v for k, v in item.items() if k != 'face_name_answer'}
+                                     for item in entry['items'] if f"I{item['i']}" in relevant]}
+    events = [r for r in snapshot['events'] if r.get('ref', r.get('evidence_ref')) in cited]
+    tasks = [r for r in snapshot['task_context'] if r.get('ref') in cited]
+    field = dict(snapshot.get('environment_scene') or {})
+    for section in (HISTORY, ADDITIONS):
+        if section in field:
+            # Each ordinal belongs to this frozen envelope. Previous utterances
+            # without a current ordinal remain in the scene or referenced events.
+            field[section] = [r for r in field[section] if f"I{r.get('本批序号')}" in referenced_inputs]
+            if not field[section]:
+                del field[section]
+    state = snapshot.get('state', {})
+    timing = {k: state[k] for k in ('state', 'now', 'event_time_unit', 'time_basis', 'spoken',
+                                     'expression_under_review', 'interaction_origin') if k in state}
+    if state.get('pending') and not state.get('expression_under_review'):
+        timing['pending'] = state['pending']
+    may_acknowledge = (entry.get('interaction') == 'direct' and entry.get('control') != 'stop'
+                       and entry.get('utterance_complete') == 'complete' and not pending
+                       and not any(row.get('overlap') for row in snapshot['lines'])
+                       and state.get('state') not in {'thinking', 'playing', 'queued', 'paused'})
+    waiting = snapshot['waiting'] if may_acknowledge else {}
+    return blocks([('本次处理原话', lines), ('第一步已采纳的结论', conclusion),
+                   ('本批引用的旁证', supporting), ('本轮环境场', field),
+                   ('交往片场', snapshot['scene']), ('第一步引用的现场记录', events),
+                   ('表达状态与时间依据', timing), ('有效观察', snapshot['environment']),
+                   ('视觉场与新图', snapshot.get('visual_field')),
+                   ('第一步引用的任务', tasks), ('任务材料范围', TASK_MATERIAL_SCOPE if tasks else None),
+                   ('交接许可与材料可用性', {'waiting': _waiting_budget(waiting), **snapshot['availability']})])
 
 
 def support_for_main(snapshot):
@@ -303,6 +393,24 @@ def support_for_main(snapshot):
         basis = voice.get('basis', '')
         if isinstance(basis, str) and basis:
             notes.append(basis.replace('本句候选比较见candidates；', ''))
+        if voice.get('frame_observation'):
+            notes.append(voice['frame_observation'])
+        candidates = evidence.get('candidates', ())
+        names = {c['p']: c['names'][0] for c in candidates if c.get('p') and c.get('names')}
+        joint = evidence.get('joint', {})
+        for channel, title in (('voice', '声纹首选'), ('mlp', '个人声音分类首选')):
+            person = names.get(joint.get(channel, {}).get('p'))
+            if person:
+                notes.append(f'{title}为{person}')
+        for candidate in candidates:
+            if candidate.get('source') == 'partial_audio_conflict':
+                notes.append(candidate['applicability'])
+            if candidate.get('visible_continuity') and candidate.get('names'):
+                notes.append(candidate['names'][0] + '：' + candidate['visible_continuity'])
+            if candidate.get('source') == 'partial_audio' and candidate.get('names'):
+                notes.append('局部录音的两项声音比较均指向' + candidate['names'][0] + '，整句归属最多暂定')
+            if candidate.get('source') == 'visual_presence' and candidate.get('names'):
+                notes.append('画面中的候选为' + candidate['names'][0] + '。' + candidate.get('applicability', '仅支持在场'))
         if line.get('short_voice_hint'):
             notes.append(line['short_voice_hint'])
         if line.get('continuity'):
@@ -383,7 +491,7 @@ def _recent_event_rows_for_main(snapshot, *, limit=6, cap=1200):
     return tuple(result)
 
 
-def preparation_text(snapshot, entry, *, main_only=False):
+def preparation_text(snapshot, entry):
     selected = set(entry['process_refs'])
     # Keep pending participants for continuation safety, but do not send unrelated
     # identity decisions. Full entry and raw evidence remain with the caller.
@@ -414,7 +522,7 @@ def preparation_text(snapshot, entry, *, main_only=False):
                     **({'utterance_context': snapshot['state']['utterance_context']}
                        if snapshot.get('state', {}).get('utterance_context') else {})}),
                    ('入口结论', preparation_entry),
-                   ('处理许可与材料可用性', {**({} if main_only else {'short_chat': short}),
+                   ('处理许可与材料可用性', {'short_chat': short,
                     'waiting': snapshot['waiting'] if direct else {'allowed': False}, 'activity_state': snapshot.get('state', {}).get('state', 'unknown'),
                     **snapshot['availability']}),
                    ('有效观察', snapshot['environment']), ('入口视觉场与新图·附件状态按入口记录', snapshot.get('visual_field')),

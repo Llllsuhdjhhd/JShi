@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
 from uuid import uuid4
+from .spoken_names import SCHEMA as SPOKEN_NAME_SCHEMA
 
 
 def utc_now() -> datetime:
@@ -57,7 +58,7 @@ class ObjectProfileRepository:
     def _initialize(self) -> None:
         with self._connect() as connection:
             connection.executescript(
-                """
+                SPOKEN_NAME_SCHEMA + """
                 CREATE TABLE IF NOT EXISTS object_profiles (
                     object_id TEXT PRIMARY KEY,
                     label TEXT NOT NULL,
@@ -79,8 +80,56 @@ class ObjectProfileRepository:
                     source_input_id TEXT NOT NULL,
                     PRIMARY KEY (object_id, kind, text)
                 );
+                CREATE INDEX IF NOT EXISTS nickname_claims_by_utterance
+                ON spoken_name_claims(CAST(substr(input_id,1,instr(input_id,':nickname:')-1) AS TEXT))
+                WHERE basis='spoken_nickname';
+                -- The offset in a nickname claim ID identifies the actual phrase,
+                -- including when this utterance also supplied a different alias.
+                CREATE VIEW IF NOT EXISTS reported_nickname_terms AS
+                SELECT CAST(substr(c.input_id,1,instr(c.input_id,':nickname:')-1) AS TEXT) AS utterance,
+                       c.person,c.certainty,c.name,coalesce(h.established,c.name) AS text,c.at
+                FROM spoken_name_claims c LEFT JOIN spoken_spelling_holds h USING(subject,session,input_id)
+                WHERE c.basis='spoken_nickname' AND instr(c.input_id,':nickname:')>0
+                AND substr(c.original_text,CAST(substr(c.input_id,instr(c.input_id,':nickname:')+length(':nickname:')) AS INTEGER)+1,2)='大家';
+
+                -- Earlier versions cached "大家叫我" under the first speaker. Replace
+                -- only its one attributable occurrence; preserve earlier aggregate
+                -- counts and material for which no unique source claim survives.
+                CREATE VIEW IF NOT EXISTS object_term_evidence AS
+                    SELECT t.object_id,t.kind,t.text,julianday(t.last_seen) AS seen,t.count -
+                        CASE WHEN t.kind='called_by_others' AND t.source_input_id!='' AND 1=(
+                            SELECT count(*) FROM reported_nickname_terms n
+                            WHERE n.utterance=t.source_input_id
+                            AND (t.text=n.name OR t.text=n.text)
+                        ) THEN 1 ELSE 0 END AS weight
+                    FROM object_terms t
+                    UNION ALL
+                    SELECT person,'called_by_others',text,julianday(at,'unixepoch'),1 FROM reported_nickname_terms
+                    WHERE person!='' AND certainty='confirmed';
                 """
             )
+            prior = connection.execute("SELECT sql FROM sqlite_master WHERE name='profiles_with_spoken_names'").fetchone()
+            if not prior or 'verified_spellings' not in prior[0]:
+                from .spoken_names import WRITTEN_OR_SPELLED, refresh_spellings
+                connection.execute('BEGIN IMMEDIATE')
+                # A second initializer may have completed the migration while we waited.
+                current = connection.execute("SELECT sql FROM sqlite_master WHERE name='profiles_with_spoken_names'").fetchone()
+                if current and 'verified_spellings' in current[0]:
+                    return
+                for subject, person in connection.execute(
+                        "SELECT DISTINCT subject,person FROM spoken_name_claims WHERE person!=''").fetchall():
+                    refresh_spellings(connection,subject,person)
+                connection.execute('DROP VIEW IF EXISTS profiles_with_spoken_names')
+                authority = ','.join("'" + basis + "'" for basis in sorted(WRITTEN_OR_SPELLED))
+                connection.execute(f"""CREATE VIEW profiles_with_spoken_names AS
+                    SELECT p.*, (SELECT json_group_array(name) FROM (
+                        SELECT DISTINCT c.name FROM usable_spoken_names c
+                        WHERE c.person=p.object_id AND c.certainty='confirmed'
+                        AND c.name!=p.label ORDER BY c.name
+                    )) AS spoken_aliases, (SELECT json_group_array(name) FROM (
+                        SELECT DISTINCT c.name FROM usable_spoken_names c WHERE c.person=p.object_id
+                        AND c.certainty='confirmed' AND c.basis IN ({authority}) ORDER BY c.at DESC
+                    )) AS verified_spellings FROM object_profiles p""")
 
     def create(self, profile: ObjectProfile) -> ObjectProfile:
         from jshi.simplified import simplify_text
@@ -105,12 +154,14 @@ class ObjectProfileRepository:
                     profile.updated_at.isoformat(),
                 ),
             )
+            from .spoken_names import refresh_person_spellings
+            refresh_person_spellings(connection, profile.object_id)
         return profile
 
     def get(self, object_id: str) -> ObjectProfile | None:
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT * FROM object_profiles WHERE object_id = ?", (object_id,)
+                "SELECT * FROM profiles_with_spoken_names WHERE object_id = ?", (object_id,)
             ).fetchone()
         return _profile(row) if row else None
 
@@ -118,7 +169,7 @@ class ObjectProfileRepository:
         """按 label 或别名精确匹配（忽略大小写），返回候选集（重名合法）。"""
         key = name.strip().casefold()
         with self._connect() as connection:
-            rows = connection.execute("SELECT * FROM object_profiles").fetchall()
+            rows = connection.execute("SELECT * FROM profiles_with_spoken_names").fetchall()
         hits: list[ObjectProfile] = []
         for row in rows:
             profile = _profile(row)
@@ -132,7 +183,7 @@ class ObjectProfileRepository:
     def find_by_carrier(self, kind: str, value: str) -> ObjectProfile | None:
         """按识别载体引用匹配；载体引用唯一，多个匹配视为数据错误。"""
         with self._connect() as connection:
-            rows = connection.execute("SELECT * FROM object_profiles").fetchall()
+            rows = connection.execute("SELECT * FROM profiles_with_spoken_names").fetchall()
         hits = [
             _profile(row)
             for row in rows
@@ -150,7 +201,7 @@ class ObjectProfileRepository:
     def find_by_channel(self, channel: str) -> ObjectProfile | None:
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT * FROM object_profiles WHERE channel = ?", (channel,)
+                "SELECT * FROM profiles_with_spoken_names WHERE channel = ?", (channel,)
             ).fetchone()
         return _profile(row) if row else None
 
@@ -170,7 +221,8 @@ class ObjectProfileRepository:
             )
         return updated
 
-    def rename(self, object_id: str, name: str, *, expected_label: str | None = None, keep_alias: bool = False) -> ObjectProfile:
+    def rename(self, object_id: str, name: str, *, expected_label: str | None = None, keep_alias: bool = False,
+               spelling_subject: str = '') -> ObjectProfile:
         """Change a label in place; references, voiceprints and memories keep their id."""
         name = name.strip()
         from jshi.simplified import simplify_text
@@ -183,7 +235,8 @@ class ObjectProfileRepository:
             if row is None:
                 raise KeyError(object_id)
             current = _profile(row)
-            if expected_label is not None and current.label != expected_label:
+            displayed = connection.execute('SELECT * FROM profiles_with_spoken_names WHERE object_id=?',(object_id,)).fetchone()
+            if expected_label is not None and _profile(displayed).label != expected_label:
                 raise ValueError('姓名已变更，请刷新后再修改')
             aliases = current.aliases
             if keep_alias and current.label not in aliases:
@@ -191,6 +244,13 @@ class ObjectProfileRepository:
             updated = replace(current, label=name, aliases=aliases, updated_at=utc_now())
             connection.execute('UPDATE object_profiles SET label = ?, aliases = ?, updated_at = ? WHERE object_id = ?',
                 (name, json.dumps(list(aliases), ensure_ascii=False), updated.updated_at.isoformat(), object_id))
+            if spelling_subject:
+                connection.execute('INSERT INTO spoken_name_claims '
+                    '(subject,session,input_id,name,original_text,basis,person,certainty,at) VALUES(?,?,?,?,?,?,?,?,?)',
+                    (spelling_subject,'profile-editor',uuid4().hex,name,name,'manual_rename',object_id,'confirmed',
+                     updated.updated_at.timestamp()))
+            from .spoken_names import refresh_person_spellings
+            refresh_person_spellings(connection, object_id)
         return updated
 
     def add_carrier(self, object_id: str, carrier: CarrierEntry) -> ObjectProfile:
@@ -227,6 +287,8 @@ class ObjectProfileRepository:
             updated = replace(current, aliases=(*current.aliases, name), updated_at=utc_now())
             connection.execute("UPDATE object_profiles SET aliases = ?, updated_at = ? WHERE object_id = ?",
                                (json.dumps(list(updated.aliases), ensure_ascii=False), updated.updated_at.isoformat(), object_id))
+            from .spoken_names import refresh_person_spellings
+            refresh_person_spellings(connection, object_id)
         return updated
 
     def note_term(self, object_id: str, kind: str, text: str, source_input_id: str = "") -> None:
@@ -263,9 +325,10 @@ class ObjectProfileRepository:
         with self._connect() as connection:
             rows = connection.execute(
                 """
-                SELECT text FROM object_terms
+                SELECT text FROM object_term_evidence
                 WHERE object_id = ? AND kind = ?
-                ORDER BY count DESC, last_seen DESC LIMIT ?
+                GROUP BY text HAVING sum(weight)>0
+                ORDER BY sum(weight) DESC, max(seen) DESC, text LIMIT ?
                 """,
                 (object_id, kind, limit),
             ).fetchall()
@@ -274,18 +337,21 @@ class ObjectProfileRepository:
     def all_terms(self, kind: str) -> tuple[str, ...]:
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT DISTINCT text FROM object_terms WHERE kind = ? ORDER BY text",
+                "SELECT text FROM object_term_evidence WHERE kind=? GROUP BY text HAVING sum(weight)>0 ORDER BY text",
                 (kind,),
             ).fetchall()
         return tuple(row["text"] for row in rows)
 
-    def address_line(self, object_id: str) -> str:
+    def address_line(self, object_id: str, *, exclude_spellings=()) -> str:
         """人物肖像里的一行：这个人还有哪些名字，以及他怎么称呼匠石。"""
         profile = self.get(object_id)
         if profile is None:
             return ""
-        return self._address_line(profile, self.terms_of(object_id, "calls_subject"),
-                                  self.terms_of(object_id, "called_by_others"))
+        other_terms = self.terms_of(object_id, "called_by_others")
+        if exclude_spellings:
+            profile = replace(profile, aliases=tuple(n for n in profile.aliases if n not in exclude_spellings))
+            other_terms = tuple(term for term in other_terms if term not in exclude_spellings)
+        return self._address_line(profile, self.terms_of(object_id, "calls_subject"), other_terms)
 
     def name_material(self, object_ids):
         """Read one fresh name snapshot for a voice batch, without per-person connections."""
@@ -297,11 +363,12 @@ class ObjectProfileRepository:
         with closing(self._connect()) as connection, connection:
             connection.execute('BEGIN')
             profiles = {r['object_id']: _profile(r) for r in connection.execute(
-                f'SELECT * FROM object_profiles WHERE object_id IN ({placeholders})', ids)}
+                f'SELECT * FROM profiles_with_spoken_names WHERE object_id IN ({placeholders})', ids)}
             terms = {}
             for row in connection.execute(
-                    f'SELECT object_id,kind,text FROM object_terms WHERE object_id IN ({placeholders}) '
-                    "AND kind IN ('calls_subject','called_by_others') ORDER BY count DESC,last_seen DESC", ids):
+                    f'SELECT object_id,kind,text FROM object_term_evidence WHERE object_id IN ({placeholders}) '
+                    'GROUP BY object_id,kind,text HAVING sum(weight)>0 '
+                    'ORDER BY sum(weight) DESC,max(seen) DESC,text', ids):
                 values = terms.setdefault((row['object_id'], row['kind']), [])
                 if len(values) < 5:
                     values.append(row['text'])
@@ -317,22 +384,37 @@ class ObjectProfileRepository:
         if terms:
             parts.append("常称匠石为" + "、".join(f"「{item}」" for item in terms))
         if other_terms:
+            from .name_sound import similar_spoken_name
+            names = (profile.label, *profile.aliases)
+            other_terms = dict.fromkeys(term if term in names else
+                next((name for name in names if similar_spoken_name(name,term)),term) for term in other_terms)
             parts.append("别人称此人为" + "、".join(f"「{item}」" for item in other_terms))
         return "称呼：" + "；".join(parts) if parts else ""
 
     def list(self) -> Sequence[ObjectProfile]:
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT * FROM object_profiles ORDER BY created_at"
+                "SELECT * FROM profiles_with_spoken_names ORDER BY created_at"
             ).fetchall()
         return tuple(_profile(row) for row in rows)
 
 
 def _profile(row: sqlite3.Row) -> ObjectProfile:
+    label = row["label"]
+    aliases = json.loads(row["aliases"])
+    if "spoken_aliases" in row.keys():
+        aliases.extend(json.loads(row["spoken_aliases"]))
+    if 'verified_spellings' in row.keys():
+        from .name_sound import similar_spoken_name
+        verified = json.loads(row['verified_spellings'])
+        if verified:
+            label = next((name for name in verified if similar_spoken_name(label,name)),label)
+            aliases = [name for name in aliases if name!=label and
+                       (name in verified or not any(similar_spoken_name(name,known) for known in verified))]
     return ObjectProfile(
         object_id=row["object_id"],
-        label=row["label"],
-        aliases=tuple(json.loads(row["aliases"])),
+        label=label,
+        aliases=tuple(dict.fromkeys(aliases)),
         carriers=_load_carriers(row["carriers"]),
         channel=row["channel"],
         source=row["source"],

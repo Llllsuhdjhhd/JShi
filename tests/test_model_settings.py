@@ -21,6 +21,104 @@ def services():
             'deepseek':{'label':'D','protocol':'chat','thinking_supported':True,'paid':True,'endpoint':'https://example.test/v1','api_key':'secret'}}
 
 
+def test_local_write_zone_sends_the_skill_schema_on_the_wire(monkeypatch):
+    from io import BytesIO
+    from jshi.core import SubjectState
+    from jshi.models import ModelRequest
+    from jshi.skill.zone import WOOD_WRITE_SCHEMA, WriteZoneSkill
+    from jshi.style.packs import write_schema_for
+
+    provider = ProviderModel({'label':'本机', 'protocol':'mlx', 'endpoint':'http://localhost/v1'}, 'local')
+    sent = []
+    def complete(request):
+        sent.append(json.loads(request.data))
+        schema = sent[-1].get('response_format', {}).get('json_schema', {}).get('schema', {})
+        reply = '{"edit":[]}' if 'edit' in schema.get('properties', {}) else '{"rewritten_context":"已记录"}'
+        return BytesIO(json.dumps({'choices':[{'message':{'content':reply}}]}).encode())
+
+    monkeypatch.setattr(provider, '_open', complete)
+    state = SubjectState('stone', '匠石', '')
+    for pack, schema in [('wood', WOOD_WRITE_SCHEMA), *[(p, write_schema_for(p))
+                            for p in ('smith', 'suxipo', 'aqiu')]]:
+        overrides = {} if pack == 'wood' else {'persona_schema':schema, 'persona_instruction':'输出 edit'}
+        WriteZoneSkill(provider).run(ModelRequest('write_zone', '写场', state, **overrides))
+        wire = sent[-1]['response_format']
+        assert wire['type'] == 'json_schema'
+        assert wire['json_schema']['schema'] == schema
+
+    provider.generate(ModelRequest('subject_activity', '你好', state))
+    assert 'response_format' not in sent[-1]
+
+
+def test_mlx_cognition_transports_its_prompt_contract_for_stream_and_light_finalize(monkeypatch):
+    from io import BytesIO
+    from jshi.core import SubjectState
+    from jshi.models import ModelRequest
+    from jshi.skill.cognition import CognitionSkill
+    from jshi.subject.preparation import NeedDeep
+
+    provider = ProviderModel({'label':'本机', 'protocol':'mlx', 'endpoint':'http://localhost/v1'}, 'local')
+    sent = []
+    def complete(self, request):
+        wire = json.loads(request.data)
+        sent.append(wire)
+        reply = '{"scene_updates":[]}' if wire['stream'] else '{"need_deep":true}'
+        if wire['stream']:
+            event = {'choices':[{'delta':{'content':reply}}]}
+            return BytesIO(('data: ' + json.dumps(event) + '\n\ndata: [DONE]\n\n').encode())
+        return BytesIO(json.dumps({'choices':[{'message':{'content':reply}}]}).encode())
+
+    monkeypatch.setattr(ProviderModel, '_open', complete)
+    skill = CognitionSkill(provider)
+    for light in (True, False):
+        request = ModelRequest('subject_activity', '你好', SubjectState('stone','匠石',''), light_finalize=light)
+        if light:
+            with pytest.raises(NeedDeep):
+                skill.run(request)
+        else:
+            skill.run_stream(request)
+        wire = sent[-1]
+        schema = wire['response_format']['json_schema']['schema']
+        assert wire['stream'] is (not light)
+        assert schema == skill.output_schema(request)
+        assert json.dumps(schema, ensure_ascii=False, separators=(',', ':')) in wire['messages'][0]['content']
+
+
+def test_interaction_scene_model_is_switchable_without_changing_person_review(tmp_path):
+    from jshi.vision.config import MLX_MODEL
+    from jshi.voice.jev_scene import JEVSceneStore, JEVSceneWriter, scene_model_for
+
+    runtime = process(tmp_path)
+    original = runtime.person_review_model = EchoModel()
+    local_profile = {'choices': [{'service': 'mlx', 'model': MLX_MODEL}], 'effort': 'off'}
+    (tmp_path / 'model_settings.local.json').write_text(json.dumps({'global_profile': local_profile}))
+    settings = ModelSettings(tmp_path, runtime, None)
+    assert settings.routes['voice_jev_scene'].chain == (original,)
+    settings.save({'name': 'voice_jev_scene', 'profile': local_profile})
+    route = scene_model_for(runtime, None)
+    assert route is settings.routes['voice_jev_scene'] and route.chain[0].name == MLX_MODEL
+    assert runtime.person_review_model is original
+
+    store = JEVSceneStore(tmp_path / 'interaction.json')
+    store.append('sample', {'text': '阿宁刚把蓝圆挪了。'})
+    provider = route.chain[0]
+    class Recording:
+        def generate(self, req):
+            schema = provider._generation_options(req)['response_format']['json_schema']['schema']
+            assert schema['required'] == ['scene'] and schema['properties']['discard_history']['maxItems'] == 0
+            assert 'uniqueItems' not in schema['properties']['discard_history']
+            assert req.output_schema['properties']['discard_history']['uniqueItems'] is True
+            return ModelResponse(model='test', text='{"scene":"阿宁说蓝圆刚移动。"}')
+    snap = store.snapshot()
+    scene, _ = JEVSceneWriter(Recording()).run('stone', snap, '')
+    assert store.commit(snap, scene)
+    assert JEVSceneStore(store.path).snapshot()['scene'] == scene
+    reopened = process(tmp_path)
+    reopened.person_review_model = original
+    ModelSettings(tmp_path, reopened, None)
+    assert scene_model_for(reopened, None).chain[0].name == MLX_MODEL
+
+
 def test_vision_defaults_to_local_qwen_and_switches_strategy_with_route(tmp_path, monkeypatch):
     from jshi.app.model_settings import MLX_MODEL
     from jshi.vision import VisionConfig, VisionService, VisionStore
@@ -64,7 +162,8 @@ def test_visual_field_pages_reach_selected_local_model_with_bounded_frame_number
     requests = []
     def read_request(request):
         requests.append(json.loads(request.data))
-        answer = {'description':'杯子在右边', 'change_degree':'medium', 'keep_scene_views':[1,7]}
+        answer = {'description':'杯子在右边', 'scene_relation':'same', 'change_degree':'medium',
+                  'change_reason':'桌面布局相同，杯子的位置发生变化。', 'keep_scene_views':[1,7]}
         return BytesIO(json.dumps({'choices':[{'message':{'content':json.dumps(answer)}}]}).encode())
     try:
         settings = ModelSettings(tmp_path, runtime, None)
@@ -364,6 +463,15 @@ def test_model_status_pairs_each_fallback_attempt_and_stream_cancellation():
     assert events[2]['call_id'] == events[3]['call_id']
     assert events[0]['call_id'] != events[2]['call_id']
     router.replace([Last()])
+    from types import SimpleNamespace
+    # The visual wake-up and each speech input keep their original ownership.
+    for request, refs in [
+        (SimpleNamespace(purpose='subject_activity', input_items=()), []),
+        (SimpleNamespace(purpose='voice_jev_entry', capability_refs=('lead','body')), ['lead','body']),
+        (SimpleNamespace(purpose='subject_activity', input_items=({'input_id':'body'},)), ['body']),
+    ]:
+        assert list(router.generate_stream(request)) == ['one','two']
+        assert events[-1]['input_ids'] == events[-2]['input_ids'] == refs
     stream = router.generate_stream(None)
     assert next(stream) == 'one'
     stream.close()
@@ -464,3 +572,70 @@ def test_mlx_route_persists_without_credentials_and_keeps_message_roles(tmp_path
     assert body['stream_options']['include_usage']
     assert not request.has_header('Authorization')
     assert request.full_url == 'http://127.0.0.1:18765/v1/chat/completions'
+
+
+def test_managed_local_model_change_reaches_saved_writers_vision_and_settings(tmp_path, monkeypatch):
+    from jshi.vision import VisionConfig, VisionService, VisionStore
+    from jshi.vision.config import MLX_ENDPOINT, MLX_MODEL
+    old = {'choices': [{'service': 'mlx', 'model': MLX_MODEL}], 'effort': 'off'}
+    (tmp_path/'model_settings.local.json').write_text(json.dumps({
+        'profiles': {'write_zone': old, 'voice_jev_scene': old, 'vision': old},
+        'services': {'mlx': {'protocol': 'mlx', 'endpoint': MLX_ENDPOINT}}}))
+    model, endpoint = 'local/another-vlm', 'http://localhost:18771/v1'
+    monkeypatch.setenv('JSHI_MLX_MODEL', model)
+    monkeypatch.setenv('JSHI_MLX_ENDPOINT', endpoint)
+    cfg = VisionConfig.from_env()
+    assert cfg.local_mlx and (cfg.model, cfg.endpoint) == (model, endpoint)
+    runtime = process(tmp_path)
+    runtime.person_review_model = EchoModel()
+    runtime.vision = VisionService(VisionStore(tmp_path/'vision', cfg), cfg)
+    try:
+        settings = ModelSettings(tmp_path, runtime, None)
+        assert settings.public()['services']['mlx']['models'] == [model]
+        for name in ('write_zone','voice_jev_scene','vision'):
+            route = settings.routes[name].chain[0]
+            assert (route.name, route.service['endpoint']) == (model, endpoint)
+        assert runtime.vision.model.local_vision_route()[0] == model
+        assert runtime.vision.brief_worker.model.available
+    finally:
+        runtime.vision.close()
+
+
+def test_limited_local_thinking_is_saved_per_field_and_only_applies_to_its_task(tmp_path):
+    from jshi.vision import VisionConfig, VisionService, VisionStore
+    from jshi.vision.config import MLX_MODEL
+    from jshi.vision.model import observation_format
+
+    runtime = process(tmp_path)
+    runtime.person_review_model = EchoModel()
+    cfg = VisionConfig()
+    runtime.vision = VisionService(VisionStore(tmp_path/'vision', cfg), cfg)
+    profile = {'choices':[{'service':'mlx', 'model':MLX_MODEL}], 'effort':'low', 'effort_explicit':True}
+    try:
+        settings = ModelSettings(tmp_path, runtime, None)
+        for name in ('vision', 'write_zone', 'voice_jev_scene'):
+            row = settings.save({'name':name, 'profile':profile})['rows'][name]
+            assert row['effective_effort'] == 'low' and '256' in row['mlx_efforts']['low']
+        with pytest.raises(ValueError, match='不支持'):
+            settings.save({'name':'cognition', 'profile':profile})
+        restored = ModelSettings(tmp_path, runtime, None)
+        vision = restored.routes['vision'].chain[0]
+        schema = observation_format(2)
+        for fmt in ('json_object', schema):
+            payload = json.loads(vision._payload([], max_tokens=1200, response_format=fmt).data)
+            assert payload['enable_thinking'] and payload['thinking_budget'] == 256
+            assert payload['max_tokens'] == 1456
+            assert payload['response_format'] == (schema if isinstance(fmt, dict) else observation_format())
+        photo = json.loads(vision._payload([], max_tokens=80).data)
+        assert photo['enable_thinking'] is False and 'thinking_budget' not in photo and photo['max_tokens'] == 80
+        smaller = restored._chain({**profile, 'effort':'minimal'}, restored.services, 'vision')[0]
+        packet = json.loads(smaller._payload([], max_tokens=1200, response_format=schema).data)
+        assert packet['thinking_budget'] == 128 and packet['max_tokens'] == 1328
+        for name in ('write_zone','voice_jev_scene'):
+            model = restored.routes[name].chain[0]
+            packet = json.loads(model._payload([], response_format='json_object').data)
+            assert packet['enable_thinking'] and packet['thinking_budget'] == 256
+            previous = restored._chain({k:v for k,v in profile.items() if k!='effort_explicit'}, restored.services, name)[0]
+            assert previous.effort == 'off'
+    finally:
+        runtime.vision.close()

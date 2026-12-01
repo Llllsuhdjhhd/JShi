@@ -182,7 +182,9 @@ def test_web_timer_uses_real_main_and_is_not_a_new_user_message(process, monkeyp
             response=await client.post('/initiative-results',json={'object_id':'lux-id'},headers=headers)
             assert response.status==200
             assert (await response.json())['reply']
-            assert process.cognition.requests[-1].cognition_mode=='initiative'
+            request = process.cognition.requests[-1]
+            assert request.cognition_mode == 'initiative' and '空闲定时审视' in request.wake_context
+            assert not request.input_items
             count=len(process.cognition.requests)
             await client.post('/initiative-results',json={'object_id':'lux-id'},headers=headers)
             assert len(process.cognition.requests)==count
@@ -228,10 +230,18 @@ def test_voice_timer_and_background_enter_same_turn_worker(process):
         c=VoiceConversation(process,'stone',FakeCloud(),send,jev=VoiceJEV(None),scene_idle_s=60)
         c.person_reviewer=None
         try:
+            from jshi.core.envelope import SceneUtterance, SpeakerEvidence
+            from jshi.models.prompt import build_user
+            c.jev_scene_store.commit(c.jev_scene_store.snapshot(), '窗边的花是两人之前一起种的。')
+            c.environment_scene.observe(SceneUtterance('窗边那盆花开了。', SpeakerEvidence('A'), 0, 0,
+                                                       input_id='earlier-remark'))
             c.wakeups.last_review-=200
             await asyncio.sleep(.65)
             await asyncio.wait_for(c.turn_queue.join(),4)
-            assert any(r.cognition_mode=='initiative' for r in process.cognition.requests)
+            request, = (r for r in process.cognition.requests if r.cognition_mode == 'initiative')
+            assert '空闲定时审视' in request.wake_context and not request.input_items
+            material = build_user(request)
+            assert '窗边那盆花开了。' in material and '窗边的花是两人之前一起种的。' in material
             assert not c.wake_batches
         finally:
             await c.close()
@@ -239,7 +249,9 @@ def test_voice_timer_and_background_enter_same_turn_worker(process):
 
 
 def test_all_personas_select_standalone_initiative_task():
+    from dataclasses import replace
     from jshi.models import ModelRequest
+    from jshi.models.prompt import build_system
     from jshi.core import SubjectState
     from jshi.skill.cognition import CognitionSkill
     from jshi.style.packs import reply_instruction_for, reply_schema_for
@@ -249,9 +261,19 @@ def test_all_personas_select_standalone_initiative_task():
             request=ModelRequest(purpose='subject_activity',input_text='',subject_state=SubjectState('s','匠石',''),
                 cognition_mode='initiative',persona_instruction=reply_instruction_for(persona,prompt_level=level),
                 persona_schema=reply_schema_for(persona,prompt_level=level))
-            system=skill.system_extra(request)
+            system = build_system(replace(request, system_extra=skill.system_extra(request)))
             assert '本轮任务：自主审视与发起' in system
-            assert '不穷尽可能意向' in system
+            assert '从彼此的关系和交往进展判断此刻该由谁发起或接续' in system
+            assert '即使没认出脸、不知道姓名，也自然地先向他问好' in system
+            assert '有交往迹象，只是用意或受话对象略有疑义时，可以向眼前的人简短确认' in system
+            assert '已经聊起来就接着聊，不重复招呼' in system
+            assert '别人正在彼此接续时，就安静地把这一轮留给他们' in system
+            assert '在对方方便接话时只问这一点' in system
+            assert '已有回答就接着用' in system
+            assert '回答弄清了原来的疑点，就在scene_updates里写清所涉范围' in system
+            conversation = replace(request, cognition_mode='conversation')
+            regular = build_system(replace(conversation, system_extra=skill.system_extra(conversation)))
+            assert '回答弄清了原来的疑点' in regular or '先前问题得到回答时' in regular
             assert '对象未成立的旁聊选ignore' not in system
             assert 'JSON Schema' in system
 
@@ -335,6 +357,9 @@ def test_active_voice_conversation_reviews_environment_without_forcing_speech(pr
             assert not process.cognition.requests
             c.input_idle.clear()
             from jshi.core.envelope import InputEnvelope, InputPart, SceneUtterance, SpeakerEvidence
+            c.jev_scene_store.commit(c.jev_scene_store.snapshot(), '两人刚约好一起看盒子。')
+            c.environment_scene.observe(SceneUtterance('我把盒子拿过来。', SpeakerEvidence('A'), 0, 0,
+                                                       input_id='prior-line'))
             person=SpeakerEvidence('environment',label='环境观察',method='visual_scene')
             observation=SceneUtterance('可见对方低头，表情不清楚。',person,0,0,input_id='event-1')
             event=InputEnvelope('test','visual_environment',(InputPart('text',observation.text),),person,
@@ -353,7 +378,10 @@ def test_active_voice_conversation_reviews_environment_without_forcing_speech(pr
             assert request.cognition_mode=='initiative'
             assert '有效视觉观察' in request.wake_context and '交谈间隙' in request.wake_context
             from jshi.models.prompt import build_user
-            assert '低头' in build_user(request)
+            material = build_user(request)
+            assert '低头' in material and '我把盒子拿过来。' in material
+            assert '两人刚约好一起看盒子。' in material
+            assert not request.input_items
             assert not any(m['type']=='reply' for m in sent)
             assert not c.wake_batches
         finally:await c.close()
@@ -391,7 +419,7 @@ def test_web_environment_event_can_review_during_recent_conversation(process, mo
             await response.read()
             assert len(process.cognition.requests)==count+1
             request=process.cognition.requests[-1]
-            assert request.cognition_mode=='initiative' and '交谈间隙' in request.wake_context
+            assert request.cognition_mode=='initiative' and '交谈间隙，环境场有了更新' in request.wake_context
     asyncio.run(run())
 
 

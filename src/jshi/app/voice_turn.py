@@ -34,6 +34,10 @@ class VoiceTurnMixin:
             handled, plan, envelope = await self._respond_to_scene(envelope, epoch)
             if handled:
                 return plan
+        elif envelope.source == 'initiative':
+            from .visual_arrival import prepare_scene_review
+            envelope = await prepare_scene_review(envelope, getattr(self.process, 'vision', None),
+                                                  self.subject_id, self.environment_scene, self.jev_scene_store)
         preparation_started = monotonic()
         prepared, preparation_route = (None, 'tool_event') if envelope.source == 'tool_event' else await self.preparation.finish(envelope)
         preparation_finish_ms = round((monotonic() - preparation_started) * 1000)
@@ -169,8 +173,17 @@ class VoiceTurnMixin:
             from jshi.voice.delivery import sentences
             self.dialogue.plan(self.subject_id, self.session_id + ':' + str(turn.turn_key), self.session_id,
                 [segment for item in items for segment in sentences(item.text)], owner=turn.envelope.speaker.object_id)
-            turn.loop.call_soon_threadsafe(lambda: asyncio.create_task(self._start_plan(items, turn.envelope.speaker.object_id, turn.epoch, turn.turn_key)))
+            turn.loop.call_soon_threadsafe(lambda: asyncio.create_task(self._start_main_verbal(turn, items)))
         return plan_ready
+
+    async def _start_main_verbal(self, turn, items):
+        envelope = turn.envelope
+        spoken = '\n'.join(i.text for i in items)
+        targets = {target for i in items for target in i.target_ids}
+        if len(targets) <= 1 and not (envelope.overlap or any(u.overlap for u in envelope.current_utterances)):
+            await self._prepare_spoken_face_question(spoken, turn.turn_key, turn.epoch,
+                envelope.visual_snapshot_id, envelope.visual_field_anchor)
+        await self._start_plan(items, envelope.speaker.object_id, turn.epoch, turn.turn_key)
 
     def _schedule_waiting_ack(self, turn, preparation_route):
         if len(turn.envelope.jev_calls) == 1:
@@ -253,6 +266,11 @@ class VoiceTurnMixin:
 
     async def _finish_turn(self, turn, result, response, selected, plan_ready):
         turn.metrics['recall_activity_id'] = result.activity.id
+        played = self.question_playback.pop(turn.turn_key,None)
+        ledger = getattr(self.process,'situation_questions',None)
+        if played and ledger:
+            await asyncio.to_thread(ledger.acknowledge,self.subject_id,result.activity.id,played[1],
+                                    medium='audio',receipt_id=played[0])
         if turn.metrics.get('recall_delivery_status'):
             self.process.note_recall_delivery(result.activity.id, turn.metrics['recall_delivery_status'])
         with stage(self.record, 'main_reply_cache', activity_id=result.activity.id,

@@ -17,6 +17,23 @@ UPDATE = {'scope': '这段设备讨论', 'understanding': '更可能是两人彼
           'basis': '此前误当成对自己的提问；随后两人继续彼此问答，没有承接我的问题'}
 
 
+def test_past_session_utterance_remains_attributed_without_repeating_its_words_twice(process):
+    from jshi.assembly.port import AssemblyFragment
+    prior = AssemblyFragment('memory', 'memory:old', '来人：这是我的家。\n先前拍摄的照片线索',
+                             'fact', source_session_id='prior', source_utterance_ids=('old-input',))
+    independent = replace(prior, id='memory:distinct', source_utterance_ids=('other-input',))
+    state = replace(process.assemble_current_state('stone', '这是哪儿？'), source_session_id='new',
+                    fragments=(prior, independent))
+    pending = [{'text':'来人：这是我的家。', 'session_id':'prior', 'input_ids':['old-input']}]
+    projected = process._scope_old_utterances(state, pending)
+    assert '这是我的家' not in projected.fragments[0].content
+    assert '先前拍摄的照片线索' in projected.fragments[0].content
+    assert '【以前会话的记录】来人：这是我的家。' in projected.fragments[1].content
+    assert '此前另一场交谈' in PendingScene.render_rows(pending, session_id='new')
+    assert '此前另一场交谈' not in PendingScene.render_rows(pending, session_id='prior')
+    assert state.fragments[0].content == prior.content
+
+
 def test_update_survives_independent_scene_acknowledgements(tmp_path):
     pending = PendingScene(tmp_path / 'pending.json')
     pending.append('stone', 'old', '匠石已经说过：我来处理。')
@@ -99,6 +116,20 @@ def test_provenance_is_small_and_input_references_remap_after_merge():
     assert '本轮第2条' in text and '第1条补充' not in text
 
 
+def test_voice_and_contemporaneous_face_evidence_follow_their_own_input_into_main():
+    snapshot = {'lines':[{'i':1,'source':'voice','evidence_ref':'I1'}],
+        'evidence':[{'ref':'I1','joint':{'voice':{'p':'P2'},'mlp':{'p':'P1'}},
+            'candidates':[{'p':'P2','source':'voiceprint','names':['陆广']},
+                {'p':'P1','source':'personal_classifier','names':['lux']},
+                {'p':'P1','source':'visual_presence','names':['lux'],'applicability':'采样在本句录音中点前0.3秒。支持在场。'}]}]}
+    notes = support_for_main(snapshot)[0]['notes']
+    assert '声纹首选为陆广' in notes and '个人声音分类首选为lux' in notes
+    assert any('画面中的候选为lux' in note and '0.3秒' in note for note in notes)
+    update = {'scope':'刚才追问的那一句','understanding':'较可能是lux，归属仍待核实',
+              'basis':'当时的识脸、回话和个人分类指向lux，声纹首选为陆广'}
+    assert parse_scene_updates([update]) == (update,)
+
+
 def test_typed_input_does_not_gain_irrelevant_missing_voice_warning():
     assert not support_for_main({'lines':[{'i':1,'source':'web_text','evidence_ref':'I1'}],
         'evidence':[{'ref':'I1','voice':{'basis':'没有声纹'}}]})
@@ -144,8 +175,34 @@ def test_main_input_reports_jev_attribution_without_false_unknown_name(tmp_path)
     envelope=InputEnvelope('s','audio',(InputPart('text','请继续'),),who,current_utterances=(current,))
     process.experience('stone','请继续',object_ref='user',envelope=envelope)
     text=build_user(model.request)
-    assert '人物：确定；依据：JEV入口人物判断，证据与缺口见入口材料' in text
+    assert '人物：确定；依据：快思考给出的本句人物判断' in text
     assert '依据：入口未确认姓名' not in text
+
+
+@pytest.mark.parametrize("status,object_id,overlap,level", [
+    ("confirmed", "OBJ-USER", False, "确定"),
+    ("recognized", "OBJ-USER", False, "确定"),
+    ("unknown", "", False, "不确定"),
+    ("confirmed", "OBJ-USER", True, "不确定"),
+])
+def test_main_input_uses_typed_binding_when_entry_annotation_is_absent(tmp_path, status, object_id, overlap, level):
+    from jshi.core.envelope import InputEnvelope, InputPart, SceneUtterance, SpeakerEvidence
+    from jshi.models.prompt import build_user
+    from tests.test_write_zone_split import runtime, ReplyModel
+
+    class Capture(ReplyModel):
+        def generate(self, request):
+            self.request = request
+            return super().generate(request)
+
+    model = Capture()
+    process, _ = runtime(tmp_path, model, None)
+    person = SpeakerEvidence("typed", object_id, "user", status, "user_selected")
+    utterance = SceneUtterance("请继续", person, 0, 0, overlap=overlap, input_id="u1")
+    envelope = InputEnvelope("s", "text", (InputPart("text", "请继续"),), person, current_utterances=(utterance,))
+    process.experience("stone", "请继续", object_ref="user", envelope=envelope)
+    basis = "文字输入由用户选择人物" if object_id else "文字输入的人物绑定未确认"
+    assert f"来源：文字；人物：{level}；依据：{basis}" in build_user(model.request)
 
 
 def test_update_arriving_during_entry_rejudges_with_new_evidence(process):

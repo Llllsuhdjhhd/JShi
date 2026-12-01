@@ -92,6 +92,24 @@ def test_correction_preserves_scene_and_exact_event_reference(tmp_path):
     assert 'long-original-id' not in json.dumps(packed)
 
 
+def test_voice_link_and_undo_leave_independent_speaker_evidence_intact(tmp_path):
+    store = JEVSceneStore(tmp_path / 'scene.json')
+    judged = {'text': '是我刚才说的', 'p': 'P1', 'basis': 'jev_attribution',
+              'judgment': {'person': 'P1', 'certainty': 'confirmed', 'why': '当句动作与问答一致'}}
+    store.append('original', judged)
+    store.commit(store.snapshot(), '对方正在向匠石解释经过。')
+    for basis in ('verified_voice', 'verified_voice_undo'):
+        store.correct({'basis': basis, 'text': '更新声纹关联',
+                       'corrected_events': [{'ref': 'original', 'text': judged['text']}]})
+    reopened = JEVSceneStore(store.path)
+    assert reopened.state['scene'] == '对方正在向匠石解释经过。'
+    revisions = [event for rev in reopened.state['revisions'] for event in rev['events']]
+    assert next(event['payload'] for event in revisions if event['id'] == 'original') == judged
+    rows, _ = recent_material(reopened.snapshot(), '')
+    assert [row['basis'] for row in rows] == ['verified_voice', 'verified_voice_undo']
+    assert all(row['corrected_events'][0]['ref'] == 'E1' for row in rows)
+
+
 def test_stale_description_is_removed_without_mutating_source_or_refreshing_unknown_time():
     for described in [1, 0, None]:
         original = {'now': 200_000, 'environment': {'captured': 199, 'described_at': described,

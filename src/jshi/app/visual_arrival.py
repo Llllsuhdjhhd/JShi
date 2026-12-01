@@ -1,31 +1,106 @@
 """Deliver a completed observation to the session that owns its capture."""
 import asyncio
+from dataclasses import dataclass, replace
 from time import monotonic, time
 
 from jshi.core.envelope_sources import visual_envelope
+from jshi.core.inputpack import pack_input, packet
 from jshi.vision.contact import contact_context, visual_cue
+from jshi.vision.scene import asks_current_place, spatial_observation
+
+
+@dataclass
+class SpaceReview:
+    scope: tuple = ()
+    started: float = 0.
+    first: float = 0.
+    last: float = 0.
+    covered: bool = False
+
+    def due(self, scope, observation, *, dwell, horizon):
+        stamp = observation['captured']
+        if not scope or stamp <= self.last:
+            return False
+        key = (scope['field_stream'], scope['start_seq'])
+        field = observation.get('field') or {}
+        continuous = field.get('scene_relation') == 'same' and bool(field.get('previous_frame'))
+        if key != self.scope:
+            self.scope, self.started, self.first, self.covered = key, stamp, 0., False
+        if not continuous or stamp - self.last > horizon:
+            self.first = 0.
+        self.last = stamp
+        if self.covered or not spatial_observation(observation):
+            return False
+        if not self.first:
+            self.first = stamp
+        known = (observation.get('environment_experience') or {}).get('status') in ('reported','consistent')
+        return continuous and not known and stamp - self.first >= dwell
+
+
+async def prepare_scene_review(envelope, vision, subject_id, environment_scene, interaction_store):
+    """Give an autonomous turn the scene available when the host takes the turn."""
+    envelope = await asyncio.to_thread(pack_input, envelope, vision, subject_id)
+    packed = await asyncio.to_thread(packet, envelope, vision, subject_id)
+    envelope = environment_scene.freeze(envelope, packed.get('visual_field'))
+    interaction, _ = interaction_store.view(time() * 1000)
+    return replace(envelope, interaction_scene=interaction)
 
 
 class VisualArrival:
-    def __init__(self, process, subject_id, visual, captures, *, conversation, busy, text_wakes):
+    def __init__(self, process, subject_id, visual, captures, *, conversation, busy, text_wakes, offer_scene_observation=None):
         self.process = process
         self.subject_id = subject_id
+        self.visual = visual
         self.store = visual.store
         self.captures = captures
         self.conversation = conversation
         self.busy = busy
         self.text_wakes = text_wakes
         self.pending = None
+        self.offer_scene_observation = offer_scene_observation
+        self.observed_field = None
+        self.space_review = SpaceReview()
+        self.space_dwell = getattr(getattr(visual,'config',None),'main_scene_seconds',30)
+        self.review_interval = getattr(getattr(visual,'config',None),'recent_scene_seconds',90)
+
+    def _new_review_sample(self, snapshot):
+        from jshi.vision.jev_field import current_sample_material, has_current_observation, jev_field
+        sample = self.store.delayed_review_sample(self.subject_id,snapshot)
+        if sample:
+            field, _ = jev_field(self.visual,self.subject_id,sample['frame'])
+            if has_current_observation(current_sample_material(field)):
+                return sample
+
+    def _record_space(self, snapshot, session, session_id, text):
+        from jshi.vision.scene import current_place_id
+        scene = self.store.live_spatial_scope(self.subject_id, snapshot['frame'], session.capture_id)
+        if scene and self.captures.active is session and session.accepting:
+            field = snapshot.get('field') or {}
+            experience = snapshot.get('environment_experience') or {}
+            self.process.situation.observe_space(self.subject_id, session_id, scene=scene,
+                frame=snapshot['frame'], snapshot=snapshot['id'], at=snapshot['captured'], text=text,
+                compared_frame=field.get('previous_frame', '') if field.get('scene_relation')=='same' else '',
+                label=experience.get('place', '') if experience.get('status') in ('reported','consistent') else '',
+                place_id=current_place_id(snapshot),
+                label_refs=[ref.get('observation_source') for ref in experience.get('references', ())])
 
     async def deliver(self, environment, decision):
         if environment.get('reason') in {'local_detection', 'sample'}:
             return  # These updates reuse a description that was already delivered.
-        self.pending = environment
+        self.pending = environment, bool(decision and decision.get('observation_only'))
+        # Persist independent views before a busy conversational turn coalesces notifications.
+        owner = self.captures.active
+        text = spatial_observation(environment)
+        if text and owner and owner.accepting:
+            session_id = getattr(self.conversation(), 'session_id', None)
+            if isinstance(session_id, str):
+                await asyncio.to_thread(self._record_space, environment, owner, session_id, text)
         while self.busy() or (self.captures.active and self.conversation() is None):
             await asyncio.sleep(.1)
-        environment, self.pending = self.pending, None
-        if environment is None:
+        pending, self.pending = self.pending, None
+        if pending is None:
             return
+        environment, observation_only = pending
         session = self.captures.active
         if environment.get('reason') != 'recall_image':
             if session is None or not session.accepting:
@@ -37,10 +112,45 @@ class VisualArrival:
 
         envelope = visual_envelope(environment, received_at_ms=time() * 1000)
         observation, = envelope.current_utterances
-        cue = visual_cue(environment)
+        live_observation = environment.get('reason') not in {'recall_image', 'observation_result'}
+        cue = visual_cue(environment) if live_observation else ''
         scope = None
         conversation = self.conversation()
-        if not cue and conversation:
+        independent = (live_observation and environment.get('field') and environment.get('description')
+                       and environment.get('model') not in (None, '', 'local')
+                       and environment.get('description_frame',environment['frame']) == environment['frame'])
+        space_wakes = getattr(conversation, 'wakeups', None)
+        if independent and (self.offer_scene_observation or space_wakes is not None):
+            scope = await asyncio.to_thread(self.store._brief_scope,self.subject_id,environment['frame'])
+            if session is not self.captures.active or not session.accepting:
+                return
+            if scope and self.offer_scene_observation:
+                coordinate = (scope['field_stream'],scope['start_seq'])
+                stamp, content = environment['captured'],environment['description'].strip()
+                field = environment['field']
+                compared = field.get('scene_relation') == 'same' and bool(field.get('previous_frame'))
+                last = self.observed_field
+                if not last or (stamp>last[1] and (coordinate!=last[0] or compared and not last[3]
+                        or stamp-last[1]>=self.review_interval and (content!=last[2] or compared))):
+                    self.offer_scene_observation(environment,conversation,observation.input_id)
+                    self.observed_field = coordinate, stamp, content, compared or bool(last and last[0]==coordinate and last[3])
+        space_cue = ''
+        if independent and space_wakes is not None and self.space_review.due(
+                scope, environment, dwell=self.space_dwell, horizon=self.review_interval):
+            feedback = getattr(conversation, 'interaction_feedback', None)
+            asked_here = [q for q in feedback.snapshot()['questions']
+                          if q['at_ms'] >= self.space_review.started * 1000] if feedback else []
+            if any(asks_current_place(q['text']) for q in asked_here):
+                self.space_review.covered = True
+            elif not cue and not space_wakes.pending_contact() and environment['captured'] <= time():
+                space_cue = ('几次独立观察已接成同一处空间。本次想弄清自己身在什么地方。'
+                             '把已认出的特征和地点经验对起来。若地点称呼或用途仍影响理解，'
+                             '眼前的人也方便回答，顺着正在进行的交往问清。时机不合适可以安静。')
+                if asked_here:
+                    space_cue += '这段交往中你已有问题完整播出。结合随后确实收到的回应，决定现在是否该等对方。'
+        if observation_only and not space_cue:
+            return
+        if live_observation and not cue and conversation:
             pending = conversation.pending_visual_question
             if pending and monotonic() < pending['expires'] and environment['captured'] > pending['captured']:
                 scope = await asyncio.to_thread(self.store._brief_scope, self.subject_id, environment['frame'])
@@ -48,18 +158,39 @@ class VisualArrival:
                     cue = '结合新观察再看看上次的疑问'
                 conversation = self.conversation()
 
+        cue = cue or space_cue
         if cue and session and session is self.captures.active and session.accepting:
             if scope is None:
                 scope = await asyncio.to_thread(self.store._brief_scope, self.subject_id, environment['frame'])
             if session is not self.captures.active or not session.accepting:
                 return
             ttl = 12 - max(0., time() - environment['captured'])
+            spatial_turn = space_cue and cue == space_cue
+            context = space_cue if spatial_turn else contact_context(cue)
             if ttl > 0:
                 wakes = conversation.wakeups if conversation else self.text_wakes
-                wakes.offer('visual_contact', envelope.input_id, contact_context(cue),
-                            snapshot=environment['id'], ttl=ttl,
+                wakes.offer('visual_contact', envelope.input_id, context,
+                            fingerprint=environment['frame'], snapshot=environment['id'], ttl=ttl,
                             scene_scope=(scope['field_stream'], scope['start_seq']) if scope else ())
-        if cue and conversation is not None:
+                if spatial_turn:
+                    self.space_review.covered = True
+            elif independent and conversation and scope:
+                current = await asyncio.to_thread(self._new_review_sample, environment['id'])
+                if current and self.captures.active is session and session.accepting and self.conversation() is conversation:
+                    ttl = 12 - (time() - current['captured'])
+                    if ttl > 0:
+                        context = space_cue if spatial_turn else '新采样已到，结合当前能核对的材料审视现场。'
+                        conversation.wakeups.offer('visual_contact', envelope.input_id, context,
+                            fingerprint=environment['frame'], snapshot=environment['id'], ttl=ttl,
+                            scene_scope=(scope['field_stream'], scope['start_seq']), review_anchor=current['frame'])
+                        if spatial_turn:
+                            self.space_review.covered = True
+        # A completed structured observation may contribute only background
+        # (e.g. an unchanged interaction already reviewed). Sending that frame
+        # down the generic perception path would wake the subject a second time.
+        field = environment.get('field') or {}
+        review_evidence = field.get('initiative') is not None and (field.get('contact') or field.get('next_check'))
+        if live_observation and (cue or review_evidence):
             self.process.note_entry_background(self.subject_id, observation)
         elif conversation is not None:
             conversation.enqueue_turn(envelope)

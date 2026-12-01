@@ -91,8 +91,18 @@ async function main() {
     track.muted=true;track.onmute();box.screen.orientation.angle=90;track.muted=false;frame();
     assert.equal(canceled,1);
     assert.equal(capture.sending,false,'changed orientation needs new mask confirmation');
-    ui('sendFrame').onclick();capture.request(false);frame();
+    assert.equal(ui('confirmFrame').hidden,false);
+    ui('confirmFrame').onclick();frame();assert.equal(capture.sending,true);
+    assert.equal(ui('confirmFrame').hidden,true);
+    capture.request(false);frame();
     assert.equal(capture.sending,false,'a canceled request cannot restart on the next frame');
+    capture.request(true);ui('confirmFrame').onclick();frame();
+    ui('switchLens').onclick();
+    await new Promise(resolve=>setTimeout(resolve,0));
+    frame();assert.equal(capture.sending,false);
+    assert.equal(ui('confirmFrame').hidden,false,'new lens offers confirmation directly on the preview');
+    ui('confirmFrame').onclick();frame();assert.equal(capture.sending,true);
+    capture.request(false);
     capture.blocked=true;capture.request(true);frame();assert.equal(capture.sending,false);
   } finally {capture.close();}
   console.log('Phone: masked pixels, cancelled uploads, desktop camera control and local privacy override passed');

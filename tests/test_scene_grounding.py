@@ -27,9 +27,9 @@ def test_event_budget_keeps_nearest_human_exchange_and_scoped_correction():
     assert [r['at'] for r in data['events']] == sorted(r['at'] for r in data['events'])
     user = entry_text(data)
     assert user.count(events[-1]['text']) == 1
-    assert user.index('现场认识更新') < user.index('当前现场·JEV2')
+    assert user.index('现场认识更新') < user.index('【交往片场】')
     prepared = preparation_text(data, {'process_refs': ['I1'], 'pending_refs': [], 'items': [],
-                                     'interaction': 'uncertain'}, main_only=True)
+                                     'interaction': 'uncertain'})
     assert prepared.count(events[-1]['text']) == 1
     assert prepared.index('本次处理原话') < prepared.index('入口结论')
 
@@ -106,12 +106,15 @@ def test_main_reads_shared_correction_even_after_writer_consumed_pending(tmp_pat
     assert 'prior-correction' not in text
 
 
-def test_shared_rule_present_once_in_split_combined_and_main():
+def test_each_mode_keeps_its_scene_grounding_rules():
     from jshi.voice.jev_prompts import ENTRY_INSTRUCTION
     from jshi.voice.jev_serial import combined_instruction, split_instruction
     from jshi.core.scene_updates import SCENE_UPDATE_NOTE
-    for text in [ENTRY_INSTRUCTION, split_instruction(), combined_instruction(), SCENE_UPDATE_NOTE]:
+    for text in [ENTRY_INSTRUCTION, combined_instruction(), SCENE_UPDATE_NOTE]:
         assert text.count(SCENE_GROUNDING_RULE) == 1
+    split = split_instruction()
+    assert '用紧邻的外部原话、对方随后做了什么、匠石实际播出了什么' in split
+    assert '确认自己误入他人交往填 withdraw' in split
 
 
 def test_recent_original_exchange_reaches_main_with_seconds_and_delivery_status():
@@ -216,7 +219,7 @@ def test_real_jev_material_deduplicates_source_mirrors_without_merging_repetitio
     gate.decide_batch('stone', [{'n': 1, 'who': 'unknown', 'text': '你还在吗？', 'at': now}],
                       context, {'now': now, 'conversation': conversation})
     user = model.request.input_text
-    raw = re.search(r'【尚未编排的新事件】\n(.*?)(?=\n\n【|$)', user, re.S)[1]
+    raw = re.search(r'【交往片场尚未整理的事件】\n(.*?)(?=\n\n【|$)', user, re.S)[1]
     events = json.loads(raw)
     assert len(events) == expected
     assert 'original-input-' not in user and 'different-input-' not in user and 'input_id' not in user

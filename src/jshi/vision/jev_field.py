@@ -5,9 +5,68 @@ from .contact_sheet import frame_context, sample_time
 from .store import image_current
 
 
-def _entry(row, label, cutoff):
+BRIEF_HEADINGS = {'scene': '本帧所见', 'change': '相较旧场的新观察', 'same': '相同采样图核对'}
+
+
+def current_sample_material(field):
+    """For a delayed review, present observations of the new sample only."""
+    current = {k:field[k] for k in ('最新采样时间','最新采样距今秒数') if k in field}
+    if (field.get('背景依据') or {}).get('范围') == '包含本次最新采样':
+        for key in (*BRIEF_HEADINGS.values(),'快看结果','背景依据'):
+            if key in field:
+                current[key] = field[key]
+    for key in ('场内代表图','尚未入场的新图'):
+        rows = [r for r in field.get(key,()) if r.get('距本次最新采样秒数') == 0]
+        if rows:
+            current[key] = rows
+    return current
+
+
+def has_current_observation(field):
+    """Whether the frozen field offers something observed at the latest sample."""
+    if not field:
+        return False
+    cue = field.get('待判断的视觉线索') or {}
+    if cue.get('引用') == 'V0' and (cue.get('观察') or cue.get('线索')):
+        return True
+    if any(field.get(heading) for heading in BRIEF_HEADINGS.values()):
+        return True
+    if field.get('快看结果') and (field.get('背景依据') or {}).get('范围') == '包含本次最新采样':
+        return True
+    for group in ('尚未入场的新图', '场内代表图'):
+        for row in field.get(group, ()):
+            if row.get('距本次最新采样秒数') != 0:
+                continue
+            description = row.get('本帧背景')
+            if (row.get('人物') or '检出' in (row.get('本地检测线索') or '')
+                    or description and description not in ('已有独立描述，本次未提供摘录', '尚无本帧独立描述')):
+                return True
+    return False
+
+
+def has_current_face_history(snapshot):
+    field = snapshot.get('visual_field')
+    if field:
+        return any(person.get('过往面孔记录')
+                   for group in ('场内代表图','尚未入场的新图') for frame in field.get(group, ())
+                   if frame.get('距本次最新采样秒数') == 0 for person in frame.get('人物', ()))
+    observation = snapshot.get('environment')
+    if not isinstance(observation, dict) or not observation.get('frame'):
+        return False
+    from .evidence import frame_faces, previous_face_observation
+    faces = frame_faces(observation.get('analysis', ()), observation['frame'], observation.get('captured'))
+    return any(previous_face_observation(face) for face in faces)
+
+
+def _entry(row, label, cutoff, include_familiarity):
     item = {'图':label, **frame_context(row, description_limit=160),
             '距本次最新采样秒数':round(cutoff-row['captured'], 1)}
+    if include_familiarity:
+        for material, person in zip(item.get('人物', ()), row.get('people', ())):
+            if person.get('prior_face_observation'):
+                material['过往面孔记录'] = person['prior_face_observation']
+    if include_familiarity and row.get('familiarity'):
+        item['空间熟悉感'] = row['familiarity']
     if row.get('status'):
         item['处理状态'] = {'observing':'正在独立看图', 'queued':'等待独立看图'}.get(row['status'], '已采样')
     if row.get('observer_motion'):
@@ -17,7 +76,7 @@ def _entry(row, label, cutoff):
     return item
 
 
-def jev_field(vision, subject, anchor, *, label=None):
+def jev_field(vision, subject, anchor, *, label=None, include_familiarity=True):
     """Return text and an empty attachment list, including for legacy image preferences."""
     if not anchor:
         return {}, []
@@ -33,13 +92,22 @@ def jev_field(vision, subject, anchor, *, label=None):
     material = {'最新采样时间':sample_time(cutoff), '最新采样距今秒数':round(time()-cutoff,1), '场整理进度':progress}
     brief = store.jev_background(subject, anchor)
     if brief:
-        material['场的描述'] = brief['text'][:vision.config.brief_text_chars]
-        material['背景依据'] = {'来源':'快速视觉归纳', '起始采样时间':sample_time(brief['since']),
+        current = brief['frame'] == anchor
+        heading = BRIEF_HEADINGS.get(brief['kind'], '快看结果') if current else '较早采样的快看结果'
+        material[heading] = brief['text'][:vision.config.brief_text_chars]
+        if brief['kind'] in ('change', 'same'):
+            if field['description']:
+                material['已整理的环境'] = field['description'][:vision.config.field_text_chars]
+            if prior := brief.get('prior'):
+                material['此前的视觉观察'] = {'采样时间':sample_time(prior['captured']), '描述':prior['text']}
+        material['背景依据'] = {'来源':'相同采样图核对' if brief['kind'] == 'same' else '快速视觉归纳', '起始采样时间':sample_time(brief['since']),
                              '截止采样时间':sample_time(brief['captured']), '实际采用采样数':len(brief['frames']),
                              '距本次最新采样秒数':round(cutoff-brief['captured'],1),
-                             '范围':'包含本次最新采样' if brief['frame'] == anchor else '截至较早采样'}
+                             '范围':'包含本次最新采样' if current else '截至较早采样'}
+        if brief['timing']:
+            material['背景依据']['该次看图的时间依据'] = brief['timing']
     elif field['description']:
-        material['场的描述'] = field['description'][:vision.config.field_text_chars]
+        material['已整理的环境'] = field['description'][:vision.config.field_text_chars]
         material['背景依据'] = {'来源':'已整理场的文字，快速视觉归纳尚不可用',
                              '截止采样时间':sample_time(boundary['captured']) if boundary else '未知'}
     else:
@@ -53,7 +121,7 @@ def jev_field(vision, subject, anchor, *, label=None):
         # current sample has its own description, keep that description separately.
         if (not brief or boundary['frame'] == anchor or row.get('people') or boundary['captured'] > brief['captured'] or
                 boundary['captured'] == brief['captured'] and boundary['frame'] not in brief['frames']):
-            material['场内代表图'] = [_entry({**row, **boundary}, name, cutoff)]
+            material['场内代表图'] = [_entry({**row, **boundary}, name, cutoff, include_familiarity)]
 
     updates = []
     for i,row in enumerate(pending,1):
@@ -61,7 +129,7 @@ def jev_field(vision, subject, anchor, *, label=None):
         # original membership can settle coverage when their clocks coincide.
         if brief and row['frame'] != anchor and row['frame'] in brief['frames']:
             continue
-        updates.append(_entry(row,f'新图{i}',cutoff))
+        updates.append(_entry(row,f'新图{i}',cutoff, include_familiarity))
     if updates:
         material['尚未入场的新图'] = updates
     progress['本次列出待入场数'] = len(updates)

@@ -73,6 +73,38 @@ def test_reused_socket_takes_the_next_routes_timeout(pool):
     assert observed == [45, 7] and FakeConnection.opened[0].timeout == 7
 
 
+@pytest.mark.parametrize('method,phase', [('connect','connect'), ('request','request_send'),
+                                          ('getresponse','response_headers')])
+def test_open_timeout_locates_the_socket_wait_without_resending(pool, monkeypatch, method, phase):
+    from jshi.models.routing import ProviderTimeout
+    records = []
+    monkeypatch.setattr(call_log, 'record', records.append)
+    if method != 'connect':
+        call()
+    attempts = []
+    def timeout(*args, **kwargs):
+        attempts.append(1)
+        raise TimeoutError('fixture timeout')
+    monkeypatch.setattr(FakeConnection, method, timeout)
+    model = ProviderModel({'protocol':'chat','label':'测试','api_key':'test','endpoint':'https://api.deepseek.com'},
+                          'test-model', timeout=7)
+    with pytest.raises(ProviderTimeout):
+        model.chat([{'role':'user','content':'文字'}])
+    assert attempts == [1] and len(records) == 1
+    assert records[0]['error_phase'] == phase and records[0]['failed_stage_ms'] >= 0
+    assert records[0]['reused'] == (method != 'connect')
+
+
+def test_chinese_payload_is_compact_utf8_and_preserves_arbitrary_text():
+    model = ProviderModel({'protocol':'chat','label':'测试','api_key':'test','endpoint':'https://api.deepseek.com'},
+                          'test-model')
+    messages = [{'role':'user','content':'最近的环境观察。' * 100 + '\\n' + '🔍' + chr(0xd800)}]
+    sent = model._payload(messages).data
+    parsed = json.loads(sent)
+    assert parsed['messages'] == messages
+    assert len(sent) < len(json.dumps(parsed).encode()) * .6
+
+
 def test_prewarm_opens_once_and_next_call_reuses_it(pool):
     assert http_pool.prewarm('https://api.deepseek.com/chat/completions')['status'] == 'connected'
     assert http_pool.prewarm('https://api.deepseek.com/chat/completions')['status'] == 'fresh_idle'

@@ -1,0 +1,700 @@
+"""Versioned situation history alongside subject.sqlite3. Times are Unix seconds."""
+
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from itertools import islice
+import json
+import math
+from pathlib import Path
+import sqlite3
+from time import time
+from typing import Mapping
+from uuid import uuid4
+
+from . import review, spatial as space
+
+
+SPATIAL_SCOPE = '所处空间'
+
+
+@dataclass(frozen=True)
+class SituationProposal:
+    subject_id: str
+    process_id: str
+    base_revision: int
+    session_id: str
+    source: str
+    source_id: str
+    occurred_at: float
+    changes: tuple
+    live_fields: frozenset
+    evidence: tuple
+    person_ids: tuple
+    place_id: str
+    start_new: bool
+    end: bool
+    field_sources: str
+    event_refs: tuple
+    ensure_only: bool = False
+
+
+def _ids(values):
+    if isinstance(values, str):
+        values = (values,)
+    return tuple(dict.fromkeys(v.strip() for v in values or () if isinstance(v, str) and v.strip()))
+
+
+def _timestamp(value):
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        raise ValueError("expected a positive Unix timestamp in seconds")
+    return float(value)
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+
+
+def _group(field, session_id):
+    current = bool(session_id and field['session_id'] == session_id)
+    if field['live']:
+        return '本次现场线索' if current else '此前会话的现场线索（当前待核）'
+    return '过程认识' if current else '此前留下的认识'
+
+
+def _compact(fields, session_id):
+    result = {}
+    for name, field in islice(fields.items(), 12):
+        result.setdefault(_group(field, session_id), {})[name] = review.excerpt(field['value'])
+    return result
+
+
+def _project(item, details, shared=()):
+    names = [name for name in details if name in item['changes']]
+    places = list(_ids(d.get('place_id','') for d in details.values()))
+    people = list(_ids(p for d in details.values() for p in d.get('person_ids',())))
+    item.update(field_details=details, applied_fields=names, changes={k:item['changes'][k] for k in names},
+                previous={k:item['previous'][k] for k in names}, rejected_fields=[],
+                evidence=list(_ids((*shared,*(ref for d in details.values() for ref in d['evidence'])))),
+                person_ids=people, place_ids=places, place_id=places[0] if len(places)==1 else '',
+                occurred_at=max((d['occurred_at'] for d in details.values()),default=item['occurred_at']))
+    return item
+
+
+def _event(row, person_id=None, place_id=None):
+    changes = json.loads(row['changes'])
+    item = {
+        **{key: row[key] for key in ('process_id','session_id','revision','base_revision','source','source_id',
+                                     'occurred_at','recorded_at','status','place_id','previous_process_id')},
+        **{key: json.loads(row[key]) for key in ('previous','evidence','person_ids','rejected_fields')},
+        'changes': changes, 'applied_fields': list(changes),
+        'field_details': json.loads(row['field_details']), 'place_ids':[row['place_id']] if row['place_id'] else [],
+    }
+    if row['granular']:
+        details = item['field_details']
+        item['place_ids'] = list(_ids(d.get('place_id','') for d in details.values()))
+        if person_id is not None or place_id is not None:
+            selected = {k:d for k,d in details.items() if (person_id is None or person_id in d.get('person_ids',()))
+                        and (place_id is None or d.get('place_id') == place_id)}
+            return _project(item,selected)
+    return item
+
+
+_VISIBLE = "e.status in ('applied','partial','started','ended','reviewed')"
+
+
+class SituationStore:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Add independent tables. Existing subject and memory schemas own their own migrations.
+        with closing(self._connect()) as c:
+            c.executescript("""
+                begin immediate;
+                create table if not exists situation_heads (
+                    subject_id text primary key, process_id text not null, revision integer not null, last_occurred real not null
+                );
+                create table if not exists situation_processes (
+                    subject_id text not null, process_id text not null, opened_revision integer not null,
+                    started_at real not null, implicit integer not null, not_before real not null,
+                    closed_revision integer, ended_at real, primary key(subject_id,process_id)
+                );
+                create table if not exists situation_fields (
+                    subject_id text not null, process_id text not null, name text not null, value text,
+                    live integer not null, revision integer not null, session_id text not null,
+                    source text not null, source_id text not null, occurred_at real not null, evidence text not null,
+                    primary key(subject_id,process_id,name)
+                );
+                create table if not exists situation_events (
+                    event_id integer primary key, subject_id text not null, process_id text not null,
+                    revision integer not null, base_revision integer not null, session_id text not null,
+                    source text not null, source_id text not null, occurred_at real not null, recorded_at real not null,
+                    status text not null, changes text not null, previous text not null, rejected_fields text not null,
+                    evidence text not null, person_ids text not null, place_id text not null, previous_process_id text not null,
+                    unique(subject_id,source,source_id)
+                );
+                create index if not exists situation_revision on situation_events(subject_id,revision);
+                create index if not exists situation_process_revision on situation_events(subject_id,process_id,revision);
+                create table if not exists witnessed_place_experiences(
+                    subject text not null, place text not null, event_id integer not null,
+                    primary key(subject,place));
+                create index if not exists situation_place_revision on situation_events(subject_id,place_id,revision);
+                create table if not exists situation_refs (
+                    subject_id text not null, kind text not null, reference text not null, event_id integer not null,
+                    primary key(subject_id,kind,reference,event_id)
+                );
+                commit;
+            """)
+            review.initialize(c)
+
+    def _connect(self):
+        c = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        c.row_factory = sqlite3.Row
+        return c
+
+    @contextmanager
+    def _transaction(self, *, write=False):
+        with closing(self._connect()) as c:
+            c.execute('begin immediate' if write else 'begin')
+            try:
+                yield c
+                c.commit()
+            except BaseException:
+                c.rollback()
+                raise
+
+    @staticmethod
+    def _head(c, subject_id):
+        row = c.execute('select * from situation_heads where subject_id=?', (subject_id,)).fetchone()
+        return row or {'process_id':'', 'revision':0, 'last_occurred':0.0}
+
+    def current(self, subject_id, session_id=''):
+        """Read the shared write baseline and its compact model context in one transaction."""
+        with self._transaction() as c:
+            head = self._head(c, subject_id)
+            rows = c.execute("""select name,value,live,revision,session_id,source,source_id,occurred_at,evidence,support
+                from situation_fields where subject_id=? and process_id=? and value is not null
+                order by (name=?) desc,revision desc,name""", (subject_id,head['process_id'],SPATIAL_SCOPE))
+            fields = {row['name']: {**dict(row), 'live':bool(row['live']), 'evidence':json.loads(row['evidence']),
+                                    'support':json.loads(row['support'])}
+                      for row in rows}
+            extras = review.material(c,subject_id,head['process_id'],session_id,islice(fields,12))
+            return {'scope_refs':{}, 'review_refs':{}, 'review_context':{}, **extras, 'process_id':head['process_id'], 'revision':head['revision'], 'session_id':session_id,
+                    'fields':fields, 'context':_compact(fields, session_id)}
+
+    def context(self, subject_id, session_id=''):
+        return self.current(subject_id, session_id)['context']
+
+    def observe_space(self, subject_id, session_id, *, scene, frame, snapshot, at, text,
+                      compared_frame='', label='', place_id='', label_refs=()):
+        """Record an independently observed view even when no turn is taken."""
+        if not (session_id and scene and frame and snapshot and text):
+            return
+        evidence = (snapshot, frame)
+        meta = {'scene': list(scene), 'compared_frame': compared_frame if compared_frame != frame else '',
+                'label': label if place_id else '',
+                'label_refs': _ids(label_refs)}
+        proposal = self.propose(subject_id, session_id=session_id, source=space.VISUAL_SOURCE,
+            source_id=snapshot, occurred_at=at, changes={SPATIAL_SCOPE:text}, evidence=evidence,
+            field_sources={SPATIAL_SCOPE:meta}, place_id=place_id, live_fields=(SPATIAL_SCOPE,))
+        return self.apply(proposal)
+
+    def name_observed_space(self, subject_id, frozen, *, scene, label, place_id, quote, input_id,
+                            snapshot, frame, at):
+        """Attach a grounded spoken name to the observed scene in the answering turn's process."""
+        if not (frozen.get('process_id') and frozen.get('session_id') and scene and label and place_id
+                and quote and input_id and snapshot and frame):
+            return
+        proposal = self.propose(subject_id, session_id=frozen['session_id'], process_id=frozen['process_id'],
+            base_revision=frozen['revision'], source=space.NAMING_SOURCE, source_id=input_id, occurred_at=at,
+            changes={SPATIAL_SCOPE:label}, field_sources={SPATIAL_SCOPE:{'scene':list(scene),'reason':quote}},
+            evidence=(input_id,snapshot,frame), place_id=place_id, live_fields=(SPATIAL_SCOPE,))
+        return self.apply(proposal)
+
+    def display(self, subject_id, session_id, *, questions=None):
+        """Show spatial orientation first, followed by the other fields in latest-change order."""
+        with self._transaction() as c:
+            head = self._head(c, subject_id)
+            rows = c.execute("""select name,value,live,session_id from situation_fields
+                where subject_id=? and process_id=? and value is not null
+                order by (name=?) desc,revision desc,name""", (subject_id, head['process_id'],SPATIAL_SCOPE))
+            return {'revision': head['revision'],
+                    'questions': questions.open_items(c, subject_id, head['process_id']) if questions else [],
+                    'fields': [
+                {'name': r['name'], 'value': r['value'], 'group': _group(r, session_id)} for r in rows]}
+
+    def propose(self, subject_id, *, session_id, source, source_id, occurred_at, changes,
+                process_id=None, base_revision=None, person_ids=(), place_id='', evidence=(), live_fields=(),
+                start_new=False, end=False, field_sources=None, event_refs=()):
+        """Freeze a patch. Inference callers pass the exact process and revision they read before inference."""
+        if not all(isinstance(v,str) and v.strip() for v in (subject_id,source,source_id)):
+            raise ValueError('subject_id, source and source_id are required')
+        if not isinstance(session_id,str) or not isinstance(place_id,str) or not isinstance(changes,Mapping):
+            raise ValueError('invalid session, place or field mapping')
+        if start_new and end:
+            raise ValueError('one change cannot both start and end a process')
+        if (process_id is None) != (base_revision is None):
+            raise ValueError('provide the process and revision from the same snapshot')
+        if process_id is None:
+            with self._transaction() as c:
+                head = self._head(c, subject_id)
+                process_id, base_revision = head['process_id'], head['revision']
+        if not isinstance(process_id,str) or type(base_revision) is not int or base_revision < 0:
+            raise ValueError('invalid process or revision')
+        values = []
+        for name, value in changes.items():
+            if not isinstance(name,str) or not name.strip() or value is not None and not isinstance(value,str):
+                raise ValueError('changes must map named fields to text or None')
+            values.append((name.strip(), value.strip() if value and value.strip() else None))
+        details = {}
+        for name, inputs in (field_sources or {}).items():
+            if name not in changes or not isinstance(inputs, Mapping):
+                raise ValueError('field evidence must belong to a submitted change')
+            detail = dict(inputs)
+            if 'occurred_at' in detail:
+                detail['occurred_at'] = _timestamp(detail['occurred_at'])
+            if 'evidence' in detail:
+                detail['evidence'] = _ids(detail['evidence'])
+            if 'person_ids' in detail:
+                detail['person_ids'] = _ids(detail['person_ids'])
+            if 'place_id' in detail and not isinstance(detail['place_id'],str):
+                raise ValueError('invalid field place')
+            if detail.get('decision') and detail['decision'] not in ('accept','keep','unknown'):
+                raise ValueError('invalid recheck decision')
+            if detail.get('recheck') and (not isinstance(detail['recheck'],dict) or not isinstance(detail.get('reason'),str) or not detail['reason'].strip()):
+                raise ValueError('recheck requires a frozen reference and an explicit reason')
+            if detail.get('scope_ref') and not isinstance(detail['scope_ref'],str):
+                raise ValueError('scope reference must identify a field')
+            if bool(detail.get('recheck')) != bool(detail.get('decision')):
+                raise ValueError('a recheck needs its reference and decision')
+            details[name.strip()] = detail
+        return SituationProposal(subject_id, process_id, base_revision, session_id, source, source_id,
+            _timestamp(occurred_at), tuple(values), frozenset(_ids(live_fields)), _ids(evidence), _ids(person_ids),
+            place_id, bool(start_new), bool(end), _json(details), _ids(event_refs))
+
+    @staticmethod
+    def _receipt(row, *, duplicate=False):
+        details = json.loads(row['field_details'])
+        names = [d.get('submitted', name) for name,d in details.items() if not d.get('historical_only')] if details else list(json.loads(row['changes']))
+        results = {d.get('submitted', name):{'field':name,'value':d['value'],'decision':d.get('decision',''),
+                                            **({'historical_only':True} if d.get('historical_only') else {})}
+                   for name,d in details.items()}
+        return {'process_id':row['process_id'], 'revision':row['revision'], 'status':row['status'],
+                'applied_fields':names, 'rejected_fields':json.loads(row['rejected_fields']),
+                'field_results':results, 'duplicate':duplicate}
+
+    @staticmethod
+    def _log(c, p, process_id, revision, status, changes, previous, rejected, previous_process='', *, details=None):
+        details = details or {}
+        explicit = json.loads(p.field_sources)
+        whole = p.event_refs if explicit else _ids((*p.event_refs,*p.evidence))
+        evidence = _ids((*whole, *(e for d in details.values() for e in d['evidence']))) if details else p.evidence
+        people = _ids(person for d in details.values() for person in d['person_ids']) if details else p.person_ids
+        places = _ids(d['place_id'] for d in details.values()) if details else _ids(p.place_id)
+        place = places[0] if len(places)==1 else ''
+        event = c.execute("""insert into situation_events
+            (subject_id,process_id,revision,base_revision,session_id,source,source_id,occurred_at,recorded_at,
+             status,changes,previous,rejected_fields,evidence,person_ids,place_id,previous_process_id,field_details,event_refs,granular)
+            values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) returning *""",
+            (p.subject_id,process_id,revision,p.base_revision,p.session_id,p.source,p.source_id,p.occurred_at,time(),
+             status,_json(changes),_json(previous),_json(rejected),_json(evidence),_json(people),place,
+             previous_process,_json(details),_json(whole),int(bool(details)))).fetchone()
+        refs = [('source', ref) for ref in dict.fromkeys((p.source_id, *evidence))]
+        refs.extend(('person', person) for person in people)
+        c.executemany('insert into situation_refs values(?,?,?,?)',
+            ((p.subject_id,kind,ref,event['event_id']) for kind,ref in refs))
+        for name,detail in details.items():
+            members = [('person',v) for v in detail['person_ids']]
+            if detail['place_id']:
+                members.append(('place',detail['place_id']))
+            c.executemany('insert into situation_field_members values(?,?,?,?,?)',
+                ((p.subject_id,kind,member,event['event_id'],name) for kind,member in members))
+        spatial = details.get(SPATIAL_SCOPE, {})
+        support = spatial.get('support', {}).get('space', {})
+        if p.source in (space.VISUAL_SOURCE,space.NAMING_SOURCE) and spatial.get('place_id') and support.get('views'):
+            c.execute('insert or replace into witnessed_place_experiences values(?,?,?)',
+                      (p.subject_id,spatial['place_id'],event['event_id']))
+        return SituationStore._receipt(event)
+
+    @staticmethod
+    def _assertion(p, submitted, value, meta):
+        return {'submitted':submitted, 'value':value, 'live':submitted in p.live_fields,
+                'session_id':p.session_id, 'source':p.source, 'source_id':p.source_id,
+                'place_id':meta.get('place_id',p.place_id),
+                'person_ids':list(meta.get('person_ids',p.person_ids if len(p.person_ids)<=1 or not meta else ())),
+                'occurred_at':meta.get('occurred_at',p.occurred_at),
+                'evidence':list(meta.get('evidence',p.evidence)), 'reason':meta.get('reason',''),
+                'scope_ref':meta.get('scope_ref',''), 'supersedes':bool(meta.get('supersedes')),
+                'decision':meta.get('decision',''), 'review_id':(meta.get('recheck') or {}).get('id')}
+
+    def _apply_fields(self, c, p, target, revision, *, blocked=False, floor=0):
+        changed, previous, rejected, details = {}, {}, [], {}
+        inputs = json.loads(p.field_sources)
+        for submitted, value in p.changes:
+            meta = inputs.get(submitted,{})
+            assertion = self._assertion(p,submitted,value,meta)
+            prior_alias = review.lookup(c,p.subject_id,target,submitted)
+            token = meta.get('recheck') or {}
+            bound = meta.get('scope_ref') or token.get('field','')
+            spatial = submitted == SPATIAL_SCOPE
+            if spatial:
+                prior_alias = ''
+                if bound != SPATIAL_SCOPE and value and not token and not assertion['supersedes']:
+                    # An ordinary spatial observation may start its own field even if
+                    # the model also supplied an unrelated interaction reference.
+                    bound = assertion['scope_ref'] = ''
+            name = bound or prior_alias or submitted
+            old = c.execute('select * from situation_fields where subject_id=? and process_id=? and name=?',
+                            (p.subject_id,target,name)).fetchone()
+            original = review.state(old)
+            observed = assertion['occurred_at']
+            visual_write = spatial and p.source == space.VISUAL_SOURCE and bool(meta.get('scene'))
+            prior_space = space.prior_views(original, p.session_id) if spatial else {}
+            naming = spatial and p.source == space.NAMING_SOURCE
+            if naming and (not prior_space or prior_space.get('scene') != meta.get('scene')
+                           or (prior_space.get('label_at', 0) > observed and prior_space.get('place_id') != p.place_id)):
+                rejected.append(submitted)
+                continue
+            same_view = bool(prior_space and old['source'] == space.VISUAL_SOURCE and not token
+                and not assertion['supersedes'] and prior_space.get('understanding_revision', 0) <= p.base_revision
+                and set(assertion['evidence']).intersection(prior_space['views'][-1]['refs']))
+            independent = set(assertion['evidence'] or (p.source_id,)) - set(original.get('evidence') or (original.get('source_id'),))
+            invalid_alias = ((name == SPATIAL_SCOPE) != spatial) or (bound and ((prior_alias and prior_alias != bound) or
+                not c.execute('select 1 from situation_scopes where subject=? and process=? and field=? and introduced<=?',
+                              (p.subject_id,target,bound,p.base_revision)).fetchone()))
+            conflict = review.pending_decision(c,p,target,name,meta,old) if token and not blocked else None
+            decision = meta.get('decision','')
+            outdated = old and (old['revision'] > p.base_revision or old['occurred_at'] > observed)
+            if old and (visual_write or same_view) and old['occurred_at'] <= observed:
+                outdated = False
+            if naming and (old['source'] == space.VISUAL_SOURCE or p.source_id in original['evidence']):
+                # A later view of the same scene or this answer's own cognitive write can arrive first.
+                outdated = False
+            repeated = old and old['value'] == value and (value is None or
+                old['live'] == assertion['live'] and (not old['live'] or old['session_id'] == p.session_id))
+            same_material = old and not independent and not repeated
+            if same_view or naming and p.source_id in original['evidence']:
+                same_material = False
+            invalid_supersession = assertion['supersedes'] and not (bound and independent and old)
+            wrong_time = not floor <= observed <= p.occurred_at
+            if not (blocked or wrong_time or invalid_alias or decision):
+                if not review.claim_material(c,p.subject_id,target,name,p.source,p.source_id,assertion['evidence']):
+                    # Do not revive a settled assertion, or enqueue a second dispute,
+                    # just because the host assigned the retry a new activity ID.
+                    if old and old['value'] != value:
+                        review.challenge(c,p,target,name,old,assertion,time(),reviewable=False)
+                    continue
+            if blocked or wrong_time or invalid_alias or name in details or (decision and not conflict) or (
+                    not decision and (outdated or same_material or invalid_supersession)):
+                rejected.append(submitted)
+                review.challenge(c,p,target,name,old,assertion,time(),
+                    reviewable=bool(not decision and not blocked and not wrong_time and old and not invalid_alias and not repeated))
+                continue
+            if repeated and not decision and (not bound or prior_alias == name):
+                continue
+            support = {'reason':assertion['reason'], 'observations':[{k:assertion[k] for k in ('source','source_id','occurred_at','evidence','session_id')}]}
+            if conflict:
+                disputed = json.loads(conflict['proposal'])
+                then = json.loads(conflict['original'])
+                if decision == 'accept':
+                    value = disputed['value']
+                    assertion.update(session_id=disputed['session_id'],live=disputed['live'],
+                                     person_ids=disputed.get('person_ids',[]),place_id=disputed.get('place_id',''))
+                elif decision == 'keep':
+                    value = then.get('value')
+                    assertion.update(session_id=then.get('session_id',p.session_id),live=then.get('live',False),
+                                     person_ids=then.get('person_ids',[]),place_id=then.get('place_id',''))
+                    support['upheld_revisions'] = sorted({then['revision'],*then.get('support',{}).get('upheld_revisions',())})
+                else:
+                    value = '尚待核实'
+                    assertion['person_ids'] = sorted(set(then.get('person_ids',())) & set(disputed.get('person_ids',())))
+                    assertion['place_id'] = then.get('place_id','') if then.get('place_id') == disputed.get('place_id') else ''
+                if decision in ('accept','unknown') and then.get('value') != value:
+                    review.invalidate(c,p.subject_id,then,name,revision)
+                    if original.get('value') == then.get('value'):
+                        review.invalidate(c,p.subject_id,original,name,revision)
+                support['observations'] = [
+                    *[{k:s.get(k) for k in ('source','source_id','occurred_at','evidence','session_id')} for s in (original,disputed) if s],
+                    *support['observations']]
+                assertion.update(decision=decision,conflict_id=conflict['id'],value=value,
+                    evidence=list(_ids((*original.get('evidence',()),*disputed['evidence'],*assertion['evidence']))))
+                assertion['support'] = support
+                historical_only = (original.get('value') != then.get('value')
+                                   and original.get('occurred_at',0) > max(then.get('occurred_at',0),disputed['occurred_at']))
+                review.resolve(c,conflict['id'],decision,{**assertion,'revision':revision,'historical_only':historical_only})
+                if historical_only:
+                    # The later current observation concerns a different moment.
+                    # Resolve the earlier dispute without reasserting it as present.
+                    details[name] = {**assertion,'historical_only':True}
+                    continue
+            elif assertion['supersedes'] and original.get('value') != value:
+                review.invalidate(c,p.subject_id,original,name,revision)
+            if visual_write:
+                state = space.observe(prior_space, original, meta, assertion)
+            elif naming:
+                state = space.named(prior_space, value, p.place_id, assertion['evidence'], observed)
+            elif prior_space and value and not decision and not assertion['supersedes'] and (
+                    not assertion['place_id'] or not prior_space.get('place_id')
+                    or assertion['place_id'] == prior_space['place_id']):
+                state = {**prior_space, 'understanding':value, 'understanding_refs':assertion['evidence'],
+                         'understanding_revision':revision,
+                         'place_id':assertion['place_id'] or prior_space.get('place_id','')}
+            else:
+                state = None
+            if state:
+                value = assertion['value'] = space.compose(state)
+                assertion['evidence'] = space.citations(state)
+                assertion['place_id'] = state.get('place_id', '') or assertion['place_id']
+                if visual_write and state == prior_space:
+                    continue
+                support['space'] = state
+            support.update(person_ids=assertion['person_ids'],place_id=assertion['place_id'])
+            assertion['support'] = support
+            review.register(c,p.subject_id,target,name,revision)
+            review.alias(c,p.subject_id,target,submitted,name,revision)
+            changed[name], previous[name], details[name] = value,original.get('value'),assertion
+            c.execute("""insert into situation_fields(subject_id,process_id,name,value,live,revision,session_id,source,source_id,occurred_at,evidence,support)
+                values(?,?,?,?,?,?,?,?,?,?,?,?) on conflict(subject_id,process_id,name) do update set
+                value=excluded.value,live=excluded.live,revision=excluded.revision,session_id=excluded.session_id,
+                source=excluded.source,source_id=excluded.source_id,occurred_at=excluded.occurred_at,evidence=excluded.evidence,support=excluded.support""",
+                (p.subject_id,target,name,value,int(assertion['live']),revision,assertion['session_id'],p.source,p.source_id,
+                 max(old['occurred_at'], observed) if naming else observed,_json(assertion['evidence']),_json(support)))
+        return changed,previous,rejected,details
+
+    def apply(self, proposal):
+        p = proposal
+        with self._transaction(write=True) as c:
+            seen = c.execute("""select * from situation_events where subject_id=? and source=? and source_id=?""",
+                            (p.subject_id,p.source,p.source_id)).fetchone()
+            if seen:
+                return self._receipt(seen, duplicate=True)
+            head = self._head(c, p.subject_id)
+            active, version = head['process_id'], head['revision']
+            process = c.execute('select * from situation_processes where subject_id=? and process_id=?',
+                                (p.subject_id,active)).fetchone()
+            # Two first writers may have independently read the same empty process.
+            concurrent_first = (not p.process_id and process and process['implicit']
+                                and p.base_revision + 1 == process['opened_revision'])
+            invalid = (p.base_revision > version or (p.process_id != active and not concurrent_first)
+                       or (process and p.occurred_at < process['not_before'])
+                       or ((p.start_new or p.end or not active)
+                           and (p.base_revision != version or p.occurred_at < head['last_occurred'])))
+            if invalid:
+                self._apply_fields(c,p,p.process_id,version,blocked=True)
+                return self._log(c,p,p.process_id,version,'stale',{}, {},list(dict(p.changes)))
+            if p.ensure_only and active:
+                return self._log(c,p,active,version,'unchanged',{}, {},[])
+            has_value = any(value is not None for _, value in p.changes)
+            if not active and (p.end or not (p.start_new or has_value or p.ensure_only)):
+                return self._log(c,p,'',version,'unchanged',{}, {},[])
+            opening = p.start_new or not active
+            target = uuid4().hex if opening else active
+            floor = (p.occurred_at if p.start_new else process['not_before'] if process else head['last_occurred'])
+            changed,previous,rejected,details = self._apply_fields(c,p,target,version+1,floor=floor)
+            if not (opening or p.end or details):
+                return self._log(c,p,target,version,'stale' if rejected else 'unchanged',{}, {},rejected)
+            revision = version + 1
+            if active and (p.start_new or p.end):
+                c.execute('update situation_processes set closed_revision=?,ended_at=? where subject_id=? and process_id=?',
+                          (revision,p.occurred_at,p.subject_id,active))
+            if opening:
+                c.execute('insert into situation_processes values(?,?,?,?,?,?,null,null)',
+                          (p.subject_id,target,revision,p.occurred_at,int(not p.start_new),floor))
+            c.execute("""insert into situation_heads values(?,?,?,?) on conflict(subject_id) do update set
+                process_id=excluded.process_id,revision=excluded.revision,last_occurred=excluded.last_occurred""",
+                (p.subject_id,'' if p.end else target,revision,max(p.occurred_at,head['last_occurred'])))
+            status = ('ended' if p.end else 'started' if p.start_new else 'partial' if rejected
+                      else 'reviewed' if details and not changed else 'applied')
+            return self._log(c,p,target,revision,status,changed,previous,rejected,active if p.start_new else '',
+                             details=details)
+
+    def ensure_process(self, subject_id, **kwargs):
+        """Open or join precisely the implicit process observed by this input, e.g. for a first question."""
+        from dataclasses import replace
+        proposal = self.propose(subject_id,changes={},**kwargs)
+        return self.apply(replace(proposal,ensure_only=True,source='ensure:'+proposal.source))
+
+    def conflicts(self, subject_id, *, process_id, limit=50):
+        with self._transaction() as c:
+            rows = c.execute("""select * from situation_conflicts where subject=? and process=?
+                order by id desc limit ?""",(subject_id,process_id,max(0,limit)))
+            return [{**dict(r),'original':json.loads(r['original']),'proposal':json.loads(r['proposal']),
+                     'resolution':json.loads(r['resolution']) if r['resolution'] else None} for r in rows]
+
+    def invalidated_fields(self, subject_id, revisions):
+        with self._transaction() as c:
+            result = {}
+            for rev, name in c.execute("""select revision,field from situation_invalidations where subject=?
+                    and revision in (select value from json_each(?))""",(subject_id,_json(list(revisions)))):
+                result.setdefault(rev,set()).add(name)
+            return result
+
+    def witnessed_place(self, subject, place):
+        """A witnessed spatial experience is available immediately, including before idle reflection."""
+        with self._transaction() as c:
+            row = c.execute("""select e.* from witnessed_place_experiences w join situation_events e
+                on w.event_id=e.event_id where w.subject=? and w.place=? and not exists(
+                select 1 from situation_invalidations i where i.subject=e.subject_id
+                and i.revision=e.revision and i.field=?)""", (subject,place,SPATIAL_SCOPE)).fetchone()
+        if row:
+            field = json.loads(row['field_details'])[SPATIAL_SCOPE]
+            # Store model interpretations separately. Only the observed layout, source and
+            # explicitly grounded name belong to this immediate experience.
+            witnessed = field['support']['space']
+            content = '；'.join(dict.fromkeys(v['text'].rstrip('。；') for v in witnessed['views']))
+            if witnessed.get('label'):
+                content = witnessed['label'] + '。' + content
+            return {'scope':'place','scope_key':place,'content':content,'revision':row['revision'],
+                    'person_ids':[], 'place_ids':[place], 'kind':'observation',
+                    'source_refs':[{'revision':row['revision'],'process_id':row['process_id'],
+                                    'source_id':row['source_id'],'fields':[SPATIAL_SCOPE],
+                                    'evidence':field['evidence']}]}
+
+    def start_process(self, subject_id, **kwargs):
+        return self.apply(self.propose(subject_id, start_new=True, changes=kwargs.pop('changes', {}), **kwargs))
+
+    def end_process(self, subject_id, **kwargs):
+        return self.apply(self.propose(subject_id, end=True, changes=kwargs.pop('changes', {}), **kwargs))
+
+    @staticmethod
+    def _scope(subject_id, process_id=None, person_id=None, place_id=None, *, applied_only=False):
+        clauses = ['e.subject_id=?', _VISIBLE]
+        args = [subject_id]
+        if process_id is not None:
+            clauses.append('e.process_id=?')
+            args.append(process_id)
+        scopes = [(k,v) for k,v in (('person',person_id),('place',place_id)) if v is not None]
+        if scopes:
+            legacy, old_args = [], []
+            if person_id is not None:
+                legacy.append("""exists(select 1 from situation_refs r where r.subject_id=e.subject_id
+                    and r.kind='person' and r.reference=? and r.event_id=e.event_id)""")
+                old_args.append(person_id)
+            if place_id is not None:
+                legacy.append('e.place_id=?')
+                old_args.append(place_id)
+            actual = """exists(select 1 from situation_field_members f where f.subject=e.subject_id
+                and f.kind=? and f.reference=? and f.event_id=e.event_id"""
+            if applied_only:
+                actual += ' and f.field in (select key from json_each(e.changes))'
+            new_args = list(scopes[0])
+            if len(scopes)>1:
+                actual += """ and exists(select 1 from situation_field_members g where g.subject=e.subject_id
+                    and g.kind=? and g.reference=? and g.event_id=f.event_id and g.field=f.field)"""
+                new_args.extend(scopes[1])
+            clauses.append('((e.granular=0 and ' + ' and '.join(legacy) + ') or (e.granular=1 and ' + actual + ')))')
+            args.extend((*old_args,*new_args))
+        return clauses, args
+
+    def history(self, subject_id, *, process_id=None, person_id=None, place_id=None, limit=50, before_revision=None):
+        """Newest changes first. Pass the last revision as the exclusive cursor."""
+        clauses, args = self._scope(subject_id,process_id,person_id,place_id)
+        if before_revision is not None:
+            clauses.append('e.revision<?')
+            args.append(before_revision)
+        with self._transaction() as c:
+            rows = c.execute('select e.* from situation_events e where ' + ' and '.join(clauses)
+                             + ' order by e.revision desc limit ?', (*args,max(0,limit)))
+            return [_event(row,person_id,place_id) for row in rows]
+
+    def sample(self, subject_id, *, process_id=None, person_id=None, place_id=None, through_revision=None, limit=12,
+               include_latest_spatial=False):
+        """Sample field changes across the whole history, oldest first. A limit of one returns the latest."""
+        clauses, args = self._scope(subject_id,process_id,person_id,place_id,applied_only=True)
+        clauses.append("e.changes!='{}'")
+        if through_revision is not None:
+            clauses.append('e.revision<=?')
+            args.append(through_revision)
+        scope = ' from situation_events e where ' + ' and '.join(clauses)
+        with self._transaction() as c:
+            total = c.execute('select count(*)' + scope, args).fetchone()[0]
+            count = min(max(0,limit),total)
+            if not count:
+                return {'rows':[], 'total':total}
+            positions = ([total] if count == 1 else
+                         [1 + i*(total-1)//(count-1) for i in range(count)])
+            rows = c.execute('with ranked as (select e.event_id,row_number() over(order by revision) as n'
+                + scope + ') select e.* from ranked join situation_events e using(event_id) '
+                'where n in (select value from json_each(?)) order by n', (*args,_json(positions)))
+            sampled = [_event(row,person_id,place_id) for row in rows]
+            if include_latest_spatial and 2 < count < total:
+                # A passage through a place can have many more social updates than spatial ones.
+                # Resolve the latest spatial change inside this scope, including withdrawals.
+                spatial = " and exists(select 1 from json_each(e.changes) j where j.key=?)"
+                spatial_args = [*args, SPATIAL_SCOPE]
+                for kind, member in (('person',person_id),('place',place_id)):
+                    if member is not None:
+                        spatial += """ and (e.granular=0 or exists(select 1 from situation_field_members m
+                            where m.event_id=e.event_id and m.kind=? and m.reference=? and m.field=?))"""
+                        spatial_args.extend((kind,member,SPATIAL_SCOPE))
+                row = c.execute('select e.*'+scope+spatial+' order by e.revision desc limit 1', spatial_args).fetchone()
+                if row and row['revision'] not in {r['revision'] for r in sampled}:
+                    target = _event(row,person_id,place_id)
+                    withdrawn = c.execute('''select 1 from situation_invalidations
+                        where subject=? and revision=? and field=? limit 1''',
+                        (subject_id,target['revision'],SPATIAL_SCOPE)).fetchone()
+                    if target['changes'].get(SPATIAL_SCOPE) and not withdrawn:
+                        closest = min(range(1,count-1), key=lambda i:abs(sampled[i]['revision']-target['revision']))
+                        sampled[closest] = target
+                        sampled.sort(key=lambda item:item['revision'])
+            return {'rows':sampled, 'total':total}
+
+    def next_process(self, subject_id, *, after_revision):
+        with self._transaction() as c:
+            row = c.execute("select e.* from situation_events e where e.subject_id=? and e.revision>? and "
+                            + _VISIBLE + " and e.changes!='{}' order by e.revision limit 1",
+                            (subject_id,after_revision)).fetchone()
+            return _event(row) if row else None
+
+    def for_sources(self, subject_id, source_ids, *, at=None, known_by=None, limit=8, person_id=None, place_id=None):
+        """Exact source/evidence links. at bounds occurrence, known_by independently bounds actual recording."""
+        ids = _ids(source_ids)
+        if not ids:
+            return []
+        at = _timestamp(at) if at is not None else None
+        known_by = _timestamp(known_by) if known_by is not None else None
+        with self._transaction() as c:
+            # Determine the relevant occurrence time before applying LIMIT. One
+            # late field in a large batch must not reorder an earlier unrelated field.
+            rows = c.execute("""with linked as (
+                select e.*,exists(select 1 from json_each(e.field_details) d, json_each(d.value,'$.evidence') t
+                    where t.value in (select value from json_each(:ids))) as specific
+                from situation_events e where subject_id=:subject and changes!='{}' and """ + _VISIBLE + """
+                and (:known is null or recorded_at<=:known) and event_id in (
+                    select event_id from situation_refs where subject_id=:subject and kind='source'
+                    and reference in (select value from json_each(:ids)))),
+                matched as (select *,case when field_details='{}' then occurred_at else
+                    (select max(json_extract(d.value,'$.occurred_at')) from json_each(field_details) d
+                    where coalesce(json_extract(d.value,'$.historical_only'),0)=0 and
+                    (:at is null or json_extract(d.value,'$.occurred_at')<=:at)
+                    and (granular=0 or :person is null or :person in (select value from json_each(d.value,'$.person_ids')))
+                    and (granular=0 or :place is null or json_extract(d.value,'$.place_id')=:place)
+                    and ((not specific and (source_id in (select value from json_each(:ids)) or
+                        exists(select 1 from json_each(event_refs) a where a.value in (select value from json_each(:ids)))))
+                        or exists(select 1 from json_each(d.value,'$.evidence') a where a.value in (select value from json_each(:ids)))))
+                    end as relevant_at from linked
+                    where granular=1 or ((:person is null or :person in (select value from json_each(person_ids)))
+                                          and (:place is null or place_id=:place)))
+                select * from matched where relevant_at is not null and (:at is null or relevant_at<=:at)
+                order by relevant_at desc,revision desc limit :limit""",
+                dict(subject=subject_id,ids=_json(ids),at=at,known=known_by,limit=max(0,limit),person=person_id,place=place_id))
+            result = []
+            for row in rows:
+                item = _event(row)
+                if item['field_details']:
+                    shared = set(json.loads(row['event_refs']))
+                    whole_event = not row['specific'] and (item['source_id'] in ids or bool(shared.intersection(ids)))
+                    details = {k:d for k,d in item['field_details'].items()
+                               if not d.get('historical_only') and (whole_event or set(d['evidence']).intersection(ids))
+                               and (at is None or d['occurred_at'] <= at)
+                               and (not row['granular'] or person_id is None or person_id in d.get('person_ids',()))
+                               and (not row['granular'] or place_id is None or place_id == d.get('place_id'))}
+                    if row['granular']:
+                        _project(item,details,sorted(shared))
+                    else:  # Historical rows knew only the participants of the whole event.
+                        people,places,place = item['person_ids'],item['place_ids'],item['place_id']
+                        _project(item,details,sorted(shared))
+                        item.update(person_ids=people,place_ids=places,place_id=place)
+                item['matched_sources'] = [ref for ref in ids if ref == item['source_id'] or ref in item['evidence']]
+                item['known_at_cutoff'] = None if at is None else item['recorded_at'] <= at
+                result.append(item)
+            return result

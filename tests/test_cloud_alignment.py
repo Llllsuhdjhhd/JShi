@@ -163,3 +163,13 @@ def test_single_voice_short_edges_use_real_audio_before_identification(start,end
         np.testing.assert_array_equal(seen[0].samples,np.frombuffer(pcm,dtype='<i2').astype('float32')/32768)
     else:
         assert not result.voiceprint_id and result.identity_uncertain
+
+
+def test_single_source_gaps_allow_scene_comparison_only_without_overlap():
+    from jshi.voice.cloud_alignment import attribution_scope
+    original = replace(row(), words=())
+    partial, = align_words(original, [segment(400, 1600, 'a')])
+    assert attribution_scope(partial) == 'scene_only'
+    assert attribution_scope(replace(partial, overlap=True)) == 'unaligned_cloud_span'
+    mixed, = align_words(original, [segment(0, 500, 'a'), segment(700, 1700, 'b')])
+    assert attribution_scope(mixed) == 'unaligned_cloud_span'

@@ -12,6 +12,8 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
+import pytest
+
 from jshi.identity import IdentityProfile, IdentityRepository
 from jshi.models import (
     ModelPort,
@@ -82,9 +84,11 @@ def runtime(tmp_path, cognition: ModelPort, write_zone: ModelPort | None):
     return process, repository
 
 
-def test_write_zone_split_uses_two_calls_and_saves_zone(tmp_path):
+@pytest.mark.parametrize("selected_pack", ["wood", "smith"])
+def test_write_zone_split_uses_two_calls_and_saves_zone(tmp_path, selected_pack):
     write = WriteModel()
     process, _repository = runtime(tmp_path, ReplyModel(), write)
+    process.style_packs.set("stone", selected_pack)
 
     result = process.experience("stone", "你好", object_ref="user")
 
@@ -92,7 +96,10 @@ def test_write_zone_split_uses_two_calls_and_saves_zone(tmp_path):
     assert result.response_plan.verbal_text() == "你好，我接着说。"
     assert write.calls == 1
     assert write.reply_in_context  # 木头整份重写能拿到本轮回复
+    assert write.last_request.persona_schema is None
+    assert "【本轮原话】" in write.last_request.persona_user_text
     applied = process.activity_ledger.current_context_view("stone")
+    assert applied.style_pack_id == "wood"
     assert "现场：你好" in applied.context_text
 
 
@@ -120,6 +127,36 @@ def test_write_zone_success_after_one_failure(tmp_path):
     assert write.calls == 2
     applied = process.activity_ledger.current_context_view("stone")
     assert "现场：恢复" in applied.context_text
+
+
+@pytest.mark.parametrize("invalid", [
+    {"rewieved_context": "字段拼错的片场正文"},
+    {"rewritten_context": ["正文被拆成列表"]},
+    {"rewritten_context": "  "},
+])
+def test_wood_retries_when_json_lacks_a_usable_rewrite(tmp_path, invalid):
+    from jshi.skill import SkillModelPort, WriteZoneSkill
+
+    class Writer(WriteModel):
+        def generate(self, request):
+            self.calls += 1
+            assert request.output_schema["required"] == ["rewritten_context"]
+            payload = invalid if self.calls == 1 else {"rewritten_context": "重试写入的正文"}
+            return ModelResponse(model=self.name, text=json.dumps(payload, ensure_ascii=False))
+
+    writer = Writer()
+    port = SkillModelPort(WriteZoneSkill(writer), apply_to=("write_zone",))
+    process, _ = runtime(tmp_path, ReplyModel(), port)
+    result = process.experience("stone", "你好", object_ref="user")
+
+    with (tmp_path / "write_timings.jsonl").open(encoding="utf-8") as handle:
+        timings = [json.loads(line) for line in handle]
+    assert [(r["phase"], r["status"]) for r in timings if r["status"] != "started"] == [
+        ("model", "error"), ("model", "succeeded"), ("write", "succeeded"),
+    ]
+    assert writer.calls == 2
+    assert result.response_plan.verbal_text() == "你好，我接着说。"
+    assert "重试写入的正文" in process.activity_ledger.current_context_view("stone").context_text
 
 
 def test_write_timing_records_retry_and_failure_separately(tmp_path):
@@ -227,6 +264,35 @@ def test_smith_writer_merges_two_turns_without_repeating_events(tmp_path):
     assert saved.count('第一轮独有内容') == saved.count('第二轮独有内容') == 1
 
 
+@pytest.mark.parametrize("invalid", [
+    '{"edit":[{"op":"tier",{"id":"A1"}]}',   # 损坏的 JSON。
+    '{"edits":[]}', '{"edit":{}}', '{"edit":[null]}', '{"edit":[{}]}',
+    '{"edit":[{"op":"drop","id":"B2"}]}',
+    '{"edit":[{"op":"tier","id":"A1","tier":2,"unknown":1}]}',
+])
+def test_smith_retries_invalid_output_but_accepts_explicit_empty_edits(tmp_path, invalid):
+    from jshi.skill import SkillModelPort, WriteZoneSkill
+    from jshi.style import SMITH
+
+    class Writer(WriteModel):
+        def generate(self, request):
+            self.calls += 1
+            raw = invalid if self.calls == 1 else '{"edit":[]}'
+            return ModelResponse(model=self.name, text=raw)
+
+    writer = Writer()
+    process, _ = runtime(tmp_path, ReplyModel(), SkillModelPort(
+        WriteZoneSkill(writer), apply_to=("write_zone",),
+    ))
+    process.style_packs.set("stone", SMITH)
+    process.zone_store.boot("stone", scene=["访客来到门口。"])
+    process.experience("stone", "你好", object_ref="user")
+
+    assert writer.calls == 2
+    assert process.last_write_response.raw_text == '{"edit":[]}'
+    assert "你好，我接着说。" in "\n".join(process.zone_store.get("stone"))
+
+
 def test_next_cognition_sees_played_question_before_and_after_scene_commit(tmp_path):
     from jshi.models.prompt import build_user
     from jshi.style import SMITH
@@ -254,3 +320,61 @@ def test_next_cognition_sees_played_question_before_and_after_scene_commit(tmp_p
     assert scene.count(played) == 1 and '小林' in scene
     assert '【尚未整理的输入输出' not in scene
     assert played not in turn and '接着说' in turn
+
+
+@pytest.mark.parametrize("repair", [True, False])
+def test_smith_validates_result_before_committing_pending_events(tmp_path, repair):
+    from jshi.style import SMITH
+    from jshi.models.prompt import build_user
+
+    class Writer(WriteModel):
+        prompts = None
+
+        def generate(self, request):
+            if self.prompts is None:
+                self.prompts = []
+            self.prompts.append(build_user(request))
+            edits = ({"op":"del", "id":"B2"},) if repair and len(self.prompts) == 2 else ()
+            return ModelResponse(model=self.name, zone_edit=edits)
+
+    writer = Writer()
+    process, _ = runtime(tmp_path, ReplyModel(), writer)
+    process.style_packs.set("stone", SMITH)
+    # An oversized zone persisted by an older version.
+    original = "先" * 5001
+    process.zone_store.boot("stone", value="我", scene=[original])
+    process.experience("stone", "天气怎样", object_ref="user")
+    assert len(writer.prompts) == 2
+    assert "当前 5002 字" in writer.prompts[0] and "[5001字]" in writer.prompts[0]
+    assert "【片场字数复核】" in writer.prompts[1]
+    assert "上限5000字，还需减少" in writer.prompts[1]
+    if repair:
+        assert process.zone_store.body_chars("stone") <= 5000
+        assert "天气怎样" in "".join(process.zone_store.get("stone"))
+        assert not process.pending_scene.snapshot("stone")
+    else:
+        assert process.zone_store.get("stone") == (original,)
+        assert process.pending_scene.snapshot("stone")
+
+
+def test_zone_budget_includes_fixed_intro_and_preserves_state_on_failed_boot():
+    from jshi.style.zone import ZoneBudgetExceeded, ZoneStore
+
+    store = ZoneStore()
+    with pytest.raises(ZoneBudgetExceeded):
+        store.boot("stone", value="我", scene=["甲"*5000], max_chars=5000)
+    assert store.empty("stone")
+    store.boot("stone", value="我", scene=["甲"*4999], max_chars=5000)
+    assert store.body_chars("stone") == 5000
+
+
+def test_grouped_deletions_validate_all_original_ids_before_saving():
+    from jshi.style.zone import InvalidZoneEdit, ZoneStore
+    store = ZoneStore()
+    store.boot('s', value='自述', scene=['甲','乙','丙','丁'])
+    for invalid in ('B1-B3','B2,B4-B6','B4-B3','B2-A4','B2,xx'):
+        with pytest.raises(InvalidZoneEdit):
+            store.apply_edit('s',[{'op':'del','id':invalid}])
+        assert store.get('s') == ('甲','乙','丙','丁')
+    store.apply_edit('s',[{'op':'del','id':'B2,B4-B5'}])
+    assert store.get('s') == ('乙',)

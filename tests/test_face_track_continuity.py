@@ -19,8 +19,8 @@ def observed_faces(tmp_path, monkeypatch):
     measured = []
     faces = LocalFaces(tmp_path, replace(VisionConfig(), face_enabled=True), extractor=lambda _: observations)
 
-    def measure(_decoded, face, _subject, _when, _frame):
-        measured.append(face['box'])
+    def measure(_decoded, face, _subject, _when, _frame, capture):
+        measured.append((face['box'], capture))
         number = observations.index(face) + 1
         return {'face':f'F{number}', 'object_id':f'person-{number}', 'certainty':'tentative'}
 
@@ -28,8 +28,10 @@ def observed_faces(tmp_path, monkeypatch):
     modules = EvidenceModules({'face':faces})
 
     def observe(at, people, view=('browser','first'), subject='stone'):
+        previous = len(measured)
         evidence, = modules.analyze(b'', str(at), at, subject=subject, detections=people, track_view=view)
         assert evidence['status'] == 'completed'
+        assert all(capture == (view[1] if view else '') for _,capture in measured[previous:])
         return evidence['result']['faces']
 
     return observe, measured, observations

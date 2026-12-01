@@ -1,3 +1,4 @@
+import json
 from time import time
 from types import SimpleNamespace
 
@@ -63,7 +64,8 @@ def test_text_gate_uses_latest_observation_and_local_evidence_without_reading_ph
     monkeypatch.setattr(store, 'image', lambda *_: pytest.fail('纯文字 JEV 不应读取图片'))
     material, parts = jev_field(SimpleNamespace(store=store,config=cfg),'s',pending[-1])
     assert parts == [] and '拼图说明' not in material
-    assert len(material['场的描述']) <= 18 and material['场整理进度']['场内代表图数'] == 5
+    assert len(material['已整理的环境']) <= 18 and material['场整理进度']['场内代表图数'] == 5
+    assert '本帧所见' not in material and '场的描述' not in material
     latest, = material['场内代表图']
     assert latest['本帧背景'] == stored['description'] and latest['图'] == '场图5'
     assert latest['来源'] == '手机后置镜头' and private_source not in str(material)
@@ -122,24 +124,59 @@ def test_all_gate_modes_get_text_even_with_legacy_image_opt_in(tmp_path,monkeypa
         assert not any(value in request.input_text for value in (seen,pending,later,'base64','随附'))
 
 
+@pytest.mark.parametrize('spoken,people,context,expected', [
+    ('你好，F1。我是匠石。', [{'face_ref': 'F1'}], {}, '你好。我是匠石。'),
+    ("Hello, F1. I'm JShi.", [{'face_ref': 'F1'}], {}, "Hello. I'm JShi."),
+    ('F1，您好！', [{'face_ref': 'F1', 'label': 'F1', 'basis': '同一面孔参考，姓名未知，位于画面中部'}], {}, '您好！'),
+    ('F1, hi!', [{'face_ref': 'F1'}], {}, 'hi!'),
+    ('你好，F1键在哪？', [{'face_ref': 'F1'}], {}, '你好，F1键在哪？'),
+    ('Hi, F1.com is up.', [{'face_ref': 'F1'}], {}, 'Hi, F1.com is up.'),
+    ('我也看 F1 赛车。', [{'face_ref': 'F1'}], {}, '我也看 F1 赛车。'),
+    ('他说“你好，F1。”', [{'face_ref': 'F1'}], {}, '他说“你好，F1。”'),
+    ('你好，F1。', [{'face_ref': 'F1'}], {'同场邻近发言': {'原话': '你也喜欢F1吗？'}}, '你好，F1。'),
+    ('Hi, F1!', [{'face_ref': 'F1', 'label': 'F1', 'basis': '本帧人脸与已关联参考照匹配'}], {}, 'Hi, F1!'),
+    ('Hi, F1!', [{'face_ref': 'F1'}, {'face_ref': 'F2', 'label': 'F1'}], {}, 'Hi, F1!'),
+    ('Hi, F1!', [{'face_ref': 'F1'}], {'在场人物证据': [{'人物': 'F1'}]}, 'Hi, F1!'),
+    ('Hi, F1!', [{'face_ref': 'F1', 'label': 'F1'}], {}, 'Hi, F1!'),
+    ('Hi, F1!', [{'face_ref': 'F10'}], {}, 'Hi, F1!'),
+    ('你好，F1。', [], {}, '你好，F1。'),
+])
+def test_proactive_spoken_greeting_uses_only_anonymous_face_refs(spoken, people, context, expected):
+    class Judge:
+        def generate(self, request):
+            return ModelResponse(text=json.dumps({'encounter': '现场观察', 'route': 'speak', 'expression': spoken}),
+                                 model='test')
+
+    material = {'视觉场与新图': {'场内代表图': [{'人物': people}]}, **context}
+    plan = VoiceJEV(Judge(), fallback_models=[]).visual_response('s', material)
+    assert plan.items[0].text == expected
+
+
 def test_proactive_jev_ignores_legacy_parts_before_recording_or_calling_model():
     from jshi.models.prompt import build_user
     requests = []
     class Judge:
         def generate(self,request):
             assert not request.input_parts
-            return ModelResponse(text='{"route":"quiet","expression":""}', model='test')
+            return ModelResponse(text='{"encounter":"旁人在看窗边的桌子","route":"quiet","expression":""}', model='test')
     material = {'视觉场与新图':{'场的描述':'窗边有一张桌子',
                       '尚未入场的新图':[{'图片':'随附','附件':'新图拼图1','格号':2,'处理状态':'正在独立看图'}],
                       '拼图说明':{'各页':[{'附件':'新图拼图1','格数':2}]}}, '可用屏幕动作':[]}
     plan = VoiceJEV(Judge(),fallback_models=[]).visual_response('s',material,input_parts=[
         {'kind':'image','label':'新图拼图1','image_url':'data:image/jpeg;base64,AA=='}],on_request=requests.append)
-    assert plan.mode=='wait' and len(requests)==1
+    assert plan.mode=='wait' and plan.reason=='旁人在看窗边的桌子' and not plan.verbal_text() and len(requests)==1
     text=build_user(requests[0])
     assert '窗边' in text and '正在独立看图' in text and '随附' not in text and '新图拼图1' not in text
 
 
-def test_cached_background_is_bounded_and_earlier_observations_keep_their_own_clock(tmp_path):
+@pytest.mark.parametrize('kind,text,current_key', [
+    ('scene', '当时窗边有一个人。', '本帧所见'),
+    ('change', '窗边多了一把椅子。', '相较旧场的新观察'),
+    ('same', '前后两次采样的画面相同。', '相同采样图核对'),
+    (None, '早先的门口和后来窗边的人。', '快看结果'),
+])
+def test_cached_background_is_bounded_and_earlier_observations_keep_their_own_clock(
+        tmp_path, kind, text, current_key):
     from time import monotonic
     from jshi.vision.jev_field import jev_field
     cfg = VisionConfig()
@@ -152,89 +189,139 @@ def test_cached_background_is_bounded_and_earlier_observations_keep_their_own_cl
     second = store.add_frame('s',image('blue'),at+2,**stream)
     # The third distinct capture has an identical clock.
     third = store.add_frame('s',image('green'),at+2,**stream)
-    text = '当时窗边有一个人。'
-    assert store.save_jev_background('s',second,text,[first,second],at,0,monotonic()+5)
+    options = {'kind':kind} if kind is not None else {}
+    assert store.save_jev_background('s',second,text,[first,second],at,0,monotonic()+5,**options)
     vision = SimpleNamespace(store=store,config=cfg)
     latest,parts=jev_field(vision,'s',second)
-    assert not parts and latest['场的描述']==text and latest['背景依据']['范围']=='包含本次最新采样'
+    assert not parts and latest[current_key]==text and latest['背景依据']['范围']=='包含本次最新采样'
+    if kind in ('change', 'same'):
+        assert '红杯' in latest['已整理的环境']
     older,parts=jev_field(vision,'s',third)
     assert not parts and older['背景依据']['范围']=='截至较早采样'
+    assert older['较早采样的快看结果']==text and current_key not in older
     assert older['背景依据']['截止采样时间']==sample_time(at+2)
     assert '场内代表图' not in older
     remaining,=older['尚未入场的新图']
     assert remaining['本帧背景']=='尚无本帧独立描述' and remaining['图']=='新图2'
 
 
-@pytest.mark.parametrize('pending_count',[0,1,2,3])
-def test_brief_writer_has_one_compact_old_page_and_one_clear_latest_page(tmp_path,pending_count):
+def test_fast_scene_reads_formed_field_across_cameras_and_a_long_gap(tmp_path):
     from io import BytesIO
     from PIL import Image
     from jshi.vision.brief_sheet import prepare_brief_inputs
-    store=VisionStore(tmp_path,VisionConfig())
-    store.set_capture('s','cam')
-    at=time()-16
-    colors,frames={},[]
-    for i in range(12+pending_count):
-        color=(17*i,7*i,240-10*i)
-        with BytesIO() as buf:
-            Image.new('RGB',(840,480),color).save(buf,'JPEG')
-            frame=store.add_frame('s',buf.getvalue(),at+i,'phone-private-id-user',capture_id='cam')
-        colors[frame]=color
-        frames.append(frame)
-        if i<12:
-            store.publish('s',frame,f'桌上第{i+1}种摆法',model='test')
-    anchor=frames[-1]
-    field=store.recent_field('s',anchor_frame=anchor)
-    context,pages=prepare_brief_inputs(store,'s',field,anchor)
-    assert context['场内代表图数']==12 and context['待入场总数']==pending_count
-    assert context['附件数']==len(pages)==2
-    assert [p['张数'] for p in context['图页']]==[6,max(1,pending_count)]
-    assert sum(len(page['image']) for page in pages)<=256*1024
-    assert all(raw not in str(context) for raw in frames+['private-id'])
-    latest_refs=pages[-1]['source_frames']
-    assert [r['frame'] for r in latest_refs]==(frames[12:] or [anchor])
-    for page,legend in zip(pages,context['图页']):
-        refs=page['source_frames']
-        times=[r['captured'] for r in refs]
-        assert times==sorted(times) and page['label']==legend['附件']
-        with Image.open(BytesIO(page['image'])) as sheet:
-            cols=min(3,len(refs))
-            rows=(len(refs)+cols-1)//cols
-            tile_w,tile_h=sheet.width//cols,sheet.height//rows
-            assert tile_w <= (148 if page is pages[0] else 388)
-            if page is pages[-1]:
-                assert tile_w >= 380
-            for i,(ref,entry) in enumerate(zip(refs,legend['逐格'])):
-                assert ref['cell']==entry['格号']==i+1
-                assert entry['采样时间']==sample_time(ref['captured']) and entry['来源']=='手机前置镜头'
-                assert entry['距最新采样秒数']==at+len(frames)-1-ref['captured']
-                if ref['frame'] in frames[:12]:
-                    assert f'第{frames.index(ref["frame"])+1}种摆法' in entry['本帧背景']
-                else:
-                    assert entry['本帧背景']=='尚无本帧独立描述'
-                pixel=sheet.getpixel((int((i%cols+.5)*tile_w),int((i//cols+.5)*tile_h)))
-                assert all(abs(got-want)<8 for got,want in zip(pixel,colors[ref['frame']]))
+    store = VisionStore(tmp_path, VisionConfig())
+    at = time() - 26*3600
+    store.set_capture('s','yesterday')
+    frames = []
+    for i in range(12):
+        ref = store.add_frame('s',image((10*i,15*i,18*i)), at+i,'browser',capture_id='yesterday')
+        store.publish('s',ref,f'窗前有第{i}个物件。',model='fixture',change_degree='medium')
+        frames.append(ref)
+    store.set_capture('s','today')
+    now = at+26*3600
+    # A recent but unformed camera frame must not displace the field's history.
+    store.add_frame('s',image('green'),now-2,'phone-unit-user',capture_id='today')
+    source = BytesIO()
+    Image.new('RGB',(640,360),'blue').save(source,'JPEG')
+    current = store.add_frame('s',source.getvalue(),now,'phone-unit-user',capture_id='today')
+    result = prepare_brief_inputs(store,'s',current,store._brief_scope('s',current),{})
+    assert result.frames == [*frames,current]
+    assert result.history_frame == frames[-1]
+    assert result.since == at and result.context['旧场截止'] == sample_time(at+11)
+    assert result.context['当前采样'] == sample_time(now)
+    assert result.context['距旧场截止'] == '1天1小时59分' and result.context['距上次采样'] == '2秒'
+    assert '镜头来源已切换' in result.context.values()
+    assert '窗前' in result.context['旧场文字（以旧场截止为准）']
+    assert 'unit' not in str(result.context) and frames[0] not in str(result.context)
+    latest, sheet = result.images
+    with Image.open(BytesIO(sheet['image'])) as im:
+        w,h = im.width//4, im.height//3
+        for i in range(12):
+            pixel = im.getpixel((i%4*w+w//2, i//4*h+(h+32)//2))
+            assert abs(pixel[0]-10*i)<12
+    with Image.open(BytesIO(latest['image'])) as im:
+        assert im.size == (272,153)
+        assert im.getpixel((0,0))[2] > 235
+    assert len(sheet['image'])+len(latest['image']) <= 256*1024
+
+    from time import monotonic
+    from jshi.vision.jev_background import BriefWorker
+    from jshi.vision.jev_field import jev_field
+    class Writer:
+        def describe(self, **kwargs):
+            return '又看见窗边的物件。地点布局相符。'
+    worker = BriefWorker(store, store.config, Writer())
+    try:
+        worker._produce('s', current, monotonic()+1.5)
+        snapshot, attachments = jev_field(SimpleNamespace(config=store.config,store=store),'s',current)
+        timing = snapshot['背景依据']['该次看图的时间依据']
+        assert not attachments and timing['旧场截止']==sample_time(at+11) and timing['距上次采样']=='2秒'
+        assert timing['观察间断'] == '前后是两次独立所见，中间经过未知'
+    finally:
+        worker.close()
 
 
-def test_brief_writer_keeps_equal_time_repeated_views_and_skips_missing_anchor(tmp_path,monkeypatch):
+def test_current_only_and_text_only_history_are_distinct(tmp_path,monkeypatch):
+    from jshi.vision.brief_sheet import prepare_brief_inputs
+    store = VisionStore(tmp_path,VisionConfig())
+    store.set_capture('s','session')
+    at = time()-5
+    def capture(i, color, source='browser'):
+        return store.add_frame('s',image(color),at+i,source,capture_id='session')
+    def read(frame, **kwargs):
+        return prepare_brief_inputs(store,'s',frame,store._brief_scope('s',frame),{},**kwargs)
+    old = capture(0,'red')
+    assert len(read(old).images)==1 and '旧场截止' not in read(old).context
+    store.publish('s',old,'窗外红墙。',model='fixture')
+    current = capture(2,'blue')
+    future = capture(4,'yellow')
+    store.publish('s',future,'以后才见的黄门。',model='fixture')
+    # The middle frame stays readable with its own cutoff after a later result.
+    get_image = store.image
+    def image_with_missing_history(frame, subject):
+        if frame == old:
+            raise KeyError(frame)
+        return get_image(frame,subject)
+    monkeypatch.setattr(store,'image',image_with_missing_history)
+    result = read(current)
+    assert result.frames==[current] and len(result.images)==1
+    assert '红墙' in result.context['旧场文字（以旧场截止为准）'] and '黄门' not in str(result.context)
+    assert read(current,max_bytes=1) is None
+    with monkeypatch.context() as patch:
+        patch.setattr(store, 'recent_field', lambda *args, **kwargs: {'as_of':None, 'description':'', 'frames':[]})
+        lost = read(current)
+        assert lost.history_frame is None and '旧场截止' not in lost.context and len(lost.images)==1
+    photo = capture(5,'black','photo')
+    assert read(photo).history_frame is None and '距上次采样' not in read(photo).context
+
+
+def test_exact_pixels_do_not_hide_new_field_or_a_long_unobserved_interval(tmp_path):
+    from time import monotonic
     from jshi.vision.brief_sheet import prepare_brief_inputs
     store=VisionStore(tmp_path,VisionConfig())
-    store.set_capture('s','run')
-    at=time()-3
-    frames=[store.add_frame('s',image(color),at,'browser',capture_id='run') for color in ('red','green','red')]
-    field=store.recent_field('s',anchor_frame=frames[-1])
-    read=store.image
-    unavailable={frames[1]}
-    def pixels(frame,subject):
-        if frame in unavailable:
-            raise KeyError(frame)
-        return read(frame,subject)
-    monkeypatch.setattr(store,'image',pixels)
-    context,pages=prepare_brief_inputs(store,'s',field,frames[-1])
-    assert [r['frame'] for r in pages[0]['source_frames']]==frames[::2]
-    assert context['附件数']==1 and context['图页'][0]['张数']==2
-    assert context['图页'][0]['逐格'][0]['采样时间']==context['图页'][0]['逐格'][1]['采样时间']
-    context,pages=prepare_brief_inputs(store,'s',field,frames[-1],max_bytes=len(read(frames[-1],'s')))
-    assert [r['frame'] for r in pages[0]['source_frames']]==[frames[-1]]
-    unavailable.add(frames[-1])
-    assert prepare_brief_inputs(store,'s',field,frames[-1])==({},[])
+    store.set_capture('s','cam')
+    at=time()-3604
+    def capture(seconds):
+        return store.add_frame('s',image('red'),at+seconds,'browser',capture_id='cam')
+    def read(ref):
+        return prepare_brief_inputs(store,'s',ref,store._brief_scope('s',ref),{})
+    a=capture(0)
+    store.save_jev_background('s',a,'眼前有红墙。',[a],at,0,monotonic()+1)
+    b=capture(2)
+    assert read(b).kind=='same'
+    store.publish('s',a,'原来的红墙。',model='fixture')
+    assert len(read(b).images)==2
+    store.save_jev_background('s',b,'仍见红墙。',[a,b],at,0,monotonic()+1,history_frame=a)
+    c=capture(3602)
+    result=read(c)
+    assert result.context['距上次采样']=='1小时0分' and len(result.images)==2
+
+
+def test_old_field_excerpt_preserves_each_observations_time_basis():
+    from jshi.vision.brief_sheet import _excerpt
+    text = '2小时前：旧场。' + '窗边有人。'*40 + '\n1小时前：门打开。\n本帧：门已关。' + '窗外天黑。'*35
+    excerpt = _excerpt(text)
+    assert 180 < len(excerpt) <= 240 and excerpt.startswith('2小时前：')
+    assert '\n1小时前：门打开。\n本帧：门已关。' in excerpt
+    with_change = text.replace('1小时前：门打开。', '90分前：门关着。\n1小时前：门打开了；变化：露出走廊。\n30分前：门仍开着。')
+    assert '\n…\n1小时前：门打开了；变化：露出走廊。\n…\n本帧：' in _excerpt(with_change)

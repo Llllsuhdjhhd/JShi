@@ -5,6 +5,30 @@ from jshi.voice.config import VoiceConfig
 from tests.test_voice import process, FakeCloud
 
 
+def test_situation_sidebar_without_camera_reads_full_current_process(process):
+    store = process.situation
+    full_text = '门边有一张折叠桌。' * 50
+    proposal = store.propose('stone', session_id='web-text', source='main', source_id='turn-one',
+        occurred_at=10, changes={'布局': full_text, **{f'观察{i}': str(i) for i in range(13)}})
+    applied = store.apply(proposal)
+    ledger = process.situation_questions
+    question = {'ref':'new', 'question':'门边的人怎么称呼？', 'basis':'对方正在和我交谈', 'action':'retain'}
+    frozen = ledger.read('stone', applied['process_id'])
+    assert ledger.accept('stone', applied['process_id'], frozen, question, evidence_id='heard', occurred_at=11)
+
+    async def run():
+        app = create_app(process, 'stone', VoiceConfig(''))
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get('/api/situation')
+            assert response.status == 200 and response.headers['Cache-Control'] == 'no-store'
+            result = await response.json()
+            assert result['revision'] == applied['revision'] and len(result['fields']) == 14
+            assert {'name':'布局', 'value':full_text, 'group':'过程认识'} in result['fields']
+            assert result['questions'] == [{'state':'待弄清', 'text':question['question']}]
+            assert store.current('stone')['revision'] == applied['revision']
+    asyncio.run(run())
+
+
 def test_voice_model_status_and_unavailable_tts_choice(process):
     async def run():
         app = create_app(process, 'stone', VoiceConfig('', asr_backend='local', tts_backend='local'), local_tts=FakeCloud())

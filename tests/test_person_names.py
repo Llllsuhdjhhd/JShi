@@ -40,12 +40,13 @@ def test_main_named_reply_targets_return_to_internal_codes():
 
 def test_serial_entry_and_preparation_use_names_and_restore_identity():
     from tests.test_jev_split_modes import run, entry, preparation
-    first = entry()
+    first = entry(front=None)
     first['items'][0]['person'] = 'lux'
     result, model = run('split', first, preparation(), delivery={
         'state':'completed', 'named_people': {'P1':'lux'},
         'people': {'P1':'lux'}, 'jev_scene':'P1（lux）在说话。'})
     assert result.judged and result.items[0].speaker_pick == 'P1'
+    assert [request.purpose for request in model.requests] == ['voice_jev_entry', 'voice_jev_handoff']
     assert '"p":"lux"' in model.requests[0].input_text
     assert '"person":"lux"' in model.requests[1].input_text
 

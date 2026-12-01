@@ -96,6 +96,85 @@ def test_faces_enroll_without_names_then_main_links_multiple_references(tmp_path
     assert len(PersonPhotos(tmp_path).list('stone','other',confirmed_only=True)) == 2
 
 
+def test_anonymous_revisit_requires_an_independent_sample_and_keeps_the_old_context(tmp_path):
+    from jshi.capabilities import face_observation
+    from jshi.vision.field import _frame_people
+    from jshi.vision.evidence import FAMILIAR_FACE_TASK
+    from jshi.vision.jev_field import _entry, has_current_face_history
+    from jshi.voice.jev_input import compact_jev_input
+
+    library = FaceReferences(tmp_path, VisionConfig(portrait_limit=1))
+    start = time() - 300
+    def observe(frame, capture, at, image, feature=(1, 0), subject='stone'):
+        return library.match_or_enroll(subject, feature, image, observed_at=at, frame=frame, capture=capture)
+
+    old_image = picture()
+    assert 'prior_face_observation' not in observe('prior-frame', 'first-session', start, old_image)
+    library.note_frame('stone', 'prior-frame', '手中拿着蓝杯，身后是灰墙。')
+    fresh_image = picture('blue')
+    for frame, session, at, image in [('same', 'first-session', start + 10, fresh_image),
+            ('replayed', 'another-session', start + 20, old_image),
+            ('backdated', 'another-session', start - 20, fresh_image),
+            ('photo', '', start + 25, fresh_image)]:
+        assert 'prior_face_observation' not in observe(frame, session, at, image)
+    at = start + 250
+    face = observe('fresh', 'another-session', at, fresh_image)
+    prior = face['prior_face_observation']
+    assert '另一次采集' in prior and '旧图的画面记录：手中拿着蓝杯' in prior
+    analysis = [{'module':'face', 'status':'completed', 'frame':'fresh', 'observed_at':at,
+                 'result':{'faces':[face]}}]
+    obs = {'frame':'fresh', 'captured':at, 'analysis':analysis}
+    row = {'frame':'fresh', 'seq':1, 'captured':at}
+    row['people'] = _frame_people(analysis, row, None, {})
+    item = _entry(row, '新图1', at, True)
+    assert item['人物'][0]['过往面孔记录'] == prior
+    assert '过往面孔记录' not in _entry(row, '新图1', at, False)['人物'][0]
+    assert prior in face_observation(obs, include_history=True)
+    assert FAMILIAR_FACE_TASK in face_observation(obs, include_history=True)
+    assert prior not in face_observation(obs)
+    assert FAMILIAR_FACE_TASK not in face_observation(obs)
+    assert has_current_face_history({'environment':obs})
+    assert has_current_face_history({'visual_field':{'尚未入场的新图':[item]}})
+    older = {**item, '距本次最新采样秒数':3}
+    assert not has_current_face_history({'environment':obs, 'visual_field':{'场内代表图':[older]}})
+    payload = {'now':int(at * 1000), 'input':{'envelope':{'environment':obs,
+               'visual_field':{'尚未入场的新图':[item]}}}}
+    assert json.dumps(compact_jev_input(payload), ensure_ascii=False).count(prior) == 1
+    assert '沿用本轮稍早的直接比对' in face_observation({**obs, 'analysis':[
+        {**analysis[0], 'result':{'faces':[{**face, 'basis':'人体轨迹延续'}]}}]}, include_history=True)
+    assert prior not in face_observation({**obs, 'analysis':[
+        {**analysis[0], 'result':{'faces':[face,face]}}]}, include_history=True)
+    assert 'prior_face_observation' not in observe('new-person', 'another-session', at + 1, fresh_image,
+                                                   feature=(0, 1))
+    ambiguous = observe('mixed', 'another-session', at + 2, fresh_image, feature=(1, 1))
+    assert ambiguous['ambiguous'] and 'prior_face_observation' not in ambiguous
+    assert 'prior_face_observation' not in observe('unrelated', 'another-session', at + 5, fresh_image,
+                                                   subject='another-subject')
+    library.bind('stone', 'F1', 'named-person', basis='manual')
+    named = observe('named', 'another-session', at + 10, fresh_image)
+    assert named['object_id'] == 'named-person' and 'prior_face_observation' not in named
+
+
+def test_legacy_reference_with_no_capture_keeps_only_evidenced_history(store, tmp_path):
+    library = FaceReferences(tmp_path, VisionConfig(portrait_limit=1))
+    old = time() - 3600
+    # Simulate the old format, with a reference to a frame that has since been evicted.
+    library.match_or_enroll('stone', [1,0], picture(), frame='old', observed_at=old)
+    def compare():
+        return library.match_or_enroll('stone', [1,0], picture('blue'), frame='new', capture='current',
+                                       observed_at=old+100)
+    assert 'prior_face_observation' not in compare()
+    store.set_capture('stone','upload')
+    store.add_frame('stone', picture(), old+30, source='photo', capture_id='upload')
+    store.set_capture('other-subject','other-person-camera')
+    store.add_frame('other-subject', picture(), old+40, source='camera', capture_id='other-person-camera')
+    assert 'prior_face_observation' not in compare()
+    store.set_capture('stone','different-live-capture')
+    store.add_frame('stone', picture(), old+50, source='camera', capture_id='different-live-capture')
+    note = compare()['prior_face_observation']
+    assert '原采集来源未保留' in note and '当时是否有过交谈未知' in note and '另一次采集' not in note
+
+
 def test_face_disabled_missing_models_and_collection_off_are_distinct(tmp_path):
     module = LocalFaces(tmp_path, VisionConfig())
     assert module.analyze(picture(),subject='stone')['reason'] == 'disabled'
@@ -136,13 +215,18 @@ def test_render_maps_face_identity_without_leaking_internal_ids(store):
     assert frame not in text and snapshot['id'] not in text
 
 
-def test_actual_cognition_request_uses_jev_gate_and_failure_does_not_commit(store):
+def test_actual_cognition_request_uses_jev_gate_and_failure_does_not_commit(store, tmp_path):
     from threading import RLock
     from types import SimpleNamespace
     from jshi.subject.process import SubjectProcess, AssembledCurrentState
     from jshi.core import SubjectState
     from jshi.models import ModelResponse
+    from jshi.subject.pending_scene import PendingScene
     frame = store.add_frame('stone',picture(),time())
+    at = store.frame(frame, 'stone')['captured']
+    prior = '本地直接比对吻合另一次采集留下的匿名面孔参考照。'
+    store.add_evidence('stone',frame,[{'module':'face','frame':frame,'observed_at':at,'status':'completed',
+        'result':{'faces':[{'face':'F1','prior_face_observation':prior}]}}])
     observation = store.publish('stone',frame,'桌旁有人')
     class Cognition:
         def __init__(self): self.requests = []; self.fail = False
@@ -162,7 +246,7 @@ def test_actual_cognition_request_uses_jev_gate_and_failure_does_not_commit(stor
     process._write_lock = RLock()
     process._reconcile_pending_scene = lambda *a: None
     process.active_zone = SimpleNamespace(load=lambda *a: None)
-    process.pending_scene = SimpleNamespace(render=lambda *a: '', shared_events=lambda *a: ())
+    process.pending_scene = PendingScene(tmp_path / 'pending.json')
     process._governing_rules = lambda *a: ()
     process._model_context = lambda *a: ()
     process._record_step_input = lambda *a,**k: None
@@ -180,6 +264,7 @@ def test_actual_cognition_request_uses_jev_gate_and_failure_does_not_commit(stor
     from jshi.capabilities import evidence
     assert '请求含当前画面像素' in evidence(process.cognition.requests[-2])
     assert '请求未附画面像素' in evidence(process.cognition.requests[-1])
+    assert prior in evidence(process.cognition.requests[-1])
     assert not store.was_presented('stone',('fact',),frame)
     process.cognition.fail = False
     process._cognize_once(current,(),activity_id='success')
@@ -197,7 +282,8 @@ def test_two_image_comparison_is_explicit_and_keeps_order_and_single_call(store)
     payloads=[]
     def transport(payload):
         payloads.append(payload)
-        return {'choices':[{'message':{'content':json.dumps({'description':'当前有人','change_degree':'medium','change_reason':'旧图无人'})}}]}
+        return {'choices':[{'message':{'content':json.dumps({'description':'当前有人','scene_relation':'same',
+            'change_degree':'medium','change_reason':'前后是同一处门口，旧图无人，当前有人。'})}}]}
     model=VisionModel(store.config,transport)
     old=store.add_frame('stone',picture(),time()-60)
     new=store.add_frame('stone',picture('blue'),time())
@@ -207,7 +293,10 @@ def test_two_image_comparison_is_explicit_and_keeps_order_and_single_call(store)
         assert value['change_degree']=='medium' and len(payloads)==1
         content=payloads[0]['messages'][0]['content']
         assert len([p for p in content if p['type']=='image_url'])==2
-        assert '图片1为当前图，图片2为历史比较图' in content[0]['text']
+        assert '图片1是当前帧，图片2是较早帧' in content[0]['text']
+        from base64 import b64decode
+        pictures = [b64decode(item['image_url']['url'].split(',')[1]) for item in content if item['type'] == 'image_url']
+        assert pictures == [store.image(new, 'stone'), store.image(old, 'stone')]
         assert '60秒' in content[0]['text']
         with pytest.raises(ValueError):service.compare_images('stone',new,old)
         assert len(payloads)==1
@@ -252,7 +341,7 @@ def test_visual_route_state_and_manual_correction_are_same_origin(store):
         routes={r.resource.canonical:r.handler for r in app.router.routes() if r.method!='HEAD'}
         def request(payload=None,origin='http://localhost'):
             async def read():return payload
-            return SimpleNamespace(host='localhost',headers={'Origin':origin},json=read)
+            return SimpleNamespace(host='localhost',headers={'Origin':origin},query={},json=read)
         state=json.loads((await routes['/api/vision'](request())).text)
         assert state['people']==[{'object_id':'lux','label':'lux'}]
         payload={'frame':frame,'face':'F1','object_id':'lux'}
@@ -305,3 +394,10 @@ def test_cognition_face_association_is_internal_and_does_not_become_robot_speech
     calls.clear()
     process._apply_visual_associations('stone',current,response,allowed=False)
     assert not calls
+    check = {'spoken_face_check': {'face_ref': 'F1', 'status': 'unconfirmed', 'input_id': 'answer'}}
+    envelope = SimpleNamespace(source='microphone', jev_calls=(check,), current_utterances=(SimpleNamespace(input_id='answer'),))
+    result = process._apply_visual_associations('stone', current, response, envelope=envelope)
+    assert not calls and [item.text for item in result.response_plan.items] == ['你好']
+    envelope.current_utterances = (SimpleNamespace(input_id='another-turn'),)
+    process._apply_visual_associations('stone', current, response, envelope=envelope)
+    assert calls == [('stone', 'photo', 'F1', 'lux', '对方明确指认')]

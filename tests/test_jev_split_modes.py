@@ -52,15 +52,12 @@ class Model:
 def run(mode, first=None, second=None, **kwargs):
     first = first or entry()
     second = second or preparation()
-    if mode == 'combined':
-        first = {**first, 'preparation': second if first['route'] == 'prepare' else None}
-        answers = [first]
-    else:
-        # Speech belongs to the first response; stage two supplies only needs.
-        if isinstance(second, dict) and (second.get('route') == 'self_reply' or second.get('waiting_reply')):
-            first = {**first, 'front': second}
-        answers = [first, {k: v for k, v in second.items() if k not in {'route', 'reply'}}
-                   if isinstance(second, dict) else second]
+    field = 'preparation' if mode == 'combined' else 'front'
+    first = dict(first)
+    first.setdefault(field, second if first['route'] == 'prepare' else None)
+    answers = [first]
+    if mode == 'split':
+        answers.append({k: v for k, v in second.items() if k not in {'reply', 'route'}})
     model = Model(answers)
     gate = VoiceJEV(model, mode=mode, fallback_models=[])
     batch = [{'n': 1, 'who': 'P1', 'text': '请解释一下', 'at': time()*1000,
@@ -77,24 +74,56 @@ def test_same_decision_and_only_needed_calls(mode):
     result, model = run(mode)
     assert result.judged and result.route == 'main' and not result.model_error
     assert result.main_prompt_hint['level'] == 2
-    assert len(model.requests) == (2 if mode == 'split' else 1)
-    assert '【当前现场·JEV2已编排】' in model.requests[0].input_text
+    assert len(model.requests) == 1
+    assert '交往片场' in model.requests[0].input_text
     assert 'classification_score' not in model.requests[0].input_text
     assert '未分档' in model.requests[0].input_text
-    if mode == 'split':
-        assert model.requests[0].purpose == 'voice_jev_entry'
-        assert model.requests[1].purpose == 'voice_jev_prepare'
-        assert '人物证据' not in model.requests[1].input_text
-        assert 'short_chat' not in model.requests[1].input_text
-        assert 'waiting' in model.requests[1].input_text
 
 
-def test_split_second_stage_rejects_legacy_speech_fields():
-    model = Model([entry(), preparation(route='self_reply', level=3, reply='不能在第二阶段说的话')])
+def test_invalid_optional_reply_preserves_the_accepted_turn():
+    model = Model([entry(front={'route': 'self_reply', 'reply': '不能发出的答复'}), main_preparation()])
     result = VoiceJEV(model, mode='split', fallback_models=[]).decide_batch(
-        'stone', [{'n': 1, 'who': 'P1', 'text': '请解释一下'}], [],
-        {'state': 'completed', 'short_chat': {'allowed': True, 'person_code': 'P1'}})
-    assert result.model_error and not result.direct_reply and not result.waiting_reply
+        'stone', [{'n': 1, 'who': 'P1', 'text': '请解释一下'}], [], {'state': 'completed'})
+    assert not result.model_error and result.route == 'main' and result.process_refs == ('I1',)
+    assert not result.direct_reply and not result.waiting_reply and len(model.requests) == 2
+
+
+@pytest.mark.parametrize('mode', ['split', 'combined', 'decision'])
+def test_open_name_uses_existing_chat_entry_and_current_observation(mode):
+    from types import SimpleNamespace
+    dispatch = []
+    bridge = SimpleNamespace(protocol='native-v3', report=lambda *args: dispatch.append(args))
+    field = 'preparation' if mode == 'combined' else 'front'
+    first = entry(items=[{'i': 1, 'person': 'unknown', 'certainty': 'unknown', 'why': '无独立实名',
+                          'face_name_answer': {'name': 'Lux', 'basis': 2}}], **{field: preparation()})
+    model = Model([first])
+    batch = [{'n': 1, 'who': 'P1', 'text': '我是 Lux', 'face_name_exchange': {
+        'face_ref': 'F1', 'played': '我该怎么称呼你？', 'observations': ['镜头前有一人。', '他指自己开口作答。']}}]
+    result = VoiceJEV(model, mode=mode, fallback_models=[]).decide_batch(
+        'stone', batch, [], {'state': 'completed', '_decision_entry': bridge})
+    assert result.judged and result.items[0].face_name_answer == {'name': 'Lux', 'basis': '他指自己开口作答。'}
+    assert len(model.requests) == 1
+    assert dispatch == ([('split', 'spoken_name_requires_quotation')] if mode == 'decision' else [])
+
+
+@pytest.mark.parametrize('mode', ['split', 'combined', 'decision'])
+@pytest.mark.parametrize('candidate_source', ['visual_presence', 'recent_speaker'])
+def test_only_a_current_visual_alternative_changes_the_chat_identity_instruction(mode, candidate_source):
+    visible = candidate_source == 'visual_presence'
+    field = 'preparation' if mode == 'combined' else 'front'
+    first = entry(items=[{'i':1, 'person':'P2', 'certainty':'confirmed', 'why':'采样中这位接过刚才的问题'}],
+                  **{field:preparation()})
+    model = Model([first])
+    batch = [{'n':1, 'who':'P1', 'text':'大家好', 'joint_evidence':{'confirmation':{'p':'P1','rule':'已达标'}},
+              'candidates':[{'who':'P1','source':'voiceprint','score':.33},
+                            {'who':'P2','source':candidate_source,'applicability':'本句采样'}]}]
+    result = VoiceJEV(model, mode=mode, fallback_models=[]).decide_batch('s', batch, [], {'state':'completed'})
+    system = model.requests[0].system_extra
+    assert ('若本句的交往证据指向另一位同期可见候选' in system) == visible
+    assert ('没有可核对的发言依据时最多暂定' in system) == visible
+    assert '快答未获许可，只影响由谁回答' in system
+    assert result.items[0].speaker_pick == ('P2' if visible else 'P1')
+    assert result.items[0].speaker_level == ('可能' if visible else '确定')
 
 
 def test_history_retains_fallible_addressee_judgment_separately_from_identity():
@@ -155,17 +184,18 @@ def test_normal_correction_continues_when_model_preserves_participation(mode):
     assert not result.model_error and result.control == 'redirect' and result.route == 'main'
 
 
-def test_control_applied_before_second_call_and_survives_failure():
+def test_control_survives_missing_handoff_details():
     controls = []
-    def fail(_):
+    def answer(request):
         assert controls == ['redirect']
-        raise RuntimeError('second-stage failure')
-    model = Model([entry(), fail])
+        return main_preparation(level=2)
+    model = Model([entry(), answer])
     gate = VoiceJEV(model, mode='split', fallback_models=[])
     result = gate.decide_batch('stone', [{'n': 1, 'who': 'P1', 'text': '换个话题'}], [], {},
                               on_entry=lambda e: controls.append(e.control))
+    assert controls == ['redirect'] and len(model.requests) == 2
     assert result.judged and result.items[0].speaker_pick == 'P1'
-    assert result.control == 'redirect' and result.action == 'ignore' and result.model_error
+    assert result.route == 'main' and not result.model_error
     assert not result.direct_reply and not result.waiting_reply
 
 
@@ -188,12 +218,12 @@ def test_invalid_refs_never_apply_control():
     assert result.model_error and not applied and len(model.requests) == 1
 
 
-def test_stale_preparation_never_speaks():
+def test_stale_entry_never_speaks():
     state = {'current': True}
-    def second(_):
+    def late_entry(_):
         state['current'] = False
-        return preparation(route='self_reply', level=3, reply='你好')
-    model = Model([entry(), second])
+        return entry(front=preparation(route='self_reply', level=3, reply='你好'))
+    model = Model([late_entry])
     gate = VoiceJEV(model, mode='split', fallback_models=[])
     result = gate.decide_batch('stone', [{'n': 1, 'who': 'P1', 'text': '你好'}], [],
                               {'short_chat': {'allowed': True}}, is_current=lambda: state['current'])
@@ -224,8 +254,7 @@ def test_general_short_reply_survives_attribution_but_cannot_borrow_personal_con
 def test_exact_transport_marker_is_not_a_decision_field(mode):
     first=entry()
     second=preparation()
-    if mode=='split':second['type']='json_object'
-    else:first['type']='json_object'
+    first['type']='json_object'
     result,_=run(mode,first,second)
     assert result.route=='main' and not result.model_error
     assert any(s.get('normalization')=='transport_json_object_marker' for s in result.stage_records)
@@ -247,14 +276,14 @@ def test_tentative_person_may_get_short_reply_but_unknown_may_not(mode, certaint
 def test_mixed_completeness_keeps_identity_but_only_passes_complete_part():
     first = entry(utterance_complete='uncertain', pending_refs=['I2'])
     first['items'].append({'i': 2, 'person': 'unknown', 'certainty': 'unknown', 'why': '没有有效证据'})
-    model = Model([first, main_preparation()])
+    model = Model([first, main_preparation(level=2)])
     gate = VoiceJEV(model, mode='split', fallback_models=[])
     result = gate.decide_batch('stone', [{'n': 1, 'who': 'P1', 'text': '解释一下'},
         {'n': 2, 'text': '还有那个……'}], [], {})
     assert result.items[0].keep and not result.items[1].keep
     assert result.pending_refs == ('I2',) and result.process_refs == ('I1',)
-    # The pending reference is provided, but not its unfinished wording.
-    assert '还有那个' not in model.requests[1].input_text
+    assert result.route == 'main' and len(model.requests) == 2
+    assert result.main_prompt_hint['level'] == 2 and not result.direct_reply
 
 
 def test_support_requires_calibration_matched_to_source_and_model():
@@ -323,6 +352,40 @@ def test_ambient_question_needs_interaction_evidence_but_keeps_real_continuation
         'basis':'收到的原话','scope':'previous_session'}]})
 
 
+@pytest.mark.parametrize('observed,expected', [(1,'main'), (2,'background'), (None,'background')])
+def test_only_processed_speech_can_supply_its_synchronized_visual_basis(observed, expected):
+    items = [{'i':i, 'person':'unknown', 'certainty':'unknown', 'why':'说话者尚未确认。'} for i in (1,2)]
+    first = entry(items=items, process_refs=['I1'], pending_refs=[], decision_refs=['I1'], front=preparation())
+    batch = [{'n':i, 'who':'unknown', 'source':'voice', 'text':s, '_has_speech_observation':i==observed}
+             for i,s in enumerate(('你好。','旁边还有人。'),1)]
+    result = VoiceJEV(Model([first]),mode='split',fallback_models=[]).decide_batch('s',batch,[],{'state':'completed'})
+    assert result.judged and result.route == expected
+
+
+@pytest.mark.parametrize('field, expected', [
+    ({'本帧所见':'近处的人转向设备，朝镜头挥手'}, 'self_reply'),
+    ({'相较旧场的新观察':'发言人刚转向桌面设备'}, 'self_reply'),
+    ({'待判断的视觉线索':{'引用':'V0','观察':'近处有人面向设备开口'}}, 'self_reply'),
+    ({'尚未入场的新图':[{'距本次最新采样秒数':0,'人物':[{'label':'在场者'}]}]}, 'self_reply'),
+    ({'场内代表图':[{'距本次最新采样秒数':0,'本帧背景':'人正靠近桌上设备'}]}, 'self_reply'),
+    ({'较早采样的快看结果':'此前有人面向设备','已整理的环境':'此前两人在场'}, 'background'),
+    ({'尚未入场的新图':[{'距本次最新采样秒数':0,'本帧背景':'尚无本帧独立描述','处理状态':'已采样'}]}, 'background'),
+    ({'场内代表图':[{'距本次最新采样秒数':9,'本帧背景':'此前有人靠近'}]}, 'background'),
+])
+def test_split_checks_current_textual_observations_independently_of_main_image(field, expected):
+    from types import SimpleNamespace
+    from jshi.vision.config import VisionConfig
+
+    first = entry(control='keep', front=preparation(route='self_reply', level=3, reply='我在。'))
+    gate = VoiceJEV(Model([first]), mode='split', fallback_models=[])
+    gate.capability_process = SimpleNamespace(vision=SimpleNamespace(config=VisionConfig(cognition_images=False)))
+    result = gate.decide_batch('stone', [{'n':1,'source':'voice','who':'P1','text':'你在吗？'}], [],
+        {'state':'idle', 'short_chat':{'allowed':True,'scope':'general','person':None},
+         'envelope':{'handoff_image_available':True,'visual_field':field}})
+    assert result.route == expected
+    assert '"image_available":false' in gate.model.requests[0].input_text
+
+
 @pytest.mark.parametrize('mode',['split','combined'])
 def test_unfounded_ambient_direct_result_never_generates_or_applies_redirect(mode):
     first=entry()
@@ -358,7 +421,7 @@ def test_split_anonymous_single_addressee_can_only_use_general_material(scope, e
                   front=preparation(route='self_reply', level=3, reply='我在。'))
     result, model = run('split', first, delivery={'state': 'completed', 'now': time()*1000,
         'short_chat': {'allowed': True, 'scope': scope, 'person': None, 'recent': [], 'person_code': 'P1'}})
-    assert result.route == expected and len(model.requests) == 1
+    assert result.route == expected and len(model.requests) == (1 if expected == 'self_reply' else 2)
     assert result.items[0].speaker_pick == 'unknown' and result.items[0].speaker_level == '不确定'
     assert bool(result.direct_reply) == (scope == 'general')
 
@@ -394,7 +457,7 @@ def test_voice_pipeline_runs_main_once_in_both_modes(process, mode):
     from jshi.voice.volc import Transcript
     from jshi.models import ResponsePlan
     first = entry(items=[{'i': 1, 'person': 'unknown', 'certainty': 'unknown', 'why': '声音证据不足，交往明确'}])
-    answers = [first, main_preparation()] if mode == 'split' else [{**first, 'preparation': preparation()}]
+    answers = [{**first, ('front' if mode == 'split' else 'preparation'): preparation()}]
     model = Model(answers)
     class Quiet(MainModel):
         def generate(self, request):
@@ -417,29 +480,29 @@ def test_voice_pipeline_runs_main_once_in_both_modes(process, mode):
             snapshot = c.jev_scene_store.snapshot()
             captured = snapshot['events'] + [e for r in snapshot['revisions'] for e in r['events']]
             assert any(e['payload'].get('entry_interaction') == 'direct' for e in captured)
-            assert len([r for r in model.requests if r.purpose != 'voice_jev_scene']) == (2 if mode == 'split' else 1)
+            assert len([r for r in model.requests if r.purpose != 'voice_jev_scene']) == 1
         finally:
             await c.close()
     asyncio.run(scenario())
 
 
 @pytest.mark.parametrize('invalidate', ['stop', 'revision'])
-def test_voice_applies_control_while_preparation_still_running(process, invalidate):
+def test_voice_discards_stale_entry_before_playback_control(process, invalidate):
     import asyncio
     from threading import Event
     from jshi.app.voice import VoiceConversation
     from jshi.core.envelope import SceneUtterance, SpeakerEvidence
     started, release = Event(), Event()
     first = entry(items=[{'i': 1, 'person': 'unknown', 'certainty': 'unknown', 'why': '身份未知但改向明确'}])
-    def second(_):
+    def delayed_entry(_):
         started.set()
         assert release.wait(3)
-        return preparation()
+        return {**first, 'front': preparation()}
     async def scenario():
         async def send(message):
             pass
         c = VoiceConversation(process, 'stone', FakeCloud(), send,
-                              jev=VoiceJEV(Model([first, second]), mode='split', fallback_models=[]))
+                              jev=VoiceJEV(Model([delayed_entry]), mode='split', fallback_models=[]))
         task = None
         try:
             speaker = SpeakerEvidence('A')
@@ -449,7 +512,7 @@ def test_voice_applies_control_while_preparation_still_running(process, invalida
                 while not started.is_set():
                     await asyncio.sleep(.01)
             await asyncio.wait_for(wait_started(), 2)
-            assert c.epoch == 1 and not task.done()
+            assert c.epoch == 0 and not task.done()
             if invalidate == 'stop':
                 await c.stop('explicit stop')
             else:
@@ -483,7 +546,7 @@ def test_mode_switch_persists_and_reuses_model_route(tmp_path):
 
 
 def test_scene_can_supply_identity_candidate_without_voice_match():
-    model = Model([entry(), main_preparation()])
+    model = Model([entry(front=preparation())])
     result = VoiceJEV(model, mode='split', fallback_models=[]).decide_batch('stone',
         [{'n':1,'text':'这一步还要加盐','who':'unknown','candidates':[]}], [],
         {'jev_scene':'【话题：做饭】P1持续讲述，前句已确认。','people':{'P1':'小林'}})
@@ -513,14 +576,14 @@ def test_silent_operation_runs_main_but_never_delivers_its_reply(process):
 
 
 @pytest.mark.parametrize('mode', ['split', 'combined'])
-def test_standalone_text_logs_both_stages_and_preserves_person_scope(process, mode):
+def test_standalone_text_logs_one_request_and_preserves_person_scope(process, mode):
     import asyncio
     from aiohttp.test_utils import TestClient, TestServer
     from jshi.app.voice import create_app
     from jshi.voice.config import VoiceConfig
     from jshi.app.web_data import WebData
     first = entry()
-    answers = [first, preparation()] if mode == 'split' else [{**first,'preparation':preparation()}]
+    answers = [{**first, ('front' if mode == 'split' else 'preparation'): preparation()}]
     model = Model(answers)
     gate = VoiceJEV(model, mode=mode, fallback_models=[])
     async def scenario():
@@ -534,22 +597,21 @@ def test_standalone_text_logs_both_stages_and_preserves_person_scope(process, mo
             assert len(process.cognition.requests) == 1
     asyncio.run(scenario())
     calls = [r for r in process.step_inputs._read() if r.get('kind') == 'call']
-    expected = {'voice_jev_entry','voice_jev_prepare'} if mode == 'split' else {'voice_jev'}
-    assert expected <= {r['purpose'] for r in calls}
+    assert [r['purpose'] for r in calls if r['purpose'] in {'voice_jev_entry','voice_jev','voice_jev_prepare','voice_jev_handoff'}] == [
+        'voice_jev_entry' if mode == 'split' else 'voice_jev']
     rendered = WebData(process.repository.path.parent,'stone').diagnostics(section='prompt',purpose='voice_jev')
     assert '【当前输入】' in rendered['text']
-    if mode == 'split':
-        assert '【入口结论】' in rendered['text']
     scenes = list((process.repository.path.parent/'jev_scenes').rglob('text-entry.json'))
     assert scenes and JEVSceneStore(scenes[0]).snapshot()['codes']['P1'] == 'lux-id'
 
 
-def test_standalone_failed_preparation_falls_back_to_main(process):
+def test_standalone_missing_handoff_details_reaches_main(process):
     import asyncio
     from aiohttp.test_utils import TestClient, TestServer
     from jshi.app.voice import create_app
     from jshi.voice.config import VoiceConfig
-    gate = VoiceJEV(Model([entry(), RuntimeError('preparation offline')]), mode='split', fallback_models=[])
+    model = Model([entry(), main_preparation(level=2)])
+    gate = VoiceJEV(model, mode='split', fallback_models=[])
     async def scenario():
         async with TestClient(TestServer(create_app(process,'stone',VoiceConfig(api_key=''),jev=gate))) as client:
             origin = str(client.make_url('')).rstrip('/')
@@ -559,9 +621,16 @@ def test_standalone_failed_preparation_falls_back_to_main(process):
             data = await response.json()
             assert data['reply'] and data['route'] == 'main'
             assert process.cognition.requests
-            assert data['timing']['end_to_end']['jev_fallback'] is True
-            assert data['timing']['end_to_end']['jev_failure_kind'] == 'model_call'
+            assert not data['timing']['end_to_end'].get('jev_fallback')
+            assert [r.purpose for r in model.requests if r.purpose != 'voice_jev_scene'] == ['voice_jev_entry', 'voice_jev_handoff']
     asyncio.run(scenario())
+    calls = [r for r in process.step_inputs._read() if r.get('kind') == 'call'
+             and r['purpose'] in {'voice_jev_entry', 'voice_jev_handoff'}]
+    assert [r['purpose'] for r in calls] == ['voice_jev_entry', 'voice_jev_handoff']
+    assert calls[0]['activity_id'] == calls[1]['activity_id']
+    from jshi.app.web_data import WebData
+    rendered = WebData(process.repository.path.parent,'stone').diagnostics(section='prompt',purpose='voice_jev')
+    assert '【第一步已采纳的结论】' in rendered['text']
 
 
 @pytest.mark.parametrize('mode', ['split', 'combined'])
@@ -611,7 +680,7 @@ def test_stale_stop_does_not_reach_control_callback():
 def test_invalid_control_defaults_only_when_idle(mode, bad_control):
     result, model = run(mode, entry(control=bad_control))
     assert result.judged and not result.model_error and result.control == 'keep'
-    assert len(model.requests) == (2 if mode == 'split' else 1)
+    assert len(model.requests) == 1
     assert result.stage_records[0]['control_fallback']['applied'] is True
     assert json.loads(result.stage_records[0]['raw'])['control'] == bad_control
 
@@ -631,6 +700,7 @@ def test_busy_control_error_retries_once_before_any_effect(state, mode, recovers
     result = gate.decide_batch('stone', [{'n': 1, 'who': 'P1', 'text': '你好'}], [],
                               {'state': state}, on_entry=lambda r: controls.append(r.control))
     assert len(model.requests) == 2
+    assert all(r.purpose != 'voice_jev_prepare' for r in model.requests)
     assert result.stage_records[0]['status'] == 'retried'
     assert result.stage_records[0]['control_fallback']['applied'] is False
     assert controls == (['keep'] if recovers else [])
@@ -656,7 +726,7 @@ def test_control_default_does_not_hide_route_conflict():
 def test_missing_ambient_addressee_does_not_swallow_stop_and_cancel_operation(mode):
     first=entry(control='stop')
     second=preparation(level=1)
-    model=Model([{**first,'preparation':second}] if mode=='combined' else [first,main_preparation(level=1)])
+    model=Model([{**first,'preparation':second}] if mode=='combined' else [first])
     controls=[]
     result=VoiceJEV(model,mode=mode,fallback_models=[]).decide_batch('stone',
         [{'n':1,'who':'P1','text':'别说了，把下载也取消','source':'voice'}],[],
@@ -691,11 +761,11 @@ def test_combined_does_not_accept_split_front_field():
 
 
 @pytest.mark.parametrize('state,control,overlap', [('playing','redirect',False),('completed','stop',False),('completed','redirect',True)])
-def test_split_front_cannot_skip_preparation_during_control_or_overlap(state,control,overlap):
+def test_split_discards_ineligible_reply_during_playback_stop_or_overlap(state,control,overlap):
     result,model=run('split',entry(control=control,front=preparation(route='self_reply',level=3,reply='不能提前说出')),
                      preparation(level=1),delivery={'state':state},overlap=overlap)
     assert not result.model_error and not result.direct_reply
-    assert len(model.requests)==2 and model.requests[1].purpose=='voice_jev_prepare'
+    assert result.route == 'main' and len(model.requests) == 2
 
 
 def test_split_front_cannot_use_another_persons_cached_context():
@@ -765,17 +835,107 @@ def test_overlong_unused_fast_reply_does_not_block_playback_control():
 
 
 @pytest.mark.parametrize('first_front', [None, 'omitted'])
-def test_split_preparation_can_acknowledge_without_direct_reply(first_front):
+def test_null_or_omitted_reply_details_transfer_without_speaking(first_front):
     first = entry(**({'front': None} if first_front is None else {}))
-    model = Model([first, main_preparation(recall_memory=True, waiting_reply='嗯，我回想一下。')])
+    model = Model([first, main_preparation(level=2, recall_memory=True, recall_query='对方此前提到的经历')])
     result = VoiceJEV(model, mode='split', fallback_models=[]).decide_batch(
         'stone', [{'n': 1, 'who': 'P1', 'text': '你还记得我别的吗', 'source': 'web_text'}], [],
         {'state': 'completed', 'waiting': {'allowed': True, 'levels': {'L2': {'expected_seconds': 4, 'max_chars': 16}}}})
     assert not result.model_error and result.route == 'main'
-    assert result.waiting_reply == '嗯，我回想一下。' and not result.direct_reply
-    assert len(model.requests) == 2
-    assert '"waiting":{"allowed":true' in model.requests[1].input_text
-    assert 'short_chat' not in model.requests[1].input_text
+    assert not result.waiting_reply and not result.direct_reply
+    assert result.main_prompt_hint == {'level': 2, 'needs': [], 'recall_memory': True, 'recall_query': '对方此前提到的经历', 'main_image': 'omit'}
+    assert [r.purpose for r in model.requests] == ['voice_jev_entry', 'voice_jev_handoff']
+
+
+@pytest.mark.parametrize('mode', ['split', 'serial'])
+def test_handoff_is_main_only_and_uses_the_first_steps_snapshot(mode):
+    delivery = {'state': 'playing', 'jev_scene': '交接前的交往片场',
+                'waiting': {'allowed': True, 'levels': {'L1': {'expected_seconds': 6, 'max_chars': 7}}}}
+    receipts = []
+
+    def apply_control(result):
+        receipts.append((result.control, result.process_refs, result.silent_operation))
+        delivery['jev_scene'] = '模型请求之间才形成的新片场'
+        return 5
+
+    def handoff(request):
+        assert receipts == [('stop', ('I1',), True)]
+        assert '交接前的交往片场' in request.input_text and '请求之间才形成' not in request.input_text
+        assert not request.input_parts
+        schema = json.loads(request.system_extra.split('\nJSON Schema：')[1])
+        assert set(schema['required']) == {'level','recall_memory','recall_query','main_image','waiting_reply','reason'}
+        return main_preparation(level=2, waiting_reply='我看一下。')
+
+    model = Model([entry(control='stop', front=None), handoff])
+    result = VoiceJEV(model, mode=mode, fallback_models=[]).decide_batch(
+        'stone', [{'n':1,'who':'P1','text':'别说了，取消上次的预约','source':'web_text'}],
+        [], delivery, on_entry=apply_control)
+    assert [r.purpose for r in model.requests] == ['voice_jev_entry','voice_jev_handoff']
+    assert result.control_applied and result.applied_epoch == 5 and result.silent_operation
+    assert result.route == 'main' and result.main_prompt_hint['level'] == 1
+    assert not result.direct_reply and not result.waiting_reply
+
+
+@pytest.mark.parametrize('expired', [False, True])
+def test_invalid_handoff_never_answers_or_revives_stale_input(expired):
+    validity = {'current': True}
+
+    def invalid(_):
+        validity['current'] = not expired
+        return preparation(route='self_reply', level=3, reply='不应交付')
+
+    model = Model([entry(front=None), invalid])
+    result = VoiceJEV(model, mode='split', fallback_models=[]).decide_batch(
+        'stone', [{'n':1,'who':'P1','text':'请核对安排','source':'web_text'}],
+        [], {'state':'completed'}, is_current=lambda: validity['current'])
+    assert [r.purpose for r in model.requests] == ['voice_jev_entry','voice_jev_handoff']
+    assert (result.route, result.process_refs) == ('background' if expired else 'main', ('I1',))
+    assert not result.direct_reply and not result.waiting_reply
+    assert any(s.get('error_kind') == 'output_schema' for s in result.stage_records)
+    if expired:
+        assert result.stage_records[-1]['error_kind'] == 'stale'
+    else:
+        assert result.main_prompt_hint['level'] == 1 and result.items[0].speaker_pick == 'P1'
+
+
+def test_voice_handoff_timeout_preserves_stop_and_the_independent_operation(process):
+    import asyncio
+    from threading import Event
+    from jshi.app.voice import VoiceConversation
+    from jshi.voice.volc import Transcript
+
+    release = Event()
+    started = Event()
+
+    def late(_):
+        started.set()
+        release.wait(3)
+        return main_preparation(waiting_reply='迟到的接话')
+
+    gate = VoiceJEV(Model([entry(control='stop', front=None), late]), mode='split', fallback_models=[])
+
+    async def scenario():
+        async def send(message):
+            pass
+
+        voice = VoiceConversation(process, 'stone', FakeCloud(), send, jev=gate, timeout_s=.15)
+        try:
+            await voice.accept(Transcript('匠石，停一下，取消刚才的预约。', 'A', 0, 1000, True))
+            await asyncio.wait_for(voice.queue.join(), 4)
+            await asyncio.wait_for(voice.turn_queue.join(), 4)
+            diag = [row.content for row in process.repository.list_history('stone')
+                    if row.event_type == 'voice_jev_diagnostics'][-1]
+            assert started.is_set() and diag['timed_out'] and diag['failure_stage'] == 'voice_jev_handoff'
+            assert diag['route'] == 'main' and diag['control'] == 'stop' and diag['control_applied']
+            assert diag['silent_operation'] and diag['process_refs'] == ['I1']
+            assert not diag['direct_reply'] and not diag['waiting_reply']
+        finally:
+            release.set()
+            if voice.jev_running:
+                await asyncio.gather(*voice.jev_running, return_exceptions=True)
+            await voice.close()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize('allowed,state,control,seconds,phrase', [
@@ -784,17 +944,17 @@ def test_split_preparation_can_acknowledge_without_direct_reply(first_front):
     (True, 'completed', 'keep', 1, '嗯……'),
     (True, 'completed', 'keep', 4, ''),
 ])
-def test_second_stage_ack_keeps_existing_permissions(allowed, state, control, seconds, phrase):
-    model = Model([entry(control=control), main_preparation(waiting_reply=phrase)])
+def test_first_request_ack_keeps_existing_permissions(allowed, state, control, seconds, phrase):
+    model = Model([entry(control=control, front=preparation(waiting_reply=phrase))])
     result = VoiceJEV(model, mode='split', fallback_models=[]).decide_batch(
         'stone', [{'n': 1, 'who': 'P1', 'text': '你还记得别的吗', 'source': 'web_text'}], [],
         {'state': state, 'waiting': {'allowed': allowed, 'levels': {'L2': {'expected_seconds': seconds, 'max_chars': 16}}}})
     assert result.route == 'main' and not result.model_error and not result.waiting_reply
-    assert len(model.requests) == 2
+    assert len(model.requests) == 1
 
 
 def test_busy_main_preparation_is_preserved_without_speech_or_extra_call():
-    model = Model([entry(control='keep', front=preparation(recall_memory=True))])
+    model = Model([entry(control='keep', front=preparation(recall_memory=True, recall_query='以前的称呼约定'))])
     result = VoiceJEV(model, mode='split', fallback_models=[]).decide_batch(
         'stone', [{'n': 1, 'who': 'P1', 'text': '还记得别的吗', 'source': 'web_text'}], [],
         {'state': 'playing', 'waiting': {'allowed': False}})
@@ -804,12 +964,12 @@ def test_busy_main_preparation_is_preserved_without_speech_or_extra_call():
 
 @pytest.mark.parametrize('phrase,expected', [('嗯，我翻翻。', '嗯，我翻翻。'), ('嗯……', '嗯……'), ('我再仔细想一下', ''), ('……', '')])
 def test_ack_budget_counts_speech_without_discouraging_natural_pauses(phrase, expected):
-    model = Model([entry(), main_preparation(level=3, recall_memory=True, waiting_reply=phrase)])
+    model = Model([entry(front=preparation(level=3, recall_memory=True, recall_query='以前的称呼约定', waiting_reply=phrase))])
     result = VoiceJEV(model, mode='split', fallback_models=[]).decide_batch(
         'stone', [{'n': 1, 'who': 'P1', 'text': '你还记得我别的吗', 'source': 'web_text'}], [],
         {'state': 'completed', 'waiting': {'allowed': True, 'levels': {'L3': {'expected_seconds': 2.2, 'max_chars': 4}}}})
     assert not result.model_error and result.waiting_reply == expected and result.route == 'main'
-    assert len(model.requests) == 2
+    assert len(model.requests) == 1
 
 
 def test_withdraw_assessment_cannot_leave_keep_or_wait_running():

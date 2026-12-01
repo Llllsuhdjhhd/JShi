@@ -11,6 +11,7 @@ from jshi.core import envelope_sources
 from jshi.core.envelope import InputEnvelope, SpeakerEvidence
 from jshi.core.inputpack import pack_input, packet
 from jshi.voice.jev import BatchDecision, InterruptDecision, VoiceJEV
+from jshi.voice.cloud_alignment import attribution_scope
 from jshi.voice.timing import input_stage, stage, report_safely
 from jshi.fast.material import shared_material
 from jshi.fast.record import judgment_record
@@ -41,6 +42,7 @@ class JudgeMaterial:
     batch: list = field(init=False)
     started: float = field(init=False)
     visual_contact: object = None
+    situation: object = None
 
 
 @dataclass
@@ -71,6 +73,19 @@ class VoiceJudgmentMixin:
             self._capture_jev_inputs(current, items)
         if origin == 'typed':
             await self._publish_attribution(current, items, record)
+        elif record.get('judged') and not record.get('stale_causes') and not record.get('failure_kind'):
+            from jshi.vision.scene import place_answer
+            from jshi.subject.situation import remember_place_statement
+            from jshi.voice.dialogue import dialogue_state
+            addressed = {item.n for item in items if item.to_jiangshi == 'yes'}
+            for n, line in enumerate(current, 1):
+                accepted = n in addressed or (record.get('interaction') == 'direct' and
+                                               f'I{n}' in record.get('process_refs', ()))
+                if not accepted or line.overlap or line.speaker.method == 'visual_scene' or not place_answer(line.text):
+                    continue
+                await asyncio.to_thread(remember_place_statement, self.process, self.subject_id, self.session_id,
+                    line, anchor=record.get('visual_field_anchor', ''), snapshot_id=record.get('visual_snapshot_id', ''),
+                    dialogue=lambda: dialogue_state(self.process))
         if record:
             self._update_jev_continuation(current, record)
         if control == 'redirect' and record.get('route') == 'wait':
@@ -111,19 +126,23 @@ class VoiceJudgmentMixin:
 
     async def _judge(self, utterances, speaker, overlap, envelope=None, *, retry_labels=True) -> tuple[InterruptDecision, dict, tuple]:
         """A judgement invalidated only by scene bookkeeping or its own stop is judged once more."""
-        decision, record, items = await self._judge_once(utterances, speaker, overlap, envelope, retry_labels)
-        causes = set(record.get('stale_causes') or ())
-        own_stop = record.get('control_applied') and record.get('applied_epoch') == self.epoch
-        if (causes and causes <= {'generation', 'epoch', 'playback'} and ('epoch' not in causes or own_stop)
-                and not self.closed):
-            self.record('voice_jev_stale_retry', {'input_ids': record.get('input_ids', []),
-                'causes': sorted(causes), 'first_activity_id': record.get('prompt_activity_id', '')})
-            applied = record.get('applied_epoch') if record.get('control_applied') else None
+        self.judging = getattr(self, 'judging', 0) + 1
+        try:
             decision, record, items = await self._judge_once(utterances, speaker, overlap, envelope, retry_labels)
-            record['stale_retry_of'] = sorted(causes)
-            if applied is not None and not record.get('control_applied'):
-                record.update(control_applied=True, applied_epoch=applied)
-        return decision, record, items
+            causes = set(record.get('stale_causes') or ())
+            own_stop = record.get('control_applied') and record.get('applied_epoch') == self.epoch
+            if (causes and causes <= {'generation', 'epoch', 'playback'} and ('epoch' not in causes or own_stop)
+                    and not self.closed):
+                self.record('voice_jev_stale_retry', {'input_ids': record.get('input_ids', []),
+                    'causes': sorted(causes), 'first_activity_id': record.get('prompt_activity_id', '')})
+                applied = record.get('applied_epoch') if record.get('control_applied') else None
+                decision, record, items = await self._judge_once(utterances, speaker, overlap, envelope, retry_labels)
+                record['stale_retry_of'] = sorted(causes)
+                if applied is not None and not record.get('control_applied'):
+                    record.update(control_applied=True, applied_epoch=applied)
+            return decision, record, items
+        finally:
+            self.judging -= 1
 
     async def _judge_once(self, utterances, speaker, overlap, envelope=None, retry_labels=True):
         judgment = JudgeMaterial(utterances, speaker, overlap, envelope, monotonic(), time()*1000)
@@ -132,10 +151,19 @@ class VoiceJudgmentMixin:
         entry_job = self.entry_scheduler.current
         if entry_job and tuple(u.input_id for u in utterances) != tuple(u.input_id for u in entry_job.rows):
             entry_job = None  # Standalone/legacy callers do not belong to a different in-flight voice job.
-        await self.emit('flow_phase', lane='input', stage='prepare')
+        await self.emit('flow_phase', lane='input', stage='prepare', input_ids=[u.input_id for u in utterances if u.input_id])
         await self._judge_playback(judgment)
         await self._judge_envelope(judgment)
         await self._judge_batch(judgment)
+        if getattr(self.process,'situation',None):
+            from jshi.voice.situation import read_entry, audio_owners
+            def read_situation():
+                owners = audio_owners(judgment.batch,self.code_owner,self.process.profiles)
+                return read_entry(self.process,self.subject_id,judgment.envelope,judgment.utterances,
+                                  judgment.delivery['envelope'].get('environment'),owners)
+            judgment.situation = await asyncio.to_thread(read_situation)
+            if judgment.situation:
+                judgment.delivery['_situation_material'] = judgment.situation.material()
         attempt = await self._judge_call(judgment, entry_job, retry_labels)
         if attempt is None:
             return await self._judge(utterances, speaker, overlap, judgment.envelope, retry_labels=False)
@@ -201,10 +229,11 @@ class VoiceJudgmentMixin:
         with stage(self.record, 'jev_known_names', input_ids=[u.input_id for u in judgment.utterances]):
             judgment.delivery['named_people'] = known_names(self.code_owner, self.process.profiles)
         from jshi.recognition.acquaintance import acquaintance_store
+        from jshi.voice.name_spelling import acquaintance_material
         judgment.acquaintances = acquaintance_store(self.process)
         with stage(self.record, 'jev_acquaintance', input_ids=[u.input_id for u in judgment.utterances]):
             judgment.delivery['acquaintance'] = {self.assign_code(u.speaker.object_id,u.speaker.label):
-                judgment.acquaintances.context(self.subject_id,u.speaker.object_id) for u in judgment.utterances
+                acquaintance_material(judgment.acquaintances,self.subject_id,u.speaker.object_id) for u in judgment.utterances
                 if u.speaker.method not in {'unassigned_audio','visual_scene','voice_scene'}}
 
         if self.utterance_material:
@@ -260,17 +289,18 @@ class VoiceJudgmentMixin:
                                                      contact_snapshots=(contact.first_snapshot, contact.snapshot) if contact else ())
         judgment.candidates_by_sample = []
         if judgment.visual and getattr(getattr(judgment.visual,'config',None), 'face_enabled', False):
-            samples = await asyncio.to_thread(judgment.visual.store.live_people_samples, self.subject_id,
-                                             judgment.envelope.visual_snapshot_id, judgment.envelope.visual_field_anchor)
-            for at, people in samples:
+            samples = await asyncio.to_thread(judgment.visual.store.speech_face_samples, self.subject_id,
+                                             judgment.envelope.visual_snapshot_id, judgment.envelope.visual_field_anchor,
+                                             include_observation=True)
+            for at, people, lone_face, observation in samples:
                 candidates = []
                 for owner, basis in people.items():
                     profile = self.process.profiles.get(owner)
                     if profile and profile.status != 'rejected':
-                        candidates.append({'who': self.assign_code(owner, profile.label), 'names':[profile.label],
+                        candidates.append({'who': self.assign_code(owner, profile.label), 'names':[profile.label, *profile.aliases],
                             'source':'visual_presence', 'applicability':basis +
                             '。支持此人在场；本句发言人还须结合声音和现场交往关系判断。'})
-                judgment.candidates_by_sample.append((at, candidates))
+                judgment.candidates_by_sample.append((at, candidates, lone_face, observation))
         def prepare_packet():
             from jshi.core.person_names import visual_labels
             labels = visual_labels(self.process.profiles, self.code_owner) if judgment.visual else {}
@@ -309,25 +339,84 @@ class VoiceJudgmentMixin:
         if metrics.get("reply_ready_at_ms", 0) > judgment.cutoff:
             judgment.delivery["pending"] = ""
 
+    def _attach_speech_faces(self, row, utterance, samples, overlap):
+        from jshi.vision.evidence import contemporaneous_faces
+        record = self.input_records.get(utterance.input_id)
+        if record is not None:
+            record.pop('scene_face_sample', None)
+        if (row['source'] != 'voice' or overlap or utterance.overlap
+                or row.get('person_scope') == 'unaligned_cloud_span'):
+            return
+        nearby = [sample for sample in samples if contemporaneous_faces({'captured': sample[0]}, utterance)]
+        if not nearby:
+            return
+        midpoint = (utterance.recorded_start_at_ms + utterance.recorded_end_at_ms) / 2000
+        at, people, lone_face, observation = min(nearby, key=lambda sample: abs(sample[0] - midpoint))
+        timing = f'采样在本句录音中点{"前" if at < midpoint else "后"}{abs(at - midpoint):.1f}秒。'
+        row['candidates'].extend({**p, 'applicability': timing + p['applicability']} for p in people)
+        if lone_face and record is not None:
+            record['scene_face_sample'] = (lone_face, at)
+        if lone_face:
+            row['voice_evidence']['frame_observation'] = timing + f'一人在镜头内，面孔{lone_face[-1]}，姓名未核实。'
+            for person in row['candidates']:
+                if person.get('source') != 'recent_speaker':
+                    continue
+                previous = self.input_records.get(person.get('_previous_input'), {}).get('scene_face_sample')
+                if previous and previous[0][:3] == lone_face[:3] and 0 < at - previous[1] <= 30:
+                    person['visible_continuity'] = '两句采样时均只有同一条人体轨迹入镜，画外仍可能有人说话。'
+        if observation:
+            return timing + '同帧独立观察：' + observation[:180]
+
     async def _judge_batch(self, judgment: JudgeMaterial):
         judgment.batch = self._jev_batch(judgment.utterances)
         for row, u in zip(judgment.batch, judgment.utterances):
             row['source'] = ('visual_environment' if u.speaker.method == 'visual_scene' else
                              'web_text' if u.speaker.method == 'user_selected' else 'voice')
-            if judgment.candidates_by_sample and row['source'] == 'voice' and not (judgment.overlap or u.overlap):
+            observation = self._attach_speech_faces(row, u, judgment.candidates_by_sample, judgment.overlap)
+            evidence = [observation] if observation else []
+            environment = judgment.delivery['envelope'].get('environment') or {}
+            if not evidence and environment and row['source'] == 'voice' and not (u.overlap or judgment.overlap):
                 from jshi.vision.evidence import contemporaneous_faces
-                nearby = [(at, people) for at, people in judgment.candidates_by_sample if contemporaneous_faces({'captured':at}, u)]
-                if nearby:
-                    midpoint = (u.recorded_start_at_ms + u.recorded_end_at_ms) / 2
-                    sample_time, people = min(nearby, key=lambda sample: abs(sample[0]*1000 - midpoint))
-                    offset = (sample_time*1000 - midpoint)/1000
-                    timing = f'采样在本句录音中点{("前" if offset < 0 else "后")}{abs(offset):.1f}秒。'
-                    row['candidates'].extend({**person, 'applicability':timing + person['applicability']}
-                                             for person in people)
+                if (environment.get('model') not in (None,'','local') and environment.get('description')
+                        and environment.get('description_frame') == environment.get('frame')
+                        and environment.get('described_at') == environment.get('captured')
+                        and any(frame == environment['frame'] for frame, _ in judgment.envelope.visual_frames)
+                        and environment.get('captured') and contemporaneous_faces(environment, u)):
+                    evidence.append('与本句对时的独立观察：' + environment['description'][:180])
+            if evidence:
+                row['_has_speech_observation'] = True
+            for person in row['candidates']:
+                previous_id = person.pop('_previous_input', None)
+                previous = next((p for p in reversed(self.scene) if previous_id and p.input_id == previous_id), None)
+                if previous and previous.text.strip() and len(evidence) < 3:
+                    evidence.append(f'此前已归给{previous.speaker.label}的发言：' + previous.text[:140])
+                    row.setdefault('_prior_speaker_refs', {})[len(evidence)] = person['who']
+            if evidence:
+                row['speaker_evidence'] = evidence
             if row['source'] == 'web_text':
                 row['speaker'] = {'method': 'user_selected'}
             if row['source'] == 'visual_environment':
                 row.update(who='unknown', candidates=[], voice_evidence={'strength':'unavailable','basis':'视觉观察，无声音身份'})
+        # Use the actual per-utterance candidates after time-aligned face evidence is attached.
+        candidates = {self.code_owner[c['who']]: c['who'] for row in judgment.batch
+                      for c in row.get('candidates', ()) if c.get('who') in self.code_owner}
+        from jshi.voice.name_spelling import acquaintance_material
+        for person, code in candidates.items():
+            relation = judgment.delivery['acquaintance'].get(code)
+            if relation is None:
+                full = acquaintance_material(judgment.acquaintances, self.subject_id, person)
+                relation = {key: full[key] for key in ('reported_name', 'confirmed_name_spelling',
+                            'name_spelling_question', 'possible_reported_names') if full.get(key)}
+                if relation:
+                    judgment.delivery['acquaintance'][code] = relation
+            if relation.get('name_spelling_question'):
+                options = judgment.acquaintances.spelling_options(self.subject_id, person)
+                for row in judgment.batch:
+                    for candidate in row.get('candidates', ()):
+                        if candidate['who'] == code:
+                            candidate['names'] = [name for name in candidate.get('names', ()) if name not in options]
+                            if candidate.get('portrait_names'):
+                                candidate['portrait_names'] = self.process.profiles.address_line(person, exclude_spellings=options)
         if not judgment.batch:
             judgment.batch = [{'n': 1, 'text': judgment.envelope.text, 'who': 'unknown', 'at': time()*1000, 'source': judgment.envelope.source, 'voice_evidence': {'strength':'unavailable','basis':'非声音观察'}}]
         from jshi.voice.jev_material import task_context
@@ -348,28 +437,44 @@ class VoiceJudgmentMixin:
                 record.setdefault('jev_first_started_at', judgment.started)
                 record['jev_rounds'] = record.get('jev_rounds', 0) + 1
                 self.stamp_pipeline(u.input_id, jev_started_at_ms=jev_started_at_ms)
-        for row, utterance in zip(judgment.batch, judgment.utterances):
-            row['overlap'] = utterance.overlap
-            source = self.input_records.get(utterance.input_id, {}).get('transcript')
-            try:
-                scope = json.loads(source.identity_note).get('person_scope') if source is not None else None
-            except (ValueError, TypeError, AttributeError):
-                scope = None
-            if scope == 'unaligned_cloud_span' and utterance.speaker.method not in {'manual_annotation', 'user_selected'}:
-                row.update(who='unknown', candidates=[], joint_evidence={}, person_scope=scope,
-                           voice_evidence={'strength': 'unavailable', 'basis': '云端整段尚未完成按声音分人，不确认整段人物'})
         if judgment.visual and judgment.envelope.visual_field_anchor and judgment.utterances:
             scoped = await asyncio.to_thread(judgment.visual.store._brief_scope, self.subject_id, judgment.envelope.visual_field_anchor)
             if scoped:
                 from jshi.vision.evidence import contemporaneous_faces
+                from jshi.vision.identity_question import VisibleIntroduction, visible_introduction
+                from jshi.voice.jev import explicit_name
+                introductions = [u.input_id for u in judgment.utterances if explicit_name(u.text)]
                 for row, u in zip(judgment.batch, judgment.utterances):
+                    answers_known_face = False
+                    prior = self.face_answer_samples.get(u.input_id)
+                    if prior and isinstance(prior[0], VisibleIntroduction):
+                        self.face_answer_samples.pop(u.input_id)
                     if (self.face_question and self.face_question.played and row.get('source') == 'voice'
-                            and row.get('person_scope') != 'unaligned_cloud_span' and not (judgment.overlap or u.overlap)):
-                        from jshi.vision.identity_question import answer_sample
-                        self.face_answer_samples[u.input_id] = await asyncio.to_thread(
-                            answer_sample, judgment.visual.store, self.subject_id, judgment.envelope.visual_field_anchor, u)
-                        if len(self.face_answer_samples) > 8:
-                            self.face_answer_samples.pop(next(iter(self.face_answer_samples)))
+                            and not row.get('person_scope') and not (judgment.overlap or u.overlap)):
+                        question = self.face_question
+                        from jshi.vision.identity_question import answer_samples, name_exchange
+                        samples = await asyncio.to_thread(answer_samples, judgment.visual.store, self.subject_id,
+                            judgment.envelope.visual_field_anchor, u, open_question=not question.owner)
+                        self.face_answer_samples[u.input_id] = (question, samples)
+                        answers_known_face = bool(question.owner and samples
+                                                  and question.accepts(u, question.owner, samples[0][1]))
+                        if not question.owner and len(judgment.utterances) == 1:
+                            exchange = await asyncio.to_thread(name_exchange, judgment.visual.store, self.subject_id,
+                                                               question, u, samples)
+                            if exchange:
+                                row['face_name_exchange'] = exchange
+                    if (introductions == [u.input_id] and row.get('source') == 'voice'
+                            and judgment.visual.config.face_enabled and judgment.visual.config.portrait_enabled
+                            and not (judgment.overlap or u.overlap or row.get('person_scope') or row.get('face_name_exchange'))
+                            and not answers_known_face
+                            and (u.speaker.status == 'recognized' or row.get('candidates'))):
+                        result = await asyncio.to_thread(visible_introduction, judgment.visual.store, self.subject_id,
+                                                        judgment.envelope.visual_field_anchor, u)
+                        if result:
+                            capture, row['face_name_exchange'] = result
+                            self.face_answer_samples[u.input_id] = (capture, ())
+                    if len(self.face_answer_samples) > 8:
+                        self.face_answer_samples.pop(next(iter(self.face_answer_samples)))
                     if row.get('source') != 'voice' or not contemporaneous_faces(scoped, u):
                         continue
                     judgment.names = [{'人物': c['names'][0], '来源': c['source']} for c in row['candidates']
@@ -429,7 +534,6 @@ class VoiceJudgmentMixin:
                 return False
             if not is_current():
                 return False
-            entry_result = result
             if result.control in {'stop', 'redirect'}:
                 if reviewed_reply and not self.delivery.accepts(reviewed_reply):
                     playback_changed = True
@@ -438,6 +542,7 @@ class VoiceJudgmentMixin:
                 validity['epoch'] = self.epoch
                 entry_result = replace(result, control_applied=True, applied_epoch=self.epoch)
                 return self.epoch
+            entry_result = result
             return None
 
         def on_entry(result):
@@ -475,8 +580,13 @@ class VoiceJudgmentMixin:
                 path, timed_out = "timeout_rule", True
                 validity['expired'] = True
                 if entry_result is not None:
-                    result = replace(entry_result, action='stop' if entry_result.control == 'stop' else 'ignore',
-                        route='background', direct_reply='', waiting_reply='', model_error='JEV1_2超时，保留入口判断')
+                    result = (entry_result.handoff_without_preparation()
+                              if entry_result.entry_route == 'prepare' and entry_result.process_refs else entry_result)
+                    result = replace(result, direct_reply='', waiting_reply='', model_error='入口判断已收到，后续处理超时')
+                    if sent_requests and sent_requests[-1].purpose == 'voice_jev_handoff':
+                        stage = {'stage': 'voice_jev_handoff', 'mode': 'split', 'status': 'failed',
+                                 'error_kind': 'timeout', 'error': '交接超时，按已确认的范围交主认知'}
+                        result = replace(result, stage_records=(*result.stage_records, stage))
                 else:
                     result = open_batch("未能初判")
         # A correction arriving during the model call invalidates its result,
@@ -494,14 +604,15 @@ class VoiceJudgmentMixin:
             ('playback', playback_changed), ('visual_annotation', labels_changed),
             ('epoch', not self._epoch_current(validity['epoch'], own_inputs)),
             ('generation', self.jev_scene_store.state['generation'] != validity['generation'])) if failed]
-        if set(stale_causes) - {'entry_job'}:
+        if set(stale_causes) - {'entry_job'} or timed_out and stale_causes:
             result = replace(result, action='ignore', control='keep', route='background',
                              direct_reply='', waiting_reply='', items=(), judged=False,
                              routing_error=result.routing_error or 'JEV结果过期，不提交回应')
         validity['expired'] = True
         # Match the standalone text endpoint: an invalid gate must not swallow
         # explicitly submitted text. Main still judges meaning and may stay silent.
-        text_fallback = bool(result.model_error and not stale_causes and result.control != 'stop'
+        text_fallback = bool(result.model_error and not (timed_out and entry_result is not None)
+                             and not stale_causes and result.control != 'stop'
                              and not any(s.get('error_kind') == 'stale' for s in result.stage_records)
                              and judgment.utterances and all(u.speaker.method == 'user_selected' for u in judgment.utterances))
         if text_fallback:
@@ -514,6 +625,16 @@ class VoiceJudgmentMixin:
 
     async def _judge_record(self, judgment: JudgeMaterial, attempt: JudgeRun, schedule_scope):
         result = VoiceJEV.enforce_completeness(attempt.result)
+        if result.direct_reply and not judgment.overlap and judgment.utterances:
+            from jshi.voice.situation import audio_owners
+            from jshi.voice.name_spelling import finish_spelling_question
+            owners = audio_owners(judgment.batch, self.code_owner, self.process.profiles, result.items)
+            spoken_to = [owners.get(f'I{i}') if u.speaker.method != 'user_selected' else (u.speaker.object_id,)
+                         for i,u in enumerate(judgment.utterances, 1)]
+            if all(spoken_to) and len(set(spoken_to)) == 1 and not any(u.overlap for u in judgment.utterances):
+                options = judgment.acquaintances.spelling_options(self.subject_id, spoken_to[0][0])
+                text, = finish_spelling_question([result.direct_reply], options)
+                result = replace(result, direct_reply=text)
         decision = InterruptDecision(result.action, result.reason, result.claimed_name)
         await self.emit('flow_phase', lane='input', stage='judged', input_ids=[u.input_id for u in judgment.utterances if u.input_id])
         mode = result.stage_records[0]['mode'] if result.stage_records else getattr(self.jev, 'mode', 'legacy')
@@ -527,16 +648,27 @@ class VoiceJudgmentMixin:
             control_applied=result.control_applied, applied_epoch=result.applied_epoch, routing_error=result.routing_error)
         if record['failure_kind'] == 'stale' or set(attempt.stale_causes) - {'entry_job'}:
             record['stale_causes'] = attempt.stale_causes
+        if judgment.situation and (result.situation_update or result.question_update):
+            from jshi.voice.situation import apply_entry, audio_owners
+            def write_situation():
+                owners = audio_owners(judgment.batch,self.code_owner,self.process.profiles,result.items)
+                apply_entry(judgment.situation,result,attempt.prompt_activity_id,owners=owners,
+                            stale=bool(attempt.stale_causes or attempt.timed_out or attempt.text_fallback))
+            await asyncio.to_thread(write_situation)
         if result.interaction == 'direct' and not result.routing_error and result.judged:
             # Store only a human-originated contact that JEV actually accepted.
             # Assistant playback, inferred scene summaries and mere topic overlap
             # cannot bootstrap a conversation. This state is connection-local.
-            from jshi.voice.jev_serial import voice_interaction_origin
+            from jshi.voice.jev_serial import voice_interaction_origin, observed_speech
+            packet = attempt.delivery.get('envelope') or {}
             origin = voice_interaction_origin({
                 'lines': [{'text': u.text, 'source': 'web_text' if u.speaker.method == 'user_selected'
                            else 'visual_environment' if u.speaker.method == 'visual_scene' else 'voice'} for u in judgment.utterances],
-                'state': {'names': judgment.names}, 'environment': attempt.delivery.get('environment'),
-                'availability': {'image_available': bool((attempt.delivery.get('environment') or {}).get('image_available'))}})
+                'state': {'names': judgment.names}, 'environment': packet.get('environment') or attempt.delivery.get('environment'),
+                'visual_field': packet.get('visual_field'),
+                'availability': {'image_available': bool((attempt.delivery.get('environment') or {}).get('image_available'))}},
+                text_only=mode in {'split', 'serial'}, observed=observed_speech(judgment.batch,
+                    set(result.process_refs + result.pending_refs).intersection(result.decision_refs)))
             if origin and result.control != 'stop':
                 self.jev_interaction_origin = {**origin, 'at_ms': judgment.cutoff}
             for u in judgment.utterances:
@@ -557,10 +689,14 @@ class VoiceJudgmentMixin:
             result = replace(result, control='stop', action='stop', route='background', reason=decision.reason)
         await self.emit('jev_completeness', utterance_complete=result.utterance_complete, control=record['control'],
                         route=record.get('route') or result.route, input_ids=[u.input_id for u in judgment.utterances],
-                        failed=bool(result.model_error), at_ms=time()*1000)
+                        failed=bool(result.model_error or result.routing_error or attempt.timed_out),
+                        failure_kind=record['failure_kind'], stale_causes=record.get('stale_causes', []),
+                        fallback_to_main=attempt.text_fallback,
+                        main_input_ids=[u.input_id for n, u in enumerate(judgment.utterances, 1)
+                                        if f'I{n}' in result.process_refs], at_ms=time()*1000)
         record['direct_reply'] = result.direct_reply if not attempt.timed_out else ''
         record['waiting_reply'] = result.waiting_reply if not attempt.timed_out else ''
-        record['front_choice'] = result.front_choice if not attempt.timed_out else 'background'
+        record['front_choice'] = result.front_choice
         record['route'] = record.get('route') or result.route
         record['shared_scene_revision'] = list(judgment.shared_revision)
         record['visual_snapshot_id'] = judgment.envelope.visual_snapshot_id
@@ -586,9 +722,12 @@ class VoiceJudgmentMixin:
                           'timeout':'超时', 'transport':'网络连接失败', 'provider_http':'服务请求失败',
                           'output_json':'JSON解析失败', 'output_schema':'输出格式不符合约定',
                           'routing':'路由校验失败', 'stale':'材料已过期', 'cooldown':'接口冷却中'}
-            message = ('入口判断'+categories.get(record['failure_kind'], '失败')+
-                       ('；已将明确提交的文字交主认知复核，诊断已保留。' if attempt.text_fallback
-                        else '；本轮不开口，原话与诊断记录已保留。'))
+            if attempt.timed_out and result.judged and record['route'] == 'main' and not attempt.text_fallback:
+                message = '已将入口选定的原话交主认知；后续快思考处理超时。'
+            else:
+                message = ('入口判断'+categories.get(record['failure_kind'], '失败')+
+                           ('；已将明确提交的文字交主认知复核，诊断已保留。' if attempt.text_fallback
+                            else '；本轮不开口，原话与诊断记录已保留。'))
             await self.emit('notice', text=message)
         elif result.routing_error and monotonic() - self._last_jev_notice >= 30:
             self._last_jev_notice = monotonic()
@@ -641,13 +780,13 @@ class VoiceJudgmentMixin:
                 if existing is not None:
                     existing.update(verified=item.get('verified',True),threshold=item.get('threshold',.8))
                     if item.get('repeated_short_audio'):
-                        existing['applicability'] = '同一短句重复拼接；按同一人物声纹与MLP三档分数条件确认，原声未变长，不是独立证据'
+                        existing['applicability'] = '同一短句重复拼接，仅作候选；确认姓名需要独立依据。'
                     continue
                 profile=names.get(item['object_id'], (None, ''))[0]
                 if profile is None or profile.status=='rejected':continue
                 candidates.append({'who':self.assign_code(item['object_id'],profile.label),'score':item['score'],
                     'source':'personal_classifier','verified':item.get('verified',True),
-                    **({'applicability':'同一短句重复拼接；按同一人物声纹与MLP三档分数条件确认，原声未变长，不是独立证据'}
+                    **({'applicability':'同一短句重复拼接，仅作候选；确认姓名需要独立依据。'}
                        if item.get('repeated_short_audio') else {}),
                     'threshold':item.get('threshold',.8),'names':[profile.label,*profile.aliases]})
             comparison=self.identity_comparison(utterance.input_id)
@@ -663,7 +802,7 @@ class VoiceJudgmentMixin:
             voice = self.voice_evidence(utterance, candidates)
             voice['measurement'] = {
                 'status': check.get('candidate_status', 'not_recorded'),
-                'result': '已取得相似度；是否确认以本句voice结论为准' if measured else '本轮未取得可用相似度；检查status原因，不能等同未运行',
+                'result': '已取得本句声纹相似度，人物归属结合现场判断' if measured else '本轮未取得可用相似度；检查status原因，不能等同未运行',
                 'repeated_short_audio': bool(check.get('short_voice_hint'))}
             batch.append({"n": index, "input_id": utterance.input_id, "track": utterance.speaker.track_id,
                           "sound": self.sound_code(utterance),
@@ -675,6 +814,52 @@ class VoiceJudgmentMixin:
                                            for s in check.get('asr_previous', ())],
                           "audio_delivery": audio_delivery_evidence(check),
                           "joint_evidence":joint,"voice_evidence": voice})
+            row = batch[-1]
+            row['overlap'] = utterance.overlap
+            scope = attribution_scope(check.get('transcript') or utterance)
+            if scope and utterance.speaker.method not in {'manual_annotation', 'user_selected'}:
+                basis = ('同一段发言有部分声音未对齐；可按现场推断，人物最多暂定' if scope == 'scene_only'
+                         else '云端整段尚未完成按声音分人，不确认整段人物')
+                row.update(who='unknown', candidates=[], joint_evidence={}, person_scope=scope,
+                           short_voice_hint={}, voice_evidence={'strength': 'unavailable', 'basis': basis})
+            if row.get('person_scope') == 'scene_only':
+                # These measurements cover the clip, not reliably every word in the transcript.
+                from jshi.voice.identity_comparison import compare_identity
+                clip = compare_identity(self.candidate_cache.get(utterance.input_id, ()), personal)
+                hint = clip.get('confirmation', {})
+                if (hint and clip.get('state') == 'agreement' and clip.get('mlp_high')
+                        and hint['object_id'] == clip['mlp']['object_id']):
+                    profile = names.get(hint['object_id'], (None, ''))[0]
+                    if profile and profile.status != 'rejected':
+                        row['candidates'].append({'who': self.assign_code(profile.object_id, profile.label),
+                            'source': 'partial_audio', 'names': [profile.label],
+                            'applicability': '本段录音的声纹与个人声音分类共同指向此人，但转写只和部分声音对齐。核对现场后最多暂定。'})
+                elif clip.get('state') == 'conflict' and not personal.get('overlap'):
+                    for channel, title in (('voice', '声纹相似度'), ('mlp', '个人声音分类')):
+                        top = clip[channel]
+                        if channel == 'mlp' and any(r.get('stale_labels') and r['object_id'] == top['object_id']
+                                                    for r in personal.get('ranking', ())):
+                            continue
+                        profile = names.get(top['object_id'], (None, ''))[0]
+                        if profile and profile.status != 'rejected':
+                            row['candidates'].append({'who': self.assign_code(profile.object_id, profile.label),
+                                'source': 'partial_audio_conflict', 'names': [profile.label],
+                                'applicability': f'局部录音的{title}首选{profile.label}（{top["score"]:.3f}），两项比较分歧；结合本句现场至多暂定。'})
+            if row.get('person_scope') != 'unaligned_cloud_span' and not utterance.overlap and utterance.speaker.method != 'user_selected':
+                start = utterance.recorded_start_at_ms
+                present = set()
+                for previous in reversed(self.scene):
+                    end = previous.recorded_end_at_ms
+                    if (previous.input_id == utterance.input_id or previous.overlap or start is None or end is None
+                            or not 0 <= start - end <= 30000 or previous.speaker.status not in {'recognized', 'introduced'}):
+                        continue
+                    code = self.assign_code(previous.speaker.object_id, previous.speaker.label)
+                    if code not in present:
+                        row['candidates'].append({'who': code, 'source': 'recent_speaker',
+                            'names': [previous.speaker.label],
+                            '_previous_input': previous.input_id,
+                            'applicability': f'此前{(start-end)/1000:.1f}秒的发言已有归属；核对本句与当时的交往是否连续。'})
+                        present.add(code)
         return batch
 
     def _jev_context(self, utterances):
@@ -720,6 +905,7 @@ class VoiceJudgmentMixin:
             code = self.assign_code(u.speaker.object_id, u.speaker.label) if u.speaker.method not in {"unassigned_audio", "visual_scene"} else "unknown"
             row = {"p": code, "text": u.text, "at": u.received_at_ms, "basis": u.speaker.method,
                    "status": u.speaker.status, "track": u.speaker.track_id, "input_id": u.input_id,
+                   "recorded_end_at_ms":u.recorded_end_at_ms,
                    "entry_status": entry_status or ('completed' if n in marks and marks[n].speaker_pick else 'failed'),
                    "voice": evidence_rows[n-1]['voice_evidence'],
                    "joint_evidence": evidence_rows[n-1].get('joint_evidence',{}),

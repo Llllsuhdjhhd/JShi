@@ -1,0 +1,380 @@
+from concurrent.futures import ThreadPoolExecutor
+import sqlite3
+
+import pytest
+
+from jshi.situation import SituationStore
+
+
+@pytest.fixture
+def store(tmp_path):
+    return SituationStore(tmp_path/'subject.sqlite3')
+
+
+def propose(store, source_id, at, changes, *, baseline=None, session='visit-one', **kwargs):
+    source = kwargs.pop('source', 'fast')
+    baseline = baseline if baseline is not None else store.current('stone', session)
+    return store.propose('stone', session_id=session, source=source, source_id=source_id,
+        occurred_at=at, changes=changes, process_id=baseline['process_id'], base_revision=baseline['revision'], **kwargs)
+
+
+def test_additive_bootstrap_restart_and_cross_session_context(tmp_path):
+    path = tmp_path/'subject.sqlite3'
+    with sqlite3.connect(path) as c:
+        c.execute('create table activities (id text primary key)')
+        c.execute("insert into activities values ('unrelated')")
+    store = SituationStore(path)
+    assert store.current('stone','s') == {
+        'process_id':'', 'revision':0, 'session_id':'s', 'fields':{}, 'context':{},
+        'scope_refs':{}, 'review_refs':{}, 'review_context':{}}
+    patch = propose(store,'heard',100,{'在场':'程禾在门旁','问题':'门边标志是否与参观路线有关'},
+                    live_fields=['在场'], evidence=['utterance-long-id','snapshot-long-id'], person_ids=['person-long-id'])
+    first = store.apply(patch)
+    assert first['status'] == 'applied' and first['revision'] == 1
+    resumed = SituationStore(path)
+    same = resumed.current('stone','visit-one')
+    assert same['fields']['在场']['evidence'] == ['utterance-long-id','snapshot-long-id']
+    assert same['context'] == {'本次现场线索':{'在场':'程禾在门旁'},'过程认识':{'问题':'门边标志是否与参观路线有关'}}
+    other = resumed.current('stone','visit-two')
+    assert other['process_id'] == same['process_id'] and other['revision'] == first['revision']
+    assert '本次现场线索' not in other['context'] and '过程认识' not in other['context']
+    assert other['context']['此前会话的现场线索（当前待核）']['在场'] == '程禾在门旁'
+    assert resumed.apply(patch) == {**first,'duplicate':True}
+    reconfirm = resumed.apply(propose(resumed,'here-again',200,{'在场':'程禾在门旁'},session='visit-two',live_fields=['在场']))
+    assert reconfirm['revision'] == 2
+    assert '在场' in resumed.context('stone','visit-two')['本次现场线索']
+    with sqlite3.connect(path) as c:
+        assert c.execute('select id from activities').fetchall() == [('unrelated',)]
+
+
+def test_concurrent_first_writers_and_partial_stale_merge(store):
+    empty = store.current('stone')
+    patches = [propose(store,str(i),100+i,{f'观察{i}':str(i)},baseline=empty) for i in range(6)]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        outcomes = list(pool.map(store.apply, patches))
+    assert sorted(row['revision'] for row in outcomes) == [1,2,3,4,5,6]
+    assert len({row['process_id'] for row in outcomes}) == 1
+    baseline = store.current('stone')
+    fast = propose(store,'event',120,{'活动':'已开始看标志'},baseline=baseline)
+    slow = propose(store,'event',120,{'活动':'打算离开','待问':'标志与哪条路线有关'},baseline=baseline,source='main')
+    assert store.apply(fast)['revision'] == 7
+    receipt = store.apply(slow)
+    assert (receipt['status'], receipt['revision'], receipt['applied_fields'],receipt['rejected_fields']) == (
+        'partial',8,['待问'],['活动'])
+    assert store.current('stone')['fields']['活动']['value'] == '已开始看标志'
+    assert store.apply(slow) == {**receipt,'duplicate':True}
+    assert store.apply(propose(store,'older',110,{'活动':'更早的解释'}))['status'] == 'stale'
+    assert [row['revision'] for row in store.history('stone',limit=2)] == [8,7]
+    baseline = store.current('stone')
+    retracted = store.apply(propose(store,'withdrawn',124,{'未决假设':None},baseline=baseline))
+    assert retracted['applied_fields'] == ['未决假设']
+    assert store.apply(propose(store,'delayed-first',123,{'未决假设':'当时以为仍在展馆'},baseline=baseline))['status'] == 'stale'
+    assert '未决假设' not in store.current('stone')['fields']
+
+
+def test_spatial_orientation_survives_interaction_and_a_misbound_reference(store):
+    store.apply(propose(store, 'greeting', 100, {'现场理解':'有人向我开口'}))
+    who = {'scope_ref':'现场理解', 'evidence':['two-views']}
+    spatial = store.apply(propose(store, 'room', 102, {'所处空间':'转过镜头，仍看见同一扇窗和灯。'},
+        field_sources={'所处空间':who}))
+    assert spatial['field_results']['所处空间']['field'] == '所处空间'
+    # Another speaker cannot overwrite the room by citing its scope.
+    bad = store.apply(propose(store, 'bad', 103, {'谁在说话':'来人'},
+        field_sources={'谁在说话':{'scope_ref':'所处空间','evidence':['answer']}}))
+    assert bad['rejected_fields'] == ['谁在说话']
+    store.apply(propose(store, 'later', 104, {**{f'话题{i}':'已提及' for i in range(13)}, '谁在说话':'同伴'}))
+    snapshot = store.current('stone', 'visit-one')
+    assert snapshot['fields']['谁在说话']['value'] == '同伴'
+    assert snapshot['context']['过程认识']['所处空间'] == '转过镜头，仍看见同一扇窗和灯。'
+    assert '所处空间' in snapshot['scope_refs'].values()
+    assert store.display('stone','visit-one')['fields'][0]['name'] == '所处空间'
+
+
+def test_existing_rejected_alias_is_released_without_rewriting_accepted_history(store):
+    store.apply(propose(store, 'known', 100, {'现场理解':'访客已打招呼'}))
+    steer = store.apply(propose(store, 'accepted', 101, {'交往进展':'访客仍在等我'},
+        field_sources={'交往进展':{'scope_ref':'现场理解','evidence':['gaze']}}))
+    with sqlite3.connect(store.path) as db:
+        db.execute('alter table situation_aliases drop column accepted_revision')
+        db.execute('insert into situation_aliases values(?,?,?,?)', ('stone',steer['process_id'],'所在位置','现场理解'))
+    before = store.history('stone')
+    reopened = SituationStore(store.path)
+    assert reopened.history('stone') == before
+    written = reopened.apply(propose(reopened, 'return', 104, {'所在位置':'仍在同一处','交往进展':'对方已离开'}))
+    assert written['field_results']['所在位置']['field'] == '所在位置'
+    assert written['field_results']['交往进展']['field'] == '现场理解'
+
+
+def test_explicit_process_barrier_tombstones_and_same_place_over_visits(store):
+    meta = {'person_ids':['person-a'], 'place_id':'place-x'}
+    a = store.apply(propose(store,'first',100,{'目标':'听讲','在场':'有人'},**meta))
+    old = store.current('stone')
+    clear = store.apply(propose(store,'left',105,{'在场':None},**meta))
+    assert clear['applied_fields'] == ['在场'] and '在场' not in store.current('stone')['fields']
+    assert store.apply(propose(store,'late-person',104,{'在场':'有人'},baseline=old))['status'] == 'stale'
+    b = store.apply(propose(store,'new',110,{'目标':'布置另一场展品'},start_new=True,**meta))
+    assert b['status'] == 'started' and b['process_id'] != a['process_id']
+    old_write = store.apply(propose(store,'tardy',115,{'提案':'私下讨论'},baseline=old))
+    assert old_write['status'] == 'stale' and '提案' not in store.current('stone')['fields']
+    assert store.apply(propose(store,'predates-boundary',108,{'提案':'仍然属于从前'}))['status'] == 'stale'
+    last = store.end_process('stone',session_id='visit-two',source='main',source_id='end',occurred_at=120)
+    assert last['process_id'] == b['process_id'] and not store.current('stone')['process_id']
+    assert store.apply(propose(store,'old-arrival',112,{'提案':'属于刚才'}))['status'] == 'stale'
+    again = store.apply(propose(store,'next',125,{'准备':'出发'},session='visit-three',person_ids=['person-b'],place_id='place-y'))
+    assert again['process_id'] not in {a['process_id'], b['process_id']}
+    assert [e['source_id'] for e in store.history('stone',process_id=b['process_id'])] == ['end','new']
+    assert [e['source_id'] for e in store.history('stone',person_id='person-a',place_id='place-x')] == ['new','left','first']
+    assert not store.history('stone',person_id='person-b',place_id='place-x')
+    assert [e['source_id'] for e in store.history('stone',before_revision=b['revision'])] == ['left','first']
+
+
+def test_reflection_spans_whole_process_and_source_time_is_explicit(store,monkeypatch):
+    import jshi.situation.store as module
+    clock = [1000.]
+    monkeypatch.setattr(module,'time',lambda:clock[0])
+    first = store.start_process('stone',session_id='s',source='system',source_id='visit',occurred_at=90)
+    for i in range(25):
+        clock[0] = 1000+i
+        store.apply(propose(store,'source-'+str(i),100+i,{'进度':f'第{i}项'},
+                    evidence=['subject-activity',f'line-{i}'],place_id='stable-place',person_ids=['stable-person']))
+    # This observation cites the same activity but occurred later than the requested episode.
+    store.apply(propose(store,'future',150,{'发现':'后来才看见'},evidence=['subject-activity']))
+    store.apply(propose(store,'unchanged',160,{'发现':'后来才看见'},evidence=['subject-activity']))
+    scope = {'process_id':first['process_id'], 'person_id':'stable-person','place_id':'stable-place'}
+    sample = store.sample('stone',limit=5,**scope)
+    assert sample['total'] == 25
+    assert [e['changes']['进度'] for e in sample['rows']] == ['第0项','第6项','第12项','第18项','第24项']
+    assert store.sample('stone',through_revision=4,**scope)['total'] == 3
+    assert store.sample('stone',limit=0,**scope) == {'total':25,'rows':[]}
+    assert store.next_process('stone',after_revision=0)['source_id'] == 'source-0'
+    assert store.next_process('stone',after_revision=27) is None
+    sources = store.for_sources('stone',['subject-activity','source-5'],at=105)
+    assert [r['source_id'] for r in sources] == [f'source-{n}' for n in range(5,-1,-1)]
+    assert sources[0]['matched_sources'] == ['subject-activity','source-5'] and not sources[0]['known_at_cutoff']
+    assert not store.for_sources('stone',['subject-activity'],at=105,known_by=105)
+    assert [r['source_id'] for r in store.for_sources('stone',['line-3'],at=1004,known_by=1004)] == ['source-3']
+    assert not store.for_sources('other',['line-3']) and not store.for_sources('stone',['line-'])
+
+
+@pytest.mark.parametrize(('decision','expected','invalidated'), [
+    ('accept','当时说话者是来访人',True), ('keep','程序判断为登记人',False), ('unknown','尚待核实',True),
+])
+def test_review_of_program_confirmation_with_new_evidence(store, decision, expected, invalidated):
+    store.apply(propose(store,'start',100,{'活动':'参观'}))
+    before = store.current('stone','visit-one')
+    original = store.apply(propose(store,'device',110,{'说话者':'程序判断为登记人'},source='program',
+                                   evidence=['matched-voiceprint'],live_fields=['说话者'],baseline=before))
+    later = propose(store,'new-voice',120,{'说话者':'当时说话者是来访人'},source='main',baseline=before,
+                    field_sources={'说话者':{'occurred_at':118,'evidence':['speaker-correction'],
+                                           'reason':'两人当面说明刚才是来访人开口'}})
+    assert store.apply(later)['status'] == 'stale'
+    assert store.apply(later)['duplicate']
+    snap = SituationStore(store.path).current('stone','visit-two')
+    token = snap['review_refs']['核1']
+    code = next(k for k,v in snap['scope_refs'].items() if v == '说话者')
+    display = snap['review_context']['待重审']['核1']
+    assert '此前会话' in display['原先所据的判断'] and display['提议依据'] == '两人当面说明刚才是来访人开口'
+    assert 'matched-voiceprint' not in str(snap['review_context'])
+    resolution = propose(store,'evaluation',125,{'当时是谁在说话':'模型不应自由覆盖存下的原候选'},
+        session='visit-two',baseline=snap,field_sources={'当时是谁在说话':{
+            'recheck':token,'decision':decision,'reason':'重新对照原声纹与当事人的更正',
+            'evidence':['reviewed-note'],'scope_ref':snap['scope_refs'][code]}})
+    receipt = store.apply(resolution)
+    assert receipt['field_results']['当时是谁在说话'] == {'field':'说话者','value':expected,'decision':decision}
+    assert store.current('stone')['fields']['说话者']['value'] == expected
+    assert not store.current('stone')['review_refs']
+    assert store.apply(resolution) == {**receipt,'duplicate':True}
+    assert store.invalidated_fields('stone',[original['revision']]) == (
+        {original['revision']:{'说话者'}} if invalidated else {})
+    history = store.conflicts('stone',process_id=before['process_id'])
+    assert len(history) == 1 and history[0]['decision'] == decision
+    assert history[0]['proposal']['evidence'] == ['speaker-correction'] and history[0]['proposal']['occurred_at'] == 118
+    assert history[0]['original']['evidence'] == ['matched-voiceprint']
+    assert history[0]['resolution']['reason'] == '重新对照原声纹与当事人的更正'
+    assert store.history('stone')[0]['changes'] == {'说话者':expected}
+    aliases = store.apply(propose(store,'another',130,{'当时是谁在说话':'又得到独立说明'},evidence=['further-evidence']))
+    assert aliases['field_results']['当时是谁在说话']['field'] == '说话者'
+    assert set(store.current('stone')['fields']) == {'活动','说话者'}
+
+
+def test_changes_require_evidence_for_supersession_and_keep_process_boundary(store):
+    first = store.apply(propose(store,'first',100,{'位置':'门边'},evidence=['original-frame']))
+    snap = store.current('stone')
+    scope = snap['scope_refs']['知1']
+    bad = store.apply(propose(store,'same-image',110,{'人物位置':'窗边'},baseline=snap,source='independent-reader',
+        field_sources={'人物位置':{'scope_ref':scope,'evidence':['original-frame'],'supersedes':True}}))
+    assert bad['status'] == 'stale'
+    conflict = store.current('stone')['review_refs']['核1']
+    moved = store.apply(propose(store,'moving',120,{'位置':'走到楼梯旁'},evidence=['stairs-now']))
+    assert not store.invalidated_fields('stone',[first['revision']])
+    stale_resolution = propose(store,'old-review',121,{'位置':'窗边'},baseline=snap,
+        field_sources={'位置':{'recheck':conflict,'decision':'accept','evidence':['review'],'reason':'重新核对'}})
+    assert store.apply(stale_resolution)['status'] == 'stale'
+    corrected = store.apply(propose(store,'amendment',122,{'人物位置':'辨认错了，楼梯旁的人是另一人'},
+        field_sources={'人物位置':{'scope_ref':scope,'evidence':['different-person-confirmed'],'supersedes':True}}))
+    assert corrected['status'] == 'applied'
+    assert store.invalidated_fields('stone',[first['revision'],moved['revision']]) == {moved['revision']:{'位置'}}
+    prior = store.current('stone')
+    new = store.apply(propose(store,'switch',130,{'新活动':'去海边'},start_new=True))
+    assert not store.current('stone')['review_refs']
+    old = store.apply(propose(store,'old-input',131,{'位置':'仍在楼梯'},baseline=prior))
+    assert old['status'] == 'stale'
+    assert not store.conflicts('stone',process_id=new['process_id'])
+    archived = store.conflicts('stone',process_id=first['process_id'])
+    assert any(r['proposal']['value'] == '仍在楼梯' and not r['reviewable'] for r in archived)
+
+
+def test_field_occurrences_and_sources_preserve_each_observation(store):
+    store.apply(propose(store,'batch',140,{'位置':'A图看到门','行为':'B语句说明离开'},
+        evidence=['old-pic','new-speech','unused-speech'], event_refs=['activity'],
+        field_sources={'位置':{'occurred_at':100,'evidence':['old-pic']},
+                       '行为':{'occurred_at':140,'evidence':['new-speech']}}))
+    store.apply(propose(store,'mid',115,{'音乐':'旧图与录音对上了'},evidence=['old-pic']))
+    assert store.for_sources('stone',['new-speech'],at=130) == []
+    assert store.for_sources('stone',['unused-speech']) == []
+    assert store.for_sources('stone',['old-pic'],at=130,limit=1)[0]['source_id'] == 'mid'
+    batch = store.for_sources('stone',['activity'],at=110)[0]
+    assert batch['occurred_at'] == 100 and batch['changes'] == {'位置':'A图看到门'}
+    assert 'new-speech' not in batch['evidence']
+    assert store.for_sources('stone',['new-speech'])[0]['applied_fields'] == ['行为']
+    assert store.current('stone')['fields']['位置']['occurred_at'] == 100
+
+
+def test_ensure_is_idempotent_and_can_share_initial_empty_snapshot(store):
+    empty = store.current('stone')
+    def ensure(ref):
+        return store.ensure_process('stone',source='questions',source_id=ref,session_id='s',occurred_at=100,
+                                    process_id=empty['process_id'],base_revision=empty['revision'])
+    first = ensure('first-question')
+    second = ensure('second-question')
+    assert first['process_id'] == second['process_id'] and second['status'] == 'unchanged'
+    assert ensure('first-question')['duplicate']
+    field = store.apply(propose(store,'first-field',102,{'认识':'是带队参观'},baseline=empty))
+    assert field['process_id'] == first['process_id']
+    store.apply(propose(store,'next',110,{'新过程':'离开'},start_new=True))
+    assert ensure('out-of-date-question')['status'] == 'stale'
+
+
+def test_previous_dispute_can_be_settled_without_replacing_a_later_position(store):
+    store.apply(propose(store,'open',90,{'活动':'走动'}))
+    old = store.current('stone')
+    at_door = store.apply(propose(store,'camera',100,{'位置':'门口'},evidence=['frame-1'],live_fields=['位置']))
+    store.apply(propose(store,'witness',102,{'位置':'当时在长凳旁'},baseline=old,evidence=['speech-1']))
+    upstairs = store.apply(propose(store,'later-camera',110,{'位置':'随后到了楼上'},evidence=['frame-2']))
+    snap = store.current('stone')
+    assert '此后登记的判断' in snap['review_context']['待重审']['核1']
+    result = store.apply(propose(store,'review',112,{'位置':'长凳旁'},baseline=snap,
+        field_sources={'位置':{'recheck':snap['review_refs']['核1'],'decision':'accept','reason':'证人解释的是先前那一刻',
+                               'evidence':['witness-detail']}}))
+    assert result['status'] == 'reviewed' and result['applied_fields'] == []
+    assert result['field_results']['位置']['historical_only']
+    assert store.current('stone')['fields']['位置']['value'] == '随后到了楼上'
+    assert store.invalidated_fields('stone',[at_door['revision'],upstairs['revision']]) == {at_door['revision']:{'位置'}}
+    assert store.history('stone')[0]['field_details']['位置']['value'] == '当时在长凳旁'
+
+
+def test_reversal_after_explicit_upholding_invalidates_both_old_citations(store):
+    store.apply(propose(store,'open',90,{'活动':'对话'}))
+    before = store.current('stone')
+    a = store.apply(propose(store,'program',100,{'说话者':'登记人'},evidence=['clip-a']))
+    store.apply(propose(store,'ambiguous',101,{'说话者':'来访者'},baseline=before,evidence=['clip-b']))
+    snap = store.current('stone')
+    kept = store.apply(propose(store,'uphold',104,{'说话者':'仍沿用程序判断'},baseline=snap,
+        field_sources={'说话者':{'recheck':snap['review_refs']['核1'],'decision':'keep','reason':'当时的异议不足',
+                              'evidence':['review-a']}}))
+    scope_ref = next(name for name in store.current('stone')['scope_refs'].values() if name == '说话者')
+    store.apply(propose(store,'correction',110,{'说话者':'当事人更正，当时是另一人'},
+        field_sources={'说话者':{'scope_ref':scope_ref,'supersedes':True,'evidence':['speaker-confirms-correction']}}))
+    assert store.invalidated_fields('stone',[a['revision'],kept['revision']]) == {
+        a['revision']:{'说话者'},kept['revision']:{'说话者'}}
+
+
+def test_replaying_same_old_evidence_with_new_activity_id_does_not_revive_a_retracted_claim(store):
+    original = store.apply(propose(store,'old-activity',100,{'在场':'原来的甲在场'},source='main',evidence=['old-clip']))
+    current = store.current('stone')
+    field = current['scope_refs']['知1']
+    store.apply(propose(store,'human-correction',110,{'在场':'当事人纠正，原来是乙'},source='main',
+        field_sources={'在场':{'scope_ref':field,'evidence':['independent-correction'],'supersedes':True}}))
+    replay = store.apply(propose(store,'regenerated-activity',120,{'在场':'重跑旧判断，还是甲'},source='main',
+                                 field_sources={'在场':{'scope_ref':field,'evidence':['old-clip'],'occurred_at':100}}))
+    assert replay['status'] == 'unchanged' and not replay['applied_fields']
+    assert not store.current('stone')['review_refs']
+    assert store.current('stone')['fields']['在场']['value'] == '当事人纠正，原来是乙'
+    assert store.invalidated_fields('stone',[original['revision']]) == {original['revision']:{'在场'}}
+
+
+def test_separate_people_and_places_in_one_speech_batch(store):
+    event = store.apply(propose(store,'interview',120,{'在画室':'甲在画室解释灯光','在大厅':'乙在大厅说明音响'},
+        person_ids=['A','B'],evidence=['line-a','line-b','activity'],event_refs=['activity'],
+        field_sources={'在画室':{'person_ids':['A'],'place_id':'画室','evidence':['line-a'],'occurred_at':100},
+                       '在大厅':{'person_ids':['B'],'place_id':'大厅','evidence':['line-b'],'occurred_at':120}}))
+    journey = store.sample('stone',process_id=event['process_id'])['rows'][0]
+    assert set(journey['place_ids']) == {'画室','大厅'} and journey['place_id'] == ''
+    assert set(journey['person_ids']) == {'A','B'} and len(journey['changes']) == 2
+    for scope in ({'person_id':'A'},{'place_id':'画室'},{'place_id':'画室','person_id':'A'}):
+        sampled = store.sample('stone',**scope)
+        assert sampled['total'] == 1
+        row = sampled['rows'][0]
+        assert row['changes'] == {'在画室':'甲在画室解释灯光'} and row['evidence'] == ['line-a']
+        assert row['person_ids'] == ['A'] and row['place_ids'] == ['画室'] and row['occurred_at'] == 100
+        assert store.history('stone',**scope)[0] == row
+    assert store.sample('stone',person_id='A',place_id='大厅') == {'rows':[],'total':0}
+    assert store.for_sources('stone',['activity','line-a'])[0]['person_ids'] == ['A']
+    assert store.for_sources('stone',['interview','line-b'])[0]['changes'] == {'在大厅':'乙在大厅说明音响'}
+    assert not store.for_sources('stone',['interview','line-b'],person_id='A')
+    assert store.for_sources('stone',['activity'],person_id='B')[0]['evidence'] == ['activity','line-b']
+
+    # Run the normal reflection assembler, result validator and experience store.
+    # Only the language model and the final episodic-memory backend are local test doubles.
+    from datetime import datetime, timezone
+    import json
+    from types import SimpleNamespace
+    from jshi.memory.contracts import BackendIngestResult, MemoryBatch, MemoryExperience
+    from jshi.memory.shell import MemoryShell
+    from jshi.models import ModelResponse
+    from jshi.reflection.executor import ReflectionExecutor
+    from jshi.reflection.memory_store import ReflectionMemoryStore
+    from jshi.subject import SubjectRepository
+
+    packets = []
+    def generate(request):
+        packet = json.loads(request.input_text)
+        packets.append(packet)
+        return ModelResponse(text=json.dumps({'experiences':[{'content':'位置与灯光要分别核对','sources':['E1']}]}),
+                             model='local-test')
+    memories = ReflectionMemoryStore(store.path.parent/'reflection.sqlite3')
+    process = SimpleNamespace(repository=SubjectRepository(store.path),situation=store)
+    worker = ReflectionExecutor(process,SimpleNamespace(),memories,SimpleNamespace(name='local-test',generate=generate))
+    worker.handlers['situation']('stone',{'scope':'person','key':'A'})
+    assert [r['更新'] for r in packets[0]['过程材料']] == [{'在画室':'甲在画室解释灯光'}]
+    experience = memories.situation_experiences('stone','person','A')[0]
+    assert experience['person_ids'] == ['A'] and experience['place_ids'] == ['画室']
+    assert experience['source_refs'][0]['evidence'] == ['line-a']
+
+    deliveries = []
+    def ingest(batch):
+        deliveries.extend(batch.experiences)
+        return BackendIngestResult(subject_id='stone',stored_marks={})
+    shell = MemoryShell(SimpleNamespace(ingest_batch=ingest))
+    shell.situation = store
+    when = datetime.fromtimestamp(125,timezone.utc)
+    item = MemoryExperience('stone','甲的这段经历',{'甲':'A'},source_ids=('activity','line-a'),
+                            segment_id='segment-a',occurred_at=when)
+    shell.ingest_batch(MemoryBatch('test','stone',(item,),1,2,('segment-a',)))
+    assert '甲在画室解释灯光' in deliveries[0].text and '音响' not in deliveries[0].text
+
+
+def test_legacy_event_with_only_whole_group_attribution_remains_queryable(store):
+    store.apply(propose(store,'legacy',100,{'共同记录':'当时一起参观'},person_ids=['A','B'],
+                        place_id='旧地点',evidence=['legacy-input']))
+    # The original schema knew one place and one participant group for the entire event.
+    with sqlite3.connect(store.path) as db:
+        db.execute("update situation_events set field_details='{}',granular=0,event_refs='[]'")
+        db.execute('delete from situation_field_members')
+    restored = SituationStore(store.path)
+    for event in (restored.history('stone',person_id='A',place_id='旧地点')[0],
+                  restored.sample('stone',person_id='B',place_id='旧地点')['rows'][0],
+                  restored.for_sources('stone',['legacy-input'],person_id='A')[0]):
+        assert event['changes'] == {'共同记录':'当时一起参观'}
+        assert event['person_ids'] == ['A','B'] and event['place_ids'] == ['旧地点']
+        assert event['evidence'] == ['legacy-input']

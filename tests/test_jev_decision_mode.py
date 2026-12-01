@@ -33,7 +33,7 @@ def run(result=None, *, bound=True, outputs=None, callback=None, current=None, b
     config = defaults()
     config['mode'] = 'active'
     result = result or decision()
-    model = Model(outputs if outputs is not None else [preparation()])
+    model = Model(outputs or [])
     gate = VoiceJEV(model, mode='decision', fallback_models=[])
     batch = batch or [{'n': 1, 'who': 'P1', 'text': '请解释一下', 'source': 'web_text' if bound else 'audio',
                       'speaker': {'method': 'user_selected' if bound else 'voiceprint'},
@@ -42,19 +42,20 @@ def run(result=None, *, bound=True, outputs=None, callback=None, current=None, b
     return gate.decide_batch('stone', batch, [], delivery, on_entry=callback, is_current=current), model
 
 
-def test_bound_input_skips_identity_and_uses_preparation():
+def test_bound_input_on_old_decision_protocol_hands_off_without_chat():
     value, model = run()
     assert not value.model_error and value.route == 'main'
     assert value.items[0].speaker_pick == 'P1'
-    assert [r.purpose for r in model.requests] == ['voice_jev_prepare']
+    assert not model.requests and value.main_prompt_hint['level'] == 1
+    assert value.process_refs == ('I1',) and value.needs_main_review
     assert value.stage_records[0]['stage'] == 'decision_entry'
 
 
-def test_voice_identity_and_preparation_share_entry():
+def test_voice_identity_on_old_decision_protocol_is_the_only_chat_request():
     identity = {'items': entry()['items'], 'source_conflict': False}
-    value, model = run(bound=False, outputs=[identity, preparation()])
+    value, model = run(bound=False, outputs=[identity])
     assert not value.model_error and value.items[0].speaker_level == '确定'
-    assert [r.purpose for r in model.requests] == ['voice_jev_identity', 'voice_jev_prepare']
+    assert [r.purpose for r in model.requests] == ['voice_jev_identity']
     assert '不选择路由' in model.requests[0].system_extra
 
 
@@ -82,25 +83,28 @@ def test_stop_before_identity_and_no_duplicate_callback():
 def test_stop_and_tool_operation_is_silent_l1():
     calls = []
     value, _ = run(decision(effect='stop', work='required'),
-                   outputs=[preparation(waiting_reply='好的')], callback=lambda v: calls.append(v))
+                   callback=lambda v: calls.append(v))
     assert len(calls) == 1 and value.silent_operation
     assert value.route == 'main' and value.main_prompt_hint['level'] == 1
     assert not value.direct_reply and not value.waiting_reply
 
 
-def test_uncertain_falls_back_once_and_reuses_split_preparation():
-    value, model = run(decision(address='uncertain'), outputs=[entry(), preparation()])
+def test_uncertain_falls_back_to_complete_entry_with_main_hint():
+    first = entry(front=preparation(level=2))
+    value, model = run(decision(address='uncertain'), outputs=[first])
     assert value.route == 'main' and not value.model_error
-    assert [r.purpose for r in model.requests] == ['voice_jev_entry', 'voice_jev_prepare']
+    assert value.main_prompt_hint['level'] == 2 and value.process_refs == ('I1',)
+    assert [r.purpose for r in model.requests] == ['voice_jev_entry']
+    assert '回应许可与材料可用性' in model.requests[0].input_text
     assert sum(r['stage'] == 'decision_fallback' for r in value.stage_records) == 1
 
 
 def test_source_conflict_falls_back_without_restoring_stopped_answer():
     value, model = run(decision(effect='stop'), bound=False,
-        outputs=[{'items': entry()['items'], 'source_conflict': True}, entry(), preparation()], callback=lambda v: 9)
+        outputs=[{'items': entry()['items'], 'source_conflict': True}, entry()], callback=lambda v: 9)
     assert value.control == 'stop' and value.silent_operation and value.applied_epoch == 9
     assert not value.model_error and value.route == 'main'
-    assert [r.purpose for r in model.requests] == ['voice_jev_identity', 'voice_jev_entry', 'voice_jev_prepare']
+    assert [r.purpose for r in model.requests] == ['voice_jev_identity', 'voice_jev_entry']
 
 
 def test_stale_never_calls_identity_or_split():
@@ -116,10 +120,10 @@ def test_stale_never_calls_identity_or_split():
 def test_multiple_inputs_do_not_call_decision_bridge():
     rows = [{'n': n, 'who': 'P1', 'text': '半句', 'candidates': [{'who': 'P1'}]} for n in (1, 2)]
     first = entry(items=entry()['items'] + [dict(entry()['items'][0], i=2)], process_refs=['I1', 'I2'])
-    value, model = run(batch=rows, outputs=[first, preparation()])
+    value, model = run(batch=rows, outputs=[first])
     assert not value.model_error
     assert value.stage_records[0]['reason'] == 'unsupported_scope'
-    assert model.requests[0].purpose == 'voice_jev_entry'
+    assert [r.purpose for r in model.requests] == ['voice_jev_entry']
 
 
 @pytest.mark.parametrize('provider', ['bailian', 'typesafe'])
@@ -166,7 +170,8 @@ def test_bridge_uses_host_loop_and_frozen_configuration(tmp_path, mode):
     asyncio.run(scenario())
 
 
-def test_voice_host_runs_decision_identity_and_main_once(process):
+@pytest.mark.parametrize('prepare_times_out', [False, True])
+def test_voice_host_keeps_accepted_entry_and_runs_main_once(process, prepare_times_out):
     from jshi.app.voice import VoiceConversation
     from jshi.models import ModelResponse, ResponsePlan
     from jshi.voice.volc import Transcript
@@ -176,18 +181,19 @@ def test_voice_host_runs_decision_identity_and_main_once(process):
             return ModelResponse(model='quiet', response_plan=ResponsePlan(mode='ignore'))
     process.cognition = Quiet()
     process.style_packs.set('stone', 'smith')
-    identity = {'items': [{'i': 1, 'person': 'unknown', 'certainty': 'unknown', 'why': '声音不足'}],
-                'source_conflict': False}
-    model = Model([identity, preparation()])
+    model = Model([])
     async def scenario():
         async def send(message):
             pass
-        voice = VoiceConversation(process, 'stone', FakeCloud(), send,
+        voice = VoiceConversation(process, 'stone', FakeCloud(), send, timeout_s=.15 if prepare_times_out else 3,
                                   jev=VoiceJEV(model, mode='decision', fallback_models=[]))
         voice.decisions.config['mode'] = 'active'
         calls = []
+        release = asyncio.Event()
         async def decide(purpose, state, **kwargs):
             calls.append(purpose)
+            if prepare_times_out and len(calls) == 2:
+                await release.wait()
             return native_answer(kwargs['questions'])
         voice.decisions.decide = decide
         try:
@@ -197,7 +203,14 @@ def test_voice_host_runs_decision_identity_and_main_once(process):
             assert calls == ['entry', 'entry'], [r.input_text for r in model.requests]
             assert len(process.cognition.requests) == 1 and voice.epoch == 1
             assert [r.purpose for r in model.requests if r.purpose != 'voice_jev_scene'] == []
+            diagnostics = [row.content for row in process.repository.list_history('stone')
+                           if row.event_type == 'voice_jev_diagnostics'][-1]
+            assert diagnostics['timed_out'] == prepare_times_out
+            assert diagnostics['route'] == 'main' and diagnostics['process_refs'] == ['I1']
+            assert diagnostics['front_choice'] == 'main_silent'
         finally:
+            release.set()
+            await asyncio.gather(*voice.jev_running, return_exceptions=True)
             await voice.close()
     asyncio.run(scenario())
 
@@ -291,9 +304,9 @@ def test_final_identity_request_joins_voice_presence_scene_and_textual_visual_ba
             bridge.report=lambda *_: None
         delivery['_decision_entry']=bridge
     identity = {'items':entry()['items'],'source_conflict':False}
-    outputs = {'split':[entry(),preparation()], 'combined':[{**entry(),'preparation':preparation()}],
+    outputs = {'split':[entry(front=preparation())], 'combined':[{**entry(),'preparation':preparation()}],
                'legacy':[{**entry(),'level':2,'route':'main','recall_memory':False,'reply':''}],
-               'identity-review':[identity,preparation()], 'native-decisions':[]}
+               'identity-review':[identity], 'native-decisions':[]}
     model = Model(outputs[variant])
     mode = 'decision' if delivery.get('_decision_entry') else variant
     result = VoiceJEV(model,mode=mode,fallback_models=[]).decide_batch('stone',batch,[],delivery)

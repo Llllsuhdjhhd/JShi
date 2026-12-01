@@ -6,6 +6,18 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def _restore_process_overlay():
+    """CLI tests boot in this interpreter and install a process-wide config."""
+    from jshi.core import param_overlay
+
+    previous = param_overlay.current_snapshot(), param_overlay._pinned
+    try:
+        yield
+    finally:
+        param_overlay._current, param_overlay._pinned = previous
+
+
+@pytest.fixture(autouse=True)
 def _pin_memory_control_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pin the in-process memory-control default clock to noon UTC.
 

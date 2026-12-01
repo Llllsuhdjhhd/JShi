@@ -80,11 +80,11 @@ PERSONA_SITUATION_NOTE = """读片场与回忆时，留意时间、地点、人�
 地点若写在叙述里也要认清，不另开字段。"""
 
 SOURCE_PRIORITY_NOTE = """【来源谁优先】
-较弱来源不能覆盖较强来源；冲突时不要自行圆成一套，保持不确定，或只在对象确认里提出。
-- 本轮对方刚说的事实（【此时的输入】）高于片场和回忆里的旧说法。
+来源冲突时，核对各自的依据；暂时无法判定就保留分歧。
+- 本轮原话能确定对方说了什么，所述事实结合相应证据核对。
 - 每条话是谁说的，以本条标注的说话人为准；只有一个说话人时使用【说话人】。知道谁说话，不等于知道他在对谁说。已明确绑定的对象归属，高于正文里自报的名字；自报不能自行改变归属。
 - 程序明确提供的姓名关联、对象合并或声纹关联也属于身份依据；按关联理解旧称呼，不因显示名称不同就否认同一对象。
-- 片场里已有的场面高于本轮新召回的回忆。
+- 片场与回忆不一致时，比较来源、事件时间和适用范围。
 - 回忆高于你自己的推断。推断不能写成已经发生。
 不得把：推测当成事实；计划当成已完成；工具请求当成已经执行的结果；「（未开口）」当成已经出口；过时信息当成当前事实；别人的话或经历安到当前说话人身上。"""
 
@@ -189,7 +189,8 @@ PERSONA_OUTPUT_RULES = """【你的输出】
 
 
 def format_zone_budget_note(
-    current: int, cap: int, *, tool_chars: int = 0, tool_cap: int = 0, pending_chars: int = 0
+    current: int, cap: int, *, tool_chars: int = 0, tool_cap: int = 0, pending_chars: int = 0,
+    grade_blocks: bool = False,
 ) -> str:
     """每轮写入 user 的字数行，避免模型自己数块、把空 edit 当合法。
 
@@ -208,10 +209,8 @@ def format_zone_budget_note(
         )
     else:
         remain = cap - current
-        note = (
-            f"【片场字数】当前 {current} 字 / 上限 {cap} 字，未超限，还剩 {remain} 字。"
-            "无回忆要 add、也不必删改时，edit 可为 []。"
-        )
+        note = f"【片场字数】当前 {current} 字 / 上限 {cap} 字，未超限，还剩 {remain} 字。"
+        note += "保留的块仍按重要性分档。" if grade_blocks else "无回忆要 add、也不必删改时，edit 可为 []。"
     if tool_cap:
         note += (
             f"\n【工具块】占 {tool_chars} 字 / 上限 {tool_cap} 字，单独一档，不占上面的片场字数。"
@@ -219,7 +218,8 @@ def format_zone_budget_note(
         )
     if pending_chars:
         note += (f"\n【待追加材料】{pending_chars}字；全部保留后约{current + pending_chars}字，"
-                 f"超出上限{max(0, current + pending_chars - cap)}字。结合上下文舍弃无用新A块并清理旧块，保留必要事实与交付边界。")
+                 f"超出上限{max(0, current + pending_chars - cap)}字。")
+        note += ("按需舍弃无用的新A块并清理旧块。" if grade_blocks else "清理无用旧块，给本轮新增材料留出空间。")
     return note
 
 # --------------------------------------------------------------------------- #
@@ -355,7 +355,7 @@ SMITH_VALUE_NARRATION = "我是匠石，是一段程序。我喜欢学习新的�
 
 
 WRITE_MATERIAL_NOTE = """【写场】
-片场是供后续交往继续使用的当前情境记录：保留正在发生的事情、相关的过往、人物关系和未了结事项，使下一轮能接着这一轮往下走。写场就是根据新材料更新这份记录，有取舍地保留、补入和删改；不另行生成回应。
+整理主认知片场，记下匠石经历了什么、与谁交往、事情进展到哪里。根据新材料更新仍有用的过往和未了结事项，供下一轮接续。
 
 【本次合批整理的输入输出】若存在，覆盖一个或多个未整理轮次：以这份时间线为完整新进展，本轮原话和回应已经包含其中，不重复录入。程序在 edit 后按顺序保存合批事件；保持准备说、已播出、未开口、人物暂定等标记。
 
@@ -364,13 +364,12 @@ WRITE_MATERIAL_NOTE = """【写场】
 2. 【你此时的回忆】：本轮想起的过往经历，为理解和延续当前交往提供背景；选择相关且值得继续留用的部分写入片场。
 3. 【此时的片场】：本轮更新之前已经保留的情境记录，包含此前的交往、相关回忆和待办事项；结合本轮材料判断哪些仍有用、哪些需要更新。
 4. 【你的回应】：主认知针对本次输入生成的回应，包括语言、动作和未开口事项。它与本轮输入共同构成本轮交往，应尽量保留。
-这四项共同决定更新后的片场，不把其中任何一项仅定义为操作对象或参考。
 
 人物肖像、相处经验等是参考材料，用于理解人物和交往关系，不当作新发生的事件搬入片场。字数预算和文风分别约束篇幅与表达。
-【此时的输入】只包含本批新内容及其识别标注，过往内容以已有片场和回忆为准。沿用入口给出的人物归属，保留“可能”“不确定”“上下文推测”等标记，不把暂定对象改成已确认。独立人物判断的候选资料、分数和next_jev_note不属于本次写场材料，不假设它们已经提供。
+沿用输入材料中的逐句人物归属，保留“可能”“不确定”“上下文推测”等标记。有明确的归属更正时，只更新对应原话。
 
 二、取舍原则
-- 程序追加的“我准备说”和“（播放器”开头的块记录交付状态，不得mod改写；过时整块可删。不得用add另造已播出结论。准备、开始播放、整句播完和中断必须分开；只认可播放器确认的完成片段，不把partial_text整句当成已听完。
+- “我准备说”和“（播放器”开头的块记录交付状态，不得mod改写，过时整块可删。准备、起播、播完和中断分别记录，已播内容以播放器确认的片段为准。
 - 优先保留本轮输入和回应的实质，以及当前话题、重要事实、约定和未了结事项。
 - 主要整理此前积累的片场：删过时、重复或已无关的内容；需要修改时保留事实、对象归属和事情的先后关系。
 - 回忆只补当前需要的部分，不全量搬入，也不重复已有内容。参考性的判断不能改写成已经发生的事实。
@@ -384,10 +383,10 @@ WRITE_EDIT_RULES = """【edit 规则】
 - add：{"op":"add","text":"……"}，补入选定的回忆；不要填 id，不重复本轮输入、回应或已有内容。
 - del：{"op":"del","id":"B3"}，删除已有块。
 - mod：{"op":"mod","id":"B3","text":"改写后的整块"}，替换已有块；保留重要事实，不把删掉的具体内容写成仍然存在。事实装不下时整块删除，不用一句概括冒充完整材料。
-块号只用本次【此时的片场】提供的编号，不自造、不重排；B1 是固定自我介绍，不删改。add / mod 正文不要自写块号和这个方括号。
-时间须分清：B7[5分钟前] 是记下这块产生的时间；回忆 [1年前]（lux）中的方括号是经历发生时间。必要的事件时间、地点写在正文，例如“一年前的黄山之行”，不改成今天发生。
+编辑已有块时，引用【此时的片场】中的原编号。B1 是固定自我介绍，不删改。add 或 mod 的正文中省略块号和记录时间标签。
+已有块方括号内是记录时间，回忆方括号内是经历发生时间。事实所需的事件时间和地点保留在正文中。
 按【片场字数】控制篇幅，不自行估算：超限时必须先删无关、过时或重复的整块，再压短有用的旧块；压短时保留人名、时间、数字、标题、来源和原话中的事实，装不下就整块删除。为程序随后追加本轮输入和回应留出余量，总正文上限 {zone_chars} 字。
-未超限且无需增删改，edit 可为 []。程序先执行 del / mod，再加入 add，最后追加本轮输入和回应。"""
+程序先执行 del / mod，再加入 add，最后追加保留的本轮事件。"""
 
 
 def _persona_write_instruction(style_note: str, *, material_note: str = WRITE_MATERIAL_NOTE) -> str:
@@ -416,7 +415,7 @@ AQIU_WRITE_INSTRUCTION = _persona_write_instruction(
 )
 
 SMITH_WRITE_MATERIAL_NOTE = """【写场】
-整理供下一轮交往继续使用的片场。先理解本次交往怎样承接已有情境，再更新记录；不生成对外回应。
+整理主认知片场，记下匠石经历了什么、与谁交往、事情进展到哪里。结合本批事件更新记录，供下一轮接续。
 
 一、材料及用途
 - 【此时的片场】是此前保存的完整情境。以它为基础判断哪些仍适用、哪些应更新或清理；B编号用于引用已有块。
@@ -432,7 +431,7 @@ SMITH_WRITE_MATERIAL_NOTE = """【写场】
 
 回应生成不等于交付完成，动作意图不等于已执行。准备说、开始播放、部分播出、整句播完和中断按实际记录分别理解，只认可播放器确认的完成片段。已有“我准备说”或“（播放器”开头的块不得mod为另一种交付事实，过时可整块删除，也不另造已播出结论。
 
-回忆只补当前需要的部分，不全量搬入或重复已有经历。未开口事项仍需告知或处理就保留，已经告知、解决或失去意义就清理；未再提起不表示已经结束。不写推理过程，不猜测缺失的输入、回应或执行结果。
+未开口事项仍需告知或处理就保留，已经告知、解决或失去意义就清理；未再提起不表示已经结束。不写推理过程，不猜测缺失的输入、回应或执行结果。
 
 三、提交结果
 输出edit更新已有B块、补入必要历史内容，并为保留内容和新A块标tier。程序执行增删改后按清单顺序保存保留的合批事件。新A块可用del舍弃无用或重复材料，不能add或mod；原始事件仍留在程序记录。背景材料也须结合上下文判断，不因未触发回应就忽略，不机械丢弃短确认。重要承诺、纠正及必要交付边界应保留。正文不重复输出。"""
@@ -448,10 +447,10 @@ SCENE_TIER_NOTE = """【片场块重要性分档】
 2档：理解和接续当前话题有用的背景、关联经历与进展；
 3档：完整情境中可保留、但短版可以省略的补充细节。
 档位表示保留优先级，不是时间排序；不要改事实、改变先后关系或把所有块机械标为1。
-对本轮保留的已有块，包括未mod的块，输出 {"op":"tier","id":"B2","tier":1}。引用更新前的B编号，删除的块不用分档。add可直接带tier，不另抄正文。
-【本次合批整理的输入输出】中的A1、A2等是待保存的新块；输出 {"op":"tier","id":"A1","tier":2}标记其tier；不需保留的新块用 {"op":"del","id":"A1"} 舍弃。不用add重复写入，不得mod新块。B1固定自述始终保留。
+已有B块沿用原档位，仅在需要改档时按原编号给出tier。B1固定自述由程序保留。块旁字数由程序计算。批量删除用一条del列出选中的编号，例如{"op":"del","id":"B4,B8-B12"}。范围含首尾，仅合并确定都要删除的块。
+程序保存本批保留的A块原文。清单里每个A编号各给一项：保留用tier并选档，舍弃用del。仅在【你此时的回忆】中有值得补入的旧经历时用add，写正文与档位。
 有交付计划或播放器事实时，保留重要状态的相关上下文，不能把未播计划当已播出。程序按1、1+2、1+2+3读取短、中、全三个视图，不再调用模型生成另两份。
-只输出一个JSON对象：{"edit":[...]}。分类只写编号与tier，不重复块正文。"""
+只输出一个JSON对象。格式示例（编号和档位按实际材料选择）：{"edit":[{"op":"tier","id":"A1","tier":2},{"op":"tier","id":"A2","tier":1}]}。没有A块、也无需其他编辑或分档时输出 {"edit":[]}。"""
 
 
 SMITH_WRITE_INSTRUCTION = SMITH_WRITE_INSTRUCTION.replace(
@@ -716,20 +715,24 @@ def reply_instruction_for(
     text = pack.reply_instruction
     if not text:
         return ""
+    from jshi.core.scene_updates import COMPACT_SCENE_UPDATE_NOTE, SCENE_UPDATE_NOTE
+    update_note = SCENE_UPDATE_NOTE
     if pack.pack_id == SMITH:
         from jshi.core.prompt_profile import PromptProfile, valid_level
         from .prompt_levels import smith_reply
-        text = smith_reply(text, PromptProfile(valid_level(prompt_level), prompt_modules))
+        profile = PromptProfile(valid_level(prompt_level), prompt_modules)
+        text = smith_reply(text, profile)
+        if profile.level == 3:
+            update_note = COMPACT_SCENE_UPDATE_NOTE
     if zone_chars:
         text = text.replace("{zone_chars}", str(zone_chars))
-    from jshi.core.scene_updates import SCENE_UPDATE_NOTE
     text = text.replace('字段为mode、reply、action、unsaid、reason、reply_targets。',
                         '字段为mode、reply、action、unsaid、reason、reply_targets、scene_updates；无认识更新时scene_updates填[]。')
     text = text.replace('"reason":"","reply_targets":[]}',
                         '"reason":"","reply_targets":[],"scene_updates":[]}')
     text = text.replace('沿用入口对象归属，只处理当前输入与反应；人物复判由独立流程处理，本轮不输出人物判断。', '')
     boundary = '入口归属是输入标注；有具体反证可保留不同理解，不能直接改档案或声音归属。是否接话、如何理解及行动由主认知独立判断。'
-    return text + '\n' + boundary + '\n' + SCENE_UPDATE_NOTE
+    return text + '\n' + boundary + '\n' + update_note
 
 
 def boot_instruction_for(
@@ -745,6 +748,7 @@ def write_instruction_for(
     registry: StylePackRegistry | None = None,
     *,
     zone_chars: int = 0,
+    has_fixed_intro: bool | None = None,
 ) -> str:
     """写场调用（②）的指令：木头空（用 WriteZoneSkill 默认），人格用专用「只写场」指令。"""
     pack = (registry or DEFAULT_REGISTRY).resolve(pack_id)
@@ -753,10 +757,13 @@ def write_instruction_for(
         return ""
     if pack.pack_id == SMITH:
         text += "\n\n" + SCENE_TIER_NOTE
+    if not (pack.value_narration if has_fixed_intro is None else has_fixed_intro):
+        text = text.replace("B1 是固定自我介绍，不删改。", "已有场景块从 B1 起编号，按内容编辑。")
+        text = text.replace("B1固定自述由程序保留。", "")
     if zone_chars:
         text = text.replace("{zone_chars}", str(zone_chars))
-    from jshi.core.scene_updates import SCENE_UPDATE_READING
-    return text + '\n' + SCENE_UPDATE_READING
+    from jshi.core.scene_updates import SCENE_WRITE_READING
+    return text + '\n' + SCENE_WRITE_READING
 
 
 def schema_for(
@@ -818,18 +825,33 @@ def reply_schema_for(
 def write_schema_for(
     pack_id: str | None,
     registry: StylePackRegistry | None = None,
+    *, append_only_ids: tuple[str, ...] | None = None,
 ) -> Mapping | None:
     """写场只用一个edit契约；Smith增加块的重要性tier标记。"""
     pack = (registry or DEFAULT_REGISTRY).resolve(pack_id)
     if not pack.instruction:
         return None
     result = _edit_schema(pack.schema)
-    if pack.pack_id == SMITH and result:
+    if result:
         from copy import deepcopy
         result = deepcopy(result)
-        props = result["properties"]["edit"]["items"]["properties"]
-        props["op"] = {"enum": ["add", "del", "mod", "tier"]}
-        props["tier"] = {"type": "integer", "enum": [1, 2, 3]}
+        result["required"] = ["edit"]
+        result["additionalProperties"] = False
+        item = result["properties"]["edit"]["items"]
+        item["required"] = ["op"]
+        item["additionalProperties"] = False
+        if pack.pack_id == SMITH:
+            props = item["properties"]
+            props["op"] = {"enum": ["add", "del", "mod", "tier"]}
+            props["tier"] = {"type": "integer", "enum": [1, 2, 3]}
+            if append_only_ids is not None:
+                del props["text"]
+                props["op"] = {"enum": ["tier", "del"]}
+                item["required"] = ["op", "id"]
+                if append_only_ids:
+                    props["id"] = {"enum": list(append_only_ids)}
+                else:
+                    result["properties"]["edit"]["maxItems"] = 0
     return result
 
 

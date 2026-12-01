@@ -100,6 +100,7 @@ def select_recall_views(groups, store, subject, question, level, photo_limit, en
 
     refs = {f'R{number}': frame for frame, number in selected.items()}
     overviews, descriptions, described = [], [], set()
+    description_refs = {}
     instruction_added = False
     for group in ranked:
         ordered = sorted((s for _, s in group), key=lambda s: s['captured'] or 0)
@@ -128,7 +129,12 @@ def select_recall_views(groups, store, subject, question, level, photo_limit, en
             if len(detail) + 2 < description_limit:
                 detail += observation_excerpt(description, terms, description_limit - len(detail))
             status = '，仅文字索引' if number > overview_limit or not enabled else ''
-            lines.append(f'{label}（R{number}，{when}{status}）{detail}')
+            previous_ref = description_refs.get(detail)
+            if detail and previous_ref:
+                detail = f'当时描述同{previous_ref}。'
+            elif detail:
+                description_refs[detail] = f'R{number}'
+            lines.append(f'{label}（R{number}，{when}{status}）当时的画面：{detail}')
             if enabled and number <= overview_limit:
                 overviews.append(dict(kind='image', role='memory_overview', reference=frame,
                                       label=label, time_label=when))

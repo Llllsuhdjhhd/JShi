@@ -20,11 +20,11 @@ from tests.test_voice import FakeCloud,process
     (.151, .99, None), (.1, 1., None), (float('nan'), 1., None),
 ])
 @pytest.mark.parametrize('source', ['voiceprint', 'repeated_short_audio'])
-def test_user_score_thresholds_use_raw_same_person_scores_for_all_durations(voice, mlp, expected, source):
+def test_score_thresholds_only_confirm_independently_measured_original_audio(voice, mlp, expected, source):
     from jshi.voice.identity_comparison import score_confirmation
     result = score_confirmation([{'object_id':'lux','score':voice,'source':source}],
-        {'ranking':[{'object_id':'lux','score':mlp,'verified':False,'repeated_short_audio':True}]})
-    assert result.get('confirmation', {}).get('rule') == expected
+        {'ranking':[{'object_id':'lux','score':mlp,'verified':False,'repeated_short_audio':source == 'repeated_short_audio'}]})
+    assert result.get('confirmation', {}).get('rule') == (None if source == 'repeated_short_audio' else expected)
 
 
 def test_thresholds_do_not_mix_people_or_promote_ambiguous_mixed_audio():
@@ -39,7 +39,7 @@ def test_thresholds_do_not_mix_people_or_promote_ambiguous_mixed_audio():
     assert not score_confirmation(voices, {'overlap':True})
 
 
-def test_short_confirmation_survives_model_material_compaction(process):
+def test_short_comparison_stays_visible_without_automatic_confirmation(process):
     from jshi.voice.jev_material import build_snapshot
     async def run():
         async def send(message): pass
@@ -53,11 +53,11 @@ def test_short_confirmation_survives_model_material_compaction(process):
                                0,800,input_id='clip')
             batch = c._jev_batch([u])
             joint = batch[0]['joint_evidence']
-            assert joint['confirmation']['p'] == joint['voice']['p']
-            assert 'object_id' not in joint['confirmation']
+            assert 'confirmation' not in joint
+            assert joint['voice']['p'] == joint['mlp']['p']
             payload = {'input':{'lines':[{'evidence_ref':'I1','joint_evidence':joint}]}}
             snapshot = build_snapshot(payload, batch, {})
-            assert snapshot['evidence'][0]['joint']['confirmation'] == joint['confirmation']
+            assert 'confirmation' not in snapshot['evidence'][0]['joint']
         finally: await c.close()
     asyncio.run(run())
 
@@ -194,7 +194,8 @@ def test_stale_model_outputs_are_reference_candidates_not_strong_jev_evidence(pr
 
 @pytest.mark.parametrize('voice,mlp', [(.436, 0.), (.290, 1.), (.16, .999)])
 @pytest.mark.parametrize('mode', ['split', 'combined'])
-def test_score_confirmation_reaches_final_speaker_even_when_model_says_unknown(process, voice, mlp, mode):
+@pytest.mark.parametrize('repeated',[False,True])
+def test_original_audio_may_confirm_but_repeated_short_audio_only_identifies_a_candidate(process, voice, mlp, mode, repeated):
     class UnknownModel:
         def generate(self, request):
             answer = {'participation':{'basis':'当前无表达','verdict':'idle'},'interaction':'none', 'items':[{'i':1,'person':'unknown','certainty':'unknown','why':'短句证据不足'}],
@@ -206,13 +207,20 @@ def test_score_confirmation_reaches_final_speaker_even_when_model_says_unknown(p
         async def send(message): pass
         c=VoiceConversation(process,'stone',FakeCloud(),send)
         try:
-            c.candidate_cache['clip']=[{'object_id':'lux-id','label':'lux','score':voice,'source':'repeated_short_audio'}]
+            c.candidate_cache['clip']=[{'object_id':'lux-id','label':'lux','score':voice,'source':'repeated_short_audio' if repeated else 'voiceprint'}]
             c.input_records['clip']={'personal_classifier':{'ranking':[
-                {'object_id':'lux-id','label':'lux','score':mlp,'verified':False,'repeated_short_audio':True}]}}
+                {'object_id':'lux-id','label':'lux','score':mlp,'verified':False,'repeated_short_audio':repeated}]}}
             u=SceneUtterance('匠石你好',SpeakerEvidence('A','input:clip','声音归属待定','unknown','unassigned_audio'),0,800,input_id='clip')
             batch=c._jev_batch([u])
             decision=VoiceJEV(UnknownModel(),mode=mode,fallback_models=[]).decide_batch('stone',batch,[],{'state':'idle'})
             assert decision.judged, decision.model_error
+            if repeated:
+                assert decision.items[0].speaker_level == '不确定'
+                final = c._apply_attribution([u], decision.items)[0].speaker
+                assert final.status == 'unknown' and final.object_id != 'lux-id'
+                assert c.identity_display('clip', final)['state'] != '确定'
+                assert c._apply_attribution([u], [])[0].speaker.status == 'unknown'
+                return
             assert decision.items[0].speaker_level=='确定'
             assert decision.items[0].speaker_pick==batch[0]['joint_evidence']['confirmation']['p']
             assert decision.interaction=='none'  # Identity never grants participation.
@@ -235,12 +243,89 @@ def test_explicit_context_counterevidence_can_override_score_confirmation(proces
             c.input_records['clip']={'personal_classifier':{'ranking':[{'object_id':'lux-id','label':'lux','score':1.}]}}
             u=SceneUtterance('你好',SpeakerEvidence('A','input:clip','声音归属待定','unknown','unassigned_audio'),0,800,input_id='clip')
             batch=c._jev_batch([u])
+            batch[0]['speaker_evidence'] = ['同期独立观察：电视上的人正在讲话，现场的人没有开口。']
             accepted=VoiceJEV()._from_current([{'i':1,'person':'unknown','certainty':'unknown',
-                'why':'同期有效观察显示声音来自电视，不能归给现场lux','score_override':True}],batch,'')
+                'why':'同期有效观察显示声音来自电视，不能归给现场lux','score_override':True,'independent_basis':1}],batch,'')
             assert accepted.items[0].evidence_relation=='score_override'
             final=c._apply_attribution([u],accepted.items)[0]
             assert final.speaker.status=='unknown'
             assert c.identity_display('clip',final.speaker)['state']=='待定'
             assert c._apply_attribution([u],[])[0].speaker.status=='unknown'
+            later = VoiceJEV()._from_current([{'i':1,'person':'unknown','certainty':'unknown',
+                'why':'没有新证据','score_override':True}],batch,'')
+            assert later.items[0].evidence_relation != 'score_override'
+            assert c._apply_attribution([u],later.items)[0].speaker.status == 'unknown'
         finally:await c.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('source,expected,certainty', [
+    ('visual_presence', 'visitor', 'provisional'),
+    ('scene', 'visitor', 'provisional'),
+])
+def test_grounded_visible_speaker_can_differ_from_short_voice_score(process, source, expected, certainty):
+    async def run():
+        process.profiles.create(ObjectProfile('visitor', '小禾', status='confirmed'))
+        c = VoiceConversation(process, 'stone', FakeCloud(), lambda _: asyncio.sleep(0))
+        try:
+            c.candidate_cache['clip'] = [
+                {'object_id': 'lux-id', 'label': 'lux', 'score': .436, 'source': 'repeated_short_audio'}]
+            utterance = SceneUtterance('哈喽', SpeakerEvidence('A', 'unknown', '声音归属待定'),
+                                       0, 360, input_id='clip')
+            batch = c._jev_batch([utterance])
+            other = c.assign_code('visitor', '小禾')
+            batch[0]['candidates'].append({'who': other, 'names': ['小禾'], 'source': source})
+            decision = VoiceJEV()._from_current([{'i': 1, 'person': other, 'certainty': 'confirmed',
+                'why': '小禾面向匠石，嘴形与发音同步，旁边的lux没有开口。'}], batch, '')
+            result = c._apply_attribution([utterance], decision.items)[0].speaker
+            assert (result.object_id, result.status) == (expected, certainty)
+        finally:
+            await c.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('acoustic_score', [.15, .32])
+@pytest.mark.parametrize('reference,expected', [(1,'确定'), (None,'可能'), (2,'可能'), (3,'可能')])
+def test_competing_visible_speaker_requires_grounded_discriminating_evidence(acoustic_score, reference, expected):
+    from pathlib import Path
+    cases = Path(__file__).resolve().parents[1] / 'doc/提示词/实际例子/P10-27.0-现场理解及原话交接-保存配置复验.json'
+    example = json.loads(cases.read_text())['短声纹与受话归属']['最终对照'][0]['模型往返'][0]
+    item = json.loads(example['实际返回'])['items'][0]
+    user = next(msg['content'] for msg in example['请求'] if msg['role'] == 'user')
+    observation = json.loads(user.split('【视觉场与新图】\n')[1].split('\n\n')[0])['已整理的环境']
+    others = 'P1'
+    scored = {'confirmation': {'p': others, 'rule': 'voice_gt_030'}} if acoustic_score > .3 else {}
+    row = {'n': 1, 'text': '哈喽。', 'who': 'unknown', 'voice_evidence': {'strength':'weak'},
+           'speaker_evidence': [observation, '此前已归给lux的发言：我来看看。'], '_prior_speaker_refs': {2:others},
+           'joint_evidence': scored, 'candidates': [{'who':others,'source':'voiceprint','score':acoustic_score},
+                                                     {'who':item['person'],'source':'visual_presence'}]}
+    decision = VoiceJEV()._from_current([{**item,'independent_basis':reference}], [row], '')
+    result, = decision.items
+    assert (result.speaker_pick,result.speaker_level) == (item['person'],expected)
+    assert result.attribution_basis == (observation if reference == 1 else '')
+
+
+def test_only_the_referenced_manual_audio_attribution_can_be_revised(process):
+    async def run():
+        process.profiles.create(ObjectProfile('visitor','小禾',status='confirmed'))
+        c = VoiceConversation(process,'stone',FakeCloud(),lambda _:asyncio.sleep(0))
+        try:
+            manual = SpeakerEvidence('A','lux-id','lux','recognized','manual_annotation')
+            u = SceneUtterance('到我了', manual,0,700,input_id='correct-this-one')
+            c.annotations['keep-other'] = manual
+            c.source_speakers[u.input_id] = manual
+            row=c._jev_batch([u])[0]
+            other=c.assign_code('visitor','小禾')
+            row['candidates'].append({'who':other,'source':'visual_presence','names':['小禾']})
+            row['speaker_evidence']=['同期观察：小禾正开口接话，另一人背向镜头。']
+            model={'i':1,'person':other,'certainty':'confirmed','score_override':True,'why':'同期观察与本句话轮都指向小禾。'}
+            for ref in (None,2,1):
+                result=VoiceJEV()._from_current([{**model,'independent_basis':ref}],[row],'')
+                person=c._apply_attribution([u],result.items)[0].speaker
+                assert person.object_id == ('visitor' if ref==1 else 'lux-id')
+            assert c.source_speakers[u.input_id] == manual == c.annotations['keep-other']
+            event, = process.pending_scene.shared_events('stone')
+            assert event['input_ids']==[u.input_id] and event['source']=='input_attribution'
+        finally:
+            await c.close()
     asyncio.run(run())

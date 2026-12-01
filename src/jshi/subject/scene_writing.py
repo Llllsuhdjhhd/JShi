@@ -13,7 +13,9 @@ from typing import TYPE_CHECKING, Callable, Sequence
 from jshi.memory import RecalledFragment
 from jshi.models import ModelRequest, ModelResponse, ModelSpeaker, format_unsaid_zone_block
 from jshi.recognition import SpeakerCandidate
+from jshi.style.zone import InvalidZoneEdit, ZoneBudgetExceeded
 from jshi.style import (
+    WOOD,
     ZoneBlock,
     boot_instruction_for,
     boot_schema_for,
@@ -27,6 +29,7 @@ from jshi.style import (
 from .domain import Activity
 
 if TYPE_CHECKING:
+    from jshi.style import StylePackRegistry
     from .process import AssembledCurrentState
 
 
@@ -114,24 +117,25 @@ class SceneWritingMixin:
             boot=True,
             persona_user_text=self._persona_user_text(current, boot=True),
         ), self)
-        try:
-            self._record_step_input(
-                request, self.cognition, subject_id=subject_id, activity_id=activity_id
-            )
-            response = self.cognition.generate(request)
-            scene = getattr(response, "scene", ())
-            self.last_boot = "是"
-        except Exception:
-            logger.exception("boot scene failed")
-            self.last_boot = "失败"
-            return
-        if not self.zone_store.empty(subject_id):
-            return
-        # 价值叙述是人格给定的固定文本，不经模型生成。
-        value = (registry or self.style_packs.registry).resolve(pack_id).value_narration
-        if scene or value:
-            value_cap = value_narration_chars_for(pack_id, registry=registry)
-            self.zone_store.boot(subject_id, value=value, scene=scene, value_cap=value_cap)
+        pack = (registry or self.style_packs.registry).resolve(pack_id)
+        for attempt in (1, 2):
+            try:
+                self._record_step_input(request, self.cognition, subject_id=subject_id, activity_id=activity_id)
+                response = self.cognition.generate(request)
+                if self.zone_store.empty(subject_id):
+                    self.zone_store.boot(subject_id, value=pack.value_narration, scene=getattr(response, "scene", ()) or (),
+                        value_cap=value_narration_chars_for(pack_id, registry=registry),
+                        max_chars=zone_chars_for(pack_id, registry=registry))
+                self.last_boot = "是"
+                return
+            except ZoneBudgetExceeded as exc:
+                if attempt == 1:
+                    request = replace(request, persona_user_text=request.persona_user_text +
+                                      f'\n\n【片场字数复核】{exc}请重新整理初始化正文。')
+            except Exception:
+                logger.exception("boot scene failed")
+                break
+        self.last_boot = "失败"
 
     def _zone_append_texts(
         self,
@@ -166,9 +170,9 @@ class SceneWritingMixin:
             reply_block = unsaid_block = ""
         return current.pending_write_blocks or tuple(value for value in (input_block, reply_block, unsaid_block) if value)
 
-    def _apply_zone_edit(self, subject_id, reply_response, current, write_result, code_restore=None):
+    def _apply_zone_edit(self, subject_id, reply_response, current, write_result, code_restore=None, *, max_chars=None):
         append_texts = self._zone_append_texts(current, reply_response, code_restore)
-        if append_texts or getattr(write_result, "zone_edit", ()):
+        if max_chars is not None or append_texts or getattr(write_result, "zone_edit", ()):
             edits = tuple(getattr(write_result, "zone_edit", ()) or ())
             restore = code_restore
             if restore is not None and edits:
@@ -182,6 +186,7 @@ class SceneWritingMixin:
             self.zone_store.apply_edit(
                 subject_id,
                 edits,
+                max_chars=max_chars,
                 covered_event_ids=current.pending_write_ids,
                 append_blocks_with_time=tuple(
                     ZoneBlock(text=item, origin=(
@@ -220,12 +225,12 @@ class SceneWritingMixin:
         self._deferred_write = None
         return job
 
-    def _zone_text_for_turn(self, subject_id: str, now: datetime, *, live: bool, max_tier: int = 3, show_tiers: bool = False) -> str:
+    def _zone_text_for_turn(self, subject_id: str, now: datetime, *, live: bool, max_tier: int = 3, show_tiers: bool = False, session_id="") -> str:
         """认知读取已提交片场与未整理输入输出；写场只读已提交版本。"""
         with self._write_lock:
-            scene = self.zone_store.render(subject_id, now=now, max_tier=max_tier, show_tiers=show_tiers)
+            scene = self.zone_store.render(subject_id, now=now, max_tier=max_tier, show_tiers=show_tiers, show_chars=live)
             self._reconcile_pending_scene(subject_id)
-            pending = "" if live else self.pending_scene.render(subject_id)
+            pending = "" if live else self.pending_scene.render(subject_id, session_id=session_id)
             return "\n\n".join(part for part in (scene, pending) if part)
 
     def _reconcile_pending_scene(self, subject_id: str) -> None:
@@ -258,7 +263,7 @@ class SceneWritingMixin:
                                   if eligible_ids is None or row['id'] in eligible_ids)
                 rows, chars = [], 0
                 for row in available:
-                    cost = sum(len(block) for block in row.get('blocks', (row['text'],)))
+                    cost = sum(map(len, row.get('blocks', (row['text'],))))
                     if rows and chars + cost > 12000:
                         break
                     rows.append(row)
@@ -360,32 +365,45 @@ class SceneWritingMixin:
         written = current
         if code_restore is not None:
             written = replace(current, input_text=code_restore(_plain_turn_input(current.input_text or "")))
-        write_result = (
-            self._write_zone(subject_id, activity, written, response, speaker, working_recalled)
-            if self.write_zone is not None
-            else response
-        )
-        self.last_write_response = write_result
-        if (getattr(write_result, "metadata", None) or {}).get("skill_fallback") == "write_zone_retry_failed":
-            return False
-        with self._write_lock:
-            if is_persona(pack_id, registry=registry) and self._persona_ready(subject_id, written):
-                self._apply_zone_edit(subject_id, response, written, write_result, code_restore)
-            else:
-                text = getattr(write_result, "rewritten_context", "") or ""
-                if not text.strip():
-                    return False
-                if code_restore is not None:
-                    text = code_restore(text)
-                self.activity_ledger.save_rewritten_context(
-                    subject_id, text,
-                    speaker_object_id=speaker.object_id if speaker is not None else None,
-                    style_pack_id=pack_id,
-                    covered_event_ids=current.pending_write_ids,
-                    through_sequence=current.pending_through_sequence,
-                )
-            self.pending_scene.complete(current.pending_write_ids)
-        return True
+        # 素材未达到人格初始化门槛时，沿用木头的整份写场；请求和提交共用这次选择。
+        persona = is_persona(pack_id, registry=registry) and self._persona_ready(subject_id, written)
+        correction = ''
+        for attempt in (1, 2):
+            try:
+                write_result = (self._write_zone(subject_id, activity, written, response, speaker, working_recalled,
+                                persona_pack_id=pack_id if persona else None, registry=registry,
+                                attempt=attempt, correction=correction)
+                                if self.write_zone is not None else response)
+            except Exception:
+                logger.exception("write_zone attempt %s failed", attempt)
+                continue
+            self.last_write_response = write_result
+            with self._write_lock:
+                if persona:
+                    try:
+                        self._apply_zone_edit(subject_id, response, written, write_result, code_restore,
+                                              max_chars=zone_chars_for(pack_id, registry=registry))
+                    except InvalidZoneEdit as exc:
+                        correction = f'【片场字数复核】{exc}请按原编号重新给出一份完整编辑方案。'
+                        logger.info("write_zone attempt %s: %s", attempt, exc)
+                        if self.write_zone is None:
+                            return False
+                        continue
+                else:
+                    text = getattr(write_result, "rewritten_context", "") or ""
+                    if not text.strip():
+                        return False
+                    if code_restore is not None:
+                        text = code_restore(text)
+                    self.activity_ledger.save_rewritten_context(
+                        subject_id, text, speaker_object_id=speaker.object_id if speaker is not None else None,
+                        style_pack_id=WOOD, covered_event_ids=current.pending_write_ids,
+                        through_sequence=current.pending_through_sequence)
+                self.pending_scene.complete(current.pending_write_ids)
+                return True
+        self.last_write_response = ModelResponse(model=getattr(self.write_zone, "name", "write_zone"),
+            metadata={"skill_fallback":"write_zone_retry_failed"}, rewritten_context="", zone_edit=())
+        return False
 
     def _write_zone(
         self,
@@ -395,15 +413,17 @@ class SceneWritingMixin:
         response,
         speaker: SpeakerCandidate | None,
         working_recalled: Sequence[RecalledFragment],
+        *,
+        persona_pack_id: str | None,
+        registry: StylePackRegistry | None,
+        attempt: int,
+        correction: str,
     ) -> ModelResponse:
         """写场调用（②）：木头整份 ``rewritten_context`` / 人格 `edit`。
 
         与回复调用独立：本轮回复已由调用①交出（``response_plan``），这里只整理现场/片场。
         失败重试一次；仍失败 → 空写场结果（木头沿用上一份 / 人格片场不动），不吞回复。
         """
-        pack_id = self.style_packs.get(subject_id)
-        registry = getattr(self.style_packs, "registry", None)
-        persona = is_persona(pack_id, registry=registry)
         model_speaker = None
         if speaker is not None:
             model_speaker = ModelSpeaker(
@@ -424,17 +444,25 @@ class SceneWritingMixin:
             else ""
         )
         now = datetime.now().astimezone()
-        if persona:
+        if persona_pack_id is not None:
             persona_instruction = write_instruction_for(
-                pack_id,
+                persona_pack_id,
                 registry=registry,
-                zone_chars=zone_chars_for(pack_id, registry=registry),
+                zone_chars=zone_chars_for(persona_pack_id, registry=registry),
+                has_fixed_intro=bool(self.zone_store.value_narration(subject_id)),
             )
-            persona_schema = write_schema_for(pack_id, registry=registry)
+            append_only_ids = None
+            if (persona_pack_id == "smith" and not self.zone_store.blocks(subject_id)
+                    and not self._memory_lines(current.fragments, now=now)):
+                blocks = self._zone_append_texts(current, response)
+                append_only_ids = tuple(f"A{i}" for i in range(1, len(blocks) + 1))
+                if append_only_ids:
+                    persona_instruction += "\n本次只有清单中的新块需要整理，逐个按编号分档或舍弃。"
+            persona_schema = write_schema_for(persona_pack_id, registry=registry, append_only_ids=append_only_ids)
             persona_user_text = self._persona_user_text(
-                current, boot=False, include_tool=False, now=now, live_zone=True, include_turn=pack_id != "smith"
+                current, boot=False, include_tool=False, now=now, live_zone=True, include_turn=persona_pack_id != "smith"
             )
-            if pack_id != "smith":
+            if persona_pack_id != "smith":
                 plan = response.response_plan
                 persona_user_text += "\n\n【你的回应】\n" + json.dumps(
                     {
@@ -454,7 +482,7 @@ class SceneWritingMixin:
                 current, reply_text, unsaid_text
             )
 
-        if persona and pack_id == "smith":
+        if persona_pack_id == "smith":
             persona_user_text += "\n\n" + self._smith_write_events(current, response)
         elif current.pending_write_text:
             persona_user_text += "\n\n【本次合批整理的输入输出】\n" + current.pending_write_text.split("\n", 1)[-1]
@@ -494,43 +522,24 @@ class SceneWritingMixin:
         ), self)
         if getattr(self, 'voice_dialogue', None) is not None:
             request = self.voice_dialogue.request(request)
-        def generate(attempt):
-            started_at = datetime.now().astimezone().isoformat()
-            began = time.perf_counter()
-            status = "error"
-            self._record_write_timing(subject_id, activity.id, "model", "started", started_at,
-                attempt=attempt, model=getattr(self.write_zone, "name", "write_zone"))
-            try:
-                result = self.write_zone.generate(request)
-                if (result.metadata or {}).get("skill_fallback"):
-                    raise ValueError("写场结果无法解析")
-                status = "succeeded"
-                return result
-            finally:
-                self._record_write_timing(subject_id, activity.id, "model", status, started_at,
-                    attempt=attempt, model=getattr(self.write_zone, "name", "write_zone"),
-                    finished_at=datetime.now().astimezone().isoformat(),
-                    total_ms=round((time.perf_counter() - began) * 1000, 3))
+        if correction:
+            request = replace(request, persona_user_text=request.persona_user_text + "\n\n" + correction)
+        if attempt == 1 or correction:
+            self._record_step_input(request, self.write_zone, subject_id=subject_id, activity_id=activity.id)
 
+        started_at = datetime.now().astimezone().isoformat()
+        began = time.perf_counter()
+        status = "error"
+        self._record_write_timing(subject_id, activity.id, "model", "started", started_at,
+            attempt=attempt, model=getattr(self.write_zone, "name", "write_zone"))
         try:
-            self._record_step_input(
-                request,
-                self.write_zone,
-                subject_id=subject_id,
-                activity_id=activity.id,
-            )
-            return generate(1)
-        except Exception:
-            logger.exception("write_zone attempt 1 failed, retrying")
-            try:
-                return generate(2)
-            except Exception:
-                logger.exception(
-                    "write_zone attempt 2 failed; keeping previous zone"
-                )
-                return ModelResponse(
-                    model=getattr(self.write_zone, "name", "write_zone"),
-                    metadata={"skill_fallback": "write_zone_retry_failed"},
-                    rewritten_context="",
-                    zone_edit=(),
-                )
+            result = self.write_zone.generate(request)
+            if (result.metadata or {}).get("skill_fallback"):
+                raise ValueError("写场结果无法解析")
+            status = "succeeded"
+            return result
+        finally:
+            self._record_write_timing(subject_id, activity.id, "model", status, started_at,
+                attempt=attempt, model=getattr(self.write_zone, "name", "write_zone"),
+                finished_at=datetime.now().astimezone().isoformat(),
+                total_ms=round((time.perf_counter() - began) * 1000, 3))

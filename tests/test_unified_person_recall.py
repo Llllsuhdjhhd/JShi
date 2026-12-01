@@ -57,7 +57,7 @@ def test_voice_marker_retains_raw_scores_without_changing_identity():
     marker=voice_confidence_marker(speaker,voices,classifier,compare_identity(voices,classifier))
     assert marker['voice_similarity'][0]['score']==.2901234
     assert marker['mlp_scores'][0]['score']==.9998765
-    assert marker['score_confirmation']['object_id']=='lux'
+    assert marker['score_confirmation']=={}  # Repeated short audio cannot confirm the earlier attribution.
     assert marker['attributed_object_id']=='lux'
     assert speaker=={'object_id':'lux','status':'recognized','method':'score_confirmation'}
     marker['voice_similarity'][0]['score']=0

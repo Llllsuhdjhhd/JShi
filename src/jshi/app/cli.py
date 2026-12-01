@@ -383,6 +383,14 @@ def _parser() -> argparse.ArgumentParser:
     introspect_idle.add_argument("subject_id")
     introspect_idle.add_argument("--object-id", default=None)
 
+    situation = commands.add_parser("situation", help="查看当前认识场及最近的修订")
+    situation.add_argument("subject_id")
+    review = commands.add_parser("situation-review", help="查看范围经验，或将该范围交给下一次闲时反思")
+    review.add_argument("subject_id")
+    review.add_argument("scope", choices=("place", "person", "journey"))
+    review.add_argument("key", help="situation 中的地点 place_id、人物 object_id 或过程 process_id")
+    review.add_argument("--enqueue", action="store_true", help="提交该范围进行回顾")
+
     followup = commands.add_parser("introspect-followup", help="把新发生的一段经历交回原题")
     followup.add_argument("subject_id")
     followup.add_argument("question_id", help="原问题编号，也可用 reflect 返回的认知编号")
@@ -670,9 +678,36 @@ def main() -> None:
         raise SystemExit(str(exc)) from None
 
 
+def _situation_command(args):
+    # Inspection and enqueueing only need the two SQLite stores, even when REMS owns an exclusive client.
+    from jshi.situation import SituationStore
+    from jshi.reflection.memory_store import ReflectionMemoryStore, dump
+    from jshi.reflection.situation import FILTER
+    scene = SituationStore(args.data_dir / "subject.sqlite3")
+    if args.command == "situation":
+        report = {"current": scene.current(args.subject_id), "history": scene.history(args.subject_id, limit=20)}
+    else:
+        store = ReflectionMemoryStore(args.data_dir / "reflection_memory.sqlite3")
+        store.situation = scene
+        if args.enqueue:
+            if not scene.sample(args.subject_id, **{FILTER[args.scope]: args.key}, limit=1)["total"]:
+                raise SystemExit("所选范围没有认识修订，可以先用 situation 查看历史中的范围编号。")
+            payload = {"scope": args.scope, "key": args.key}
+            job = store.enqueue_thought(args.subject_id, "situation", payload, dump(payload))
+            if job is None:
+                raise SystemExit("闲时反思队列已满，本次未入队。")
+            print(f"已交给闲时反思，作业 {job}")
+            return
+        report = store.situation_experiences(args.subject_id, args.scope, args.key)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+
+
 def _main() -> None:
     _load_local_env()
     args = _parser().parse_args()
+    if args.command in ("situation", "situation-review"):
+        _situation_command(args)
+        return
     from jshi.memory.modules import read_modules, select_module
     try:
         if args.command == 'memory-modules':

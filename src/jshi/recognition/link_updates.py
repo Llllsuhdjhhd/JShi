@@ -4,7 +4,7 @@ from pathlib import Path
 from jshi.voice.dialogue import dialogue_state
 from .acquaintance import acquaintance_store
 
-MODULES=('unknown_inputs','dialogue','scene','main_scene','samples','voiceprints','memory','experience','tasks')
+MODULES=('unknown_inputs','dialogue','scene','main_scene','samples','voiceprints','memory','experience','tasks','spoken_names')
 
 
 def apply_link(process, link_id, *, personal=None, live_scene=None, local=None):
@@ -40,20 +40,33 @@ def apply_link(process, link_id, *, personal=None, live_scene=None, local=None):
             while 'P'+str(n) in codes: n+=1
             code='P'+str(n);codes[code]=oid
         labels[oid]=label(row)
-        target_store.correct({'basis':'manual_annotation' if row['active'] else 'manual_annotation_undo',
-            'scope':'selected_events_only','p':code,'text':('确认' if row['active'] else '撤销此前关联，恢复原归属：')+label(row),
-            'corrected_events':[{'ref':i,'person':code,'text':facts.get('texts',{}).get(i,'')} for i in row['inputs']]},
+        basis = 'verified_voice' if row['basis'] == 'verified_voice' else 'manual_annotation'
+        voice_undo = basis == 'verified_voice' and not row['active']
+        target_store.correct({'basis':basis if row['active'] else basis + '_undo',
+            'scope':'selected_events_only', **({} if voice_undo else {'p':code}),
+            'text':('已撤销所列发言的自动关联，保留各句自己的归属依据' if voice_undo else
+                    ('确认所列发言的关联：' if row['active'] else '撤销所列发言的关联，恢复原归属：') + label(row)),
+            'corrected_events':[{'ref':i, **({} if voice_undo else {'person':code}),
+                                 'text':facts.get('texts',{}).get(i,'')} for i in row['inputs']]},
             codes=codes,labels=labels)
     def main(row):
+        if row['basis'] == 'verified_voice':
+            notice = ('逐句核对后，声纹关联指向' + label(row) if row['active'] else
+                      '已撤销自动声纹关联。各句仍按自身证据判断')
+        else:
+            notice = ('人工确认归属：' if row['active'] else '已撤销人工关联，恢复原归属：') + label(row)
         process.note_scene_delivery(row['subject'],'person-link:'+row['id']+':'+str(row['active']),
-            '（人物归属更新）'+('已确认归属：' if row['active'] else '已撤销先前关联，恢复原归属：')+label(row)+'；仅涉及原会话中的以下发言：'+
+            '（人物归属更新）'+notice+'；仅涉及原会话中的以下发言：'+
             '；'.join(facts.get('texts',{}).get(i,'〔原话保留在原记录〕') for i in row['inputs'])+
             '。原话、时间不变，不追认其他未知人物。')
     def samples(row):
+        # Voice evidence attributes this input. Training labels come from enrollment or manual annotation.
+        if row['basis'] == 'verified_voice' and row['active']:
+            return
         if personal is None:
             # No loaded personal model: persisted dataset changes are still safe to apply.
             from jshi.voice.personal_store import PersonalStore
-            root=process.repository.path.parent/'personal_speakers'/hashlib.sha256(row['subject'].encode()).hexdigest()[:16]
+            root=PersonalStore.subject_root(process.repository.path.parent, row['subject'])
             if not (root/'samples.sqlite3').exists(): return
             sample_store=PersonalStore(root)
         else: sample_store=personal.store
@@ -77,8 +90,15 @@ def apply_link(process, link_id, *, personal=None, live_scene=None, local=None):
         if getattr(process.memory,'person_links',None) is not store: process.memory.person_links=store
         if process.long_term_experience is not None: process.long_term_experience.person_links=store
         process.tool_service.hang_store.person_links=store
+    def spoken_names(row):
+        if not facts:
+            raise ValueError('缺少原会话的人物关联回执')
+        if 'prior_name_claims' in facts or 'prior_name_owners' in facts:
+            store.link_name_claims(link_id, row['subject'], facts['session'], row['inputs'],
+                                   row['target'], active=bool(row['active']))
     store.apply(link_id,dict(unknown_inputs=unknown,dialogue=dialogue,scene=scene,main_scene=main,
-        samples=samples,voiceprints=voiceprints,memory=projection,experience=projection,tasks=projection))
+        samples=samples,voiceprints=voiceprints,memory=projection,experience=projection,tasks=projection,
+        spoken_names=spoken_names))
     return store.jobs(link_id)
 
 

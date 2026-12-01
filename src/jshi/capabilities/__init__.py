@@ -44,7 +44,8 @@ def scene_perspective(data_dir=None):
     d = deployment(data_dir)
     return (f"你是匠石。你的载体是{d['carrier']}。{d['camera_relation']}。"
             f"你的行动条件：{d['mobility']}，{d['manipulation']}。"
-            "从自己的观察位置记下此刻的现场。选入的照片按照片来源和时刻记述。")
+            "从自己的观察位置理解这一刻。区分看清的事实和对人物用意的猜想。照片按来源和采样时刻记述，"
+            "单张图只看得见嘴的形态，本次看图没有语音对齐证据。")
 
 
 def _name(component):
@@ -211,7 +212,7 @@ def profile(process=None):
                 wait = '当前主认知近期等待中位数 ' + '、'.join(observed)
     memory = getattr(process, 'memory', None)
     return {
-        '载体': d['carrier'], '听': hearing, '看': sight, '镜头关系': d['camera_relation'],
+        '载体': d['carrier'], '听': hearing, '看': sight, '镜头关系': d['camera_relation'] + '。' + d['speech_relation'],
         '近期视频': review,
         '屏幕形象': d['screen_avatar'],
         '屏幕动作范围': '、'.join(SCREEN_ACTIONS) if d['screen_avatar'] else '未配置',
@@ -222,22 +223,37 @@ def profile(process=None):
     }
 
 
-def face_observation(observation):
+def face_observation(observation, *, include_history=False):
     if not observation or not observation.get('frame') or observation.get('captured') is None:
         return ''
     rows = [r for r in observation.get('analysis', ()) if r.get('module') in ('face', 'face_review')
             and r.get('frame') == observation['frame'] and r.get('observed_at') == observation['captured']]
     completed = [r for r in rows if r.get('status') == 'completed']
     if not completed:
-        return '该帧识脸处理失败，身份未知' if any(r.get('status') == 'failed' for r in rows) else '该帧没有可核对的识脸结果'
+        if any(r.get('status') == 'failed' for r in rows):
+            return '该帧识脸处理失败，身份未知'
+        for row in rows:
+            if row.get('status') == 'not_run':
+                reason = (row.get('result') or {}).get('reason')
+                return {'disabled': '该帧未运行识脸，识脸配置关闭',
+                        'missing_models': '该帧未运行识脸，本机缺少识脸模型'}.get(reason, '该帧未运行识脸')
+        return '该帧没有可核对的识脸结果'
     detections = [r['result']['faces'] for r in completed if r['module'] == 'face'
                   and isinstance((r.get('result') or {}).get('faces'), list)]
-    faces = [face for row in completed for face in ((row.get('result') or {}).get('faces') or ())
-             if isinstance(face, dict) and face.get('basis') != '人体轨迹延续']
-    if any(f.get('object_id') and not f.get('ambiguous') for f in faces):
-        return '该帧有面孔匹配依据'
+    from jshi.vision.evidence import FAMILIAR_FACE_TASK, face_basis, frame_faces, previous_face_observation
+    faces = frame_faces(completed, observation['frame'], observation['captured'])
     if faces:
-        return '该帧检测到面孔，身份未确认'
+        notes = []
+        has_history = False
+        for index, face in enumerate(faces, 1):
+            ref = face.get('face') if not face.get('ambiguous') else ''
+            label = ref or f'本帧面孔{index}'
+            item = f'{label}（{face_basis(face)}）'
+            if include_history and (prior := previous_face_observation(face)):
+                item += '，' + prior
+                has_history = True
+            notes.append(item)
+        return '该帧识脸记录：' + '、'.join(notes) + ('\n' + FAMILIAR_FACE_TASK if has_history else '')
     if detections and not any(detections):
         return '该帧识脸结果为零张脸，未确认人物'
     return '该帧没有可确认身份的面孔检测结果'
@@ -287,7 +303,10 @@ def describe(request):
         return (f"载体为{d['载体']}，{d['表达']}。{d['镜头关系']}。"
                 "设备能力只说明可行范围，已经发生的事以本次提供的观察和交付记录为据。")
     if request.purpose.startswith('voice_jev'):
-        return f"载体为{d['载体']}，{d['镜头关系']}。听与看：{d['听']}；{d['看']}。本次：{evidence(request)}；{d['表达']}。"
+        summary = f"载体为{d['载体']}，{d['镜头关系']}。听与看：{d['听']}；{d['看']}。本次：{evidence(request)}；{d['表达']}。"
+        if request.purpose == 'voice_jev_handoff':
+            summary += f"主认知可使用的记忆与工具：{d['记忆与工具']}。"
+        return summary
     return (f"载体为{d['载体']}，{d['表达']}。听与看：{d['听']}；{d['看']}。{d['镜头关系']}。所在：{d['所在']}。"
             f"记忆与工具：{d['记忆与工具']}。片场中以往的设备自述只作历史发言，本轮以部署与取材记录为准。"
             f"\n本轮取材：{evidence(request)}。"
@@ -295,7 +314,7 @@ def describe(request):
 
 
 def bind(request, process=None, *, facts=(), observation=None):
-    face = face_observation(observation)
+    face = face_observation(observation, include_history=request.purpose == 'subject_activity')
     return replace(request, deployment_profile=profile(process),
                    perception_facts=tuple(x for x in (*facts, face) if x))
 
@@ -325,7 +344,14 @@ def bind_gate(request, gate, batch=(), delivery=None, *, facts=()):
         rows.append('输入文字')
     packet = (delivery or {}).get('envelope') or {}
     observation = packet.get('environment')
-    if packet.get('visual_field') or 'visual_environment' in sources or (observation and observation.get('description')):
+    field = packet.get('visual_field') or {}
+    split_step = (request.purpose == 'voice_jev_handoff'
+                  or request.purpose == 'voice_jev_entry' and getattr(gate, 'mode', '') in {'split', 'serial'})
+    if split_step and field and not ('visual_environment' in sources or (observation or {}).get('description')
+            or any(field.get(key) for key in ('本帧所见', '已整理的环境', '相较旧场的新观察',
+                                                '较早采样的快看结果', '相同采样图核对', '此前的视觉观察'))):
+        rows.append('视觉场的采样及处理记录')
+    elif field or 'visual_environment' in sources or (observation and observation.get('description')):
         rows.append('视觉观察文字')
     bound = bind(request, getattr(gate, 'capability_process', None), facts=rows or ('入口文字材料',),
                  observation=observation)

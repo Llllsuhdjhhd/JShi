@@ -27,6 +27,7 @@ class PhoneCamera {
       else this.resume();
       this.render();
     };
+    ui('confirmFrame').onclick = () => { this.resume(); this.render(); };
     this.canvas.onpointerdown = e => {
       if (!this.drawing || this.drag) return;
       this.canvas.setPointerCapture(e.pointerId);
@@ -144,11 +145,12 @@ class PhoneCamera {
     else if (this.opening) state = '正在打开 iPhone 镜头';
     else if (!this.stream) state = 'iPhone 摄像头已关闭，请在手机上打开';
     else if (this.pendingSend || !this.shape) state = '正在等待 iPhone 的下一帧画面';
-    else state = 'iPhone 仅预览 · 请在手机「设置」中点「开始传画面」';
+    else state = 'iPhone 仅预览 · 请在手机画面上点「确认并传画面」';
     if(s?.camera&&s.videoState!==state){s.videoState=state;s.reportCamera?.(state,this.sending);}
     ui('mask').setAttribute('aria-pressed',String(Boolean(this.drawing)));
     ui('undo').disabled = !this.masks.length;
     ui('sendFrame').disabled = !s?.camera || !this.shape || !!this.drag;
+    ui('confirmFrame').hidden = !s?.camera || !this.shape || this.sending || this.pendingSend || this.drawing || !!this.drag;
     ui('sendFrame').textContent = this.sending || this.pendingSend ? '暂停传画面' : '开始传画面';
     ui('camHint').textContent = this.drawing ? '在画面上拖动，框住需要遮蔽的区域。' :
       this.sending ? '正在发送预览中可见的画面。' : this.pendingSend ? '正在等待镜头画面，收到下一帧后继续发送。' : '确认镜头和遮蔽范围后，点“开始传画面”。';

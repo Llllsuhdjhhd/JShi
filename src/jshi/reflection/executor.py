@@ -12,7 +12,8 @@ from jshi.core.params import introspection_enabled, reflection_param as param
 from jshi.models import ModelRequest
 from jshi.skill.base import SkillError
 from .memory_store import dump, similarity
-from .thoughts import RecallEvaluationThought, RecallReprocessingThought
+from .thoughts import RecallEvaluationThought, RecallReprocessingThought, SituationReviewThought
+from . import situation as situation_review
 from .result_evaluation import ReflectionResultEvaluator
 from .inner_runtime import InnerActivityRuntime
 
@@ -35,10 +36,11 @@ class ReflectionExecutor:
         self.skills = {
             'evaluate': RecallEvaluationThought(model),
             'reprocess': RecallReprocessingThought(model),
+            'situation': SituationReviewThought(model),
             'compare': self.result_evaluator.comparison_skill(model),
         }
         self.handlers = {'evaluate': self.evaluate, 'reprocess': self.reprocess, 'compare': self.compare,
-                         'behavior': self.behavior}
+                         'behavior': self.behavior, 'situation': lambda subject, task: situation_review.review(self, subject, task)}
         self._lock = threading.Lock()
         self._hosts = {}
         self._host_lock = threading.Lock()
@@ -131,6 +133,14 @@ class ReflectionExecutor:
             elif self.store.standard_due(subject_id):
                 mode, task = 'compare', {'candidate_ids': '[]'}
             else:
+                review_task = situation_review.pending_process(self, subject_id)
+                if review_task and self._next_phase.get(subject_id, 0) == 0:
+                    self._next_phase[subject_id] = 1
+                    self.checkpoint()
+                    self.store.ran(subject_id, now)
+                    situation_review.review(self, subject_id, review_task)
+                    return True
+                self._next_phase[subject_id] = 0
                 mode, task = 'behavior', {}
             self.checkpoint()
             self.store.ran(subject_id, now)  # 失败也受定时间隔约束，避免不断重试。
@@ -162,7 +172,7 @@ class ReflectionExecutor:
     def _routed_tick(self, subject, now, mode, generic, observation, projection):
         """Give each source one turn even when another source is continually busy."""
         inner = self.inner
-        phases = ['outlets', 'projection', 'recall', 'six', 'signals', 'maintenance', 'old', 'browse']
+        phases = ['outlets', 'projection', 'recall', 'six', 'signals', 'maintenance', 'old', 'browse', 'situation']
         start = self._next_phase.get(subject, 0)
         self.checkpoint()
         for offset in range(len(phases)):
@@ -188,6 +198,8 @@ class ReflectionExecutor:
                     lambda: self.behavior(subject, {}))
             elif phase == 'browse' and mode:
                 action = lambda: inner.scan(subject, shadow=mode == 1, checkpoint=self.checkpoint)
+            elif phase == 'situation' and (review_task := situation_review.pending_process(self, subject)):
+                action = lambda: situation_review.review(self, subject, review_task)
             else:
                 continue
             self._next_phase[subject] = (index + 1) % len(phases)
@@ -215,6 +227,7 @@ class ReflectionExecutor:
         from jshi.capabilities import bind, historical
         past = historical(self.process, subject, (getattr(self, '_record_activity_id', ''),))
         request = bind(ModelRequest(purpose='introspection', input_text=text, subject_state=state,
+                                    cognition_mode='situation_review' if mode == 'situation' else 'conversation',
                                     historical_capabilities=past), self.process)
         record = getattr(self.process, '_record_step_input', None)
         if callable(record):

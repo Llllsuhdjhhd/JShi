@@ -219,3 +219,98 @@ def test_unparseable_writer_is_not_treated_as_successful_empty_edit(process):
     assert process.pending_scene.snapshot('stone')
     assert job() is True and len(writer.requests) == 3
     assert not process.pending_scene.snapshot('stone')
+
+
+def test_partial_voice_can_keep_recent_speaker_without_confirming_partial_scores(process):
+    from types import SimpleNamespace
+    from jshi.voice.jev import VoiceJEV
+
+    async def run():
+        messages = []
+        async def send(message): messages.append(message)
+        c = VoiceConversation(process, 'stone', FakeCloud(), send)
+        try:
+            code = c.assign_code('lux-id', 'lux')
+            known = SpeakerEvidence('previous', 'lux-id', 'lux', 'recognized', 'score_confirmation')
+            c.scene.append(SceneUtterance('我的老天。', known, 0, 500, input_id='old',
+                                          recorded_start_at_ms=1000, recorded_end_at_ms=1500))
+            now = SceneUtterance('你再看一下我在的呀。', known, 0, 900, input_id='now',
+                                 recorded_start_at_ms=2000, recorded_end_at_ms=2900)
+            source = SimpleNamespace(text=now.text, overlap=False, identity_note=json.dumps({
+                'person_scope':'unaligned_cloud_span','grouping_basis':'provider_single_local_uncertain_prefix',
+                'local_overlap_ranges':[]}))
+            c.input_records['now'] = {'transcript':source}
+            c.candidate_cache['now'] = [{'object_id':'lux-id','source':'voiceprint','score':.8}]
+            batch = c._jev_batch([now])
+            assert [r['source'] for r in batch[0]['candidates']] == ['recent_speaker']
+            c.input_records['now']['personal_classifier'] = {'ranking':[{'object_id':'lux-id','label':'lux','score':1.0}]}
+            batch = c._jev_batch([now])
+            assert {r['source'] for r in batch[0]['candidates']} == {'partial_audio', 'recent_speaker'}
+            assert not c.identity_comparison('now').get('confirmation')
+            item, = VoiceJEV()._from_current([dict(i=1, person=code, certainty='confirmed',
+                why='延续同一个人对镜头的追问')], batch, '').items
+            assert item.speaker_level == '可能'
+            c.candidate_cache.clear()
+            result, = c._apply_attribution([now], [item])
+            assert (result.speaker.object_id, result.speaker.status) == ('lux-id', 'provisional')
+            c._capture_jev_inputs((result,), (item,))
+            recorded = c.jev_scene_store.state['events'][-1]['payload']
+            assert (recorded['p'], recorded['judgment']['certainty']) == (code, '可能')
+            await c._publish_attribution((result,), (item,), {'judged':True})
+            final = next(m for m in messages if m['type'] == 'identity_final')
+            assert (final['identity_display']['label'], final['certainty']) == ('lux', '可能')
+            source.overlap = True
+            assert not c._jev_batch([now])[0]['candidates']
+            result, = c._apply_attribution([now], [item])
+            assert result.speaker.status == 'unknown'
+        finally:
+            await c.close()
+    asyncio.run(run())
+
+
+def test_partial_disagreement_and_anonymous_face_reach_both_judgments(process):
+    from types import SimpleNamespace
+    from jshi.recognition.profile import ObjectProfile
+    from jshi.voice.jev_material import build_snapshot, support_for_main
+
+    async def run():
+        async def send(message): pass
+        c = VoiceConversation(process, 'stone', FakeCloud(), send)
+        try:
+            for oid, name in [('a-id','甲'), ('b-id','乙')]:
+                process.profiles.create(ObjectProfile(oid, name, status='confirmed'))
+            a = SpeakerEvidence('prior', 'a-id', '甲', 'recognized', 'score_confirmation')
+            prior = SceneUtterance('刚才那句呢？', a, 0, 500, input_id='old',
+                                   recorded_start_at_ms=1000, recorded_end_at_ms=1500)
+            c.scene.append(prior)
+            u = SceneUtterance('我都查。', a, 0, 800, input_id='new',
+                               recorded_start_at_ms=3000, recorded_end_at_ms=3800)
+            tr = SimpleNamespace(text=u.text, overlap=False, identity_note=json.dumps({
+                'person_scope':'unaligned_cloud_span','grouping_basis':'single_partial_segment'}))
+            c.input_records['old'] = {'scene_face_sample':(('camera', 1, 26, 'F4'), 1.3)}
+            c.input_records['new'] = {'transcript': tr, 'personal_classifier': {
+                'ranking':[{'object_id':'b-id','label':'乙','score':1.0}]}}
+            c.candidate_cache['new'] = [{'object_id':'a-id','score':.17,'source':'repeated_short_audio'}]
+            row, = c._jev_batch([u])
+            row['source'] = 'voice'
+            c._attach_speech_faces(row,u,[(3.5,[],('camera',1,26,'F1'),'')],False)
+            assert {p['names'][0] for p in row['candidates'] if p['source']=='partial_audio_conflict'} == {'甲','乙'}
+            assert 'F1' in row['voice_evidence']['frame_observation']
+            recent = next(p for p in row['candidates'] if p['source']=='recent_speaker')
+            assert recent['visible_continuity']
+            # Same numeric track in another capture cannot link these two utterances.
+            fresh, = c._jev_batch([u])
+            fresh['source'] = 'voice'
+            c._attach_speech_faces(fresh,u,[(3.5,[],('other-camera',1,26,'F1'),'')],False)
+            assert all('visible_continuity' not in p for p in fresh['candidates'])
+            c._attach_speech_faces(fresh,u,[],True)
+            assert 'scene_face_sample' not in c.input_records['new']
+            snapshot = build_snapshot({'input':{'lines':[{'i':1,'evidence_ref':'I1','text':u.text,'voice':row['voice_evidence']}]},
+                                       'conversation':[]}, [row], {})
+            evidence = str(snapshot['evidence'])
+            assert 'F1' in evidence and '两项比较分歧' in evidence and 'visible_continuity' in evidence
+            notes = str(support_for_main(snapshot))
+            assert all(token in notes for token in ('F1','个人声音分类','人体轨迹'))
+        finally:
+            await c.close()
+    asyncio.run(run())
