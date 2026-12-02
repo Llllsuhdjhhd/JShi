@@ -14,6 +14,7 @@ from uuid import uuid4
 from jshi.core.params import reflection_param as param
 from jshi.textutil import query_terms
 from .question_store import QuestionStore
+from . import experience_updates
 
 
 def dump(value):
@@ -23,20 +24,6 @@ def dump(value):
 def similarity(a, b):
     left, right = set(query_terms(a)), set(query_terms(b))
     return len(left & right) / max(1, len(left | right))
-
-
-def _experience_dependencies(item):
-    refs = item['source_refs']
-    if item.get('kind') != 'observation' or item['scope'] != 'place' or item['person_ids']:
-        return refs
-    sources = {ref.get('source') for ref in refs}
-    if 'vision_snapshot' not in sources or not sources <= {'vision_snapshot', 'historical_situation'}:
-        return refs
-    # This archive describes the physical surroundings directly from retained frames.
-    # Some earlier situation rows cited the same frames when judging people.
-    from jshi.situation import SPATIAL_SCOPE
-    return [ref if ref['source'] == 'vision_snapshot' else {**ref, 'fields':[SPATIAL_SCOPE]}
-            for ref in refs if ref['source'] == 'vision_snapshot' or SPATIAL_SCOPE in (ref.get('fields') or ())]
 
 
 def evaluation_enabled(row):
@@ -96,6 +83,7 @@ class ReflectionMemoryStore:
                 source_refs TEXT, person_ids TEXT, place_ids TEXT,
                 PRIMARY KEY(subject,scope,scope_key,content));
             """)
+            db.executescript(experience_updates.SCHEMA)
             self.questions.initialize(db)
             db.execute('BEGIN IMMEDIATE')
             columns = {r['name'] for r in db.execute('PRAGMA table_info(observations)')}
@@ -132,13 +120,29 @@ class ReflectionMemoryStore:
         finally:
             db.close()
 
-    def situation_experiences(self, subject, scope, key, *, limit=3, people=None, places=None):
+    def invalid_experience(self, subject, item, *, situation=None):
+        situation = situation or self.situation
+        if situation is None:
+            return False
+        dependencies = experience_updates.evidence_dependencies(item)
+        refs = [ref for ref in dependencies if isinstance(ref,dict) and isinstance(ref.get('revision'),int)]
+        for ref in dependencies:
+            if isinstance(ref,str):
+                refs.extend(situation.for_sources(subject,[ref]))
+        disputed = situation.invalidated_fields(subject,[ref['revision'] for ref in refs])
+        return any(disputed.get(ref['revision']) and
+                   (not ref.get('fields') or disputed[ref['revision']].intersection(ref['fields'])) for ref in refs)
+
+    def situation_experiences(self, subject, scope, key, *, limit=3, people=None, places=None,
+                              _named_evidence=None):
         with self.connect() as db:
             result = []
             if limit <= 0:
                 return result
-            for row in db.execute("""SELECT * FROM situation_experiences WHERE subject=?
-                    AND scope=? AND scope_key=? ORDER BY revision DESC, rowid DESC""",
+            for row in db.execute("""SELECT e.*,v.entry_id,v.version,v.valid_from FROM situation_experiences e
+                    LEFT JOIN experience_versions v ON (v.subject,v.scope,v.scope_key,v.content)=
+                    (e.subject,e.scope,e.scope_key,e.content) AND v.disposition='active'
+                    WHERE e.subject=? AND e.scope=? AND e.scope_key=? ORDER BY e.revision DESC,e.rowid DESC""",
                     (subject, scope, key)):
                 item = dict(row)
                 for name in ("source_refs", "person_ids", "place_ids"):
@@ -149,22 +153,28 @@ class ReflectionMemoryStore:
                 if ((people is not None and not set(item["person_ids"]).issubset(people)) or
                         (places is not None and not set(item["place_ids"]).issubset(places))):
                     continue
-                if self.situation is not None:
-                    dependencies = _experience_dependencies(item)
-                    refs = [ref for ref in dependencies if isinstance(ref, dict) and
-                            isinstance(ref.get("revision"), int)]
-                    for old_ref in (ref for ref in dependencies if isinstance(ref, str)):
-                        refs.extend(self.situation.for_sources(subject, [old_ref]))
-                    disputed = self.situation.invalidated_fields(subject, [ref["revision"] for ref in refs])
-                    if any(disputed.get(ref["revision"]) and
-                           (not ref.get("fields") or disputed[ref["revision"]].intersection(ref["fields"]))
-                           for ref in refs):
+                if _named_evidence is not None:
+                    refs = item['source_refs']
+                    if (item.get('kind')=='observation' or not refs or
+                            any(not isinstance(ref,dict) or not ref.get('evidence') or
+                                not set(ref['evidence']) <= _named_evidence for ref in refs)):
                         continue
+                if self.invalid_experience(subject,item):
+                    continue
                 result.append(item)
                 if len(result) >= limit:
                     break
-            if (scope=='place' and self.situation is not None and len(result)<limit
+            if (scope=='place' and self.situation is not None and _named_evidence is None and len(result)<limit
                     and (places is None or key in places)):
+                for visit, evidence, revision in self.situation.named_visits(subject,key):
+                    for item in self.situation_experiences(subject,'place',visit,limit=limit,
+                            people=people,places=(visit,),_named_evidence=evidence):
+                        if any(row['content']==item['content'] for row in result):
+                            continue
+                        result.append(dict(item, scope_key=key, place_ids=[key], visit_id=visit,
+                                           name_revision=revision))
+                        if len(result)==limit:
+                            return result
                 observed = self.situation.witnessed_place(subject,key)
                 if observed and all(item['content']!=observed['content'] for item in result):
                     result.append(observed)
@@ -179,9 +189,9 @@ class ReflectionMemoryStore:
     def situation_cursor(self, subject, advance=0):
         with self.connect() as db:
             if advance:
-                db.execute("""INSERT INTO situation_review_cursors VALUES (?,?) ON CONFLICT(subject)
+                db.execute("""INSERT INTO experience_scan VALUES (?,?) ON CONFLICT(subject)
                     DO UPDATE SET revision=max(revision, excluded.revision)""", (subject, advance))
-            row = db.execute("SELECT revision FROM situation_review_cursors WHERE subject=?", (subject,)).fetchone()
+            row = db.execute("SELECT revision FROM experience_scan WHERE subject=?", (subject,)).fetchone()
             return row[0] if row else 0
 
     def save_situation_review(self, subject, scope, key, revision, items):

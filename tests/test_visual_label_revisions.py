@@ -110,3 +110,24 @@ def test_recognition_distinguishes_homonymous_places_and_keeps_same_view(store):
     reopened = type(store)(store.root, store.config)
     for original in (first, other):
         assert current_place_id(reopened.snapshot(original['id'], 'stone')) == current_place_id(original)
+
+
+def test_reporting_same_brand_in_a_similar_shop_does_not_merge_visits(store, monkeypatch):
+    from jshi.vision import store as vision_store
+    from jshi.vision.scene import current_place_id
+    at = time()-10
+    def name(capture, offset):
+        store.set_capture('stone',capture)
+        frame = store.add_frame('stone',image('red'),at+offset,'browser',capture_id=capture)
+        snapshot = store.publish('stone',frame,'同款装修与店招',model='test')
+        store.record_place('stone',frame,'连锁咖啡','相同的标牌','这里是连锁咖啡',frame)
+        return store.snapshot(snapshot['id'],'stone')
+    first = current_place_id(name('A',0))
+    assert first
+    monkeypatch.setattr(vision_store,'place_experience',lambda *args:{
+        'status':'candidate','place':'连锁咖啡','place_id':first,
+        'references':[{'feature':'相同的标牌'}],'basis':'相似装修'})
+    name('B',1)
+    with store.db() as db:
+        ids = [r[0] for r in db.execute('select place_id from place_facts order by captured')]
+    assert len(ids)==2 and ids[0]==first and ids[1]!=first

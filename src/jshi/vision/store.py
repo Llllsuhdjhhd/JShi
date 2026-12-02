@@ -743,12 +743,9 @@ class VisionStore:
                                      (subject, replay['frame'])).fetchone()[0]
             prior = place_experience(c, subject, frame, detections)
             scope_id = new_place_id(subject, place, frame)
-            from .scene import place_answer, relative_place
-            naming = place_answer(observation)
-            owner_unresolved = naming and relative_place(naming[0]) and not speaker_label
-            if prior.get('place') == place and (prior['status'] in ('reported','consistent') or
-                    (prior['status'] == 'candidate' and prior.get('references') and prior.get('basis') and not owner_unresolved)):
-                # A report supplies the name. Independent visual support connects it to a known place.
+            # A name can ground this visit. A matching name on an independently
+            # similar storefront cannot establish that two visits share an address.
+            if prior.get('place') == place and prior['status'] in ('reported','consistent'):
                 scope_id = prior.get('place_id') or scope_id
             previous = c.execute('select place from active_place_facts where subject=? and frame=? limit 1',
                                  (subject,frame)).fetchone()

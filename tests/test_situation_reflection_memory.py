@@ -1,6 +1,7 @@
 """现有闲时排程、记忆薄壳接入同一份真实持久认识场。"""
 import json
 import time
+import pytest
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -13,6 +14,11 @@ from jshi.situation import SituationStore
 from jshi.subject import SubjectRepository
 
 
+def operation(codes, content, *, op='add', target='', effect='none', value='reusable'):
+    return dict(op=op, target=target, effect=effect, value=value, reason='用于对照本次经历',
+                sources=codes, content=content)
+
+
 class ReviewModel:
     name = 'offline-situation-review'
 
@@ -23,12 +29,13 @@ class ReviewModel:
         self.requests.append(request)
         packet = json.loads(request.input_text)
         allowed = [entry['材料'] for entry in packet['过程材料']]
-        candidates = [{'sources': allowed, 'content': packet['回顾范围'] + '的回顾'},
-                      {'sources': ['E999'], 'content': '伪造的依据'}]
-        return ModelResponse(text=json.dumps({'experiences': candidates}), model=self.name)
+        old = packet['旧经验']
+        item = operation(allowed, packet['回顾范围'] + '的回顾', op='merge' if old else 'add',
+                         target=next(iter(old),''))
+        return ModelResponse(text=json.dumps({'operations':[item]}), model=self.name)
 
 
-def test_unnamed_space_is_sampled_separately_among_social_updates(tmp_path, monkeypatch):
+def test_unnamed_space_retained_in_incremental_page_among_social_updates(tmp_path, monkeypatch):
     from jshi.reflection.situation import review
     from jshi.situation import SPATIAL_SCOPE
     monkeypatch.setattr('jshi.reflection.situation.reflection_param', lambda key: 1000)
@@ -50,7 +57,8 @@ def test_unnamed_space_is_sampled_separately_among_social_updates(tmp_path, monk
         assert len(entries) == 1 and entries[0]['更新'] == {SPATIAL_SCOPE: location}
         assert entries[0]['本段已确认的地点'] == '未提供地点归属'
         evidence_seen.extend(entries)
-        return {'experiences':[{'sources':[entries[0]['材料']], 'content':'这次停留时，桌子左边的门是固定参照。'}]}
+        return {'operations':[operation([e['材料']], '这次停留时，桌子左边的门是固定参照。'
+            if e in entries else '普通进展', op='add' if e in entries else 'skip') for e in payload['过程材料']]}
     worker = SimpleNamespace(process=SimpleNamespace(situation=scene),store=memories,ask=answer,checkpoint=lambda: None)
     review(worker,'stone',{'scope':'journey','key':pid})
     item, = memories.situation_experiences('stone','journey',pid)
@@ -190,8 +198,14 @@ def test_review_does_not_backfill_anonymous_evidence_with_a_later_name_or_place(
         {'content':'我在工作室里看见那人挥手', 'sources':['E1']},
         {'content':'看见一人示意，随后通过问答了解眼前的地方和交往对象。', 'sources':['E1','E2','E3']},
     ]
+    returned = [operation(r['sources'],r['content']) for r in returned]
     host = SimpleNamespace(process=SimpleNamespace(situation=scene, profiles={'p':SimpleNamespace(label='Lux')}),
-                           store=memories, ask=lambda *args: {'experiences':returned}, checkpoint=lambda: None)
+                           store=memories, ask=lambda *args: {'operations':returned}, checkpoint=lambda: None)
+    from jshi.skill.base import SkillError
+    for _ in range(2):
+        with pytest.raises(SkillError):
+            review(host,'stone',{'scope':'journey','key':first['process_id']})
+        returned.pop(0)
     review(host, 'stone', {'scope':'journey','key':first['process_id']})
     saved = memories.situation_experiences('stone','journey',first['process_id'])
     assert [item['content'] for item in saved] == [returned[-1]['content']]

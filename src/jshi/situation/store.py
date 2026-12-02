@@ -137,6 +137,11 @@ class SituationStore:
                 );
                 create index if not exists situation_revision on situation_events(subject_id,revision);
                 create index if not exists situation_process_revision on situation_events(subject_id,process_id,revision);
+                create table if not exists situation_visit_names(
+                    subject text not null, visit text not null, place text not null,
+                    revision integer not null, evidence text not null,
+                    primary key(subject,visit,revision));
+                create index if not exists situation_named_visit on situation_visit_names(subject,place);
                 create table if not exists witnessed_place_experiences(
                     subject text not null, place text not null, event_id integer not null,
                     primary key(subject,place));
@@ -359,7 +364,7 @@ class SituationStore:
             prior_space = space.prior_views(original, p.session_id) if spatial else {}
             naming = spatial and p.source == space.NAMING_SOURCE
             if naming and (not prior_space or prior_space.get('scene') != meta.get('scene')
-                           or prior_space.get('pending') and not space.nameable_refs(prior_space).intersection(assertion['evidence'])
+                           or not space.nameable_refs(prior_space).intersection(assertion['evidence'])
                            or (prior_space.get('label_at', 0) > observed and prior_space.get('place_id') != p.place_id)):
                 rejected.append(submitted)
                 continue
@@ -435,12 +440,22 @@ class SituationStore:
                     # Resolve the earlier dispute without reasserting it as present.
                     details[name] = {**assertion,'historical_only':True}
                     continue
-            elif assertion['supersedes'] and original.get('value') != value:
+            elif (assertion['supersedes'] or value is None) and original.get('value') != value:
                 review.invalidate(c,p.subject_id,original,name,revision)
             if visual_write:
                 state = space.observe(prior_space, original, meta, assertion)
             elif naming:
                 state = space.named(prior_space, value, p.place_id, assertion['evidence'], observed)
+                # Only the views retained by the grounded naming operation belong to
+                # this binding. An earlier stop or an unplaced intervening view does not.
+                visit = prior_space.get('place_id','')
+                original_refs = {ref for v in prior_space.get('views',()) for ref in v['refs']}
+                linked_refs = original_refs.intersection(space.citations(state))
+                if (visit.startswith('未命名地点#') and linked_refs
+                        and original_refs.intersection(assertion['evidence'])):
+                    c.execute('insert into situation_visit_names values(?,?,?,?,?)',
+                              (p.subject_id,visit,p.place_id,revision,_json(sorted(linked_refs))))
+
             elif (prior_space.get('pending') and value and not decision and not assertion['supersedes']
                   and set(prior_space['pending']['refs']).intersection(assertion['evidence'])):
                 state = {**prior_space, 'pending':{**prior_space['pending'], 'understanding':value}}
@@ -556,6 +571,15 @@ class SituationStore:
                 result.setdefault(rev,set()).add(name)
             return result
 
+    def named_visits(self, subject, place):
+        with self._transaction() as c:
+            rows = c.execute("""select n.* from situation_visit_names n where subject=? and place=?
+                and revision=(select max(revision) from situation_visit_names later
+                  where later.subject=n.subject and later.visit=n.visit)
+                and not exists(select 1 from situation_invalidations i where i.subject=n.subject
+                  and i.revision=n.revision and i.field=?)""",(subject,place,SPATIAL_SCOPE))
+            return [(r['visit'],set(json.loads(r['evidence'])),r['revision']) for r in rows]
+
     def witnessed_place(self, subject, place):
         """A witnessed spatial experience is available immediately, including before idle reflection."""
         with self._transaction() as c:
@@ -665,6 +689,62 @@ class SituationStore:
                         sampled[closest] = target
                         sampled.sort(key=lambda item:item['revision'])
             return {'rows':sampled, 'total':total}
+
+    def review_page(self, subject_id, *, after_revision, limit=12, **scope):
+        """Consecutive scoped changes, including resolutions of earlier disputed evidence."""
+        clauses, args = self._scope(subject_id, **scope)
+        # A correction can change the owner. Wake the old archive as well as
+        # the new one, but never give the old owner the new owner's material.
+        owned = " and ".join(clauses)
+        invalid_scope = owned.replace("e.", "prior.")
+        where = owned
+        query_args = list(args)
+        if scope:
+            query_args.extend(args)
+            where = f"""(({owned}) OR EXISTS (
+            SELECT 1 FROM situation_invalidations i JOIN situation_events prior
+              ON prior.subject_id=i.subject AND prior.revision=i.revision
+            WHERE i.subject=e.subject_id AND i.replaced_by=e.revision AND {invalid_scope}))"""
+        with self._transaction() as c:
+            rows = c.execute("SELECT e.* FROM situation_events e WHERE " + where
+                             + " AND e.subject_id=? AND " + _VISIBLE
+                             + " AND (e.changes!='{}' OR e.field_details!='{}') AND e.revision>?"
+                             + " ORDER BY e.revision LIMIT ?", (*query_args,subject_id,after_revision,limit))
+            result = []
+            for row in rows:
+                item = _event(row)
+                invalid = []
+                for prior in c.execute("""SELECT prior.*,i.field AS invalid_field
+                        FROM situation_invalidations i JOIN situation_events prior
+                        ON prior.subject_id=i.subject AND prior.revision=i.revision
+                        WHERE i.subject=? AND i.replaced_by=?
+                        AND (prior.field_details!='{}' OR prior.changes!='{}')""",
+                        (subject_id,row['revision'])):
+                    name = prior['invalid_field']
+                    details = json.loads(prior['field_details'])
+                    if name not in details and name not in json.loads(prior['changes']):
+                        continue
+                    detail = details.get(name,{})
+                    invalid.append({'revision':prior['revision'],'field':name,'process_id':prior['process_id'],
+                                    'person_ids':detail.get('person_ids',json.loads(prior['person_ids'])),
+                                    'place_id':detail.get('place_id',prior['place_id'])})
+                item['invalidations'] = invalid
+                details = item['field_details']
+                for name, detail in details.items():
+                    if detail.get('historical_only'):
+                        item['changes'][name] = detail['value']
+                        item['previous'].setdefault(name, None)
+                if row['granular'] and scope:
+                    selected = {name: d for name, d in details.items()
+                                if (not scope.get('person_id') or scope['person_id'] in d['person_ids'])
+                                and (not scope.get('place_id') or scope['place_id'] == d['place_id'])}
+                    item = _project(item, selected)
+                if ((scope.get('process_id') and scope['process_id'] != item['process_id']) or
+                    (scope.get('person_id') and scope['person_id'] not in item['person_ids']) or
+                    (scope.get('place_id') and scope['place_id'] not in item['place_ids'])):
+                    item['changes'] = {}
+                result.append(item)
+            return result
 
     def next_process(self, subject_id, *, after_revision):
         with self._transaction() as c:

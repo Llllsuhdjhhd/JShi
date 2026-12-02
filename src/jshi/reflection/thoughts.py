@@ -76,14 +76,19 @@ class RecallReprocessingThought(MemoryThought):
 
 class SituationReviewThought(MemoryThought):
     name = 'situation_review'
-    required = ('experiences',)
-    instruction = """你是匠石，回顾自己在一段过程中怎样逐步认识周围。材料按更新先后排列，区分观察、当时的推测、得到的确认和后来纠正。依据新旧材料的关系，提炼下次仍有用的经验。
-本轮只回顾给定的范围。地点经验针对这个地方，人物经验针对与这个已确认的人相处的认识，行程经验解释这段经历怎样展开。在行程里，每段材料各有自己的人物和地点归属。后来才确认的姓名或地点，只有明确连回早先观察的依据才能用于早先那一段。保留当时的不确定。个人私事留给相应的人物回顾。
-每条经验写 content 和 sources，只引用本轮实际支持该认识的 E。不要把某一站代表整段行程，也不要把一次表现写成一个人的固定习惯。没有值得保留的认识可返回空数组。代号只在本轮有效，经验正文要能独立阅读。"""
-    schema = {'type': 'object', 'properties': {'experiences': {'type': 'array', 'items': {
-        'type': 'object', 'properties': {'content': {'type': 'string'},
-            'sources': {'type': 'array', 'items': {'type': 'string', 'pattern': '^E[1-9][0-9]*$'}}},
-        'required': ['content', 'sources']}}}, 'required': ['experiences']}
+    required = ('operations',)
+    instruction = """回顾当前范围的新认识，逐项对照旧经验。每份 E 都须处置；sources 只引支持该项的 E。
+op 选 add 新增、merge 合并独立依据、revise 修正、withdraw 撤回、skip 不写。旧条目用本轮 A 代号，merge、revise、withdraw 必须指定 target；add、skip 的 target 为空。
+effect 在 revise、withdraw 时区分 changed（后来才改变）与 mistaken（原判断当时就错了），其他填 none。content 是独立可读的完整新经验，撤回或不写时说明原因。
+value 选 temporary、impact 或 reusable，reason 说明只对当时有用、对我的具体影响或下次如何使用。普通路过只在行程保留；连续见证的无名停留有明确影响或可复用价值时可保留独立地点经验。
+保留人物与地点归属、适用条件和时间。一次性物品、偶然举动不写成长期特征。进入商店可以是同一行程中的一次停留。品牌、相似装潢和后来知道的商场名不能确定具体门店或回填其他停留，只使用能连回本次观察的归属。"""
+    schema = {'type':'object','properties':{'operations':{'type':'array','items':{
+        'type':'object','properties':{
+            'op':{'enum':['add','merge','revise','withdraw','skip']},
+            'target':{'type':'string'},'effect':{'enum':['none','changed','mistaken']},
+            'value':{'enum':['temporary','impact','reusable']},'reason':{'type':'string'},
+            'content':{'type':'string'},'sources':{'type':'array','items':{'type':'string'}}},
+        'required':['op','target','effect','value','reason','content','sources']}}},'required':['operations']}
 
 
 class PressureComparisonThought(MemoryThought):

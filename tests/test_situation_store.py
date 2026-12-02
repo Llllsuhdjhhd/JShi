@@ -340,7 +340,8 @@ def test_separate_people_and_places_in_one_speech_batch(store):
     def generate(request):
         packet = json.loads(request.input_text)
         packets.append(packet)
-        return ModelResponse(text=json.dumps({'experiences':[{'content':'位置与灯光要分别核对','sources':['E1']}]}),
+        return ModelResponse(text=json.dumps({'operations':[{'op':'add','target':'','effect':'none','value':'reusable',
+            'reason':'了解画室照明','content':'位置与灯光要分别核对','sources':['E1']}]}),
                              model='local-test')
     memories = ReflectionMemoryStore(store.path.parent/'reflection.sqlite3')
     process = SimpleNamespace(repository=SubjectRepository(store.path),situation=store)

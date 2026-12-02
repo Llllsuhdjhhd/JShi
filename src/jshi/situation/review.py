@@ -31,6 +31,7 @@ def initialize(c):
         create table if not exists situation_invalidations (
             subject text not null, revision integer not null, field text not null, replaced_by integer not null,
             primary key(subject,revision,field,replaced_by));
+        create index if not exists situation_replacements on situation_invalidations(subject,replaced_by);
         commit;
     """)
     c.execute('begin immediate')
