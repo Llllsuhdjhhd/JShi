@@ -1689,10 +1689,14 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                         model_snapshot['situation_session'] = self.session_id
                         model_snapshot['named_people'] = known_names(self.code_owner, self.process.profiles)
                         from jshi.voice.jev_material import scene_task_context
-                        result = self.person_reviewer.run(self.subject_id, model_snapshot, self.dialogue.filter_text(main_scene, subject=self.subject_id),
-                            task_lookup=lambda events: scene_task_context(self.process, self.subject_id, events, model_snapshot['codes']),
-                            on_request=lambda req: self.process._record_step_input(req, self.person_reviewer.model,
-                                subject_id=self.subject_id, activity_id=review_id))
+                        try:
+                            result = self.person_reviewer.run(self.subject_id, model_snapshot, self.dialogue.filter_text(main_scene, subject=self.subject_id),
+                                task_lookup=lambda events: scene_task_context(self.process, self.subject_id, events, model_snapshot['codes']),
+                                on_request=lambda req: self.process._record_step_input(req, self.person_reviewer.model,
+                                    subject_id=self.subject_id, activity_id=review_id))
+                        except Exception:
+                            snapshot['model_raw'] = model_snapshot.get('model_raw', '')
+                            raise
                         snapshot['_situation_write'] = model_snapshot.get('_situation_write')
                         snapshot['material_window'] = model_snapshot.get('material_window', {})
                         snapshot['discard_history'] = model_snapshot.get('discard_history', [])

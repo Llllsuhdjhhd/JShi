@@ -457,8 +457,9 @@ def test_place_without_visible_detail_waits_for_independent_observation(store, r
         service.close()
 
 
+@pytest.mark.parametrize('optical_cut', [False,True])
 @pytest.mark.parametrize('name_at', [0,1])
-def test_named_walk_learns_views_on_either_side_of_the_answer(store, name_at):
+def test_named_walk_learns_views_on_either_side_of_the_answer(store, name_at, optical_cut):
     from jshi.vision import VisionStore
     from jshi.vision.scene import current_place_id
 
@@ -476,9 +477,13 @@ def test_named_walk_learns_views_on_either_side_of_the_answer(store, name_at):
         text, color, left, right = views[index]
         detected = [{'class':left,'box':[0,0,.25,.75]},{'class':right,'box':[.70,0,1,.75]}]
         frame = db.add_frame(subject,image(color),at+when,'front',capture_id=capture)
+        field = {'scene_relation':relation,'previous_frame':previous}
+        if optical_cut:
+            field['place_relation'] = {'same':'same','new':'changed'}.get(relation,'unknown')
+            if relation=='same':
+                field['scene_relation'] = 'new'
         return db.publish(subject,frame,text,detections=detected,model='vision',
-                          change_degree='high' if relation=='new' else 'low',
-                          field={'scene_relation':relation,'previous_frame':previous})
+                          change_degree='high' if field['scene_relation']=='new' else 'low',field=field)
 
     last = ''
     second_at = 130 if name_at else 1
@@ -557,7 +562,40 @@ def test_spatial_observation_reads_current_camera_evidence_and_separates_identit
         assert spatial_observation({**older,'field':{'spatial_observation':'这里是我家。'}})==spatial_observation(older)
         real = '人物位于画面中央偏下，头部及肩部可见。红色吊灯位于人物右后方高处，靠近天花板边缘。'
         assert spatial_observation({**older,'field':{'spatial_observation':real}})=='红色吊灯位于人物右后方高处，靠近天花板边缘'
+        framing = '仰视角度。背对观察者。占据大部分视野。'
+        assert spatial_observation({**older,'description':framing,'field':{'spatial_observation':framing}})==''
         orphan = '头部及肩部可见，靠近天花板边缘。'
         assert spatial_observation({**older,'field':{'spatial_observation':orphan}})==spatial_observation(older)
     finally:
         service.close()
+
+
+def test_looking_around_keeps_one_place_but_only_linked_views_are_learned(store):
+    from jshi.vision.observed_places import scene_at
+    from jshi.vision.store import VisionStore
+
+    at = time()-30
+    store.set_capture('stone','walk')
+    def view(index, description, relation, place, comparison=''):
+        frame = store.add_frame('stone',image(),at+index,'front',capture_id='walk')
+        store.publish('stone',frame,description,model='vision',
+            change_degree='high' if relation=='new' else 'low',
+            field={'scene_relation':relation,'place_relation':place,'previous_frame':comparison,
+                   'spatial_observation':description})
+        return frame
+    first = view(0,'红灯挂在门框上方。','uncertain','unknown')
+    tv = view(2,'电视下方摆着木柜。','new','same',first)
+    blurred = view(4,'视野受限，只见局部白色墙面。','new','unknown',tv)
+    restored = view(6,'木柜右侧摆着音箱。','same','same',tv)
+    store = VisionStore(store.root,store.config)
+    with store.db() as c:
+        place = scene_at(c,'stone',first)
+        assert all(scene_at(c,'stone',f)==place for f in (tv,blurred,restored))
+        assert scene_at(c,'stone',blurred,witness=True)!=scene_at(c,'stone',tv,witness=True)
+        assert scene_at(c,'stone',restored,witness=True)==scene_at(c,'stone',tv,witness=True)
+        retained = [r[0] for r in c.execute('select description from witnessed_place_views')]
+        assert any('红灯' in d for d in retained) and any('电视' in d for d in retained)
+        assert all('白色墙面' not in d for d in retained)
+    next_place = view(8,'出口前方是路口。','new','changed',restored)
+    assert store.live_spatial_scope('stone',restored,'walk') is None
+    assert store.live_spatial_scope('stone',next_place,'walk') != place

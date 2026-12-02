@@ -11,6 +11,8 @@ from jshi.models.mlx_scheduler import background_slot
 CONTACT_CUES = ('朝镜头挥手', '朝镜头微笑', '看向镜头', '近距离相遇')
 OBSERVER_MOTIONS = ('基本稳定', '转动', '平移', '复合运动', '无法判断')
 SCENE_RELATIONS = ('same', 'new', 'uncertain')
+PLACE_RELATIONS = ('same', 'changed', 'unknown')
+ARRIVALS = ('无', '穿过空间边界', '读到新地点标识')
 WITHIN_SCENE_CHANGES = ('none', 'low', 'medium', 'unknown')
 CURRENT_OBSERVATION = (
     '眼前：单独看当前图，用description写从这个视角能辨认的空间布局和固定参照，再写其中谁在哪里、在做什么。'
@@ -32,6 +34,10 @@ SCENE_COMPARISON = (
     '现场：先判断当前图能否接上先前的现场。以旧场的图或当时的描述为参照；只提供前后两张图时，就比较两图。'
     '能凭可见参照认出是同一环境，scene_relation填same；前后各有清楚的环境依据，'
     '能看出已换到另一现场，填new；缺少区分两者的依据，填uncertain。主体的位置或大小变了，仍要看周围环境是否延续。\n'
+    '地点：判断镜头持有者身在何处。把一段连续取景当作察看同一地方的过程，随转身补上另一侧的布局。'
+    'place_relation填same（仍在同地且取景可接续）、unknown（空间关系暂时接不上）或changed（确实抵达别处）。'
+    '另交代抵达的可见证据。arrival_kind填无、穿过空间边界或读到新地点标识。若能看出观察者实际通过边界，或能读出标明新地点的文字，'
+    '把当前图description中对应的原文摘入arrival_detail；其余填空串，地点关系只能填same或unknown。仅看到门、另一面墙、模糊或近景时没有抵达证据。\n'
     '变化：只在same时比较最近两次能够确认同场的所见。change_degree填none（未见变化）、low（细微）、medium（明显）或unknown（看不清）。'
     'new和uncertain一律填unknown。change_reason先写支持现场判断的前后参照或证据缺口，再写能确认的场内变化。'
     '区分镜头移动、取景和遮挡变化与现场状态变化；间隔久时只比较两端。'
@@ -53,6 +59,9 @@ def observation_format(view_count=0):
             'scene_relation': {'type': 'string', 'enum': list(SCENE_RELATIONS)},
             'change_degree': {'type': 'string', 'enum': list(WITHIN_SCENE_CHANGES)},
             'change_reason': {'type': 'string'},
+            'arrival_kind': {'type': 'string', 'enum': list(ARRIVALS)},
+            'arrival_detail': {'type':'string'},
+            'place_relation': {'type': 'string', 'enum': list(PLACE_RELATIONS)},
             'contact': {'type':'string'},
             'contact_cue': {'type':'string', 'enum':['', *CONTACT_CUES]},
             'next_check': {'type':'string'},
@@ -60,7 +69,7 @@ def observation_format(view_count=0):
             'observer_motion': {'type':'string', 'enum':list(OBSERVER_MOTIONS)},
             'observer_basis': {'type':'string'},
         },
-        'required': ['description', 'spatial_observation', 'scene_relation', 'change_degree', 'change_reason', 'contact', 'contact_cue', 'next_check', 'scene_account', 'observer_motion', 'observer_basis'],
+        'required': ['description', 'spatial_observation', 'scene_relation', 'change_degree', 'change_reason', 'arrival_kind', 'arrival_detail', 'place_relation', 'contact', 'contact_cue', 'next_check', 'scene_account', 'observer_motion', 'observer_basis'],
     }}}
     if view_count:
         schema = response['json_schema']['schema']
@@ -227,6 +236,7 @@ class VisionModel:
         if not (previous_image or (previous or '').strip()):
             # A valid current description cannot establish a before/after change.
             value['scene_relation'] = 'uncertain'
+            value.update(place_relation='unknown', arrival_kind='无', arrival_detail='')
             value['change_degree'] = 'unknown'
             value['change_reason'] = '未提供历史比较材料，仅完成当前观察。'
             if 'observer_motion' in value:
@@ -242,6 +252,18 @@ class VisionModel:
             raise ValueError('环境观察的现场关系或场内变化程度无效')
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError('环境观察缺少现场比较依据或证据缺口')
+        if value.get('place_relation') not in PLACE_RELATIONS:
+            value['place_relation'] = 'same' if relation == 'same' and 'place_relation' not in value else 'unknown'
+        arrival = value.get('arrival_detail')
+        kind = value.get('arrival_kind')
+        documented = (kind in ARRIVALS[1:] and isinstance(arrival,str) and
+                      2 <= len(arrival.strip()) <= 160 and arrival.strip() in value['description'])
+        if kind == '穿过空间边界':
+            documented = documented and value.get('observer_motion') in ('平移','复合运动')
+        if value['place_relation']=='changed' and not documented:
+            value['place_relation'] = 'unknown'
+        if not documented or value['place_relation']!='changed':
+            value.update(arrival_kind='无',arrival_detail='')
         if relation != 'same':
             if degree != 'unknown':
                 raise ValueError('只有确认同一现场才能填写场内变化程度')
@@ -314,7 +336,7 @@ class VisionModel:
                 tail = '\n' + SCENE_COMPARISON
             else:
                 tail = ('\n现场与变化：只描述当前图片，不判断前后变化。scene_relation填uncertain，change_degree填unknown，change_reason填“未提供历史比较材料，仅完成当前观察。”'
-                        'observer_motion填“无法判断”，observer_basis说明只有一次观察。')
+                        'place_relation填unknown，arrival_kind填无，arrival_detail留空。observer_motion填“无法判断”，observer_basis说明只有一次观察。')
             payload['messages'][0]['content'][0]['text'] += '\n' + CURRENT_OBSERVATION + tail + '\n' + FIELD_INSTRUCTION
             payload['response_format'] = {'type': 'json_object'}
             if field_views:

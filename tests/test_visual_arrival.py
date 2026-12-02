@@ -27,11 +27,11 @@ def test_independent_live_views_build_unnamed_space_then_accept_a_name(tmp_path,
     arrival = VisualArrival(proc, 'stone', SimpleNamespace(store=store), desktop_capture,
         conversation=lambda:conversation, busy=lambda:False, text_wakes=None)
     at = time()-10
-    def view(n, text, color, degree, previous=''):
+    def view(n, text, color, degree, previous='', **field):
         frame = store.add_frame('stone', image(color), at+n, 'camera', capture_id='test-desktop')
         result = store.publish('stone', frame, text, reason='periodic_refresh', model='vision',
             change_degree=degree, field={'spatial_observation':text,
-                **({'previous_frame':previous, 'scene_relation':'same'} if previous else {})})
+                **({'previous_frame':previous, 'scene_relation':'same'} if previous else {}), **field})
         asyncio.run(arrival.deliver(result, {'observation_only':True}))
         return result
     def current():
@@ -50,10 +50,15 @@ def test_independent_live_views_build_unnamed_space_then_accept_a_name(tmp_path,
     view(4,'窗边有书架','blue','low')
     shown = proc.situation.display('stone','visit')['fields'][0]['value']
     assert all(part in shown for part in ('LUX','红色吊灯','黄色挂饰','书架'))
-    view(6,'街道两边是店铺','yellow','high')
+    unknown = view(5,'窗边可见半块招牌','yellow','high',previous=next_view['frame'],
+                   scene_relation='new',place_relation='unknown')
+    assert 'LUX' in current()['value'] and '招牌' not in current()['value']
+    view(6,'街道两边是店铺，门槛已经在身后','purple','high',previous=unknown['frame'],
+         scene_relation='new',place_relation='changed',arrival_kind='穿过空间边界',arrival_detail='跨过临街的门槛到了人行道')
     assert '店铺' in current()['value'] and 'LUX' not in current()['value']
     asyncio.run(arrival.deliver(next_view, {'observation_only':True}))
     assert '店铺' in current()['value'] and '黄色挂饰' not in current()['value']
+    assert '此前经过' in proc.situation.display('stone','visit')['fields'][0]['value']
 
 
 def test_frame_handoff_through_voice_capture_and_text_page(process, store, monkeypatch):

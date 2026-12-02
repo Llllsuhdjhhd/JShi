@@ -23,7 +23,7 @@ _OBSERVATIONS = """select f.id as frame,f.source,f.captured,f.asset,f.rowid as s
 
 
 def _selection(c, anchor, inclusive):
-    row = c.execute("""select members,start_seq,frame,captured,seq from field_selections where stream=?
+    row = c.execute("""select * from field_selections where stream=?
         and (captured,seq)<=(?,?) order by captured desc,seq desc limit 1""",
         (anchor['field_stream'],anchor['captured'],anchor['seq']-int(not inclusive))).fetchone()
     return (json.loads(row['members']),row['start_seq'],row) if row else ([],0,None)
@@ -76,7 +76,7 @@ def _rank_views(c, subject, rows, config, preferred=()):
 def update_selection(c, subject, frame, config, reviewed_views=None):
     """Save the evidence set for this observation; earlier calls keep their own boundary."""
     anchor = c.execute('select rowid as seq,* from frames where subject=? and id=?',(subject,frame)).fetchone()
-    previous, start_seq, _ = _selection(c,anchor,False)
+    previous, start_seq, preceding = _selection(c,anchor,False)
     if not previous and anchor['field_stream'] != frame:
         # Bootstrap old independent observations still available on upgrade.
         legacy = c.execute(_OBSERVATIONS + """where f.field_stream=? and f.captured>=?
@@ -92,7 +92,30 @@ def update_selection(c, subject, frame, config, reviewed_views=None):
     rows = _member_rows(c,subject,[*previous,frame])
     if not rows or rows[-1]['frame']!=frame or not rows[-1]['description']:
         return
-    if rows[-1]['change_degree']=='high':
+    # Optical cuts bound the comparison sheet. Physical moves bound the current place;
+    # a disconnected view also breaks the chain used to learn a name or landmark.
+    current = rows[-1]
+    field = json.loads(current['field_record'] or '{}')
+    place_start = witness_start = None
+    if 'place_relation' in field:
+        from .observed_places import scene_at
+        place_start = witness_start = 0
+        if preceding:
+            place_start = preceding['place_start']
+            if place_start is None:
+                legacy_scene = scene_at(c,subject,preceding['frame'])
+                place_start = legacy_scene[1] if legacy_scene else preceding['start_seq']
+            witness_start = preceding['witness_start'] if preceding['witness_start'] is not None else place_start
+        if preceding and field['place_relation']=='same' and field.get('previous_frame'):
+            # A recovered visual anchor can reconnect the place after an occlusion.
+            reference = scene_at(c,subject,field['previous_frame'])
+            if reference == (anchor['field_stream'],place_start):
+                witness_start = scene_at(c,subject,field['previous_frame'],witness=True)[1]
+        if field['place_relation']=='changed':
+            place_start = witness_start = anchor['seq']
+        elif field['place_relation']=='unknown' and preceding:
+            witness_start = anchor['seq']
+    if current['change_degree']=='high':
         rows = rows[-1:]
         start_seq = anchor['seq']
     kept = set()
@@ -100,8 +123,9 @@ def update_selection(c, subject, frame, config, reviewed_views=None):
         examined, kept = reviewed_views
         rows = [r for r in rows if r['frame'] not in examined or r['frame'] in kept]
     chosen = _rank_views(c, subject, rows, config, kept)
-    c.execute('insert or replace into field_selections(frame,stream,captured,seq,start_seq,members) values(?,?,?,?,?,?)',
-              (frame,anchor['field_stream'],anchor['captured'],anchor['seq'],start_seq,json.dumps(chosen)))
+    c.execute('''insert or replace into field_selections
+        (frame,stream,captured,seq,start_seq,members,place_start,witness_start) values(?,?,?,?,?,?,?,?)''',
+        (frame,anchor['field_stream'],anchor['captured'],anchor['seq'],start_seq,json.dumps(chosen),place_start,witness_start))
 
 
 def _representatives(rows, limit):

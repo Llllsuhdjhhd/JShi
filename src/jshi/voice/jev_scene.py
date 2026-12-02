@@ -560,11 +560,12 @@ class JEVSceneWriter:
                 or len(discarded) != len(set(discarded))):
             raise ValueError('片场历史删除引用非法')
         from .jev_serial import validate
-        # A copied input timestamp has no authority over event or commit time.
-        # Retain it diagnostically; all other extra fields remain strict errors.
-        if 'scene_at' in data:
-            snapshot['ignored_output_fields'] = {'scene_at': data['scene_at']}
-            data = {k: v for k, v in data.items() if k != 'scene_at'}
+        # A top-level timestamp or process boundary has no authority over the
+        # scene. Only a grounded, nested situation update can propose a boundary.
+        ignored = {k: data[k] for k in ('scene_at', 'boundary') if k in data}
+        if ignored:
+            snapshot['ignored_output_fields'] = ignored
+            data = {k: v for k, v in data.items() if k not in ignored}
         from .situation import optional_updates
         optional_updates(data,schema['properties'])
         validate(data, schema)

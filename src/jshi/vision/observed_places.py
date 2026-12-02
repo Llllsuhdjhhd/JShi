@@ -4,13 +4,14 @@ import json
 from .scene import detail_terms, layout_signature, new_place_id, spatial_observation, view_pattern, visual_details
 
 
-def scene_at(c, subject, frame):
+def scene_at(c, subject, frame, *, witness=False):
     """The same spatial boundary as live_spatial_scope, limited to what had happened by this frame."""
-    row = c.execute("""select f.field_stream, max(fs.start_seq, coalesce((
+    column = 'witness_start' if witness else 'place_start'
+    row = c.execute(f"""select f.field_stream, coalesce(fs.{column},max(fs.start_seq, coalesce((
             select max(v.rowid) from frames v join snapshots s on s.frame=v.id
             where v.field_stream=f.field_stream and v.rowid between fs.start_seq and f.rowid
             and s.description_frame=v.id and s.model not in ('','local')
-            and json_extract(s.field_record,'$.scene_relation') in ('new','uncertain')), 0)) as boundary
+            and json_extract(s.field_record,'$.scene_relation') in ('new','uncertain')), 0))) as boundary
         from frames f join field_selections fs on fs.frame=(select s.frame from field_selections s
             where s.stream=f.field_stream and (s.captured,s.seq)<=(f.captured,f.rowid)
             order by s.captured desc,s.seq desc limit 1)
@@ -29,22 +30,26 @@ def remember(c, subject, snapshot, config):
         where s.id=? and s.subject=?""",(snapshot,subject)).fetchone()
     field = json.loads(row['field_record'] or '{}')
     description = spatial_observation({**row, 'field':field})
-    if not description or row['change_degree']=='high' or field.get('scene_relation')!='same':
+    relation = field.get('place_relation', field.get('scene_relation') if row['change_degree']!='high' else None)
+    if not description or relation!='same':
         return
     frame = row['frame']
-    scene = scene_at(c,subject,frame)
+    scene = scene_at(c,subject,frame,witness=True)
     previous = field.get('previous_frame')
-    if not scene or not previous or previous==frame or scene_at(c,subject,previous)!=scene:
+    if not scene or not previous or previous==frame or scene_at(c,subject,previous,witness=True)!=scene:
         return
     if not c.execute('select 1 from frames where id=? and captured>=? and captured<?',
                      (previous,row['captured']-config.recent_scene_seconds,row['captured'])).fetchone():
         return
     earlier = c.execute("""select s.*,f.asset from snapshots s join frames f on f.id=s.frame
+        join field_selections fs on fs.frame=f.id
         where s.subject=? and f.field_stream=? and f.rowid>=? and s.captured>=?
+        and (fs.witness_start is null or fs.witness_start=?)
+        and (f.id=? or coalesce(json_extract(s.field_record,'$.place_relation'),'same')!='unknown')
         and s.frame=s.description_frame and s.captured=s.described_at and s.model not in ('','local')
         and s.reason not in ('observation_result','recall_image','main_image','sample','local_detection')
         and s.captured<? order by s.captured desc limit 1""",
-        (subject,*scene,row['captured']-config.recent_scene_seconds,row['captured'])).fetchone()
+        (subject,*scene,row['captured']-config.recent_scene_seconds,scene[1],previous,row['captured'])).fetchone()
     if not earlier:
         return
     first_text = spatial_observation({**earlier, 'field':json.loads(earlier['field_record'] or '{}')})
@@ -84,7 +89,7 @@ def _near_duplicate(pattern, earlier):
 
 
 def link_name(c, subject, frame, key):
-    scene = scene_at(c,subject,frame)
+    scene = scene_at(c,subject,frame,witness=True)
     if scene:
         at = c.execute('select captured from frames where id=?',(frame,)).fetchone()[0]
         c.execute('insert or replace into witnessed_place_names values(?,?,?,?)',

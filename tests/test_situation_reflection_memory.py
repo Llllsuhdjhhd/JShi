@@ -72,6 +72,25 @@ def update(store, source, when, text, **kwargs):
         occurred_at=when, changes={'我在哪里': text}, **kwargs))
 
 
+def test_legacy_recall_backlog_shares_idle_slots_with_people_and_places(tmp_path, monkeypatch):
+    repo = SubjectRepository(tmp_path / 'subject.sqlite3')
+    scene = SituationStore(repo.path)
+    memories = ReflectionMemoryStore(tmp_path / 'reflection.sqlite3')
+    model = ReviewModel()
+    worker = ReflectionExecutor(SimpleNamespace(situation=scene, repository=repo), SimpleNamespace(), memories, model)
+    recall = []
+    monkeypatch.setattr(memories, 'pending', lambda _: {'stage':'evaluate'})
+    worker.handlers['evaluate'] = lambda *args: recall.append(True)
+    update(scene, 'conversation', 10, '我在书店与人交谈', place_id='书店', person_ids=('lux',))
+    assert worker.inner.mode() == 0
+    for _ in range(6):
+        assert worker.tick('stone', force=True)
+    assert len(recall) == 3
+    assert len(model.requests) == 3
+    assert memories.situation_experiences('stone', 'place', '书店')
+    assert memories.situation_experiences('stone', 'person', 'lux')
+
+
 def test_scheduler_extracts_overlapping_experiences_and_reuses_receipts(tmp_path):
     repo = SubjectRepository(tmp_path / 'subject.sqlite3')
     scene = SituationStore(repo.path)

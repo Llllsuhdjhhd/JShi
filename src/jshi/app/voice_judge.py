@@ -642,7 +642,8 @@ class VoiceJudgmentMixin:
             ms=round((monotonic()-judgment.started)*1000), input_prepare_ms=judgment.input_prepare_ms,
             prompt_activity_id=attempt.prompt_activity_id, timed_out=attempt.timed_out)
         record.update(action=decision.action, fallback_to_main=attempt.text_fallback, path=attempt.path,
-            timed_out=attempt.timed_out, reason=decision.reason[:80], needs_main_review=result.needs_main_review,
+            timed_out=attempt.timed_out or bool(result.model_error and record['failure_kind'] == 'timeout'),
+            reason=decision.reason[:80], needs_main_review=result.needs_main_review,
             prompt_policy_version=6, identity_only=bool(result.items) and all(item.identity_only for item in result.items),
             prompt_requested=bool(attempt.sent_requests) if type(self.jev) is VoiceJEV else None,
             control_applied=result.control_applied, applied_epoch=result.applied_epoch, routing_error=result.routing_error)

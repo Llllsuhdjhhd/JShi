@@ -134,7 +134,7 @@ def entry_schema(lines, refs):
                      *[c['p'] for r in lines for c in r.get('candidates', [])]})
     item = object_schema({'i': {'type': 'integer', 'enum': [r['i'] for r in lines]},
                           'person': {'enum': people}, 'certainty': {'enum': ['confirmed', 'tentative', 'unknown']},
-                          'why': text_schema(80, minimum=1)})
+                          'why': text_schema(120, minimum=1)})
     item['properties']['score_override'] = {'type': 'boolean', 'description': '有本句独立反证时填true，选independent_basis并在why说明。'}
     evidence_count = max((len(r.get('speaker_evidence', ())) for r in lines), default=0)
     if evidence_count:
@@ -181,7 +181,7 @@ def entry_schema(lines, refs):
                           'items': {'type': 'array', 'items': item, 'minItems': len(lines), 'maxItems': len(lines)},
                           'utterance_complete': {'enum': ['complete', 'incomplete', 'uncertain']},
                           'control': {'enum': ['keep', 'stop', 'redirect'],
-                                      'description': '旧表达的处置。当前受话人接过话轮，无论是否说完都用redirect；附和、示意继续或无关旁聊用keep；明确制止或撤回参与用stop。'},
+                                      'description': '旧表达的处置。已经播完或空闲时等人说完用keep+wait；播放中或暂停中受话人直接接过话轮、仍待后文用redirect+wait。附和、示意继续或旁聊用keep；明确制止或撤回参与用stop。'},
                           'route': {'enum': ['background', 'wait', 'prepare'],
                                     'description': '新发言的去向。接话已完整选prepare并在process_refs列出本句I引用；接话还需后文选wait并在pending_refs列出本句I引用；旁聊或无需应答的附和选background。'},
                           'process_refs': references(current), 'pending_refs': references(current),
@@ -246,6 +246,12 @@ def entry_route_conflicts(data, schema):
     if data.get('type') in {'json_object', 'object'} and 'type' not in schema['properties']:
         data = {k: v for k, v in data.items() if k != 'type'}
         notes.append('response_format_echo')
+    if 'situation_update' in schema['properties'] and data.get('changes') == []:
+        data = {k: v for k, v in data.items() if k != 'changes'}
+        notes.append('empty_unscoped_changes')
+    if data.get('properties') == {} and type(data.get('additionalProperties')) is bool:
+        data = {k: v for k, v in data.items() if k not in {'properties', 'additionalProperties'}}
+        notes.append('empty_schema_echo')
     if data.get('interaction') == 'none':
         if data.get('route') == 'wait':
             data = {**data, 'route': 'background'}
@@ -265,13 +271,13 @@ def validate(value, schema, path='$'):
                 return
             except ValueError:
                 pass
-        raise ValueError('JEV输出类型不符合Schema')
+        raise ValueError(f'JEV输出类型不符合Schema：{path}')
     kind = schema.get('type')
     types = {'object': dict, 'array': list, 'string': str, 'integer': int, 'boolean': bool, 'null': type(None)}
     if kind and type(value) is not types[kind]:
-        raise ValueError('JEV输出类型不符合Schema')
+        raise ValueError(f'JEV输出类型不符合Schema：{path}')
     if 'enum' in schema and value not in schema['enum']:
-        raise ValueError('JEV输出枚举无效')
+        raise ValueError(f'JEV输出枚举无效：{path}')
     if kind == 'object':
         if set(value) - set(schema['properties']) or set(schema.get('required', [])) - set(value):
             missing = sorted(set(schema.get('required', [])) - set(value))
@@ -282,7 +288,7 @@ def validate(value, schema, path='$'):
     elif kind in {'array', 'string'}:
         low, high = ('minItems', 'maxItems') if kind == 'array' else ('minLength', 'maxLength')
         if not schema.get(low, 0) <= len(value) <= schema.get(high, float('inf')):
-            raise ValueError('JEV输出长度无效')
+            raise ValueError(f'JEV输出长度无效：{path} length={len(value)}')
         if kind == 'array':
             if schema.get('uniqueItems') and len({json.dumps(v, sort_keys=True) for v in value}) != len(value):
                 raise ValueError('JEV引用重复')
@@ -556,6 +562,11 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             if extension:
                 from .situation import instructions, output_properties
                 output['properties'].update(output_properties(extension))
+                # Only the chat entry sees this reading. V1 identifies the current
+                # observation; V0 independently acknowledges a pending visual cue.
+                citations = output['properties']['decision_refs']
+                allowed = set(citations['items']['enum']) | set(extension['本轮可引用材料'])
+                output['properties']['decision_refs'] = {**citations, 'items': {**citations['items'], 'enum': sorted(allowed)}}
                 system += '\n\n' + instructions(extension)
                 user += '\n\n' + blocks([('已有认识与本轮依据', extension)])
             return call(stage, system, user, output)
@@ -754,9 +765,15 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         route, control = entry['route'], entry['control']
         if route == 'wait' and control == 'redirect':
             before = snapshot['state'].get('expression_under_review', {}).get('before_playback', ())
-            if (snapshot['state'].get('state') not in {'playing', 'paused'}
-                    or entry['interaction'] != 'direct' or entry['utterance_complete'] == 'complete' or process
-                    or not ((set(pending) & current_refs & set(entry['decision_refs'])) - set(before))):
+            playback = snapshot['state'].get('state')
+            grounded_wait = (entry['interaction'] == 'direct' and entry['utterance_complete'] != 'complete'
+                             and not process and bool(set(pending) & current_refs & set(entry['decision_refs'])))
+            if grounded_wait and playback in {'completed', 'idle'}:
+                control = 'keep'
+                stages.append({'stage':'playback_control', 'status':'normalized', 'mode':mode,
+                               'reason':'原表达已结束，保留本批待续原话，无须打断'})
+            elif (not grounded_wait or playback not in {'playing', 'paused'}
+                  or not ((set(pending) & current_refs & set(entry['decision_refs'])) - set(before))):
                 raise ValueError('等待接话缺少当前播放中的直接插话依据')
         if (route == 'prepare' and not process or route == 'wait' and not pending
                 or route == 'background' and process

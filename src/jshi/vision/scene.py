@@ -217,6 +217,9 @@ _UNSUITABLE_DETAIL = re.compile(
     r'有人|一(?:个|名|位)人|男子|女子|男人|女人|男孩|女孩|男士|女士|衣服|上衣|手中|手里|手持|拿着|举着|握着|穿着|戴着|人物|人影|'
     r'面部|男性|女性|脸|发型|头发|头部|肩部|着装|衣领|袖口|嘴唇|眼神|目光|视线|姿态|[他她][的在]|屏幕中|照片中|'
     r'(?:近景|远景|局部|特写)观察|参照旧场|拼图|对照图[AB]')
+# Standalone descriptions of framing or a subject's orientation are not landmarks.
+_VIEW_ONLY = re.compile(r'(?:呈|为|从|以)?(?:极?近距离|低角度|高角度|平视|俯视|仰视|特写|低位|高位|近景|远景|拍摄|视角|取景|角度|镜头|画面|的)+'
+                        r'|(?:背对|面对|面向|朝向)(?:镜头|观察者)|(?:占据|占)(?:了)?(?:画面)?(?:的)?(?:主要|大部分|大半)(?:部分|视野|画幅|画面)?')
 _DETAIL_FILLER = re.compile(
     r'画面[中里]?|镜头[中里]?|房间[内里中]?|可以看到|可以看见|能看到|能看见|可见|看见|看到|出现|'
     r'(?:仍然|依然|仍旧|还是|仍|也)?(?:放置|摆放|摆|放|有|是|可见|立)[着了]?|'
@@ -239,7 +242,7 @@ def _usable_clause(clause, *, allow_relative_person=False):
     if allow_relative_person:
         # An unnamed figure can locate an object in the view without giving anyone an identity.
         probe = re.sub(r'(位于|处在|悬在|挂在|在)人物(?=的?[左右前后上下])',r'\1',probe)
-    return clause if 4 <= len(clause) <= 160 and not _UNSUITABLE_DETAIL.search(probe) else ''
+    return clause if 4 <= len(clause) <= 160 and not (_UNSUITABLE_DETAIL.search(probe) or _VIEW_ONLY.fullmatch(probe)) else ''
 
 
 def _current_details(description):
@@ -425,8 +428,8 @@ def place_experience(c, subject, frame, detections):
         current.asset=attribution.asset as same_view,
         (select max(f.captured) from snapshots change join frames f on f.id=change.frame
             where f.subject=current.subject and f.capture_id=current.capture_id
-            and f.source=current.source and (change.change_degree='high' or
-                json_extract(change.field_record,'$.scene_relation')='uncertain')
+            and f.source=current.source and coalesce(json_extract(change.field_record,'$.place_relation')!='same',
+                change.change_degree='high' or json_extract(change.field_record,'$.scene_relation')='uncertain')
             and f.captured>p.captured and f.captured<=current.captured) as scene_break
         from frames current join active_place_facts p on p.subject=current.subject
         and p.capture=current.capture_id and p.source=current.source and p.captured<=current.captured

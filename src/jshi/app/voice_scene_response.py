@@ -181,6 +181,8 @@ class VoiceSceneResponseMixin:
                 if not has_current_observation(current_field):
                     return True, None, envelope
                 material['视觉场与新图'] = current_field
+                if observation.get('prior_contact'):
+                    material['刚才发生的互动'] = observation['prior_contact']
             from dataclasses import replace
             envelope = self.environment_scene.freeze(replace(envelope, visual_field_anchor=anchor, environment_scene={}),
                                                      material.get('视觉场与新图'))

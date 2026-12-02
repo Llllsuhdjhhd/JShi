@@ -603,7 +603,7 @@ def test_unfinished_visual_observation_keeps_first_and_last_without_inventing_a_
 
 @pytest.mark.parametrize('case', ['fresh_brief', 'main', 'new_detection', 'capture_gap', 'changed', 'unmeasured',
                                   'no_visible_detail', 'new_field', 'switched_capture', 'during_review',
-                                  'unclaimed', 'human_turn'])
+                                  'unclaimed', 'human_turn', 'moving_greeter', 'different_person', 'ambiguous_face'])
 def test_late_scene_reopens_only_on_current_independent_evidence(process, tmp_path, monkeypatch, case):
     import json
     from types import SimpleNamespace
@@ -628,8 +628,14 @@ def test_late_scene_reopens_only_on_current_independent_evidence(process, tmp_pa
                 'detections':[{'class':'person','box':[.1,.1,.8,.8]}] if case!='no_visible_detail' else []}}])
         return frame
     if case != 'capture_gap':
-        sample('orange',now-11,changed=case=='changed',measured=case!='unmeasured')
+        middle = sample('orange',now-11,changed=case in ('changed','moving_greeter','different_person','ambiguous_face'),
+                        measured=case!='unmeasured')
     recent = sample('green',now-3)
+    if case in ('moving_greeter','different_person','ambiguous_face'):
+        for frame, at in ((original,now-age),(middle,now-11),(recent,now-3)):
+            face = 'F2' if frame == recent and case == 'different_person' else 'F1'
+            store.add_evidence('stone',frame,[{'module':'face','frame':frame,'observed_at':at,
+                'status':'completed','result':{'faces':[{'face':face,'ambiguous':case=='ambiguous_face' and frame==middle}]}}])
     scope = store._brief_scope('stone',recent)
     if case in ('fresh_brief','main'):
         assert store.save_jev_background('stone',recent,'桌前有人在看一本打开的册子。',[recent],now-3,
@@ -637,14 +643,19 @@ def test_late_scene_reopens_only_on_current_independent_evidence(process, tmp_pa
         sample('blue',now-.3)
     old_words = '对镜头举起右手挥动'
     slow = store.publish('stone',original,old_words,model='archived-deep',reason='scene_change',
-                         field={'contact':old_words,'initiative':old_words})
+                         field={'contact':old_words,'initiative':'朝镜头挥手'})
     requests = []
     class Gate:
         name = 'current-sample'
         def generate(self,request):
             packet = json.loads(request.input_text)
             requests.append(packet)
-            assert old_words not in request.input_text
+            if case == 'moving_greeter':
+                assert packet['刚才发生的互动']['当时观察'] == old_words
+                assert packet['刚才发生的互动']['距这次采样秒数'] == 17
+                assert old_words not in str(packet['视觉场与新图'])
+            else:
+                assert old_words not in request.input_text
             if case == 'main':
                 return ModelResponse(model=self.name,text='{"route":"main","expression":""}')
             if case == 'during_review':
@@ -660,7 +671,7 @@ def test_late_scene_reopens_only_on_current_independent_evidence(process, tmp_pa
                                 conversation=lambda:c,busy=lambda:False,text_wakes=WakeQueue())
         try:
             await arrival.deliver(slow,None)
-            if case in ('capture_gap','changed','unmeasured','no_visible_detail'):
+            if case in ('capture_gap','changed','unmeasured','no_visible_detail','different_person','ambiguous_face'):
                 assert not wakes.claim(allow_timer=False)
                 return
             # This fresh review must not be paired with a new utterance as evidence of an old gesture.
@@ -689,8 +700,8 @@ def test_late_scene_reopens_only_on_current_independent_evidence(process, tmp_pa
                                       delivery_context='',voice_delivery=True)
             handled,plan,returned=await c._respond_to_scene(env,c.epoch)
             assert handled == (case != 'main')
-            assert len(requests)==int(case in ('fresh_brief','main','new_detection','during_review'))
-            assert c._direct_reply.await_count==int(case in ('fresh_brief','new_detection'))
+            assert len(requests)==int(case in ('fresh_brief','main','new_detection','during_review','moving_greeter'))
+            assert c._direct_reply.await_count==int(case in ('fresh_brief','new_detection','moving_greeter'))
             if case in ('fresh_brief','main'):
                 assert requests[0]['视觉场与新图']['本帧所见']=='桌前有人在看一本打开的册子。'
             if case=='main':

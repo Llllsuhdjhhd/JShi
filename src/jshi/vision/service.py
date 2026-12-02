@@ -17,7 +17,7 @@ class VisionService:
             from .brief_model import BriefModel
             from .jev_background import BriefWorker
             self.brief_worker = BriefWorker(store,config,brief_model if brief_model is not None
-                                           else BriefModel(config,vision_model=self.model))
+                                           else BriefModel(config,vision_model=self.model), on_contact=self._brief_contact)
         from .contact import ContactContinuity
         self.contacts = ContactContinuity()
         self.detector = detector
@@ -58,6 +58,15 @@ class VisionService:
             return self.config.local_mlx
         # A chain with a cloud fallback keeps the cloud budget and cadence.
         return all(getattr(model, 'service', {}).get('protocol') == 'mlx' for model in route.chain)
+
+    def _brief_contact(self, subject, frame, text):
+        if not self.on_update or self.closed:
+            return
+        # Keep the quick interaction separately from the consolidated view.
+        event = self.store.publish(subject,frame,text,reason='brief_contact',model='local',
+            make_current=False,field={'contact':text,'initiative':text,'spatial_observation':''})
+        if event and self.on_update:
+            self.on_update(event)
 
     @property
     def model_name(self):
@@ -387,6 +396,13 @@ class VisionService:
                      'scene_relation': relation, 'change_degree': within_scene,
                      'previous_frame':compared,
                      'next_check': '' if check.rstrip('。') == '无' else check}
+            place_relation = observed.get('place_relation', 'same' if relation == 'same' else 'unknown')
+            if not compared or place_relation not in ('same', 'changed') or (
+                    place_relation == 'changed' and relation != observed['scene_relation']):
+                place_relation = 'unknown'
+            field['place_relation'] = place_relation
+            if place_relation == 'changed':
+                field.update(arrival_kind=observed.get('arrival_kind',''), arrival_detail=observed.get('arrival_detail',''))
             spatial = observed.get('spatial_observation')
             if isinstance(spatial,str) and len(spatial.strip())<=160:
                 field['spatial_observation'] = spatial.strip()
@@ -395,7 +411,9 @@ class VisionService:
             if motion in OBSERVER_MOTIONS and isinstance(basis, str):
                 field.update(observer_motion=motion, observer_basis=basis[:200])
             account = observed.get('scene_account')
-            if relation == 'uncertain' and compared:
+            if (relation == 'uncertain' or place_relation == 'unknown') and compared:
+                # Even an optical cut can be a turn in the same room. Carry a
+                # recognizable pre-cut frame for the next independent comparison.
                 field['comparison_anchor'] = (reference or previous or earlier)['frame']
             if compared and relation == 'same':
                 # Keep the true lower bound of the model's source material. Reuse
@@ -418,6 +436,8 @@ class VisionService:
                 # Older providers returned the wake category directly in contact.
                 cue = observed.get('contact_cue', contact)
                 cue = cue if contact and cue in CONTACT_CUES else ''
+                if cue:
+                    field['contact_cue'] = cue
                 field['initiative'] = self.contacts.observe(scope, captured, cue,
                                                            detections, bool(picture or previous),
                                                            interaction=contact if contact != cue else '',

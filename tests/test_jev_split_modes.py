@@ -818,12 +818,49 @@ def test_listener_takes_turn_mid_answer_or_keeps_listening(process, takes_turn):
     asyncio.run(scenario())
 
 
-def test_obsolete_or_idle_input_cannot_yield_a_live_turn():
+def test_wait_on_idle_keeps_pending_input_without_interrupting():
     first = entry(route='wait', control='redirect', utterance_complete='incomplete')
-    for state in ({'state': 'completed'}, {'state': 'playing', 'expression_under_review': {'before_playback': ['I1']}}):
+    for state in ('idle', 'completed'):
+        controls = []
+        result, _ = run('split', first, delivery={'state': state}, on_entry=lambda r: controls.append(r.control))
+        assert not result.model_error and controls == ['keep']
+        assert result.route == 'wait' and result.pending_refs == ('I1',)
+
+
+def test_obsolete_or_ungrounded_wait_cannot_yield_a_live_turn():
+    for state, completeness in (({'state': 'playing', 'expression_under_review': {'before_playback': ['I1']}}, 'incomplete'),
+                                ({'state': 'completed'}, 'complete'), ({'state': 'thinking'}, 'incomplete')):
+        first = entry(route='wait', control='redirect', utterance_complete=completeness)
         controls = []
         result, _ = run('split', first, delivery=state, on_entry=lambda r: controls.append(r.control))
         assert result.model_error and not controls
+
+
+@pytest.mark.parametrize('mode', ['split', 'combined', 'decision'])
+def test_current_situation_visual_citation_is_scoped_separately_from_pending_cue(mode):
+    for offered, cited, accepted in ((['I1','V1'], 'V1', True), (['I1'], 'V1', False),
+                                    (['I1','V1'], 'V0', False), (['I1','V1'], 'V9', False)):
+        material = {'本轮可引用材料': offered}
+        output = entry(route='background', control='keep', decision_refs=['I1', cited])
+        result, model = run(mode, output, delivery={'state': 'completed', '_situation_material':material})
+        assert (not result.model_error) is accepted
+        assert len(model.requests) == 1
+        if accepted:
+            assert result.decision_refs == ('I1', 'V1')
+        else:
+            assert '$.decision_refs[1]' in result.model_error
+
+
+def test_explanatory_text_and_empty_annotations_preserve_a_grounded_entry():
+    material = {'本轮可引用材料': ['I1']}
+    first = entry(route='background', control='keep', changes=[], properties={}, additionalProperties=True)
+    first['items'][0]['why'] = '依据' * 44
+    result, _ = run('split', first, delivery={'_situation_material':material})
+    assert not result.model_error and result.items[0].speaker_reason == first['items'][0]['why']
+    assert not result.situation_update
+    first['changes'] = [{'field':'无来源'}]
+    result, _ = run('split', first, delivery={'_situation_material':material})
+    assert result.model_error and not result.situation_update
 
 
 def test_overlong_unused_fast_reply_does_not_block_playback_control():

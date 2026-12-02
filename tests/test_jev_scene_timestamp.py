@@ -21,3 +21,12 @@ def test_other_extra_fields_still_rejected(tmp_path):
     raw=json.dumps({'scene':'现场','scene_at':0,'control':'stop','discard_history':[]})
     writer=JEVSceneWriter(SimpleNamespace(generate=lambda request:SimpleNamespace(text=raw)))
     with pytest.raises(ValueError):writer.run('test',store.snapshot(),'')
+
+def test_unscoped_boundary_does_not_switch_location_or_drop_scene(tmp_path):
+    store=JEVSceneStore(tmp_path/'scene.json')
+    snapshot=store.snapshot()
+    raw=json.dumps({'scene':'同处一室，刚转向另一边。','boundary':'start_new','discard_history':[]})
+    writer=JEVSceneWriter(SimpleNamespace(generate=lambda request:SimpleNamespace(text=raw)))
+    scene,_=writer.run('test',snapshot,'')
+    assert scene=='同处一室，刚转向另一边。' and '_situation_write' not in snapshot
+    assert snapshot['ignored_output_fields']=={'boundary':'start_new'}

@@ -73,3 +73,18 @@ def test_cloud_json_requests_receive_both_judgments_in_the_prompt(tmp_path, prot
     assert 'new和uncertain一律填unknown' in text
     assert 'change_degree填none' in text and 'low（细微）' in text and 'medium（明显）' in text
     assert 'high（整体换场）' not in text
+
+
+@pytest.mark.parametrize(('kind','detail','motion','expected'), [
+    ('无','','转动','unknown'),
+    ('穿过空间边界','玻璃门','转动','unknown'),
+    ('读到新地点标识','南京路','无法判断','unknown'),
+    ('读到新地点标识','中山路','无法判断','changed'),
+    ('穿过空间边界','越过玻璃门来到街面','平移','changed'),
+])
+def test_physical_arrival_requires_current_evidence(tmp_path,kind,detail,motion,expected):
+    reply = {'description':'镜头越过玻璃门来到街面，路牌写着中山路。','scene_relation':'new',
+             'place_relation':'changed','change_degree':'unknown','change_reason':'取景变了。',
+             'arrival_kind':kind,'arrival_detail':detail,'observer_motion':motion}
+    result = observe(reply,tmp_path,previous_image=b'prior')
+    assert result['scene_relation']=='new' and result['place_relation']==expected

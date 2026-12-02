@@ -342,7 +342,8 @@ def test_uncertain_scene_rechecks_established_field_across_cleanup(tmp_path, loc
                     'change_degree':'unknown', 'change_reason':'前后环境暂时无法辨清。',
                     'scene_account':'未经证实的连续经过。'}
         if relation == 'new':
-            response.update(description='公交车停在街边。', change_reason='旧场是看台，当前可见街道和公交。')
+            response.update(description='公交车停在街边，路牌上写着和宁街。', change_reason='旧场是看台，当前到达有路牌的街道。',
+                            place_relation='changed', arrival_kind='读到新地点标识', arrival_detail='和宁街')
         return {'choices':[{'message':{'content':json.dumps(response, ensure_ascii=False)}}]}
 
     service = VisionService(store, config, VisionModel(config, transport))

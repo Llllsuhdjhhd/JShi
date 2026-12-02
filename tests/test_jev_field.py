@@ -152,6 +152,20 @@ def test_proactive_spoken_greeting_uses_only_anonymous_face_refs(spoken, people,
     assert plan.items[0].text == expected
 
 
+@pytest.mark.parametrize(('raw','mode'), [
+    ('{"route":"quiet"}','wait'), ('{"route":"speak"}',None), ('{"expression":"你好"}',None),
+])
+def test_visual_review_uses_json_and_requires_a_decision(raw,mode):
+    from jshi.models.base import deepseek_json_output
+    class Judge:
+        def generate(self, request):
+            assert deepseek_json_output(request, 'deepseek-v4-flash')
+            assert request.output_schema['required'] == ['route','expression']
+            return ModelResponse(text=raw,model='test')
+    result = VoiceJEV(Judge(),fallback_models=[]).visual_response('stone',{})
+    assert (result.mode if result else None) == mode
+
+
 def test_proactive_jev_ignores_legacy_parts_before_recording_or_calling_model():
     from jshi.models.prompt import build_user
     requests = []

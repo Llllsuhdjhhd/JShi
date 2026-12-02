@@ -284,11 +284,16 @@ class VoiceJEV:
         material = {**material, '可用屏幕动作': [command for command in supported if command in offered]}
         perception = ('现场观察文字', material.get('本帧识脸', ''))
         user = json.dumps({k: v for k, v in material.items() if k != '本帧识脸'}, ensure_ascii=False, separators=(',', ':'))
+        properties = {'encounter': {'type':'string'}, 'route': {'type':'string','enum':['quiet','speak','act','main']},
+                      'expression': {'type':'string'}, 'pending': {'type':'string'}}
+        schema = {'type':'object','properties':properties,'required':['route','expression'],'additionalProperties':False}
         request = ModelRequest(purpose='voice_jev_reply', input_text=user, persona_user_text=user,
+                               json_output=True, output_schema=schema,
                                subject_state=SubjectState(subject_id, '匠石', '感知现场'), system_extra=SCENE_REVIEW)
         if '已有认识与本轮依据' in material:
             from .situation import instructions, output_properties
             props = output_properties(material['已有认识与本轮依据'])
+            properties.update(props)
             request = replace(request, system_extra=SCENE_REVIEW+'\n\n'+instructions(material['已有认识与本轮依据'])+'\n两个可选输出字段的格式：'
                               +json.dumps(props, ensure_ascii=False, separators=(',', ':')))
         request = bind_gate(request, self, facts=perception)
@@ -299,7 +304,15 @@ class VoiceJEV:
             if on_request:
                 on_request(request)
             data = parse_json_object(gate._generate_gate(request).text)
-            route, expression = data['route'], data['expression']
+            route, expression = data.get('route'), data.get('expression')
+            if route in ('quiet', 'main') and expression is None:
+                expression = ''
+            if not isinstance(route,str) or route not in properties['route']['enum'] or not isinstance(expression,str):
+                import logging
+                logging.getLogger(__name__).warning('Visual JEV review invalid decision: route=%r expression_type=%s',
+                    route if isinstance(route,str) and route in properties['route']['enum'] else 'missing or invalid',
+                    type(expression).__name__)
+                return None
             encounter = data.get('encounter')
             encounter = encounter.strip()[:160] if isinstance(encounter, str) else ''
             pending = data.get('pending', '')
@@ -324,7 +337,10 @@ class VoiceJEV:
                 return ResponsePlan('respond', reason=encounter, items=(ResponseItem('embodied', expression),), unsaid=pending)
         except Exception as exc:
             import logging
-            logging.getLogger(__name__).warning('Visual JEV review failed: %s', type(exc).__name__)
+            from traceback import extract_tb
+            source = extract_tb(exc.__traceback__)[-1]
+            logging.getLogger(__name__).warning('Visual JEV review failed: %s at %s:%s',
+                                                type(exc).__name__, source.name, source.lineno)
         return None
 
     def _generate_gate(self, request):
@@ -588,7 +604,7 @@ class VoiceJEV:
                 from jshi.core.prompt_profile import normalize_hint
                 modern = "level" in data or any("i" in row for row in data["items"] if isinstance(row, dict))
                 if modern:
-                    result = self._from_current(data["items"], batch, rules.claimed_name)
+                    result = self._from_current(data["items"], batch, rules.claimed_name, why_limit=80)
                     hint = normalize_hint({"level": data.get("level"), "recall_memory": data.get("recall_memory"),
                                            "main_image": data.get("main_image", "omit")})
                     if not hint:
@@ -812,7 +828,7 @@ class VoiceJEV:
             return "resume", batch_reason or "JEV unavailable; keep playing"
         return "ignore", batch_reason or "JEV unavailable; wait"
 
-    def _from_current(self, raw, batch, claimed, *, model_explained=True):
+    def _from_current(self, raw, batch, claimed, *, model_explained=True, why_limit=120):
         expected = {int(r["n"]) for r in batch}
         seen, items = set(), []
         for row in raw:
@@ -844,8 +860,8 @@ class VoiceJEV:
             if pick != 'unknown' and certainty == 'unknown':
                 raise ValueError('JEV已选人物却标为未知')
             voice = source.get("voice_evidence") or {}
-            if not isinstance(row.get('why'), str) or not row['why'].strip() or len(row['why']) > 80:
-                raise ValueError('JEV人物依据缺失或超过80字符')
+            if not isinstance(row.get('why'), str) or not row['why'].strip() or len(row['why']) > why_limit:
+                raise ValueError(f'JEV人物依据缺失或超过{why_limit}字符')
             why = row['why']
             # Contrary final attribution must carry independently checkable grounds.
             if pick != voice.get("pick") and pick != "unknown" and not why:

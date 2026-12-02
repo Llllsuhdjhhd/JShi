@@ -29,6 +29,7 @@ class ReflectionExecutor:
         self.process, self.legacy, self.store = process, legacy, store
         self.inner = InnerActivityRuntime(process, legacy, store, discovery_assistant)
         self._next_phase = {}
+        self._last_legacy_work = {}
         self.model = model
         self.result_evaluator = getattr(process, 'reflection_result_evaluator', None)
         if self.result_evaluator is None:
@@ -123,6 +124,21 @@ class ReflectionExecutor:
             if route or projection or (self.inner.supported and (self.inner.questions.has_pending(subject_id)
                                                    or self.inner.questions.has_signals(subject_id))):
                 return self._routed_tick(subject_id, now, route, generic, task, projection)
+            maintenance = not generic and not task and self.store.standard_due(subject_id)
+            last = self._last_legacy_work.get(subject_id)
+            # Finish the current recall pipeline; a backlog of new evaluations
+            # must also leave idle turns for reviewing witnessed places and people.
+            review_turn = last == 'other' or (last is None and not (generic or task or maintenance))
+            resuming_recall = task and task['stage'] != 'evaluate'
+            explicit_review = generic and generic['mode'] == 'situation'
+            if review_turn and not resuming_recall and not explicit_review and (
+                    review_task := situation_review.pending_process(self, subject_id)):
+                self.checkpoint()
+                self._last_legacy_work[subject_id] = 'situation'
+                self.store.ran(subject_id, now)
+                situation_review.review(self, subject_id, review_task)
+                return True
+            self._last_legacy_work[subject_id] = 'situation' if explicit_review else 'other'
             if generic:
                 self.checkpoint()
                 self.store.ran(subject_id, now)
@@ -130,17 +146,9 @@ class ReflectionExecutor:
                 return True
             if task:
                 mode = task['stage']
-            elif self.store.standard_due(subject_id):
+            elif maintenance:
                 mode, task = 'compare', {'candidate_ids': '[]'}
             else:
-                review_task = situation_review.pending_process(self, subject_id)
-                if review_task and self._next_phase.get(subject_id, 0) == 0:
-                    self._next_phase[subject_id] = 1
-                    self.checkpoint()
-                    self.store.ran(subject_id, now)
-                    situation_review.review(self, subject_id, review_task)
-                    return True
-                self._next_phase[subject_id] = 0
                 mode, task = 'behavior', {}
             self.checkpoint()
             self.store.ran(subject_id, now)  # 失败也受定时间隔约束，避免不断重试。

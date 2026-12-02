@@ -378,3 +378,91 @@ def test_legacy_event_with_only_whole_group_attribution_remains_queryable(store)
         assert event['changes'] == {'共同记录':'当时一起参观'}
         assert event['person_ids'] == ['A','B'] and event['place_ids'] == ['旧地点']
         assert event['evidence'] == ['legacy-input']
+
+
+def test_rotating_camera_accumulates_views_and_keeps_uncertain_evidence_separate(store, monkeypatch):
+    from jshi.situation import SPATIAL_SCOPE
+    monkeypatch.setattr('jshi.situation.store.time', lambda: 130)
+    def view(n, text, relation, prior='', segment=0, place='visit-a', stream='camera'):
+        store.observe_space('stone', 's', scene=(stream, segment), frame=f'f{n}', snapshot=f'v{n}',
+                            at=100+n, text=text, compared_frame=prior, place_relation=relation, place_id=place)
+    def shown():
+        return store.current('stone', 's')['context']['本次现场线索'][SPATIAL_SCOPE]
+    def experience(key):
+        return store.witnessed_place('stone', key)
+    view(1, '红色吊灯下方有黄色海报', 'unknown')
+    name = store.name_observed_space('stone', store.current('stone','s'), scene=('camera', 0),
+        label='北馆', place_id='north', quote='这里是北馆', input_id='spoken', snapshot='v1', frame='f1', at=101)
+    assert name['applied_fields'] == [SPATIAL_SCOPE]
+    view(2, '一侧电子琴上方挂着地图', 'same', 'f1')
+    for n in range(3, 11):
+        view(n, f'红色吊灯下方的黄色海报仍在原位，观察点{n}', 'same', f'f{n-1}')
+    assert all(word in shown() for word in ('北馆','电子琴','红色吊灯'))
+    stored = store.current('stone','s')['fields'][SPATIAL_SCOPE]
+    assert len(stored['support']['space']['views']) <= 6
+
+    view(11, '视线被白布遮挡', 'unknown')
+    view(12, '白布变成灰色', 'same', 'f11')  # Compared only to the unresolved view.
+    assert '白布变成灰色' in shown() and '待核' in shown()
+    assert '白布' not in experience('north')['content']
+    history = store.for_sources('stone', ['v12'])[0]
+    assert '白布变成灰色' in history['changes'][SPATIAL_SCOPE] and history['place_id'] == ''
+    old_refs = experience('north')['source_refs'][0]['evidence']
+    assert 'v12' not in old_refs
+    monkeypatch.setattr('jshi.situation.store.time', lambda: 230)
+    assert '白布' not in shown() and '电子琴' in shown()
+    monkeypatch.setattr('jshi.situation.store.time', lambda: 130)
+    store.apply(propose(store, 'consider', 113, {SPATIAL_SCOPE:'视线仍被遮挡'}, session='s',
+                        live_fields=(SPATIAL_SCOPE,), evidence=['v12']))
+    assert '视线仍被遮挡' in shown() and '电子琴' in shown()
+    view(14, '吊灯旁的一侧另有拱窗', 'same', 'f1')
+    assert '拱窗' in shown() and '白布' not in shown()
+
+    view(15, '运河边有条石桥', 'changed', segment=1, place='canal')
+    current = store.current('stone','s')['fields'][SPATIAL_SCOPE]
+    assert '石桥' in current['value'] and '北馆' not in current['value']
+    assert '此前经过' in shown() and '北馆' in shown()
+    assert '北馆' not in experience('canal')['content']
+    assert set(experience('canal')['source_refs'][0]['evidence']) == {'v15', 'f15'}
+    assert {'spoken','f1'} <= set(current['support']['space']['route'][0]['refs'])
+    assert '此前经过' in store.display('stone','s')['fields'][0]['value']
+    monkeypatch.setattr('jshi.situation.store.time', lambda: 3900)
+    assert '此前经过' not in shown()
+    view(16, '展厅有一排雕像', 'unknown', place='other', stream='unrelated-device')
+    assert '石桥' not in experience('other')['content']
+    assert 'f15' not in experience('other')['source_refs'][0]['evidence']
+
+
+def test_naming_an_unplaced_view_does_not_relabel_the_previous_layout(store):
+    from jshi.situation import SPATIAL_SCOPE
+    store.observe_space('stone','s',scene=('camera',0),frame='f1',snapshot='v1',at=10,text='石桥跨过河面',
+                        place_id='canal',label='运河',place_relation='unknown')
+    store.observe_space('stone','s',scene=('camera',0),frame='f2',snapshot='v2',at=11,text='高窗下摆有电子琴',
+                        place_relation='unknown')
+    snap = store.current('stone','s')
+    unlinked = store.name_observed_space('stone',snap,scene=('camera',0),label='琴房',place_id='room',
+                quote='这里是琴房',input_id='unlinked',snapshot='raw',frame='raw',at=11.5)
+    assert unlinked['rejected_fields'] == [SPATIAL_SCOPE]
+    result = store.name_observed_space('stone',snap,scene=('camera',0),label='琴房',place_id='room',
+                quote='这里是琴房',input_id='report',snapshot='v2',frame='f2',at=12)
+    assert result['applied_fields'] == [SPATIAL_SCOPE]
+    room = store.witnessed_place('stone','room')
+    assert '电子琴' in room['content'] and '石桥' not in room['content']
+    assert set(room['source_refs'][0]['evidence']) == {'v2', 'f2', 'report'}
+    assert '石桥' in store.witnessed_place('stone','canal')['content']
+
+
+def test_slow_interpretation_with_an_old_place_key_preserves_grounded_views(store):
+    from jshi.situation import SPATIAL_SCOPE
+    store.observe_space('stone','s',scene=('camera',0),frame='f1',snapshot='v1',at=10,text='石桥跨过河面',
+                        place_id='canal', label='北岸', place_relation='unknown')
+    grounded = store.apply(propose(store,'slow',11,{SPATIAL_SCOPE:'我在石桥旁'},session='s',
+                                  evidence=['v1','author'],place_id='older-unnamed-key'))
+    assert grounded['applied_fields'] == [SPATIAL_SCOPE]
+    field = store.current('stone','s')['fields'][SPATIAL_SCOPE]
+    assert field['support']['place_id'] == 'canal' and '石桥跨过河面' in field['value']
+    unlinked = store.apply(propose(store,'other',12,{SPATIAL_SCOPE:'我在山坡'},session='s',
+                                  evidence=['another-view'],place_id='hills'))
+    assert unlinked['rejected_fields'] == [SPATIAL_SCOPE]
+    snap = store.current('stone','s')
+    assert snap['fields'][SPATIAL_SCOPE]['value'] == field['value'] and snap['review_refs']

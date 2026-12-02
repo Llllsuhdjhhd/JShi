@@ -1083,6 +1083,7 @@ def test_single_image_never_claims_change_even_if_model_does(store, previous):
     assert '比较历史图或此前环境描述' not in text
     assert '变化比较材料' not in text
     assert result == {'description':'桌旁有人', 'scene_relation':'uncertain', 'change_degree':'unknown',
+                      'place_relation':'unknown', 'arrival_kind':'无', 'arrival_detail':'',
                       'change_reason':'未提供历史比较材料，仅完成当前观察。'}
 
 

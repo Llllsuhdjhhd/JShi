@@ -5,7 +5,8 @@ from .scene import _layout_matches, _same_detail, feature_key, layout_signature,
 
 
 _VIEW = """select s.id,s.description,s.detections,s.captured,f.id as frame,f.field_stream,f.asset,
-    json_extract(s.field_record,'$.scene_relation') as relation,
+    coalesce(json_extract(s.field_record,'$.place_relation'),
+        case when s.change_degree='high' then 'changed' else json_extract(s.field_record,'$.scene_relation') end) as relation,
     (select prior.id from frames prior where prior.id=json_extract(s.field_record,'$.previous_frame')
         and prior.field_stream=f.field_stream and prior.captured<f.captured) as comparison from snapshots s
     join frames f on s.frame=f.id and f.id=s.description_frame and f.captured=s.described_at
@@ -24,14 +25,15 @@ def _continuous(c, stream, start, end, max_gap):
     if end<=start:
         return False
     previous = start
-    rows = c.execute("""select f.captured,s.change_degree,json_extract(s.field_record,'$.scene_relation') as relation,
+    rows = c.execute("""select f.captured,s.change_degree,coalesce(json_extract(s.field_record,'$.place_relation'),
+        case when s.change_degree='high' then 'changed' else json_extract(s.field_record,'$.scene_relation') end) as relation,
         json_extract(s.field_record,'$.previous_frame') as comparison from frames f
         join snapshots s on s.frame=f.id and s.description_frame=f.id and s.described_at=f.captured
         where f.field_stream=? and f.captured>? and f.captured<=? and s.model not in ('','local') and
         s.reason not in ('observation_result','recall_image','main_image','sample','local_detection')
         order by f.captured,f.rowid""", (stream,start,end))
     for row in rows:
-        if row['change_degree']=='high' or row['relation'] in ('new','uncertain'):
+        if row['relation'] in ('changed','unknown','new','uncertain'):
             return False
         if row['captured']-previous>max_gap:
             return False
@@ -92,11 +94,18 @@ def learn_preceding_views(c, subject, frame, config):
     name = _last_name(c,subject,anchor)
     if not name or not name['feature_snapshot'] or name['frame']!=frame:
         return
-    picked = c.execute('select members from field_selections where frame=?',(frame,)).fetchone()
+    picked = c.execute('select members,witness_start from field_selections where frame=?',(frame,)).fetchone()
     if not picked:
         return
+    members = json.loads(picked['members'])
+    if picked['witness_start'] is not None:
+        # The optical comparison sheet can already have turned to another wall.
+        # Include earlier viewpoints that belong to this witnessed place.
+        members.extend(v[0] for v in c.execute('''select frame from field_selections
+            where stream=? and witness_start=? and captured<? order by captured desc,seq desc limit ?''',
+            (anchor['field_stream'],picked['witness_start'],anchor['captured'],config.field_capacity)))
     for row in c.execute(_VIEW+""" and f.field_stream=? and f.id in (select value from json_each(?))
-            and f.captured<? order by s.captured desc""",(subject,anchor['field_stream'],picked['members'],anchor['captured'])):
+            and f.captured<? order by s.captured desc""",(subject,anchor['field_stream'],json.dumps(members),anchor['captured'])):
         if _continuous(c,anchor['field_stream'],row['captured'],anchor['captured'],config.recent_scene_seconds):
             earlier_name = _last_name(c,subject,row)
             if not earlier_name or earlier_name['place_id']==name['place_id']:

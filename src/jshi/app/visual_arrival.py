@@ -21,9 +21,9 @@ class SpaceReview:
         stamp = observation['captured']
         if not scope or stamp <= self.last:
             return False
-        key = (scope['field_stream'], scope['start_seq'])
+        key = (scope['field_stream'], scope.get('place_start',scope['start_seq']))
         field = observation.get('field') or {}
-        continuous = field.get('scene_relation') == 'same' and bool(field.get('previous_frame'))
+        continuous = field.get('place_relation',field.get('scene_relation')) == 'same' and bool(field.get('previous_frame'))
         if key != self.scope:
             self.scope, self.started, self.first, self.covered = key, stamp, 0., False
         if not continuous or stamp - self.last > horizon:
@@ -79,7 +79,8 @@ class VisualArrival:
             experience = snapshot.get('environment_experience') or {}
             self.process.situation.observe_space(self.subject_id, session_id, scene=scene,
                 frame=snapshot['frame'], snapshot=snapshot['id'], at=snapshot['captured'], text=text,
-                compared_frame=field.get('previous_frame', '') if field.get('scene_relation')=='same' else '',
+                place_relation=field.get('place_relation', 'same' if field.get('scene_relation')=='same' else 'unknown'),
+                compared_frame=field.get('previous_frame', '') if field.get('place_relation',field.get('scene_relation'))=='same' else '',
                 label=experience.get('place', '') if experience.get('status') in ('reported','consistent') else '',
                 place_id=current_place_id(snapshot),
                 label_refs=[ref.get('observation_source') for ref in experience.get('references', ())])

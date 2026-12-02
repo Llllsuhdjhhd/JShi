@@ -68,7 +68,7 @@ class ProviderModel:
         return ProviderModel(self.service, self.name, self._lowest_effort(), self.max_tokens,
                              timeout=self.timeout, route=self.route)
 
-    def _log(self, started, response, *, purpose, stream, usage=None, timings=None, error=None, error_phase=None, first_text_ms=None, queue_ms=None, response_format=None, failed_transport=None):
+    def _log(self, started, response, *, purpose, stream, usage=None, timings=None, error=None, error_phase=None, first_text_ms=None, queue_ms=None, response_format=None, failed_transport=None, finish_reason=None):
         from .call_log import record, usage_fields
         transport = getattr(response, 'transport', None) or failed_transport or {}
         stage_times = {}
@@ -90,6 +90,7 @@ class ProviderModel:
         record({'route': self.route, 'purpose': purpose, 'service': self.service.get('label', ''),
                 'model': self.name, 'effort': effort, 'stream': stream, 'status': 'error' if error else 'ok',
                 **({'error_type': error} if error else {}),
+                **({'finish_reason': finish_reason} if isinstance(finish_reason,str) and len(finish_reason)<=64 else {}),
                 **({'error_phase': error_phase} if error_phase else {}),
                 'timeout_s': self.timeout, **({'first_text_ms':first_text_ms} if first_text_ms is not None else {}),
                 'reused': transport.get('reused'), 'connect_ms': transport.get('connect_ms'),
@@ -236,31 +237,61 @@ class ProviderModel:
             return background_slot(self.service['endpoint'], timeout=self.timeout)
         return nullcontext()
 
+    @staticmethod
+    def _collect_background_response(response):
+        """Read reasoning progress on the wire; release only a completed answer."""
+        parts, usage, finish = [], None, None
+        for line in response:
+            line = line.decode('utf-8').strip()
+            if not line.startswith('data:'):
+                continue
+            payload = line[5:].strip()
+            if payload == '[DONE]':
+                if finish != 'stop':
+                    raise RuntimeError('后台模型未生成完整正文')
+                return {'choices': [{'message': {'content': ''.join(parts)}, 'finish_reason': finish}],
+                        'usage': usage}
+            event = json.loads(payload)
+            if event.get('error'):
+                raise RuntimeError('后台模型流返回错误')
+            usage = event.get('usage') or usage
+            choice = (event.get('choices') or [{}])[0]
+            if content := choice.get('delta', {}).get('content'):
+                parts.append(content)
+            finish = choice.get('finish_reason') or finish
+        raise RuntimeError('后台模型流中途结束，未收到完成标记')
+
     def chat(self, messages, max_tokens=None, *, response_format=None, purpose=''):
         started, response, queue_ms = monotonic(), None, None
+        usage, finish = {}, None
+        stream = bool((purpose or self.route) in {'voice_jev_scene', 'memory', 'write_zone'}
+                      and self.service['protocol'] == 'chat' and self.service.get('thinking_supported')
+                      and self.name.lower().startswith('deepseek-') and self.effort != 'off')
         try:
-            payload = self._payload(messages,max_tokens=max_tokens, response_format=response_format)
+            payload = self._payload(messages, stream=stream, max_tokens=max_tokens, response_format=response_format)
             with self._local_slot(purpose) as queue_ms, self._open(payload) as response:
-                result = json.load(response)
+                result = self._collect_background_response(response) if stream else json.load(response)
+                usage = result.get('usageMetadata') or result.get('usage') or {}
+                finish = ((result.get('candidates') or [{}])[0].get('finishReason') if self.service['protocol']=='gemini'
+                          else (result.get('choices') or [{}])[0].get('finish_reason'))
+                text = self._text(result)
+                if not text:
+                    raise RuntimeError('模型未返回正文，可能被拦截或输出被截断')
         except BaseException as exc:
             phase = 'response_body' if response is not None else 'connection_or_headers'
             if isinstance(exc, LocalQueueBusy):
                 phase, queue_ms = 'local_queue', exc.elapsed_ms
-            self._log(started, response, purpose=purpose, stream=False, error=type(exc).__name__,
+            self._log(started, response, purpose=purpose, stream=stream, error=type(exc).__name__, usage=usage, finish_reason=finish,
                       error_phase=getattr(exc, 'phase', phase), queue_ms=queue_ms, response_format=response_format,
                       failed_transport=getattr(exc, 'transport', None))
             if isinstance(exc, TimeoutError):
                 raise self._timeout(phase) from exc
             raise
-        self._log(started, response, purpose=purpose, stream=False, queue_ms=queue_ms,
-                  usage=result.get('usageMetadata') or result.get('usage'), timings=result.get('timings'), response_format=response_format)
-        text = self._text(result)
-        if not text: raise RuntimeError('模型未返回正文，可能被拦截或输出被截断')
+        self._log(started, response, purpose=purpose, stream=stream, queue_ms=queue_ms,
+                  usage=usage, finish_reason=finish, timings=result.get('timings'), response_format=response_format)
         if not response_format and not text.lstrip().startswith(('{', '[')):
             from jshi.simplified import simplify_text
             text = simplify_text(text)
-        usage = result.get('usageMetadata') or result.get('usage') or {}
-        finish = (result.get('choices') or [{}])[0].get('finish_reason')
         return ModelResponse(text=text,model=self.name,metadata={'usage':usage,'service':self.service['label'],
             'finish_reason': finish, 'response_format': response_format})
 

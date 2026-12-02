@@ -40,13 +40,15 @@ def test_fast_description_precedes_deep_and_coalesces_waiting_work(tmp_path):
                 return '桌边的人抬起手。'
             last_brief.set()
             assert finish_last.wait(4)
-            return '手朝镜头摆动。'
+            return '示意：手朝镜头摆动。'
 
     config = VisionConfig()
     store = VisionStore(tmp_path/'vision',config)
     store.set_capture('stone','session')
     writer = Brief()
     service = VisionService(store,config,Field(),brief_model=writer)
+    contacts = []
+    service.on_update = lambda observed: contacts.append(observed) if observed.get('reason') == 'brief_contact' else None
     def submit(color):
         assert service.submit('stone',image(color),time(),'browser',clock={'capture_id':'session'})
         return store.input_observation('stone')[1]
@@ -67,6 +69,10 @@ def test_fast_description_precedes_deep_and_coalesces_waiting_work(tmp_path):
         newest = store.jev_background('stone',latest)
         assert newest['frame']==latest and newest['frames']==[latest]
         assert newest['text']=='手朝镜头摆动。'
+        assert len(contacts) == 1
+        assert contacts[0]['frame'] == latest and contacts[0]['field']['initiative'] == newest['text']
+        assert store.contact_is_live('stone',contacts[0]['id'])
+        assert store.latest_completed('stone') is None
         assert store.jev_background('stone',middle)==older
         assert slow_field.wait(3)
         assert len(writer.calls)==2 and all(0<t<config.brief_deadline_seconds for _,_,t in writer.calls)
@@ -260,10 +266,30 @@ def test_observation_request_binds_each_time_and_image_to_its_own_view():
     assert OBSERVATION in single[0] and FIELD_COMPARISON not in single[0]
     assert single[-2:]==['当前图','<图>']
     only_old_text = packet(previous, [current])
-    assert FIELD_COMPARISON in only_old_text[0] and only_old_text[-1].startswith('仅有旧场文字')
+    assert FIELD_COMPARISON in only_old_text[0] and only_old_text[-2].startswith('仅有旧场文字')
     with_sheet = packet(previous,[current, history])
     for compared in (only_old_text, with_sheet):
         assert FIELD_COMPARISON in compared[0] and OBSERVATION not in compared[0]
+        assert compared[-1].startswith('回看第一张当前图')
     assert '今天 08:10' in with_sheet[1] and '旧场里的窗台' not in with_sheet[1]
     assert with_sheet[2:4]==['当前图','<图>'] and '昨天 16:20' in with_sheet[4]
-    assert with_sheet[-2:]==['旧场拼图','<图>']
+    assert with_sheet[-3:-1]==['旧场拼图','<图>']
+
+
+def test_brief_contact_can_finish_during_a_continuous_encounter(tmp_path):
+    conf = VisionConfig()
+    store = VisionStore(tmp_path/'vision',conf)
+    store.set_capture('stone','phone')
+    def frame(at,color,face):
+        ref = store.add_frame('stone',image(color),at,'camera',capture_id='phone')
+        store.add_evidence('stone',ref,[{'frame':ref,'observed_at':at,'module':'face','status':'completed',
+                                         'result':{'faces':[{'face':face}]}}])
+        return ref
+    now = time()
+    first = frame(now-4,'red','F1')
+    contact = store.publish('stone',first,'举掌朝向镜头。',reason='brief_contact',model='local',make_current=False,
+                            field={'contact':'举掌朝向镜头。','initiative':'举掌朝向镜头。'})
+    frame(now-2,'blue','F1')
+    assert store.contact_is_live('stone',contact['id'],reviewed_frame=first)
+    frame(now,'green','F2')
+    assert not store.contact_is_live('stone',contact['id'],reviewed_frame=first)

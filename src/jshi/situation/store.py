@@ -63,8 +63,11 @@ def _group(field, session_id):
 
 def _compact(fields, session_id):
     result = {}
+    now = time()
     for name, field in islice(fields.items(), 12):
-        result.setdefault(_group(field, session_id), {})[name] = review.excerpt(field['value'])
+        state = field['support'].get('space') if name == SPATIAL_SCOPE else None
+        value = space.material(state, now, compact=True) if state else review.excerpt(field['value'])
+        result.setdefault(_group(field, session_id), {})[name] = value
     return result
 
 
@@ -185,12 +188,12 @@ class SituationStore:
         return self.current(subject_id, session_id)['context']
 
     def observe_space(self, subject_id, session_id, *, scene, frame, snapshot, at, text,
-                      compared_frame='', label='', place_id='', label_refs=()):
+                      compared_frame='', label='', place_id='', label_refs=(), place_relation=''):
         """Record an independently observed view even when no turn is taken."""
         if not (session_id and scene and frame and snapshot and text):
             return
         evidence = (snapshot, frame)
-        meta = {'scene': list(scene), 'compared_frame': compared_frame if compared_frame != frame else '',
+        meta = {'scene': list(scene), 'place_relation':place_relation, 'compared_frame': compared_frame if compared_frame != frame else '',
                 'label': label if place_id else '',
                 'label_refs': _ids(label_refs)}
         proposal = self.propose(subject_id, session_id=session_id, source=space.VISUAL_SOURCE,
@@ -214,13 +217,18 @@ class SituationStore:
         """Show spatial orientation first, followed by the other fields in latest-change order."""
         with self._transaction() as c:
             head = self._head(c, subject_id)
-            rows = c.execute("""select name,value,live,session_id from situation_fields
+            rows = c.execute("""select name,value,live,session_id,support from situation_fields
                 where subject_id=? and process_id=? and value is not null
                 order by (name=?) desc,revision desc,name""", (subject_id, head['process_id'],SPATIAL_SCOPE))
+            fields = []
+            now = time()
+            for row in rows:
+                state = json.loads(row['support']).get('space') if row['name'] == SPATIAL_SCOPE else None
+                fields.append({'name':row['name'], 'value':space.material(state, now, compact=False) if state else row['value'],
+                               'group':_group(row, session_id)})
             return {'revision': head['revision'],
                     'questions': questions.open_items(c, subject_id, head['process_id']) if questions else [],
-                    'fields': [
-                {'name': r['name'], 'value': r['value'], 'group': _group(r, session_id)} for r in rows]}
+                    'fields':fields}
 
     def propose(self, subject_id, *, session_id, source, source_id, occurred_at, changes,
                 process_id=None, base_revision=None, person_ids=(), place_id='', evidence=(), live_fields=(),
@@ -351,12 +359,13 @@ class SituationStore:
             prior_space = space.prior_views(original, p.session_id) if spatial else {}
             naming = spatial and p.source == space.NAMING_SOURCE
             if naming and (not prior_space or prior_space.get('scene') != meta.get('scene')
+                           or prior_space.get('pending') and not space.nameable_refs(prior_space).intersection(assertion['evidence'])
                            or (prior_space.get('label_at', 0) > observed and prior_space.get('place_id') != p.place_id)):
                 rejected.append(submitted)
                 continue
             same_view = bool(prior_space and old['source'] == space.VISUAL_SOURCE and not token
                 and not assertion['supersedes'] and prior_space.get('understanding_revision', 0) <= p.base_revision
-                and set(assertion['evidence']).intersection(prior_space['views'][-1]['refs']))
+                and set(assertion['evidence']).intersection(space.last_refs(prior_space)))
             independent = set(assertion['evidence'] or (p.source_id,)) - set(original.get('evidence') or (original.get('source_id'),))
             invalid_alias = ((name == SPATIAL_SCOPE) != spatial) or (bound and ((prior_alias and prior_alias != bound) or
                 not c.execute('select 1 from situation_scopes where subject=? and process=? and field=? and introduced<=?',
@@ -432,18 +441,37 @@ class SituationStore:
                 state = space.observe(prior_space, original, meta, assertion)
             elif naming:
                 state = space.named(prior_space, value, p.place_id, assertion['evidence'], observed)
-            elif prior_space and value and not decision and not assertion['supersedes'] and (
-                    not assertion['place_id'] or not prior_space.get('place_id')
-                    or assertion['place_id'] == prior_space['place_id']):
+            elif (prior_space.get('pending') and value and not decision and not assertion['supersedes']
+                  and set(prior_space['pending']['refs']).intersection(assertion['evidence'])):
+                state = {**prior_space, 'pending':{**prior_space['pending'], 'understanding':value}}
+            elif prior_space and value and not decision and not assertion['supersedes']:
+                known_place = prior_space.get('place_id')
+                if known_place and assertion['place_id'] and known_place != assertion['place_id']:
+                    view_refs = {ref for view in prior_space['views'] for ref in view['refs']}
+                    view_refs.update(prior_space.get('latest', {}).get('refs', ()))
+                    if not view_refs.intersection(assertion['evidence']):
+                        # A claim about an unlinked place needs review. Silently
+                        # replacing this field would discard the established layout.
+                        rejected.append(submitted)
+                        review.challenge(c,p,target,name,old,assertion,time(),reviewable=True)
+                        continue
                 state = {**prior_space, 'understanding':value, 'understanding_refs':assertion['evidence'],
                          'understanding_revision':revision,
-                         'place_id':assertion['place_id'] or prior_space.get('place_id','')}
+                         'place_id':known_place or assertion['place_id']}
             else:
                 state = None
             if state:
                 value = assertion['value'] = space.compose(state)
-                assertion['evidence'] = space.citations(state)
-                assertion['place_id'] = state.get('place_id', '') or assertion['place_id']
+                pending = state.get('pending')
+                if pending and not naming and (visual_write or set(pending['refs']).intersection(assertion['evidence'])):
+                    # Preserve the prior place in the live projection. The new
+                    # observation has its own provenance and no grounded place yet.
+                    assertion['evidence'] = list(_ids((*pending['refs'], *assertion['evidence'], *space.citations(state))))
+                    assertion['value'] = value + '。新视角与此处的关系待核：' + (pending.get('understanding') or pending['text'])
+                    assertion['place_id'] = ''
+                else:
+                    assertion['evidence'] = space.citations(state)
+                    assertion['place_id'] = state.get('place_id', '') or assertion['place_id']
                 if visual_write and state == prior_space:
                     continue
                 support['space'] = state
@@ -451,7 +479,7 @@ class SituationStore:
             assertion['support'] = support
             review.register(c,p.subject_id,target,name,revision)
             review.alias(c,p.subject_id,target,submitted,name,revision)
-            changed[name], previous[name], details[name] = value,original.get('value'),assertion
+            changed[name], previous[name], details[name] = assertion['value'],original.get('value'),assertion
             c.execute("""insert into situation_fields(subject_id,process_id,name,value,live,revision,session_id,source,source_id,occurred_at,evidence,support)
                 values(?,?,?,?,?,?,?,?,?,?,?,?) on conflict(subject_id,process_id,name) do update set
                 value=excluded.value,live=excluded.live,revision=excluded.revision,session_id=excluded.session_id,

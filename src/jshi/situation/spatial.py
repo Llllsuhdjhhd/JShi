@@ -1,7 +1,14 @@
-"""Keep witnessed views and the subject's interpretation together for one live place."""
+"""Ground the current physical place, its viewpoints and the recent route separately."""
+
+import re
+
+from jshi.textutil import query_terms
 
 VISUAL_SOURCE = 'visual_space'
 NAMING_SOURCE = 'spoken_place'
+ROUTE_SECONDS = 60 * 60
+PENDING_SECONDS = 90
+MAX_VIEWS = 6
 
 
 def prior_views(original, session_id):
@@ -12,47 +19,200 @@ def prior_views(original, session_id):
 
 def named(state, label, place_id, refs, at):
     state = dict(state)
+    pending = next((v for v in [state.get('pending'), *state.get('earlier_pending', ())]
+                    if v and set(v['refs']).intersection(refs)), None)
+    if pending:
+        # A report anchored to a previously unplaced view grounds that view.
+        # Older views require independent support to belong to the named place.
+        if state.get('place_id') == place_id and state.get('label') == label:
+            state['views'] = _add_view(state['views'], pending)
+            state['latest'] = pending
+            state.pop('pending')
+            state.pop('earlier_pending', None)
+        else:
+            state = {'scene':state['scene'], 'views':[pending], 'latest':pending, 'route':state.get('route', [])}
     if state.get('label') != label:
         state.pop('understanding', None)
         state.pop('understanding_refs', None)
+    prior = state.get('prior_capture') or {}
+    if prior.get('kind') == 'report' and (prior.get('place_id') == place_id or set(prior['refs']).intersection(refs)):
+        state.pop('prior_capture')
     state.update(label=label, place_id=place_id, label_refs=list(refs), label_at=at)
     return state
 
 
+def _brief(text, budget):
+    # Prefer complete clauses; mark even a single long clause as an excerpt.
+    if len(text) <= budget:
+        return text
+    cuts = [m.end() for m in re.finditer('[。；，、！？]', text[:budget-1])]
+    end = cuts[-1] if cuts and cuts[-1] > budget // 2 else budget-1
+    return text[:end].rstrip('。；，、') + '…'
+
+
+def _add_view(views, view):
+    # Keep a bounded set of different viewpoints. Rephrasing the same view
+    # repeatedly should displace redundant descriptions before a different room feature.
+    views = list(views)
+    if any(item['text'] == view['text'] for item in views):
+        return views
+    views.append(view)
+    if len(views) > MAX_VIEWS:
+        terms = [{t for t in query_terms(v['text']) if len(t) > 1} for v in views]
+        def redundancy(i):
+            return max(len(terms[i] & other) / max(len(terms[i] | other), 1)
+                       for j, other in enumerate(terms) if j != i)
+        # Preserve the establishing view and the newest view.
+        del views[max(range(1, len(views)-1), key=redundancy)]
+    return views
+
+
+def _compact_views(earlier, latest):
+    # Reserve the longest excerpt for the viewpoint that adds the most unseen
+    # detail. Otherwise five rephrasings of a fixture can hide a whole other wall.
+    known = query_terms(latest)
+    options = [(text, query_terms(text)) for text in earlier]
+    selected = []
+    for budget in (56, 34, 24):
+        if not options:
+            break
+        i = max(range(len(options)), key=lambda i:len(options[i][1] - known))
+        text, terms = options.pop(i)
+        selected.append(_brief(text, budget))
+        known |= terms
+    return selected
+
+
+def recent_route(state, at):
+    return [row for row in state.get('route', ()) if 0 <= at - row['at'] <= ROUTE_SECONDS]
+
+
+def _previous_stop(previous, original):
+    if not previous.get('views'):
+        return None
+    anchor = previous['views'][0]
+    parts = [previous.get('label', ''), _brief(previous.get('understanding', ''), 32),
+             _brief(anchor['text'], 42)]
+    at = previous.get('latest', {}).get('at') or original['occurred_at']
+    return {'text': _brief('。'.join(p.rstrip('。；') for p in parts if p), 80),
+            'at': max(at, previous.get('label_at', 0)),
+            'refs':list(dict.fromkeys((*previous.get('label_refs', ()), *previous.get('understanding_refs', ()), *anchor['refs'])))}
+
+
+def last_refs(state):
+    last = state.get('pending') or state.get('latest') or (state.get('views') or [{}])[-1]
+    return last.get('refs', ())
+
+
+def nameable_refs(state):
+    refs = set(citations(state))
+    for view in [*state.get('earlier_pending', ()), state.get('pending')]:
+        if view:
+            refs.update(view['refs'])
+    return refs
+
+
 def observe(previous, original, meta, assertion):
     scene = meta['scene']
-    continuous = previous.get('scene') == scene
-    state = dict(previous) if continuous else {'scene': scene}
+    same_segment = previous.get('scene') == scene
+    at = assertion['occurred_at']
+    view = {'text': assertion['value'], 'refs': assertion['evidence'], 'at': at}
+    relation = meta.get('place_relation') or ('same' if same_segment else 'changed')
+    same_capture = bool(previous and previous['scene'][0] == scene[0])
+    if same_capture and relation != 'changed':
+        state = dict(previous)
+        state['scene'] = scene
+        pending = state.get('pending')
+        known_refs = set(citations(state))
+        compared = meta['compared_frame']
+        # A comparison within an unplaced run proves those views are related to
+        # one another. It does not connect that run to the older known place.
+        ungrounded = (relation == 'unknown' or (pending and compared not in known_refs))
+        if ungrounded and not meta.get('label'):
+            recent = [*state.get('earlier_pending', ()), *([pending] if pending else [])]
+            state['earlier_pending'] = [v for v in recent if v['text'] != view['text'] and at-v['at'] <= PENDING_SECONDS][-2:]
+            state['pending'] = view
+            return state
+        if ungrounded and (not previous.get('label') or previous.get('place_id') != assertion['place_id']):
+            state = {'scene':scene, 'route':recent_route(previous, at)}
+    else:
+        state = {'scene': scene}
+        route = recent_route(previous, at)
+        if same_capture and relation == 'changed':
+            stop = _previous_stop(previous, original)
+            if stop and 0 <= at - stop['at'] <= ROUTE_SECONDS:
+                route.append(stop)
+        if previous and not same_capture:
+            prior_capture = _previous_stop(previous, original)
+            if prior_capture and 0 <= at - prior_capture['at'] <= ROUTE_SECONDS:
+                state['prior_capture'] = prior_capture
+        if route:
+            state['route'] = route[-3:]
+
+    state.pop('pending', None)
+    state.pop('earlier_pending', None)
     same_reference = (meta['compared_frame'] in original.get('evidence', ()) or
                       bool(assertion['place_id'] and assertion['place_id'] == original.get('place_id')))
     if not previous and original.get('session_id') == assertion['session_id'] and same_reference:
         state['understanding'] = original.get('value') or ''
         state['understanding_refs'] = original.get('evidence', [])
         state['understanding_revision'] = original['revision']
-    if meta['compared_frame'] and not state.get('comparison_refs'):
+    elif not previous and original.get('session_id') == assertion['session_id'] and original.get('source') == 'place_statement':
+        state['prior_capture'] = {'kind':'report', 'text':original['value'], 'at':original['occurred_at'],
+                                  'refs':original['evidence'], 'place_id':original['place_id']}
+    if meta['compared_frame'] and relation == 'same' and not state.get('comparison_refs'):
         state['comparison_refs'] = [meta['compared_frame'], *assertion['evidence']]
     if meta.get('label'):
         if state.get('place_id') != assertion['place_id'] or state.get('label') != meta['label']:
-            state = named(state, meta['label'], assertion['place_id'], meta.get('label_refs') or assertion['evidence'],
-                          assertion['occurred_at'])
+            state = named(state, meta['label'], assertion['place_id'], meta.get('label_refs') or assertion['evidence'], at)
     if assertion['place_id'] and not state.get('place_id'):
         state['place_id'] = assertion['place_id']
-    views = list(state.get('views', []))
-    text = assertion['value']
-    if not any(v['text'] == text for v in views):
-        views.append({'text': text, 'refs': assertion['evidence']})
-    state['views'] = [views[0], *views[-2:]] if len(views) > 3 else views
+    state['views'] = _add_view(state.get('views', []), view)
+    state['latest'] = view
     return state
 
 
-def compose(state):
+def compose(state, *, compact=False):
     parts = [state.get('label', ''), state.get('understanding', ''),
              '前后取景的环境参照能对上' if state.get('comparison_refs') else '']
-    text = '。'.join(p.rstrip('。；') for p in parts if p)
-    visible = '；'.join(v['text'].rstrip('。；') for v in state['views'] if v['text'].rstrip('。；') not in text)
-    return '。'.join(p for p in (text, '取景所见：' + visible if visible else '') if p)
+    latest = state.get('latest') or state['views'][-1]
+    earlier = list(dict.fromkeys(v['text'].rstrip('。；') for v in state['views'] if v['text'] != latest['text']))
+    if compact:
+        parts[0] = _brief(parts[0], 32)
+        parts[1] = _brief(parts[1], 80)
+        # Leave room in fast and slow thought for the latest view AND distinct
+        # earlier references, even when detailed descriptions are long.
+        earlier = _compact_views(earlier, latest['text'])
+    if earlier:
+        parts.append('此前视角所见：' + '；'.join(earlier))
+    text = latest['text'].rstrip('。；')
+    parts.append('最近已归入此处的取景：' + (_brief(text, 70) if compact else text))
+    return '。'.join(p.rstrip('。；') for p in parts if p)
+
+
+def material(state, at, *, compact):
+    text = compose(state, compact=compact)
+    pending = state.get('pending')
+    if pending and 0 <= at - pending['at'] <= PENDING_SECONDS:
+        recent = [v for v in [*state.get('earlier_pending', ()), pending] if 0 <= at - v['at'] <= PENDING_SECONDS]
+        notes = [_brief(v.get('understanding') or v['text'], (60 // len(recent)) if compact else 240) for v in recent]
+        text += '。新视角与此处的关系待核（按先后）：' + '；'.join(notes)
+    route = recent_route(state, at)
+    prior = state.get('prior_capture')
+    if prior and not 0 <= at - prior['at'] <= ROUTE_SECONDS:
+        prior = None
+    if route:
+        prefix = '。此前经过（按先后）：'
+        available = 480 - len(text) - len(prefix) - (49 if prior else 0) - 3*(len(route)-1)
+        budget = min(24, max(8, available // len(route)))
+        text += prefix + ' → '.join(_brief(r['text'], budget) if compact else r['text'] for r in route)
+    if prior:
+        source = '此前地点陈述' if prior.get('kind') == 'report' else '上段采集所见'
+        text += '。' + source + '（地点关系待核）：' + _brief(prior['text'], 32 if compact else 80)
+    return text
 
 
 def citations(state):
     return list(dict.fromkeys((*state.get('understanding_refs', ()), *state.get('label_refs', ()), *state.get('comparison_refs', ()),
-                               *(ref for v in state['views'] for ref in v['refs']))))
+                               *(ref for v in state.get('views', ()) for ref in v['refs']),
+                               *state.get('latest', {}).get('refs', ()))))

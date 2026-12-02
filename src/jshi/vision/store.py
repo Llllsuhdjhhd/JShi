@@ -118,6 +118,10 @@ class VisionStore:
                 create index if not exists frames_subject_time on frames(subject,captured);
             ''')
             c.execute('begin immediate')
+            selection_columns = {r[1] for r in c.execute('pragma table_info(field_selections)')}
+            for boundary in ('place_start','witness_start'):
+                if boundary not in selection_columns:
+                    c.execute(f'alter table field_selections add column {boundary} integer')
             if 'field_record' not in {r[1] for r in c.execute('pragma table_info(snapshots)')}:
                 c.execute("alter table snapshots add column field_record text")
             if 'witnessed_place' not in {r[1] for r in c.execute('pragma table_info(snapshots)')}:
@@ -257,13 +261,16 @@ class VisionStore:
         with self.db() as c:
             c.execute('begin')
             row = c.execute("""select seen.field_stream,seen.captured,seen.rowid as seq,seen.asset,
-                last.id as latest,last.captured as latest_at,last.rowid as latest_seq
+                s.reason,s.field_record,f.id as origin,last.id as latest,last.captured as last_at,last.rowid as last_seq
                 from snapshots s join frames f on f.id=s.frame
-                join completed_current formed on formed.subject=s.subject and formed.snapshot=s.id
+                left join completed_current formed on formed.subject=s.subject
+                left join snapshots latest_formed on latest_formed.id=formed.snapshot
                 join live_capture l on l.subject=s.subject and l.capture_id=f.capture_id
                 join sample_current u on u.subject=s.subject join frames last on last.id=u.frame
                 join frames seen on seen.id=coalesce(?,s.frame) and seen.field_stream=f.field_stream
                 where s.subject=? and s.id=? and s.frame=s.description_frame and f.source!='photo'
+                and (formed.snapshot=s.id or (s.reason='brief_contact' and
+                    (latest_formed.id is null or latest_formed.captured<=s.captured)))
                 and last.capture_id=f.capture_id and last.source=f.source and last.field_stream=f.field_stream
                 and seen.sample_ready=1 and seen.captured>=?
                 and (seen.captured,seen.rowid) between (f.captured,f.rowid) and (last.captured,last.rowid)""",
@@ -272,15 +279,18 @@ class VisionStore:
                 return False
             if not reviewed_frame or reviewed_frame == row['latest']:
                 return True
-            return self._samples_unchanged(c, row, row['latest_at'], row['latest_seq'])
+            if self._samples_unchanged(c, row, row['last_at'], row['last_seq']):
+                return True
+            return reviewed_frame == row['origin'] and bool(self._continuous_contact(c, row))
 
     def delayed_review_sample(self, subject, snapshot, frame=None):
         """Bind a late completion to an independently sampled, still live view."""
         now = time()
         with self.db() as c:
             c.execute('begin')
-            row = c.execute("""select origin.field_stream,origin.captured,origin.rowid as seq,origin.asset,
-                seen.id as frame,seen.captured as at,last.captured as last_at,last.rowid as last_seq
+            row = c.execute("""select origin.field_stream,origin.captured,origin.rowid as seq,origin.asset,s.field_record,s.reason,
+                seen.id as frame,seen.captured as at,seen.rowid as seen_seq,seen.asset as seen_asset,
+                last.captured as last_at,last.rowid as last_seq
                 from completed_current formed join snapshots s on s.id=formed.snapshot
                 join frames origin on origin.id=s.description_frame and origin.id=s.frame
                 join live_capture live on live.subject=formed.subject and live.capture_id=origin.capture_id
@@ -292,18 +302,60 @@ class VisionStore:
                 and seen.captured-origin.captured<=? and seen.captured between ? and ?
                 and (seen.captured,seen.rowid)<=(last.captured,last.rowid) and last.captured<=?""",
                 (frame,subject,snapshot,self.config.main_scene_seconds,now-12,now,now)).fetchone()
-            if not row or not self._samples_unchanged(c,row,row['last_at'],row['last_seq'],max_gap=12):
+            if not row:
                 return None
+            prior_contact = self._continuous_contact(c, row)
+            if not self._samples_unchanged(c,row,row['last_at'],row['last_seq'],max_gap=12):
+                if not prior_contact:
+                    return None
+                # A newer change after the review may require a different response.
+                reviewed = dict(field_stream=row['field_stream'],captured=row['at'],seq=row['seen_seq'],asset=row['seen_asset'])
+                if not self._samples_unchanged(c,reviewed,row['last_at'],row['last_seq'],max_gap=12):
+                    return None
             sample = {'id':row['frame'],'frame':row['frame'],'captured':row['at'],
                       'analysis':labels.frame_evidence(c,subject,row['frame'])}
+            if prior_contact:
+                sample['prior_contact'] = {'距这次采样秒数':round(row['at']-row['captured'],1),
+                    '当时观察':prior_contact, '随后观察':'连续采样中同一人一直在场。'}
         # The camera may already have sampled another frame while the fast visual
         # background was being completed. Prefer the actual recent interpretation.
         if frame is None:
             brief = self.jev_background(subject,sample['frame'])
             if (brief and brief['frame'] != sample['frame'] and brief['kind'] in ('scene','change')
                     and now-12 < brief['captured'] and brief['captured'] > row['captured']):
-                return self.delayed_review_sample(subject,snapshot,brief['frame'])
+                earlier = self.delayed_review_sample(subject,snapshot,brief['frame'])
+                if earlier:
+                    return earlier
         return sample
+
+    @staticmethod
+    def _continuous_contact(c, row):
+        from .model import CONTACT_CUES
+        field = json.loads(row['field_record'] or '{}')
+        cue = field.get('initiative', '')
+        contact = field.get('contact')
+        if not cue or not contact or not (row['reason']=='brief_contact' or field.get('contact_cue') or cue in CONTACT_CUES):
+            return ''
+        if c.execute("""select 1 from field_selections where stream=? and start_seq>? and seq<=? limit 1""",
+                     (row['field_stream'],row['seq'],row['last_seq'])).fetchone():
+            return ''
+        # The cue belongs to the earlier sample. Movement is expected after a
+        # greeting; retain the encounter only while one unambiguous face remains.
+        samples = c.execute("""select f.captured, json_extract(e.data,'$.result.faces')
+            from frames f left join evidence e on e.frame=f.id and e.module='face'
+                and json_extract(e.data,'$.status')='completed'
+            where f.field_stream=? and (f.captured,f.rowid) between (?,?) and (?,?)
+            order by f.captured,f.rowid""", (row['field_stream'],row['captured'],row['seq'],
+                                            row['last_at'],row['last_seq']))
+        previous, face = row['captured'], None
+        for at, faces_json in samples:
+            faces = json.loads(faces_json or '[]')
+            if at - previous > 12 or len(faces) != 1 or faces[0].get('ambiguous') or not faces[0].get('face'):
+                return ''
+            if face and face != faces[0]['face']:
+                return ''
+            face, previous = faces[0]['face'], at
+        return contact if face else ''
 
     @staticmethod
     def _samples_unchanged(c, original, through, through_seq, *, max_gap=None):
@@ -365,25 +417,17 @@ class VisionStore:
     def live_spatial_scope(self, subject, frame, capture_id):
         """A completed camera view can contribute only within its still-current field."""
         with self.db() as c:
-            row = c.execute("""select f.field_stream, max(fs.start_seq, coalesce((
-                    select max(v.rowid) from frames v join snapshots s on s.frame=v.id
-                    where v.field_stream=f.field_stream and v.rowid between fs.start_seq and latest.rowid
-                    and s.description_frame=v.id and s.model not in ('','local')
-                    and json_extract(s.field_record,'$.scene_relation') in ('new','uncertain')), 0)) as boundary,
-                    f.rowid as seq
-                from frames f join field_selections fs on fs.frame=(
-                    select s.frame from field_selections s where s.stream=f.field_stream
-                    and (s.captured,s.seq)<=(f.captured,f.rowid) order by s.captured desc,s.seq desc limit 1)
+            c.execute('begin')
+            row = c.execute("""select latest.id from frames f
                 join live_capture cap on cap.subject=f.subject and cap.capture_id=f.capture_id
                 join sample_current u on u.subject=f.subject join frames latest on latest.id=u.frame
                 where f.subject=? and f.id=? and f.capture_id=? and f.source!='photo' and f.sample_ready=1
                 and (f.captured,f.rowid)<=(latest.captured,latest.rowid)
-                and latest.field_stream=f.field_stream and not exists (
-                    select 1 from field_selections newer where newer.stream=f.field_stream
-                    and newer.start_seq>f.rowid and (newer.captured,newer.seq)<=(latest.captured,latest.rowid))
-                """,(subject,frame,capture_id)).fetchone()
-            if row and row['boundary'] <= row['seq']:
-                return row['field_stream'], row['boundary']
+                and latest.field_stream=f.field_stream""",(subject,frame,capture_id)).fetchone()
+            if row:
+                scene = observed_places.scene_at(c,subject,frame)
+                if scene and scene == observed_places.scene_at(c,subject,row[0]):
+                    return scene
 
     def spoken_place_fact(self, subject, frame, input_id):
         """Return the current name grounded on this exact frame and speech input."""
@@ -666,11 +710,12 @@ class VisionStore:
                     and f.captured between ? and ? and (f.captured,f.rowid)<=(bound.captured,bound.rowid)
                     and (bound.captured,bound.rowid)<=(live.captured,live.rowid)
                     and not exists(select 1 from field_selections fs where fs.stream=f.field_stream
-                        and fs.start_seq>f.rowid and (fs.captured,fs.seq)<=(live.captured,live.rowid))
+                        and coalesce(fs.witness_start,fs.start_seq)>f.rowid and (fs.captured,fs.seq)<=(live.captured,live.rowid))
                     and not exists(select 1 from snapshots x join frames xf on xf.id=x.frame
                         where xf.field_stream=f.field_stream and (xf.captured,xf.rowid)>(f.captured,f.rowid)
                         and (xf.captured,xf.rowid)<=(live.captured,live.rowid)
-                        and json_extract(x.field_record,'$.scene_relation')='uncertain')""",
+                        and coalesce(json_extract(x.field_record,'$.place_relation'),
+                            json_extract(x.field_record,'$.scene_relation')) in ('unknown','uncertain','changed'))""",
                     (anchor, feature_snapshot, subject, frame, feature, start - 12, end + 2)).fetchone()
                 if not verified:
                     return None
@@ -732,7 +777,7 @@ class VisionStore:
     def _complete_pending_place(self, c, subject, snapshot):
         """Attach one later independent feature to the last named place in this uninterrupted visit."""
         row = c.execute("""select p.fact_order,p.feature,p.feature_snapshot,p.spoken_at,p.place,s.description,s.detections,
-            s.frame,f.asset,exists(select 1 from field_selections fs where fs.stream=f.field_stream and fs.start_seq>old.rowid
+            s.frame,f.asset,exists(select 1 from field_selections fs where fs.stream=f.field_stream and coalesce(fs.witness_start,fs.start_seq)>old.rowid
                 and (fs.captured,fs.seq)<=(f.captured,f.rowid)) as scene_break
             from snapshots s join frames f on f.id=s.frame join active_place_facts p
             on p.subject=s.subject and p.capture=f.capture_id and p.source=f.source
@@ -740,12 +785,13 @@ class VisionStore:
             where s.id=? and s.subject=? and s.frame=s.description_frame and s.described_at=f.captured and s.model not in ('','local')
             and s.reason not in ('recall_image','observation_result','main_image','sample','local_detection')
             and p.captured between f.captured-? and f.captured
-            and (old.id=f.id or json_extract(s.field_record,'$.scene_relation')='same' or
+            and (old.id=f.id or coalesce(json_extract(s.field_record,'$.place_relation'),json_extract(s.field_record,'$.scene_relation'))='same' or
                 (json_extract(s.field_record,'$.scene_relation') is null and (f.asset=old.asset or s.change_degree in ('low','none'))))
             and not exists(select 1 from snapshots x join frames xf on xf.id=x.frame
                 where xf.field_stream=f.field_stream and (xf.captured,xf.rowid)>(old.captured,old.rowid)
                 and (xf.captured,xf.rowid)<=(f.captured,f.rowid)
-                and (x.change_degree='high' or json_extract(x.field_record,'$.scene_relation') in ('new','uncertain')))
+                and coalesce(json_extract(x.field_record,'$.place_relation')!='same',
+                    x.change_degree='high' or json_extract(x.field_record,'$.scene_relation') in ('new','uncertain')))
             order by p.captured desc,p.fact_order desc limit 1""", (snapshot, subject, self.config.recent_scene_seconds)).fetchone()
         if not row or row['feature'] or not (row['feature_snapshot'] or row['spoken_at']) or row['scene_break']:
             return
@@ -833,7 +879,7 @@ class VisionStore:
                     detections = json.loads(latest['detections'])
                 else:
                     return None
-            if model == 'local' and latest:
+            if model == 'local' and latest and reason != 'brief_contact':
                 description_frame = latest['description_frame']
             c.execute("insert into snapshots(id,subject,frame,captured,completed,description,detections,reason,model,described_at,description_frame) values(?,?,?,?,?,?,?,?,?,?,?)",
                       (sid, subject, frame, f[0], time(), description.strip(), json.dumps(detections, ensure_ascii=False), reason, model,
@@ -856,7 +902,7 @@ class VisionStore:
                         from .field import update_selection
                         update_selection(c, subject, description_frame, self.config, reviewed_views)
                         observed_places.remember(c, subject, completed_sid, self.config)
-                        if change_degree != 'high':
+                        if change_degree != 'high' or (field or {}).get('place_relation') == 'same':
                             self._complete_pending_place(c, subject, completed_sid)
                             from .place_views import learn_current_view
                             learn_current_view(c, subject, completed_sid, self.config)
@@ -914,10 +960,11 @@ class VisionStore:
             c.execute('begin')
             try:
                 row = c.execute("""select f.rowid as seq,f.field_stream,f.captured,
-                    coalesce((select s.start_seq from field_selections s where s.stream=f.field_stream
-                        and (s.captured,s.seq)<=(f.captured,f.rowid)
-                        order by s.captured desc,s.seq desc limit 1),0) as start_seq
-                    from frames f join sample_current u on u.subject=f.subject
+                    coalesce(fs.start_seq,0) as start_seq, coalesce(fs.place_start,fs.start_seq,0) as place_start
+                    from frames f left join field_selections fs on fs.frame=(select s.frame from field_selections s
+                        where s.stream=f.field_stream and (s.captured,s.seq)<=(f.captured,f.rowid)
+                        order by s.captured desc,s.seq desc limit 1)
+                    join sample_current u on u.subject=f.subject
                     join frames live on live.id=u.frame and live.field_stream=f.field_stream
                     where f.id=? and f.subject=? and f.sample_ready=1""",(frame,subject)).fetchone()
                 return {**dict(row),'revision':labels.annotation_revision(c,subject,timeout=.025)} if row else None

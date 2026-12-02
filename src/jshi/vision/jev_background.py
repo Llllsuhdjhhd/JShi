@@ -9,7 +9,7 @@ from .brief_sheet import SAME_VIEW, prepare_brief_inputs
 
 
 class BriefWorker:
-    def __init__(self, store, config, model):
+    def __init__(self, store, config, model, *, on_contact=None):
         self.store = store
         self.config = config
         self.model = model
@@ -19,6 +19,8 @@ class BriefWorker:
         self.pending = None
         self.closed = False
         self.last_arrival = 0
+        self.on_contact = on_contact
+        self.last_contact = None
 
     def submit(self, subject, frame, captured):
         budget = min(self.config.brief_deadline_seconds, .75 * self.config.sample_seconds)
@@ -94,10 +96,21 @@ class BriefWorker:
             return
         timing = {key:prepared.context[key] for key in ('当前采样','距上次采样','旧场截止','距旧场截止','取景','观察间断')
                   if key in prepared.context}
-        self.store.save_jev_background(subject, frame, text.strip()[:self.config.brief_text_chars],
+        from .brief_model import CONTACT_MARK
+        contact = text.strip().startswith(CONTACT_MARK)
+        text = text.strip().removeprefix(CONTACT_MARK).removeprefix('观察：').strip()[:self.config.brief_text_chars]
+        if not text:
+            return
+        saved = self.store.save_jev_background(subject, frame, text,
                                        prepared.frames, prepared.since, scope['start_seq'], deadline,
                                        revision=scope['revision'], names=tuple((o, names.get(o)) for o in sorted(prepared.owners)),
                                        kind=prepared.kind, history_frame=prepared.history_frame, timing=timing)
+        if saved and contact and self.on_contact and not self.closed:
+            key = subject, scope['field_stream']
+            previous = self.last_contact
+            self.last_contact = key, scope['captured']
+            if previous is None or previous[0] != key or scope['captured'] - previous[1] >= 12:
+                self.on_contact(subject,frame,text)
 
     def close(self):
         with self.condition:
