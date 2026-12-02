@@ -1,9 +1,53 @@
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from threading import Lock
 from time import monotonic, time
+from typing import NamedTuple
+
+from jshi.models.mlx_scheduler import BackgroundSuperseded, LocalQueueBusy
 
 from .local import ChangeDetector, YoloDetector
 from .model import VisionModel
+
+
+class _Sample(NamedTuple):
+    subject: str
+    image: bytes
+    captured: float
+    source: str
+    clock: dict | None
+    view_witness: bool
+    pixel_change: bool | None
+    frame: str
+
+
+class _Observation(NamedTuple):
+    subject: str
+    frame: str
+    detections: list
+    key: tuple
+    reason: str
+    retrying: bool = False
+
+
+def _timed_account(samples, budget):
+    from .contact_sheet import sample_time
+
+    parts, sources = [], []
+    for sample in reversed(samples):
+        clock = sample_time(sample['captured'])
+        text = sample['text']
+        line = clock + ' ' + text
+        if parts and len(line) > budget:
+            break
+        if not parts and len(line) > budget:
+            line = line[:budget] if len(clock) + 1 < budget else text[:budget]
+        parts.append(line)
+        sources.append({'frame': sample['frame'], 'captured': sample['captured']})
+        budget -= len(line) + 1
+    return {'scene_account': '；'.join(reversed(parts)), 'scene_since': sources[-1]['captured'],
+            'scene_account_sources': sources[::-1]}
 
 
 class VisionService:
@@ -34,20 +78,22 @@ class VisionService:
         self.ingress_lock = Lock()
         from .archive import ArchiveExperience
         self.archive_experience = ArchiveExperience(self)
-        self.pending = None
+        self.pending = OrderedDict()
         self.future = None
         self.closed = False
         self.last_online = {}
         self.last_archive = {}
         self.last_frame = {}
         self.previous = {}
+        self.submitted_views = {}
         self.wants_scene_followup = None
         self.on_update = None
         self.on_quiet_observation = None
         self.action_future = None
         self.dirty = {}
         self.online_future = None
-        self.online_pending = None
+        self.online_pending = OrderedDict()
+        self.online_active = None
         self.local_timing = {}
         self.completed_actions = set()
 
@@ -72,23 +118,46 @@ class VisionService:
     def model_name(self):
         return getattr(getattr(self.model, 'route', None), 'name', self.config.model)
 
-    def _local_reason(self, key, changed):
+    def _local_reason(self, key, changed, capture_id):
         with self.lock:
             timing = self.local_timing.get(key)
-            if timing is None and self.online_future is None:
-                return 'initial'
+            group = (*key, capture_id)
             if changed:
-                return 'scene_change'
-            if self.online_pending is not None:
-                return self.online_pending[4]
-            if self.online_future is not None:
+                return 'initial' if timing is None and self.online_future is None else 'scene_change'
+            if group in self.online_pending:
+                return self.online_pending[group].reason
+            if timing is None:
+                return None if group == self.online_active else 'initial'
+            if group == self.online_active:
                 return None
             started, elapsed = timing
             interval = max(self.config.local_refresh_seconds, 1.5 * elapsed)
             return 'periodic_refresh' if monotonic() >= started + interval else None
 
+    def _shared_vision(self):
+        return bool(self.brief_worker and getattr(self.brief_worker.model, 'shares_field_endpoint', self.local_model))
+
+    def _submitted_view_change(self, subject, source, capture_id, view, semantic):
+        # Compare accepted images before coalescing. Keeping one reference until
+        # a measurable change also lets individually tiny shifts accumulate.
+        if view is None:
+            self.submitted_views.pop(subject, None)
+            return False, False, None
+        previous = self.submitted_views.get(subject)
+        if previous is None or previous[:2] != (source, capture_id):
+            self.submitted_views[subject] = (source, capture_id, view)
+            return True, False, True  # Keep the first view as a comparison point.
+        broad, local, changed = ChangeDetector.view_changes(previous[2], view)
+        if broad or changed or (local and semantic):
+            self.submitted_views[subject] = (source, capture_id, view)
+        return broad, local, changed
+
     def submit(self, subject, data, captured, source='visual', *, clock=None):
-        normalized = self.store.prepare_image(data)
+        view = None
+        if self._shared_vision() and source != 'photo':
+            normalized, view = self.store.prepare_image(data, with_preview=True)
+        else:
+            normalized = self.store.prepare_image(data)
         with self.ingress_lock:
             with self.lock:
                 if self.closed:
@@ -97,45 +166,71 @@ class VisionService:
                                                       defer_current=self.config.face_enabled, **(clock or {}))
                 if frame is None:
                     return False
-                item = (subject, normalized, captured, source, clock, frame)
+                capture_id = (clock or {}).get('capture_id', '')
+                if self.brief_worker and not self.config.face_enabled:
+                    self.brief_worker.submit(subject,frame,captured)
+                semantic = bool(self.modules.modules or self.config.detector == 'yolo'
+                                or hasattr(self.detector, 'raw_classes'))
+                witness, local_change, pixel_change = self._submitted_view_change(subject, source, capture_id,
+                                                                                  view, semantic)
+                item = _Sample(subject, normalized, captured, source, clock, witness, pixel_change, frame)
                 if not self.config.face_enabled:
-                    if self.brief_worker:
-                        self.brief_worker.submit(subject,frame,captured)
-                    superseded = self.pending
-                    self.pending = item
+                    group = (subject, source, frame if source == 'photo' else capture_id)
+                    retain = witness or (local_change and semantic)
+                    superseded = self.pending.pop(group, None) if retain else self.pending.get(group)
+                    if superseded and pixel_change is False and superseded.pixel_change:
+                        # The new sample inherits an ordinary refresh already
+                        # measured on the frame it replaces in the local queue.
+                        item = item._replace(pixel_change=True)
+                    self.pending[(*group, frame) if retain else group] = item
                     if self.future is None or self.future.done():
                         self.future = self.executor.submit(self._drain)
             if self.config.face_enabled:
                 # Every accepted image gets its own local face attempt before
                 # it becomes visible to JEV. Only semantic inference coalesces.
-                self._process_sample(item)
+                # Reserve the shared endpoint until the ready frame is handed
+                # to the brief worker, bounded by the original capture deadline.
+                priority = self.brief_worker.preparing_sample(captured) if self.brief_worker else nullcontext()
+                with priority:
+                    self._process_sample(item)
             elif superseded:
-                self.store.protect(superseded[-1], False)
+                self.store.protect(superseded.frame, False)
                 self.store.cleanup()
             return True
 
     def _process_sample(self, item):
         try:
-            result = self.process(*item[:-1], background=True, accepted_frame=item[-1])
+            capture_id = (item.clock or {}).get('capture_id', '')
+            if (item.source == 'photo' and not self.config.face_enabled
+                    and not self.store.frame_is_live(item.subject, item.frame, capture_id)):
+                # Interpret the accepted attachment without rewinding the live detector.
+                if self.config.cloud_enabled:
+                    self._schedule_online(item.subject, item.frame, [], (item.subject, item.source), 'initial',
+                                          capture_id=capture_id, independent=True)
+                return
+            result = self.process(item.subject, item.image, item.captured, item.source, item.clock,
+                                  background=True, accepted_frame=item.frame,
+                                  view_witness=item.view_witness, pixel_change=item.pixel_change)
             if result and self.on_update:
                 self.on_update(result)
         finally:
-            self.store.protect(item[-1], False)
+            self.store.protect(item.frame, False)
             self.store.cleanup()
 
     def _drain(self):
         while True:
             with self.lock:
-                item, self.pending = self.pending, None
-                if item is None:
+                if not self.pending:
                     self.future = None
                     return
+                _, item = self.pending.popitem(last=False)
             try:
                 self._process_sample(item)
             except Exception as exc:
-                self.store.error(item[0], exc)
+                self.store.error(item.subject, exc)
 
-    def process(self, subject, data, captured, source='visual', clock=None, *, background=False, accepted_frame=None):
+    def process(self, subject, data, captured, source='visual', clock=None, *, background=False, accepted_frame=None,
+                view_witness=False, pixel_change=None):
         normalized = data if accepted_frame else self.store.prepare_image(data)
         # Detector state must not cross subjects or physical input sources.
         key = (subject, source)
@@ -162,8 +257,16 @@ class VisionService:
             if self.detector is None or '_detector_key' in self.previous:
                 self.detector = YoloDetector(self.config.weights) if self.config.detector == 'yolo' else ChangeDetector()
             self.previous['_detector_key'] = detector_key
-        detections, changed = self.detector.detect(normalized)
-        if accepted_frame and not self.config.face_enabled and not self.store.frame_is_live(subject, accepted_frame, capture_id):
+        prior_classes = getattr(self.detector, 'raw_classes', None)
+        if pixel_change is not None and type(self.detector) is ChangeDetector:
+            detections, changed = [], pixel_change
+        else:
+            detections, changed = self.detector.detect(normalized)
+        classes_changed = (prior_classes is not None and self._shared_vision()
+                           and prior_classes != self.detector.raw_classes)
+        field_witness = view_witness or classes_changed
+        if (accepted_frame and source != 'photo' and not self.config.face_enabled
+                and not self.store.frame_is_live(subject, accepted_frame, capture_id)):
             return None
         from dataclasses import asdict
         from .evidence import VisualEvidence
@@ -189,19 +292,21 @@ class VisionService:
         source_changed = current and current.get('envelope', {}).get('source') != source
         if adaptive and last_sample:
             source_changed = not same_capture or source != last_sample[1]
-        if changed or source_changed:
+        if accepted_frame and source == 'photo':
+            source_changed = True  # Each attachment starts its own view.
+        if changed or source_changed or field_witness:
             with self.lock:
                 self.dirty[key] = captured
         refresh_due = time()-self.last_online.get(key, 0) >= self.config.cooldown_seconds and (
             not current or key in self.dirty)
         extra_modules = bool(self.modules.modules)
         if adaptive:
-            refresh_due = self._local_reason(key, changed or source_changed)
+            refresh_due = self._local_reason(key, changed or source_changed or field_witness, capture_id)
             if not refresh_due and not extra_modules:
                 return None
         from hashlib import sha256
         image_signature = sha256(normalized).hexdigest()
-        if (not adaptive and not current and not extra_modules and not changed
+        if (not adaptive and not current and not extra_modules and not changed and not source_changed
                 and self.previous.get(('image',key)) == image_signature
                 and time()-self.last_online.get(key,0) < self.config.cooldown_seconds):
             # While the first cloud observation is pending, identical frames add
@@ -262,8 +367,10 @@ class VisionService:
         online = online and self.config.cloud_enabled
         reason = 'initial' if not current else 'change_or_refresh'
         if adaptive:
-            reason = self._local_reason(key, changed or source_changed)
+            reason = self._local_reason(key, changed or source_changed or field_witness, capture_id)
             online = bool(reason)
+        elif accepted_frame and source == 'photo':
+            online = self.config.cloud_enabled  # Explicit attachments still use the route's hourly budget.
         archive = (changed or source_changed or not current) and time() - self.last_archive.get(key, 0) >= self.config.archive_seconds
         if not online and not archive and not changed:
             if not accepted_frame:
@@ -272,11 +379,14 @@ class VisionService:
         if archive:
             self.last_archive[key] = time()
             self.store.archive(frame)
+        prior_detections = self.previous.get(key)
+        targets_changed = (prior_detections is not None and identity(detections) != identity(prior_detections))
         self.previous[key] = detections
         if online:
             self.last_online[key] = time()  # Also limits repeated API failures.
             if background:
-                self._schedule_online(subject, frame, detections, key, reason)
+                self._schedule_online(subject, frame, detections, key, reason, capture_id=capture_id,
+                                      independent=module_changed or targets_changed or field_witness or source == 'photo')
                 if not accepted_frame:
                     self.store.cleanup()
                 return None
@@ -308,18 +418,18 @@ class VisionService:
         # Older/custom providers may supply text only: no inferred retention grade.
         return self.model.describe(self.store.image(frame, subject)), 'unknown', ''
 
-    def _observe_and_publish(self, subject, frame, detections, key, reason):
+    def _observe_and_publish(self, subject, frame, detections, key, reason, *, segmented=False):
         started = monotonic()
         self.store.set_observation_status(frame, 'observing')
         try:
-            return self._run_observation(subject, frame, detections, key, reason)
+            return self._run_observation(subject, frame, detections, key, reason, segmented=segmented)
         finally:
             self.store.set_observation_status(frame, 'sampled')
             if self.local_model:
                 with self.lock:
                     self.local_timing[key] = (started, monotonic() - started)
 
-    def _run_observation(self, subject, frame, detections, key, reason):
+    def _run_observation(self, subject, frame, detections, key, reason, *, segmented=False):
         reviewed_views = None
         field = None
         if isinstance(self.model, VisionModel):
@@ -340,7 +450,7 @@ class VisionService:
             earlier = None
             field_views = []
             compared = (reference or previous or {}).get('frame', '')
-            if self.local_model:
+            if self.local_model or segmented:
                 # An intervening sample may have pixels but no interpretation yet.
                 earlier = reference or (recent['pending'][-1] if recent['pending'] else previous)
                 if earlier:
@@ -355,16 +465,30 @@ class VisionService:
                                       and (not reference or r['captured'] <= reference['captured'])]
                         candidates.sort(key=lambda r:r['retention_rank'])
                         for row in candidates[:max(0, self.config.field_capacity-2)]:
+                            if segmented and (row.get('observed_description') or row.get('description')):
+                                field_views.append(row)
+                                continue
                             try:
                                 pixels = self.store.image(row['frame'], subject)
                             except KeyError:
                                 continue
                             field_views.append({**row,'image':pixels})
                         field_views.sort(key=lambda r:r['captured'])
-            observed = self.model.observe(self.store.image(frame, subject), previous=comparison,
-                                          previous_image=picture, comparison_time=timing, chronological=True,
-                                          field_views=field_views, as_of=captured,
-                                          current_view=recent['anchor_context'], previous_view=earlier if picture else None)
+            observe = self.model.observe_segmented if segmented else self.model.observe
+            current_view = recent['anchor_context']
+            options = {}
+            if segmented:
+                current_view = {**current_view, 'frame': frame}
+                def still_current():
+                    return not self.closed and (view['source'] == 'photo' or
+                                                self.store.frame_is_live(subject, frame, view['capture_id']))
+                options['still_current'] = still_current
+            observed = observe(self.store.image(frame, subject), previous=comparison,
+                               previous_image=picture, comparison_time=timing, chronological=True,
+                               field_views=field_views, as_of=captured,
+                               current_view=current_view, previous_view=earlier if picture else None, **options)
+            if segmented and not still_current():
+                return None  # A finished segment group may belong to a lens that has since disconnected.
             selected = observed.get('keep_scene_views')
             if (field_views and isinstance(selected,list) and
                     all(type(i) is int and 1<=i<=len(field_views) for i in selected)
@@ -415,7 +539,9 @@ class VisionService:
                 # Even an optical cut can be a turn in the same room. Carry a
                 # recognizable pre-cut frame for the next independent comparison.
                 field['comparison_anchor'] = (reference or previous or earlier)['frame']
-            if compared and relation == 'same':
+            if compared and relation == 'same' and observed.get('account_samples'):
+                field.update(_timed_account(observed['account_samples'], self.config.field_text_chars))
+            elif compared and relation == 'same':
                 # Keep the true lower bound of the model's source material. Reuse
                 # never extends the account's time range into a newer window.
                 if reference:
@@ -447,6 +573,11 @@ class VisionService:
         model = getattr(getattr(self.model, 'response', None), 'model', self.model_name)
         result = self.store.publish(subject, frame, description, detections, reason, model,
                                     change_degree=degree, change_reason=change_reason, field=field, reviewed_views=reviewed_views)
+        if result is None and key[1] == 'photo':
+            # A manual attachment still needs its own description after another
+            # attachment or the camera becomes current. Never signal a live update.
+            self.store.publish(subject, frame, description, detections, reason, model,
+                               change_degree=degree, change_reason=change_reason, field=field, make_current=False)
         if result:
             if self.faces.references is not None:
                 self.faces.references.note_frame(subject, frame, description)
@@ -455,15 +586,24 @@ class VisionService:
             self._clear_dirty(key, self.store.frame(frame, subject)['captured'])
         return result
 
-    def _schedule_online(self, subject, frame, detections, key, reason):
+    def _schedule_online(self, subject, frame, detections, key, reason, *, capture_id=None, independent=False):
+        if capture_id is None:
+            capture_id = self.store.frame(frame, subject)['capture_id']
         with self.lock:
             if self.closed:
                 return
             self.store.protect(frame)
-            if self.online_pending:
-                self.store.set_observation_status(self.online_pending[1], 'sampled')
-                self.store.protect(self.online_pending[1], False)
-            self.online_pending = (subject, frame, detections, key, reason)
+            group = (*key, capture_id)
+            # Replace an ordinary refresh from this capture. A change in who or
+            # what is present gets its own turn, as does each submitted photo.
+            replaced = self.online_pending.pop(group, None) if independent else self.online_pending.get(group)
+            if replaced:
+                self.store.set_observation_status(replaced.frame, 'sampled')
+                self.store.protect(replaced.frame, False)
+                if replaced.reason == 'scene_change':
+                    reason = 'scene_change'
+            ticket = (*group, frame) if independent else group
+            self.online_pending[ticket] = _Observation(subject, frame, detections, key, reason)
             self.store.set_observation_status(frame, 'queued')
             if self.online_future is None or self.online_future.done():
                 self.online_future = self.model_executor.submit(self._online_one)
@@ -471,18 +611,28 @@ class VisionService:
     def _online_one(self):
         # Keep the pending image replaceable until the model worker actually starts.
         brief = self.brief_worker
-        shared = brief and getattr(brief.model, 'shares_field_endpoint', self.local_model)
-        if brief:
-            brief.before_deep_observation(shared)
         with self.lock:
-            subject, frame, detections, key, reason = self.online_pending
-            self.online_pending = None
+            ticket, first = next(iter(self.online_pending.items()))
+            subject, frame, _, key, _, retrying = first
+            wait_for_brief = brief and not retrying and not self.closed and (
+                key[1] == 'photo' or self.store.frame_is_live(subject, frame, ticket[2]))
+        if wait_for_brief:
+            brief.before_deep_observation(self._shared_vision())
+        with self.lock:
+            ticket, job = self.online_pending.popitem(last=False)
+            subject, frame, detections, key, reason, retrying = job
+            self.online_active = ticket[:3]
+        requeued = False
+        shared = self._shared_vision()
         try:
-            if self.closed:
+            if self.closed or (key[1] != 'photo' and not self.store.frame_is_live(subject, frame, ticket[2])):
                 return
-            if not self.local_model and not self.store.claim_call(subject):
+            if retrying and not shared:
+                return  # A deferred local request must not resume on a newly selected cloud route.
+            if not self.local_model and not retrying and not self.store.claim_call(subject):
                 raise RuntimeError('视觉模型达到每小时调用上限')
-            result = self._observe_and_publish(subject, frame, detections, key, reason)
+            result = self._observe_and_publish(subject, frame, detections, key, reason,
+                                               segmented=bool(shared))
             if result and result['frame'] != frame:
                 result = self.store.prior_observation(subject, frame)
             if result:
@@ -492,21 +642,38 @@ class VisionService:
                 callback = self.on_update if notify else self.on_quiet_observation
                 if callback:
                     callback(result)
+        except BackgroundSuperseded:
+            pass
+        except LocalQueueBusy as exc:
+            if shared:
+                # The first segment never reached MLX. Retain its protection
+                # and queue position until a slot opens or new input replaces it.
+                with self.lock:
+                    replaced = len(ticket) == 3 and any(t[:3] == ticket for t in self.online_pending)
+                    if not self.closed and not replaced:
+                        self.online_pending[ticket] = job._replace(retrying=True)
+                        self.online_pending.move_to_end(ticket, last=False)
+                        self.store.set_observation_status(frame, 'queued')
+                        requeued = True
+            else:
+                self.store.error(subject, exc)
         except Exception as exc:
             self.store.error(subject, exc)
         finally:
-            self.store.set_observation_status(frame, 'sampled')
-            self.store.protect(frame, False)
-            self.store.cleanup()
             with self.lock:
+                if not requeued:
+                    self.store.set_observation_status(frame, 'sampled')
+                    self.store.protect(frame, False)
+                self.online_active = None
                 if self.online_pending and not self.closed:
                     self.online_future = self.model_executor.submit(self._online_one)
                 else:
-                    if self.online_pending:
-                        self.store.set_observation_status(self.online_pending[1], 'sampled')
-                        self.store.protect(self.online_pending[1], False)
-                        self.online_pending = None
+                    for pending in self.online_pending.values():
+                        self.store.set_observation_status(pending.frame, 'sampled')
+                        self.store.protect(pending.frame, False)
+                    self.online_pending.clear()
                     self.online_future = None
+            self.store.cleanup()
 
     def recall_image(self, subject, frame, question):
         from .recall import focus_match
@@ -756,9 +923,10 @@ class VisionService:
     def close(self):
         with self.ingress_lock, self.lock:
             self.closed = True
-            if self.pending:
-                self.store.protect(self.pending[-1], False)
-            self.pending = None
+            self.submitted_views.clear()
+            for item in self.pending.values():
+                self.store.protect(item.frame, False)
+            self.pending.clear()
         if self.brief_worker:
             self.brief_worker.close()
         self.archive_experience.close()

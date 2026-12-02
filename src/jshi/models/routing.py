@@ -233,7 +233,9 @@ class ProviderModel:
         return (result.get('choices') or [{}])[0].get('message',{}).get('content','')
 
     def _local_slot(self, purpose):
-        if self.service['protocol'] == 'mlx' and (purpose or self.route) in MLX_FIELD_ROUTES:
+        # Vision subrequests identify their phase in the call log. All still
+        # contend for the same local endpoint as the original field writer.
+        if self.service['protocol'] == 'mlx' and (self.route == 'vision' or (purpose or self.route) in MLX_FIELD_ROUTES):
             return background_slot(self.service['endpoint'], timeout=self.timeout)
         return nullcontext()
 

@@ -411,7 +411,8 @@ class VisionStore:
             return bool(c.execute("""select 1 from frames f
                 join sample_current u on u.subject=f.subject join frames latest on latest.id=u.frame
                 where f.subject=? and f.id=? and f.capture_id=? and latest.capture_id=f.capture_id
-                and latest.source=f.source and (f.capture_id='' or latest.field_stream=f.field_stream)""",
+                and latest.source=f.source and (f.source!='photo' or latest.id=f.id)
+                and (f.capture_id='' or latest.field_stream=f.field_stream)""",
                 (subject, frame, capture_id)).fetchone())
 
     def live_spatial_scope(self, subject, frame, capture_id):
@@ -451,7 +452,7 @@ class VisionStore:
             c.row_factory = sqlite3.Row
             yield c
 
-    def prepare_image(self, data):
+    def prepare_image(self, data, *, with_preview=False):
         from PIL import Image, ImageOps
         if not data or len(data) > self.config.max_image_bytes:
             raise ValueError("image exceeds upload limit")
@@ -463,6 +464,11 @@ class VisionStore:
                 image.thumbnail((1600, 1600))
                 out = BytesIO()
                 image.save(out, "JPEG", quality=82)
+                if with_preview:
+                    preview = image.resize((64, 64))
+                    # Compare color and luminance together without a second decode.
+                    preview.putalpha(preview.convert('L'))
+                    return out.getvalue(), preview
         except OSError as exc:
             raise ValueError("invalid image data") from exc
         return out.getvalue()
@@ -859,7 +865,8 @@ class VisionStore:
                     return None
                 selected = c.execute("""select f.source,f.field_stream from sample_current u join frames f on f.id=u.frame
                     where u.subject=?""", (subject,)).fetchone()
-                if selected and (selected[0] != f['source'] or (f['capture_id'] and selected[1] != f['field_stream'])):
+                if selected and (selected[0] != f['source'] or
+                                 ((f['capture_id'] or f['source'] == 'photo') and selected[1] != f['field_stream'])):
                     return None
             description_frame = frame
             described_at = f[0] if described_at is None else described_at

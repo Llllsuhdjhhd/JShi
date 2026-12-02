@@ -222,6 +222,13 @@ class VisionModel:
             raise ValueError('视觉档案归纳不完整')
         return parse_json_object(choice['message']['content'])
 
+    def observe_segmented(self, image, *, previous="", scene="", previous_image=None, comparison_time="", chronological=False,
+                          field_views=(), as_of=None, current_view=None, previous_view=None, still_current=None):
+        from .segmented import observe_segmented
+        return observe_segmented(self, image, previous=previous, previous_image=previous_image,
+                                 comparison_time=comparison_time, field_views=field_views, as_of=as_of,
+                                 current_view=current_view, previous_view=previous_view, still_current=still_current)
+
     def observe(self, image, *, previous="", scene="", previous_image=None, comparison_time="", chronological=False,
                 field_views=(), as_of=None, current_view=None, previous_view=None):
         text = self.describe(image, previous=previous, structured=True, previous_image=previous_image,
@@ -231,9 +238,13 @@ class VisionModel:
             value = json.loads(text)
         except ValueError as exc:
             raise ValueError('环境观察须返回JSON对象') from exc
+        return self.validate_observation(value, has_history=bool(previous_image or (previous or '').strip()))
+
+    @staticmethod
+    def validate_observation(value, *, has_history):
         if not isinstance(value, dict) or not isinstance(value.get('description'), str) or not value['description'].strip():
             raise ValueError('环境观察缺少有效的当前描述')
-        if not (previous_image or (previous or '').strip()):
+        if not has_history:
             # A valid current description cannot establish a before/after change.
             value['scene_relation'] = 'uncertain'
             value.update(place_relation='unknown', arrival_kind='无', arrival_detail='')

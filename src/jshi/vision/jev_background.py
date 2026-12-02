@@ -1,10 +1,11 @@
 """Produce a short observation within the capture's budget before field consolidation."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import logging
 from threading import Condition
 from time import monotonic, time
 
+from .brief_model import BriefModel
 from .brief_sheet import SAME_VIEW, prepare_brief_inputs
 
 
@@ -22,26 +23,39 @@ class BriefWorker:
         self.on_contact = on_contact
         self.last_contact = None
 
-    def submit(self, subject, frame, captured):
+    def _deadline(self, captured):
         budget = min(self.config.brief_deadline_seconds, .75 * self.config.sample_seconds)
-        arrived = monotonic()
         age = time() - captured
-        if not 0 <= age < budget:
+        return monotonic() + budget - age if 0 <= age < budget else None
+
+    def preparing_sample(self, captured):
+        deadline = self._deadline(captured)
+        if deadline is not None and isinstance(self.model, BriefModel):
+            return self.model.capture_priority(until=deadline)
+        return nullcontext()
+
+    def submit(self, subject, frame, captured):
+        deadline = self._deadline(captured)
+        if deadline is None:
             return
         with self.condition:
             if self.closed:
                 return
-            self.last_arrival = arrived
+            self.last_arrival = monotonic()
             # Reserve priority at capture time, including image preparation and
             # the interval while this sample waits for the preceding quick look.
             with ExitStack() as priority:
-                if hasattr(self.model, 'capture_priority'):
+                if isinstance(self.model, BriefModel):
+                    # A stalled image read loses its reservation at expiry. The
+                    # HTTP reader separately holds priority for a sent request.
+                    priority.enter_context(self.model.capture_priority(until=deadline))
+                elif hasattr(self.model, 'capture_priority'):
                     priority.enter_context(self.model.capture_priority())
                 if self.future is None:
                     self.future = self.executor.submit(self._drain)
                 if self.pending is not None:
                     self.pending[1].close()
-                self.pending = ((subject, frame, arrived + budget - age), priority.pop_all())
+                self.pending = ((subject, frame, deadline), priority.pop_all())
             self.condition.notify_all()
 
     def before_deep_observation(self, shared_model):
@@ -119,4 +133,6 @@ class BriefWorker:
                 self.pending[1].close()
             self.pending = None
             self.condition.notify_all()
+        if isinstance(self.model, BriefModel):
+            self.model.close()
         self.executor.shutdown(wait=True, cancel_futures=True)

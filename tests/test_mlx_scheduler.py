@@ -15,6 +15,39 @@ from jshi.vision.jev_background import BriefWorker
 from jshi.vision.model import VisionModel
 
 
+def test_arrival_during_capture_ownership_check_has_priority(monkeypatch):
+    endpoint = 'http://127.0.0.1:24685/v1'
+    checking, finish_check, waiting_again, sent = (Event() for _ in range(4))
+    checks = 0
+    def current():
+        nonlocal checks
+        checks += 1
+        if checks == 2:  # The second ownership check is immediately before HTTP admission.
+            checking.set()
+            assert finish_check.wait(3)
+        return True
+    state = mlx_scheduler._endpoint(endpoint)
+    wait = state.condition.wait
+    def wait_for_fast(timeout):
+        waiting_again.set()
+        return wait(timeout)
+    monkeypatch.setattr(state.condition, 'wait', wait_for_fast)
+    def background():
+        with mlx_scheduler.background_scope(current), mlx_scheduler.background_slot(endpoint):
+            sent.set()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(background)
+        try:
+            assert checking.wait(2)
+            with mlx_scheduler.quick_look(endpoint):
+                finish_check.set()
+                assert waiting_again.wait(2) and not sent.is_set()
+            future.result(2)
+            assert sent.is_set()
+        finally:
+            finish_check.set()
+
+
 def test_fast_capture_precedes_queued_writes_on_its_endpoint(monkeypatch):
     url = 'http://127.0.0.1:24681/v1'
     cfg = VisionConfig(endpoint=url.replace('127.0.0.1', 'localhost'))
@@ -44,16 +77,16 @@ def test_fast_capture_precedes_queued_writes_on_its_endpoint(monkeypatch):
 
     # Start each writer only once its predecessor holds a place in the queue.
     condition = mlx_scheduler._endpoint(url)
-    wait_for = condition.condition.wait_for
+    wait = condition.condition.wait
 
-    def inspect_queue(predicate, timeout=None):
+    def inspect_queue(timeout=None):
         if len(condition.background) == 2:
             two_waiters.set()
         if len(condition.background) == 3:
             three_waiters.set()
-        return wait_for(predicate, timeout)
+        return wait(timeout)
 
-    monkeypatch.setattr(condition.condition, 'wait_for', inspect_queue)
+    monkeypatch.setattr(condition.condition, 'wait', inspect_queue)
     monkeypatch.setattr('jshi.vision.model.urlopen', slow_http)
     monkeypatch.setattr(fast, '_describe', fast_http)
     monkeypatch.setattr(ProviderModel, '_open', writer_http)
@@ -103,17 +136,17 @@ def test_replacing_or_cancelling_pending_capture_releases_priority(monkeypatch):
         assert started.wait(2)
         worker.submit('stone', 'two', time())
         worker.submit('stone', 'three', time())
-        assert state.quick_looks == 2
+        assert len(state.preparing) == 2
         with ThreadPoolExecutor(max_workers=1) as pool:
             closing = pool.submit(worker.close)
             try:
                 with worker.condition:
                     assert worker.condition.wait_for(lambda: worker.closed, timeout=2)
-                    assert state.quick_looks == 1
+                    assert len(state.preparing) == 1
             finally:
                 finish.set()
             closing.result(2)
-        assert state.quick_looks == 0
+        assert not state.preparing and state.quick_looks == 0
         assert finished_frames == ['one']
     finally:
         finish.set()
@@ -155,6 +188,74 @@ def test_busy_local_queue_expires_without_sending_and_releases_ticket(monkeypatc
     assert not state.background
     with mlx_scheduler.background_slot(url):
         assert len(state.background) == 1
+
+
+@pytest.mark.parametrize('phase', ['visual_current', 'visual_evidence', 'visual_relation'])
+def test_routed_field_segments_keep_foreground_priority_and_small_output(monkeypatch, phase):
+    url = 'http://127.0.0.1:24687/v1'
+    provider = ProviderModel({'protocol':'mlx', 'label':'local', 'endpoint':url},
+                             'qwen', effort='low', timeout=.03, route='vision')
+    schema = {'type':'json_schema', 'json_schema':{'name':phase, 'strict':True,
+              'schema':{'type':'object', 'properties':{}, 'required':[], 'additionalProperties':False}}}
+    sent = []
+
+    def send(request):
+        sent.append(json.loads(request.data))
+        return io.BytesIO(b'{"choices":[{"message":{"content":"{}"},"finish_reason":"stop"}]}')
+
+    monkeypatch.setattr(provider, '_open', send)
+    with mlx_scheduler.quick_look(url), pytest.raises(mlx_scheduler.LocalQueueBusy):
+        provider.chat([], 100, response_format=schema, purpose=phase)
+    assert not sent
+    provider.chat([], 100, response_format=schema, purpose=phase)
+    assert len(sent) == 1
+    assert sent[0]['max_tokens'] == 100 and not sent[0]['enable_thinking']
+    assert 'thinking_budget' not in sent[0]
+
+
+def test_face_preparation_yields_only_until_the_original_capture_deadline(tmp_path, monkeypatch):
+    from jshi.vision import VisionService, VisionStore
+    from tests.test_vision import image
+
+    url = 'http://localhost:24686/v1'
+    cfg = VisionConfig(endpoint=url, face_enabled=True, brief_deadline_seconds=.25)
+    store = VisionStore(tmp_path/'vision', cfg)
+    store.set_capture('stone', 'session')
+    service = VisionService(store, cfg)
+    preparing, release = Event(), Event()
+
+    def slow_face(*args, **kwargs):
+        preparing.set()
+        assert release.wait(3)
+        return []
+
+    def unexpected_http(*args, **kwargs):
+        pytest.fail('expired capture reached the model')
+
+    monkeypatch.setattr(service.modules, 'analyze', slow_face)
+    monkeypatch.setattr(service.brief_worker.model, '_describe', unexpected_http)
+    # This test exercises admission, without doing a periodic background inference.
+    monkeypatch.setattr(service, '_schedule_online', lambda *args, **kwargs: None)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                frame = pool.submit(service.submit, 'stone', image(), time(), 'camera',
+                                    clock={'capture_id':'session'})
+                assert preparing.wait(2)
+                with pytest.raises(mlx_scheduler.LocalQueueBusy):
+                    with mlx_scheduler.background_slot(url, timeout=.01):
+                        pytest.fail('background admitted before the frame was ready')
+                # The face worker is still running. Its expired reservation must
+                # not delay the next background segment indefinitely.
+                with mlx_scheduler.background_slot(url, timeout=1):
+                    assert not frame.done()
+                release.set()
+                assert frame.result(timeout=2)
+                assert service.brief_worker.future is None
+            finally:
+                release.set()
+    finally:
+        service.close()
 
 
 def test_continuous_quick_looks_cannot_hold_field_worker_indefinitely():

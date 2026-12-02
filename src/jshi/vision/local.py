@@ -6,6 +6,16 @@ class ChangeDetector:
     def __init__(self):
         self.previous = None
 
+    @staticmethod
+    def view_changes(previous, current):
+        """Measure broad, local and ordinary luminance changes in one difference."""
+        from PIL import ImageChops, ImageStat
+        r, g, b, luminance = ImageChops.difference(previous, current).split()
+        histogram = ImageChops.lighter(ImageChops.lighter(r, g), b).histogram()
+        pixels = current.width * current.height
+        return (sum(histogram[64:]) >= .55 * pixels, sum(histogram[32:]) >= .01 * pixels,
+                ImageStat.Stat(luminance).mean[0] > .10 * 255)
+
     def detect(self, data):
         from PIL import Image, ImageChops, ImageStat
         with Image.open(BytesIO(data)) as im:

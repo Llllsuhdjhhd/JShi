@@ -1380,3 +1380,344 @@ def test_wire_budget_and_followup_recall(store,process):
     assert [p['role'] for p in process._recall_media(current).input_parts]==['memory_overview','memory_crop']
     process._main_images.reset('stone','camera')
     assert not process._recall_media(current).input_parts
+
+
+def test_pending_field_refreshes_preserve_other_subjects_and_independent_events(store, monkeypatch):
+    from threading import Event
+    from jshi.vision.config import MLX_ENDPOINT, MLX_MODEL
+
+    cfg = replace(store.config, endpoint=MLX_ENDPOINT, model=MLX_MODEL)
+    service = VisionService(store, cfg, model=object(), detector=Detector())
+    entered, release, done = Event(), Event(), Event()
+    visited = []
+    def observe(subject, frame, detections, key, reason, **options):
+        visited.append((subject, frame, reason))
+        if len(visited) == 1:
+            entered.set()
+            assert release.wait(4)
+        if len(visited) == 4:
+            done.set()
+    monkeypatch.setattr(service, '_observe_and_publish', observe)
+
+    def schedule(subject, reason, *, independent=False):
+        frame = store.add_frame(subject, image(), time(), 'camera')
+        service._schedule_online(subject, frame, [], (subject, 'camera'), reason, independent=independent)
+        return frame
+    try:
+        first = schedule('stone', 'initial')
+        assert entered.wait(2)
+        schedule('another', 'periodic_refresh')
+        change = schedule('stone', 'scene_change', independent=True)
+        schedule('stone', 'scene_change')
+        another = schedule('another', 'periodic_refresh')
+        newest = schedule('stone', 'periodic_refresh')
+        release.set()
+        assert done.wait(3)
+        assert visited == [('stone', first, 'initial'), ('another', another, 'periodic_refresh'),
+                           ('stone', change, 'scene_change'), ('stone', newest, 'scene_change')]
+    finally:
+        release.set()
+        service.close()
+    with store.db() as db:
+        assert not db.execute('select 1 from inflight').fetchone()
+
+
+@pytest.mark.parametrize('shared', [True, False])
+def test_only_shared_background_field_uses_segments(store, monkeypatch, shared):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from jshi.vision.config import MLX_ENDPOINT, MLX_MODEL
+
+    cfg = replace(store.config, endpoint=MLX_ENDPOINT, model=MLX_MODEL)
+    model = VisionModel(cfg, transport=Mock())
+    reply = {'description':'红灯在门左边。', 'scene_relation':'uncertain',
+             'change_degree':'unknown', 'change_reason':'当前为首次观察。'}
+    regular = Mock(return_value=reply)
+    segmented = Mock(return_value=reply)
+    monkeypatch.setattr(model, 'observe', regular)
+    monkeypatch.setattr(model, 'observe_segmented', segmented, raising=False)
+    service = VisionService(store, cfg, model=model, detector=Detector())
+    service.brief_worker = SimpleNamespace(model=SimpleNamespace(shares_field_endpoint=shared),
+                                           before_deep_observation=lambda shared: None, close=lambda: None)
+    try:
+        frame = store.add_frame('stone', image(), time(), 'camera')
+        service._schedule_online('stone', frame, [], ('stone', 'camera'), 'initial')
+        service.model_executor.submit(lambda: None).result(timeout=3)
+        assert store.latest_completed('stone')['frame'] == frame
+        assert segmented.call_count == int(shared)
+        assert regular.call_count == int(not shared)
+        service._observe_and_publish('stone', frame, [], ('stone', 'camera'), 'initial')
+        assert regular.call_count == 1 + int(not shared)
+    finally:
+        service.close()
+
+
+def test_segment_that_finishes_after_capture_switch_cannot_wake_new_field(store, monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from jshi.vision.config import MLX_ENDPOINT, MLX_MODEL
+
+    cfg = replace(store.config, endpoint=MLX_ENDPOINT, model=MLX_MODEL)
+    model = VisionModel(cfg, transport=Mock())
+    entered, finish = Event(), Event()
+    def held_group(*args, **kwargs):
+        entered.set()
+        assert finish.wait(4)
+        return {'description':'旧取景中的人正在挥手', 'scene_relation':'uncertain', 'change_degree':'unknown',
+                'change_reason':'首次观察', 'contact':'朝镜头挥手', 'contact_cue':'朝镜头挥手'}
+    monkeypatch.setattr(model, 'observe_segmented', held_group)
+    service = VisionService(store, cfg, model=model)
+    service.brief_worker = SimpleNamespace(model=SimpleNamespace(shares_field_endpoint=True),
+                                           before_deep_observation=lambda shared: None, close=lambda: None)
+    delivered = []
+    service.on_update = delivered.append
+    try:
+        store.set_capture('stone', 'previous')
+        frame = store.add_frame('stone', image(), time(), 'camera', capture_id='previous')
+        service._schedule_online('stone', frame, [], ('stone', 'camera'), 'scene_change', capture_id='previous')
+        assert entered.wait(2)
+        store.set_capture('stone', 'now')
+        fresh = store.add_frame('stone', image('green'), time(), 'camera', capture_id='now')
+        latest = store.publish('stone', fresh, '新取景中的柜门', model='test')
+        finish.set()
+        service.model_executor.submit(lambda: None).result(timeout=3)
+        assert store.latest_completed('stone')['id'] == latest['id']
+        assert service.contacts.scope is None
+        assert not delivered
+    finally:
+        finish.set()
+        service.close()
+
+
+@pytest.mark.parametrize('budget,keep_previous', [(160, True), (35, False)])
+def test_segmented_account_dates_only_the_displayed_samples(store, monkeypatch, budget, keep_previous):
+    from jshi.vision.config import MLX_ENDPOINT, MLX_MODEL
+
+    cfg = replace(store.config, endpoint=MLX_ENDPOINT, model=MLX_MODEL, field_text_chars=budget)
+    store.set_capture('stone', 'camera-run')
+    start = time() - 9
+    def sample(offset, color):
+        return store.add_frame('stone', image(color), start + offset, 'front', capture_id='camera-run')
+    oldest = sample(0, 'blue')
+    store.publish('stone', oldest, '更早的货架', model='test')
+    earlier = sample(4, 'red')
+    store.publish('stone', earlier, '门旁有桌子', model='test')
+    now = sample(8, 'green')
+    model = VisionModel(cfg, transport=lambda p: pytest.fail('unexpected model request'))
+    load_image = store.image
+    def load_required(frame, subject):
+        assert frame != oldest, 'already observed retained views do not need another JPEG read'
+        return load_image(frame, subject)
+    monkeypatch.setattr(store, 'image', load_required)
+    def observed(data, *, current_view, previous_view, **kwargs):
+        assert current_view['frame'] == now and previous_view['frame'] == earlier
+        assert kwargs['field_views'][0]['frame'] == oldest and 'image' not in kwargs['field_views'][0]
+        return {'description':'当前窗边有灯', 'scene_relation':'same', 'change_degree':'low',
+                'change_reason':'门框接得上', 'keep_scene_views':[],
+                'account_samples':[{'frame':earlier, 'captured':start+4, 'text':'门旁有桌子'},
+                                   {'frame':now, 'captured':start+8, 'text':'当前窗边有灯'}]}
+    monkeypatch.setattr(model, 'observe_segmented', observed)
+    service = VisionService(store, cfg, model=model)
+    try:
+        snapshot = service._observe_and_publish('stone', now, [], ('stone','front'), 'scene_change', segmented=True)
+        field = snapshot['field']
+        assert field['scene_account'].endswith('当前窗边有灯') and len(field['scene_account']) <= budget
+        assert ('门旁有桌子' in field['scene_account']) == keep_previous
+        assert field['scene_since'] == start + (4 if keep_previous else 8)
+        assert [row['frame'] for row in field['scene_account_sources']] == ([earlier, now] if keep_previous else [now])
+    finally:
+        service.close()
+
+
+def test_shared_primary_with_cloud_fallback_preserves_event_across_busy_windows(store, monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from jshi.models.mlx_scheduler import LocalQueueBusy
+    from jshi.vision.brief_model import BriefModel
+    from jshi.vision.config import MLX_ENDPOINT, MLX_MODEL
+    from tests.test_segmented_vision import CURRENT
+
+    cfg = replace(store.config, endpoint=MLX_ENDPOINT, model=MLX_MODEL)
+    local = SimpleNamespace(service={'protocol':'mlx', 'endpoint':MLX_ENDPOINT}, name=MLX_MODEL)
+    attempts, sent, busy, release, done = [], [], Event(), Event(), Event()
+    def chat(messages, limit, *, response_format, purpose):
+        attempts.append(purpose)
+        if len(attempts) <= 4:
+            if len(attempts) == 2:
+                busy.set()
+                assert release.wait(4)
+            raise LocalQueueBusy(2000)
+        sent.append(purpose)
+        return SimpleNamespace(text=json.dumps(CURRENT), model=MLX_MODEL, metadata={})
+    local.chat = chat
+    cloud = SimpleNamespace(service={'protocol':'chat'}, chat=Mock(side_effect=AssertionError('cloud fallback')))
+    model = VisionModel(cfg, transport=Mock(side_effect=AssertionError('unsegmented request')))
+    model.route = SimpleNamespace(chain=[local, cloud], name=MLX_MODEL)
+    service = VisionService(store, cfg, model=model)
+    waits = Mock()
+    service.brief_worker = SimpleNamespace(model=BriefModel(cfg, model), before_deep_observation=waits, close=lambda:None)
+    claims = Mock(wraps=store.claim_call)
+    monkeypatch.setattr(store, 'claim_call', claims)
+    service.on_update = lambda result: done.set()
+    try:
+        assert not service.local_model and service._shared_vision()
+        frame = store.add_frame('stone', image(), time(), 'camera')
+        service._schedule_online('stone', frame, [], ('stone','camera'), 'scene_change', independent=True)
+        assert busy.wait(2)
+        release.set()
+        assert done.wait(3)
+        assert store.latest_completed('stone')['frame'] == frame
+        assert attempts == ['visual_current']*5 and sent == ['visual_current']
+        assert claims.call_count == 1 and waits.call_count == 1
+        cloud.chat.assert_not_called()
+    finally:
+        release.set()
+        service.close()
+
+
+def test_switch_during_mlx_admission_skips_old_segments_and_queued_events(store):
+    from threading import Event
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from jshi.models.mlx_scheduler import background_slot, quick_look
+    from jshi.vision.config import MLX_ENDPOINT, MLX_MODEL
+    from tests.test_segmented_vision import CURRENT, reply
+
+    cfg = replace(store.config, endpoint=MLX_ENDPOINT, model=MLX_MODEL)
+    admission, done = Event(), Event()
+    sent = []
+    def transport(payload):
+        admission.set()
+        with background_slot(MLX_ENDPOINT):
+            sent.append(payload['response_format']['json_schema']['name'])
+            return reply(CURRENT)
+    model = VisionModel(cfg, transport=transport)
+    service = VisionService(store, cfg, model=model)
+    waits = Mock()
+    service.brief_worker = SimpleNamespace(model=SimpleNamespace(shares_field_endpoint=True),
+                                           before_deep_observation=waits, close=lambda:None)
+    service.on_update = lambda result: done.set()
+    def event(capture, color):
+        frame = store.add_frame('stone', image(color), time(), 'camera', capture_id=capture)
+        service._schedule_online('stone', frame, [], ('stone','camera'), 'scene_change',
+                                 capture_id=capture, independent=True)
+        return frame
+    try:
+        with quick_look(MLX_ENDPOINT):
+            store.set_capture('stone', 'old')
+            event('old', 'red')
+            assert admission.wait(2)
+            event('old', 'blue')
+            store.set_capture('stone', 'new')
+            fresh = event('new', 'green')
+        assert done.wait(3)
+        assert sent == ['visual_current'] and waits.call_count == 2
+        assert store.latest_completed('stone')['frame'] == fresh
+    finally:
+        service.close()
+    assert not store.observation_states() and not store.errors('stone')
+
+
+def test_switch_after_current_segment_does_not_send_historical_comparison(store):
+    from types import SimpleNamespace
+    from tests.test_segmented_vision import CURRENT, reply
+    from jshi.vision.config import MLX_ENDPOINT, MLX_MODEL
+
+    calls = []
+    def transport(payload):
+        calls.append(payload['response_format']['json_schema']['name'])
+        store.set_capture('stone', 'another')
+        return reply(CURRENT)
+    cfg = replace(store.config, endpoint=MLX_ENDPOINT, model=MLX_MODEL)
+    service = VisionService(store, cfg, model=VisionModel(cfg, transport=transport))
+    service.brief_worker = SimpleNamespace(model=SimpleNamespace(shares_field_endpoint=True),
+                                           before_deep_observation=lambda shared:None, close=lambda:None)
+    try:
+        store.set_capture('stone', 'camera')
+        earlier = store.add_frame('stone', image(), time()-2, 'front', capture_id='camera')
+        store.publish('stone', earlier, '桌上的灯', model='test')
+        frame = store.add_frame('stone', image('blue'), time(), 'front', capture_id='camera')
+        service._schedule_online('stone', frame, [], ('stone','front'), 'scene_change', capture_id='camera')
+        service.model_executor.submit(lambda:None).result(timeout=2)
+        assert calls == ['visual_current']
+        assert not store.latest_completed('stone') and not store.errors('stone')
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize('independent', [False, True], ids=['replace-refresh', 'preserve-independent-event'])
+def test_busy_field_requeue_keeps_order_and_accepts_replacements(store, monkeypatch, independent):
+    from threading import Event
+    from types import SimpleNamespace
+    from jshi.models.mlx_scheduler import LocalQueueBusy
+    from jshi.vision.config import MLX_ENDPOINT, MLX_MODEL
+
+    cfg = replace(store.config, endpoint=MLX_ENDPOINT, model=MLX_MODEL)
+    service = VisionService(store, cfg, model=Model())
+    service.brief_worker = SimpleNamespace(model=SimpleNamespace(shares_field_endpoint=True),
+                                           before_deep_observation=lambda shared:None, close=lambda:None)
+    entered, finish, done = Event(), Event(), Event()
+    attempts, sent = [], []
+    def observe(subject, frame, *args, **kwargs):
+        attempts.append(frame)
+        if len(attempts) == 1:
+            entered.set()
+            assert finish.wait(4)
+            raise LocalQueueBusy(2000)
+        sent.append(frame)
+        if frame == newest:
+            done.set()
+    monkeypatch.setattr(service, '_observe_and_publish', observe)
+    def enqueue(independent):
+        frame = store.add_frame('stone', image(), time(), 'camera')
+        service._schedule_online('stone', frame, [], ('stone','camera'), 'scene_change', independent=independent)
+        return frame
+    try:
+        first = enqueue(independent)
+        assert entered.wait(2)
+        important = enqueue(True)
+        enqueue(False)
+        newest = enqueue(False)
+        finish.set()
+        assert done.wait(3)
+        assert sent == ([first] if independent else []) + [important, newest]
+    finally:
+        finish.set()
+        service.close()
+    with store.db() as db:
+        assert not db.execute('select 1 from inflight').fetchone()
+
+
+def test_manual_attachments_survive_live_source_switch_without_waking_camera(store):
+    from threading import Event
+    from tests.test_segmented_vision import CURRENT, reply
+    from jshi.vision.config import MLX_ENDPOINT, MLX_MODEL
+
+    cfg = replace(store.config, endpoint=MLX_ENDPOINT, model=MLX_MODEL)
+    model = VisionModel(cfg, transport=lambda payload: reply(CURRENT))
+    service = VisionService(store, cfg, model=model)
+    release, done, updates = Event(), Event(), []
+    service.on_update = lambda result: (updates.append(result['frame']), done.set())
+    service.executor.submit(release.wait, 4)
+    try:
+        store.set_capture('stone', 'run')
+        base = time() - 3
+        photos = []
+        for i in (0, 1):
+            assert service.submit('stone', image(), base+i, 'photo', clock={'capture_id':'run'})
+            photos.append(store.latest_sample('stone')['frame'])
+        assert service.submit('stone', image('blue'), base+2, 'camera', clock={'capture_id':'run'})
+        current = store.latest_sample('stone')['frame']
+        from types import SimpleNamespace
+        service.brief_worker = SimpleNamespace(model=SimpleNamespace(shares_field_endpoint=True),
+                                               before_deep_observation=lambda shared:None, close=lambda:None)
+        release.set()
+        assert done.wait(3)
+        assert updates == [current]
+        assert all(store.prior_observation('stone', frame, independent=True)['description'] == CURRENT['description']
+                   for frame in photos)
+    finally:
+        release.set()
+        service.close()

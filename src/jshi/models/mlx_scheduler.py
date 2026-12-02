@@ -1,6 +1,7 @@
 """Admission to one local MLX server, shared by vision and scene writers."""
 from collections import deque
 from contextlib import contextmanager
+from contextvars import ContextVar
 from threading import Condition, Lock
 from time import monotonic
 from urllib.parse import urlsplit
@@ -17,10 +18,30 @@ class LocalQueueBusy(RuntimeError):
         super().__init__(f'本机模型繁忙，后台请求等待 {elapsed_ms / 1000:.2f} 秒后已退出排队')
 
 
+class BackgroundSuperseded(Exception):
+    """The queued visual sample no longer belongs to the active capture."""
+    phase = 'local_queue'
+
+
+_still_current = ContextVar('mlx_background_still_current', default=None)
+
+
+@contextmanager
+def background_scope(still_current):
+    token = _still_current.set(still_current)
+    try:
+        if still_current is not None and not still_current():
+            raise BackgroundSuperseded()
+        yield
+    finally:
+        _still_current.reset(token)
+
+
 class _Endpoint:
     def __init__(self):
         self.condition = Condition()
         self.quick_looks = 0
+        self.preparing = {}
         self.background = deque()
 
 
@@ -28,11 +49,14 @@ _endpoints = WeakValueDictionary()
 _lock = Lock()
 
 
-def _endpoint(url):
+def endpoint_key(url):
     address = urlsplit(url)
-    # BriefModel connects to IPv4 explicitly when configured with localhost.
-    host = '127.0.0.1' if address.hostname == 'localhost' else address.hostname
-    key = address.scheme, host, address.port or (443 if address.scheme == 'https' else 80)
+    host = '127.0.0.1' if address.hostname in {'localhost', '::1'} else address.hostname
+    return address.scheme, host, address.port or (443 if address.scheme == 'https' else 80)
+
+
+def _endpoint(url):
+    key = endpoint_key(url)
     with _lock:
         state = _endpoints.get(key)
         if state is None:
@@ -41,16 +65,24 @@ def _endpoint(url):
 
 
 @contextmanager
-def quick_look(endpoint):
+def quick_look(endpoint, *, until=None):
     """A new capture can start immediately, including while a prior write is in flight."""
     state = _endpoint(endpoint)
+    ticket = object()
     with state.condition:
-        state.quick_looks += 1
+        if until is None:
+            state.quick_looks += 1
+        else:
+            state.preparing[ticket] = until
+            state.condition.notify_all()
     try:
         yield
     finally:
         with state.condition:
-            state.quick_looks -= 1
+            if until is None:
+                state.quick_looks -= 1
+            else:
+                del state.preparing[ticket]
             state.condition.notify_all()
 
 
@@ -60,15 +92,31 @@ def background_slot(endpoint, *, timeout=BACKGROUND_QUEUE_LIMIT_S):
     state = _endpoint(endpoint)
     ticket = object()
     started = monotonic()
+    deadline = started + min(timeout, BACKGROUND_QUEUE_LIMIT_S)
     with state.condition:
         state.background.append(ticket)
     try:
-        with state.condition:
-            admitted = state.condition.wait_for(
-                lambda: state.background[0] is ticket and not state.quick_looks,
-                timeout=min(timeout, BACKGROUND_QUEUE_LIMIT_S))
-            if not admitted:
-                raise LocalQueueBusy(round((monotonic() - started) * 1000, 3))
+        check = _still_current.get()
+        while True:
+            with state.condition:
+                now = monotonic()
+                preparing_until = max(state.preparing.values(), default=0)
+                if state.background[0] is not ticket or state.quick_looks or preparing_until > now:
+                    if now >= deadline:
+                        raise LocalQueueBusy(round((now - started) * 1000, 3))
+                    # Wake on a face preparation's original deadline even if its worker is still busy.
+                    wake = min(preparing_until, deadline) if preparing_until > now else deadline
+                    state.condition.wait(wake - now)
+                    continue
+            if check is None:
+                break
+            # Checking the camera may need a database read. Let new quick looks
+            # register during the read, then honor them before issuing the POST.
+            if not check():
+                raise BackgroundSuperseded()
+            with state.condition:
+                if not state.quick_looks and max(state.preparing.values(), default=0) <= monotonic():
+                    break
         yield round((monotonic() - started) * 1000, 3)
     finally:
         with state.condition:

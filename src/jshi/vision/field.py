@@ -384,6 +384,9 @@ def recent_field(store, subject, *, anchor_frame=None, label=None, include_ancho
             motion_basis = record.get('observer_basis', '') if has_reference else '当前场内缺少前后比较依据。'
             result['frames'].append({'frame': frame, 'captured': captured, 'source':row['source'], 'description': desc,
                                      'retention_rank':pictures[frame], 'change_degree': row['change_degree'], 'change_reason': reason,
+                                     **({'observed_description': row['description'], 'comparison_reason': row['change_reason'],
+                                         'spatial_observation': record.get('spatial_observation', '')}
+                                        if not include_anchor else {}),
                                      **({'scene_relation':record['scene_relation'], 'within_scene_change':record['change_degree']}
                                         if 'scene_relation' in record and 'change_degree' in record else {}),
                                      **({'unresolved_scene':True} if unresolved else {}),
