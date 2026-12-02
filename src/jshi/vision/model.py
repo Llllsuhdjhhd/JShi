@@ -8,7 +8,6 @@ from urllib.request import Request, urlopen
 from jshi.models.mlx_scheduler import background_slot
 
 
-CONTACT_CUES = ('朝镜头挥手', '朝镜头微笑', '看向镜头', '近距离相遇')
 OBSERVER_MOTIONS = ('基本稳定', '转动', '平移', '复合运动', '无法判断')
 SCENE_RELATIONS = ('same', 'new', 'uncertain')
 PLACE_RELATIONS = ('same', 'changed', 'unknown')
@@ -27,7 +26,7 @@ FIELD_INSTRUCTION = (
     '经过：用scene_account把有依据的几次所见按时间连起来。视角改变时，用可辨认的参照说明新看到哪一侧、与先前布局怎样相接，同时交代人的活动。'
     '逐个采样时刻写看得见的位置、姿态或动作，写到当前帧为止。两次采样之间的动作过程和速度需要另外的证据。'
     '只有scene_relation为same且能连起经过时才写，否则留空。\n'
-    '交往：contact用自己的话写画面里能确认的互动，交代谁对谁做了什么；对象不清就只写看得清的动作。没有依据就留空。\n'
+    '交往：contact写眼前人物与谁有什么互动，包含与匠石的关系。给出能看清的依据，对象不清就写可辨认的部分。没有依据就留空。\n'
     '待核对：只有当前证据存在影响理解的疑点，且后续画面能核实，next_check才写一个具体问题，否则留空。'
 )
 SCENE_COMPARISON = (
@@ -63,13 +62,12 @@ def observation_format(view_count=0):
             'arrival_detail': {'type':'string'},
             'place_relation': {'type': 'string', 'enum': list(PLACE_RELATIONS)},
             'contact': {'type':'string'},
-            'contact_cue': {'type':'string', 'enum':['', *CONTACT_CUES]},
             'next_check': {'type':'string'},
             'scene_account': {'type':'string'},
             'observer_motion': {'type':'string', 'enum':list(OBSERVER_MOTIONS)},
             'observer_basis': {'type':'string'},
         },
-        'required': ['description', 'spatial_observation', 'scene_relation', 'change_degree', 'change_reason', 'arrival_kind', 'arrival_detail', 'place_relation', 'contact', 'contact_cue', 'next_check', 'scene_account', 'observer_motion', 'observer_basis'],
+        'required': ['description', 'spatial_observation', 'scene_relation', 'change_degree', 'change_reason', 'arrival_kind', 'arrival_detail', 'place_relation', 'contact', 'next_check', 'scene_account', 'observer_motion', 'observer_basis'],
     }}}
     if view_count:
         schema = response['json_schema']['schema']
@@ -357,9 +355,7 @@ class VisionModel:
                 content[0]['text'] += '\n' + SCENE_VIEW_SELECTION
                 content[1:1] = _scene_view_pages(field_views, as_of)
                 payload['response_format'] = observation_format(len(field_views))
-            payload['messages'][0]['content'][0]['text'] += (
-                '\n输出：一个JSON对象。contact_cue供唤起使用，仅在contact有明确的对镜头依据时填'
-                + '、'.join(CONTACT_CUES) + '中相符的一项。近距离相遇须能对照先前观察，其余情况填空字符串。')
+            payload['messages'][0]['content'][0]['text'] += '\n输出一个JSON对象。'
         if self.config.local_mlx:
             payload['enable_thinking'] = False
         elif self.config.model.startswith('deepseek'):

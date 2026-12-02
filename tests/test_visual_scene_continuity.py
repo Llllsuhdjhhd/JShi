@@ -15,7 +15,7 @@ def observe_space(process, store, session, capture, seen):
         at=seen['captured'], text=spatial_observation(seen))['status'] == 'applied'
 
 
-@pytest.mark.parametrize('route', ['background', 'self_reply'])
+@pytest.mark.parametrize('route', ['background', 'self_reply', 'wait'])
 def test_answer_about_place_survives_a_turn_without_main_cognition(process, route):
     """An addressed location report is a durable event even when no photo or main reply exists."""
     import asyncio
@@ -32,19 +32,84 @@ def test_answer_about_place_survives_a_turn_without_main_cognition(process, rout
     at = time()*1000
     line = SceneUtterance('这在我家呀。', speaker, 0, 1200, input_id='report', recorded_start_at_ms=at-1200,
                           recorded_end_at_ms=at)
+    if route == 'wait':
+        from dataclasses import replace
+        from jshi.voice.dialogue import dialogue_state
+        line = replace(line, text='这是我家呀。')
+        dialogue_state(process).state['replies'].append({
+            'subject':'stone','session':'visit','texts':['想知道，你说说这是哪儿？','我这边只认得红吊灯和白书架，地名没登记。'],
+            'at':at-6000,'displayed_at':at-5997,'played':[],'state':'stopped'})
     decision = InterruptDecision('ignore', '')
     record = {'judged':True, 'interaction':'direct', 'process_refs':['I1'], 'route':route, 'control':'keep'}
+    if route == 'wait':
+        record.update(process_refs=[],pending_refs=['I1'])
     for _ in range(2):
         asyncio.run(VoiceJudgmentMixin._settle_judgment(session, (line,), decision, record,
-            (BatchItem(1,'yes'),), origin='speech'))
+            (BatchItem(1,'' if route == 'wait' else 'yes'),), origin='speech'))
     reopened = SituationStore(process.repository.path)
     key = new_place_id('stone', '程禾的家', line.input_id)
     rows = reopened.history('stone', place_id=key)
     assert len(rows)==1 and rows[0]['evidence']==[line.input_id]
     assert line.text in rows[0]['changes']['所处空间']
+    assert reopened.pending_place_confirmation('stone') == (key, rows[0]['revision'])
+    report = reopened.witnessed_place('stone', key)
+    assert line.text in report['content'] and '程禾的家' in report['content']
+    assert report['source_refs'][0]['evidence'] == [line.input_id]
 
 
-def test_spoken_name_of_place_uses_raw_camera_sample_when_description_is_old(store, process):
+@pytest.mark.parametrize('meaning', ['current','depicted','wrong_ref','unrelated_field'])
+def test_unsolicited_introduction_uses_the_accepted_referent_of_this_utterance(process, meaning):
+    import asyncio
+    from jshi.app.voice_judge import VoiceJudgmentMixin
+    from jshi.core.envelope import SceneUtterance, SpeakerEvidence
+    from jshi.core.envelope_sources import speech_envelope
+    from jshi.voice.jev import BatchItem, InterruptDecision
+    from jshi.voice.situation import instructions, output_properties, read_entry
+    from jshi.vision.scene import new_place_id
+
+    at = time()*1000
+    speaker = SpeakerEvidence('t','p','程禾','recognized','voiceprint_match')
+    introduction = '我带你看看我们现在待的地方。' if meaning != 'depicted' else '给你看一张照片。'
+    lines = tuple(SceneUtterance(text,speaker,0,1000,input_id=ref,recorded_start_at_ms=at-delta-1000,
+        recorded_end_at_ms=at-delta) for ref,delta,text in [('topic',1600,introduction),('name',0,'这是我家呀。')])
+    env = speech_envelope('visit',lines,lines,speaker,'',())
+    reading = read_entry(process,'stone',env,lines,None)
+    material = reading.material()
+    assert material['待辨所指的原话'] == ['I2']
+    assert 'names_current_place' in instructions(material) and 'names_current_place' not in instructions(material,boundary=True)
+    props = output_properties(material)['situation_update']['properties']['changes']['items']['properties']
+    assert props['names_current_place']['enum'] == ['I2']
+    change = {'field':'交往主题' if meaning == 'unrelated_field' else '所处空间','scope':'live',
+              'text':'对方在介绍旧照片。' if meaning == 'depicted' else '对方主动介绍了当前所在之处。',
+              'refs':['I1'] if meaning == 'wrong_ref' else ['I1','I2']}
+    if meaning != 'depicted':
+        change['names_current_place'] = 'I2'
+    receipt = reading.apply('quick_speech',{'refs':['I1','I2'],'changes':[change]})
+    session = SimpleNamespace(process=process, subject_id='stone', session_id='visit',
+        _capture_jev_inputs=lambda *a,**k:None,_update_jev_continuation=lambda *a:None,
+        _preserve_background=lambda *a:None)
+    record = {'judged':True,'interaction':'direct','process_refs':['I1','I2'],'route':'background','control':'keep',
+              'place_statement_input':receipt.get('place_statement_input')}
+    asyncio.run(VoiceJudgmentMixin._settle_judgment(session,lines,InterruptDecision('ignore',''),record,
+        (BatchItem(1,'yes'),BatchItem(2,'yes')),origin='speech'))
+    key = new_place_id('stone','程禾的家','name')
+    result = process.situation.witnessed_place('stone',key)
+    assert bool(result) == (meaning == 'current')
+    if result:
+        assert lines[1].text in result['content'] and process.situation.pending_place_confirmation('stone')[0] == key
+
+
+def test_explicit_location_introduction_needs_no_prior_dialogue():
+    from jshi.core.envelope import SceneUtterance, SpeakerEvidence
+    from jshi.vision.service import VisionService
+    line = SceneUtterance('这个地方是北馆。',SpeakerEvidence('t','p','程禾','recognized','voiceprint_match'),0,1000,
+                          input_id='name',recorded_start_at_ms=2000,recorded_end_at_ms=3000)
+    assert VisionService.spoken_place_name('stone','visit',line,None) == '北馆'
+
+
+@pytest.mark.parametrize('text,label', [('这在我家呀。','说话人的家'),('这是我家呀。','说话人的家'),
+                                        ('这里是北馆。','北馆')])
+def test_spoken_name_of_place_uses_raw_camera_sample_when_description_is_old(store, process, text, label):
     from jshi.core.envelope import SceneUtterance, SpeakerEvidence
     from jshi.subject.situation import remember_place_statement
     from jshi.vision.service import VisionService
@@ -56,14 +121,15 @@ def test_spoken_name_of_place_uses_raw_camera_sample_when_description_is_old(sto
     observe_space(process,store,'visit','visit',old)
     anchor = store.add_frame('stone',image('green'),start+17,'front',capture_id='visit')
     speaker = SpeakerEvidence('t','p','程禾','provisional','jev_attribution')
-    line = SceneUtterance('这在我家呀。',speaker,0,1100,input_id='place-report',
+    line = SceneUtterance(text,speaker,0,1100,input_id='place-report',
         recorded_start_at_ms=(start+16.55)*1000,recorded_end_at_ms=(start+17.65)*1000)
     service = VisionService(store,store.config)
     process.vision = service
     try:
-        remember_place_statement(process,'stone','visit',line,anchor=anchor,snapshot_id=old['id'],dialogue=lambda:None)
+        remember_place_statement(process,'stone','visit',line,anchor=anchor,snapshot_id=old['id'],dialogue=lambda:SimpleNamespace(recent=lambda *a,**kw:[
+            {'who':'匠石','basis':'页面已显示，未确认阅读或播出','at':start*1000,'text':'想知道，你说说这是哪儿？'}]))
         fact = store.place_report('stone',line.input_id)
-        assert fact['place']=='说话人的家' and fact['frame']==anchor and not fact['feature_snapshot']
+        assert fact['place']==label and fact['frame']==anchor and not fact['feature_snapshot']
         latest = store.add_frame('stone',image('blue'),start+23,'front',capture_id='visit')
         new = store.publish('stone',latest,'背景可见米色天花板与暖色调光源。',model='vision',
                             change_degree='low',field={'scene_relation':'same','previous_frame':anchor})
@@ -71,6 +137,19 @@ def test_spoken_name_of_place_uses_raw_camera_sample_when_description_is_old(sto
         assert fact['feature_snapshot']==new['id'] and fact['observation']==line.text
     finally:
         service.close()
+
+
+@pytest.mark.parametrize('text,basis,scope', [
+    ('这是我的杯子。','已播',''), ('这是我家呀。','已生成但未确认播出',''),
+    ('这是我家呀。','已播','previous_session')])
+def test_silent_home_answer_requires_a_current_delivered_location_question(text,basis,scope):
+    from jshi.core.envelope import SceneUtterance, SpeakerEvidence
+    from jshi.vision.service import VisionService
+    line = SceneUtterance(text, SpeakerEvidence('t','p','程禾','recognized','voiceprint_match'),0,1000,
+                          input_id='answer',recorded_start_at_ms=2000,recorded_end_at_ms=3000)
+    dialogue = SimpleNamespace(recent=lambda *args,**kw:[
+        {'who':'匠石','basis':basis,'scope':scope,'at':1000,'text':'这是哪儿？'}])
+    assert not VisionService.spoken_place_name('stone','visit',line,lambda:dialogue)
 
 
 @pytest.mark.parametrize('age', [1, 8])

@@ -7,7 +7,9 @@ from jshi.situation import SituationStore
 
 
 @pytest.fixture
-def store(tmp_path):
+def store(tmp_path, monkeypatch):
+    # Most events in this module use a synthetic timeline near t=100.
+    monkeypatch.setattr('jshi.situation.store.time', lambda: 201)
     return SituationStore(tmp_path/'subject.sqlite3')
 
 
@@ -18,7 +20,8 @@ def propose(store, source_id, at, changes, *, baseline=None, session='visit-one'
         occurred_at=at, changes=changes, process_id=baseline['process_id'], base_revision=baseline['revision'], **kwargs)
 
 
-def test_additive_bootstrap_restart_and_cross_session_context(tmp_path):
+def test_additive_bootstrap_restart_and_cross_session_context(tmp_path, monkeypatch):
+    monkeypatch.setattr('jshi.situation.store.time', lambda: 201)
     path = tmp_path/'subject.sqlite3'
     with sqlite3.connect(path) as c:
         c.execute('create table activities (id text primary key)')
@@ -45,6 +48,86 @@ def test_additive_bootstrap_restart_and_cross_session_context(tmp_path):
     assert '在场' in resumed.context('stone','visit-two')['本次现场线索']
     with sqlite3.connect(path) as c:
         assert c.execute('select id from activities').fetchall() == [('unrelated',)]
+
+
+def test_yesterdays_scene_recedes_but_can_still_be_reviewed(store, monkeypatch):
+    monkeypatch.setattr('jshi.situation.store.time', lambda: 90000)
+    store.apply(propose(store,'first',100,{'眼前人物':'刚才挥手','可见特征':'昨日的外套'}, live_fields=['眼前人物']))
+    store.apply(propose(store,'today',89900,{'眼前陈述':'刚说明这是家'},session='today',live_fields=['眼前陈述']))
+    snap = store.current('stone','today')
+    assert list(snap['scope_refs'].values()) == ['眼前陈述']
+    assert snap['context'] == {'本次现场线索':{'眼前陈述':'刚说明这是家'}}
+    assert [r['name'] for r in store.display('stone','today')['fields']] == ['眼前陈述']
+    assert any('眼前人物' in event['changes'] for event in store.history('stone'))
+
+
+def test_budget_prioritizes_current_anchors_without_reasserting_yesterdays_live_state(store, monkeypatch):
+    monkeypatch.setattr('jshi.situation.store.time', lambda: 90000)
+    old = {'使用约定':'进场前先等对方领路。','说话位置':'来访者正站在门外。'}
+    store.apply(propose(store,'agreement',100,old,place_id='workshop',live_fields=['说话位置'],evidence=['said']))
+    store.apply(propose(store,'latest',89999,{'一声咳嗽':'刚才听见一声咳嗽。'},session='today',live_fields=['一声咳嗽']))
+    def shown(place):
+        return store.current('stone','today',places=(place,),field_chars=38)['context']
+    assert shown('workshop') == {'此前留下的认识':{'使用约定':old['使用约定']}}
+    assert shown('other') == {'本次现场线索':{'一声咳嗽':'刚才听见一声咳嗽。'}}
+    assert '说话位置' in store.current('stone','today')['fields']
+
+
+def test_overview_replaces_turn_notes_and_preserves_independent_relations(store):
+    from jshi.situation import SPATIAL_SCOPE, SUMMARY_SCOPE
+    store.apply(propose(store,'first',100,{SPATIAL_SCOPE:'在展馆入口。','现场理解-本句归属':'有人打招呼。',
+        '现场理解-同伴关系':'一人正在给另一人带路。'},live_fields=['现场理解-本句归属','现场理解-同伴关系']))
+    store.apply(propose(store,'latest',120,{SUMMARY_SCOPE:'我在展馆入口等同伴，一旁有人在指路。'},live_fields=[SUMMARY_SCOPE]))
+    visible = [f['name'] for f in store.display('stone','visit-one')['fields']]
+    assert visible[:2] == [SPATIAL_SCOPE, SUMMARY_SCOPE]
+    assert '现场理解-同伴关系' in visible and '现场理解-本句归属' not in visible
+    assert '现场理解-本句归属' in store.current('stone','visit-one')['fields']
+
+
+def test_overview_working_view_and_expandable_same_session_evidence(store):
+    from jshi.situation import SUMMARY_SCOPE
+    clues = {f'线索{i}': f'第{i}处观察。' * 12 for i in range(10)}
+    store.apply(propose(store,'details',95,clues, live_fields=list(clues)))
+    store.apply(propose(store,'overview',110,{SUMMARY_SCOPE:'还可能在展馆门口，同行的人正在商量路线。'},
+                        live_fields=[SUMMARY_SCOPE]))
+    shared = store.current('stone','visit-one')['context']
+    visible = {k for group in shared.values() for k in group}
+    assert SUMMARY_SCOPE in visible and len(clues.keys() & visible) < len(clues)
+    sidebar = store.display('stone','visit-one')
+    assert {r['name'] for r in sidebar['detail_fields']} == clues.keys() - visible
+    assert not store.display('stone','unrelated')['detail_fields']
+
+
+def test_matched_place_experiences_are_shared_without_becoming_new_observations(store, tmp_path):
+    from jshi.reflection.memory_store import ReflectionMemoryStore
+    from jshi.situation import SPATIAL_SCOPE
+    from jshi.voice.situation import read, Evidence
+    from types import SimpleNamespace
+    memories = ReflectionMemoryStore(tmp_path/'experience.db')
+    memories.situation = store
+    store.place_experiences = memories
+    memories.save_situation_review('stone', 'place', 'gallery-1', 1, [
+        {'scope':'place','key':'gallery-1','content':'展厅入口通往内院。','source_refs':['old-visit'],
+         'person_ids':[],'place_ids':['gallery-1']},
+        {'scope':'place','key':'gallery-1','content':'某人的私人预约。','source_refs':['old-visit'],
+         'person_ids':['private'],'place_ids':['gallery-1']}])
+    store.observe_space('stone','first-visit',scene=('previous-camera',1),frame='old',snapshot='old-space',at=80,
+        text='走廊尽头有一段旋梯',label='展馆',place_id='gallery-1')
+    store.observe_space('stone','visit-one',scene=('camera',1),frame='f1',snapshot='s1',at=110,
+        text='我面前有扇玻璃门',label='展馆',place_id='gallery-1',label_refs=['old-label'],
+        references=[{'feature':'前厅有铜门牌','visual_source':'previous-view','feature_source':'visual'}])
+    frozen = store.current('stone','visit-one')
+    fast = read(SimpleNamespace(situation=store),'stone','visit-one',{'I1':Evidence('u',111)})
+    for view in (fast.material()['已有认识'], frozen['context']):
+        value = view['本次现场线索'][SPATIAL_SCOPE]
+        assert all(s in value for s in ('展馆','此处的既有经验','前厅有铜门牌','展厅入口通往内院','旋梯','玻璃门'))
+        assert '私人预约' not in value
+    assert '展厅入口通往内院' in store.display('stone','visit-one')['fields'][0]['value']
+    assert '展厅入口通往内院' not in store.witnessed_place('stone','gallery-1')['content']
+    store.observe_space('stone','visit-one',scene=('camera',2),frame='f2',snapshot='s2',at=120,
+                        text='我到了露天广场',place_relation='changed')
+    row = next(iter(store.current('stone','visit-one')['context'].values()))[SPATIAL_SCOPE]
+    assert '玻璃门' in row and '既有经验' not in row and '内院' not in row
 
 
 def test_concurrent_first_writers_and_partial_stale_merge(store):
@@ -428,7 +511,8 @@ def test_rotating_camera_accumulates_views_and_keeps_uncertain_evidence_separate
     assert {'spoken','f1'} <= set(current['support']['space']['route'][0]['refs'])
     assert '此前经过' in store.display('stone','s')['fields'][0]['value']
     monkeypatch.setattr('jshi.situation.store.time', lambda: 3900)
-    assert '此前经过' not in shown()
+    old_space = store.context('stone','s')['本次会话较早所见（当前待核）'][SPATIAL_SCOPE]
+    assert '石桥' in old_space and '此前经过' not in old_space
     view(16, '展厅有一排雕像', 'unknown', place='other', stream='unrelated-device')
     assert '石桥' not in experience('other')['content']
     assert 'f15' not in experience('other')['source_refs'][0]['evidence']

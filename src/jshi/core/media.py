@@ -2,6 +2,8 @@
 from dataclasses import dataclass
 import math
 
+VISUAL_CONTACT_SECONDS = 12
+
 
 @dataclass(frozen=True)
 class MediaEnvelope:

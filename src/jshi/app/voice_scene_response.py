@@ -77,7 +77,18 @@ class VoiceSceneResponseMixin:
         repeats_check = field.get('next_check') and cue.removeprefix('待观察核对：') == field['next_check']
         if cue and cue != material.get('观察到的互动') and not repeats_check:
             material['关注线索'] = cue
-        face = face_observation(observation, include_history=True)
+        # Earlier pictures remain part of the scene. Only the reviewed sample
+        # supplies the current face identities and their names.
+        from jshi.vision.evidence import frame_faces
+        from jshi.vision.jev_field import has_current_observation
+        frame = anchor if has_current_observation(visual_field) else observation['frame']
+        sample = observation
+        face_enabled = getattr(vision.config, 'face_enabled', False)
+        if frame != observation['frame']:
+            scope_at_frame = await asyncio.to_thread(vision.store._brief_scope, self.subject_id, frame) if face_enabled else None
+            analysis = await asyncio.to_thread(vision.store.evidence, frame, self.subject_id) if scope_at_frame else ()
+            sample = {'frame': frame, 'captured': (scope_at_frame or {}).get('captured'), 'analysis': analysis}
+        face = face_observation(sample, include_history=True)
         if face:
             material['本帧识脸'] = face
         self._sync_scene_updates()
@@ -107,10 +118,10 @@ class VoiceSceneResponseMixin:
             if place.get('familiarity'):
                 material['地点经验']['空间熟悉感'] = place['familiarity']
 
-        if getattr(vision.config, 'face_enabled', False):
+        if face_enabled:
             from jshi.vision.evidence import visible_people
             material['在场人物证据'] = [{'人物': profile.label, '依据': basis}
-                for owner, basis in visible_people(observation).items()
+                for owner, basis in visible_people(sample).items()
                 if (profile := self.process.profiles.get(owner)) and profile.status != 'rejected']
         pending = self.pending_visual_question
         scope = await asyncio.to_thread(vision.store._brief_scope, self.subject_id, observation['frame'])
@@ -140,6 +151,25 @@ class VoiceSceneResponseMixin:
             history = await asyncio.to_thread(candidate_records)
             if history:
                 material['候选人物的相识记录'] = history
+        faces = frame_faces(sample.get('analysis', ()), frame, sample['captured']) if face_enabled else []
+        recipients = {}
+        for person in faces:
+            ref = person.get('face')
+            name = labels.get(person.get('object_id'))
+            if not ref or not name or person.get('ambiguous') or name in self.code_owner:
+                continue
+            if sum(other.get('object_id') == person['object_id'] for other in faces) != 1:
+                continue
+            record = material.get('候选人物的相识记录', {}).get(name, {})
+            recipients[ref] = record.get('confirmed_name_spelling') or name
+        speech = material.get('同场邻近发言') or {}
+        voice_names = {c['人物'] for c in speech.get('声音候选', ())}
+        if (frame == observation['frame'] and not speech.get('重叠声音') and len(voice_names) == 1
+                and len(faces) == 1 and not faces[0].get('object_id')):
+            from jshi.vision.identity_question import single_face
+            if await asyncio.to_thread(single_face, vision.store, self.subject_id, frame):
+                recipients['核对'] = voice_names.pop()
+        material['受话对象依据'] = recipients
         if pending and pending['scope'] == scene_key and monotonic() < pending['expires']:
             material['上次仍待弄清'] = pending['question']
         questions = self.interaction_feedback.snapshot()['questions']
@@ -190,15 +220,19 @@ class VoiceSceneResponseMixin:
             from copy import copy
             from jshi.voice.jev import VoiceJEV
             from jshi.voice.situation import read, visual_ref
-            reading = await asyncio.to_thread(lambda: read(self.process, self.subject_id, envelope.session_id,
-                visual_ref(observation, self.process))) if getattr(self.process, 'situation', None) else None
+            reading = None
+            if getattr(self.process, 'situation', None):
+                reading = await asyncio.to_thread(lambda: read(self.process, self.subject_id, envelope.session_id,
+                    visual_ref(observation, self.process), interaction_frame=observation['frame']))
             changes = []
             gate = self.jev
             if isinstance(gate, VoiceJEV):
                 gate = copy(gate)
                 if reading:
-                    material['已有认识与本轮依据'] = reading.material()
+                    material['已有认识与本轮依据'] = reading.material(scene_text=material.get('交往片场',''),
+                        labels_by_id={oid:code for code,oid in self.code_owner.items()})
                     gate._review_situation = changes.append
+                    gate._situation_guard = reading.question_guard()
                 gate._cooldown_owner = self.jev
                 gate.capability_activity = 'jev-'+envelope.input_id
                 gate.capability_refs = (envelope.input_id,)

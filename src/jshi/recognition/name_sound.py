@@ -1,6 +1,12 @@
 """Compare spoken spellings already attributed to the same person."""
 from functools import lru_cache
+import re
 from unicodedata import name as unicode_name, normalize
+
+
+def spoken_letters(name: str) -> str:
+    """ASR can insert spaces between Latin letters within a spoken name."""
+    return ''.join(name.split()) if re.fullmatch(r'[A-Za-z][A-Za-z\s]*', name) else name
 
 
 @lru_cache(maxsize=512)

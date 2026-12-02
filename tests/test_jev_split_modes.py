@@ -768,6 +768,18 @@ def test_split_discards_ineligible_reply_during_playback_stop_or_overlap(state,c
     assert result.route == 'main' and len(model.requests) == 2
 
 
+def test_direct_greeting_can_take_turn_from_confirmed_unspoken_idle_review():
+    controls = []
+    def apply_control(decision):
+        controls.append(decision.control)
+        return 7
+    result, model = run('split',entry(front=preparation(route='self_reply',level=3,reply='你好。')),
+        delivery={'state':'thinking','_idle_review':True,'short_chat':{'allowed':True,'person_code':'P1'}},
+        on_entry=apply_control)
+    assert controls == ['redirect'] and result.control_applied and result.direct_reply == '你好。'
+    assert len(model.requests) == 1
+
+
 def test_split_front_cannot_use_another_persons_cached_context():
     result,model=run('split',entry(front=preparation(route='self_reply',level=3,reply='不能提前说出')),
         delivery={'state':'completed','short_chat':{'allowed':True,'scope':'person','person_code':'P2','person':{'name':'其他人'}}})

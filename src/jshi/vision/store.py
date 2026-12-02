@@ -14,6 +14,7 @@ import sqlite3
 from threading import Lock
 from time import time
 from uuid import uuid4
+from jshi.core.media import VISUAL_CONTACT_SECONDS
 
 
 def observation_current(snapshot, now, field):
@@ -274,7 +275,7 @@ class VisionStore:
                 and last.capture_id=f.capture_id and last.source=f.source and last.field_stream=f.field_stream
                 and seen.sample_ready=1 and seen.captured>=?
                 and (seen.captured,seen.rowid) between (f.captured,f.rowid) and (last.captured,last.rowid)""",
-                (reviewed_frame, subject, snapshot, time()-12)).fetchone()
+                (reviewed_frame, subject, snapshot, time()-VISUAL_CONTACT_SECONDS)).fetchone()
             if not row:
                 return False
             if not reviewed_frame or reviewed_frame == row['latest']:
@@ -301,7 +302,7 @@ class VisionStore:
                 and seen.sample_ready=1 and last.sample_ready=1 and origin.captured<seen.captured
                 and seen.captured-origin.captured<=? and seen.captured between ? and ?
                 and (seen.captured,seen.rowid)<=(last.captured,last.rowid) and last.captured<=?""",
-                (frame,subject,snapshot,self.config.main_scene_seconds,now-12,now,now)).fetchone()
+                (frame,subject,snapshot,self.config.main_scene_seconds,now-VISUAL_CONTACT_SECONDS,now,now)).fetchone()
             if not row:
                 return None
             prior_contact = self._continuous_contact(c, row)
@@ -322,7 +323,7 @@ class VisionStore:
         if frame is None:
             brief = self.jev_background(subject,sample['frame'])
             if (brief and brief['frame'] != sample['frame'] and brief['kind'] in ('scene','change')
-                    and now-12 < brief['captured'] and brief['captured'] > row['captured']):
+                    and now-VISUAL_CONTACT_SECONDS < brief['captured'] and brief['captured'] > row['captured']):
                 earlier = self.delayed_review_sample(subject,snapshot,brief['frame'])
                 if earlier:
                     return earlier
@@ -330,11 +331,10 @@ class VisionStore:
 
     @staticmethod
     def _continuous_contact(c, row):
-        from .model import CONTACT_CUES
         field = json.loads(row['field_record'] or '{}')
         cue = field.get('initiative', '')
         contact = field.get('contact')
-        if not cue or not contact or not (row['reason']=='brief_contact' or field.get('contact_cue') or cue in CONTACT_CUES):
+        if not cue or not contact or cue.startswith('待观察核对：'):
             return ''
         if c.execute("""select 1 from field_selections where stream=? and start_seq>? and seq<=? limit 1""",
                      (row['field_stream'],row['seq'],row['last_seq'])).fetchone():
@@ -375,7 +375,7 @@ class VisionStore:
     def live_people_samples(self, subject, snapshot_id, anchor):
         return [(at, people) for at, people, _ in self.speech_face_samples(subject, snapshot_id, anchor)]
 
-    def speech_face_samples(self, subject, snapshot_id, anchor, *, include_observation=False):
+    def speech_face_samples(self, subject, snapshot_id, anchor, *, include_observation=False, include_frame=False):
         """Contemporaneous faces, including unnamed ones that can connect adjacent turns."""
         from .evidence import visible_people, lone_face_track
         with self.db() as c:
@@ -403,7 +403,9 @@ class VisionStore:
                 sample = dict(row)
                 sample['analysis'] = labels.frame_evidence(c, subject, sample['frame'])
                 facts = (sample['captured'], visible_people(sample), lone_face_track(sample))
-                result.append((*facts, sample['observation']) if include_observation else facts)
+                if include_observation:
+                    facts = (*facts, sample['observation'])
+                result.append((*facts, sample['frame']) if include_frame else facts)
             return result
 
     def frame_is_live(self, subject, frame, capture_id):
@@ -429,6 +431,12 @@ class VisionStore:
                 scene = observed_places.scene_at(c,subject,frame)
                 if scene and scene == observed_places.scene_at(c,subject,row[0]):
                     return scene
+
+    def active_place_sources(self, subject, place):
+        """Ground a stored sighting only in place reports that are still active."""
+        with self.db() as c:
+            return {r[0] for r in c.execute('select distinct basis from active_place_facts where subject=? and place_id=?',
+                                         (subject, place))}
 
     def spoken_place_fact(self, subject, frame, input_id):
         """Return the current name grounded on this exact frame and speech input."""

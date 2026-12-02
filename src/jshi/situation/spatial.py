@@ -31,7 +31,8 @@ def named(state, label, place_id, refs, at):
             state.pop('earlier_pending', None)
         else:
             state = {'scene':state['scene'], 'views':[pending], 'latest':pending, 'route':state.get('route', [])}
-    if state.get('label') != label:
+    if state.get('place_id') != place_id or state.get('label') != label:
+        state.pop('known_features', None)
         state.pop('understanding', None)
         state.pop('understanding_refs', None)
     prior = state.get('prior_capture') or {}
@@ -101,7 +102,7 @@ def _previous_stop(previous, original):
 
 def last_refs(state):
     last = state.get('pending') or state.get('latest') or (state.get('views') or [{}])[-1]
-    return last.get('refs', ())
+    return last.get('refs', ()) or state.get('match_refs', ())
 
 
 def nameable_refs(state):
@@ -165,33 +166,50 @@ def observe(previous, original, meta, assertion):
     if meta.get('label'):
         if state.get('place_id') != assertion['place_id'] or state.get('label') != meta['label']:
             state = named(state, meta['label'], assertion['place_id'], meta.get('label_refs') or assertion['evidence'], at)
+    if meta.get('label') and 'known_features' in meta:
+        state['known_features'] = meta['known_features']
     if assertion['place_id'] and not state.get('place_id'):
         state['place_id'] = assertion['place_id']
-    state['views'] = _add_view(state.get('views', []), view)
-    state['latest'] = view
+    if meta.get('place_only'):
+        state.setdefault('views', [])
+        state['match_refs'] = list(assertion['evidence'])
+    else:
+        state['views'] = _add_view(state.get('views', []), view)
+        state['latest'] = view
     return state
 
 
 def compose(state, *, compact=False):
     parts = [state.get('label', ''), state.get('understanding', ''),
              '前后取景的环境参照能对上' if state.get('comparison_refs') else '']
-    latest = state.get('latest') or state['views'][-1]
-    earlier = list(dict.fromkeys(v['text'].rstrip('。；') for v in state['views'] if v['text'] != latest['text']))
+    latest = state.get('latest') or (state.get('views') or [{}])[-1]
+    earlier = list(dict.fromkeys(v['text'].rstrip('。；') for v in state['views'] if v['text'] != latest.get('text')))
     if compact:
         parts[0] = _brief(parts[0], 32)
         parts[1] = _brief(parts[1], 80)
         # Leave room in fast and slow thought for the latest view AND distinct
         # earlier references, even when detailed descriptions are long.
-        earlier = _compact_views(earlier, latest['text'])
+        earlier = _compact_views(earlier, latest.get('text', ''))
     if earlier:
         parts.append('此前视角所见：' + '；'.join(earlier))
-    text = latest['text'].rstrip('。；')
-    parts.append('最近已归入此处的取景：' + (_brief(text, 70) if compact else text))
+    if latest.get('text'):
+        text = latest['text'].rstrip('。；')
+        parts.append('最近已归入此处的取景：' + (_brief(text, 70) if compact else text))
     return '。'.join(p.rstrip('。；') for p in parts if p)
 
 
 def material(state, at, *, compact):
     text = compose(state, compact=compact)
+    earlier = [r['text'] for r in state.get('known_features', ()) if r.get('text') and r.get('source')]
+    # Reflected entries are checked against the archive on read. Neither source
+    # is part of this exposure or of the observations written back to reflection.
+    earlier.extend(state.get('reflected', ()))
+    if earlier and state.get('label'):
+        title = '上次确认地点的既有经验' if state.get('pending') else '此处的既有经验'
+        history = '；'.join(dict.fromkeys(earlier))
+        prefix, sep, rest = text.partition('。')
+        background = title + '：' + (_brief(history, 90) if compact else history)
+        text = prefix + '。' + background + sep + rest
     pending = state.get('pending')
     if pending and 0 <= at - pending['at'] <= PENDING_SECONDS:
         recent = [v for v in [*state.get('earlier_pending', ()), pending] if 0 <= at - v['at'] <= PENDING_SECONDS]
@@ -213,6 +231,6 @@ def material(state, at, *, compact):
 
 
 def citations(state):
-    return list(dict.fromkeys((*state.get('understanding_refs', ()), *state.get('label_refs', ()), *state.get('comparison_refs', ()),
+    return list(dict.fromkeys((*state.get('understanding_refs', ()), *state.get('label_refs', ()), *state.get('match_refs', ()), *state.get('comparison_refs', ()),
                                *(ref for v in state.get('views', ()) for ref in v['refs']),
                                *state.get('latest', {}).get('refs', ()))))

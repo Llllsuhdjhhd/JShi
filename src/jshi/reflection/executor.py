@@ -104,11 +104,14 @@ class ReflectionExecutor:
         now = time.time() if now is None else now
         if not introspection_enabled() or busy():
             return False
+        scene = getattr(self.process, 'situation', None)
+        confirmation = scene.pending_place_confirmation(subject_id, now=now) if scene else None
+        if not force and not confirmation and now < self._retry_after.get(subject_id, 0):
+            return False
         pending = self.store.pending(subject_id)
         continuing = (pending and pending['stage'] != 'evaluate') or (
             self.inner.supported and self.inner.questions.has_pending(subject_id))
-        if not force and (now - self._last_input < float(param('REFLECTION_IDLE_SECONDS'))
-                          or now < self._retry_after.get(subject_id, 0)
+        if not force and not confirmation and (now - self._last_input < float(param('REFLECTION_IDLE_SECONDS'))
                           or (not continuing and now - self.store.last_run(subject_id) < float(param('REFLECTION_INTERVAL_SECONDS')))):
             return False
         if not self._lock.acquire(blocking=False):
@@ -116,6 +119,15 @@ class ReflectionExecutor:
         self._busy = busy
         self._active_stop = self._stop
         try:
+            if confirmation:
+                # The testimony is already durable. Use the normal incremental
+                # reviewer at the first free poll and keep its checkpoint on retry.
+                place, revision = confirmation
+                self.checkpoint()
+                through = situation_review.review(self, subject_id, {'scope':'place','key':place})
+                if through >= revision:
+                    scene.finish_place_confirmation(subject_id, place, through)
+                return True
             generic = self.store.pending_thought(subject_id)
             task = self.store.pending(subject_id)
             projection = self.store.pending_projection(subject_id)
@@ -158,7 +170,11 @@ class ReflectionExecutor:
             self.audit(subject_id, 'yield', {'reason': 'conversation_priority'})
             return False
         except Exception as exc:
-            self._retry_after[subject_id] = now + float(param('REFLECTION_INTERVAL_SECONDS'))
+            retry_after = now + float(param('REFLECTION_INTERVAL_SECONDS'))
+            if confirmation:
+                scene.defer_place_confirmation(subject_id, *confirmation, until=retry_after)
+            else:
+                self._retry_after[subject_id] = retry_after
             self.audit(subject_id, 'failed', {'error': type(exc).__name__})
             logger.exception('reflection task failed; pending task retained')
             return False

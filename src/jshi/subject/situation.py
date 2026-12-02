@@ -2,12 +2,14 @@
 import re
 import json
 from dataclasses import replace
-from jshi.situation import SPATIAL_SCOPE
+from jshi.situation import SPATIAL_SCOPE, SUMMARY_SCOPE, question_context, thinking_fields
+from jshi.core.scene_context import SITUATION_OVERVIEW_TASK
 
 SITUATION_INSTRUCTION = ('【逐渐熟悉眼前的事】\n主动弄清我在哪里、从什么位置感知周围、我在和谁相处、眼前发生了什么。'
     '这些认识决定怎样开口、怎样行动、什么需要留心。把新视角同先前的布局、相对位置和当事人说过的话对起来。'
     '地名未知也能认识一处地方。结合连续观察与当事人的说明，把不同视角补进同一处的布局。视线暂时受挡时保留最后知道的位置，有搬移或到达的依据再更新所在地，把前一处压成近期经过。'
-    '有新依据就用独立的“所处空间”累计目前能辨认的地方、布局和变化，交往与人物另记。'
+    '有新依据就用独立的“所处空间”累计地点、布局和变化。已认出的地点沿用其既有经验，区分此前知道和此刻看见。'
+    + SITUATION_OVERVIEW_TASK +
     '重访时先核对眼前与以往的依据。持续影响相处或行动的疑问，先观察，在对方方便时问清并接着用回答；'
     '已经无关的疑点可以放下。设备能力、重要性和危险都依实际所见判断。')
 SCOPE_INSTRUCTION = '更新原栏目可填scope_ref的知号。过去确认过的认识也可由新证据纠正。'
@@ -69,12 +71,12 @@ def _link_place_frame(process, subject, snap, view, anchor, line):
         snapshot=snapshot or frame, frame=frame, at=end/1000)
 
 
-def remember_place_statement(process, subject, session, line, *, anchor, snapshot_id, dialogue):
+def remember_place_statement(process, subject, session, line, *, anchor, snapshot_id, dialogue, named_here=False):
     """A location explicitly reported to the subject is usable even on a silent turn."""
     from jshi.core.envelope_sources import speech_envelope
     from jshi.vision.scene import new_place_id
     from jshi.vision.service import VisionService
-    label = VisionService.spoken_place_name(subject, session, line, dialogue)
+    label = VisionService.spoken_place_name(subject, session, line, dialogue, named_here=named_here)
     if not label:
         return
     frozen = process.situation.current(subject, session)
@@ -84,7 +86,7 @@ def remember_place_statement(process, subject, session, line, *, anchor, snapsho
         envelope = replace(speech_envelope(session, (line,), (line,), line.speaker, line.text, ()),
             visual_snapshot_id=snapshot_id, visual_field_anchor=anchor, visual_context_fixed=True)
         view = store.snapshot(snapshot_id, subject) if snapshot_id else None
-        process.vision.complete_spoken_place(subject, view, envelope, None, dialogue)
+        process.vision.complete_spoken_place(subject, view, envelope, None, dialogue, named_here=named_here)
         fact = store.place_report(subject, line.input_id)
         if fact and fact['observation'] == line.text and fact['place'] == label:
             linked = _link_place_frame(process, subject, frozen, view, anchor, line)
@@ -105,25 +107,7 @@ def remember_place_statement(process, subject, session, line, *, anchor, snapsho
 
 def freeze_situation(process, current):
     sid = current.subject_state.subject_id
-    snap = process.situation.current(sid, current.source_session_id or process._media_context)
-    review = snap.get('review_context', {})
-    if review:
-        full = review.get('待重审', {})
-        selected = {}
-        used = 0
-        for ref, row in full.items():
-            cost = len(json.dumps(row,ensure_ascii=False,separators=(',',':')))
-            if used + cost <= (750 if current.prompt_level == 3 else 1350):
-                selected[ref] = row
-                used += cost
-        scope_items = sorted(snap.get('scope_refs', {}).items(), key=lambda row: row[1] != SPATIAL_SCOPE)
-        scopes = dict(scope_items[:12])
-        context = {'已有认识范围':scopes} if scopes else {}
-        if selected:
-            context['待重审'] = selected
-        snap = {**snap,'scope_refs':scopes,'review_context':context,'has_pending_reviews':bool(full),
-                'review_refs':{r:snap['review_refs'][r] for r in selected}}
-    people, _ = current_anchors(current)
+    people, place = current_anchors(current)
     visual = current.visual_snapshot or {}
     if current.cognition_mode == 'initiative' and visual.get('frame') and visual.get('captured'):
         from jshi.vision.evidence import frame_faces
@@ -134,40 +118,44 @@ def freeze_situation(process, current):
                       if not f.get('ambiguous') and f.get('basis') != '人体轨迹延续' and f.get('object_id')]
             people = tuple(dict.fromkeys((*people, *(oid for oid in direct if
                 (profile := process.profiles.get(oid)) and profile.status != 'rejected'))))
-    frozen = process.situation_questions.read(sid, snap['process_id'], people)
-    selected = {}
-    size = 0
-    for code, row in frozen['context'].items():
-        cost = len(json.dumps(row, ensure_ascii=False)) + len(code)
-        if size + cost <= 540:
-            selected[code] = row
-            size += cost
-    frozen = {**frozen, 'context': selected, 'refs': {k: frozen['refs'][k] for k in selected}}
+    short = current.prompt_level == 3
+    snap = process.situation.current(sid, current.source_session_id or process._media_context,
+        people=people, places=(place,) if place else (), field_chars=520 if short else 1000,
+        review_chars=750 if short else 1350)
+    frozen = process.situation_questions.read(sid, snap['process_id'], people, chars=540)
     return replace(current, situation_snapshot=snap, question_snapshot=frozen)
 
 
 def situation_material(process, current):
     snap = current.situation_snapshot
-    groups = (snap or {}).get('context', {})
-    sections = []
-    remaining = 520 if current.prompt_level == 3 else 1000
-    # The store brings the spatial field to the front. Its session/freshness
-    # label stays attached even when the shorter prompt budget is selected.
-    for group in groups:
-        lines = []
-        for name, value in groups.get(group, {}).items():
-            row = f'{name}：{value}'
-            cost = len(row) + (1 if lines else len(group) + 2)
-            if cost <= remaining:
-                lines.append(row)
-                remaining -= cost
-        if lines:
-            sections.append(group + '\n' + '\n'.join(lines))
-    text = ['【当前认识场】\n' + '\n'.join(sections)] if sections else []
+    inputs = {i['input_id']:i['text'] for i in current.input_items if i.get('input_id') and i.get('text')}
+    groups = thinking_fields(snap or {}, scene_text=current.interaction_scene, inputs=inputs)
+    labels = dict(current.object_codes)
+    if current.speaker and current.speaker.object_id and current.speaker.label:
+        labels.setdefault(current.speaker.object_id, current.speaker.label)
+    questions = question_context(current.question_snapshot, labels)
+    core, supporting = [], []
+    for group, items in groups.items():
+        summary_lines, other_lines = [], []
+        for name, value in items.items():
+            lines = summary_lines if name in (SPATIAL_SCOPE, SUMMARY_SCOPE) else other_lines
+            lines.append(f'{name}：{value}')
+        if summary_lines:
+            core.append(group + '\n' + '\n'.join(summary_lines))
+        if other_lines:
+            supporting.append(group + '\n' + '\n'.join(other_lines))
+    sections = core + supporting
+    text = []
+    if questions:
+        if core:
+            text.append('【当前认识场】\n' + '\n'.join(core))
+        text.append('【我想弄清的事】\n' + json.dumps(questions, ensure_ascii=False, separators=(',', ':')))
+        if supporting:
+            text.append('【相关现场线索】\n' + '\n'.join(supporting))
+    elif sections:
+        text.append('【当前认识场】\n' + '\n'.join(sections))
     if snap and snap.get('review_context'):
         text.append('【可复核的认识】\n' + json.dumps(snap['review_context'], ensure_ascii=False, separators=(',', ':')))
-    if current.question_snapshot and current.question_snapshot['context']:
-        text.append('【我想弄清的事】\n' + json.dumps(current.question_snapshot['context'], ensure_ascii=False, separators=(',', ':')))
     people, place = current_anchors(current)
     keys = [('place', place)] if place else []
     keys.extend(('person', p) for p in people)
@@ -182,6 +170,7 @@ def situation_material(process, current):
         keys.append(('candidate',candidate))
     labels['candidate'] = '画面相似的旧地点，供核对'
     groups, witnessed = [], []
+    delivered = '\n'.join(sections)
     for scope, key in keys:
         checking = scope == 'candidate'
         allowed_places = (key,) if checking else tuple(filter(None, (place,)))
@@ -190,7 +179,9 @@ def situation_material(process, current):
         group = []
         for item in items:
             content = item['content'].strip()
-            if content and item.get('kind') == 'observation':
+            if scope == 'place' and content and content in delivered:
+                continue
+            if content and item.get('kind') in ('observation', 'historical_presence'):
                 details = []
                 for feature in re.split(r'[。；]', content):
                     if feature and len('；'.join((*details, feature))) <= 180:
@@ -411,10 +402,15 @@ def apply_question(process, turn, receipt, *, spelling=(), recipient=''):
         at = max((stamp/1000 for stamp in times if stamp and stamp > 0), default=at)
     if update.get('action') == 'observed':
         at = (turn.current.visual_snapshot or {}).get('captured') or at
-    if receipt and receipt['status'] in ('ended','stale'):
+    if receipt and receipt['status'] == 'ended':
+        return
+    recheck_process = bool(receipt and receipt['status'] == 'stale')
+    if recheck_process and any(r.get('operation') in ('start','end') for r in turn.response.scene_updates):
         return
     pid = receipt['process_id'] if receipt else snap['process_id']
-    if not pid:
+    # Validate the frozen process separately if the overview lost a concurrent write.
+    # Only a new question can be recorded here. An old conclusion stays rejected.
+    if not pid or recheck_process:
         if update.get('ref') != 'new' or update.get('action') not in ('retain','ask','defer','leave'):
             return
         from jshi.models.schema_check import validate

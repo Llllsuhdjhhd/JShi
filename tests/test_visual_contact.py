@@ -14,27 +14,20 @@ from jshi.voice.jev import VoiceJEV
 from tests.test_voice import FakeCloud, process
 
 
-def test_contact_requires_evidence_and_deduplicates():
-    continuity = ContactContinuity()
-    scope = ('stone', 'camera', 'session')
-    person = [{'class': 'person', 'track': 4}]
-    def observe(second, cue, detections=person, previous=True):
-        return continuity.observe(scope, second, cue, detections, previous)
-    assert not observe(1, '近距离相遇', previous=False)
-    assert observe(3, '近距离相遇')
-    assert not observe(4, '近距离相遇')
-    assert not observe(7, '看向镜头')
-    assert not observe(9, '看向镜头')
-    assert observe(11, '看向镜头')
-    assert not observe(12, '看向镜头')
-    assert not observe(15, '看向镜头', [])
-    uncertain = observe(19, '看向镜头', [])
-    assert '待核对' in uncertain
-    assert not observe(20, '无明确招呼')
-    assert observe(21, '朝镜头微笑', [])
-    assert not observe(22, '朝镜头微笑', [])
-    assert not observe(29, '朝镜头微笑', [])
-    assert observe(34, '朝镜头微笑', [])
+@pytest.mark.parametrize('relation', [
+    '近处的人朝匠石看。', '后排的人把空椅推到另一人旁边。', '左侧的人指着门口向同伴示意。'])
+def test_contact_review_preserves_open_ended_relations_and_deduplicates(relation):
+    c = ContactContinuity()
+    scope = ('stone','camera','visit')
+    def observe(at, text, image, question=''):
+        return c.observe(scope,at,interaction=text,question=question,image=image)
+    assert observe(1, relation, 'a') == relation
+    assert not observe(3, relation, 'b')
+    assert not observe(13, relation, 'b')  # Same pixels do not renew evidence.
+    assert observe(14, relation, 'c') == relation
+    assert not observe(12, '迟到的旧关系', 'd')
+    assert '下一帧能看到他指的对象吗' in observe(16, '', 'e', '下一帧能看到他指的对象吗')
+    assert not observe(18, '', 'f')
 
 
 def test_greeting_priority_and_expiry():
@@ -67,6 +60,98 @@ def test_wake_notification_coalesces_updates_and_never_signals_for_a_timer():
     assert [s.snapshot for s in wakes.claim()] == ['c']
 
 
+@pytest.mark.parametrize(('recipient', 'expression', 'fallback', 'has_binding', 'expected'), [
+    (None, '陆广，你是要走了吗？', '', False, ''),
+    ('现场', '你是陆广吧？刚才道过晚安了，去歇着吧。', '', False, ''),
+    ('现场', '你是{提及：陆广}吧？', '', False, ''),
+    ('现场', '{提及：陆广}，你是要走了吗？', '', False, ''),
+    ('F1', '{称呼}，你是要走了吗？', '是在跟我道别吗？', False, '是在跟我道别吗？'),
+    ('F1', '{称呼}，你是要走了吗？', '陆广，是在跟我道别吗？', False, ''),
+    ('F1', '{称呼}，你好。', '', True, 'lux，你好。'),
+    ('现场', '你好！', '', False, '你好！'),
+    ('现场', '{提及：陆广}在哪儿？', '', False, '陆广在哪儿？'),
+])
+def test_visual_delivery_grounds_recipient_on_sample(process, tmp_path, recipient, expression, fallback,
+                                                     has_binding, expected):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from jshi.core.envelope import InputEnvelope, SceneUtterance, SpeakerEvidence
+    from jshi.models import ModelResponse
+    from tests.test_vision import image
+
+    cfg = VisionConfig(face_enabled=True)
+    store = VisionStore(tmp_path/'vision', cfg)
+    store.set_capture('stone', 'visit')
+    process.vision = SimpleNamespace(store=store, config=cfg)
+    at = time()-.5
+    frame = store.add_frame('stone', image(), at, 'browser', capture_id='visit')
+    store.add_evidence('stone', frame, [{'module': 'face', 'frame': frame, 'observed_at': at,
+        'status': 'completed', 'result': {'faces': [{'face': 'F1', 'object_id': 'lux-id' if has_binding else ''}]}}])
+    snap = store.publish('stone', frame, '有人正面朝向镜头。', model='test')
+
+    class Model:
+        def generate(self, request):
+            body = json.loads(request.input_text)
+            assert body['受话对象依据'] == ({'F1': 'lux'} if has_binding else {})
+            data = {'route': 'speak', 'expression': expression, 'neutral_expression': fallback}
+            if recipient is not None:
+                data['recipient'] = recipient
+            return ModelResponse(text=json.dumps(data, ensure_ascii=False), model='test')
+
+    async def run():
+        conversation = VoiceConversation(process, 'stone', FakeCloud(), AsyncMock(), jev=VoiceJEV(Model(),fallback_models=[]))
+        conversation._direct_reply = AsyncMock()
+        try:
+            self_report = SceneUtterance('我就是陆广。', SpeakerEvidence('guest'), 0, 500, input_id='intro')
+            conversation.environment_scene.observe(self_report)
+            env = InputEnvelope(conversation.session_id, 'initiative', (), SpeakerEvidence('environment'),
+                                visual_snapshot_id=snap['id'])
+            handled, plan, _ = await conversation._respond_to_scene(env, conversation.epoch)
+            assert handled and plan is not None
+            assert plan.verbal_text() == expected
+            assert conversation._direct_reply.await_count == bool(expected)
+            if expected:
+                assert conversation._direct_reply.await_args.args[0] == expected
+        finally:
+            await conversation.close()
+    asyncio.run(run())
+
+
+def test_pending_sample_replaces_the_recipient_in_the_older_completed_picture(process, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from jshi.core.envelope import InputEnvelope, SpeakerEvidence
+    from jshi.recognition import ObjectProfile
+    from tests.test_vision import image
+
+    cfg = VisionConfig(face_enabled=True)
+    store = VisionStore(tmp_path/'vision', cfg)
+    store.set_capture('stone', 'visit')
+    process.vision = SimpleNamespace(store=store, config=cfg)
+    process.profiles.create(ObjectProfile('other-id', '小林', status='confirmed'))
+    start = time()-2
+    def capture(at, face, owner, color):
+        frame = store.add_frame('stone', image(color), at, 'browser', capture_id='visit')
+        store.add_evidence('stone', frame, [{'module':'face', 'frame':frame, 'observed_at':at, 'status':'completed',
+            'result':{'faces':[{'face':face, 'object_id':owner}]}}])
+        return frame
+    first = capture(start, 'F1', 'lux-id', 'red')
+    seen = store.publish('stone', first, '有人在说话。', model='test')
+    latest = capture(start+1, 'F2', 'other-id', 'blue')
+    async def run():
+        conversation = VoiceConversation(process, 'stone', FakeCloud(), AsyncMock())
+        try:
+            env = InputEnvelope(conversation.session_id, 'initiative', (), SpeakerEvidence('environment'),
+                                visual_snapshot_id=seen['id'])
+            material, _, anchor, _, _ = await conversation._scene_material(env, process.vision, seen)
+            assert anchor == latest and material['受话对象依据'] == {'F2':'小林'}
+            assert [p['人物'] for p in material['在场人物证据']] == ['小林']
+        finally:
+            await conversation.close()
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('blocked', ['', 'speech', 'voiced_audio', 'playback', 'judgment'])
 def test_live_visual_arrival_notifies_waiting_conversation(process, tmp_path, monkeypatch, blocked):
     from types import SimpleNamespace
@@ -85,7 +170,7 @@ def test_live_visual_arrival_notifies_waiting_conversation(process, tmp_path, mo
         name = 'visual-gate'
         def generate(self, request):
             requests.append(request)
-            return ModelResponse(model=self.name, text='{"route":"speak","expression":"你好。"}')
+            return ModelResponse(model=self.name, text='{"route":"speak","recipient":"现场","expression":"你好。"}')
 
     async def run():
         delivered = asyncio.Event()
@@ -191,7 +276,7 @@ def test_visual_review_across_trigger_expiry(process, tmp_path, monkeypatch, cas
                 conversation.epoch += 1
             elif case == 'playback':
                 monkeypatch.setattr(conversation.delivery, 'snapshot', lambda: {'state': 'playing'})
-            return ModelResponse(model=self.name, text='{"route":"speak","expression":"你好。"}')
+            return ModelResponse(model=self.name, text='{"route":"speak","recipient":"现场","expression":"你好。"}')
 
     async def run():
         nonlocal conversation
@@ -247,8 +332,8 @@ def test_live_greeting_reaches_delivery_without_main(process, tmp_path, cue, ava
                 assert not request.input_parts and '举手挥动' in request.input_text
                 if len(requests) == 1:
                     store.record_place('stone', frame, '书房', '地点名称', '书房', 'manual-place:'+frame)
-                    return ModelResponse(model=self.name, text=json.dumps({'route':'speak','expression':'旧标注下的回答'}))
-                answer = {'route': 'act', 'expression': action} if action else {'route': 'speak', 'expression': '我在这儿。'}
+                    return ModelResponse(model=self.name, text=json.dumps({'route':'speak','recipient':'现场','expression':'旧标注下的回答'}))
+                answer = {'route': 'act', 'expression': action} if action else {'route': 'speak', 'recipient': '现场', 'expression': '我在这儿。'}
                 return ModelResponse(model=self.name, text=json.dumps(answer))
         c = VoiceConversation(process, 'stone', FakeCloud(), send, scene_idle_s=60, jev=VoiceJEV(GateModel(), fallback_models=[]))
 
@@ -370,7 +455,7 @@ def test_scene_question_survives_wait_and_clears_after_answer(process, tmp_path)
                 ('quiet', '', ''),
                 ('quiet', '', ''),
             ][len(requests)-1]
-            result = dict(zip(('route','expression','pending'),answer))
+            result = dict(zip(('route','expression','pending'),answer), recipient='现场')
             result['encounter'] = '对方似乎在请我看指向。'
             return ModelResponse(text=json.dumps(result), model='test')
 
@@ -660,7 +745,7 @@ def test_late_scene_reopens_only_on_current_independent_evidence(process, tmp_pa
                 return ModelResponse(model=self.name,text='{"route":"main","expression":""}')
             if case == 'during_review':
                 sample('yellow',time(),changed=True)
-            return ModelResponse(model=self.name,text='{"route":"speak","expression":"要一起看看吗？"}')
+            return ModelResponse(model=self.name,text='{"route":"speak","recipient":"现场","expression":"要一起看看吗？"}')
     async def run():
         c = VoiceConversation(process,'stone',FakeCloud(),AsyncMock(),jev=VoiceJEV(Gate(),fallback_models=[]))
         c._direct_reply = AsyncMock()
@@ -718,6 +803,28 @@ def test_late_scene_reopens_only_on_current_independent_evidence(process, tmp_pa
     asyncio.run(run())
 
 
+def test_visual_interaction_requires_its_frame_and_fresh_capture_while_the_sidebar_retains_it(tmp_path, monkeypatch):
+    from jshi.situation import SituationStore
+    from jshi.voice.situation import Evidence, read
+    from types import SimpleNamespace
+    situation = SituationStore(tmp_path/'subject.sqlite3')
+    process = SimpleNamespace(situation=situation)
+    at = time()
+    words = '戴帽子的人给旁边的人递上一张纸。'
+    situation.observe_space('stone','visit',scene=('desk',1),frame='original',snapshot='s1',at=at,
+                            text='', interaction=words)
+    refs = {'V1': Evidence('s1',at,related=('original',),visual=True)}
+    def context(frame, session='visit'):
+        return str(read(process,'stone',session,refs,interaction_frame=frame).material())
+    monkeypatch.setattr('jshi.situation.store.time',lambda:at+2)
+    assert words in context('original') and '2秒前' in context('original')
+    assert words not in context('another-frame') and words not in context('original','another-session')
+    monkeypatch.setattr('jshi.situation.store.time',lambda:at+12)
+    assert words not in context('original')
+    ui = situation.display('stone','visit')
+    assert words not in str(ui['fields']) and words in str(ui['detail_fields'])
+
+
 def test_slow_description_wakes_voice_poll_on_verified_new_sample(process, tmp_path, monkeypatch):
     from types import SimpleNamespace
     import json
@@ -745,7 +852,7 @@ def test_slow_description_wakes_voice_poll_on_verified_new_sample(process, tmp_p
         name='local-test'
         def generate(self,request):
             requests.append(json.loads(request.input_text))
-            return ModelResponse(model=self.name,text='{"route":"speak","expression":"想一起看吗？"}')
+            return ModelResponse(model=self.name,text='{"route":"speak","recipient":"现场","expression":"想一起看吗？"}')
     async def run():
         reply=asyncio.Event()
         async def send(event):

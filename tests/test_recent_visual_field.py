@@ -46,11 +46,15 @@ def test_live_face_samples_join_the_field_only_after_local_evidence_is_ready(tmp
                 finish_face.set()
             assert accepted.result(timeout=2)
         assert send('blue',179)
+        blue = store.recent_field('stone')['pending'][-1]
+        assert (blue['captured'], blue['status']) == (stamp+179, 'queued')
         assert send('white',181)
         field = store.recent_field('stone',label={'lux':'Lux'}.get)
         assert field['formed_through'] is None and field['pending_total'] == 4
         assert [r['captured']-stamp for r in field['pending']] == [0,179,181]
-        assert [r['status'] for r in field['pending']] == ['observing','sampled','queued']
+        # Full-frame colour changes are independent observations. The first
+        # reader is still held, so white must not evict the queued blue frame.
+        assert [r['status'] for r in field['pending']] == ['observing','queued','queued']
         assert all(r['source']=='browser' and r['people'][0]['label']=='Lux' for r in field['pending'])
         assert all('person×1' in r['local_cues'] for r in field['pending'])
         assert '与本路采样基准相比' not in field['pending'][0]['local_cues']
@@ -211,10 +215,10 @@ def test_local_observation_uses_newest_prior_pixels_and_only_completed_text(tmp_
         assert '人抬起手臂' in parts[0]['text'] and '历史图在当前图前1秒' in parts[0]['text']
         assert scene['field']['previous_frame'] == prior
         assert scene['field']['contact'] == '右侧的人朝镜头挥动手掌。'
-        assert scene['field']['initiative'] == '朝镜头挥手'
+        assert scene['field']['initiative'] == scene['field']['contact']
         assert 'possible_next' not in scene['field']
         schema = requests[0]['response_format']['json_schema']['schema']['properties']
-        assert 'enum' not in schema['contact'] and '' in schema['contact_cue']['enum']
+        assert 'enum' not in schema['contact'] and 'contact_cue' not in schema
         assert 'possible_next' not in schema and 'next_check' in schema
     finally:
         service.close()

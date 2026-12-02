@@ -40,7 +40,7 @@ def test_fast_description_precedes_deep_and_coalesces_waiting_work(tmp_path):
                 return '桌边的人抬起手。'
             last_brief.set()
             assert finish_last.wait(4)
-            return '示意：手朝镜头摆动。'
+            return '交往：手朝镜头摆动。'
 
     config = VisionConfig()
     store = VisionStore(tmp_path/'vision',config)
@@ -83,6 +83,28 @@ def test_fast_description_precedes_deep_and_coalesces_waiting_work(tmp_path):
         finish_first.set()
         finish_last.set()
         service.close()
+
+
+def test_repeated_relations_do_not_extend_the_cooldown(monkeypatch):
+    from types import SimpleNamespace
+    from jshi.vision.jev_background import BriefWorker
+    store = SimpleNamespace(_brief_scope=lambda subject, frame: {
+        'field_stream':'camera','captured':float(frame),'start_seq':1,'revision':0},
+        known_visual_names=lambda:{},save_jev_background=lambda *args, **kwargs:True)
+    material = SimpleNamespace(kind='change',context={},images=[],frames=(),owners=(),since=0,history_frame=None)
+    monkeypatch.setattr('jshi.vision.jev_background.prepare_brief_inputs',lambda *args:material)
+    contacts = []
+    brief = BriefWorker(store,VisionConfig(),SimpleNamespace(describe=lambda **kwargs:'交往：有人正向镜头外的人递东西。'),
+                        on_contact=lambda subject,frame,text:contacts.append(frame))
+    try:
+        for second in range(0,25,2):
+            brief._produce('stone',str(second),monotonic()+1)
+        assert contacts == ['0','12','24']
+        brief.model.describe = lambda **kwargs:'交往：旁边的人移开椅子让同伴通过。'
+        brief._produce('stone','26',monotonic()+1)
+        assert contacts[-1] == '26'
+    finally:
+        brief.close()
 
 
 def test_late_capture_and_late_response_cannot_publish_a_brief(tmp_path):

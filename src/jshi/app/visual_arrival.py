@@ -5,8 +5,9 @@ from time import monotonic, time
 
 from jshi.core.envelope_sources import visual_envelope
 from jshi.core.inputpack import pack_input, packet
+from jshi.core.media import VISUAL_CONTACT_SECONDS
 from jshi.vision.contact import contact_context, visual_cue
-from jshi.vision.scene import asks_current_place, spatial_observation
+from jshi.vision.scene import asks_current_place, interaction_observation, recognized_place, spatial_observation
 
 
 @dataclass
@@ -71,19 +72,49 @@ class VisualArrival:
             if has_current_observation(current_sample_material(field)):
                 return sample
 
-    def _record_space(self, snapshot, session, session_id, text):
+    def _record_space(self, snapshot, session, session_id, text, interaction):
+        from jshi.capabilities import deployment
         from jshi.vision.scene import current_place_id
         scene = self.store.live_spatial_scope(self.subject_id, snapshot['frame'], session.capture_id)
-        if scene and self.captures.active is session and session.accepting:
-            field = snapshot.get('field') or {}
-            experience = snapshot.get('environment_experience') or {}
-            self.process.situation.observe_space(self.subject_id, session_id, scene=scene,
-                frame=snapshot['frame'], snapshot=snapshot['id'], at=snapshot['captured'], text=text,
-                place_relation=field.get('place_relation', 'same' if field.get('scene_relation')=='same' else 'unknown'),
-                compared_frame=field.get('previous_frame', '') if field.get('place_relation',field.get('scene_relation'))=='same' else '',
-                label=experience.get('place', '') if experience.get('status') in ('reported','consistent') else '',
-                place_id=current_place_id(snapshot),
-                label_refs=[ref.get('observation_source') for ref in experience.get('references', ())])
+        if not scene:
+            # The first quick observation can precede formation of the first spatial field.
+            if (not interaction or not self.store.frame_is_live(self.subject_id, snapshot['frame'], session.capture_id)
+                    or not self.store.contact_is_live(self.subject_id, snapshot['id'])):
+                return
+            text = ''
+        if (self.captures.active is not session or not session.accepting
+                or getattr(self.conversation(), 'session_id', None) != session_id):
+            return
+        field = snapshot.get('field') or {}
+        experience = snapshot.get('environment_experience') or {}
+        refs = experience.get('references') or ()
+        label = experience['place'] if recognized_place(snapshot) else ''
+        witnesses = {}
+        if label:
+            from jshi.vision.evidence import frame_faces
+            from collections import Counter
+            faces = frame_faces(snapshot.get('analysis', ()), snapshot['frame'], snapshot['captured'])
+            counts = Counter(f.get('object_id') for f in faces)
+            profiles = getattr(self.process, 'profiles', None)
+            for face in faces:
+                person = face.get('object_id')
+                if (not person or not face.get('face') or counts[person] != 1 or face.get('ambiguous')
+                        or face.get('basis') == '人体轨迹延续'
+                        or (face.get('association_at') or 0) > snapshot['captured']):
+                    continue
+                profile = profiles.get(person) if profiles else None
+                if profile and profile.status == 'confirmed':
+                    witnesses[face['face']] = person
+        data_dir = getattr(getattr(self.visual, 'model', None), 'data_dir', None)
+        self.process.situation.observe_space(self.subject_id, session_id, scene=scene,
+            frame=snapshot['frame'], snapshot=snapshot['id'], at=snapshot['captured'], text=text,
+            interaction=interaction, perspective=deployment(data_dir)['camera_relation'] if interaction else '',
+            brief=snapshot.get('reason') == 'brief_contact',
+            place_relation=field.get('place_relation', 'same' if field.get('scene_relation')=='same' else 'unknown'),
+            compared_frame=field.get('previous_frame', '') if field.get('place_relation',field.get('scene_relation'))=='same' else '',
+            label=label, place_id=current_place_id(snapshot),
+            references=refs if label else (), label_refs=[ref.get('observation_source') for ref in refs],
+            face_witnesses=witnesses)
 
     async def deliver(self, environment, decision):
         if environment.get('reason') in {'local_detection', 'sample'}:
@@ -92,10 +123,11 @@ class VisualArrival:
         # Persist independent views before a busy conversational turn coalesces notifications.
         owner = self.captures.active
         text = spatial_observation(environment)
-        if text and owner and owner.accepting:
+        interaction = interaction_observation(environment)
+        if owner and owner.accepting and (text or interaction or recognized_place(environment)):
             session_id = getattr(self.conversation(), 'session_id', None)
-            if isinstance(session_id, str):
-                await asyncio.to_thread(self._record_space, environment, owner, session_id, text)
+            if isinstance(session_id, str) and session_id:
+                await asyncio.to_thread(self._record_space, environment, owner, session_id, text, interaction)
         while self.busy() or (self.captures.active and self.conversation() is None):
             await asyncio.sleep(.1)
         pending, self.pending = self.pending, None
@@ -165,7 +197,7 @@ class VisualArrival:
                 scope = await asyncio.to_thread(self.store._brief_scope, self.subject_id, environment['frame'])
             if session is not self.captures.active or not session.accepting:
                 return
-            ttl = 12 - max(0., time() - environment['captured'])
+            ttl = VISUAL_CONTACT_SECONDS - max(0., time() - environment['captured'])
             spatial_turn = space_cue and cue == space_cue
             context = space_cue if spatial_turn else contact_context(cue)
             if ttl > 0:
@@ -178,7 +210,7 @@ class VisualArrival:
             elif independent and conversation and scope:
                 current = await asyncio.to_thread(self._new_review_sample, environment['id'])
                 if current and self.captures.active is session and session.accepting and self.conversation() is conversation:
-                    ttl = 12 - (time() - current['captured'])
+                    ttl = VISUAL_CONTACT_SECONDS - (time() - current['captured'])
                     if ttl > 0:
                         context = space_cue if spatial_turn else '新采样已到，结合当前能核对的材料审视现场。'
                         conversation.wakeups.offer('visual_contact', envelope.input_id, context,

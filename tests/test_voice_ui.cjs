@@ -22,6 +22,20 @@ const ctx=vm.createContext({document:{getElementById:node,createElement:()=>new 
 });
 require('./helpers/browser_environment.cjs')(ctx);
 vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1],ctx);
+assert.match(html, /<details id="situation-more" hidden><summary>更多现场线索<\/summary>/);
+vm.runInContext(`const situationView={revision:1,fields:[{group:'本次现场线索',name:'所处空间',value:'展厅'}],
+  detail_fields:[{group:'本次会话较早所见',name:'交往',value:'有人递来图纸'}],questions:[]};renderSituation(situationView);`,ctx);
+assert.equal(node('situation-content').children[1].children[1].textContent,'展厅');
+assert.equal(node('situation-more').hidden,false);
+assert.equal(Boolean(node('situation-more').open),false);
+assert.equal(node('situation-detail-fields').children[1].children[1].textContent,'有人递来图纸');
+node('situation-more').open=true;
+vm.runInContext('renderSituation({...situationView,revision:2})',ctx);
+assert.equal(node('situation-more').open,true);
+vm.runInContext('renderSituation({...situationView,detail_fields:[]})',ctx);
+assert.equal(node('situation-more').hidden,true);
+assert.equal(node('situation-more').open,false);
+assert.equal(node('situation-detail-fields').children.length,0);
 vm.runInContext(`ws={readyState:1,close(){},send:x=>sent.push(JSON.parse(x))};
 message({type:'timeline',input_id:'one',start_ms:1000,end_ms:3000,text:'第一句',speaker:{object_id:'unknown-A',label:'未知',track_id:'7'}});
 message({type:'timeline',input_id:'two',start_ms:3100,end_ms:5000,text:'第二句',speaker:{object_id:'unknown-B',label:'未知',track_id:'9'}});

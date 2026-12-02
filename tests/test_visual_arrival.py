@@ -18,6 +18,122 @@ from tests.test_voice import FakeCloud, process
 from tests.test_voice_transport import Local
 
 
+def test_brief_and_quiet_views_write_current_interaction_in_capture_time_order(tmp_path, store, desktop_capture):
+    from time import time
+    from jshi.situation import SituationStore
+    from jshi.vision.model import VisionModel
+    from jshi.vision.scene import interaction_observation
+    proc = SimpleNamespace(situation=SituationStore(tmp_path/'subject.db'))
+    (tmp_path/'deployment.toml').write_text('camera_relation = "绑定镜头是桌边的匠石观察位置。"')
+    service = VisionService(store, store.config, VisionModel(store.config, data_dir=tmp_path))
+    events = []
+    service.on_update = events.append
+    conversation = SimpleNamespace(session_id='visit')
+    arrival = VisualArrival(proc, 'stone', service, desktop_capture,
+        conversation=lambda:conversation, busy=lambda:False, text_wakes=None)
+    at = time()-8
+    def frame(n, color):
+        return store.add_frame('stone', image(color), at+n, 'camera', capture_id='test-desktop')
+    def quiet(event):
+        asyncio.run(arrival.deliver(event, {'observation_only':True}))
+    def current():
+        return proc.situation.current('stone','visit')['fields']['最近看见的交往']
+    try:
+        first = frame(1, 'blue')
+        service._brief_contact('stone', first, '桌边的人把图纸转给身旁的人。')
+        brief, = events
+        quiet(brief)
+        initial = current()
+        assert initial['evidence'] == [brief['id'], first] and initial['occurred_at'] == at+1
+        assert initial['support']['reason'] == '绑定镜头是桌边的匠石观察位置。'
+        assert '身旁的人' in initial['value'] and initial['support']['person_ids'] == []
+        assert '所处空间' not in proc.situation.current('stone','visit')['fields']
+
+        look = '图纸旁的人抬眼看着匠石。'
+        second = frame(2, 'green')
+        detail = store.publish('stone', second, '两人站在图纸旁。', model='vision', reason='periodic_refresh',
+            field={'contact':look, 'spatial_observation':'', 'next_check':'他们认识吗？'})
+        quiet(detail)
+        assert current()['value'].endswith(look) and '认识吗' not in current()['value']
+        third = frame(3, 'red')
+        service._brief_contact('stone', third, look)
+        quiet(events[-1])
+        assert current()['occurred_at'] == at+3 and third in current()['evidence']
+        late = store.publish('stone', second, '镜头旁的人已经转身。', model='vision', reason='periodic_refresh',
+            make_current=False, field={'contact':'镜头旁的人已经转身。', 'spatial_observation':''})
+        quiet(late)
+        assert current()['source_id'] == events[-1]['id']
+        previous = proc.situation.current('stone','visit')['revision']
+        for event in ({**detail,'described_at':at}, {**detail,'description_frame':first},
+                      {**detail,'reason':'recall_image'}, {**detail,'envelope':{'source':'photo'}},
+                      {**detail,'field':{'next_check':'他们认识吗？','initiative':'询问'}}):
+            assert interaction_observation(event) == ''
+            quiet(event)
+        quiet(events[-1])
+        assert proc.situation.current('stone','visit')['revision'] == previous
+        service._brief_contact('stone', third, '桌边的人收起图纸。')
+        undelivered = events[-1]
+        store.set_capture('stone','different-visit')
+        conversation.session_id = 'different-visit'
+        quiet(undelivered)
+        assert proc.situation.current('stone','different-visit')['revision'] == previous
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize('status', ['reported', 'consistent', 'candidate'])
+def test_known_features_carry_only_independent_visual_sources_on_spatial_field(
+        tmp_path, store, desktop_capture, status):
+    from time import time
+    from jshi.situation import SituationStore, SPATIAL_SCOPE
+    proc = SimpleNamespace(situation=SituationStore(tmp_path/'subject.db'))
+    proc.situation.propose = Mock(wraps=proc.situation.propose)
+    arrival = VisualArrival(proc, 'stone', SimpleNamespace(store=store), desktop_capture,
+        conversation=lambda:SimpleNamespace(session_id='visit'), busy=lambda:False, text_wakes=None)
+    frame = store.add_frame('stone', image(), time(), 'camera', capture_id='test-desktop')
+    event = store.publish('stone',frame,'窗前是长桌。', reason='periodic_refresh', model='vision',
+        field={'spatial_observation':'窗前是长桌','contact':'窗边的人在交换图纸。'})
+    refs = [dict(feature=f,feature_source=kind,visual_source=source) for f,kind,source in (
+        ('系着蓝绳的门','visual','historical-a'), ('系着蓝绳的门','visual','historical-copy'),
+        ('听说有门铃','speech','speech-a'), ('虚源','visual',''), ('新画面','visual',event['id']),
+        ('以前有一张地图','visual','historical-b'), ('陶制门牌','visual','historical-c'),
+        ('石制吊灯','visual','historical-d'))]
+    event.update(environment_experience={'status':status,'place':'展馆','references':refs}, place_scope_id='gallery')
+    asyncio.run(arrival.deliver(event,{'observation_only':True}))
+    sent = proc.situation.propose.call_args.kwargs
+    sources = sent['field_sources']
+    expected = ([{'text':'系着蓝绳的门','source':'historical-a'}, {'text':'以前有一张地图','source':'historical-b'},
+                 {'text':'陶制门牌','source':'historical-c'}] if status != 'candidate' else [])
+    assert sources[SPATIAL_SCOPE]['known_features'] == expected
+    assert sent['changes'][SPATIAL_SCOPE] == '窗前是长桌'
+    assert 'known_features' not in sources['最近看见的交往']
+    relation = proc.situation.current('stone','visit')['fields']['最近看见的交往']
+    assert relation['evidence'] == [event['id'],frame] and not relation['support']['place_id']
+
+
+@pytest.mark.parametrize('status', ['consistent','candidate'])
+def test_identified_place_can_enter_a_quiet_field_without_a_new_layout_description(
+        tmp_path, store, desktop_capture, status):
+    from time import time
+    from jshi.situation import SituationStore, SPATIAL_SCOPE
+    proc = SimpleNamespace(situation=SituationStore(tmp_path/'situation.db'))
+    arrival = VisualArrival(proc,'stone',SimpleNamespace(store=store),desktop_capture,
+        conversation=lambda:SimpleNamespace(session_id='visit'),busy=lambda:False,text_wakes=None)
+    frame = store.add_frame('stone', image(), time(), 'camera', capture_id='test-desktop')
+    event = store.publish('stone',frame,'只看到近处的人。', reason='periodic_refresh',model='vision',
+        field={'spatial_observation':''})
+    event.update(place_scope_id='gallery', environment_experience={'status':status,'place':'展馆',
+        'references':[{'feature':'走廊有壁画','feature_source':'visual','visual_source':'earlier'}]})
+    asyncio.run(arrival.deliver(event, {'observation_only':True}))
+    rows = proc.situation.display('stone','visit')['fields']
+    if status == 'candidate':
+        assert not rows
+    else:
+        assert rows[0]['name'] == SPATIAL_SCOPE and '此处的既有经验：走廊有壁画' in rows[0]['value']
+        assert '最近已归入此处的取景' not in rows[0]['value']
+        assert proc.situation.witnessed_place('stone','gallery') is None
+
+
 def test_independent_live_views_build_unnamed_space_then_accept_a_name(tmp_path, store, desktop_capture):
     from time import time
     from jshi.situation import SituationStore, SPATIAL_SCOPE
@@ -154,7 +270,7 @@ def test_open_evidence_requires_new_material_in_the_same_capture():
     from jshi.vision.contact import ContactContinuity
     continuity = ContactContinuity()
     def observe(at, detail, image_key, session='s', question=''):
-        return continuity.observe(('stone', 'camera', session), at, '', [], True,
+        return continuity.observe(('stone', 'camera', session), at,
                                   interaction=detail, image=image_key, question=question)
     assert observe(1, '递卡片', 'image1') == '递卡片'
     assert not observe(3, '伸手递卡片', 'image1')
@@ -195,11 +311,12 @@ def test_followup_keeps_scope_and_original_capture_deadline(monkeypatch, age, sa
 @pytest.mark.parametrize(('interaction', 'category', 'question', 'expected'), [
     ('桌边的人把卡片摊开给旁边的人看。', '', '', '摊开给旁边的人看'),
     ('', '', '卡片上能看清字吗？', '卡片上能看清字吗'),
-    ('有人看向镜头。', '看向镜头', '卡片上能看清字吗？', '卡片上能看清字吗'),
+    ('有人看向镜头。', '看向镜头', '卡片上能看清字吗？', '有人看向镜头。'),
     ('有人看向镜头，另一个人从镜头边递进一张卡。', '看向镜头', '', '从镜头边递进一张卡'),
     ('有人看向镜头。', '看向镜头', '', '有人看向镜头。'),
-    ('看向镜头', '看向镜头', '', ''),
-    ('看向镜头', None, '', ''),
+    ('看向镜头', '看向镜头', '', '看向镜头'),
+    ('看向镜头', None, '', '看向镜头'),
+    ('', '', '', ''),
 ])
 def test_open_observation_reaches_review_once_from_periodic_field(store, interaction, category, question, expected):
     from time import time

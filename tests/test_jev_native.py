@@ -26,6 +26,24 @@ def run_native(prepare_failure=False, rows=1):
     return result,model,questions
 
 
+def test_native_prepare_reads_outstanding_questions_without_copying_the_full_field():
+    material = {'已有认识':{'本次现场线索':{'现场综述':'在站台等车。'}},
+                '本轮可引用材料':['I1'], '相关疑问':{'Q1':{'疑问':'站台还会变更吗？','状态':'待弄清'}}}
+    sent = []
+    def bridge(state, **kw):
+        sent.append(state['material'])
+        return native_answer(kw['questions']), defaults()
+    bridge.protocol = 'native-v3'
+    bridge.report = lambda *args:None
+    result = VoiceJEV(Model([]),mode='decision',fallback_models=[]).decide_batch('stone',
+        [{'n':1,'who':'P1','text':'现在出发吧','candidates':[{'who':'P1'}]}],[],
+        {'_decision_entry':bridge,'_situation_material':material})
+    assert result.judged and len(sent) == 2
+    first, prepare = sent
+    assert '在站台等车。' in first and '在站台等车。' not in prepare
+    assert '站台还会变更吗？' in first and '站台还会变更吗？' in prepare
+
+
 def test_native_replaces_both_generated_judgments():
     result,model,questions=run_native()
     assert not result.model_error and result.route=='main'

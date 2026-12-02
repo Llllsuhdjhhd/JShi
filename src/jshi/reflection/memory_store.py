@@ -134,7 +134,7 @@ class ReflectionMemoryStore:
                    (not ref.get('fields') or disputed[ref['revision']].intersection(ref['fields'])) for ref in refs)
 
     def situation_experiences(self, subject, scope, key, *, limit=3, people=None, places=None,
-                              _named_evidence=None):
+                              include_current_observation=True, _named_evidence=None):
         with self.connect() as db:
             result = []
             if limit <= 0:
@@ -164,8 +164,25 @@ class ReflectionMemoryStore:
                 result.append(item)
                 if len(result) >= limit:
                     break
-            if (scope=='place' and self.situation is not None and _named_evidence is None and len(result)<limit
+            if (scope=='place' and self.situation is not None and _named_evidence is None
                     and (places is None or key in places)):
+                observed = self.situation.witnessed_place(subject,key) if include_current_observation else None
+                origin = observed['source_refs'][0] if observed else {}
+                if origin.get('source') == 'place_statement':
+                    already_reviewed = any(
+                        isinstance(ref,dict) and ref.get('revision') == origin['revision']
+                        and set(origin['fields']).issubset(ref.get('fields',()))
+                        for item in result for ref in item['source_refs'])
+                    if not already_reviewed and all(item['content'] != observed['content'] for item in result):
+                        result.append(observed)
+                        result.sort(key=lambda item:item['revision'],reverse=True)
+                if people is None or people:
+                    presence = self.situation.place_person_experiences(subject,key,people=people,limit=limit)
+                    if presence:
+                        result.extend(presence)
+                        result.sort(key=lambda item:item['revision'],reverse=True)
+                if len(result) >= limit:
+                    return result[:limit]
                 for visit, evidence, revision in self.situation.named_visits(subject,key):
                     for item in self.situation_experiences(subject,'place',visit,limit=limit,
                             people=people,places=(visit,),_named_evidence=evidence):
@@ -175,8 +192,8 @@ class ReflectionMemoryStore:
                                            name_revision=revision))
                         if len(result)==limit:
                             return result
-                observed = self.situation.witnessed_place(subject,key)
-                if observed and all(item['content']!=observed['content'] for item in result):
+                if observed and origin.get('source') != 'place_statement' and all(
+                        row['content'] != observed['content'] for row in result):
                     result.append(observed)
             return result
 

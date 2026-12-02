@@ -144,13 +144,14 @@ def test_continuous_unnamed_place_becomes_retrievable_then_recalled_on_a_new_vis
     start = time()-180
     captures = SimpleNamespace(active=SimpleNamespace(capture_id='walk',accepting=True))
     process.vision = SimpleNamespace(store=store,config=store.config)
-    arrival = VisualArrival(process,'stone',process.vision,captures,conversation=lambda:None,
+    conversation = SimpleNamespace(session_id='conversation')
+    arrival = VisualArrival(process,'stone',process.vision,captures,conversation=lambda:conversation,
                             busy=lambda:False,text_wakes=None)
     def look(at, text, previous=None):
         frame = store.add_frame('stone',split_colors(),at,'front',capture_id='walk')
         field = {'scene_relation':'same','previous_frame':previous} if previous else {}
         observed = store.publish('stone',frame,text,model='vision',detections=LAYOUT,field=field)
-        arrival._record_space(observed,captures.active,'conversation',spatial_observation(observed))
+        arrival._record_space(observed,captures.active,conversation.session_id,spatial_observation(observed),'')
         return observed
 
     store.set_capture('stone','walk')

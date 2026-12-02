@@ -144,7 +144,7 @@ def test_all_gate_modes_get_text_even_with_legacy_image_opt_in(tmp_path,monkeypa
 def test_proactive_spoken_greeting_uses_only_anonymous_face_refs(spoken, people, context, expected):
     class Judge:
         def generate(self, request):
-            return ModelResponse(text=json.dumps({'encounter': '现场观察', 'route': 'speak', 'expression': spoken}),
+            return ModelResponse(text=json.dumps({'encounter': '现场观察', 'route': 'speak', 'recipient': '现场', 'expression': spoken}),
                                  model='test')
 
     material = {'视觉场与新图': {'场内代表图': [{'人物': people}]}, **context}

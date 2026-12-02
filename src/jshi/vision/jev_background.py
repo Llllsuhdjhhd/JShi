@@ -5,7 +5,8 @@ import logging
 from threading import Condition
 from time import monotonic, time
 
-from .brief_model import BriefModel
+from .brief_model import BriefModel, CONTACT_MARK
+from .contact import ContactContinuity
 from .brief_sheet import SAME_VIEW, prepare_brief_inputs
 
 
@@ -21,7 +22,7 @@ class BriefWorker:
         self.closed = False
         self.last_arrival = 0
         self.on_contact = on_contact
-        self.last_contact = None
+        self.contacts = ContactContinuity()
 
     def _deadline(self, captured):
         budget = min(self.config.brief_deadline_seconds, .75 * self.config.sample_seconds)
@@ -110,7 +111,6 @@ class BriefWorker:
             return
         timing = {key:prepared.context[key] for key in ('当前采样','距上次采样','旧场截止','距旧场截止','取景','观察间断')
                   if key in prepared.context}
-        from .brief_model import CONTACT_MARK
         contact = text.strip().startswith(CONTACT_MARK)
         text = text.strip().removeprefix(CONTACT_MARK).removeprefix('观察：').strip()[:self.config.brief_text_chars]
         if not text:
@@ -119,12 +119,14 @@ class BriefWorker:
                                        prepared.frames, prepared.since, scope['start_seq'], deadline,
                                        revision=scope['revision'], names=tuple((o, names.get(o)) for o in sorted(prepared.owners)),
                                        kind=prepared.kind, history_frame=prepared.history_frame, timing=timing)
-        if saved and contact and self.on_contact and not self.closed:
-            key = subject, scope['field_stream']
-            previous = self.last_contact
-            self.last_contact = key, scope['captured']
-            if previous is None or previous[0] != key or scope['captured'] - previous[1] >= 12:
-                self.on_contact(subject,frame,text)
+        if not saved or self.closed or not self.on_contact:
+            return
+        if contact:
+            scope_key = (subject, scope['start_seq'], scope['field_stream'])
+            cue = self.contacts.observe(scope_key, scope['captured'], interaction=text,
+                                        question='', image=frame)
+            if cue:
+                self.on_contact(subject, frame, cue)
 
     def close(self):
         with self.condition:

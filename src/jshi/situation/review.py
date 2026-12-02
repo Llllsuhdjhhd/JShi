@@ -4,6 +4,8 @@ from hashlib import sha256
 import json
 import unicodedata
 
+from . import budget
+
 
 def encoded(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
@@ -145,35 +147,53 @@ def _display(assertion, session):
     return text + ('（依据：' + excerpt(reason,200) + '）' if reason else '')
 
 
-def material(c, subject, process, session, visible):
-    """Host bindings and model references are built together inside the snapshot's read transaction."""
+def material(c, subject, process, session, visible, fields, *, now, chars, excluded=()):
+    """Select live disputes and bind only the references that fit this request."""
     if not process:
         return {}
-    pending = c.execute("""select * from situation_conflicts where subject=? and process=? and reviewable=1
-        and decision is null order by id limit 4""", (subject,process)).fetchall()
-    wanted = set(visible) | {row['field'] for row in pending}
+    rows = c.execute("""select c.*,f.revision as current_revision from situation_conflicts c
+        left join situation_fields f on f.subject_id=c.subject and f.process_id=c.process and f.name=c.field
+        where c.subject=? and c.process=? and c.reviewable=1 and c.decision is null""",(subject,process))
+    ranked = []
+    for row in rows:
+        if row['field'] in excluded:
+            continue
+        original, proposed = json.loads(row['original']), json.loads(row['proposal'])
+        involves_field = row['field'] in visible
+        unresolved_here = involves_field and row['current_revision'] == original.get('revision')
+        # A disagreement about the current version remains relevant. A dispute
+        # about a superseded moment recedes even when it is filed late.
+        score = budget.recency(now, proposed['occurred_at'], 1200) * (1 + involves_field) + unresolved_here
+        if score >= 0.25:
+            ranked.append((score, row, original, proposed))
+    ranked.sort(key=lambda item:(item[0],item[1]['id']),reverse=True)
+    refs, views = {}, {}
+    for _, row, original, proposed in ranked:
+        latest = fields.get(row['field'])
+        code = f'核{len(views)+1}'
+        item = {'范围':row['field'],'原先所据的判断':_display(original,session),'待复核的提议':_display(proposed,session)}
+        if not latest and row['current_revision']:
+            item['此后登记的判断'] = '当前已撤回该范围的判断'
+        elif latest and latest['revision'] != original.get('revision'):
+            item['此后登记的判断'] = _display(latest,session)
+        if proposed.get('reason'):
+            item['提议依据'] = excerpt(proposed['reason'],200)
+        size = budget.cost({code:item})
+        if size > chars:
+            continue
+        chars -= size
+        refs[code] = {'id':row['id'],'process_id':process,'field':row['field'],'revision':row['current_revision'] or 0}
+        views[code] = item
+    wanted = set(visible) | {r['field'] for r in refs.values()}
     if not wanted:
-        return {}
+        return {'has_pending_reviews':True} if ranked else {}
     scopes = {f"知{row['number']}":row['field'] for row in c.execute("""select number,field from situation_scopes where
         subject=? and process=? and field in (select value from json_each(?)) order by number""",
         (subject,process,encoded(sorted(wanted))))}
     context = {'已有认识范围':scopes}
-    refs, views = {}, {}
-    for i, row in enumerate(pending,1):
-        original, proposed = json.loads(row['original']),json.loads(row['proposal'])
-        latest = c.execute('select * from situation_fields where subject_id=? and process_id=? and name=?',
-                           (subject,process,row['field'])).fetchone()
-        code = f'核{i}'
-        refs[code] = {'id':row['id'],'process_id':process,'field':row['field'],'revision':latest['revision'] if latest else 0}
-        item = {'范围':row['field'],'原先所据的判断':_display(original,session),'待复核的提议':_display(proposed,session)}
-        if latest and latest['revision'] != original.get('revision'):
-            item['此后登记的判断'] = _display(state(latest),session)
-        if proposed.get('reason'):
-            item['提议依据'] = excerpt(proposed['reason'],200)
-        views[code] = item
     if views:
         context['待重审'] = views
-    return {'scope_refs':scopes, 'review_refs':refs, 'review_context':context}
+    return {'scope_refs':scopes, 'review_refs':refs, 'review_context':context, 'has_pending_reviews':bool(ranked)}
 
 
 def pending_decision(c, p, target, name, meta, old):

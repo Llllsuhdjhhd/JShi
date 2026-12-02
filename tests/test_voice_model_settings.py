@@ -6,15 +6,19 @@ from tests.test_voice import process, FakeCloud
 
 
 def test_situation_sidebar_without_camera_reads_full_current_process(process):
+    from time import time
     store = process.situation
+    now = time()
+    store.apply(store.propose('stone', session_id='web-text', source='main', source_id='earlier',
+        occurred_at=now - 2*86400, changes={'早先听见':'远处有人说话'}, live_fields=['早先听见']))
     full_text = '门边有一张折叠桌。' * 50
     proposal = store.propose('stone', session_id='web-text', source='main', source_id='turn-one',
-        occurred_at=10, changes={'布局': full_text, **{f'观察{i}': str(i) for i in range(13)}})
+        occurred_at=now-1, changes={'布局': full_text, **{f'观察{i}': str(i) for i in range(13)}})
     applied = store.apply(proposal)
     ledger = process.situation_questions
     question = {'ref':'new', 'question':'门边的人怎么称呼？', 'basis':'对方正在和我交谈', 'action':'retain'}
     frozen = ledger.read('stone', applied['process_id'])
-    assert ledger.accept('stone', applied['process_id'], frozen, question, evidence_id='heard', occurred_at=11)
+    assert ledger.accept('stone', applied['process_id'], frozen, question, evidence_id='heard', occurred_at=now)
 
     async def run():
         app = create_app(process, 'stone', VoiceConfig(''))
@@ -24,6 +28,7 @@ def test_situation_sidebar_without_camera_reads_full_current_process(process):
             result = await response.json()
             assert result['revision'] == applied['revision'] and len(result['fields']) == 14
             assert {'name':'布局', 'value':full_text, 'group':'过程认识'} in result['fields']
+            assert [row['name'] for row in result['detail_fields']] == ['早先听见']
             assert result['questions'] == [{'state':'待弄清', 'text':question['question']}]
             assert store.current('stone')['revision'] == applied['revision']
     asyncio.run(run())

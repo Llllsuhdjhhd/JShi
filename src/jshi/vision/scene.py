@@ -167,7 +167,7 @@ def names_current_place(text, quote, place):
 def explicitly_locates(text):
     """Distinguish locative grammar from an activity such as ‘我在看书’."""
     match = _LOCATION_STATEMENT.match(text.strip())
-    return bool(match and re.search(r'身处|位于|所在的地方|(?:地方|此地|此处|这儿|这里|这边)叫|^这(?:里|儿|边|地方|个地方)?(?:就)?在$', match['intro']))
+    return bool(match and re.search(r'身处|位于|所在的地方|(?:地方|此地|此处)(?:就)?是|(?:地方|此地|此处|这儿|这里|这边)叫|^这(?:里|儿|边|地方|个地方)?(?:就)?在$', match['intro']))
 
 
 def relative_place(place):
@@ -265,13 +265,32 @@ def visual_details(description):
     return details
 
 
+def _observed_frame(snapshot):
+    return bool(snapshot and snapshot.get('frame') and snapshot.get('description_frame') == snapshot['frame']
+                and snapshot.get('captured') and snapshot.get('described_at') == snapshot['captured']
+                and snapshot.get('model')
+                and snapshot.get('reason') not in ('observation_result','recall_image','main_image','sample','local_detection')
+                and (snapshot.get('envelope') or {}).get('source') != 'photo')
+
+
+def recognized_place(snapshot):
+    """A trusted binding on this live exposure can survive a sparse description."""
+    experience = (snapshot or {}).get('environment_experience') or {}
+    return bool(_observed_frame(snapshot) and snapshot['model'] != 'local' and snapshot.get('place_scope_id')
+                and experience.get('status') in ('reported', 'consistent') and experience.get('place'))
+
+
+def interaction_observation(snapshot):
+    """A relation seen in the bound camera frame, independently from the decision to speak."""
+    if not _observed_frame(snapshot) or (snapshot['model'] == 'local' and snapshot.get('reason') != 'brief_contact'):
+        return ''
+    contact = (snapshot.get('field') or {}).get('contact')
+    return contact.strip() if isinstance(contact, str) and contact.strip().rstrip('。') not in ('无', '无明确招呼') else ''
+
+
 def spatial_observation(snapshot):
     """Space visible in this independent live exposure, without guessing a place name."""
-    if (not snapshot or not snapshot.get('frame') or snapshot.get('description_frame') != snapshot['frame']
-            or not snapshot.get('captured') or snapshot.get('described_at') != snapshot['captured']
-            or snapshot.get('model') in (None,'','local')
-            or snapshot.get('reason') in ('observation_result','recall_image','main_image','sample','local_detection')
-            or (snapshot.get('envelope') or {}).get('source')=='photo'):
+    if not _observed_frame(snapshot) or snapshot['model'] == 'local':
         return ''
     field = snapshot.get('field') or {}
     dedicated = field.get('spatial_observation')

@@ -26,16 +26,23 @@ def test_face_name_heard_with_a_variant_requires_an_independently_known_owner(pr
         try:
             source = SpeakerEvidence('a','', '', 'unknown', 'unassigned_audio')
             utterance = SceneUtterance('我是陆兴。',source,0,500,input_id='current')
+            before = process.profiles.list()
             assert c._owner_of_spoken_name(utterance,'陆兴','lux-id') == 'lux-id'
-            assert c._owner_of_spoken_name(utterance,'陆兴','') != 'lux-id'
+            spaced = SceneUtterance('我是 Lu X。', source, 0, 500, input_id='latin')
+            assert c._owner_of_spoken_name(spaced,'Lu X','lux-id') == 'lux-id'
+            assert not c._owner_of_spoken_name(spaced,'Lu X','')
+            assert not c._owner_of_spoken_name(utterance,'陆兴','')
+            assert process.profiles.list() == before
+            unresolved = store.name_claim('stone',c.session_id,'current')
+            assert not unresolved['person'] and unresolved['original_text'] == '我是陆兴。'
             assert process.profiles.get('lux-id').aliases == ('陆信',)
         finally:
             await c.close()
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('visible', [True, False])
-def test_microphone_self_introduction_can_recognize_face_on_next_visit(process, tmp_path, visible):
+@pytest.mark.parametrize(('visible', 'asr_name'), [(True,'陆信'), (False,'陆信'), (True,'Lu X')])
+def test_microphone_self_introduction_can_recognize_face_on_next_visit(process, tmp_path, visible, asr_name):
     from jshi.recognition import CarrierEntry
     from jshi.voice.audio_buffer import SessionAudio
     from jshi.voice.contracts import Transcript
@@ -53,7 +60,7 @@ def test_microphone_self_introduction_can_recognize_face_on_next_visit(process, 
     def reply(request):
         assert 'self_introduction' in request.input_text
         result = {'i':1, 'person':'P1', 'certainty':'confirmed', 'why':'同句已经匹配登记声纹',
-                  'face_name_answer': {'name':'陆信','basis':1} if visible else 'unconfirmed'}
+                  'face_name_answer': {'name':asr_name,'basis':1} if visible else 'unconfirmed'}
         return entry(items=[result], front={'route':'main','level':2})
     model = Model([reply, main_preparation()])
     async def run():
@@ -72,12 +79,12 @@ def test_microphone_self_introduction_can_recognize_face_on_next_visit(process, 
         c = VoiceConversation(process,'stone',FakeCloud(),send,jev=VoiceJEV(model,mode='split',fallback_models=[]),
                               sample_source=audio,input_pause_s=.01)
         try:
-            await c.accept(Transcript('我是陆信啊。','track', 300, 900, True, voiceprint_id='known',
+            await c.accept(Transcript(f'我是{asr_name}啊。','track', 300, 900, True, voiceprint_id='known',
                                       confidence=.95, input_id='mic-intro'))
             await asyncio.wait_for(c.queue.join(),4)
             assert any(r.purpose == 'voice_jev_entry' and 'self_introduction' in r.input_text for r in model.requests)
             assert any(e.get('type') == 'identity_final' and e['speaker']['object_id'] == 'lux-id' for e in events)
-            assert c.identities.acquaintance.context('stone','lux-id')['reported_name'] == '陆信'
+            assert c.identities.acquaintance.context('stone','lux-id')['reported_name'] == asr_name.replace(' ','')
             assert bool(PersonPhotos(tmp_path).get('stone','lux-id')) == visible
             again = LocalFaces(tmp_path,cfg,extractor=extract).analyze(picture,subject='stone')
             assert again['faces'][0]['object_id'] == ('lux-id' if visible else '')
@@ -107,7 +114,7 @@ def test_an_identity_reminder_addresses_the_listener_and_refers_to_an_outstandin
                                   'fast_reminder_unplayed',
                                   'overlap', 'two_faces', 'new_capture', 'not_played', 'missing_observation', 'before_answer',
                                   'invented_name', 'invented_observation', 'bracket', 'bracket_offscreen', 'statement',
-                                  'intro_known','intro_offscreen','intro_weak','intro_changed_face','intro_no_observation',
+                                  'intro_known','intro_offscreen','intro_conflicting_name','intro_weak','intro_changed_face','intro_no_observation',
                                   'intro_overlap','intro_two_faces','intro_brief'])
 def test_open_spoken_name_is_bound_only_after_the_visible_person_answers(process, tmp_path, case):
     from jshi.core.main_input import entry_assessments
@@ -137,7 +144,8 @@ def test_open_spoken_name_is_bound_only_after_the_visible_person_answers(process
     spoken = '你还需要些水吗？' if case == 'irrelevant' else '方便告诉我怎么称呼你吗？'
     if case == 'statement':
         spoken = '你好，很高兴见到你。'
-    answer = '我是 Lux。'
+    reported_name = '陆广' if case == 'intro_conflicting_name' else 'Lux'
+    answer = f'我是 {reported_name}。'
     visual_reply = spoken
     received = []
 
@@ -145,7 +153,7 @@ def test_open_spoken_name_is_bound_only_after_the_visible_person_answers(process
         def generate(self, request):
             if request.purpose == 'voice_jev_reply':
                 data = ({'route': 'main', 'expression': ''} if case == 'main_question' else
-                        {'route': 'speak', 'expression': visual_reply})
+                        {'route': 'speak', 'recipient': '现场', 'expression': visual_reply})
             elif request.purpose == 'voice_jev_entry':
                 received.append(request)
                 item = {'i': 1, 'person': 'unknown', 'certainty': 'unknown', 'why': '本句没有独立的实名确认'}
@@ -156,7 +164,7 @@ def test_open_spoken_name_is_bound_only_after_the_visible_person_answers(process
                 elif case in ('offscreen', 'bracket_offscreen', 'intro_offscreen'):
                     item['face_name_answer'] = 'unconfirmed'
                 elif 'face_name_exchange' in request.input_text:
-                    item['face_name_answer'] = {'name': 'Lin' if case == 'invented_name' else 'Lux',
+                    item['face_name_answer'] = {'name': 'Lin' if case == 'invented_name' else reported_name,
                                                 'basis': [1, 2] if case == 'bracket' else 99 if case == 'invented_observation' else 1}
                 data = entry(control='keep', items=[item], front={'route': 'main', 'level': 2})
             elif request.purpose == 'voice_jev_handoff':
@@ -363,7 +371,7 @@ def test_spoken_face_confirmation_and_next_encounter(process,tmp_path,case):
 
     class Model:
         def generate(self,request):
-            return ModelResponse(text='{"route":"speak","expression":"听声音很像你，是lux吗？","pending":""}',model='test')
+            return ModelResponse(text='{"route":"speak","recipient":"核对","expression":"听声音很像你，是{称呼}吗？","pending":""}',model='test')
 
     async def scenario():
         nonlocal count
@@ -415,3 +423,85 @@ def test_spoken_face_confirmation_and_next_encounter(process,tmp_path,case):
     recognized=next_visit.analyze(picture,subject='stone')['faces'][0]
     assert recognized['object_id']==('lux-id' if case=='confirmed' else '')
     assert bool(PersonPhotos(tmp_path).get('stone','lux-id')) == (case=='confirmed')
+
+
+@pytest.mark.parametrize('new_person', ['luguang', 'unregistered', 'unavailable'])
+def test_name_conflict_rechecks_the_speech_frame_when_another_person_inherits_a_named_track(process, tmp_path, new_person):
+    import sqlite3
+    from io import BytesIO
+    from PIL import Image
+    from jshi.recognition import ObjectProfile
+    from jshi.vision.faces import FaceReferences
+    from jshi.vision.evidence import visible_people
+
+    config = VisionConfig(face_enabled=True, portrait_enabled=True)
+    store = VisionStore(tmp_path/'vision', config)
+    service = process.vision = VisionService(store, config)
+    store.set_capture('stone', 'one-camera')
+    process.profiles.create(ObjectProfile('visitor-id', '陆广', status='confirmed'))
+    gallery = service.faces.references = FaceReferences(tmp_path, config)
+    for owner, vector, color in [('lux-id',[1,0,0],'red'), ('visitor-id',[0,1,0],'green')]:
+        ref = gallery.match_or_enroll('stone', vector, image(color))
+        gallery.bind('stone', ref['face'], owner, basis='manual')
+    sampled = []
+    def extract(data):
+        with Image.open(BytesIO(data)) as picture:
+            values = picture.convert('RGB').getpixel((0,0))
+        band = max(range(3), key=values.__getitem__)
+        sampled.append(band)
+        return [{'box':[.1,.1,.3,.4], 'feature':[int(i==band) for i in range(3)], 'image':image(['red','green','blue'][band])}]
+    service.faces.extractor = extract
+    start = time()-5
+    frames = []
+    for n, color in enumerate(['red', 'green' if new_person=='luguang' else 'blue', 'red']):
+        at = start + n
+        frame = store.add_frame('stone', image(color), at, 'camera', capture_id='one-camera')
+        frames.append(frame)
+        measurement = service.faces.analyze(store.image(frame,'stone'), subject='stone', frame=frame, observed_at=at,
+              detections=[{'class':'person','track':7,'box':[0,0,1,1]}], track_view=('camera','one-camera'))
+        evidence = {'module':'face','frame':frame,'status':'completed','observed_at':at,'result':measurement}
+        store.add_evidence('stone', frame, [evidence])
+    recorded = store.evidence(frames[1], 'stone')
+    stale = visible_people({'frame':frames[1], 'captured':start+1, 'analysis':recorded})
+    assert list(stale) == ['lux-id'] and '人体轨迹延续' in stale['lux-id']
+    sampled.clear()  # From here on, count only rereads of already captured images.
+    async def scenario():
+        async def send(_): pass
+        c = VoiceConversation(process, 'stone', FakeCloud(), send)
+        try:
+            c.identities.acquaintance.record_name_claim('stone','before','written','Lux','拼作 Lux','text_self_report',
+                                                         person='lux-id', certainty='confirmed')
+            c.identities.introduce('7','陆广',input_id='self-report',original_text='我叫陆广',speaker=c.identities.unassigned)
+            def row():
+                return {'source':'voice','voice_evidence':{}, 'candidates':[]}
+            line = SceneUtterance('我叫陆广', c.identities.unassigned,0,200,input_id='self-report',
+                                  recorded_start_at_ms=(start+.9)*1000,recorded_end_at_ms=(start+1.1)*1000)
+            samples = store.speech_face_samples('stone','',frames[2],include_observation=True,include_frame=True)
+            candidates = [(at,c._visible_candidates(people),lone,obs,frame) for at,people,lone,obs,frame in samples]
+            material = row()
+            c._attach_speech_faces(material,line,candidates,False)
+            target = material.pop('_tracked_face_frame')
+            assert target == (frames[1], start+1)
+            # An ordinary utterance without a conflicting name keeps the existing path.
+            quiet = row()
+            c._attach_speech_faces(quiet, line, candidates, False)
+            from dataclasses import replace
+            await c._compare_face_for_name(quiet, replace(line, input_id='ordinary'), quiet.pop('_tracked_face_frame'), service)
+            assert sampled == []
+            if new_person == 'unavailable':
+                service.faces.references = None
+            with sqlite3.connect(gallery.path) as db:
+                before = db.execute('select count(*) from samples').fetchone()
+                await c._compare_face_for_name(material, line, target, service)
+                assert db.execute('select count(*) from samples').fetchone() == before
+            assert [c.code_owner[p['who']] for p in material['candidates']] == (['visitor-id'] if new_person=='luguang' else [])
+            assert sampled == ([] if new_person=='unavailable' else [1 if new_person=='luguang' else 2])
+            assert '本句' in material['voice_evidence']['frame_observation']
+            assert store.evidence(frames[1], 'stone') == recorded
+            assert gallery.bound_objects('stone',['F1','F2']) == {'F1':'lux-id','F2':'visitor-id'}
+        finally:
+            await c.close()
+    try:
+        asyncio.run(scenario())
+    finally:
+        service.close()

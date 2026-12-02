@@ -34,8 +34,8 @@ def single_face(store, subject, frame):
         if row['status'] != 'completed' or row['observed_at'] != scope['captured']:
             continue
         result = row.get('result') or {}
-        if row['module'] == 'local_detection' and sum(
-                obj.get('class') == 'person' for obj in result.get('detections', ())) > 1:
+        if row['module'] == 'local_detection' and (result.get('raw_person_count', 0) > 1 or sum(
+                obj.get('class') == 'person' for obj in result.get('detections', ())) > 1):
             return None
         if row['module'] == 'face':
             found.extend(result.get('faces', ()))

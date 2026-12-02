@@ -2,7 +2,6 @@
 
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from itertools import islice
 import json
 import math
 from pathlib import Path
@@ -10,11 +9,14 @@ import sqlite3
 from time import time
 from typing import Mapping
 from uuid import uuid4
+from jshi.core.media import VISUAL_CONTACT_SECONDS
 
-from . import review, spatial as space
+from . import budget, review, spatial as space
 
 
 SPATIAL_SCOPE = '所处空间'
+VISUAL_INTERACTION = '最近看见的交往'
+SUMMARY_SCOPE = '现场综述'
 
 
 @dataclass(frozen=True)
@@ -61,14 +63,66 @@ def _group(field, session_id):
     return '过程认识' if current else '此前留下的认识'
 
 
-def _compact(fields, session_id):
-    result = {}
-    now = time()
-    for name, field in islice(fields.items(), 12):
-        state = field['support'].get('space') if name == SPATIAL_SCOPE else None
+def _compact(fields, session_id, now, people, places, field_chars, interaction_frame=None):
+    """Rank actual field assertions, then fit whole claims with their scope labels."""
+    candidates = []
+    summary = fields.get(SUMMARY_SCOPE)
+    for name, field in fields.items():
+        support = field['support']
+        state = support.get('space') if name == SPATIAL_SCOPE else None
+        same_session = bool(session_id and field['session_id'] == session_id)
+        if name == VISUAL_INTERACTION and (not same_session or not 0 <= now-field['occurred_at'] < VISUAL_CONTACT_SECONDS
+                or interaction_frame is not None and interaction_frame not in field['evidence']):
+            continue  # Historical actions stay in storage, not in the current visual decision.
+        if (summary and same_session and summary['session_id'] == session_id and field['live']
+                and name.startswith(('现场理解-本句','现场理解-本批')) and field['revision'] <= summary['revision']
+                and budget.recency(now, summary['occurred_at'], 600) >= 0.25):
+            continue  # Legacy turn-attribution notes covered by this session's newer overview.
+        anchored = bool(people.intersection(support.get('person_ids', ())) or
+                        support.get('place_id') in places)
+        durable = not field['live'] or bool(state and (state.get('label') or state.get('comparison_refs') or (same_session and state.get('place_id'))))
+        # Elapsed time discounts a transient observation faster than an accumulated
+        # understanding. A newly grounded durable relation can matter again on a revisit.
+        relevance = budget.recency(now, field['occurred_at'], 3600 if durable else 600)
+        strength = 1 + 0.5 * same_session + 0.5 * durable + min(len(field['evidence']), 3) / 6
+        score = relevance * strength + anchored * (2 if durable else relevance)
+        if score < 0.25:
+            continue
         value = space.material(state, now, compact=True) if state else review.excerpt(field['value'])
-        result.setdefault(_group(field, session_id), {})[name] = value
-    return result
+        if name == VISUAL_INTERACTION:
+            value = f"约{round(now-field['occurred_at'])}秒前的采样：{value}"
+        group = _group(field, session_id)
+        if field['live'] and same_session and relevance < 0.5:
+            group = '本次会话较早所见（当前待核）'
+        if state and same_session and places and state.get('label') and state.get('place_id') not in places:
+            group = '此前确认的地点（与本次取景的关系待核）'
+        candidates.append((name, value, group, score, field['revision']))
+
+    # Give orientation the first slot when it is still relevant. The other
+    # candidates compete for the same remaining budget across groups.
+    priority = {SPATIAL_SCOPE:2, SUMMARY_SCOPE:1}
+    candidates.sort(key=lambda v: (priority.get(v[0], 0), v[3], v[4]), reverse=True)
+    core_count = sum(row[0] in priority for row in candidates)
+    core_chars = field_chars // max(core_count, 1) - 24
+    context, selected = {}, {}
+    # Once the model has formed a current overview, leave space for only a few
+    # supporting claims. The full per-field baseline remains available to the UI.
+    has_overview = bool(session_id and summary and summary['session_id'] == session_id and
+                        any(r[0] == SUMMARY_SCOPE for r in candidates))
+    detail_chars = field_chars // 3 if has_overview else field_chars
+    for name, value, group, _, _ in candidates:
+        if core_chars >= 60 and name in priority:
+            value = review.excerpt(value, core_chars)
+        chars = budget.cost({name:value}) + (budget.cost(group) + 3 if group not in context else 1)
+        if name not in priority and chars > detail_chars:
+            continue
+        if chars <= field_chars:
+            if name not in priority:
+                detail_chars -= chars
+            context.setdefault(group, {})[name] = value
+            selected[name] = group
+            field_chars -= chars
+    return context, selected
 
 
 def _project(item, details, shared=()):
@@ -107,6 +161,10 @@ _VISIBLE = "e.status in ('applied','partial','started','ended','reviewed')"
 
 class SituationStore:
     def __init__(self, path):
+        self.place_experiences = None
+        self.bound_face_owners = None
+        self.active_place_sources = None
+        self.profiles = None
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # Add independent tables. Existing subject and memory schemas own their own migrations.
@@ -145,7 +203,17 @@ class SituationStore:
                 create table if not exists witnessed_place_experiences(
                     subject text not null, place text not null, event_id integer not null,
                     primary key(subject,place));
+                create table if not exists place_person_sightings(
+                    subject text not null, place text not null, person text not null, face text not null,
+                    stream text not null, visit integer not null, frame text not null, event_id integer not null,
+                    primary key(subject,place,person,face,visit));
+                create table if not exists situation_place_confirmations(
+                    subject text not null, place text not null, revision integer not null,
+                    retry_after real not null default 0,
+                    primary key(subject,place));
                 create index if not exists situation_place_revision on situation_events(subject_id,place_id,revision);
+                create index if not exists situation_spoken_place_revision
+                    on situation_events(subject_id,place_id,revision) where source='place_statement';
                 create table if not exists situation_refs (
                     subject_id text not null, kind text not null, reference text not null, event_id integer not null,
                     primary key(subject_id,kind,reference,event_id)
@@ -175,35 +243,103 @@ class SituationStore:
         row = c.execute('select * from situation_heads where subject_id=?', (subject_id,)).fetchone()
         return row or {'process_id':'', 'revision':0, 'last_occurred':0.0}
 
-    def current(self, subject_id, session_id=''):
-        """Read the shared write baseline and its compact model context in one transaction."""
+    @staticmethod
+    def _fields(c, subject_id, process_id):
+        rows = c.execute("""select name,value,live,revision,session_id,source,source_id,occurred_at,evidence,support
+            from situation_fields where subject_id=? and process_id=? and value is not null order by name""",
+            (subject_id, process_id))
+        return {row['name']: {**dict(row), 'live':bool(row['live']), 'evidence':json.loads(row['evidence']),
+                              'support':json.loads(row['support'])} for row in rows}
+
+    def _shared_view(self, c, subject, fields, session, now, people, places, chars, interaction_frame=None):
+        """Resolve the stored place binding only within the currently grounded session."""
+        people, places = set(people), set(places)
+        context, visible = _compact(fields, session, now, people, places, chars, interaction_frame)
+        row = fields.get(SPATIAL_SCOPE, {})
+        state = row.get('support', {}).get('space') or {}
+        key = state.get('place_id')
+        if (SPATIAL_SCOPE not in visible or not key or not state.get('label')
+                or not session or row.get('session_id') != session or state.get('pending')
+                or places and key not in places):
+            return context, visible, state
+        # Only place-wide knowledge is shared with the sidebar and all thinkers.
+        # Personal recollections are selected separately for their actual audience.
+        items = self.place_experiences.situation_experiences(subject, 'place', key, limit=3,
+            people=(), places=(key,), include_current_observation=False) if self.place_experiences else ()
+        recall = [item['content'] for item in items if item.get('content') and item['content'] not in row['value']]
+        # On a revisit the newest witnessed-place pointer soon points at this visit.
+        # Bound the indexed lookup to observations made before this place was established here.
+        if since := state.get('visit_revision'):
+            previous = c.execute("""select json_extract(e.field_details, '$."所处空间".support.space.views')
+                from situation_events e where e.subject_id=? and e.place_id=? and e.revision<?
+                and e.source in (?,?) and json_array_length(e.field_details,'$."所处空间".support.space.views')>0
+                and not exists(select 1 from situation_invalidations i where i.subject=e.subject_id
+                               and i.revision=e.revision and i.field=?)
+                order by e.revision desc limit 1""", (subject,key,since,space.VISUAL_SOURCE,space.NAMING_SOURCE,SPATIAL_SCOPE)).fetchone()
+            if previous:
+                recall.extend(v['text'] for v in json.loads(previous[0]) if v['text'] not in row['value'])
+        if recall:
+            enriched = dict(state, reflected=recall)
+            view = dict(fields)
+            view[SPATIAL_SCOPE] = dict(row, support={**row['support'], 'space':enriched})
+            updated, chosen = _compact(view, session, now, people, places, chars, interaction_frame)
+            if SPATIAL_SCOPE in chosen:
+                return updated, chosen, enriched
+        return context, visible, state
+
+    def current(self, subject_id, session_id='', *, people=(), places=(), field_chars=budget.FIELD_CHARS,
+                review_chars=budget.REVIEW_CHARS, interaction_frame=None):
+        """Read the full write baseline and its budgeted model view in one transaction."""
         with self._transaction() as c:
             head = self._head(c, subject_id)
-            rows = c.execute("""select name,value,live,revision,session_id,source,source_id,occurred_at,evidence,support
-                from situation_fields where subject_id=? and process_id=? and value is not null
-                order by (name=?) desc,revision desc,name""", (subject_id,head['process_id'],SPATIAL_SCOPE))
-            fields = {row['name']: {**dict(row), 'live':bool(row['live']), 'evidence':json.loads(row['evidence']),
-                                    'support':json.loads(row['support'])}
-                      for row in rows}
-            extras = review.material(c,subject_id,head['process_id'],session_id,islice(fields,12))
+            fields = self._fields(c, subject_id, head['process_id'])
+            now = time()
+            context, visible, _ = self._shared_view(c, subject_id, fields, session_id, now, people, places, field_chars, interaction_frame)
+            extras = review.material(c,subject_id,head['process_id'],session_id,visible,fields,now=now,chars=review_chars,
+                                     excluded=() if VISUAL_INTERACTION in visible else (VISUAL_INTERACTION,))
             return {'scope_refs':{}, 'review_refs':{}, 'review_context':{}, **extras, 'process_id':head['process_id'], 'revision':head['revision'], 'session_id':session_id,
-                    'fields':fields, 'context':_compact(fields, session_id)}
+                    'fields':fields, 'context':context}
 
     def context(self, subject_id, session_id=''):
         return self.current(subject_id, session_id)['context']
 
     def observe_space(self, subject_id, session_id, *, scene, frame, snapshot, at, text,
-                      compared_frame='', label='', place_id='', label_refs=(), place_relation=''):
-        """Record an independently observed view even when no turn is taken."""
-        if not (session_id and scene and frame and snapshot and text):
+                      compared_frame='', label='', place_id='', label_refs=(), place_relation='',
+                      references=(), interaction='', perspective='', brief=False, face_witnesses=None):
+        """Record independently grounded parts of this view even when no turn is taken."""
+        if not (session_id and frame and snapshot):
             return
         evidence = (snapshot, frame)
-        meta = {'scene': list(scene), 'place_relation':place_relation, 'compared_frame': compared_frame if compared_frame != frame else '',
-                'label': label if place_id else '',
-                'label_refs': _ids(label_refs)}
+        changes, sources = {}, {}
+        if scene and (text or label and place_id):
+            known = {}
+            if label and place_id:
+                for ref in references:
+                    feature = (ref.get('feature') or '').strip()
+                    source = (ref.get('visual_source') or '').strip()
+                    feature_at = ref.get('feature_captured')
+                    if (ref.get('feature_source') == 'visual' and source and source != snapshot
+                            and (feature_at is None or feature_at < at)
+                            and 0 < len(feature) <= 160 and ref.get('place', label) == label):
+                        known.setdefault(feature, source)
+                        if len(known) == 3:
+                            break
+            changes[SPATIAL_SCOPE] = text or label
+            sources[SPATIAL_SCOPE] = {
+                'scene': list(scene), 'place_relation':place_relation, 'place_id':place_id,
+                'compared_frame': compared_frame if compared_frame != frame else '',
+                'label': label if place_id else '', 'label_refs': _ids(label_refs), 'place_only':not text,
+                'known_features':[{'text':f,'source':s} for f,s in known.items()]}
+            if label and place_id and face_witnesses:
+                sources[SPATIAL_SCOPE].update(face_witnesses=face_witnesses, frame=frame)
+        if interaction:
+            changes[VISUAL_INTERACTION] = f'匠石从绑定镜头看到，{interaction}'
+            sources[VISUAL_INTERACTION] = {'reason':perspective, 'brief':brief}
+        if not changes:
+            return
         proposal = self.propose(subject_id, session_id=session_id, source=space.VISUAL_SOURCE,
-            source_id=snapshot, occurred_at=at, changes={SPATIAL_SCOPE:text}, evidence=evidence,
-            field_sources={SPATIAL_SCOPE:meta}, place_id=place_id, live_fields=(SPATIAL_SCOPE,))
+            source_id=snapshot, occurred_at=at, changes=changes, evidence=evidence,
+            field_sources=sources, live_fields=changes)
         return self.apply(proposal)
 
     def name_observed_space(self, subject_id, frozen, *, scene, label, place_id, quote, input_id,
@@ -219,19 +355,23 @@ class SituationStore:
         return self.apply(proposal)
 
     def display(self, subject_id, session_id, *, questions=None):
-        """Show spatial orientation first, followed by the other fields in latest-change order."""
+        """Expand the selected working view for display, in the same priority order."""
         with self._transaction() as c:
             head = self._head(c, subject_id)
-            rows = c.execute("""select name,value,live,session_id,support from situation_fields
-                where subject_id=? and process_id=? and value is not null
-                order by (name=?) desc,revision desc,name""", (subject_id, head['process_id'],SPATIAL_SCOPE))
+            baseline = self._fields(c, subject_id, head['process_id'])
             fields = []
             now = time()
-            for row in rows:
-                state = json.loads(row['support']).get('space') if row['name'] == SPATIAL_SCOPE else None
-                fields.append({'name':row['name'], 'value':space.material(state, now, compact=False) if state else row['value'],
-                               'group':_group(row, session_id)})
-            return {'revision': head['revision'],
+            _, visible, space_state = self._shared_view(c, subject_id, baseline, session_id, now, (), (), budget.FIELD_CHARS)
+            for name, group in visible.items():
+                row = baseline[name]
+                state = space_state if name == SPATIAL_SCOPE else None
+                fields.append({'name':name, 'value':space.material(state, now, compact=False) if state else row['value'],
+                               'group':group})
+            detail_fields = [
+                {'name':name, 'value':row['value'], 'group':'本次会话留存的线索（按记录先后倒序）'}
+                for name, row in sorted(baseline.items(), key=lambda item:item[1]['revision'], reverse=True)
+                if name not in visible and session_id and row['session_id'] == session_id]
+            return {'revision': head['revision'], 'detail_fields':detail_fields,
                     'questions': questions.open_items(c, subject_id, head['process_id']) if questions else [],
                     'fields':fields}
 
@@ -323,9 +463,29 @@ class SituationStore:
                 ((p.subject_id,kind,member,event['event_id'],name) for kind,member in members))
         spatial = details.get(SPATIAL_SCOPE, {})
         support = spatial.get('support', {}).get('space', {})
+        meta = explicit.get(SPATIAL_SCOPE, {})
+        if (p.source == space.VISUAL_SOURCE and meta.get('face_witnesses') and not support.get('pending')
+                and meta.get('place_id') == spatial.get('place_id') and meta.get('label') == support.get('label')):
+            # Keep one source per face and visit rather than counting camera frames.
+            # If that observation is corrected, a later valid frame can replace it.
+            c.executemany("""insert into place_person_sightings values(?,?,?,?,?,?,?,?)
+                on conflict(subject,place,person,face,visit) do update set
+                frame=excluded.frame,event_id=excluded.event_id where exists(
+                  select 1 from situation_invalidations i join situation_events e
+                    on e.subject_id=i.subject and e.revision=i.revision
+                  where e.event_id=place_person_sightings.event_id and i.field='所处空间')""",
+                ((p.subject_id, spatial['place_id'], person, face, meta['scene'][0], support['visit_revision'],
+                  meta['frame'], event['event_id'])
+                 for face, person in meta['face_witnesses'].items()))
         if p.source in (space.VISUAL_SOURCE,space.NAMING_SOURCE) and spatial.get('place_id') and support.get('views'):
             c.execute('insert or replace into witnessed_place_experiences values(?,?,?)',
                       (p.subject_id,spatial['place_id'],event['event_id']))
+        if p.source in (space.NAMING_SOURCE, 'place_statement'):
+            for name, field in details.items():
+                if (name in (SPATIAL_SCOPE, '地点陈述') and changes.get(name) and field['place_id']
+                        and p.source_id in field['evidence'] and not field.get('historical_only')):
+                    c.execute('insert or replace into situation_place_confirmations(subject,place,revision) values(?,?,?)',
+                              (p.subject_id, field['place_id'], revision))
         return SituationStore._receipt(event)
 
     @staticmethod
@@ -361,6 +521,11 @@ class SituationStore:
             original = review.state(old)
             observed = assertion['occurred_at']
             visual_write = spatial and p.source == space.VISUAL_SOURCE and bool(meta.get('scene'))
+            interaction_view = submitted == VISUAL_INTERACTION and p.source == space.VISUAL_SOURCE
+            if interaction_view and old and (observed < old['occurred_at'] or
+                    observed == old['occurred_at'] and meta.get('brief')):
+                # A previous interaction can differ without disputing a later observation.
+                continue
             prior_space = space.prior_views(original, p.session_id) if spatial else {}
             naming = spatial and p.source == space.NAMING_SOURCE
             if naming and (not prior_space or prior_space.get('scene') != meta.get('scene')
@@ -378,7 +543,8 @@ class SituationStore:
             conflict = review.pending_decision(c,p,target,name,meta,old) if token and not blocked else None
             decision = meta.get('decision','')
             outdated = old and (old['revision'] > p.base_revision or old['occurred_at'] > observed)
-            if old and (visual_write or same_view) and old['occurred_at'] <= observed:
+            newer_visual_relation = interaction_view and old and old['source'] == space.VISUAL_SOURCE
+            if old and (visual_write or same_view or newer_visual_relation) and old['occurred_at'] <= observed:
                 outdated = False
             if naming and (old['source'] == space.VISUAL_SOURCE or p.source_id in original['evidence']):
                 # A later view of the same scene or this answer's own cognitive write can arrive first.
@@ -403,7 +569,8 @@ class SituationStore:
                 review.challenge(c,p,target,name,old,assertion,time(),
                     reviewable=bool(not decision and not blocked and not wrong_time and old and not invalid_alias and not repeated))
                 continue
-            if repeated and not decision and (not bound or prior_alias == name):
+            fresh_interaction = interaction_view and old and observed > old['occurred_at'] and independent
+            if repeated and not fresh_interaction and not decision and (not bound or prior_alias == name):
                 continue
             support = {'reason':assertion['reason'], 'observations':[{k:assertion[k] for k in ('source','source_id','occurred_at','evidence','session_id')}]}
             if conflict:
@@ -476,6 +643,9 @@ class SituationStore:
             else:
                 state = None
             if state:
+                if state.get('label') and state.get('place_id') and (
+                        not state.get('visit_revision') or state.get('place_id') != prior_space.get('place_id')):
+                    state['visit_revision'] = revision
                 value = assertion['value'] = space.compose(state)
                 pending = state.get('pending')
                 if pending and not naming and (visual_write or set(pending['refs']).intersection(assertion['evidence'])):
@@ -580,13 +750,83 @@ class SituationStore:
                   and i.revision=n.revision and i.field=?)""",(subject,place,SPATIAL_SCOPE))
             return [(r['visit'],set(json.loads(r['evidence'])),r['revision']) for r in rows]
 
+    def place_person_experiences(self, subject, place, *, people, limit):
+        """Historical presence only; keep the original visit and binding independently checkable."""
+        if limit <= 0 or (people is not None and not people) or self.bound_face_owners is None or self.profiles is None:
+            return []
+        with self._transaction() as c:
+            rows = c.execute("""select w.person,w.face,w.visit,w.stream,w.frame,e.revision,e.source_id,e.process_id,
+                       date(e.occurred_at,'unixepoch','localtime') as day,
+                       json_extract(e.field_details,'$."所处空间".support.space.label_refs') as label_refs
+                from place_person_sightings w join situation_events e on w.event_id=e.event_id
+                where w.subject=? and w.place=? and (? is null or w.person in (select value from json_each(?)))
+                  and not exists(select 1 from situation_invalidations i where i.subject=w.subject
+                    and i.revision=e.revision and i.field=?)
+                order by e.revision desc""", (subject,place,
+                    None if people is None else 1,_json(list(people or ())),SPATIAL_SCOPE)).fetchall()
+            if len(rows) < 2:
+                return []
+        if self.active_place_sources:
+            valid_sources = self.active_place_sources(subject, place)
+            rows = [row for row in rows if valid_sources.intersection(json.loads(row['label_refs'] or '[]'))]
+        owners = self.bound_face_owners(subject, sorted({row['face'] for row in rows}))
+        grouped, result = {}, []
+        for row in rows:
+            if owners.get(row['face']) == row['person']:
+                grouped.setdefault(row['person'], []).append(row)
+        for person, visits in grouped.items():
+            newest = visits[0]
+            previous = [v for v in visits if v['visit'] != newest['visit']]
+            earlier = next((v for v in previous if v['stream'] != newest['stream'] and v['day'] != newest['day']), None)
+            if not earlier and previous:
+                # A camera restart alone cannot turn one encounter into several.
+                with self._transaction() as c:
+                    stop = c.execute("""select max(e.revision) from situation_events e where e.subject_id=?
+                        and e.revision between ? and ? and e.source=? and e.place_id not in ('',?) and
+                        json_extract(e.field_details,'$."所处空间".support.space.label') != '' and
+                        not exists(select 1 from situation_invalidations i where i.subject=e.subject_id
+                            and i.revision=e.revision and i.field=?)""", (subject,previous[-1]['revision']+1,
+                            newest['revision']-1,space.VISUAL_SOURCE,place,SPATIAL_SCOPE)).fetchone()[0]
+                earlier = next((v for v in previous if v['revision'] < (stop or 0)), None)
+            if not earlier:
+                continue
+            profile = self.profiles.get(person)
+            if not profile or profile.status != 'confirmed':
+                continue
+            result.append(dict(scope='place', scope_key=place, kind='historical_presence',
+                content=f'以往多次在这里见过{profile.label}。本轮在场者和说话者另依当下证据判断。',
+                revision=newest['revision'],person_ids=[person],place_ids=[place],
+                source_refs=[dict(revision=v['revision'],process_id=v['process_id'],source=space.VISUAL_SOURCE,
+                    source_id=v['source_id'],fields=[SPATIAL_SCOPE],evidence=[v['source_id'],v['frame']])
+                    for v in (earlier,newest)]))
+            if len(result) == limit:
+                break
+        return result
+
     def witnessed_place(self, subject, place):
-        """A witnessed spatial experience is available immediately, including before idle reflection."""
+        """Retrieve the latest directly supported observation or testimony for this place."""
         with self._transaction() as c:
             row = c.execute("""select e.* from witnessed_place_experiences w join situation_events e
                 on w.event_id=e.event_id where w.subject=? and w.place=? and not exists(
                 select 1 from situation_invalidations i where i.subject=e.subject_id
                 and i.revision=e.revision and i.field=?)""", (subject,place,SPATIAL_SCOPE)).fetchone()
+            # The original utterance can establish the name independently of a photo.
+            report = c.execute("""select e.revision,e.process_id,e.source_id,f.key as field,f.value as detail
+                from situation_events e, json_each(e.field_details) f
+                where e.subject_id=? and e.place_id=? and e.source='place_statement'
+                and f.key in (?, '地点陈述') and e.revision>? and e.status in ('applied','partial','started')
+                and json_extract(f.value,'$.value') is not null and not coalesce(json_extract(f.value,'$.historical_only'),0)
+                and e.source_id in (select value from json_each(f.value,'$.evidence'))
+                and not exists(select 1 from situation_invalidations i where i.subject=e.subject_id
+                  and i.revision=e.revision and i.field=f.key) order by e.revision desc limit 1""",
+                (subject,place,SPATIAL_SCOPE,row['revision'] if row else 0)).fetchone()
+            if report:
+                value = json.loads(report['detail'])['value']
+                return {'scope':'place','scope_key':place,'content':'当时的地点陈述：' + value,
+                        'revision':report['revision'], 'kind':'observation', 'person_ids':[], 'place_ids':[place],
+                        'source_refs':[{'revision':report['revision'],'process_id':report['process_id'],
+                            'source':'place_statement','source_id':report['source_id'],'fields':[report['field']],
+                            'evidence':[report['source_id']]}]}
         if row:
             field = json.loads(row['field_details'])[SPATIAL_SCOPE]
             # Store model interpretations separately. Only the observed layout, source and
@@ -600,6 +840,22 @@ class SituationStore:
                     'source_refs':[{'revision':row['revision'],'process_id':row['process_id'],
                                     'source_id':row['source_id'],'fields':[SPATIAL_SCOPE],
                                     'evidence':field['evidence']}]}
+
+    def pending_place_confirmation(self, subject, *, now=None):
+        with self._transaction() as c:
+            row = c.execute("""select place, revision from situation_place_confirmations
+                where subject=? and retry_after<=? order by revision limit 1""",(subject,time() if now is None else now)).fetchone()
+            return tuple(row) if row else None
+
+    def defer_place_confirmation(self, subject, place, revision, until):
+        with self._transaction(write=True) as c:
+            c.execute("""update situation_place_confirmations set retry_after=? where subject=? and place=? and revision=?""",
+                      (until, subject, place, revision))
+
+    def finish_place_confirmation(self, subject, place, revision):
+        with self._transaction(write=True) as c:
+            c.execute("""delete from situation_place_confirmations where subject=? and place=? and revision<=?""",
+                      (subject, place, revision))
 
     def start_process(self, subject_id, **kwargs):
         return self.apply(self.propose(subject_id, start_new=True, changes=kwargs.pop('changes', {}), **kwargs))

@@ -45,7 +45,8 @@ def test_main_and_initiative_read_and_update_the_same_situation(tmp_path, pack, 
     assert '【当前认识场】\n本次现场线索\n轮到谁：他把盒子推向同伴。' in build_user(model.request)
     assert 'fast-private-id' not in build_user(model.request)
     system = CognitionSkill(model).system_extra(model.request)
-    assert '已有同一问题就沿用原名' in build_system(replace(model.request, system_extra=system))
+    prompt = build_system(replace(model.request, system_extra=system))
+    assert '现场综述' in prompt and '独立线索沿用原scope' in prompt
     assert ('在response_plan.items写入channel为verbal' if pack == 'wood' else '在reply写出要说的原句') in system
     assert 'recheck_ref' not in system and '"decision":' not in system and '核1' not in system
     assert model.request.situation_refs['scopes'] == ('知1',)
@@ -100,6 +101,29 @@ def test_delayed_main_cannot_republish_an_obsolete_fast_field(tmp_path):
     assert '还在摆盒子' not in str(event)
 
 
+def test_main_question_survives_rejected_summary_in_the_same_process(tmp_path):
+    from jshi.situation import SUMMARY_SCOPE
+    class Thinking(ReplyModel):
+        def generate(self, request):
+            store = process.situation
+            store.apply(store.propose('stone', session_id='visit', source='fast', source_id='newer',
+                occurred_at=time(), changes={SUMMARY_SCOPE:'大家已经到门口了。'}, live_fields=[SUMMARY_SCOPE]))
+            return ModelResponse(model=self.name,response_plan=ResponsePlan(mode='wait'),scene_updates=[
+                {'scope':SUMMARY_SCOPE,'understanding':'大家还在屋里。','basis':'先前所见。'}],
+                question_update={'ref':'new','scope':'situation','question':'明天在哪里集合？',
+                                 'action':'retain','basis':'下一次会合的地点仍未定。'})
+
+    process, _ = runtime(tmp_path, Thinking(), None)
+    store = process.situation
+    store.apply(store.propose('stone',session_id='visit',source='fast',source_id='start',occurred_at=time()-2,
+        changes={SUMMARY_SCOPE:'大家在出发前整理行李。'}, live_fields=[SUMMARY_SCOPE]))
+    message = utterance('visit','明天再聚。')
+    process.experience('stone',message.text,envelope=message,defer_write=True)
+    here = store.current('stone','visit')
+    assert here['fields'][SUMMARY_SCOPE]['value'] == '大家已经到门口了。'
+    assert process.situation_questions.read('stone',here['process_id'])['context']['Q1']['疑问'] == '明天在哪里集合？'
+
+
 def test_reflection_experience_rechecks_person_place_and_session(tmp_path):
     from jshi.subject.situation import situation_material
     from jshi.assembly.port import AssemblySpeaker
@@ -150,6 +174,56 @@ def test_grounded_place_experience_survives_person_history_and_ineligible_recent
     assert all(s in text for s in ('走廊在接待桌','我已经从楼梯','人物经验'))
     assert '另一人的私事' not in text
     assert len(text.split('【此前反思的经验，可修订】\n')[1]) <= 280
+
+
+@pytest.mark.parametrize('has_summary', [False, True])
+def test_main_receives_independent_questions_on_a_new_input_even_without_a_summary(tmp_path, has_summary):
+    from jshi.situation import SUMMARY_SCOPE
+    from jshi.voice.situation import Evidence, read
+
+    class Quiet(ReplyModel):
+        def generate(self, request):
+            self.request = request
+            return ModelResponse(model=self.name, response_plan=ResponsePlan(mode='wait'))
+
+    model = Quiet()
+    process, _ = runtime(tmp_path, model, None)
+    stamp = time() - 8
+    question = '我们接下来在哪个展厅会合？'
+    reader = read(process,'stone','visit',{'I1':Evidence('prior',stamp,('earlier-speaker',))})
+    reader.apply('quick_speech',None,question={'ref':'new','scope':'situation','action':'retain',
+        'question':question,'basis':'约定了会合，但地点还没定。'})
+    if has_summary:
+        process.situation.apply(process.situation.propose('stone', session_id='visit',source='fast',
+            source_id='summary',occurred_at=stamp+1,changes={SUMMARY_SCOPE:'同行的人正在分组参观。',
+            '同行线索':'刚才还有人去取票。'},live_fields=[SUMMARY_SCOPE,'同行线索']))
+    incoming = utterance('visit','先等一会儿。',known=False)
+    process.experience('stone',incoming.text,envelope=incoming,defer_write=True)
+    user = build_user(model.request)
+    assert model.request.question_refs == ('Q1',)
+    assert question in user and '待弄清' in user and 'earlier-speaker' not in user
+    assert user.count(question) == 1
+    if has_summary:
+        assert user.index(SUMMARY_SCOPE) < user.index(question) < user.index('刚才还有人去取票。')
+
+
+def test_main_drops_copies_of_current_inputs_but_keeps_distinct_evidence(tmp_path):
+    from jshi.core.main_input import make_input
+    from jshi.subject.situation import situation_material
+    process, _ = runtime(tmp_path, ReplyModel(), None)
+    quote = '我们还需要等一位同伴。'
+    store = process.situation
+    store.apply(store.propose('stone',session_id='visit',source='fast',source_id='recv',
+        occurred_at=time(),changes={'这次原话':quote,'稍早听到':quote,'现场理解':'有人还没到。'},
+        field_sources={'这次原话':{'evidence':['input']},'稍早听到':{'evidence':['prior']}},
+        live_fields=('这次原话','稍早听到','现场理解')))
+    current = replace(process.assemble_current_state('stone',quote),source_session_id='visit',
+        situation_snapshot=store.current('stone','visit'),
+        input_items=(make_input('input','','来人',quote),),interaction_scene='现场理解：有人还没到。')
+    rendered = situation_material(process,current)
+    assert '这次原话：' not in rendered and '现场理解：' not in rendered
+    assert '稍早听到：' + quote in rendered
+    assert set(store.current('stone','visit')['fields']) == {'这次原话','稍早听到','现场理解'}
 
 
 def test_main_can_ask_then_accept_an_answer_and_suppress_the_repeated_question(tmp_path):

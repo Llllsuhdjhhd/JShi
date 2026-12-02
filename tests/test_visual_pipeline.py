@@ -385,7 +385,7 @@ def test_cognition_face_association_is_internal_and_does_not_become_robot_speech
     process.vision=SimpleNamespace(associate_face=lambda *args, reason:calls.append((*args, reason)),store=SimpleNamespace(error=lambda *a:None))
     process.profiles=SimpleNamespace(get=lambda oid:object() if oid=='lux' else None)
     process.repository=SimpleNamespace(add_history=lambda record:None)
-    current=SimpleNamespace(visual_snapshot={'frame':'photo'},object_codes=(('lux','P1'),))
+    current=SimpleNamespace(visual_snapshot={'frame':'photo','captured':100},object_codes=(('lux','P1'),))
     response=ModelResponse(model='fake',response_plan=ResponsePlan('respond',items=(
         ResponseItem('embodied','关联面孔 F1 P1：对方明确指认'),ResponseItem('verbal','你好'))))
     result=process._apply_visual_associations('stone',current,response)
@@ -398,6 +398,14 @@ def test_cognition_face_association_is_internal_and_does_not_become_robot_speech
     envelope = SimpleNamespace(source='microphone', jev_calls=(check,), current_utterances=(SimpleNamespace(input_id='answer'),))
     result = process._apply_visual_associations('stone', current, response, envelope=envelope)
     assert not calls and [item.text for item in result.response_plan.items] == ['你好']
-    envelope.current_utterances = (SimpleNamespace(input_id='another-turn'),)
+    line = SimpleNamespace(input_id='another-turn', text='旁边这位是 Lux', overlap=False, recorded_start_at_ms=110000, recorded_end_at_ms=111000)
+    envelope.current_utterances = (line,)
+    process._apply_visual_associations('stone', current, response, envelope=envelope)
+    assert not calls
+    line.recorded_start_at_ms, line.recorded_end_at_ms = 99000, 101000
     process._apply_visual_associations('stone', current, response, envelope=envelope)
     assert calls == [('stone', 'photo', 'F1', 'lux', '对方明确指认')]
+    calls.clear()
+    line.text = '我是陆广'
+    process._apply_visual_associations('stone', current, response, envelope=envelope)
+    assert not calls

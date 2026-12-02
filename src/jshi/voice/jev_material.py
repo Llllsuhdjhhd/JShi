@@ -305,7 +305,7 @@ def _waiting_budget(waiting):
     """Expose the decision budget; its calibration and samples stay with the host."""
     if waiting.get('allowed') is not True:
         return {'allowed': False}
-    budgets = {level: {k: values[k] for k in ('expected_seconds', 'max_chars') if k in values}
+    budgets = {level: {k: values[k] for k in ('expected_seconds', 'max_chars', 'recommendation') if k in values}
                for level, values in waiting.get('levels', {}).items()}
     return {'allowed': True, 'levels': budgets}
 
@@ -371,6 +371,7 @@ def split_handoff_text(snapshot, entry):
                        and state.get('state') not in {'thinking', 'playing', 'queued', 'paused'})
     waiting = snapshot['waiting'] if may_acknowledge else {}
     return blocks([('本次处理原话', lines), ('第一步已采纳的结论', conclusion),
+                   ('认识场的待解疑问', snapshot.get('open_questions')),
                    ('本批引用的旁证', supporting), ('本轮环境场', field),
                    ('交往片场', snapshot['scene']), ('第一步引用的现场记录', events),
                    ('表达状态与时间依据', timing), ('有效观察', snapshot['environment']),
@@ -500,7 +501,7 @@ def preparation_text(snapshot, entry):
         item for item in entry['items'] if f'I{item["i"]}' in relevant]}
     # No voice evidence, candidates or initial guesses cross the identity boundary.
     lines = [{k: v for k, v in row.items() if k not in
-              {'p', 'name', 'continuity', 'recent_confirmed', 'identity', 'binding', 'short_voice_hint'}}
+              {'p', 'name', 'continuity', 'recent_confirmed', 'identity', 'binding', 'short_voice_hint', '人物档案核对', '此前听写'}}
              for row in snapshot['lines'] if row['evidence_ref'] in selected]
     addresses = [{'person': item['person'], 'name': row.get('name', '')}
                  for item in preparation_entry['items'] for row in snapshot['lines']
@@ -521,7 +522,7 @@ def preparation_text(snapshot, entry):
                        if snapshot.get('state', {}).get('answer_handling') else {}),
                     **({'utterance_context': snapshot['state']['utterance_context']}
                        if snapshot.get('state', {}).get('utterance_context') else {})}),
-                   ('入口结论', preparation_entry),
+                   ('入口结论', preparation_entry), ('认识场的待解疑问', snapshot.get('open_questions')),
                    ('处理许可与材料可用性', {'short_chat': short,
                     'waiting': snapshot['waiting'] if direct else {'allowed': False}, 'activity_state': snapshot.get('state', {}).get('state', 'unknown'),
                     **snapshot['availability']}),

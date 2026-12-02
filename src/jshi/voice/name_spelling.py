@@ -167,7 +167,8 @@ def clarified_name(text, options, *, written=False, asked=False):
     return candidates.pop() if found and len(candidates) == 1 else ''
 
 
-def confirm_spelling(store, subject, session, input_id, person, text, *, written=False, direct=True, label=''):
+def confirm_spelling(store, subject, session, input_id, person, text, *, written=False, direct=True, label='',
+                     review_name=None):
     from .jev import explicit_name
     pending = store.spelling_options(subject, person)
     declared = explicit_name(text)
@@ -188,6 +189,8 @@ def confirm_spelling(store, subject, session, input_id, person, text, *, written
             return ''
     name = clarified_name(text, options, written=written and bool(pending), asked=recent_question)
     if name:
+        if review_name and review_name(name):
+            return ''
         store.record_name_claim(subject, session, input_id, name, text, 'spelling_confirmation',
                                 person=person, certainty='confirmed')
     return name

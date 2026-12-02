@@ -46,6 +46,174 @@ def test_quiet_speech_can_learn_without_speaking_and_rejects_stale(tmp_path,mode
     assert not ledger.read('stone',snap['process_id'],('somebody-else',))['context']
 
 
+@pytest.mark.parametrize('changed_process', [False, True])
+def test_new_separately_grounded_question_survives_a_conflicting_summary_only_in_its_process(
+        tmp_path,changed_process):
+    proc = services(tmp_path/'scene.db')
+    now = time()-6
+    first = read(proc,'stone','visit',{'I1':Evidence('first',now)})
+    first.apply('quick_speech',delta('I1','刚开始收拾。'))
+    late = read(proc,'stone','visit',{'I1':Evidence('earlier',now+1),'I2':Evidence('independent',now+2)})
+    current = proc.situation.current('stone','visit')
+    proc.situation.apply(proc.situation.propose('stone',session_id='visit',source='main',source_id='newer',
+        process_id=current['process_id'],base_revision=current['revision'],occurred_at=now+3,
+        changes={'现场理解':'已经收拾好了。'},start_new=changed_process))
+    q = {**question('retain',text='我们还要等哪位同伴？'), 'scope':'situation','sources':['I2']}
+    receipt = late.apply('quick_speech',delta('I1','还在收拾。'),question=q)
+    assert receipt['status'] == 'stale'
+    frozen = proc.situation.current('stone','visit')
+    got = proc.situation_questions.read('stone',frozen['process_id'])['context']
+    assert bool(got) == (not changed_process)
+    assert frozen['fields']['现场理解']['value'] == '已经收拾好了。'
+
+
+def test_independent_question_reaches_entry_and_read_only_handoff_even_if_added_this_turn(tmp_path):
+    proc = services(tmp_path/'subject.db')
+    now = time()
+    reading = read(proc,'stone','visit',{'I1':Evidence('heard',now)})
+    first = question('retain', text='展厅是否还向参观者开放？')
+    reading.apply('quick_speech',None,activity='opening-hours',question=first)
+    reading = read(proc,'stone','visit',{'I1':Evidence('new-remark',now+1)})
+    proposed = question('retain',text='下一站的入口在哪里？')
+    dec, model = run('split',first=entry(front=None,question_update=proposed),
+        delivery={'state':'completed','_situation_material':reading.material()})
+    assert dec.judged and dec.route == 'main'
+    initial, transfer = model.requests
+    assert first['question'] in initial.input_text and proposed['question'] not in initial.input_text
+    material = transfer.input_text.split('【认识场的待解疑问】\n')[1].split('\n\n')[0]
+    pending = json.loads(material)
+    assert [row['疑问'] for row in pending] == [first['question'], proposed['question']]
+    assert pending[1]['状态'] == '待弄清' and pending[1]['本轮入口判断'] == '新提出，待写回'
+    assert '已有认识与本轮依据' not in transfer.input_text
+
+    stale_read = read(proc,'stone','visit',{})
+    quiet, model = run('combined',first=entry('background','keep',interaction='none'),
+        delivery={'state':'completed','_situation_material':stale_read.material()})
+    assert quiet.judged and first['question'] in model.requests[0].input_text
+    assert '本次仅读取' in model.requests[0].system_extra
+    assert 'question_update' not in model.requests[0].system_extra
+    assert not stale_read.apply('quick_speech',None,activity='missing-source',question=question('observed','Q1'))
+
+
+def test_same_question_for_two_people_stays_distinct_in_handoff():
+    from jshi.voice.situation import pending_question_material
+    query = '他愿意一起走吗？'
+    material = {'相关疑问':{'Q1':{'疑问':query,'状态':'已问，等待回答','所涉人物':['P1']}}}
+    guard = {'targets_by_ref':{'Q1':('first',)},'source_targets':{'I1':('first',),'I2':('second',)},
+             'labels_by_id':{'first':'P1','second':'P2'}}
+    proposed = {**question('retain',text=query),'scope':'person','sources':['I2']}
+    both = pending_question_material(material, proposed, guard=guard)
+    assert [q['所涉人物'] for q in both] == [['P1'],['P2']]
+    duplicate = pending_question_material(material, {**proposed, 'sources':['I1']}, guard=guard)
+    assert duplicate == [material['相关疑问']['Q1']]
+
+
+def test_pending_visual_and_shared_question_are_sent_once_with_shared_state():
+    from tests.test_jev_split_modes import Model
+    query = '在入口等候的人要一起走吗？'
+    shared = {'已有认识':{},'相关疑问':{'Q1':{'疑问':query, '状态':'已问，等待回答'}},'本轮可引用材料':['V1']}
+    material = {'上次仍待弄清':query,'已有认识与本轮依据':shared,'近期已播问题与随后回应':[{'已播问题':'我们还等谁？'}]}
+    model = Model([{'route':'quiet','expression':''}])
+    result = VoiceJEV(model,fallback_models=[]).visual_response('stone',material)
+    assert result and model.requests[0].input_text.count(query) == 1
+    sent = json.loads(model.requests[0].input_text)
+    assert sent['已有认识与本轮依据']['相关疑问']['Q1']['状态'] == '已问，等待回答'
+    assert '近期已播问题与随后回应' in sent and '上次仍待弄清' in material
+
+
+def test_question_about_present_person_survives_when_unrelated_old_questions_recede(tmp_path,monkeypatch):
+    proc = services(tmp_path/'scene.sqlite3')
+    now = [100.]
+    monkeypatch.setattr('jshi.situation.questions.time',lambda:now[0])
+    initial = read(proc,'stone','visit',{'I1':Evidence('raw',100,('person-a',))})
+    initial.apply('quick_speech',None,question=question('retain'),activity='question-1')
+    ledger = proc.situation_questions
+    pid = proc.situation.current('stone','visit')['process_id']
+    ledger.accept('stone',pid,ledger.read('stone',pid),question('retain',text='刚才的声音从哪里来？'),
+                  evidence_id='heard',occurred_at=101)
+    now[0] += 86400
+    material = ledger.read('stone',pid,('person-a',))['context']
+    assert [row['疑问'] for row in material.values()] == ['对方是否希望我在这里等他？']
+    assert not ledger.read('stone',pid,('someone-else',))['context']
+
+
+def test_scene_question_survives_a_change_of_speaker_and_person_question_keeps_its_owner(tmp_path):
+    proc = services(tmp_path/'scene.sqlite3')
+    at = time() - 5
+    reporter = read(proc,'stone','visit',{'I1':Evidence('first',at,('guide',))})
+    reporter.apply('quick_speech',None,question={**question('retain',text='眼前哪个入口通往中庭？'),
+        'scope':'situation','sources':['I1']},activity='open-scene-question')
+    reader = read(proc,'stone','visit',{'I1':Evidence('next',at+1,('guide',))})
+    reader.apply('quick_speech',None,question={**question('retain',text='这位向导愿意怎样被称呼？'),
+        'scope':'person','sources':['I1']},activity='open-person-question')
+    ledger = proc.situation_questions
+    pid = proc.situation.current('stone','visit')['process_id']
+    assert len(ledger.read('stone',pid,('guide',))['refs']) == 2
+    for targets in [(),('visitor',)]:
+        item, = ledger.read('stone',pid,targets)['context'].values()
+        assert item['疑问'] == '眼前哪个入口通往中庭？'
+    other = ledger.read('stone',pid,('visitor',))
+    assert other['targets_by_ref'] == {'Q1':()}
+    assert ledger.accept('stone',pid,other,question('answered','Q1',text='眼前哪个入口通往中庭？'),
+                         evidence_id='answer',occurred_at=at+2,target_ids=('visitor',))
+    privileged = ledger.read('stone',pid,('guide',))
+    person_ref = next(k for k,v in privileged['context'].items() if v['疑问'].startswith('这位向导'))
+    assert privileged['targets_by_ref'][person_ref] == ('guide',)
+    assert not ledger.accept('stone',pid,privileged,{**question('answered',person_ref),'scope':'situation'},
+                             evidence_id='wrong-owner',occurred_at=at+3,target_ids=('visitor',))
+
+
+@pytest.mark.parametrize('chars', [540,800])
+def test_all_applicable_open_questions_precede_bases_and_closed_reminders(tmp_path, chars):
+    proc = services(tmp_path/'scene.sqlite3')
+    ledger = proc.situation_questions
+    now = time() - 30
+    seed = read(proc,'stone','visit',{'V1':Evidence('first',now,visual=True)})
+    seed.apply('quick_visual',None,question=question('leave',text='曾经想问、对方已经拒绝的问题？'),
+               activity='closed')
+    pid = proc.situation.current('stone','visit')['process_id']
+    expected = {}
+    for n in range(16):
+        text = f'第{n}处看到的标志代表哪一段路，接下来要怎么走？'
+        action = ('ask','retain','defer')[n%3]
+        proposal = {**question(action,text=text), 'basis':'仍在同一路段，需要把路线弄清楚。'*8}
+        frozen = ledger.read('stone',pid)
+        assert ledger.accept('stone',pid,frozen,proposal,occurred_at=now+n,evidence_id=f'e-{n}',spoken=text)
+        if action == 'ask':
+            assert ledger.acknowledge('stone',f'e-{n}',text,medium='display',receipt_id=f'r-{n}')
+        expected[text] = {'ask':'已问，等待回答','retain':'待弄清','defer':'暂缓'}[action]
+    frozen = ledger.read('stone',pid,chars=chars)
+    assert {v['疑问']:v['状态'] for v in frozen['context'].values()} == expected
+    assert all('依据' not in v for v in frozen['context'].values())
+    assert set(frozen['refs']) == set(frozen['context'])
+    assert set(frozen['versions']) == set(frozen['refs'].values())
+    assert {v['text'] for v in proc.situation.display('stone','visit',questions=ledger)['questions']} == set(expected)
+
+
+def test_hidden_recent_resolution_prevents_a_repeat_only_for_its_original_target(tmp_path, monkeypatch):
+    from jshi.situation.questions import repeated_ask
+    proc = services(tmp_path/'scene.sqlite3')
+    now = [100.]
+    monkeypatch.setattr('jshi.situation.questions.time',lambda:now[0])
+    reading = read(proc,'stone','visit',{'I1':Evidence('first',100.,('one',))})
+    text = '你希望我怎么称呼？'
+    reading.apply('quick_speech',None,question={**question('leave',text=text),'scope':'person'},activity='refused')
+    ledger = proc.situation_questions
+    pid = proc.situation.current('stone','visit')['process_id']
+    mapping = {'I1':('one',),'I2':('two',)}
+    def guard():
+        return {**ledger.read('stone',pid,('one','two'),chars=0),'source_targets':mapping}
+    frozen = guard()
+    assert frozen['context'] == {}
+    ask = {**question('ask',text=text),'sources':['I1'],'scope':'person'}
+    assert repeated_ask(frozen,ask)
+    assert not repeated_ask(frozen,{**ask,'sources':['I2']})
+    assert not repeated_ask(frozen,{**ask,'scope':'situation'})
+    assert not repeated_ask(ledger.read('stone','other-process',('one',)),ask)
+    now[0] += 86400
+    assert not repeated_ask(guard(),ask)
+
+
 @pytest.mark.parametrize('medium',['audio','display'])
 def test_question_acknowledgement_requires_completed_delivery_and_same_coordinates(tmp_path,medium):
     proc = services(tmp_path/'s.sqlite')
@@ -92,19 +260,23 @@ def test_scene_writer_grounds_only_accepted_independent_observations(tmp_path):
     assert stored and 'original-frame' in stored[0]['evidence'] and 'known' in stored[0]['person_ids']
 
 
-def test_fast_context_retains_spatial_overview_when_people_fill_the_budget():
+def test_fast_context_retains_spatial_overview_when_people_fill_the_budget(tmp_path):
     from jshi.situation import SPATIAL_SCOPE
-    from jshi.voice.situation import _fast_view
-    people = {f'人物{n}':'交谈经过'*45 for n in range(9)}
-    spatial = {SPATIAL_SCOPE:'门廊转角连着平台，上楼以后仍可看见入口的拱形窗。'}
-    snapshot = {'context':{'人物':people,'已有认识':spatial},'scope_refs':{'知2':SPATIAL_SCOPE}}
-    shown, _ = _fast_view(snapshot,{})
-    assert shown['context']['已有认识']==spatial
-    assert shown['scope_refs']=={'知2':SPATIAL_SCOPE}
-    assert len(shown['context']['人物'])<len(people)
+    proc = services(tmp_path/'scene.sqlite3')
+    at = time()
+    changes = {f'人物{n}':'交谈经过'*45 for n in range(9)}
+    changes[SPATIAL_SCOPE] = '门廊转角连着平台，上楼以后仍可看见入口的拱形窗。'
+    proc.situation.apply(proc.situation.propose('s', session_id='visit',source='test',source_id='observed',
+                                                occurred_at=at, changes=changes))
+    shown = read(proc,'s','visit',{'V1':Evidence('frame',at,visual=True)}).snap
+    included = shown['context']['过程认识']
+    assert included[SPATIAL_SCOPE] == changes[SPATIAL_SCOPE]
+    assert set(included) == set(shown['scope_refs'].values())
+    assert 1 < len(included) < len(changes)
 
 
-def test_first_observed_room_survives_a_keep_for_an_unrelated_dispute(tmp_path):
+def test_first_observed_room_survives_a_keep_for_an_unrelated_dispute(tmp_path, monkeypatch):
+    monkeypatch.setattr('jshi.situation.store.time', lambda: 6)
     proc = services(tmp_path/'s.sqlite')
     store = proc.situation
     def put(i, at, value, **kwargs):
@@ -219,7 +391,7 @@ def test_visual_model_respects_answered_ref_without_discarding_other_sentence():
     spoken='我等你回来。我们在哪里会合？'
     reminder=question('ask','Q1',text='我们在哪里会合？')
     reminder['wording']='我们在哪里会合？'
-    gate=VoiceJEV(Model([dict(route='speak',expression=spoken,encounter='收到。',pending='',question_update=reminder)]),
+    gate=VoiceJEV(Model([dict(route='speak',recipient='现场',expression=spoken,encounter='收到。',pending='',question_update=reminder)]),
                   fallback_models=[])
     material={'已有认识与本轮依据':{'已有认识':{},'本轮可引用材料':['V1'],
                 '相关疑问':{'Q1':{'疑问':'我们在哪里会合？','状态':'对方已解答','依据':'对方约好门口。'}}}}

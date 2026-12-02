@@ -519,7 +519,9 @@ class JEVSceneWriter:
         schema = deepcopy(SCENE_SCHEMA)
         instruction = SCENE_INSTRUCTION
         if reading:
-            extra = reading.material()
+            extra = reading.material(scene_text=material['scene'],
+                inputs={event['id']:event['payload'].get('text','') for event in snapshot['events'] if event['id'] in included},
+                labels_by_id={oid:code for code,oid in snapshot['codes'].items()})
             user += '\n\n' + blocks([('已有认识与本轮依据',extra)])
             instruction += '\n\n'+instructions(extra,boundary=True)
             schema['properties'].update(output_properties(extra,boundary=True))

@@ -7,12 +7,14 @@ import re
 
 from jshi.situation.questions import QUESTION_INSTRUCTION, question_schema
 from jshi.situation import SPATIAL_SCOPE
+from jshi.core.scene_context import SITUATION_OVERVIEW_TASK
 
 
 INSTRUCTION = ('【我对这件事的认识】\n我的任务是逐渐弄清自己身处哪里、和谁在一起、正在发生什么。'
     f'有空间新依据就用“{SPATIAL_SCOPE}”维护一份独立的环境综述，写下认得的布局、自己在其中的位置与活动范围。'
     '把眼前所见放回已认识的地方。同一地点换视角时，保留先前布局，补上新看到的部分。视线暂时受挡，保留最后知道的位置。确有移动时交代从哪里到了哪里，把上一处压成一句经过。'
-    '尚不知道地名，也可以逐渐熟悉这个地方。有人物或交谈变化时，单独更新相应认识。'
+    '尚不知道地名，也可以逐渐熟悉这个地方。已认出的地点沿用其既有经验，区分此前知道和此刻看见。'
+    + SITUATION_OVERVIEW_TASK +
     '疑点影响下一步、且时机合适时主动问清。真实称呼依据当事人的说明，推测保留依据和不确定性。'
     '起初不熟悉的地方也值得慢慢了解；区分一时所见与反复印证的规律。动机和风险只写有依据的判断。'
     '有变化才附 situation_update，安静也可以更新。同一认识沿用相应字段；疑问得到解答时改写认识、清掉已解的疑问。'
@@ -28,6 +30,8 @@ RECHECK_INSTRUCTION = ('只可复核本次“待重审”中实际给出的分�
 
 
 def instructions(material, *, boundary=False):
+    if '本轮可引用材料' in material and not material['本轮可引用材料']:
+        return '结合当前认识和仍待弄清的问题理解眼前的事。留意已经问过的事及其答复。本次仅读取这些认识。'
     parts = [INSTRUCTION]
     if material.get('已有认识范围'):
         parts.append(SCOPE_INSTRUCTION)
@@ -35,6 +39,8 @@ def instructions(material, *, boundary=False):
         parts.append(RECHECK_INSTRUCTION)
     if boundary:
         parts.append(BOUNDARY)
+    elif material.get('待辨所指的原话'):
+        parts.append('当事人主动介绍或回答时，判断其所指。原话明确给出我此刻所在地点的名称或归属，可在“所处空间”的更新中用 names_current_place 填这句原话的 I 号，refs 引入帮助确定所指的现场或交往依据。若所指是展示的东西、别处或仍有歧义，就省略此项。')
     parts.append(QUESTION_INSTRUCTION)
     return '\n'.join(parts)
 
@@ -42,13 +48,15 @@ def instructions(material, *, boundary=False):
 _PRIVATE_REF = re.compile(r'(?<![a-zA-Z0-9])(?:[QPIEFHV知核]\s*\d+|trk[-_]\w+)(?![a-zA-Z0-9])')
 
 
-def schema(refs, *, boundary=False, scopes=(), checks=()):
+def schema(refs, *, boundary=False, scopes=(), checks=(), place_inputs=()):
     change = {'type':'object', 'properties':{'field':{'type':'string','minLength':1,'maxLength':40},
         'text':{'anyOf':[{'type':'string','minLength':1,'maxLength':240},{'type':'null'}]},
         'scope':{'type':'string','enum':['live','lasting']}}, 'required':['field','text','scope'], 'additionalProperties':False}
     citations = {'type':'array','minItems':1,'maxItems':len(refs),'uniqueItems':True,'items':{'type':'string','enum':list(refs)}}
     change['properties']['refs'] = citations
     change['required'].append('refs')
+    if place_inputs and not boundary:
+        change['properties']['names_current_place'] = {'type':'string','enum':list(place_inputs)}
     if scopes or checks:
         change['properties']['reason'] = {'type':'string','minLength':1,'maxLength':180}
     if scopes:
@@ -94,10 +102,18 @@ class Reading:
     ledger: object
     questions: dict
     targets: tuple
+    place_inputs: tuple = ()
 
-    def material(self):
-        return {'已有认识':self.snap['context'], **self.snap.get('review_context', {}),
-                '相关疑问':self.questions.get('context',{}), '本轮可引用材料':list(self.refs)}
+    def material(self, *, scene_text='', inputs=None, labels_by_id=None):
+        from jshi.situation import thinking_fields, question_context
+        fields = thinking_fields(self.snap, scene_text=scene_text, inputs=inputs)
+        return {'已有认识':fields, '相关疑问':question_context(self.questions, labels_by_id or {}),
+                **(self.snap.get('review_context', {}) if self.refs else {}), '本轮可引用材料':list(self.refs),
+                **({'待辨所指的原话':list(self.place_inputs)} if self.place_inputs else {})}
+
+    def question_guard(self, labels_by_id=None):
+        return {**self.questions, 'source_targets':{ref:e.people for ref,e in self.refs.items()},
+                'labels_by_id':labels_by_id or {}}
 
     def _restore_text(self, text):
         if not text:
@@ -109,6 +125,8 @@ class Reading:
 
     def apply(self, source, update, *, boundary=False, activity='', question=None, spoken=''):
         from .jev_serial import validate
+        if not self.refs:
+            return
         if isinstance(question,dict):
             question = dict(question)
             for field in ('question','basis'):
@@ -122,11 +140,12 @@ class Reading:
         if not isinstance(update,dict):
             update = {'refs':list(self.refs),'changes':[]}
         scopes, checks = self.snap.get('scope_refs',{}), self.snap.get('review_refs',{})
-        contract = schema(self.refs,boundary=boundary,scopes=scopes,checks=checks)
+        contract = schema(self.refs,boundary=boundary,scopes=scopes,checks=checks,place_inputs=self.place_inputs)
         parts = {'situation_update':update}
         optional_updates(parts,{'situation_update':contract})
         update = parts.get('situation_update',{'refs':list(self.refs),'changes':[]})
         fields, provenance, live = {}, {}, []
+        place_input = ''
         for change in update['changes']:
             key = self._restore_text(change['field']).strip()
             value = self._restore_text(change['text'])
@@ -139,6 +158,9 @@ class Reading:
             if value is None and not scope and not check and key not in self.snap['fields']:
                 continue
             cited = [self.refs[ref] for ref in change['refs']]
+            reported = change.get('names_current_place')
+            if key == SPATIAL_SCOPE and value and reported in change['refs']:
+                place_input = self.refs[reported].material_id
             previous_space = self.snap['fields'].get(key, {})
             # A misplaced "keep" for an unrelated dispute cannot settle that dispute.
             # The first, independently witnessed spatial account can still stand on its own.
@@ -186,7 +208,12 @@ class Reading:
             receipt = self.store.ensure_process(self.subject_id,**common)
         else:
             return
-        if (self.ledger and isinstance(question,dict) and transition != 'end' and receipt.get('status') not in {'stale','ended'}
+        spatial_result = receipt.get('field_results',{}).get(SPATIAL_SCOPE,{})
+        if (place_input and spatial_result.get('field') == SPATIAL_SCOPE and spatial_result.get('value')
+                and spatial_result.get('decision') not in ('keep','unknown') and not spatial_result.get('historical_only')
+                and SPATIAL_SCOPE in receipt['applied_fields']):
+            receipt['place_statement_input'] = place_input
+        if (self.ledger and isinstance(question,dict) and transition != 'end' and receipt.get('status') != 'ended'
                 and receipt.get('process_id')):
             proposal = dict(question)
             cited = proposal.pop('sources', None)
@@ -197,64 +224,39 @@ class Reading:
             targets = tuple(dict.fromkeys(p for r in origins for p in r.people))
             if not cited and len(set(r.people for r in origins))>1 and proposal.get('action')=='answered':
                 return receipt  # Ambiguous attribution; keep the original question open.
+            question_at = max(r.at for r in origins)
+            if receipt['status'] == 'stale':
+                # Another thinker may have updated the same summary in the meantime.
+                # A separately sourced new question still belongs to the frozen process.
+                if (transition != 'continue' or proposal.get('ref') != 'new' or not cited or
+                        not set(cited).isdisjoint(ref for c in update['changes'] for ref in c['refs'])):
+                    return receipt
+                check = self.store.ensure_process(self.subject_id,
+                    **{**common, 'source':source + '_question', 'occurred_at':question_at})
+                if check['status'] == 'stale' or check['process_id'] != receipt['process_id']:
+                    return receipt
             refs = tuple(dict.fromkeys(v for r in origins for v in (r.material_id,*r.related)))
             frozen = self.questions
             if transition=='start_new' and proposal.get('ref')=='new':
                 frozen = self.ledger.read(self.subject_id,receipt['process_id'],targets)
             self.ledger.accept(self.subject_id,receipt['process_id'],frozen,proposal,
-                evidence_id=activity or source_id,occurred_at=max(r.at for r in origins),target_ids=targets,
+                evidence_id=activity or source_id,occurred_at=question_at,target_ids=targets,
                 session_id=self.session_id,spoken=spoken,evidence_refs=refs)
         return receipt
 
 
-def _fit_rows(rows, budget):
-    selected = {}
-    for key, value in rows.items():
-        size = len(json.dumps({key:value},ensure_ascii=False,separators=(',',':')))
-        if size <= budget:
-            selected[key] = value
-            budget -= size
-    return selected, budget
-
-
-def _fast_view(snap, questions):
-    # Reserve room for a complete question and contradictory evidence, even when
-    # the current scene is already rich. Never truncate half a claim/qualification.
-    context, budget = {}, 1000
-    for group, rows in snap['context'].items():
-        if SPATIAL_SCOPE in rows:
-            context[group], budget = _fit_rows({SPATIAL_SCOPE:rows[SPATIAL_SCOPE]},budget)
-    for group, rows in snap['context'].items():
-        chosen, budget = _fit_rows({k:v for k,v in rows.items() if k!=SPATIAL_SCOPE},budget)
-        if chosen:
-            context.setdefault(group,{}).update(chosen)
-    review = snap.get('review_context',{})
-    checks, _ = _fit_rows(review.get('待重审',{}),1000)
-    names = {name for rows in context.values() for name in rows} | {row['范围'] for row in checks.values()}
-    scopes = {ref:name for ref,name in snap.get('scope_refs',{}).items() if name in names}
-    visible = {}
-    if scopes:
-        visible['已有认识范围'] = scopes
-    if checks:
-        visible['待重审'] = checks
-    snap = {**snap,'context':context,'scope_refs':scopes,'review_context':visible,
-            'review_refs':{ref:snap['review_refs'][ref] for ref in checks}}
-    qrows, _ = _fit_rows(questions.get('context',{}),800)
-    questions = {**questions,'context':qrows,
-                 'refs':{ref:questions['refs'][ref] for ref in qrows}}
-    return snap, questions
-
-
-def read(process, subject_id, session_id, refs):
+def read(process, subject_id, session_id, refs, *, interaction_frame=None):
     store = getattr(process, 'situation', None)
     refs = {key: row for key, row in refs.items() if row.material_id and isfinite(row.at) and row.at > 0}
-    if store is not None and refs:
-        snap = store.current(subject_id, session_id)
-        ledger = getattr(process,'situation_questions',None)
+    if store is not None and (refs or session_id):
         targets = tuple(dict.fromkeys(p for row in refs.values() for p in row.people))
+        places = {row.place for row in refs.values() if row.place}
+        snap = store.current(subject_id, session_id, people=targets, places=places, review_chars=1000,
+                             interaction_frame=interaction_frame)
+        ledger = getattr(process,'situation_questions',None)
         questions = ledger.read(subject_id,snap['process_id'],targets) if ledger else {}
-        snap, questions = _fast_view(snap,questions)
-        return Reading(store,subject_id,session_id,snap,refs,ledger,questions,targets)
+        if refs or pending_question_material({'相关疑问':questions.get('context', {})}):
+            return Reading(store,subject_id,session_id,snap,refs,ledger,questions,targets)
 
 
 def visual_ref(snapshot, process):
@@ -323,7 +325,15 @@ def read_entry(process, subject, envelope, utterances, environment, owners=None)
         interval = getattr(getattr(vision,'config',None),'recent_scene_seconds',90)
         if abs(at-observed['V1'].at)>interval:
             observed = {}
-    return read(process, subject, envelope.session_id, {**refs, **observed})
+    reading = read(process, subject, envelope.session_id, {**refs, **observed})
+    if reading and envelope.source == 'microphone':
+        from jshi.vision.scene import explicitly_locates, place_answer
+        inputs = tuple(f'I{i}' for i,row in enumerate(utterances,1)
+            if f'I{i}' in refs and not row.overlap and row.speaker.method != 'visual_scene'
+            and row.recorded_start_at_ms and row.recorded_end_at_ms and place_answer(row.text)
+            and not explicitly_locates(row.text))
+        return replace(reading, place_inputs=inputs)
+    return reading
 
 
 def apply_entry(reading, result, activity, *, stale=False, owners=None):
@@ -334,10 +344,43 @@ def apply_entry(reading, result, activity, *, stale=False, owners=None):
         return reading.apply('quick_speech', result.situation_update, activity=activity, question=result.question_update,
                              spoken=result.direct_reply if result.route=='self_reply' else '')
 
+def pending_question_material(material, update=None, *, guard=None):
+    """Question-only reading for later stages of the same decision; they cannot edit the ledger."""
+    from jshi.situation.questions import CLOSED, LABELS
+    closed = {LABELS[key] for key in CLOSED}
+    rows = {ref:dict(row) for ref,row in (material or {}).get('相关疑问', {}).items()
+            if row['状态'] not in closed}
+    if update:
+        ref, action = update['ref'], update['action']
+        # This stage can see what the entry has learned even before persistence
+        # or delivery. A proposed question is not a question the listener heard.
+        if ref == 'new' and action in {'ask','retain','defer'}:
+            proposal = {'疑问':update['question'], '状态':LABELS['defer' if action == 'defer' else 'retain'],
+                        '依据':update['basis'], '本轮入口判断':'新提出，待写回'}
+            if guard and 'source_targets' in guard:
+                sources = guard['source_targets']
+                owners = () if update.get('scope') == 'situation' else tuple(sorted({
+                    owner for code in update.get('sources', sources) for owner in sources.get(code, ())}))
+                existing = next((code for code,row in rows.items() if row['疑问'].strip() == update['question'].strip()
+                                 and guard.get('targets_by_ref', {}).get(code) == owners), None)
+                if existing:
+                    return list(rows.values())
+                from jshi.situation import question_context
+                proposal = question_context({'context':{ref:proposal},'targets_by_ref':{ref:owners}},
+                                            guard.get('labels_by_id',{}))[ref]
+            rows[ref] = proposal
+        elif ref in rows and action in CLOSED | {'defer'}:
+            rows[ref]['本轮入口判断'] = LABELS[action]
+    return list(rows.values())
+
+
 def output_properties(material, *, boundary=False):
     refs = material['本轮可引用材料']
+    if not refs:
+        return {}
     return {'situation_update':schema(refs,boundary=boundary, scopes=material.get('已有认识范围',{}),
-            checks=material.get('待重审',{})), 'question_update':question_schema(material.get('相关疑问',{}),materials=refs)}
+            checks=material.get('待重审',{}),place_inputs=material.get('待辨所指的原话',())),
+            'question_update':question_schema(material.get('相关疑问',{}),materials=refs)}
 
 
 def optional_updates(data, properties):

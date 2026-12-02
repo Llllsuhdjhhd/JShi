@@ -1,7 +1,7 @@
 """Independent analyzers contribute evidence; absence and failure stay explicit."""
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, asdict
-from collections import Counter
+from collections import defaultdict
 from time import time
 
 
@@ -21,7 +21,7 @@ class EvidenceModules:
     def __init__(self, modules=()):
         self.modules = dict(modules)
 
-    def analyze(self, image, frame, captured, *, subject, detections=(), track_view=None):
+    def analyze(self, image, frame, captured, *, subject, detections=(), track_view=None, raw_person_count=None, view_changed=False):
         def run(name, module):
             try:
                 import inspect
@@ -31,6 +31,8 @@ class EvidenceModules:
                 if 'frame' in parameters: kwargs['frame'] = frame
                 if 'detections' in parameters: kwargs['detections'] = detections
                 if 'track_view' in parameters: kwargs['track_view'] = track_view
+                if 'raw_person_count' in parameters: kwargs['raw_person_count'] = raw_person_count
+                if 'view_changed' in parameters: kwargs['view_changed'] = view_changed
                 value = module.analyze(image, **kwargs)
                 status = value.pop('_status', 'completed') if isinstance(value, dict) else 'completed'
                 return asdict(VisualEvidence(name, frame, captured, status, value, time()))
@@ -43,6 +45,17 @@ class EvidenceModules:
         with ThreadPoolExecutor(max_workers=min(4, len(self.modules))) as pool:
             jobs = [pool.submit(run, name, module) for name, module in self.modules.items()]
             return [job.result() for job in jobs]
+
+
+def conflicting_face_matches(faces):
+    owners = {f['face']: f['object_id'] for f in faces if f.get('face') and f.get('object_id')}
+    groups = defaultdict(list)
+    for face in faces:
+        ref = face.get('face')
+        owner = owners.get(ref) or face.get('object_id')
+        if owner or ref:
+            groups[('owner', owner) if owner else ('face', ref)].append(face)
+    return [group for group in groups.values() if len(group) > 1]
 
 
 def frame_faces(analysis, frame, captured):
@@ -62,8 +75,8 @@ def frame_faces(analysis, frame, captured):
                 if box:
                     boxes[box] = len(faces)
                 faces.append(face)
-    counts = Counter(f.get('face') for f in faces)
-    return [{**f, 'ambiguous': True} if f.get('face') and counts[f['face']] > 1 else f for f in faces]
+    conflicts = {id(f) for group in conflicting_face_matches(faces) for f in group}
+    return [{**f, 'ambiguous': True} if id(f) in conflicts else f for f in faces]
 
 
 def face_basis(face):
@@ -97,27 +110,19 @@ def previous_face_observation(face):
 def visible_people(snapshot):
     """Named face evidence on the exact camera frame, separate from speaker attribution."""
     people = {}
-    positions = {}
-    for entry in snapshot.get('analysis', ()):
-        if (entry.get('module') not in {'face', 'face_review'} or entry.get('status') != 'completed'
-                or entry.get('frame') != snapshot['frame'] or entry.get('observed_at') != snapshot['captured']):
+    for face in frame_faces(snapshot.get('analysis', ()), snapshot.get('frame'), snapshot.get('captured')):
+        owner = face.get('object_id')
+        if not owner or face.get('ambiguous'):
             continue
-        for face in (entry.get('result') or {}).get('faces', ()):
-            owner = face.get('object_id')
-            if not owner or face.get('ambiguous'):
-                continue
-            basis = face.get('basis') or '本帧人脸与已关联参考照匹配'
-            people[owner] = basis
-            box = face.get('box')
-            if (isinstance(box, (tuple, list)) and len(box) == 4
-                    and all(type(n) in (float,int) and 0 <= n <= 1 for n in box)
-                    and box[0] < box[2] and box[1] < box[3]):
-                x = (box[0] + box[2]) / 2
-                region = '左侧' if x < 1/3 else '右侧' if x > 2/3 else '中部'
-                positions.setdefault(owner, set()).add(region)
-    for owner, regions in positions.items():
-        position = '面孔在该帧画面' + next(iter(regions)) if len(regions) == 1 else '同帧多个位置匹配该候选，位置待核对'
-        people[owner] += '（' + position + '）'
+        basis = face.get('basis') or '本帧人脸与已关联参考照匹配'
+        box = face.get('box')
+        if (isinstance(box, (tuple, list)) and len(box) == 4
+                and all(type(n) in (float,int) and 0 <= n <= 1 for n in box)
+                and box[0] < box[2] and box[1] < box[3]):
+            x = (box[0] + box[2]) / 2
+            region = '左侧' if x < 1/3 else '右侧' if x > 2/3 else '中部'
+            basis += '（面孔在该帧画面' + region + '）'
+        people[owner] = basis
     return people
 
 
@@ -129,8 +134,9 @@ def lone_face_track(sample):
                if row.get('status') == 'completed' and row.get('frame') == sample['frame']
                and row.get('observed_at') == sample['captured']}
     faces = modules.get('face', {}).get('faces', ())
-    people = [r for r in modules.get('local_detection', {}).get('detections', ()) if r.get('class') == 'person']
-    if len(faces) != 1 or len(people) != 1:
+    detection = modules.get('local_detection', {})
+    people = [r for r in detection.get('detections', ()) if r.get('class') == 'person']
+    if detection.get('raw_person_count', 0) > 1 or len(faces) != 1 or len(people) != 1:
         return None
     face = faces[0]
     if (not face.get('face') or face.get('ambiguous') or face.get('object_id')

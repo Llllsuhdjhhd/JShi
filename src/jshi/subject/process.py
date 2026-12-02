@@ -394,6 +394,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         from jshi.reflection.memory_store import ReflectionMemoryStore
         self.reflection_memory = ReflectionMemoryStore(data_dir / 'reflection_memory.sqlite3')
         self.reflection_memory.situation = self.situation
+        self.situation.place_experiences = self.reflection_memory
         if personal_world is None:
             from jshi.personalworld import InProcessPersonalWorld
 
@@ -401,6 +402,10 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         self.personal_world = personal_world
         self.values = getattr(personal_world, "values", None)
         self.profiles = ObjectProfileRepository(repository.path)
+        self.situation.profiles = self.profiles
+        references = getattr(getattr(vision, 'faces', None), 'references', None)
+        self.situation.bound_face_owners = getattr(references, 'bound_objects', None)
+        self.situation.active_place_sources = getattr(getattr(vision, 'store', None), 'active_place_sources', None)
         self.object_system = object_system or InProcessObjectSystem(self.profiles)
         self.recognition = recognition or ProfileObjectRecognition(
             self.profiles, memory_matcher=self._match_object_by_memory
@@ -868,6 +873,17 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                     for call in envelope.jev_calls if (check := call.get('spoken_face_check'))):
                 # The spoken confirmation has already checked the question and answer frames.
                 continue
+            if envelope and envelope.source == 'microphone':
+                from jshi.voice.jev import explicit_name
+                from jshi.vision.evidence import contemporaneous_faces
+                # A first-person name claim can register a face only through the
+                # original-image and speaker checks for that utterance.
+                if any(explicit_name(u.text) for u in envelope.current_utterances):
+                    continue
+                if not any(not u.overlap and contemporaneous_faces(current.visual_snapshot, u)
+                           for u in envelope.current_utterances):
+                    self.vision.store.error(subject_id, '本轮原话与面孔画面的采样时间不对应，未关联人物。')
+                    continue
             object_id = next((oid for oid, code in current.object_codes if code == match[2]), None)
             if not object_id or not self.profiles.get(object_id):
                 continue

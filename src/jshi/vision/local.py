@@ -33,6 +33,7 @@ class YoloDetector:
         self.model = YOLO(weights)
         self.previous = None
         self.raw_classes = ()
+        self.raw_person_count = 0
         # ByteTrack can withhold a new track until the next sample. Capture
         # the detector's class counts before its tracker filters this result.
         self.model.add_callback('on_predict_postprocess_end', self._record_classes)
@@ -40,6 +41,7 @@ class YoloDetector:
     def _record_classes(self, predictor):
         boxes = predictor.results[0].boxes
         self.raw_classes = tuple(sorted(boxes.cls[boxes.conf >= .5].int().tolist()))
+        self.raw_person_count = sum(predictor.results[0].names[cls] == 'person' for cls in self.raw_classes)
 
     def detect(self, data):
         from PIL import Image

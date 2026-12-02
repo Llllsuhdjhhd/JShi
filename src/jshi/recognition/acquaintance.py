@@ -29,6 +29,10 @@ class AcquaintanceStore:
         self.path = str(path)
         with self.connect() as db:
             db.executescript(SPOKEN_NAME_SCHEMA + """
+                CREATE TABLE IF NOT EXISTS spoken_name_witnesses(
+                    subject TEXT NOT NULL, session TEXT NOT NULL, input_id TEXT NOT NULL,
+                    receipt TEXT NOT NULL, person TEXT NOT NULL, method TEXT NOT NULL, detail TEXT NOT NULL,
+                    PRIMARY KEY(subject,session,input_id,receipt));
                 CREATE TABLE IF NOT EXISTS acquaintance_events(
                     subject TEXT NOT NULL, id TEXT NOT NULL, person TEXT NOT NULL,
                     kind TEXT NOT NULL, payload TEXT NOT NULL, at REAL NOT NULL,
@@ -88,9 +92,15 @@ class AcquaintanceStore:
     def context(self, subject, person):
         rows = self.events(subject,person)
         names = [(r['at'], r['payload']['name']) for r in rows if r['kind']=='reported_name']
+        # A contested utterance remains available for its own review. Repeating it
+        # as a possible nickname on later turns can make the original error self-confirming.
+        held = {(r['payload']['session'], r['payload']['input_id'], r['payload']['name'])
+                for r in rows if r['kind']=='name_change_review' and r['payload'].get('held')}
         with closing(self.connect()) as db:
-            claims = db.execute('SELECT name,certainty,at,basis FROM usable_spoken_names WHERE subject=? AND person=? '
-                                'AND person!="" ORDER BY at DESC', (subject, person)).fetchall()
+            claims = [(name, certainty, at, basis) for name, certainty, at, basis, session, iid in
+                      db.execute('SELECT name,certainty,at,basis,session,input_id FROM usable_spoken_names '
+                                 'WHERE subject=? AND person=? AND person!="" ORDER BY at DESC', (subject, person))
+                      if certainty != 'possible' or (session, iid, name) not in held]
             names.extend((at, name) for name, certainty, at, basis in claims
                          if certainty == 'confirmed' and basis not in ('spoken_nickname','manual_rename'))
             verified = [(at,name) for name,certainty,at,basis in claims
@@ -124,7 +134,7 @@ class AcquaintanceStore:
                 'name_asked':bool(questions), 'name_declined':any(r['kind']=='name_declined' for r in rows), 'first_encounter_recorded':bool(visits),
                 'basis':'已记录的交往；无记录不证明从未相识'}
 
-    def record_name_claim(self, subject, session, input_id, name, original, basis, *, person='', certainty=''):
+    def record_name_claim(self, subject, session, input_id, name, original, basis, *, person='', certainty='', witness=None):
         # Retries preserve subsequent speaker revisions. Preserve the actual utterance, too.
         with closing(self.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
@@ -140,13 +150,51 @@ class AcquaintanceStore:
                                (name,basis,certainty,subject,session,input_id))
                     refresh_spellings(db,subject,person)
             if saved.rowcount and person:
+                if witness and certainty == 'confirmed':
+                    self._witness(db, subject, session, input_id, 'utterance', person, witness)
                 refresh_spellings(db, subject, person)
 
-    def attribute_name_claim(self, subject, session, input_id, person, certainty):
+    @staticmethod
+    def _witness(db, subject, session, input_id, receipt, person, witness):
+        method, detail = witness
+        db.execute('INSERT OR REPLACE INTO spoken_name_witnesses VALUES(?,?,?,?,?,?,?)',
+                   (subject, session, input_id, receipt, person, method, detail))
+
+    def selected_name_witness(self, subject, session, input_id, person=''):
+        """A human marked this exact recording, including when its prior candidate was already correct."""
         with closing(self.connect()) as db, db:
+            if person:
+                db.execute("""INSERT OR REPLACE INTO spoken_name_witnesses
+                    SELECT subject,session,input_id,'selection',?,'manual_annotation','人工指定本句发言人'
+                    FROM spoken_name_claims WHERE subject=? AND session=? AND input_id=?""",
+                           (person, subject, session, input_id))
+            else:
+                db.execute("""DELETE FROM spoken_name_witnesses WHERE subject=? AND session=? AND input_id=?
+                              AND receipt='selection'""", (subject, session, input_id))
+
+    def attribute_name_claim(self, subject, session, input_id, person, certainty, *, certainty_for=None, witness=None):
+        # Read experience and memories before opening a write transaction. A late
+        # lookup must not overwrite an intervening correction of the same claim.
+        scope = (subject, session, input_id, len(input_id + ':nickname:'), input_id + ':nickname:')
+        sql = """SELECT input_id,name,basis,person,certainty FROM spoken_name_claims
+                 WHERE subject=? AND session=? AND (input_id=? OR
+                 (basis='spoken_nickname' AND substr(input_id,1,?)=?))"""
+        with closing(self.connect()) as db, db:
+            rows = db.execute(sql, scope).fetchall()
+            decisions = {row: (person, certainty_for(*row[:3]) if certainty_for else certainty)
+                         for row in rows}
             db.execute('BEGIN IMMEDIATE')
-            before = self._utterance_name_owners(db, subject, session, [input_id])
-            self._set_name_owners(db, subject, session, before, dict.fromkeys(before, (person, certainty)))
+            current = [row for row in db.execute(sql, scope) if row in decisions]
+            self._set_name_owners(db, subject, session, {r[0]: r[3:] for r in current},
+                                  {r[0]: decisions[r] for r in current})
+            for row in current:
+                claim, old_person, old_certainty = row[0], row[3], row[4]
+                owner, level = decisions[row]
+                if (owner, level) != (old_person, old_certainty):
+                    db.execute("""DELETE FROM spoken_name_witnesses WHERE subject=? AND session=? AND input_id=?
+                                  AND (receipt='utterance' OR person!=?)""", (subject, session, claim, owner))
+                if witness and owner and level == 'confirmed':
+                    self._witness(db, subject, session, claim, 'utterance', owner, witness)
 
     @staticmethod
     def _utterance_name_owners(db, subject, session, inputs):
@@ -178,6 +226,9 @@ class AcquaintanceStore:
         with closing(self.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             payload = json.loads(db.execute('SELECT payload FROM person_link_facts WHERE link=?', (link,)).fetchone()[0])
+            link_basis, live = db.execute('SELECT basis,active FROM person_links WHERE id=?', (link,)).fetchone()
+            if active != bool(live) or payload.get('name_claim_projection') == active:
+                return
             before = self._utterance_name_owners(db, subject, session, inputs)
             saved = payload.get('prior_name_claims')
             if saved is None:
@@ -194,8 +245,27 @@ class AcquaintanceStore:
                 payload['prior_name_claims'] = saved
                 db.execute('UPDATE person_link_facts SET payload=? WHERE link=?',
                            (json.dumps(payload, ensure_ascii=False), link))
-            after = dict.fromkeys(saved, (target, 'confirmed')) if active else saved
+            payload['name_claim_projection'] = active
+            db.execute('UPDATE person_link_facts SET payload=? WHERE link=?', (json.dumps(payload, ensure_ascii=False), link))
+            after = (dict.fromkeys(saved, (target, 'confirmed')) if active else
+                     {key: old for key, old in saved.items() if before.get(key) == (target, 'confirmed')})
             self._set_name_owners(db, subject, session, before, after)
+            receipt = 'link:' + link
+            if not active:
+                db.execute('DELETE FROM spoken_name_witnesses WHERE subject=? AND session=? AND receipt=?',
+                           (subject, session, receipt))
+                return
+            acoustic = payload.get('verified_voice_evidence') or {}
+            proofs = acoustic.get('utterances', {}) if acoustic.get('version') == 1 else {}
+            for claim in before.keys() & after.keys():
+                iid = claim.split(':nickname:', 1)[0]
+                if link_basis in ('manual_annotation', 'manual_selection'):
+                    witness = (link_basis, link)
+                elif iid in proofs and proofs[iid].get('target_person') == target and proofs[iid].get('input_id') == iid:
+                    witness = ('verified_voice', json.dumps(proofs[iid], ensure_ascii=False))
+                else:
+                    continue
+                self._witness(db, subject, session, claim, receipt, target, witness)
 
     @staticmethod
     def _spelling_options(db, subject, person):
@@ -218,12 +288,53 @@ class AcquaintanceStore:
                              (subject,session,input_id)).fetchone()
         return row[0] if row else ''
 
+    def verified_spellings(self, subject):
+        """Only directly established spellings can delay naming an unrecognized arrival."""
+        with closing(self.connect()) as db:
+            marks = ','.join('?' for _ in WRITTEN_OR_SPELLED)
+            return db.execute(f"""SELECT DISTINCT person,name FROM usable_spoken_names
+                WHERE subject=? AND person!='' AND certainty='confirmed' AND basis IN ({marks})""",
+                (subject, *WRITTEN_OR_SPELLED)).fetchall()
+
     def name_claim(self, subject, session, input_id):
         with closing(self.connect()) as db:
             db.row_factory = sqlite3.Row
             row = db.execute('SELECT * FROM spoken_name_claims WHERE subject=? AND session=? AND input_id=?',
                              (subject, session, input_id)).fetchone()
         return dict(row) if row else None
+
+    @staticmethod
+    def name_review_id(session, input_id, person, previous, name):
+        return 'name-review:' + json.dumps([session, input_id, person, previous, name], ensure_ascii=False)
+
+    def name_review(self, subject, session, input_id, person, previous, name):
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT payload FROM acquaintance_events WHERE subject=? AND id=? AND person=?",
+                             (subject, self.name_review_id(session, input_id, person, previous, name), person)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def save_name_review(self, subject, session, input_id, person, payload):
+        key = self.name_review_id(session, input_id, person, payload['previous'], payload['name'])
+        with closing(self.connect()) as db, db:
+            db.execute("""INSERT INTO acquaintance_events VALUES(?,?,?,'name_change_review',?,?)
+                       ON CONFLICT(subject,id) DO UPDATE SET payload=excluded.payload,at=excluded.at
+                       WHERE acquaintance_events.kind='name_change_review'""",
+                       (subject, key, person, json.dumps(payload, ensure_ascii=False), time()))
+
+    def heard_spelling(self, subject, person, heard, *, session, input_id):
+        """A previous attributed ASR variant, searchable only inside this person's history."""
+        with closing(self.connect()) as db:
+            row = db.execute("""SELECT h.established FROM spoken_spelling_holds h JOIN spoken_name_claims c
+                     USING(subject,session,input_id) WHERE c.subject=? AND c.person=? AND c.name=?
+                     AND c.certainty='confirmed' AND h.needs_check=0
+                     AND EXISTS (SELECT 1 FROM spoken_name_witnesses w WHERE
+                         (w.subject,w.session,w.input_id,w.person)=(c.subject,c.session,c.input_id,c.person)
+                         AND (w.receipt IN ('utterance','selection') OR EXISTS (SELECT 1 FROM person_links l
+                              WHERE l.id=substr(w.receipt,6) AND l.active=1)))
+                     AND c.basis IN ('explicit_self_introduction','name_answer','spoken_face_name')
+                     AND (c.session!=? OR c.input_id!=?) ORDER BY c.at DESC LIMIT 1""",
+                             (subject, person, heard, session, input_id)).fetchone()
+        return row[0] if row else ''
 
     def possible_names_for(self, subject, people):
         people = tuple(set(filter(None, people)))

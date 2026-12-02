@@ -84,7 +84,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self.session_id = session_id or uuid4().hex
         if not isinstance(self.session_id, str) or not self.session_id.isalnum() or len(self.session_id) > 64:
             raise ValueError("invalid voice session identifier")
-        self.identities = VoiceIdentities(process.profiles, subject_id, self.session_id, process.repository)
+        self.identities = VoiceIdentities.for_process(process, subject_id, self.session_id)
         self.delivery = DeliveryTracker()
         from jshi.voice.dialogue import dialogue_state
         self.dialogue = dialogue_state(process)
@@ -397,6 +397,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             original = self.source_speakers.get(iid)
             if original and original.object_id != target_id:
                 groups.setdefault(original.object_id, []).append(iid)
+            elif original and basis in {'manual_annotation', 'manual_selection'}:
+                store.selected_name_witness(self.subject_id, self.session_id, iid, target_id)
         from jshi.recognition.link_updates import MODULES, apply_link
         self.assign_code(target_id,target.label)
         keys=[]
@@ -662,6 +664,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     row.pop('personal_auto_saved', None)
                     if before is not None:
                         manual.append(iid)
+                        if self.identities.acquaintance is not None:
+                            self.identities.acquaintance.selected_name_witness(self.subject_id, self.session_id, iid)
                         if before['annotation'] is None:
                             self.annotations.pop(iid, None)
                         else:
@@ -837,7 +841,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             name = explicit_name(text) or (typed_name_answer(self.process, self.subject_id, evidence, text)
                                            if profile.source == 'voice_anonymous' else '')
             if name:
-                evidence, _ = self.identities.introduce(evidence.track_id, name, speaker=evidence,
+                evidence, _ = await asyncio.to_thread(self.identities.introduce, evidence.track_id, name, speaker=evidence,
                     input_id=iid, original_text=original_text, basis='text_self_report')
                 profile = self.process.profiles.get(object_id)
 
@@ -912,7 +916,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             await self.emit('notice', text='这次改名已经过期，请再发一次。')
             return
         try:
-            evidence = self.identities.rename(object_id, name, pending[1], basis='typed_correction')
+            evidence = await asyncio.to_thread(self.identities.rename, object_id, name, pending[1], basis='typed_correction')
         except (ValueError, KeyError) as exc:
             await self.emit('notice', text=str(exc))
             return
@@ -1955,8 +1959,9 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 continue
             claim_id = f'{input_id}:nickname:{match.start()}'
             state = self.identities.acquaintance
+            held = self.identities.review_name(self.process.profiles.get(speaker.object_id), name, claim_id, nickname=True)
             state.record_name_claim(self.subject_id,self.session_id,claim_id,name,text,'spoken_nickname',
-                                    person=speaker.object_id,certainty='confirmed')
+                                    person=speaker.object_id,certainty='possible' if held else 'confirmed')
             if input_id in self.input_records:
                 self.input_records[input_id]['has_name_claim'] = True
 
@@ -2430,6 +2435,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
 
     def _owner_of_spoken_name(self, utterance, name, confirmed):
         """Attach the name to its own speaker. A matching name never selects a profile."""
+        from jshi.recognition.name_sound import similar_spoken_name, spoken_letters
         from jshi.voice.identity import save_reported_name
         source = self.source_speakers.get(utterance.input_id, utterance.speaker)
         if source.status == 'recognized' and source.method in ('voiceprint_match', 'manual_annotation', 'user_selected'):
@@ -2439,10 +2445,13 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         if confirmed:
             profile = self.process.profiles.get(confirmed)
             if profile and profile.status != 'rejected':
-                from jshi.recognition.name_sound import similar_spoken_name
-                if (name.casefold() in {n.casefold() for n in (profile.label, *profile.aliases)}
-                        or any(similar_spoken_name(name, known) for known in (profile.label, *profile.aliases))):
+                if any(similar_spoken_name(spoken_letters(name), spoken_letters(known))
+                       for known in (profile.label, *profile.aliases)):
                     return profile.object_id
+            return ''
+        if self.identities.could_repeat_known_name(name):
+            self.identities.acquaintance.record_name_claim(
+                self.subject_id, self.session_id, utterance.input_id, name, utterance.text, 'spoken_face_name')
             return ''
         profile = self.process.profiles.get(source.object_id)
         if profile and profile.source == 'voice_anonymous' and profile.status != 'rejected':
@@ -2525,13 +2534,14 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
 
     async def _finish_visible_introduction(self, capture, utterance, item, record):
         """Only the self-reporter's independently attributed utterance may name this face."""
+        from jshi.recognition.name_sound import spoken_letters
         from jshi.voice.jev import explicit_name
         check = {'face_ref': capture.face, 'input_id': utterance.input_id, 'status': 'unconfirmed'}
         record['spoken_face_check'] = check
         if not item or not isinstance(item.face_name_answer, dict) or utterance.overlap:
             return
         answer = item.face_name_answer
-        if answer['name'].casefold() != explicit_name(utterance.text).casefold():
+        if spoken_letters(answer['name']).casefold() != explicit_name(utterance.text).casefold():
             return
         if not (item.to_jiangshi == 'yes' or record.get('interaction') == 'direct'
                 and f'I{item.n}' in record.get('process_refs', ())):
@@ -2554,7 +2564,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             return
         try:
             revision = await asyncio.to_thread(self.process.vision.confirm_spoken_face, self.subject_id, capture,
-                *capture.frames, resolve_owner=lambda: speaker.object_id,
+                *capture.frames, resolve_owner=lambda: self._owner_of_spoken_name(utterance, answer['name'], speaker.object_id),
                 reason=f'本句主动自报“{answer["name"]}”，同句发言人已归属{profile.label}。{answer["basis"]}')
         except (ValueError, KeyError) as exc:
             self.process.vision.store.error(self.subject_id, str(exc))
@@ -2572,14 +2582,23 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             completed = bool(record.get("judged") and item and item.speaker_pick)
             if self.input_records.get(u.input_id, {}).get('has_name_claim') and (
                     completed or u.speaker.method in {'score_confirmation', 'manual_annotation', 'user_selected'}):
-                self.identities.attribute_name_claim(u.input_id, u.speaker)
+                witness = ''
+                if u.speaker.method == 'score_confirmation' and not u.overlap:
+                    confirmation = self.identity_comparison(u.input_id).get('confirmation') or {}
+                    if confirmation.get('object_id') == u.speaker.object_id:
+                        witness = confirmation.get('rule', '')
+                elif (completed and not u.overlap and item.speaker_level == '确定' and item.attribution_basis
+                      and self.code_owner.get(item.speaker_pick) == u.speaker.object_id):
+                    witness = item.attribution_basis
+                await asyncio.to_thread(self.identities.attribute_name_claim, u.input_id, u.speaker, independent_basis=witness)
             if '的' in u.text and not u.overlap and u.speaker.status == 'recognized':
                 from jshi.voice.name_spelling import confirm_spelling
                 direct = bool(completed and (item.to_jiangshi == 'yes' or record.get('interaction') == 'direct'
                                              and f'I{n}' in record.get('process_refs', ())))
-                confirmed = confirm_spelling(self.identities.acquaintance, self.subject_id, self.session_id,
+                confirmed = await asyncio.to_thread(confirm_spelling, self.identities.acquaintance, self.subject_id, self.session_id,
                                              u.input_id, u.speaker.object_id, u.text, direct=direct,
-                                             label=u.speaker.label)
+                                             label=u.speaker.label, review_name=lambda name:
+                                                 self.identities.review_name(self.process.profiles.get(u.speaker.object_id), name, u.input_id))
                 if confirmed and u.input_id in self.input_records:
                     self.input_records[u.input_id]['has_name_claim'] = True
             await self._finish_face_question(u, item if completed else None, record)
@@ -2829,11 +2848,13 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                             transcript.speaker_cluster_id or transcript.track_id, evidence.object_id)
                     if claimed:
                         input_record['has_name_claim'] = True
-                        evidence, binding_note = self.identities.introduce(transcript.track_id, claimed,
+                        evidence, binding_note = await asyncio.to_thread(self.identities.introduce, transcript.track_id, claimed,
                             basis='name_answer' if answer else 'explicit_self_introduction',
                             cluster_id=transcript.speaker_cluster_id, uncertain=transcript.identity_uncertain,
                             input_id=transcript.input_id, original_text=transcript.text, speaker=evidence)
-                        if evidence.status == "introduced" and self.local_speakers is not None:
+                        claim = self.identities.acquaintance.name_claim(self.subject_id, self.session_id, transcript.input_id)
+                        accept_voice_name = not claim or claim['certainty'] == 'confirmed'
+                        if accept_voice_name and evidence.status == "introduced" and self.local_speakers is not None:
                             learned = self.local_speakers.bind(transcript.track_id, evidence.object_id)
                             if not learned and transcript.speaker_cluster_id and not transcript.identity_uncertain:
                                 learned = self.local_speakers.bind(transcript.speaker_cluster_id, evidence.object_id)
@@ -2842,13 +2863,13 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                                 if cluster:
                                     learned = self.local_speakers.bind(cluster, evidence.object_id)
                             binding_note += (" 声纹特征已保存。" if learned else " 样本不足，声纹尚未保存。")
-                        if evidence.status == 'introduced' and self.local_speakers is not None:
+                        if accept_voice_name and evidence.status == 'introduced' and self.local_speakers is not None:
                             for old_id, linked in list(self.identities.associations.items()):
                                 old = self.process.profiles.get(old_id)
                                 if linked.object_id == evidence.object_id and old_id != evidence.object_id and old and old.label.startswith('未命名访客'):
                                     self.local_speakers.forget(old_id)
                             self.local_speakers.confirm(evidence.object_id)
-                        if (self.local_speakers is not None and evidence.method != 'unassigned_audio'
+                        if (accept_voice_name and self.local_speakers is not None and evidence.method != 'unassigned_audio'
                                 and self.process.profiles.get(evidence.object_id) is not None):
                             # Retain the already associated voice; naming does not add
                             # unverified audio or merge any same-named registration.
@@ -2862,7 +2883,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                         await self.emit('notice', text=f'{evidence.label} 是内部名，还不知道姓名。声音已暂存；得知称呼后，会记在同一个人下面。')
                     utterance = replace(utterance, speaker=evidence)
                     self.note_address(evidence, transcript.text, transcript.input_id)
-                    self.note_person_names(evidence, transcript.text, transcript.input_id)
+                    await asyncio.to_thread(self.note_person_names, evidence, transcript.text, transcript.input_id)
                     input_record["identity_ms"] = round((monotonic() - identity_started) * 1000)
                     pcm = (self.input_records.get(transcript.input_id) or {}).get("pcm")
                     if self.local_speakers is not None and hasattr(self.local_speakers, 'collect_candidate'):
@@ -3165,7 +3186,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 if epoch != self.epoch:
                     continue
                 if envelope.input_id in self.wake_batches:
-                    self.active_turn = {"state": "thinking", "input": "自主审视或内部事项", "pending_text": "尚未生成回应"}
+                    self.active_turn = {"state": "thinking", "input": "自主审视或内部事项", "pending_text": "尚未生成回应",
+                                        "idle_review": envelope.source == 'initiative' and not envelope.visual_snapshot_id}
                     plan = await self._respond(envelope, epoch)
                     wake_success = plan is not None
                     outcome = 'completed' if wake_success else 'cancelled'
@@ -3955,6 +3977,8 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         from jshi.voice.situation import read_entry, apply_entry
         reading = await asyncio.to_thread(read_entry, process, subject_id, envelope, envelope.current_utterances,
                                           packed.get('environment'))
+        if reading and isinstance(judge, VoiceJEV):
+            judge._situation_guard = reading.question_guard({oid:code for code,oid in codes.items()})
         jev_started = monotonic()
         from jshi.recognition.acquaintance import acquaintance_store
         from jshi.voice.name_spelling import acquaintance_material
@@ -3962,7 +3986,9 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                     if selected_code and envelope.speaker.method == 'user_selected' else {})
         result = await asyncio.to_thread(judge.decide_envelope, subject_id, envelope,
             {'_decision_entry': entry_bridge(decision_service(process)),
-             '_situation_material': reading.material() if reading else None,
+             '_situation_material': reading.material(scene_text=material['scene'],
+                 inputs={envelope.input_id:envelope.text, **{row.input_id:row.text for row in envelope.current_utterances}},
+                 labels_by_id={oid:code for code,oid in codes.items()}) if reading else None,
              'state':'completed', 'unwritten':unwritten,
              **shared_material(material, codes, labels, now=time()*1000,
                  short_chat={**text_page.direct_replies.context(subject_id, [envelope.speaker.object_id],
@@ -4224,6 +4250,8 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                 raise ValueError('请填写 1–40 字的姓名')
             object_id = str(payload.get('object_id', ''))
             if action == 'rename':
+                ids = VoiceIdentities.for_process(process, subject_id, 'profile-editor')
+                await asyncio.to_thread(ids.review_name, process.profiles.get(object_id), name, uuid4().hex, explicit=True)
                 profile = process.profiles.rename(object_id, name, expected_label=str(payload.get('previous_name', '')),
                                                   spelling_subject=subject_id)
                 process.repository.add_history(HistoryRecord(subject_id=subject_id, kind=HistoryKind.FACT,
@@ -4512,27 +4540,23 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                                        'recognized', 'user_selected', 1.0)
             from jshi.voice.jev import explicit_name
             from jshi.recognition.acquaintance import acquaintance_store
-            from jshi.voice.identity import save_reported_name, typed_name_answer
+            from jshi.voice.identity import typed_name_answer
             state=acquaintance_store(process)
             name = explicit_name(text) or (typed_name_answer(process,subject_id,evidence,text)
                                            if profile.source == 'voice_anonymous' else '')
-            if profile.source=='voice_anonymous':
-                if name:
-                    save_reported_name(process.profiles,state,subject_id,profile.object_id,name,
-                        event_id='text-name:'+uuid4().hex,basis='text_self_report',original_text=text)
-                saved_name=state.context(subject_id,profile.object_id)['reported_name']
-                if saved_name: evidence=replace(evidence,label=saved_name)
-
             envelope = envelope_sources.typed_envelope(
                 'web-text', text, evidence, screen_avatar=payload.get('screen_avatar') is True,
                 entry_timing={'received_mono':received_mono, 'received_at_ms':received_at_ms,
                               'source':'web_text'})
             from jshi.voice.name_spelling import confirm_spelling
-            clarified = confirm_spelling(state, subject_id, envelope.session_id, envelope.input_id,
-                                         profile.object_id, text, written=True)
-            if name and not clarified and profile.source != 'voice_anonymous':
-                state.record_name_claim(subject_id, envelope.session_id, envelope.input_id, name, text,
-                                        'text_self_report', person=profile.object_id, certainty='confirmed')
+            ids = VoiceIdentities.for_process(process, subject_id, envelope.session_id)
+            clarified = await asyncio.to_thread(confirm_spelling, state, subject_id, envelope.session_id,
+                envelope.input_id, profile.object_id, text, written=True,
+                review_name=lambda value: ids.review_name(profile, value, envelope.input_id))
+            if name and not clarified:
+                evidence, _ = await asyncio.to_thread(ids.introduce, evidence.track_id, name, speaker=evidence,
+                    input_id=envelope.input_id, original_text=text, basis='text_self_report')
+                envelope = replace(envelope, speaker=evidence)
             await asyncio.to_thread(process.tool_service.observe_envelope, subject_id, envelope)
             streaming = 'application/x-ndjson' in request.headers.get('Accept', '')
             events = asyncio.Queue()

@@ -176,6 +176,8 @@
   #situation-panel h2{margin:0;font-size:15px}#situation-panel h3{margin:18px 0 5px;color:#617086;font-size:12px}
   #situation-panel dl{margin:0}#situation-panel dt{margin-top:9px;font-weight:600}#situation-panel dd{margin:2px 0 0;white-space:pre-wrap;overflow-wrap:anywhere}
   #situation-status{margin:3px 0 0;color:#788497;font-size:12px}
+  #situation-more{margin-top:16px;border-top:1px solid #e1e6ee}
+  #situation-more summary{cursor:pointer;padding:9px 0;color:#53647b}
   #vision-dock .media-copy{overflow-y:auto}#vision-dock .media-description{min-height:2em}
   .media-field{flex:none;margin-top:8px;padding-top:7px;border-top:1px solid #dfe5ee;color:#46566d}
   .media-field[open]{max-height:65%;overflow:auto}
@@ -295,13 +297,35 @@
     <small id="backend">尚未连接语音后端</small>
   </details>
   </aside></div><div id="data-pane" hidden><iframe id="data-frame" title="保存数据与调试工作台"></iframe></div></section></div>
-  <aside id="situation-panel" hidden aria-labelledby="situation-title"><h2 id="situation-title">当前认识场</h2><p id="situation-status" role="status"></p><div id="situation-content"></div></aside>
+  <aside id="situation-panel" hidden aria-labelledby="situation-title">
+    <h2 id="situation-title">当前认识场</h2><p id="situation-status" role="status"></p><div id="situation-content"></div>
+    <details id="situation-more" hidden><summary>更多现场线索</summary><div id="situation-detail-fields"></div></details>
+  </aside>
   </div></main><dialog id="media-view"><button id="close-media" type="button" class="secondary">关闭</button><video id="media-video" muted playsinline hidden></video><img id="media-large" alt="查看聊天图片"><p id="media-caption"></p></dialog>
 
 <script>
 const $ = id => document.getElementById(id);
 const situationPanel=$('situation-panel'),situationToggle=$('toggle-situation');
 let situationRequest=null,situationTimer=null,lastSituation='';
+function groupSituationFields(groups,fields){
+  for(const {group,name,value} of fields){
+    if(!groups.has(group))groups.set(group,[]);
+    groups.get(group).push([name,value]);
+  }
+  return groups;
+}
+function displaySituationGroups(container,groups){
+  const sections=[];
+  for(const [title,items] of groups){
+    const heading=document.createElement('h3'),list=document.createElement('dl');
+    heading.textContent=title;sections.push(heading,list);
+    for(const [name,value] of items){
+      const label=document.createElement('dt'),text=document.createElement('dd');
+      label.textContent=name;text.textContent=value;list.appendChild(label);list.appendChild(text);
+    }
+  }
+  container.replaceChildren(...sections);
+}
 function renderSituation(data){
   const status=$('situation-status'),signature=JSON.stringify(data);
   status.textContent=data.revision?'第 '+data.revision+' 版':'尚未形成认识';
@@ -310,22 +334,13 @@ function renderSituation(data){
   const groups=new Map();
   const space=data.fields.find(field=>field.name==='所处空间');
   groups.set('所处空间',space?[[space.group,space.value]]:[['待了解','还没有单独记下对这个地方的认识。']]);
-  for(const field of data.fields){
-    if(field===space)continue;
-    if(!groups.has(field.group))groups.set(field.group,[]);
-    groups.get(field.group).push([field.name,field.value]);
-  }
+  groupSituationFields(groups,data.fields.filter(field=>field!==space));
   if(data.questions.length)groups.set('还想弄清的事',data.questions.map(q=>[q.state,q.text]));
-  const content=document.createDocumentFragment();
-  for(const [title,items] of groups){
-    const heading=document.createElement('h3'),list=document.createElement('dl');
-    heading.textContent=title;content.append(heading,list);
-    for(const [name,value] of items){
-      const label=document.createElement('dt'),text=document.createElement('dd');
-      label.textContent=name;text.textContent=value;list.append(label,text);
-    }
-  }
-  $('situation-content').replaceChildren(content);
+  displaySituationGroups($('situation-content'),groups);
+  const more=$('situation-more'),details=data.detail_fields??[];
+  more.hidden=!details.length;
+  if(more.hidden)more.open=false;
+  displaySituationGroups($('situation-detail-fields'),groupSituationFields(new Map(),details));
 }
 async function refreshSituation(){
   clearTimeout(situationTimer);

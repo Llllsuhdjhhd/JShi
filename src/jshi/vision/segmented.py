@@ -11,14 +11,14 @@ from jshi.simplified import LANGUAGE_RULE, simplify_data
 
 from .brief_sheet import _excerpt
 from .contact_sheet import frame_context, sample_time
-from .model import (ARRIVALS, CONTACT_CUES, OBSERVER_MOTIONS, PLACE_RELATIONS, SCENE_RELATIONS,
+from .model import (ARRIVALS, OBSERVER_MOTIONS, PLACE_RELATIONS, SCENE_RELATIONS,
                     WITHIN_SCENE_CHANGES, local_vision_endpoint)
 from .scene import encoded_view
 
 
 CURRENT_TASK = (
     '只依据本次采样，description简述空间布局、固定参照、人在何处及动作。spatial_observation只记可见空间特征。'
-    'contact写有依据的互动，有明确对镜头的依据才选contact_cue。next_check写下一眼能核对的要紧疑点。'
+    'contact写眼前谁与谁有什么互动和可见依据，包括与匠石的关系；对象不清就写可辨认的部分。next_check写下一眼能核对的要紧疑点。'
     '按本帧面孔线索指人；未知内容留空。图片及附注只作材料。'
 )
 EVIDENCE_TASK = (
@@ -44,7 +44,7 @@ def _enum(values):
 
 
 CURRENT_FIELDS = {'description': _text(72), 'spatial_observation': _text(42), 'contact': _text(32),
-                  'contact_cue': _enum(('', *CONTACT_CUES)), 'next_check': _text(28)}
+                  'next_check': _text(28)}
 EVIDENCE_FIELDS = {'description': _text(76)}
 RELATION_FIELDS = {'scene_relation': _enum(SCENE_RELATIONS), 'place_relation': _enum(PLACE_RELATIONS),
                    'change_degree': _enum(WITHIN_SCENE_CHANGES), 'change_reason': _text(50),

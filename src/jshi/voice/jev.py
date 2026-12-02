@@ -162,6 +162,7 @@ class BatchDecision:
 
 
 def explicit_name(text: str) -> str:
+    from jshi.recognition.name_sound import spoken_letters
     from .identity import normalize_reported_name
     # Match the speaker's own opening declaration, never a name quoted later in a sentence.
     match = re.match(r"\s*(?:(?:你好|您好|哈[啰喽]|hello|hi)[\s，,。！!]*)*"
@@ -184,9 +185,7 @@ def explicit_name(text: str) -> str:
         return ''
     if not re.fullmatch(r'[\u4e00-\u9fff]{1,6}|[A-Za-z][A-Za-z\s]{0,29}', name):
         return ''
-    if re.fullmatch(r"[A-Za-z](?:[A-Za-z\s]*[A-Za-z])?", name):
-        name = re.sub(r"\s+", "", name)
-    return name
+    return spoken_letters(name)
 
 
 from jshi.capabilities import SCREEN_ACTIONS, available_screen_actions, bind_gate
@@ -228,6 +227,70 @@ def _scene_greeting(expression, material):
     return match['greeting'] + expression[match.end():]
 
 
+def _addressed_scene_speech(data, material):
+    """Resolve an identity-dependent line against this sample before it can be delivered."""
+    from jshi.core.environment_scene import ADDITIONS, HISTORY
+    from jshi.vision.identity_question import asks_identity
+    targets = material.get('受话对象依据', {})
+    recipient = data.get('recipient')
+    named = targets.get(recipient, '') if isinstance(recipient, str) else ''
+    records = material.get('候选人物的相识记录', {})
+    names = set(targets.values()) | set(records)
+    for record in records.values():
+        names.update([record.get('confirmed_name_spelling'), record.get('reported_name')])
+        names.update(record.get('possible_reported_names', ()))
+    environment = material.get('本轮环境场') or {}
+    for row in (*environment.get(HISTORY, ()), *environment.get(ADDITIONS, ())):
+        names.add(explicit_name(row.get('原话摘录', '')))
+    names.discard('')
+    names.discard(None)
+
+    def render(value, name='', *, mentions=True):
+        if not isinstance(value, str) or not 0 < len(value.strip()) <= 160:
+            return ''
+        # A quoted third person's name can be discussed without addressing that person.
+        chunks = re.split(r'(\{提及：[^{}\n]{1,30}\}|\{称呼\})', value.strip())
+        for index, chunk in enumerate(chunks):
+            if index % 2:
+                if chunk == '{称呼}':
+                    if not name:
+                        return ''
+                    chunks[index] = name
+                else:
+                    mentioned = chunk[4:-1]
+                    if not mentions or mentioned not in json.dumps(material, ensure_ascii=False):
+                        return ''
+                    left = re.split(r'[，,。.!！?？;；\n]', chunks[index-1])[-1].strip()
+                    right = chunks[index+1].lstrip()
+                    # A bare name used as a vocative, or as the predicate of "you
+                    # are ...", addresses the listener even if labelled third person.
+                    vocative = not left and (not right or re.match(r'[啊呀哎哦\s]*[,，。.!！?？;；]', right))
+                    assigns_name = re.search(
+                        r'[你您](?:本人|自己)?(?:就|可能|应该|大概|好像)?(?:是|叫|叫做|叫作|姓|名叫|名为)\s*$'
+                        r'|(?:\bare\s+you|\byou(?:\s+are|[’\']re)|\byour\s+name\s+is)\s*$',
+                        left, re.I)
+                    if vocative or assigns_name or asks_identity(value.replace(chunk, mentioned), mentioned):
+                        return ''
+                    chunks[index] = mentioned
+                continue
+            if '{' in chunk or '}' in chunk:
+                return ''
+            for literal in names:
+                pattern = re.escape(literal)
+                if literal.isascii():
+                    pattern = r'(?<![a-zA-Z0-9_])' + pattern + r'(?![a-zA-Z0-9_])'
+                if re.search(pattern, chunk, re.I):
+                    return ''
+        spoken = ''.join(chunks)
+        return spoken if len(spoken) <= 160 else ''
+
+    if recipient == '现场' or named:
+        spoken = render(data['expression'], named)
+        if spoken and (recipient != '核对' or asks_identity(spoken, named)):
+            return spoken, True
+    return render(data.get('neutral_expression'), mentions=False), False
+
+
 SCENE_REVIEW = (
     '你是匠石。先弄清这次为什么值得回看现场，把关注线索与已有认识、正在进行的交往对起来，决定有什么值得推进。'
     '结合环境布局、人物位置与朝向、人与人及物体的关系，以及匠石所在的观察位置理解当前交往。'
@@ -249,6 +312,11 @@ SCENE_REVIEW = (
     '只输出JSON对象。先在encounter中用一句话写清本次关注的事与眼前情况怎样相接。涉及交谈时交代谁在向谁表达，声音归属未知就保留未知，再据此选route。'
     '交往双方已彼此接上且你在旁观时，route填quiet，expression留空。route选quiet、speak、act、main；expression在speak时填你要说的原话（最多160字），'
     'act时填一个可用屏幕动作，quiet和main时填空字符串。pending填写下次仍值得核对的一件事（最多80字），其余填空字符串。'
+    'speak时必填recipient。只根据眼前的示意开口，或只是在谈论旁人，填“现场”。'
+    '点名、把刚才某人的话或往事接到眼前人身上，都要选“受话对象依据”里对应的面孔代号，姓名写成{称呼}，由程序代入。'
+    '同框时选实际交流的那一张脸。依据里的“核对”只用于向这位声音候选核实称呼。'
+    '谈及第三人的名字用{提及：名字}。上个说话人、家里常见的人和匠石自己叫过的名字都不能单独确定眼前人。'
+    '证据还合不上，可以直接对眼前人接话；如果原话依赖身份，neutral_expression可另写一句即使换个人也成立的回应，无需开口就留空。'
 )
 
 
@@ -283,9 +351,16 @@ class VoiceJEV:
         supported = available_screen_actions(getattr(self, 'capability_process', None), bool(offered))
         material = {**material, '可用屏幕动作': [command for command in supported if command in offered]}
         perception = ('现场观察文字', material.get('本帧识脸', ''))
-        user = json.dumps({k: v for k, v in material.items() if k != '本帧识脸'}, ensure_ascii=False, separators=(',', ':'))
+        packet = {k:v for k,v in material.items() if k != '本帧识脸'}
+        pending = packet.get('上次仍待弄清')
+        questions = (packet.get('已有认识与本轮依据') or {}).get('相关疑问', {})
+        if pending and any(row['疑问'].strip() == pending.strip() for row in questions.values()):
+            del packet['上次仍待弄清']
+        user = json.dumps(packet, ensure_ascii=False, separators=(',', ':'))
         properties = {'encounter': {'type':'string'}, 'route': {'type':'string','enum':['quiet','speak','act','main']},
-                      'expression': {'type':'string'}, 'pending': {'type':'string'}}
+                      'expression': {'type':'string'}, 'pending': {'type':'string'},
+                      'recipient': {'type':'string', 'enum':['现场', *material.get('受话对象依据', {})]},
+                      'neutral_expression': {'type':'string'}}
         schema = {'type':'object','properties':properties,'required':['route','expression'],'additionalProperties':False}
         request = ModelRequest(purpose='voice_jev_reply', input_text=user, persona_user_text=user,
                                json_output=True, output_schema=schema,
@@ -294,8 +369,11 @@ class VoiceJEV:
             from .situation import instructions, output_properties
             props = output_properties(material['已有认识与本轮依据'])
             properties.update(props)
-            request = replace(request, system_extra=SCENE_REVIEW+'\n\n'+instructions(material['已有认识与本轮依据'])+'\n两个可选输出字段的格式：'
-                              +json.dumps(props, ensure_ascii=False, separators=(',', ':')))
+            note = instructions(material['已有认识与本轮依据'])
+            if props:
+                note += '\npending供同一现场下次看图核对。独立影响后续交往、需要快慢思考接着弄清的疑问，用question_update记入认识场。'
+                note += '\n两个可选输出字段的格式：' + json.dumps(props, ensure_ascii=False, separators=(',', ':'))
+            request = replace(request, system_extra=SCENE_REVIEW+'\n\n'+note)
         request = bind_gate(request, self, facts=perception)
         request = replace(request, screen_avatar=bool(material.get('可用屏幕动作')))
         gate = copy(self)
@@ -317,18 +395,26 @@ class VoiceJEV:
             encounter = encounter.strip()[:160] if isinstance(encounter, str) else ''
             pending = data.get('pending', '')
             pending = pending.strip()[:80] if isinstance(pending, str) else ''
+            spoken = ''
+            grounded = True
+            if route == 'speak':
+                spoken, grounded = _addressed_scene_speech(data, material)
+                if not grounded:
+                    encounter = '这次取景还不足以把原表达中的受话对象与现场人物对应起来。'
             retain = getattr(self, '_review_situation', None)
-            if retain and (route in {'main', 'quiet'} and expression == ''
+            if retain and grounded and (route in {'main', 'quiet'} and expression == ''
                            or route == 'speak' and isinstance(expression, str) and 0 < len(expression.strip()) <= 160
                            or route == 'act' and expression in material['可用屏幕动作']):
                 retain((data.get('situation_update'),data.get('question_update')))
             if route == 'quiet' and expression == '':
                 return ResponsePlan('wait', reason=encounter, unsaid=pending)
             if route == 'speak' and isinstance(expression, str) and 0 < len(expression.strip()) <= 160:
-                spoken = _scene_greeting(expression.strip(), material)
+                if not spoken:
+                    return ResponsePlan('wait', reason=encounter, unsaid=pending)
+                spoken = _scene_greeting(spoken, material)
                 from jshi.situation.questions import repeated_ask, without_repeated_question
                 questions = (material.get('已有认识与本轮依据') or {}).get('相关疑问',{})
-                if repeated_ask({'context':questions}, data.get('question_update')):
+                if repeated_ask(getattr(self,'_situation_guard',{'context':questions}), data.get('question_update')):
                     spoken = without_repeated_question(spoken,data['question_update'])
                     if not spoken:
                         return ResponsePlan('wait',reason=encounter,unsaid=pending)
@@ -499,7 +585,7 @@ class VoiceJEV:
                                    on_request=on_request, on_entry=on_entry, is_current=is_current)
             from jshi.situation.questions import repeated_ask, without_repeated_question
             questions = (delivery.get('_situation_material') or {}).get('相关疑问',{})
-            if result.direct_reply and repeated_ask({'context':questions},result.question_update):
+            if result.direct_reply and repeated_ask(getattr(self,'_situation_guard',{'context':questions}),result.question_update):
                 remaining = without_repeated_question(result.direct_reply,result.question_update)
                 if not remaining:
                     return result.handoff_without_preparation()
@@ -589,6 +675,9 @@ class VoiceJEV:
                 'type':'integer','minimum':1,'maximum':count}
         from jshi.core.person_names import PersonNames
         names = PersonNames(delivery.get('named_people', {}))
+        from .situation import pending_question_material
+        if questions := pending_question_material(delivery.get('_situation_material')):
+            payload['认识场的待解疑问'] = questions
         request = ModelRequest(purpose="voice_jev", input_text=json.dumps(names.value(payload), ensure_ascii=False, separators=(",", ":")),
             subject_state=SubjectState(subject_id, "匠石", "快速入口判断"),
             system_extra=ENTRY_INSTRUCTION + "\nJSON Schema：" + json.dumps(names.schema(schema), ensure_ascii=False, separators=(",", ":")),
@@ -707,6 +796,9 @@ class VoiceJEV:
                     "text": row["text"], "voice": dict(row.get("voice_evidence") or {})}
             if row.get('face_name_exchange'):
                 thin['face_name_exchange'] = row['face_name_exchange']
+            for key in ('人物档案核对', '此前听写'):
+                if row.get(key):
+                    thin[key] = row[key]
             if row.get('speaker_evidence'):
                 thin['speaker_evidence'] = row['speaker_evidence']
             if '临时声音连续性' in str(thin['voice'].get('basis','')):
@@ -887,7 +979,11 @@ class VoiceJEV:
             acoustic_support = ((pick == voice.get('pick') and voice.get('strength') == 'clear')
                                 or (pick == (joint.get('mlp') or {}).get('p') and joint.get('mlp_high')))
             inherited = source.get('basis') == 'voice_continuity' and unresolved and pick == voice.get('pick')
-            if ((repeated or (visible or inherited) and not acoustic_support) and not bound and not confirmation
+            name_claim = (source.get('_spoken_name_claim') or explicit_name(source.get('text') or '')
+                          or pick in source.get('_introduced_speakers', ()))
+            weak_name = (name_claim and not (pick == voice.get('pick') and voice.get('strength') == 'clear')
+                         and source.get('basis') != 'manual_annotation')
+            if ((repeated or weak_name or (visible or inherited) and not acoustic_support) and not bound and not confirmation
                     and certainty == 'confirmed' and not grounded):
                 certainty = 'tentative'
             # A different visible person can be selected provisionally. Confirming

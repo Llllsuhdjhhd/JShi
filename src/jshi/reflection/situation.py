@@ -68,6 +68,9 @@ def _observations(rows):
                 place_id=detail.get('place_id',row['place_id']),
                 evidence=evidence,
                 witnessed=bool((detail.get('support',{}).get('space') or {}).get('comparison_refs')),
+                named_here=(bool(value) and row['source'] in ('place_statement','spoken_place') and
+                            field in ('地点陈述','所处空间') and row['source_id'] in detail.get('evidence',row['evidence']) and
+                            bool(detail.get('place_id',row['place_id']))),
                 live=detail.get('live', False), historical=detail.get('historical_only',False),
                 occurred_at=detail.get('occurred_at',row['occurred_at'])))
     return observations
@@ -94,6 +97,8 @@ def _materials(rows, scope, key, profiles, archive):
                  '更新':row['changes'], '性质':'历史复核' if row['historical'] else '现场' if row['live'] else '过程认识'}
         if row['witnessed']:
             entry['地点依据'] = '本次停留有连续观察'
+        if row['named_here']:
+            entry['地点命名依据'] = '当事人在现场说明了此处的名称或归属'
         if scope == 'journey':
             entry['本段已确认的人物'] = list(filter(None,map(person_name,row['person_ids']))) or '未提供实名归属'
             entry['本段已确认的地点'] = place_name(row['place_id']) or '未提供地点归属'
@@ -144,7 +149,7 @@ def _decisions(answer, refs, targets, scope, key, profiles):
             if any(None in r['changes'].values() for r in cited):
                 raise SkillError('撤回的字段不能建立新事实')
             if all(r['historical'] for r in cited) or value == 'temporary' or (scope != 'journey' and all(r['live'] for r in cited)
-                    and not (scope == 'place' and any(r['witnessed'] for r in cited))):
+                    and not (scope == 'place' and any(r['witnessed'] or r['named_here'] for r in cited))):
                 # A live field alone has not been established as lasting.
                 op, target, effect, content = 'skip', '', 'none', '仅有当前现场的观察'
         old = targets.get(target) or {}

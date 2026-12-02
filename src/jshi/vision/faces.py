@@ -50,7 +50,7 @@ class FaceReferences:
                 (select 1 from samples where subject=? and frame=?)""",(subject,frame,description[:1000],subject,frame))
 
     def match_or_enroll(self, subject, feature, image, *, observed_at=None, frame='', capture='', collect=True,
-                        review_known=False):
+                        review_known=False, defer_matched_sample=False):
         with self.lock, sqlite3.connect(self.path) as c:
             rows = c.execute('select f.face,f.object_id,s.feature,s.hash from faces f join samples s on s.subject=f.subject and s.face=f.face where f.subject=?', (subject,)).fetchall()
             scores = {}
@@ -100,15 +100,6 @@ class FaceReferences:
                 match = f'F{number}'
                 c.execute('insert into faces(subject,face) values(?,?)', (subject,match))
                 identities[match] = ''
-            # A later visit can provide visual experience even after biometric enrollment is full.
-            if collect and reliable and identities.get(match) and observed_at and frame:
-                recent = c.execute('select max(observed) from samples where subject=? and face=?',(subject,match)).fetchone()[0]
-                period = c.execute('select captured from portrait_visits where subject=? and face=?',(subject,match)).fetchone()
-                if recent and observed_at-max(recent,period[0] if period else 0)>=86400:
-                    from jshi.recognition.photos import PersonPhotos
-                    PersonPhotos(self.path.parent).put(subject,identities[match],image,captured=observed_at,frame=frame,
-                        basis='period_face_match', evidence=(f'视觉面孔关联 {match}',),status='candidate')
-                    c.execute('insert or replace into portrait_visits values(?,?,?)',(subject,match,observed_at))
             image_hash = sha256(image).hexdigest()
             previous = ''
             if reliable and not identities.get(match) and capture and observed_at:
@@ -119,21 +110,50 @@ class FaceReferences:
                 eligible = {key: value for key, value in by_sample[match].items() if value >= minimum}
                 previous = prior_reference(c, self.path.parent/'vision'/'vision.sqlite3', subject, match,
                                            eligible, capture=capture, observed=observed_at, image_hash=image_hash)
-            count = c.execute('select count(*) from samples where subject=? and face=?', (subject,match)).fetchone()[0]
-            # Automatic anonymous reference collection is bounded and can be disabled.
-            if collect and count < self.config.portrait_limit and (count == 0 or score is None or score < self.config.portrait_similarity_limit):
-                stored = c.execute('insert or ignore into samples(subject,face,hash,image,feature,observed,frame) values(?,?,?,?,?,?,?)',
-                          (subject,match,image_hash,image,json.dumps(feature),observed_at if observed_at is not None else time(),frame))
-                if stored.rowcount and capture and frame:
-                    c.execute('insert or ignore into sample_captures values(?,?,?)',(subject,frame,capture))
-                if identities.get(match) and (self.important_person is None or self.important_person(subject, identities[match])):
-                    from jshi.recognition.photos import PersonPhotos
-                    PersonPhotos(self.path.parent).put(subject, identities[match], image,
-                        captured=observed_at, frame=frame, basis='local_face_match',
-                        evidence=(f'视觉面孔关联 {match}',), status='candidate')
+            owner = identities.get(match, '')
+            deferred = {}
+            if collect:
+                if reliable and defer_matched_sample:
+                    deferred['_pending_sample'] = (feature, image, owner, score)
+                else:
+                    self._save_sample(c, subject, match, owner, feature, image, score, observed_at, frame, capture)
             return {'face':match, 'object_id':identities.get(match,''), 'certainty':'tentative' if identities.get(match) else 'unknown',
-                    **({'prior_face_observation':previous} if previous else {}),
+                    **deferred, **({'prior_face_observation':previous} if previous else {}),
                     'score':round(score,3) if score is not None else None, 'gap':round(gap,3) if gap is not None else None}
+
+    def _save_sample(self, c, subject, match, owner, feature, image, score, observed_at, frame, capture):
+        # A later visit can provide visual experience even after biometric enrollment is full.
+        if owner and observed_at and frame:
+            recent = c.execute('select max(observed) from samples where subject=? and face=?',(subject,match)).fetchone()[0]
+            period = c.execute('select captured from portrait_visits where subject=? and face=?',(subject,match)).fetchone()
+            if recent and observed_at-max(recent,period[0] if period else 0)>=86400:
+                from jshi.recognition.photos import PersonPhotos
+                PersonPhotos(self.path.parent).put(subject,owner,image,captured=observed_at,frame=frame,
+                    basis='period_face_match', evidence=(f'视觉面孔关联 {match}',),status='candidate')
+                c.execute('insert or replace into portrait_visits values(?,?,?)',(subject,match,observed_at))
+        count = c.execute('select count(*) from samples where subject=? and face=?', (subject,match)).fetchone()[0]
+        # Automatic anonymous reference collection is bounded and can be disabled.
+        if count < self.config.portrait_limit and (count == 0 or score is None or score < self.config.portrait_similarity_limit):
+            stored = c.execute('insert or ignore into samples(subject,face,hash,image,feature,observed,frame) values(?,?,?,?,?,?,?)',
+                      (subject,match,sha256(image).hexdigest(),image,json.dumps(feature),observed_at if observed_at is not None else time(),frame))
+            if stored.rowcount and capture and frame:
+                c.execute('insert or ignore into sample_captures values(?,?,?)',(subject,frame,capture))
+            if owner and (self.important_person is None or self.important_person(subject, owner)):
+                from jshi.recognition.photos import PersonPhotos
+                PersonPhotos(self.path.parent).put(subject, owner, image,
+                    captured=observed_at, frame=frame, basis='local_face_match',
+                    evidence=(f'视觉面孔关联 {match}',), status='candidate')
+
+    def collect_frame_samples(self, subject, pending, observed_at, frame, capture):
+        with self.lock, sqlite3.connect(self.path) as c:
+            c.execute('begin immediate')
+            for face, (feature, image, owner, score) in pending:
+                if face.get('ambiguous'):
+                    continue
+                ref = face['face']
+                current = c.execute('select object_id from faces where subject=? and face=?', (subject, ref)).fetchone()
+                if current and current[0] == owner:
+                    self._save_sample(c, subject, ref, owner, feature, image, score, observed_at, frame, capture)
 
     def bound_objects(self, subject, faces):
         if not faces:
@@ -143,7 +163,7 @@ class FaceReferences:
             return dict(c.execute(f'select face,object_id from faces where subject=? and face in ({marks})',
                                   (subject, *faces)))
 
-    def bind(self, subject, face, object_id, *, basis, frame="", reason=""):
+    def bind(self, subject, face, object_id, *, basis, frame="", reason="", other_faces=()):
         if not object_id or basis not in ('main_visual_association', 'spoken_identity_confirmation', 'manual'):
             raise ValueError('explicit visual identity association required')
         with self.lock, sqlite3.connect(self.path) as c:
@@ -152,6 +172,12 @@ class FaceReferences:
             if row is None:
                 raise KeyError('face unavailable')
             old_owner, old_basis = row
+            if other_faces and basis != 'manual':
+                marks = ','.join('?' for _ in other_faces)
+                conflict = c.execute(f'select 1 from faces where subject=? and object_id=? and face in ({marks})',
+                                     (subject, object_id, *other_faces)).fetchone()
+                if conflict:
+                    raise ValueError('another face in this frame already matches the specified person')
             if old_owner and old_owner != object_id and basis != 'manual':
                 raise ValueError('existing identity conflict requires manual correction')
             latest = c.execute("""select l.seq,r.reason from face_labels l left join face_label_reasons r
@@ -261,7 +287,7 @@ class LocalFaces:
                           'landmarks':face})
         return decoded, found
 
-    def _measure(self, decoded, face, subject, observed_at, frame, capture):
+    def _measure(self, decoded, face, subject, observed_at, frame, capture, *, defer_sample=False):
         if not self.config.portrait_enabled and not (self.root/'face_references.sqlite3').is_file():
             return {'face':'', 'object_id':'', 'certainty':'unknown', 'reference_collection':'disabled'}
         if self.references is None:
@@ -276,12 +302,14 @@ class LocalFaces:
             sample = encoded.tobytes()
         match = self.references.match_or_enroll(subject, feature, sample, observed_at=observed_at,
                                                frame=frame, capture=capture, collect=self.config.portrait_enabled,
-                                               review_known=self.review_candidates is not None and bool(frame))
+                                               review_known=self.review_candidates is not None and bool(frame),
+                                               defer_matched_sample=defer_sample)
         if '_review_candidates' in match:
             match['_review_image'] = sample
         return match
 
-    def analyze(self, image, *, subject, observed_at=None, frame='', detections=(), track_view=None):
+    def analyze(self, image, *, subject, observed_at=None, frame='', detections=(), track_view=None,
+                raw_person_count=None, view_changed=False):
         if not self.config.face_enabled:
             return {'_status':'not_run', 'reason':'disabled', 'faces':[]}
         models = (self.config.face_detector_model, self.config.face_recognizer_model)
@@ -289,13 +317,18 @@ class LocalFaces:
             return {'_status':'not_run', 'reason':'missing_models', 'faces':[]}
         with self.track_lock:
             decoded, found = (None, self.extractor(image)) if self.extractor else self._detect(image)
-            scope = (subject, track_view)
             people = [p for p in detections if p.get('class') == 'person' and len(p.get('box', ())) == 4]
+            # Entering, leaving or replacing a participant can leave the same track at
+            # the same position. Recheck the actual faces at that transition.
+            population = (len(found), len(people), raw_person_count, frozenset(p.get('track') for p in people))
+            scope = (subject, track_view, population)
             tracks = [_person_track(face['box'], people) for face in found]
             counts = Counter(tracks)
-            prior = self.matches if scope == self.track_scope and track_view else {}
+            prior = self.matches if scope == self.track_scope and track_view and not view_changed else {}
             self.track_scope, self.matches = scope, {}
             result = []
+            pending = []
+            capture = track_view[1] if isinstance(track_view, tuple) and len(track_view) == 2 else ''
             for face, track in zip(found, tracks):
                 box = face['box']
                 stable_track = track is not None and counts[track] == 1 and track_view and observed_at is not None
@@ -312,8 +345,8 @@ class LocalFaces:
                                    **({'prior_face_observation':match['prior_face_observation']} if match.get('prior_face_observation') else {}),
                                    'check_age_s':round(observed_at - previous.checked)})
                 else:
-                    capture = track_view[1] if isinstance(track_view, tuple) and len(track_view) == 2 else ''
-                    match = self._measure(decoded, face, subject, observed_at, frame, capture)
+                    match = self._measure(decoded, face, subject, observed_at, frame, capture, defer_sample=len(found) > 1)
+                    pending_sample = match.pop('_pending_sample', None)
                     candidates = match.pop('_review_candidates', ())
                     if candidates:
                         sample = match.pop('_review_image')
@@ -322,19 +355,33 @@ class LocalFaces:
                     if stable_track:
                         direct['track'] = track
                     result.append(direct)
+                    if pending_sample is not None:
+                        pending.append((direct, pending_sample))
                     if stable_track and match.get('face') and not match.get('ambiguous'):
                         self.matches[track] = TrackMatch(box, observed_at, observed_at, match)
-            aliases = Counter(face.get('face') for face in result)
-            for face in result:
-                if face.get('face') and aliases[face['face']] > 1:
-                    face.pop('prior_face_observation', None)
-                    self.matches.pop(face.get('track'), None)
+            # One identity cannot establish two people at once. Resolve the whole frame
+            # before extending any previously enrolled face with another person's crop.
+            from .evidence import conflicting_face_matches
+            for group in conflicting_face_matches(result):
+                for candidate in group:
+                    self.matches.pop(candidate.get('track'), None)
+                ranked = sorted(group, key=lambda f: f.get('score') or 0, reverse=True)
+                winner = None
+                if (all(f.get('score') is not None for f in ranked) and not ranked[0].get('ambiguous')
+                        and ranked[0]['score'] - ranked[1]['score'] > self.config.face_match_gap):
+                    winner = ranked[0]
+                for candidate in group:
+                    if candidate is not winner:
+                        candidate.update(face='', object_id='', certainty='unknown', ambiguous=True)
+                        candidate.pop('prior_face_observation', None)
+            if pending:
+                self.references.collect_frame_samples(subject, pending, observed_at, frame, capture)
             return {'faces':result}
 
-    def bind(self, subject, face, object_id, *, basis, frame="", reason=""):
+    def bind(self, subject, face, object_id, *, basis, frame="", reason="", other_faces=()):
         if not self.config.portrait_enabled or self.references is None:
             raise ValueError('automatic face references disabled or unavailable')
         with self.track_lock:
-            result = self.references.bind(subject, face, object_id, basis=basis, frame=frame, reason=reason)
+            result = self.references.bind(subject, face, object_id, basis=basis, frame=frame, reason=reason, other_faces=other_faces)
             self.matches.clear()
             return result

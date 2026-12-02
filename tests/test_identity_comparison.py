@@ -11,6 +11,77 @@ from jshi.voice.jev import VoiceJEV
 from tests.test_voice import FakeCloud,process
 
 
+@pytest.mark.parametrize(('text','previous_status','index','score','expected'), [
+    ('我就是陆广。', None, None, .09, 'provisional'),
+    ('我就是陆广。', None, None, .34, 'recognized'),
+    ('我要走了。', 'introduced', 1, .09, 'provisional'),
+    ('我就是陆广。', 'recognized', 1, .09, 'recognized'),
+    ('我就是陆广。', 'manual', 1, .09, 'recognized'),
+    ('我就是陆广。', 'recognized_then_introduced', 1, .09, 'recognized'),
+])
+def test_name_claim_requires_independent_speaker_evidence(process, text, previous_status, index, score, expected):
+    from time import time
+    audios = []
+    class Judge(VoiceJEV):
+        def decide_batch(self, subject, batch, *args, **kwargs):
+            audios.extend(batch)
+            code = next(c['who'] for c in batch[0]['candidates'] if c['source'] == 'voiceprint')
+            model = {'i': 1, 'person': code, 'certainty': 'confirmed', 'why': '我按此前交往接这句话。'}
+            if index:
+                model['independent_basis'] = index
+            return self._from_current([model], batch, '')
+
+    async def run():
+        async def send(message): pass
+        c = VoiceConversation(process, 'stone', FakeCloud(), send, jev=Judge())
+        try:
+            at = time()*1000
+            if previous_status:
+                status = 'introduced' if previous_status in {'introduced','manual'} else 'recognized'
+                method = {'introduced':'self_introduction','manual':'manual_annotation'}.get(previous_status, 'score_confirmation')
+                who = SpeakerEvidence('old', 'lux-id', 'lux', status, method)
+                c.scene.append(SceneUtterance('我就是陆广。' if status == 'introduced' else '我在镜头前。', who, 0, 500, input_id='old',
+                                               recorded_start_at_ms=at-6500, recorded_end_at_ms=at-6000))
+                if previous_status == 'recognized_then_introduced':
+                    recent = SpeakerEvidence('latest','lux-id','lux','introduced','self_introduction')
+                    c.scene.append(SceneUtterance('我就是陆广。', recent, 0, 500, input_id='later',
+                                                   recorded_start_at_ms=at-4500, recorded_end_at_ms=at-4000))
+            speaker = SpeakerEvidence('guest')
+            now = SceneUtterance(text, speaker, 0, 500, input_id='new',
+                                 recorded_start_at_ms=at-500, recorded_end_at_ms=at, received_at_ms=at)
+            c.candidate_cache['new'] = [{'object_id':'lux-id', 'label':'lux', 'source':'voiceprint','score':score}]
+            _, _, items = await c._judge((now,), speaker, False)
+            actual = c._apply_attribution((now,), items)[0].speaker
+            assert actual.status == expected
+            assert bool(audios[0].get('speaker_evidence')) == (previous_status in {'recognized','manual','recognized_then_introduced'})
+            if previous_status == 'introduced':
+                assert any(p['source'] == 'recent_speaker' for p in audios[0]['candidates'])
+        finally:
+            await c.close()
+    asyncio.run(run())
+
+
+def test_current_speaking_face_can_override_the_weak_voice_on_a_name_claim(process):
+    async def run():
+        async def send(message): pass
+        c = VoiceConversation(process, 'stone', FakeCloud(), send)
+        try:
+            process.profiles.create(ObjectProfile('other-id', '另一位', status='confirmed'))
+            c.candidate_cache['line'] = [{'object_id':'other-id', 'label':'另一位', 'source':'voiceprint','score':.09}]
+            line = SceneUtterance('我就是陆广。', SpeakerEvidence('guest'), 0, 500, input_id='line')
+            row, = c._jev_batch([line])
+            face = c.assign_code('lux-id','lux')
+            row['candidates'].append({'who': face, 'source': 'visual_presence', 'names':['lux']})
+            row['speaker_evidence'] = ['同期观察：刚被问到的人指向自己，面向匠石开口作答。']
+            model = {'i':1,'person':face,'certainty':'confirmed','independent_basis':1,'why':'同期动作把回答连到这位已认出的面孔。'}
+            items = c.jev._from_current([model], [row], '').items
+            speaker = c._apply_attribution((line,), items)[0].speaker
+            assert (speaker.object_id, speaker.status) == ('lux-id','recognized')
+        finally:
+            await c.close()
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('voice,mlp,expected', [
     (.436, 1., 'voice_gt_030'), (.301, 0., 'voice_gt_030'),
     (.3, 0., None), (.201, .951, 'voice_gt_020_mlp_gt_095'),

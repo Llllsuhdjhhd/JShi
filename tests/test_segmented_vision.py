@@ -15,7 +15,7 @@ from jshi.vision.model import VisionModel
 
 NOW = 1_796_090_020
 CURRENT = {'description': '左侧白墙上有蓝牌，右侧有人举起手掌。', 'spatial_observation': '白墙蓝牌。',
-           'contact': '有人朝镜头举掌。', 'contact_cue': '朝镜头挥手', 'next_check': ''}
+           'contact': '有人朝镜头举掌。', 'next_check': ''}
 RELATION = {'scene_relation': 'same', 'place_relation': 'same', 'change_degree': 'medium',
             'change_reason': '白墙蓝牌仍相接，观察角度改变。', 'observer_motion': '转动', 'observer_basis': '蓝牌移入画面。',
             'arrival_kind': '无', 'arrival_detail': '', 'keep_scene_views': [1]}

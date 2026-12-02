@@ -590,7 +590,11 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         fallback = 'unsupported_scope'
         # First release supports one expression only; never infer same person from track.
         bridge = delivery.get('_decision_entry')
-        native_material = entry_text(snapshot)
+        native_snapshot = snapshot
+        if getattr(bridge, 'protocol', '') != 'native-v3':
+            native_snapshot = {**snapshot, 'lines': [
+                {k: v for k, v in line.items() if k not in {'人物档案核对', '此前听写'}} for line in snapshot['lines']]}
+        native_material = entry_text(native_snapshot)
         if delivery.get('_situation_material'):
             native_material += '\n\n' + blocks([('已有认识与本轮依据',delivery['_situation_material'])])
         if any(line.get('face_name_exchange') for line in thin):
@@ -707,6 +711,9 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         accepted = gate._from_current(entry['items'], batch, '', model_explained=not native_choices_only)
         accepted = replace(accepted, situation_update=entry.pop('situation_update', None),
                            question_update=entry.pop('question_update',None))
+        from .situation import pending_question_material
+        snapshot['open_questions'] = pending_question_material(delivery.get('_situation_material'), accepted.question_update,
+                                                              guard=getattr(gate, '_situation_guard', None))
         # Carry the program's acoustic confirmation to preparation and main,
         # rather than leaving a contradictory model identity in shared material.
         entry['items'] = [{'i': i.n, 'person': i.speaker_pick,
@@ -783,6 +790,15 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                 or entry['interaction'] == 'none' and route == 'wait'
                 or route == 'prepare' and entry['interaction'] == 'none' and control != 'stop'):
             raise ValueError('JEV入口范围、完整度或控制矛盾')
+        # A fresh direct reply may take the turn from an unspoken idle review.
+        # The host confirms the actual interruption before admitting its text.
+        yield_idle = (mode == 'split' and on_entry is not None and delivery.get('_idle_review') is True
+                      and snapshot['state'].get('state') == 'thinking' and control in {'keep','redirect'}
+                      and route == 'prepare' and entry['interaction'] == 'direct'
+                      and entry['utterance_complete'] == 'complete' and not pending and not overlap
+                      and preparation and preparation.get('route') == 'self_reply')
+        if yield_idle:
+            control = 'redirect'
         accepted = replace(accepted, interaction=entry['interaction'], control=control,
             action='stop' if control == 'stop' and route != 'prepare' else 'respond' if route == 'prepare' else 'ignore',
             entry_route=route, route='main' if route == 'prepare' else route,
@@ -830,7 +846,8 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             deferred = (control == 'stop' or entry['interaction'] != 'direct'
                         or entry['utterance_complete'] != 'complete' or overlap or pending
                         or preparation['route'] == 'self_reply' and
-                        snapshot['state'].get('state') in {'thinking', 'playing', 'paused', 'queued'})
+                        snapshot['state'].get('state') in {'thinking', 'playing', 'paused', 'queued'}
+                        and not (yield_idle and accepted.control_applied))
             if mode == 'split' and not deferred:
                 if preparation['route'] == 'self_reply':
                     blocked = direct_blockers(preparation)

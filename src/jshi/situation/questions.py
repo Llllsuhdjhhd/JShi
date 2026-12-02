@@ -1,6 +1,6 @@
 """Durable, grounded questions in a single ongoing situation."""
 from contextlib import closing
-from itertools import islice
+from hashlib import sha256
 from math import isfinite
 from pathlib import Path
 import json
@@ -9,11 +9,15 @@ import sqlite3
 from time import time
 from uuid import uuid4
 
+from . import budget
+
 
 QUESTION_INSTRUCTION = ('【我想弄清的事】\n从自己和在场者的关系、已经知道的事、继续问或不问会怎样出发，决定这个疑问是否仍值得关心。'
     '先看后续见闻能否自然解开。对持续在场的人或地方，若仍有关键缺口，选对方方便的时机主动问清一点，把回答接回原来的认识。'
     '已无后续影响的疑点可随事情过去而结束。尊重别人不愿谈的事，已问过先留出回答的空间，已解决的不再追问。'
     '有变化才附 question_update。已有疑问用本次 Q 引用，新疑问用 new；question 写疑问原意，basis 写为什么值得保留、现在问或已可结束以及本轮依据。'
+    '新疑问用 scope 说明适用范围。要了解共同现场、活动或尚不认识的在场者，填 situation，换人说话也继续关心。'
+    '只对已确认的特定人物适用时填 person，所引依据须指向那个人。谁提供线索、向谁请教和疑问涉及谁要分清。已有疑问沿用原范围。'
     'action 选 retain 留待了解、ask 随本轮实际说出、answered 对方已解答、observed 观察已解开、invalid 事情已失效、defer 暂缓、leave 不再打扰。'
     'action=ask 时用 wording 照录这次真正要说的完整问句。没说过的不能当作问过，候选回答也可能没有解开疑问。')
 ACTIONS = ('retain','ask','answered','observed','invalid','defer','leave')
@@ -26,6 +30,7 @@ def question_schema(refs, *, materials=()):
     contract = {'type':'object','properties':{'ref':{'type':'string','enum':['new',*refs]},
         'question':{'type':'string','minLength':1,'maxLength':180},
         'basis':{'type':'string','minLength':1,'maxLength':220},
+        'scope':{'type':'string','enum':['situation','person']},
         'action':{'type':'string','enum':list(ACTIONS)}, 'wording':{'type':'string','minLength':1,'maxLength':300}},
         'required':['ref','question','basis','action'],'additionalProperties':False}
     if materials:
@@ -38,12 +43,31 @@ def _words(text):
     return re.sub(r'[\s，。！？、；：,.!?;:]+', '', text or '').casefold()
 
 
+def _ask_key(targets, norm):
+    return sha256(json.dumps([sorted(targets),norm],ensure_ascii=False).encode()).hexdigest()
+
+
 def repeated_ask(frozen, update):
     if not isinstance(update,dict) or update.get('action')!='ask':
         return False
     context = (frozen or {}).get('context',{})
     ref = update.get('ref')
     if ref == 'new':
+        if not isinstance(update.get('question'), str):
+            return False
+        if frozen is not None and 'ask_guard' in frozen:
+            targets = frozen.get('targets', ())
+            if update.get('scope') == 'situation':
+                targets = ()
+            elif update.get('sources') and 'source_targets' in frozen:
+                sources = update['sources']
+                mapping = frozen['source_targets']
+                if not isinstance(sources,list) or any(not isinstance(k,str) or k not in mapping for k in sources):
+                    return False
+                targets = {owner for code in sources for owner in mapping[code]}
+            if not targets and update.get('scope') == 'person':
+                return False
+            return _ask_key(targets, _words(update.get('question'))) in frozen['ask_guard']
         # Exact same wording on an already visible question is not a new one.
         candidates = [row for row in context.values() if _words(row['疑问'])==_words(update.get('question'))]
     else:
@@ -94,23 +118,71 @@ class QuestionLedger:
         return db
 
     @staticmethod
-    def open_items(db, subject_id, process_id):
-        """Read pending questions in the same snapshot as the field displayed beside them."""
-        rows = db.execute("""select original,state from situation_questions
-            where subject=? and process=? and state in ('retain','asked','defer') order by at desc,id""",
-            (subject_id, process_id))
-        return [{'text': r['original'], 'state': LABELS[r['state']]} for r in rows]
+    def _selected(db, subject_id, process_id, targets, *, chars, now, open_only, ask_guard=None):
+        rows = db.execute("""select * from situation_questions where subject=? and process=?
+                             order by at desc,id""", (subject_id, process_id))
+        ranked = []
+        for row in rows:
+            owners = set(json.loads(row['targets']))
+            if targets is not None and not owners <= targets:
+                continue
+            pending = row['state'] not in CLOSED
+            if open_only and not pending:
+                continue
+            matched = bool(owners and targets is not None)
+            freshness = budget.recency(now, row['at'], 1200 if pending else 300)
+            # A pending question about someone actually in this interaction can
+            # carry across days. Keep the delivery status to avoid asking twice.
+            score = freshness * (1 + pending + (row['state'] == 'asked'))
+            if matched and pending:
+                score += 2 + (row['state'] == 'asked')
+            if score >= 0.25:
+                ranked.append((score, row))
+                if ask_guard is not None and (not pending or row['state'] == 'asked'):
+                    ask_guard.append(_ask_key(owners, row['norm']))
+        ranked.sort(key=lambda item:item[0], reverse=True)
+        # Freeze every applicable open task before allocating any space to
+        # explanations or reminders of past resolutions. Q numbers follow this
+        # same order in the material, refs and optimistic version checks.
+        chosen = [(row, {'疑问':row['original'], '状态':LABELS[row['state']]})
+                  for _, row in ranked if row['state'] not in CLOSED]
+        chars -= budget.cost({f'Q{i}':item for i,(_,item) in enumerate(chosen, 1)})
+        included = {_words(item['疑问']) for _, item in chosen}
+        for row, item in chosen:
+            basis = row['basis']
+            cost = budget.cost({'依据':basis}) - 1  # One extra member in the existing object.
+            if _words(basis) not in included and cost <= chars:
+                item['依据'] = basis
+                included.add(_words(basis))
+                chars -= cost
+        for _, row in ranked:
+            if row['state'] in CLOSED:
+                item = {'疑问':row['original'],'状态':LABELS[row['state']]}
+                # A resolved/refused question serves as a reminder against
+                # repeating it; its old supporting evidence is not a new task.
+                cost = budget.cost({f'Q{len(chosen)+1}':item}) - int(bool(chosen))
+                if cost <= chars:
+                    chosen.append((row,item))
+                    chars -= cost
+        return chosen
 
-    def read(self, subject_id, process_id, target_ids=()):
+    @classmethod
+    def open_items(cls, db, subject_id, process_id):
+        """Read pending questions in the same snapshot as the field displayed beside them."""
+        rows = cls._selected(db,subject_id,process_id,None,chars=budget.QUESTION_CHARS,now=time(),open_only=True)
+        return [{'text':row['original'],'state':item['状态']} for row,item in rows]
+
+    def read(self, subject_id, process_id, target_ids=(), *, chars=budget.QUESTION_CHARS):
         targets = set(_targets(target_ids))
+        ask_guard = []
         with closing(self._db()) as db:
-            rows = db.execute("""select * from situation_questions where subject=? and process=?
-                order by case when state in ('answered','observed','invalid','leave') then 1 else 0 end, at desc,id""",
-                              (subject_id,process_id))
-            chosen = list(islice((r for r in rows if set(json.loads(r['targets'])) <= targets),12))
-        return {'process_id':process_id, 'targets':tuple(sorted(targets)), 'refs':{f'Q{i}':r['id'] for i,r in enumerate(chosen,1)},
-                'versions':{r['id']:r['version'] for r in chosen},
-                'context':{f'Q{i}':{'疑问':r['original'],'状态':LABELS[r['state']], '依据':r['basis']} for i,r in enumerate(chosen,1)}}
+            chosen = self._selected(db,subject_id,process_id,targets,chars=chars,now=time(),open_only=False,
+                                    ask_guard=ask_guard)
+        return {'process_id':process_id, 'targets':tuple(sorted(targets)), 'refs':{f'Q{i}':r['id'] for i,(r,_) in enumerate(chosen,1)},
+                'targets_by_ref':{f'Q{i}':tuple(json.loads(row['targets'])) for i,(row,_) in enumerate(chosen,1)},
+                'ask_guard':tuple(ask_guard),
+                'versions':{r['id']:r['version'] for r,_ in chosen},
+                'context':{f'Q{i}':item for i,(_,item) in enumerate(chosen,1)}}
 
     def accept(self, subject_id, process_id, frozen, update, *, evidence_id, occurred_at,
                target_ids=(), session_id='', spoken='', evidence_refs=()):
@@ -130,6 +202,11 @@ class QuestionLedger:
         if ref == 'new' and action not in {'retain','ask','defer','leave'}:
             return ''
         targets = _targets(target_ids)
+        if ref == 'new':
+            if update.get('scope') == 'situation':
+                targets = ()
+            elif update.get('scope') == 'person' and not targets:
+                return ''
         target_json = json.dumps(targets,ensure_ascii=False)
         with closing(self._db()) as db, db:
             db.execute('begin immediate')
