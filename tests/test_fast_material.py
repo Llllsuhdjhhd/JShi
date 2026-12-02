@@ -10,6 +10,14 @@ def test_shared_fields_keep_host_codes_and_short_reply_permission():
         }
 
 
+def test_old_scene_deictic_time_is_marked_in_input():
+    view = {'scene':'约18秒前有人开口', 'scene_written_at':21_000, 'version':3,
+            'generation':2, 'archived_unread_count':0}
+    material = shared_material(view, {}, {}, short_chat={}, now=80_300)
+    assert '59.3秒前' in material['jev_scene'] and '约18秒前有人开口' in material['jev_scene']
+    assert view['scene'] == '约18秒前有人开口'
+
+
 def test_settle_keep_background_respects_each_voice_entry():
     import asyncio
     from types import SimpleNamespace

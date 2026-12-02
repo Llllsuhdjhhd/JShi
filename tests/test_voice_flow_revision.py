@@ -95,7 +95,7 @@ def test_context_does_not_treat_later_playback_as_heard_before_input(process):
             ))
             context, spoken = c._jev_context((current,))
             text = json.dumps(context, ensure_ascii=False)
-            assert '明天去哪' in text and '先去古镇' in spoken
+            assert '明天去哪' in text and '秒前已播：先去古镇' in spoken
             assert '再去博物馆' not in text and '后面才说的' not in text
             assert context[0]['at'] == 10
         finally:

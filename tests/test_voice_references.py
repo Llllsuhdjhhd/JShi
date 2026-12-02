@@ -188,20 +188,26 @@ def test_candidate_worker_does_not_block_entry_and_playback_feedback_reaches_jev
     asyncio.run(run())
 
 
-def test_actual_player_ack_is_required_before_question_feedback(process):
+@pytest.mark.parametrize('direct', [False, True])
+def test_actual_player_ack_is_required_before_question_feedback(process, direct):
     import asyncio
     from jshi.app.voice import VoiceConversation
+    from jshi.models import ResponseItem
     from tests.test_voice import FakeCloud
     async def run():
         async def send(_): pass
         conversation = VoiceConversation(process,'stone',FakeCloud(),send,input_pause_s=0)
         try:
-            delivery = conversation.delivery.begin('怎么称呼你？','lux-id')
+            question = '怎么称呼你？'
+            delivery = conversation.delivery.begin(question, 'lux-id',
+                items=[ResponseItem('verbal', question, ('lux-id',))])
+            if direct:
+                conversation.direct_reply_ids.add(delivery.reply_id)
             assert conversation.interaction_feedback.snapshot()['questions'] == []
             await conversation.acknowledge({'reply_id':delivery.reply_id,'segment':0,'phase':'started'})
             assert conversation.interaction_feedback.snapshot()['questions'] == []
             await conversation.acknowledge({'reply_id':delivery.reply_id,'segment':0,'phase':'completed'})
-            question = conversation.interaction_feedback.snapshot()['questions'][0]
+            question, = conversation.interaction_feedback.snapshot()['questions']
             assert question['target_ids'] == ['lux-id'] and question['reply_id'] == delivery.reply_id
         finally:
             await conversation.close()

@@ -16,6 +16,7 @@ DIAGNOSTIC_EVENTS = frozenset({
     'utterance_organization', 'organized_turn_evidence', 'organized_turn_budget',
     'cloud_speaker_alignment', 'cloud_speaker_alignment_pending',
     'recovery_backlog', 'recovery_unaligned_revision', 'recovery_audio_missing',
+    'recovery_playback_candidate',
     'recovery_interim', 'recovery_recognized', 'recovery_rate_limited', 'event_loop_lag', 'event_loop_blocked_stack',
 })
 MAX_BYTES = 20 * 1024 * 1024

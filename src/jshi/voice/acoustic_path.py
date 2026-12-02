@@ -10,6 +10,7 @@ class AcousticPath:
         self.taps = None
         self.until_fit = 0
         self.echo_evidence = 0
+        self.unexplained_mic = False
 
     def _fit(self):
         # Pre-emphasis reduces false delay matches between similar voiced syllables.
@@ -55,6 +56,11 @@ class AcousticPath:
         self.mic[:-self.size] = self.mic[self.size:]
         voice = self.mic[-self.size:]
         voice[:] = np.frombuffer(mic, '<i2')
+        mic_power = voice @ voice
+        speech_power = self.size * (.02 * 32768)**2
+        # Until a path fits, a loud microphone component may be a person
+        # speaking from the very beginning of playback.
+        self.unexplained_mic = mic_power > speech_power
         if self.echo_evidence:
             self.echo_evidence -= 1
         if self.until_fit:
@@ -67,9 +73,13 @@ class AcousticPath:
             ref = np.stack([self.history[i+self.size:i+2*self.size] for i in offsets], axis=1)
             predicted = ref @ weights
             residual = voice - predicted
+            residual_power = residual @ residual
+            # An established path predicts the loudspeaker. A loud independent
+            # component is a reason to retain speech even if its words coincide.
+            self.unexplained_mic = residual_power > max(.30 * mic_power, speech_power)
             # A changed audio route or native AEC can remove a previously known
             # echo. Do not inject a stale prediction back into the microphone.
-            if (residual @ residual) < (voice @ voice):
+            if residual_power < mic_power:
                 return residual.clip(-32768, 32767).astype('<i2').tobytes()
         # A weaker coherent reflection may still benefit from Speex's longer filter.
         return None if self.echo_evidence else mic

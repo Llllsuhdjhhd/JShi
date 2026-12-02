@@ -319,6 +319,13 @@ SCENE_REVIEW = (
     '证据还合不上，可以直接对眼前人接话；如果原话依赖身份，neutral_expression可另写一句即使换个人也成立的回应，无需开口就留空。'
 )
 
+WAITING_FOR_ANSWER = (
+    '你刚把话交给对方。旧片场里的“刚才”以编排时刻为准；上一次发问、对方早先没说完的话，都不能代替他此刻接话。'
+    '让对方按自己的节奏回答。若问后出现新的、值得你回应的动作或事情，仍可回应它。'
+    '选speak或main时，在new_cue中逐字摘录“问题播完后的现场观察”里直接促成这次表达的新依据。'
+    '仅持续在场、注视或沉默，留给对方时间，选quiet。'
+)
+
 
 class VoiceJEV:
     def __init__(self, model=None, *, budget_s: float = JEV_GATE_BUDGET_S,
@@ -339,8 +346,10 @@ class VoiceJEV:
         from copy import copy, deepcopy
         from .jev_input import omit_field_attachments
         from jshi.models import ResponseItem, ResponsePlan
+        waiting = material.get('正在等对方回应')
+        fallback = ResponsePlan('wait', reason='问题已经播完，等待对方回应。') if waiting else None
         if self.model is None:
-            return None
+            return fallback
         # Older callers may still pass image references or an old page legend.
         # The visual background writer is the only model that opens these images.
         if material.get('视觉场与新图'):
@@ -362,9 +371,13 @@ class VoiceJEV:
                       'recipient': {'type':'string', 'enum':['现场', *material.get('受话对象依据', {})]},
                       'neutral_expression': {'type':'string'}}
         schema = {'type':'object','properties':properties,'required':['route','expression'],'additionalProperties':False}
+        instruction = SCENE_REVIEW
+        if waiting:
+            properties['new_cue'] = {'type': 'string'}
+            instruction += '\n' + WAITING_FOR_ANSWER
         request = ModelRequest(purpose='voice_jev_reply', input_text=user, persona_user_text=user,
                                json_output=True, output_schema=schema,
-                               subject_state=SubjectState(subject_id, '匠石', '感知现场'), system_extra=SCENE_REVIEW)
+                               subject_state=SubjectState(subject_id, '匠石', '感知现场'), system_extra=instruction)
         if '已有认识与本轮依据' in material:
             from .situation import instructions, output_properties
             props = output_properties(material['已有认识与本轮依据'])
@@ -373,7 +386,7 @@ class VoiceJEV:
             if props:
                 note += '\npending供同一现场下次看图核对。独立影响后续交往、需要快慢思考接着弄清的疑问，用question_update记入认识场。'
                 note += '\n两个可选输出字段的格式：' + json.dumps(props, ensure_ascii=False, separators=(',', ':'))
-            request = replace(request, system_extra=SCENE_REVIEW+'\n\n'+note)
+            request = replace(request, system_extra=instruction+'\n\n'+note)
         request = bind_gate(request, self, facts=perception)
         request = replace(request, screen_avatar=bool(material.get('可用屏幕动作')))
         gate = copy(self)
@@ -383,6 +396,10 @@ class VoiceJEV:
                 on_request(request)
             data = parse_json_object(gate._generate_gate(request).text)
             route, expression = data.get('route'), data.get('expression')
+            if waiting and route in ('speak','main'):
+                cue = data.get('new_cue')
+                if not isinstance(cue, str) or not cue.strip() or cue.strip() not in waiting.get('问题播完后的现场观察',''):
+                    return fallback
             if route in ('quiet', 'main') and expression is None:
                 expression = ''
             if not isinstance(route,str) or route not in properties['route']['enum'] or not isinstance(expression,str):
@@ -390,7 +407,7 @@ class VoiceJEV:
                 logging.getLogger(__name__).warning('Visual JEV review invalid decision: route=%r expression_type=%s',
                     route if isinstance(route,str) and route in properties['route']['enum'] else 'missing or invalid',
                     type(expression).__name__)
-                return None
+                return fallback
             encounter = data.get('encounter')
             encounter = encounter.strip()[:160] if isinstance(encounter, str) else ''
             pending = data.get('pending', '')
@@ -421,13 +438,15 @@ class VoiceJEV:
                 return ResponsePlan('respond', reason=encounter, items=(ResponseItem('verbal', spoken),), unsaid=pending)
             if route == 'act' and expression in material['可用屏幕动作']:
                 return ResponsePlan('respond', reason=encounter, items=(ResponseItem('embodied', expression),), unsaid=pending)
+            if route == 'main' and expression == '':
+                return None
         except Exception as exc:
             import logging
             from traceback import extract_tb
             source = extract_tb(exc.__traceback__)[-1]
             logging.getLogger(__name__).warning('Visual JEV review failed: %s at %s:%s',
                                                 type(exc).__name__, source.name, source.lineno)
-        return None
+        return fallback
 
     def _generate_gate(self, request):
         from jshi.capabilities import confirm

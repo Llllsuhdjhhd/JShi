@@ -988,7 +988,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 discarded = self.queue.get_nowait()
                 try:
                     self.dialogue.input(self.subject_id, discarded.input_id, discarded.text,
-                                        '声音归属待定', time()*1000)
+                                        '声音归属待定', time()*1000, session=self.session_id)
                 except OSError:
                     logging.getLogger(__name__).exception('Stopped input could not be saved')
                 self.queue.task_done()
@@ -1000,7 +1000,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 for utterance in group['current']:
                     try:
                         self.dialogue.input(self.subject_id, utterance.input_id, utterance.text,
-                                            self.display_speaker(utterance.speaker), time()*1000)
+                                            self.display_speaker(utterance.speaker), time()*1000, session=self.session_id)
                     except OSError:
                         logging.getLogger(__name__).exception('Stopped input could not be saved')
                 for _ in range(group['queued']):
@@ -2120,7 +2120,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 contact = next((x for x in batch if x.source == 'visual_contact'), None)
                 envelope = envelope_sources.initiative_envelope(
                     self.session_id, self.subject_id, contact=contact, voice_delivery=True,
-                    delivery_context=self.dialogue.note(self.subject_id),
+                    delivery_context=self.dialogue.note(self.subject_id, session=self.session_id, session_only=bool(contact)),
                     wake_context=review_reason(batch, conversation_active=self.conversation_active()))
             self.wake_batches[envelope.input_id] = (batch, ids, envelope.speaker.object_id)
             self.turn_queue.put_nowait((envelope, self.epoch))
@@ -3657,9 +3657,14 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             await self.emit("notice", device_notice=True, text=f"语音合成失败，文字回应已保留：{exc}")
             await self._next_plan()
 
-    async def acknowledge(self, payload: dict) -> None:
+    async def acknowledge(self, payload: dict, *, phone_echo=None) -> None:
         playback_ack_received_at_ms = time()*1000
         if self.delivery.acknowledge(str(payload.get("reply_id", "")), int(payload.get("segment", -1)), payload.get("phase", "")):
+            if phone_echo is not None:
+                d = self.delivery.current
+                index = int(payload['segment'])
+                phone_echo.played(d.reply_id, index, payload['phase'], d.texts[index],
+                                  self.sample_source.receipt_wall.samples // 16)
             self.record('voice_playback_clock', {'reply_id':payload.get('reply_id'),
                 'segment':payload.get('segment'), 'phase':payload.get('phase'),
                 'browser_at_ms':payload.get('browser_at_ms'), 'received_at_ms':time()*1000,
@@ -3672,6 +3677,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 delivered = self.delivery.current
                 n = int(payload['segment'])
                 targets = (delivered.targets[n] if delivered.targets else ()) or (delivered.object_id,)
+                self.interaction_feedback.played(delivered.reply_id, n, delivered.texts[n], targets,
+                                                 self.reply_input_ids.get(key, ()))
                 if len(targets) == 1:
                     from jshi.voice.name_spelling import note_spelling_question
                     note_spelling_question(self.identities.acquaintance, self.subject_id, targets[0],
@@ -3754,8 +3761,6 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                      "targets": [self.assign_code(oid, self.code_labels.get(oid, "")) for oid in targets]})
                 self.played_history.append({"who": "匠石", "basis": "已播出", "text": d.texts[int(payload['segment'])],
                                             "targets": list(targets), "at": time() * 1000})
-                self.interaction_feedback.played(d.reply_id, int(payload['segment']), d.texts[int(payload['segment'])],
-                    targets, self.reply_input_ids.get(self.reply_epochs.get(d.reply_id), ()))
                 if len(targets) == 1:
                     self.identities.name_question_played(targets[0], d.texts[int(payload['segment'])])
                 ledger = getattr(self.process, "activity_ledger", None)
@@ -4033,7 +4038,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         acquaintances=acquaintance_store(process)
         acquaintances.observe_text(subject_id,envelope.speaker.object_id,envelope.input_id,envelope.text,session=envelope.session_id)
         dialogue.input(subject_id, envelope.input_id, envelope.text, envelope.speaker.label,
-                       actor_id=envelope.speaker.object_id)
+                       actor_id=envelope.speaker.object_id, session=envelope.session_id)
         judgment = result.items[0] if result.items else None
         scene_store.append(envelope.input_id, {'text':envelope.text, 'at':time()*1000,
             'p': selected_code or 'unknown', 'source':envelope.source, 'basis':'统一输入信封',
@@ -4434,7 +4439,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             text_page.wakes.finish(batch, success=True, quiet=True)
             return web.json_response({'reply': ''})
         page_context = '当前页面可交付文字；人物选择不证明仍在场，结合现场决定是否发起。'
-        delivery_context = dialogue.note(subject_id)
+        delivery_context = dialogue.note(subject_id, session='web-text', session_only=bool(contact))
         screen_avatar = payload.get('screen_avatar') is True
         if ids:
             recipient = SpeakerEvidence('tool-recipient', owner, person.label, 'recognized', 'tool_recipient')
@@ -4842,6 +4847,8 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                     speech = MlxTTS(config, http)
                 async def send_event(event):
                     if peer:
+                        if peer.echo is not None and event['type'] in {'pause', 'stop'}:
+                            peer.echo.finish_opening(event.get('reply_id'), audio.receipt_wall.samples // 16)
                         await peer.deliver(event, ws)
                     else:
                         await ws.send_json(event)
@@ -4970,8 +4977,11 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                     return await recognize_span(replace(config,asr_backend=backend),http,cloud,pcm,offset,
                                                 report=conversation.record)
                 if audio_timeline is not None and config.continuous_analysis == 'active':
+                    def phone_echo_for(row):
+                        if peer is not None and peer.session is capture and peer.echo is not None:
+                            return peer.echo.possible_recovered_echo(row)
                     recovery_intake = RecoveryIntake(audio,recognize_boundary,deliver_voice_batch,conversation.record,
-                        identity=conversation.parallel_identity)
+                        identity=conversation.parallel_identity, phone_echo=phone_echo_for if peer else None)
                     audio_timeline.on_window = recovery_intake.offer
                 async def receive():
                     failed = False
@@ -5135,6 +5145,8 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                                    'page_lag_ms': payload.get('page_lag_ms'), 'context_lag_ms': payload.get('context_lag_ms'),
                                    'browser_buffered': payload.get('buffered'),
                                    'audio_clock_drift_ms': audio.clock_drift_ms()}
+                            if peer and 'phone_audio' in payload:
+                                row['phone_audio'] = payload['phone_audio']
                             try:
                                 with (process.repository.path.parent/'audio_clock.jsonl').open('a', encoding='utf-8') as stream:
                                     stream.write(json.dumps(row)+'\n')
@@ -5257,7 +5269,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                             conversation.background_tasks.add(task)
                             task.add_done_callback(conversation.background_tasks.discard)
                         elif kind == "played":
-                            await conversation.acknowledge(payload)
+                            await conversation.acknowledge(payload, phone_echo=peer.echo if peer else None)
                         elif kind == "end":
                             capture.accepting = False
                             if asr is not None:
@@ -5440,7 +5452,8 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         arrival = VisualArrival(process, subject_id, visual, captures, text_wakes=text_page.wakes,
                                 conversation=lambda: active_conversation, busy=lambda: registry_busy,
                                 offer_scene_observation=offer_scene_observation)
-        submit_frame = install_vision(app, process, subject_id, arrival.deliver, captures=captures)
+        submit_frame = install_vision(app, process, subject_id, arrival.deliver, captures=captures,
+                                     record_presence=arrival.record_presence)
     if phone_listener is not None:
         from .phone_device import install_listener
         install_listener(app, phone_listener, devices, submit_frame, visual.config if visual else None,

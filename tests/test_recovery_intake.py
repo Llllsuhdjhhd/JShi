@@ -8,6 +8,79 @@ from jshi.voice.speaker_evidence import TrackLinker
 from jshi.voice.contracts import SpeechSegment
 
 
+def test_phone_recovery_checks_actual_playback_and_preserves_the_main_stream():
+    import numpy as np
+    from jshi.voice.playback_echo import PlaybackEcho
+    # Timing and words from 22:50:38. The two simultaneous audio channels
+    # were not archived together; use reproducible acoustic signals for them.
+    opening = '我倒觉得，真落地之前，先能分清哪些是机器在替人做事。'
+    fragment = Transcript('我倒，觉得。', 'guest', 240, 2080, True)
+    def render(*, double_talk=False, from_start=False, unrelated=False, send_reference=True):
+        rng = np.random.default_rng(20261202)
+        echo = PlaybackEcho()
+        far = rng.normal(0, 3000, 35200).astype('<i2')
+        near = rng.normal(0, 2700, len(far)).astype('<i2')
+        mic = np.roll(far, 810) * .53
+        if double_talk: mic[6400:24000] += near[6400:24000]
+        if from_start: mic += near
+        if unrelated: mic = near
+        for i in range(0, len(far), 320):
+            if send_reference: echo.reference(far[i:i+320].tobytes())
+            echo.clean(mic[i:i+320].astype('<i2').tobytes())
+        return echo
+    echo = render()
+    assert not echo.possible_recovered_echo(fragment)
+    echo.played('r', 0, 'started', opening, 0)
+    echo.played('r', 0, 'completed', opening, 2100)
+    echo.played('later', 0, 'started', '下一段。', 2160)
+    hit = echo.possible_recovered_echo(fragment)
+    assert hit['reply_id'] == 'r' and hit['onset_delta_ms'] == 240
+    assert hit['reference_ms'] and hit['echo_evidence_ms']
+    for change in [dict(text='我倒觉得你先别说。'), dict(text='我。'), dict(start_ms=840), dict(end_ms=5000),
+                   dict(overlap=True), dict(voiceprint_id='registered')]:
+        assert not echo.possible_recovered_echo(replace(fragment, **change))
+    for options in [dict(double_talk=True), dict(from_start=True), dict(unrelated=True), dict(send_reference=False)]:
+        observed = render(**options)
+        observed.played('r', 0, 'started', opening, 0)
+        assert not observed.possible_recovered_echo(fragment)
+    interrupted = render()
+    interrupted.played('r', 0, 'started', opening, 0)
+    interrupted.finish_opening('r', 180)
+    assert not interrupted.possible_recovered_echo(fragment)
+    switched = render()
+    switched.played('r', 0, 'started', opening, 0)
+    switched.played('r', 1, 'started', '第二句。', 180)
+    assert not switched.possible_recovered_echo(replace(fragment, end_ms=540))
+
+    async def run():
+        audio = SessionAudio()
+        audio.append(bytes(32000 * 3))
+        reports, delivered = [], []
+        held = asyncio.Event()
+        async def recognize(pcm, offset):
+            return (fragment,)
+        async def deliver(rows, **arrival):
+            delivered.extend(rows)
+        def report(kind, values):
+            reports.append((kind,values))
+            if kind == 'recovery_playback_candidate': held.set()
+        intake = RecoveryIntake(audio, recognize, deliver, report, phone_echo=echo.possible_recovered_echo)
+        try:
+            segment = SpeechSegment([], 'guest', fragment.start_ms, fragment.end_ms)
+            await intake.offer((segment,), 0, 2900)
+            await asyncio.wait_for(held.wait(), timeout=1)
+            assert not delivered and not intake.covered and not intake.events
+            saved = next(report for kind,report in reports if kind=='recovery_playback_candidate')
+            assert saved['text'] == fragment.text and saved['source'] == 'recovery_recognized'
+            await intake.offer((segment,), 0, 3000)
+            assert not intake.pending
+            await intake.publish((fragment,), source=fragment)
+            assert len(delivered) == 1 and delivered[0].text == fragment.text
+        finally:
+            await intake.close()
+    asyncio.run(run())
+
+
 def test_final_sentence_envelope_owns_trimmed_prefix_and_inflight_recovery():
     async def run():
         delivered = []

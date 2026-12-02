@@ -1,6 +1,7 @@
 """The device and desktop listeners share one production voice conversation."""
 import asyncio
 from io import BytesIO
+import json
 import os
 import ssl
 from types import SimpleNamespace
@@ -152,8 +153,11 @@ def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path):
                     await ws.send_bytes(b'JREF' + bytes([7])*640)
                     await sensor.send_bytes(bytes([2])*640)
                     await sensor.send_json({'type':'started','stream':stream,'echo_reference':True})
+                    await sensor.send_json({'type':'audio_clock','stream':stream,'reference_frames_sent':0,
+                        'track_settings':{'echoCancellation':False, 'deviceId':'private'}})
                     await sensor.send_bytes(b'JREF'+bytes([7])*640)
                     await sensor.send_bytes(bytes(640))
+                    await sensor.send_json({'type':'audio_clock','stream':stream,'reference_frames_sent':1})
                     events = []
                     while not any(e['type']=='audio_end' for e in events):
                         events.append(await asyncio.wait_for(ws.receive_json(),5))
@@ -185,6 +189,11 @@ def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path):
                     await ws.send_json({'type':'end'})
                 assert (await sensor.receive_json())['type']=='standby'
                 await wait_available()
+                clocks = [json.loads(line)['phone_audio'] for line in (tmp_path/'audio_clock.jsonl').read_text().splitlines()]
+                assert clocks == [
+                    {'reference_frames_received':0, 'reference_filter_active':True, 'reference_frames_sent':0,
+                     'track_settings':{'echoCancellation':False}},
+                    {'reference_frames_received':1, 'reference_filter_active':True, 'reference_frames_sent':1}]
                 assert await frame(stream) == 409
                 async with desktop.ws_connect('/voice?source='+device_id, headers=local_origin) as ws:
                     assert (await ws.receive_json())['type']=='ready'

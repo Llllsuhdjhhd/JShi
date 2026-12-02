@@ -1068,14 +1068,26 @@ class VisionStore:
             row = c.execute("select snapshot from current where subject=?", (subject,)).fetchone()
         return self.snapshot(row[0], subject) if row else None
 
-    def latest_sample(self, subject, *, read_only=False):
+    def latest_sample(self, subject, *, read_only=False, frame=None):
         """Latest photo and separately dated understanding; previews need no saved snapshot."""
         with self.db() as c:
             # Selection and snapshot creation must share a transaction. Otherwise
             # the sampler can replace/delete this frame before publish reads it.
             c.execute('begin' if read_only else 'begin immediate')
-            current = c.execute('select s.* from current u join snapshots s on s.id=u.snapshot where u.subject=?', (subject,)).fetchone()
-            sample = c.execute('select f.id,f.captured from sample_current u join frames f on f.id=u.frame where u.subject=?', (subject,)).fetchone()
+            if frame is None:
+                current = c.execute('select s.* from current u join snapshots s on s.id=u.snapshot where u.subject=?', (subject,)).fetchone()
+                sample = c.execute('select f.id,f.captured from sample_current u join frames f on f.id=u.frame where u.subject=?', (subject,)).fetchone()
+            else:
+                # Main cognition must receive the frame that was actually reviewed, even
+                # when another frame arrived during the quick model call.
+                sample = c.execute("""select f.id,f.captured from frames f join live_capture l
+                    on l.subject=f.subject and l.capture_id=f.capture_id
+                    where f.subject=? and f.id=? and f.sample_ready=1""",(subject,frame)).fetchone()
+                if not sample:
+                    return None
+                current = c.execute("""select * from snapshots where subject=? and frame=? and description_frame=frame
+                    and reason not in ('observation_result','recall_image') order by described_at desc,completed desc limit 1""",
+                    (subject,frame)).fetchone()
             if not sample or (current and current['frame'] == sample['id']):
                 return self._sample_row(c, current) if current else None
             frame = sample['id']

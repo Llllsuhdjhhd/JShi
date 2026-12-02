@@ -147,7 +147,7 @@ def _display(assertion, session):
     return text + ('（依据：' + excerpt(reason,200) + '）' if reason else '')
 
 
-def material(c, subject, process, session, visible, fields, *, now, chars, excluded=()):
+def material(c, subject, process, session, visible, fields, *, now, chars, excluded=(), visual_initiative=False):
     """Select live disputes and bind only the references that fit this request."""
     if not process:
         return {}
@@ -160,6 +160,10 @@ def material(c, subject, process, session, visible, fields, *, now, chars, exclu
             continue
         original, proposed = json.loads(row['original']), json.loads(row['proposal'])
         involves_field = row['field'] in visible
+        if visual_initiative and (not involves_field or not session or any(
+                assertion and assertion.get('session_id') != session
+                for assertion in (original, proposed, fields.get(row['field'])))):
+            continue
         unresolved_here = involves_field and row['current_revision'] == original.get('revision')
         # A disagreement about the current version remains relevant. A dispute
         # about a superseded moment recedes even when it is filed late.

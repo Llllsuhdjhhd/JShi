@@ -1,6 +1,7 @@
 """Build a dated reference sheet from the last formed visual field and one current view."""
 from dataclasses import dataclass
 
+from .contact import recent_presence
 from .contact_sheet import contact_sheet, frame_person, sample_time, source_name
 from .field import _clip, _frame_people
 from .labels import frame_evidence
@@ -45,7 +46,8 @@ def _references(store, subject, frame, scope, names):
                 and s.described_at>0 and s.model!='local' and s.reason not in
                 ('recall_image','main_image','sample','local_detection','observation_result'))""" + latest,
                 (*bounds, scope['start_seq'])).fetchone()
-        return current, people, previous, history
+        presence = recent_presence(conn, subject, frame, store.config.sample_seconds)
+        return current, people, previous, history, presence
 
 
 def _excerpt(text, limit=240):
@@ -86,11 +88,13 @@ def prepare_brief_inputs(store, subject, frame, scope, names, *, max_bytes=MAX_B
     refs = _references(store, subject, frame, scope, names)
     if refs is None:
         return None
-    current, people, previous, history = refs
+    current, people, previous, history, presence = refs
     captured = current['captured']
     history_frame = history['id'] if history else None
     owners = {p['object_id'] for p in people if p.get('object_id')}
     context = {'当前采样':sample_time(captured), '来源':source_name(current['source'])}
+    if presence:
+        context['相邻采样的人物检测变化'] = {'观察时间':sample_time(presence.captured), '所见':presence.text}
     if previous:
         gap = captured - previous['captured']
         context['距上次采样'] = _interval(gap)

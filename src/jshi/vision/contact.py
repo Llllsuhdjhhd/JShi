@@ -1,4 +1,58 @@
 """Time-bounded visual attention within one capture."""
+from itertools import groupby
+from typing import NamedTuple
+
+from jshi.core.media import VISUAL_CONTACT_SECONDS
+
+
+class PresenceChange(NamedTuple):
+    frame: str
+    captured: float
+    text: str
+    present: bool
+    since: float
+
+
+def recent_presence(connection, subject, frame, sample_seconds):
+    """Measure changes in who is visible, without inferring identity or physical departure."""
+    bound = connection.execute("""select field_stream,captured,rowid from frames where id=? and subject=?
+        and source!='photo' and capture_id!=''""", (frame, subject)).fetchone()
+    if not bound:
+        return None
+    # The stream changes when the source switches, including a switch away and back.
+    # Keep unmeasured frames in the sequence so a dropped detection breaks the comparison.
+    rows = connection.execute("""select f.id,f.captured,
+        json_extract(d.data,'$.result.raw_person_count'), json_array_length(v.data,'$.result.faces')
+        from frames f left join evidence d on d.frame=f.id and d.module='local_detection'
+            and json_extract(d.data,'$.status')='completed'
+        left join evidence v on v.frame=f.id and v.module='face' and json_extract(v.data,'$.status')='completed'
+        where f.field_stream=? and (f.captured,f.rowid)<=(?,?)
+        order by f.captured desc,f.rowid desc limit 32""", tuple(bound)).fetchall()
+    samples = []
+    for fid, at, bodies, faces in rows:
+        if (bodies is None and not faces) or (samples and not 0 < samples[-1][1] - at <= 2 * sample_seconds):
+            break
+        samples.append((fid, at, bool(bodies or faces), bool(bodies and faces)))
+    previous = change = None
+    for present, group in groupby(reversed(samples), key=lambda sample: sample[2]):
+        run = list(group)
+        # Require two successive measurements, or simultaneous body and face detection.
+        if not run[0][3] and len(run) == 1:
+            continue
+        if previous and previous[-1][2] != present:
+            fid, at = (run[0] if run[0][3] else run[1])[:2]
+            if present:
+                since, end = previous[0][1], previous[-1][1]
+                text = (f'此前连续{len(previous)}次采样（跨度{end-since:.0f}秒）未检出人，'
+                        '随后镜头内检测到人。')
+            else:
+                since = previous[-1][1]
+                text = f'此前镜头内有人，随后连续2次采样（跨度{at-run[0][1]:.0f}秒）未检出人。'
+            change = PresenceChange(fid, at, text, present, since)
+        previous = run
+    if change and samples[0][2] == change.present and samples[0][1] - change.captured < VISUAL_CONTACT_SECONDS:
+        return change
+    return None
 
 def visual_cue(environment):
     field = environment.get('field') or {}

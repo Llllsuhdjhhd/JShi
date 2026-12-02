@@ -55,6 +55,21 @@ function closeDevice(reason='',retry=false){
   render();notice(reason);
   if(retry&&!document.hidden&&retries<4)reconnect=setTimeout(connect,500*2**retries++);
 }
+function reportAudioClock(s){
+  const clock={type:'audio_clock',page_lag_ms:Math.round(performance.now()-s.startAt-s.frames*20),
+    context_lag_ms:Math.round(performance.now()-s.startAt-(s.ctx.currentTime-s.startAudio)*1000),
+    buffered:s.ws.bufferedAmount,reference_frames_sent:s.referenceFrames};
+  let actual={};
+  try{actual=s.mic.getAudioTracks()[0]?.getSettings?.()||{};}catch{}
+  const settings={};
+  for(const key of ['echoCancellation','noiseSuppression','autoGainControl']){
+    if(typeof actual[key]==='boolean'||(key==='echoCancellation'&&['all','remote-only'].includes(actual[key])))
+      settings[key]=actual[key];
+  }
+  const snapshot=JSON.stringify(settings);
+  if(snapshot!==s.lastMicSettings){clock.track_settings=settings;s.lastMicSettings=snapshot;}
+  send(s,clock);
+}
 function pcm(s,token,frame){
   if(device!==s||s.stream!==token||s.ws.readyState!==WebSocket.OPEN)return;
   if(s.ws.bufferedAmount>16000){closeDevice('网络拥堵，正在重连',true);return;}
@@ -62,8 +77,7 @@ function pcm(s,token,frame){
   if(frame.reference){s.ws.send(frame.reference);s.referenceFrames++;}
   if(muted)new Uint8Array(frame.pcm).fill(0);
   s.ws.send(frame.pcm);
-  if(++s.frames%250===0)send(s,{type:'audio_clock',page_lag_ms:Math.round(performance.now()-s.startAt-s.frames*20),
-    context_lag_ms:Math.round(performance.now()-s.startAt-(s.ctx.currentTime-s.startAudio)*1000),buffered:s.ws.bufferedAmount});
+  if(++s.frames%250===0)reportAudioClock(s);
 }
 async function startMic(s,token){
   stopMic(s);s.stream=token;render();
@@ -95,8 +109,8 @@ async function startMic(s,token){
       processorOptions:{frameMs:20,playbackReference:true}});
     s.speaker.connect(s.worklet,0,1);
     s.silent=s.ctx.createGain();s.silent.gain.value=0;
-    Object.assign(s,{frames:0,referenceFrames:0,startAt:performance.now(),startAudio:s.ctx.currentTime});
-    send(s,{type:'started',echo_reference:true});s.player.enabled=true;s.player.pump();
+    Object.assign(s,{frames:0,referenceFrames:0,lastMicSettings:null,startAt:performance.now(),startAudio:s.ctx.currentTime});
+    send(s,{type:'started',echo_reference:true});reportAudioClock(s);s.player.enabled=true;s.player.pump();
     s.worklet.port.onmessage=({data})=>pcm(s,token,data);
     s.input.connect(s.worklet).connect(s.silent).connect(s.ctx.destination);
     send(s,{type:'device_status',text:muted?'iPhone 麦克风已静音 · 手机播报':'iPhone 收音 · 手机播报',muted});render();

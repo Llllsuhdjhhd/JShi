@@ -25,6 +25,70 @@ def delta(ref, text):
     return {'refs':[ref], 'changes':[{'field':'现场理解','scope':'live','text':text,'refs':[ref]}]}
 
 
+def test_camera_visit_cannot_resume_a_previous_web_exchange_without_a_new_cue(tmp_path):
+    proc = services(tmp_path/'subject.db')
+    now = time()
+    old = read(proc,'stone','web-text',{'I1':Evidence('web-question',now-1754,('lux',),'home')})
+    old.apply('quick_speech', {'refs':['I1'],'changes':[
+        {'field':'当前交往','scope':'live','text':'刚才在谈机器人。','refs':['I1']},
+        {'field':'所处空间','scope':'lasting','text':'住处有红色吊灯。','refs':['I1']}]},
+        activity='web', question={**question('defer',text='他想聊机器人吗？'),'scope':'situation'})
+    later = read(proc,'stone','web-text',{'I1':Evidence('second',now-1753,('lux',))})
+    later.apply('quick_speech',None,activity='second-q', question={
+        **question('retain',text='他希望用哪个称呼？'),'scope':'person','basis':'上次在谈机器人的时候提过。'})
+
+    def view(*, who=(), place='', visual=True):
+        reading = read(proc,'stone','phone',{'V1':Evidence('current',now,who,place,visual=True)},
+                       visual_initiative=visual)
+        return reading.material()
+    empty = view()
+    assert '机器人' not in str(empty) and not empty['相关疑问']
+    revisiting = view(who=('lux',),place='home')
+    assert '机器人' not in str(revisiting)
+    assert '红色吊灯' in str(revisiting['已有认识']) and '他希望用哪个称呼' in str(revisiting['相关疑问'])
+    assert '当前交往' not in revisiting.get('已有认识范围',{}).values()
+    assert '机器人' in str(view(who=('lux',), visual=False))
+    during = read(proc,'stone','phone',{'V1':Evidence('wave',now+1,visual=True)},visual_initiative=True)
+    during.apply('quick_visual',None,activity='wave-review',question={
+        **question('retain',text='门口的人在向谁挥手？'),'scope':'situation'})
+    assert '在向谁挥手' in str(view()['相关疑问'])
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_visual_question_basis_belongs_to_its_own_visit_even_after_playback(tmp_path, legacy):
+    from contextlib import closing
+    proc = services(tmp_path/'subject.db')
+    ledger = proc.situation_questions
+    now = time()
+    words = '以后怎么称呼你？'
+    first = read(proc,'stone','camera-a',{'I1':Evidence('audio-a',now-4,('lux',))})
+    first.apply('quick_speech',delta('I1','在门口见到了熟人。'),activity='tentative-name',spoken=words,
+                question={**question('ask',text=words),'scope':'person'})
+    next_visit = read(proc,'stone','camera-b',{'I1':Evidence('audio-b',now-2,('lux',))})
+    other_basis = '他说刚才念的是收件人的称呼。'
+    next_visit.apply('quick_speech',delta('I1','在清点包裹。'),activity='parcel-name',
+                     question={**question('retain','Q1',text=words),'basis':other_basis})
+    if legacy:
+        with closing(ledger._db()) as db:
+            db.execute('delete from situation_question_event_sessions')
+    pid = proc.situation.current('stone')['process_id']
+
+    def view(visit):
+        return ledger.read('stone',pid,('lux',),visual_session=visit)['context']['Q1']
+
+    for delivered in (False, True):
+        if delivered:
+            assert ledger.acknowledge('stone','tentative-name',words,medium='audio',receipt_id='late-a')
+        assert '依据' not in view('camera-a')
+        assert view('camera-b')['依据'] == other_basis
+        assert view(None)['依据'] == other_basis
+        assert view('camera-a')['状态'] == ('已问，等待回答' if delivered else '待弄清')
+    frozen = ledger.read('stone',pid,('lux',))
+    assert ledger.accept('stone',pid,frozen,question('defer','Q1',text=words),evidence_id='pause-b',
+                         occurred_at=time(),target_ids=('lux',),session_id='camera-b')
+    assert not ledger.read('stone',pid,('lux',), visual_session='camera-a')['context']
+
+
 @pytest.mark.parametrize('mode',['split','combined'])
 def test_quiet_speech_can_learn_without_speaking_and_rejects_stale(tmp_path,mode):
     proc = services(tmp_path/'subject.sqlite')

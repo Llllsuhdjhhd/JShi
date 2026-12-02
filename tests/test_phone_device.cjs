@@ -112,7 +112,8 @@ main().catch(e=>{console.error(e);process.exitCode=1;});
 // A native AEC flag is permission to use the OS filter, not proof the room is echo-free.
 async function checkPhoneDuplex(){
   const sent=[],links=[];
-  const track={getSettings:()=>({echoCancellation:true}),stop(){}};
+  const settings={echoCancellation:true,deviceId:'only-on-device'};
+  const track={getSettings:()=>settings,stop(){}};
   class AudioNode {
     constructor(){this.gain={};}
     connect(target,output=0,input=0){links.push([this,target,input]);return target;}
@@ -139,5 +140,15 @@ async function checkPhoneDuplex(){
   const pcm=new ArrayBuffer(640),reference=new ArrayBuffer(644);
   s.worklet.port.onmessage({data:{pcm,reference,level:.5}});
   assert.deepEqual(sent.slice(-2),[reference,pcm]);
+  const clocks=()=>sent.filter(v=>typeof v==='string').map(JSON.parse).filter(v=>v.type==='audio_clock');
+  assert.deepEqual(clocks()[0].track_settings,{echoCancellation:true});
+  assert.equal(clocks()[0].reference_frames_sent,0);
+  s.frames=249;s.worklet.port.onmessage({data:{pcm,level:0}});
+  assert.equal(clocks()[1].reference_frames_sent,1);assert.ok(!('track_settings' in clocks()[1]));
+  settings.echoCancellation=false;s.frames=499;s.worklet.port.onmessage({data:{pcm,level:0}});
+  assert.deepEqual(clocks()[2].track_settings,{echoCancellation:false});
+  track.getSettings=()=>{throw new Error('settings unavailable');};
+  s.frames=749;s.worklet.port.onmessage({data:{pcm,level:0}});
+  assert.deepEqual(clocks()[3].track_settings,{});assert.equal(clocks()[3].reference_frames_sent,1);
 }
 checkPhoneDuplex().catch(e=>{console.error(e);process.exitCode=1;});

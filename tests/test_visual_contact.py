@@ -14,6 +14,104 @@ from jshi.voice.jev import VoiceJEV
 from tests.test_voice import FakeCloud, process
 
 
+@pytest.mark.parametrize('case', ['old_fragment', 'before_played', 'continued_gaze', 'returned',
+                                  'new_speech', 'asked_while_reading'])
+def test_visual_review_after_a_quick_question_uses_this_turn_and_new_evidence(process, tmp_path, case):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from jshi.core.envelope import InputEnvelope, SpeakerEvidence
+    from jshi.models import ModelResponse
+    from tests.test_vision import image
+
+    question = ('刚才那个问题，你怎么看？' if case == 'old_fragment' else
+                '你这是走开又回来了，还是刚跟我打招呼呢？')
+    gesture = '刚从门外回来，向镜头挥手。'
+    returned = case == 'returned'
+    cfg = VisionConfig()
+    store = VisionStore(tmp_path / 'vision', cfg)
+    process.vision = SimpleNamespace(store=store, config=cfg)
+    store.set_capture('stone', 'phone')
+    now = time()
+    at = now - (6 if case == 'before_played' else 1)
+    frame = store.add_frame('stone', image(), at, 'phone', capture_id='phone')
+    snap = store.publish('stone', frame, gesture if returned else '同一人仍朝着镜头。', model='test')
+    requests = []
+
+    class Gate:
+        def generate(self, request):
+            requests.append(json.loads(request.input_text))
+            if case == 'asked_while_reading':
+                c.interaction_feedback.clock = time
+                c.interaction_feedback.played('new-question', 0, '看见我了吗？', [], ())
+                result = dict(route='speak', recipient='现场', expression='再问一次。', new_cue='朝着镜头')
+            elif returned:
+                result = dict(route='speak', recipient='现场', expression='欢迎回来。', new_cue='从门外回来，向镜头挥手')
+            elif case == 'old_fragment':
+                result = dict(route='speak', recipient='现场', expression='我在听，你说“我倒觉得”，接着说完吧。')
+            else:
+                result = dict(route='speak', recipient='现场', expression='是你走开又回来了，还是就站在这儿重新招呼我一次？')
+            return ModelResponse(text=json.dumps(result, ensure_ascii=False), model='test')
+
+    c = None
+    async def run():
+        nonlocal c
+        c = VoiceConversation(process, 'stone', FakeCloud(), AsyncMock(), jev=VoiceJEV(Gate(), fallback_models=[]))
+        c._direct_reply = AsyncMock()
+        try:
+            for row, session in [('旧网页话题', 'web-text'), ('没有会话记录的旧话', ''),
+                                 ('我倒觉得。', c.session_id), ('哈喽。', c.session_id)]:
+                c.dialogue.input('stone', row, row, '来访者', (now-(12 if row == '哈喽。' else 80))*1000, session=session)
+            scope = store._brief_scope('stone', frame)
+            prior = dict(scope=(scope['field_stream'], scope['start_seq']), captured=now-25, read_at=now-22)
+            c.pending_visual_question = dict(prior, question='我倒觉得，还没说完？', expires=monotonic()+95)
+            c.previous_visual_review = dict(prior, understanding='对方那句还没说完。')
+            if case == 'old_fragment':
+                from jshi.voice.situation import Evidence, read
+                from tests.test_quick_situation import question as ledger_question
+                old = read(process, 'stone', 'web-text', {'I1':Evidence('web-input', now-1754, ('lux-id',))})
+                old.apply('quick_speech', {'refs':['I1'], 'changes':[{'field':'当前交往', 'scope':'live',
+                    'text':'刚才在谈机器人，等匠石回应。', 'refs':['I1']}]}, activity='old-discussion',
+                    question={**ledger_question('defer', text='机器人什么时候落地？'), 'scope':'situation'})
+                old_material = read(process, 'stone', 'web-text',
+                    {'I1':Evidence('web-check', now-1753, ('lux-id',))}).material()
+                assert '等匠石回应' in str(old_material['已有认识'])
+                assert '机器人什么时候落地' in str(old_material['相关疑问'])
+                visit = read(process, 'stone', c.session_id, {'I1':Evidence('visit-input', now-20)})
+                visit.apply('quick_speech', None, activity='current-discussion', question={
+                    **ledger_question('retain', text='门口那个人在向谁示意？'), 'scope':'situation'})
+            c.interaction_feedback.clock = lambda: now-4
+            c.interaction_feedback.played('quick', 0, question, ['lux-id'], ['hello'])
+            if case == 'new_speech':
+                c.dialogue.input('stone', 'new', '刚才是出去了。', '来访者', (now-2)*1000, session=c.session_id)
+            env = InputEnvelope(c.session_id, 'initiative', (), SpeakerEvidence('environment'),
+                                visual_snapshot_id=snap['id'])
+            material, *_ = await c._scene_material(env, process.vision, snap)
+            assert '上次仍待弄清' not in material and '上次对同一现场的理解' not in material
+            recent = material['近期交谈和交付']
+            assert '我倒觉得。' in recent and '哈喽。' in recent and '旧网页' not in recent and '没有会话记录' not in recent
+            if case == 'new_speech':
+                assert '正在等对方回应' not in material
+                return
+            waiting = material['正在等对方回应']
+            assert waiting['已播问题'] == question
+            assert ('问题播完后的现场观察' in waiting) == (case != 'before_played')
+            handled, plan, _ = await c._respond_to_scene(env, c.epoch)
+            assert requests and handled
+            if case == 'old_fragment':
+                sent, = requests
+                assert '机器人' not in json.dumps(sent, ensure_ascii=False)
+                assert '门口那个人在向谁示意' in str(sent['已有认识与本轮依据']['相关疑问'])
+            if case == 'asked_while_reading':
+                assert plan is None
+            else:
+                assert plan.verbal_text() == ('欢迎回来。' if returned else '')
+            assert c._direct_reply.await_count == int(returned)
+        finally:
+            await c.close()
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('relation', [
     '近处的人朝匠石看。', '后排的人把空椅推到另一人旁边。', '左侧的人指着门口向同伴示意。'])
 def test_contact_review_preserves_open_ended_relations_and_deduplicates(relation):
@@ -119,10 +217,13 @@ def test_visual_delivery_grounds_recipient_on_sample(process, tmp_path, recipien
 
 
 def test_pending_sample_replaces_the_recipient_in_the_older_completed_picture(process, tmp_path):
+    from dataclasses import replace
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
     from jshi.core.envelope import InputEnvelope, SpeakerEvidence
     from jshi.recognition import ObjectProfile
+    from jshi.models.prompt import build_user
+    from jshi.voice.situation import Evidence, read
     from tests.test_vision import image
 
     cfg = VisionConfig(face_enabled=True)
@@ -130,23 +231,49 @@ def test_pending_sample_replaces_the_recipient_in_the_older_completed_picture(pr
     store.set_capture('stone', 'visit')
     process.vision = SimpleNamespace(store=store, config=cfg)
     process.profiles.create(ObjectProfile('other-id', '小林', status='confirmed'))
-    start = time()-2
+    start = time()-7
     def capture(at, face, owner, color):
         frame = store.add_frame('stone', image(color), at, 'browser', capture_id='visit')
         store.add_evidence('stone', frame, [{'module':'face', 'frame':frame, 'observed_at':at, 'status':'completed',
             'result':{'faces':[{'face':face, 'object_id':owner}]}}])
         return frame
     first = capture(start, 'F1', 'lux-id', 'red')
-    seen = store.publish('stone', first, '有人在说话。', model='test')
-    latest = capture(start+1, 'F2', 'other-id', 'blue')
+    seen = store.publish('stone', first, '有人在说话。', model='test', field={'contact':'先前有人抬手。'})
+    latest = capture(start+6, 'F2', 'other-id', 'blue')
+    for person, query in [('lux-id','眼前人是否领取了包裹？'),('other-id','眼前人要怎么称呼？')]:
+        before = read(process,'stone','earlier',{'I1':Evidence('spoken-'+person,start-20,(person,))})
+        before.apply('quick_speech',None,activity='asked-'+person,question={
+            'ref':'new','action':'retain','scope':'person','question':query,'basis':'以后见面时再核实。'})
     async def run():
-        conversation = VoiceConversation(process, 'stone', FakeCloud(), AsyncMock())
+        class MainGate:
+            def visual_response(self, *args, **kwargs):
+                return None
+        conversation = VoiceConversation(process, 'stone', FakeCloud(), AsyncMock(), jev=MainGate())
         try:
             env = InputEnvelope(conversation.session_id, 'initiative', (), SpeakerEvidence('environment'),
-                                visual_snapshot_id=seen['id'])
-            material, _, anchor, _, _ = await conversation._scene_material(env, process.vision, seen)
+                                cognition_mode='initiative', visual_snapshot_id=seen['id'])
+            scope = store._brief_scope('stone',latest)
+            key = (scope['field_stream'],scope['start_seq'])
+            conversation.recent_scene_voice = (key,start,{'原话':'旧画面那句话'})
+            material, _, anchor, *_ = await conversation._scene_material(env, process.vision, seen)
             assert anchor == latest and material['受话对象依据'] == {'F2':'小林'}
             assert [p['人物'] for p in material['在场人物证据']] == ['小林']
+            assert material['发起审视时的较早观察']['距本次采样秒数'] == 6
+            assert '观察到的互动' not in material
+            assert '同场邻近发言' not in material
+            conversation.recent_scene_voice = (key,start+5.5,{'原话':'新来的人在说话'})
+            material, *_ = await conversation._scene_material(env, process.vision, seen)
+            assert material['同场邻近发言']['录音结束相对观察秒数'] == -.5
+            handled, _, main = await conversation._respond_to_scene(env, conversation.epoch)
+            assert not handled and main.visual_field_anchor == latest
+            bound = store.snapshot(main.visual_snapshot_id,'stone')
+            assert bound['frame'] == latest and bound['description_frame'] == latest
+            capture(time(), 'F1', 'lux-id', 'green')
+            for handoff in (main, replace(main,visual_snapshot_id='')):
+                await asyncio.to_thread(process.experience,'stone','',envelope=handoff,defer_write=True)
+                request = next(r for r in reversed(process.cognition.requests) if r.purpose=='subject_activity')
+                text = build_user(request)
+                assert '眼前人要怎么称呼' in text and '眼前人是否领取了包裹' not in text
         finally:
             await conversation.close()
     asyncio.run(run())

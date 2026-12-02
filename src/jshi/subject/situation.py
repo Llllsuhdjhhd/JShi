@@ -105,24 +105,42 @@ def remember_place_statement(process, subject, session, line, *, anchor, snapsho
     return process.situation.apply(proposal)
 
 
-def freeze_situation(process, current):
+def freeze_situation(process, current, *, visual_initiative=False, visual_frame=None):
     sid = current.subject_state.subject_id
     people, place = current_anchors(current)
     visual = current.visual_snapshot or {}
+    reviewed_sample = None
+    if visual_initiative and visual_frame and visual_frame != visual.get('frame'):
+        # A delayed handoff may carry only text about the reviewed frame.
+        # Its face evidence remains usable without attaching a historical image.
+        vision = getattr(process,'vision',None)
+        scope = vision.store._brief_scope(sid,visual_frame) if vision else None
+        place = ''
+        visual = {}
+        if scope:
+            visual = {'id':visual_frame, 'frame':visual_frame, 'captured':scope['captured']}
+            if vision.config.face_enabled:
+                visual['analysis'] = vision.store.evidence(visual_frame,sid)
     if current.cognition_mode == 'initiative' and visual.get('frame') and visual.get('captured'):
-        from jshi.vision.evidence import frame_faces
+        from jshi.vision.evidence import visible_people
         from jshi.vision.store import image_current
         from time import time
         if image_current(visual, time()) and visual.get('reason') not in ('recall_image','observation_result'):
-            direct = [f.get('object_id') for f in frame_faces(visual.get('analysis', ()),visual['frame'],visual['captured'])
-                      if not f.get('ambiguous') and f.get('basis') != '人体轨迹延续' and f.get('object_id')]
+            direct = visible_people(visual,direct_only=True)
             people = tuple(dict.fromkeys((*people, *(oid for oid in direct if
                 (profile := process.profiles.get(oid)) and profile.status != 'rejected'))))
+            if visual_initiative and not current.visual_snapshot:
+                reviewed_sample = {'id':visual['frame'], 'captured':visual['captured']}
     short = current.prompt_level == 3
-    snap = process.situation.current(sid, current.source_session_id or process._media_context,
+    session = current.source_session_id or process._media_context
+    snap = process.situation.current(sid, session,
         people=people, places=(place,) if place else (), field_chars=520 if short else 1000,
-        review_chars=750 if short else 1350)
-    frozen = process.situation_questions.read(sid, snap['process_id'], people, chars=540)
+        review_chars=750 if short else 1350, visual_initiative=visual_initiative,
+        interaction_frame=(visual_frame or visual.get('frame','')) if visual_initiative else None)
+    if reviewed_sample:
+        snap['reviewed_sample'] = reviewed_sample
+    frozen = process.situation_questions.read(sid, snap['process_id'], people, chars=540,
+        visual_session=session if visual_initiative else None)
     return replace(current, situation_snapshot=snap, question_snapshot=frozen)
 
 
@@ -253,7 +271,7 @@ def apply_main_updates(process, turn):
     source = turn.envelope
     input_ids = tuple(u.input_id for u in source.current_utterances if u.input_id) if source else ()
     evidence = [*input_ids] or [source.input_id if source else turn.fact.id]
-    observation = turn.current.visual_snapshot or {}
+    observation = turn.current.visual_snapshot or snap.get('reviewed_sample') or {}
     if observation.get('id'):
         evidence.append(observation['id'])
     meta = turn.response.metadata or {}
@@ -400,8 +418,9 @@ def apply_question(process, turn, receipt, *, spelling=(), recipient=''):
     if update.get('action') == 'answered' and turn.envelope:
         times = [u.recorded_start_at_ms or u.received_at_ms for u in turn.envelope.current_utterances]
         at = max((stamp/1000 for stamp in times if stamp and stamp > 0), default=at)
+    visual = turn.current.visual_snapshot or snap.get('reviewed_sample') or {}
     if update.get('action') == 'observed':
-        at = (turn.current.visual_snapshot or {}).get('captured') or at
+        at = visual.get('captured') or at
     if receipt and receipt['status'] == 'ended':
         return
     recheck_process = bool(receipt and receipt['status'] == 'stale')
@@ -430,7 +449,7 @@ def apply_question(process, turn, receipt, *, spelling=(), recipient=''):
     spoken = turn.response.response_plan.verbal_text() if not turn.silent_operation and update.get('action') == 'ask' else ''
     update = {**update, **{k:enduring_text(update[k],turn) for k in ('question','basis') if isinstance(update.get(k),str)}}
     evidence = [turn.fact.id, *(i['input_id'] for i in turn.current.input_items if i.get('input_id'))]
-    visual_id = (turn.current.visual_snapshot or {}).get('id')
+    visual_id = visual.get('id')
     if visual_id:
         evidence.append(visual_id)
     key = process.situation_questions.accept(turn.subject_id, pid, frozen, update, evidence_id=turn.activity.id,

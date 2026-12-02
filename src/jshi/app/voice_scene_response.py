@@ -65,9 +65,10 @@ class VoiceSceneResponseMixin:
             jev_field, vision, self.subject_id, anchor, label=labels.get, include_familiarity=False)
         field = observation.get('field') or {}
         cue = field.get('initiative') or envelope.wake_context
+        dialogue = self.dialogue.recent(self.subject_id, session=self.session_id, session_only=True)
         material = {
             '视觉场与新图': visual_field,
-            '近期交谈和交付': self.dialogue.note(self.subject_id)[-1800:],
+            '近期交谈和交付': self.dialogue.format_note(dialogue)[-1800:],
             '可用屏幕动作': list(available_screen_actions(self.process, self.screen_avatar)),
         }
         if field.get('contact') and field['contact'] != '无明确招呼':
@@ -80,24 +81,30 @@ class VoiceSceneResponseMixin:
         # Earlier pictures remain part of the scene. Only the reviewed sample
         # supplies the current face identities and their names.
         from jshi.vision.evidence import frame_faces
-        from jshi.vision.jev_field import has_current_observation
+        from jshi.vision.jev_field import BRIEF_HEADINGS, current_sample_material, has_current_observation
         frame = anchor if has_current_observation(visual_field) else observation['frame']
         sample = observation
         face_enabled = getattr(vision.config, 'face_enabled', False)
+        scope = await asyncio.to_thread(vision.store._brief_scope, self.subject_id, frame)
         if frame != observation['frame']:
-            scope_at_frame = await asyncio.to_thread(vision.store._brief_scope, self.subject_id, frame) if face_enabled else None
-            analysis = await asyncio.to_thread(vision.store.evidence, frame, self.subject_id) if scope_at_frame else ()
-            sample = {'frame': frame, 'captured': (scope_at_frame or {}).get('captured'), 'analysis': analysis}
+            analysis = await asyncio.to_thread(vision.store.evidence, frame, self.subject_id) if face_enabled and scope else ()
+            sample = {'id': frame, 'frame': frame, 'captured': (scope or {}).get('captured'), 'analysis': analysis}
+        sampled_at = sample.get('captured')
         face = face_observation(sample, include_history=True)
         if face:
             material['本帧识脸'] = face
         self._sync_scene_updates()
-        scene, events = self.jev_scene_store.view(observation['captured']*1000)
+        scene_view = self.jev_scene_store.material_view((sampled_at or observation['captured'])*1000)
+        scene, events = scene_view['scene'], scene_view['events']
         if scene:
             material['交往片场'] = scene[-1200:]
+            written = scene_view['scene_written_at']
+            if written is not None:
+                material['片场编排距今秒数'] = round(max(0, time()-written/1000), 1)
         material['近期片场事件'] = [
             {'人物': row.get('who') or row.get('p') or '未知', '内容': str(row['text'])[:180],
-             '依据': row.get('basis') or '片场记录'}
+             '依据': row.get('basis') or '片场记录',
+             **({'距今秒数':round(max(0,time()-row['at']/1000),1)} if row.get('at') else {})}
             for row in events[-5:] if row.get('text')]
         place = observation.get('environment_experience') or {}
         if place.get('place'):
@@ -118,23 +125,36 @@ class VoiceSceneResponseMixin:
             if place.get('familiarity'):
                 material['地点经验']['空间熟悉感'] = place['familiarity']
 
+        if frame != observation['frame']:
+            earlier = {key:material.pop(key) for key in ('观察到的互动','待视觉核对','关注线索','地点经验')
+                       if key in material}
+            if earlier:
+                if sampled_at:
+                    earlier['距本次采样秒数'] = round(sampled_at-observation['captured'],1)
+                material['发起审视时的较早观察'] = earlier
         if face_enabled:
             from jshi.vision.evidence import visible_people
             material['在场人物证据'] = [{'人物': profile.label, '依据': basis}
                 for owner, basis in visible_people(sample).items()
                 if (profile := self.process.profiles.get(owner)) and profile.status != 'rejected']
         pending = self.pending_visual_question
-        scope = await asyncio.to_thread(vision.store._brief_scope, self.subject_id, observation['frame'])
-        scene_key = (scope['field_stream'], scope['start_seq']) if scope else None
+        scene_key = (scope['field_stream'], scope['start_seq']) if scope and sampled_at else None
         previous = self.previous_visual_review
+        last_turn_at = max((r['at']/1000 for r in dialogue if r['basis'] in ('收到的原话','已播')), default=0)
+        if previous and last_turn_at > previous.get('read_at', previous['captured']):
+            previous = None
+        if pending and last_turn_at > pending.get('read_at', pending['captured']):
+            if self.pending_visual_question is pending:
+                self.pending_visual_question = None
+            pending = None
         if previous and scene_key and previous['scope'] == scene_key:
-            elapsed = observation['captured'] - previous['captured']
+            elapsed = sampled_at - previous['captured']
             if 0 < elapsed <= vision.config.recent_scene_seconds:
                 material['上次对同一现场的理解'] = {'距本次采样秒数':round(elapsed, 1),
                     '匠石当时的判断':previous['understanding']}
         voice = self.recent_scene_voice
-        if voice and voice[0] == scene_key and abs(observation['captured'] - voice[1]) <= 2:
-            material['同场邻近发言'] = {**voice[2], '录音结束相对观察秒数':round(voice[1]-observation['captured'],1),
+        if scene_key and voice and voice[0] == scene_key and abs(sampled_at - voice[1]) <= 2:
+            material['同场邻近发言'] = {**voice[2], '录音结束相对观察秒数':round(voice[1]-sampled_at,1),
                                   '与画面的关联':'按采样与录音的时间配对，发声面孔和受话对象尚待判断'}
         # Match only the known names implicated by this observation or nearby speech.
         candidate_names = {person['人物'] for person in material.get('在场人物证据', ())}
@@ -175,13 +195,27 @@ class VoiceSceneResponseMixin:
         questions = self.interaction_feedback.snapshot()['questions']
         if questions:
             material['近期已播问题与随后回应'] = [
-                {'已播问题':q['text'], **({'随后收到的原话':q['answer_text']} if q.get('answer_text') else {})}
+                {'已播问题':q['text'], '距今秒数':round(max(0,time()-q['at_ms']/1000),1),
+                 **({'随后收到的原话':q['answer_text']} if q.get('answer_text') else {})}
                 for q in questions[-3:]]
+            latest = questions[-1]
+            if latest['state'] == 'awaiting_answer' and latest['at_ms']/1000 >= last_turn_at:
+                material['正在等对方回应'] = {'已播问题': latest['text']}
+                if (sample.get('captured') or 0) > latest['at_ms']/1000:
+                    observed = ''
+                    if frame == observation['frame'] and observation.get('description_frame', frame) == frame:
+                        observed = material.get('观察到的互动') or observation.get('description', '')
+                    if not observed:
+                        current = current_sample_material(visual_field)
+                        observed = next((current[h] for h in (*BRIEF_HEADINGS.values(), '快看结果')
+                                         if current.get(h)), '')
+                    if observed:
+                        material['正在等对方回应']['问题播完后的现场观察'] = observed
         if self.last_visual_action:
             at, action = self.last_visual_action
             if monotonic()-at <= 120:
                 material['近期发给屏幕的动作'] = {'距今秒数': round(monotonic()-at), '动作': action}
-        return material, image_parts, anchor, scene_key, pending
+        return material, image_parts, anchor, scene_key, pending, sample
 
     async def _respond_to_scene(self, envelope, epoch):
         if envelope.source != 'initiative' or not envelope.visual_snapshot_id:
@@ -204,7 +238,8 @@ class VoiceSceneResponseMixin:
                 observation = await asyncio.to_thread(vision.store.snapshot, envelope.visual_snapshot_id, self.subject_id)
             if not observation:
                 return True, None, envelope
-            material, image_parts, anchor, scene_key, pending = await self._scene_material(envelope, vision, observation)
+            read_at = time()
+            material, image_parts, anchor, scene_key, pending, sample = await self._scene_material(envelope, vision, observation)
             if delayed_anchor:
                 from jshi.vision.jev_field import current_sample_material
                 current_field = current_sample_material(material.get('视觉场与新图') or {})
@@ -214,7 +249,7 @@ class VoiceSceneResponseMixin:
                 if observation.get('prior_contact'):
                     material['刚才发生的互动'] = observation['prior_contact']
             from dataclasses import replace
-            envelope = self.environment_scene.freeze(replace(envelope, visual_field_anchor=anchor, environment_scene={}),
+            envelope = self.environment_scene.freeze(replace(envelope, visual_field_anchor=sample['frame'], environment_scene={}),
                                                      material.get('视觉场与新图'))
             material['本轮环境场'] = envelope.environment_inputs()
             from copy import copy
@@ -223,7 +258,7 @@ class VoiceSceneResponseMixin:
             reading = None
             if getattr(self.process, 'situation', None):
                 reading = await asyncio.to_thread(lambda: read(self.process, self.subject_id, envelope.session_id,
-                    visual_ref(observation, self.process), interaction_frame=observation['frame']))
+                    visual_ref(sample, self.process, direct_faces=True), interaction_frame=sample['frame'], visual_initiative=True))
             changes = []
             gate = self.jev
             if isinstance(gate, VoiceJEV):
@@ -258,6 +293,8 @@ class VoiceSceneResponseMixin:
                     or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}
                     or monotonic() >= deadline):
                 return True, None, envelope
+            if any(q['at_ms'] > read_at*1000 for q in self.interaction_feedback.snapshot()['questions']):
+                return True, None, envelope
             if revision != current_revision:
                 continue
             if reading and changes:
@@ -265,13 +302,13 @@ class VoiceSceneResponseMixin:
                                         spoken=plan.verbal_text() if plan else '', activity='jev-'+envelope.input_id)
             if plan is not None:
                 if plan.reason and scene_key:
-                    self.previous_visual_review = dict(scope=scene_key, captured=observation['captured'],
+                    self.previous_visual_review = dict(scope=scene_key, captured=sample['captured'], read_at=read_at,
                                                        understanding=plan.reason)
                 self.pending_visual_question = None
                 if plan.unsaid and scene_key:
                     expires = pending['expires'] if '上次仍待弄清' in material else monotonic()+120
-                    self.pending_visual_question = dict(question=plan.unsaid, scope=scene_key,
-                                                       captured=observation['captured'], expires=expires)
+                    self.pending_visual_question = dict(question=plan.unsaid, scope=scene_key, read_at=read_at,
+                                                       captured=sample['captured'], expires=expires)
                 self.record('visual_jev', {'snapshot': envelope.visual_snapshot_id,
                                           **({'reviewed_frame': anchor} if delayed_anchor else {}),
                                           'scene': material, 'mode': plan.mode,
@@ -291,7 +328,7 @@ class VoiceSceneResponseMixin:
                         if len(owners) <= 1:
                             owner, name = owners[0] if owners else ('', '')
                             self._stage_face_question(await self._ground_face_utterance(vision, observation['frame'],
-                                anchor, item.text, 'jev-'+envelope.input_id, owner, name))
+                                sample['frame'], item.text, 'jev-'+envelope.input_id, owner, name))
                     cue = (observation.get('field') or {}).get('initiative') or envelope.wake_context
                     call = {'route': 'self_reply', 'source': 'visual_environment', 'basis': cue}
                     await self._direct_reply(item.text, envelope.speaker.object_id, epoch, envelope, (), call,
@@ -305,5 +342,8 @@ class VoiceSceneResponseMixin:
                 # Main cognition receives the same checked current field, without
                 # reattaching the obsolete gesture snapshot as a present observation.
                 envelope = replace(envelope, visual_snapshot_id='', visual_context_fixed=True)
+            elif sample['frame'] != observation['frame']:
+                reviewed = await asyncio.to_thread(vision.store.latest_sample, self.subject_id, frame=sample['frame'])
+                envelope = replace(envelope, visual_snapshot_id=(reviewed or {}).get('id',''), visual_context_fixed=True)
             break
         return False, None, envelope

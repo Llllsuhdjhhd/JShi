@@ -1,7 +1,17 @@
 """Remove rendered reply audio from a paired phone microphone."""
 from array import array
 from collections import deque
+from dataclasses import dataclass
 from time import monotonic
+
+
+@dataclass
+class PlayedOpening:
+    reply_id: str
+    segment: int
+    text: str
+    start_ms: int
+    end_ms: int | None = None
 
 
 class PlaybackEcho:
@@ -23,6 +33,54 @@ class PlaybackEcho:
         self.tail = 0
         self.speech = ''
         self.loud = self.quiet = 0
+        self.capture_ms = 0
+        self.openings = deque(maxlen=32)
+        self.render_evidence = deque(maxlen=6000)  # two minutes of active 20 ms frames
+
+    def played(self, reply_id, segment, phase, text, capture_ms):
+        if phase == 'completed':
+            if self.openings and (self.openings[-1].reply_id, self.openings[-1].segment) == (reply_id,segment):
+                self.finish_opening(reply_id, capture_ms)
+        elif phase == 'started' and not any(
+                (old.reply_id, old.segment) == (reply_id,segment) for old in self.openings):
+            if self.openings:
+                self.finish_opening(self.openings[-1].reply_id, capture_ms)
+            self.openings.append(PlayedOpening(reply_id,segment,text,capture_ms))
+
+    def finish_opening(self, reply_id, capture_ms):
+        if self.openings and self.openings[-1].reply_id == reply_id and self.openings[-1].end_ms is None:
+            self.openings[-1].end_ms = capture_ms
+
+    def possible_recovered_echo(self, row):
+        """Only the speculative ASR branch calls this. Keep independent final packets eligible."""
+        if row.overlap or row.voiceprint_id or row.audio_kind != 'original':
+            return
+        words = ''.join(c for c in row.text.casefold() if c.isalnum())
+        if len(words) < 4 or row.end_ms <= row.start_ms:
+            return
+        for index in range(len(self.openings)-1, -1, -1):
+            opening = self.openings[index]
+            # The room filter covers up to 400 ms. Match the opening itself,
+            # never arbitrary earlier text or a phrase later in an unplayed segment.
+            onset = row.start_ms - opening.start_ms
+            if not -20 <= onset <= 400 or row.end_ms - opening.start_ms > 3000:
+                continue  # Only short opening fragments are ambiguous enough to defer.
+            if opening.end_ms is not None and row.end_ms > opening.end_ms + 400:
+                continue
+            if index+1 < len(self.openings) and self.openings[index+1].start_ms < row.end_ms:
+                continue  # A different segment's loudspeaker signal would contaminate this comparison.
+            spoken = ''.join(c for c in opening.text.casefold() if c.isalnum())
+            if not spoken.startswith(words):
+                continue
+            frames = [f for f in self.render_evidence if opening.start_ms <= f[0] < row.end_ms
+                      and f[0] >= row.start_ms - 400]
+            rendered = sum(f[1] for f in frames if opening.end_ms is None or f[0] < opening.end_ms)
+            coherent = sum(f[2] for f in frames if f[0]+20 > row.start_ms)
+            near = sum(f[3] for f in frames if f[0]+20 > row.start_ms)
+            if rendered >= 3 and coherent >= 3 and near < 5:
+                return {'reply_id':opening.reply_id, 'segment':opening.segment,
+                        'playback_start_ms':opening.start_ms, 'onset_delta_ms':onset,
+                        'reference_ms':rendered*20, 'echo_evidence_ms':coherent*20, 'unexplained_mic_ms':near*20}
 
     def reference(self, pcm):
         if len(pcm) != len(self.silence):
@@ -36,6 +94,8 @@ class PlaybackEcho:
     def clean(self, pcm):
         if len(pcm) != len(self.silence):
             return pcm
+        at = self.capture_ms
+        self.capture_ms += 20
         if self.last_reference is not None and monotonic() - self.last_reference > .12:
             self.frames.clear()
         reference = self.frames.popleft() if self.frames else self.silence
@@ -47,6 +107,8 @@ class PlaybackEcho:
             return pcm
         samples = self.filter.cancel_echo(array('h', pcm), array('h', reference))
         direct = self.path.clean(pcm, reference)
+        self.render_evidence.append((at, reference != self.silence,
+                                    self.path.echo_evidence > 0, self.path.unexplained_mic))
         if pcm == self.silence:
             return pcm
         return direct if direct is not None else array('h', samples).tobytes()

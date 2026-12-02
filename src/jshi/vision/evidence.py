@@ -107,12 +107,12 @@ def previous_face_observation(face):
     return note
 
 
-def visible_people(snapshot):
+def visible_people(snapshot, *, direct_only=False):
     """Named face evidence on the exact camera frame, separate from speaker attribution."""
     people = {}
     for face in frame_faces(snapshot.get('analysis', ()), snapshot.get('frame'), snapshot.get('captured')):
         owner = face.get('object_id')
-        if not owner or face.get('ambiguous'):
+        if not owner or face.get('ambiguous') or (direct_only and face.get('basis') == '人体轨迹延续'):
             continue
         basis = face.get('basis') or '本帧人脸与已关联参考照匹配'
         box = face.get('box')

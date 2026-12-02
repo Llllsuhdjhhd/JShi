@@ -19,6 +19,30 @@ def utterance(session, text='是他接着摆。', *, known=True):
     return InputEnvelope(session, 'text', (InputPart('text', text),), who, current_utterances=(current,))
 
 
+def test_visual_handoff_cannot_revive_a_previous_visits_unanswered_topic(tmp_path):
+    requests = []
+
+    class Thinking(ReplyModel):
+        def generate(self, request):
+            requests.append(build_user(request))
+            return ModelResponse(model=self.name, response_plan=ResponsePlan(mode='wait'))
+
+    process, _ = runtime(tmp_path, Thinking(), None)
+    store = process.situation
+    for session, scope, value, age in [
+        ('web', '交谈进度', '机器人落地的话题还等我答。', 1754),
+        ('phone', '当前来人', '刚有人走到镜头前。', 1),
+    ]:
+        store.apply(store.propose('stone', session_id=session, source='fast', source_id=session,
+            occurred_at=time()-age, changes={scope:value}, live_fields=[scope]))
+    e = InputEnvelope('phone', 'initiative', (), SpeakerEvidence('environment'),
+                      cognition_mode='initiative', visual_snapshot_id='current-camera-sample')
+    process.experience('stone', e.text, envelope=e, stimulus=STIMULUS_IDLE, defer_write=True)
+    assert '刚有人走到镜头前' in requests[-1]
+    assert '机器人落地' not in requests[-1]
+    assert store.current('stone', 'web')['fields']['交谈进度']['value'] == '机器人落地的话题还等我答。'
+
+
 @pytest.mark.parametrize('pack', ['wood', 'smith', 'suxipo', 'aqiu'])
 @pytest.mark.parametrize('initiative', [False, True])
 def test_main_and_initiative_read_and_update_the_same_situation(tmp_path, pack, initiative):

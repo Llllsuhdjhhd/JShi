@@ -115,19 +115,32 @@ class VisualArrival:
             label=label, place_id=current_place_id(snapshot),
             references=refs if label else (), label_refs=[ref.get('observation_source') for ref in refs],
             face_witnesses=witnesses)
+        return True
+
+    def _observation_args(self, environment):
+        owner = self.captures.active
+        text = spatial_observation(environment)
+        interaction = interaction_observation(environment)
+        if owner and owner.accepting and (text or interaction or recognized_place(environment)):
+            conversation = self.conversation()
+            session_id = getattr(conversation, 'session_id', None)
+            field = environment.get('field') or {}
+            if field.get('presence_change') and field['presence_since'] * 1000 < getattr(conversation, 'session_started_at_ms', 0):
+                return None
+            if isinstance(session_id, str) and session_id:
+                return environment, owner, session_id, text, interaction
+
+    def record_presence(self, environment):
+        args = self._observation_args(environment)
+        return bool(args and self._record_space(*args))
 
     async def deliver(self, environment, decision):
         if environment.get('reason') in {'local_detection', 'sample'}:
             return  # These updates reuse a description that was already delivered.
         self.pending = environment, bool(decision and decision.get('observation_only'))
         # Persist independent views before a busy conversational turn coalesces notifications.
-        owner = self.captures.active
-        text = spatial_observation(environment)
-        interaction = interaction_observation(environment)
-        if owner and owner.accepting and (text or interaction or recognized_place(environment)):
-            session_id = getattr(self.conversation(), 'session_id', None)
-            if isinstance(session_id, str) and session_id:
-                await asyncio.to_thread(self._record_space, environment, owner, session_id, text, interaction)
+        if not (decision or {}).get('observation_recorded') and (args := self._observation_args(environment)):
+            await asyncio.to_thread(self._record_space, *args)
         while self.busy() or (self.captures.active and self.conversation() is None):
             await asyncio.sleep(.1)
         pending, self.pending = self.pending, None

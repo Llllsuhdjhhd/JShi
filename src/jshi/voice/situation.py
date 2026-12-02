@@ -245,26 +245,27 @@ class Reading:
         return receipt
 
 
-def read(process, subject_id, session_id, refs, *, interaction_frame=None):
+def read(process, subject_id, session_id, refs, *, interaction_frame=None, visual_initiative=False):
     store = getattr(process, 'situation', None)
     refs = {key: row for key, row in refs.items() if row.material_id and isfinite(row.at) and row.at > 0}
     if store is not None and (refs or session_id):
         targets = tuple(dict.fromkeys(p for row in refs.values() for p in row.people))
         places = {row.place for row in refs.values() if row.place}
         snap = store.current(subject_id, session_id, people=targets, places=places, review_chars=1000,
-                             interaction_frame=interaction_frame)
+                             interaction_frame=interaction_frame, visual_initiative=visual_initiative)
         ledger = getattr(process,'situation_questions',None)
-        questions = ledger.read(subject_id,snap['process_id'],targets) if ledger else {}
+        questions = ledger.read(subject_id,snap['process_id'],targets,
+                                visual_session=session_id if visual_initiative else None) if ledger else {}
         if refs or pending_question_material({'相关疑问':questions.get('context', {})}):
             return Reading(store,subject_id,session_id,snap,refs,ledger,questions,targets)
 
 
-def visual_ref(snapshot, process):
+def visual_ref(snapshot, process, *, direct_faces=False):
     if not snapshot or not snapshot.get('captured') or not snapshot.get('frame') or not snapshot.get('id'):
         return {}
     from jshi.vision.evidence import visible_people
     profiles = getattr(process, 'profiles', None)
-    people = tuple(oid for oid in visible_people(snapshot) if profiles and
+    people = tuple(oid for oid in visible_people(snapshot, direct_only=direct_faces) if profiles and
                    (profile := profiles.get(oid)) and profile.status != 'rejected')
     from jshi.vision.scene import current_place_id
     return {'V1': Evidence(snapshot['id'], snapshot['captured'], people,

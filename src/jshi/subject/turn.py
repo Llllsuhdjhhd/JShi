@@ -440,7 +440,10 @@ class SubjectTurnMixin:
                               main_image=turn.profile.main_image, media_context=envelope.session_id,
                               media_source_ids=(fact.id,), force_image_review=bool(re.search(r'(?:重新|重|再)(?:看|检查|观察).{0,12}(?:图|照片|画面)|(?:图|照片|画面).{0,12}(?:重新|再)(?:看|检查|观察)', turn.text)))
         from .situation import freeze_situation
-        turn.current = freeze_situation(self, turn.current)
+        visual_initiative = bool(envelope and envelope.source == 'initiative'
+                                 and (envelope.visual_snapshot_id or envelope.visual_field_anchor))
+        turn.current = freeze_situation(self, turn.current, visual_initiative=visual_initiative,
+            visual_frame=envelope.visual_field_anchor if visual_initiative else None)
         clock.sub("③输入与视觉整理")
         self.repository.add_history(
             HistoryRecord(

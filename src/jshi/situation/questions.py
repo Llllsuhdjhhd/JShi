@@ -109,6 +109,12 @@ class QuestionLedger:
                 create table if not exists situation_question_sources(
                     subject text not null, event text not null, source text not null,
                     primary key(subject,event,source));
+                create table if not exists situation_question_event_sessions(
+                    subject text not null, session text not null, evidence text not null,
+                    primary key(subject,evidence));
+                create index if not exists situation_question_visit on situation_question_event_sessions(subject,session);
+                create index if not exists situation_question_basis on situation_question_events(subject,question_id)
+                    where action!='asked';
                 create index if not exists situation_question_scope on situation_questions(subject,process,at);
             """)
 
@@ -118,7 +124,26 @@ class QuestionLedger:
         return db
 
     @staticmethod
-    def _selected(db, subject_id, process_id, targets, *, chars, now, open_only, ask_guard=None):
+    def _selected(db, subject_id, process_id, targets, *, chars, now, open_only, ask_guard=None,
+                  visual_session=None):
+        current_ids = set() if visual_session is not None else None
+        current_evidence = set()
+        if visual_session:
+            # Earlier archives retain evidence links even without an explicit session receipt.
+            for question, evidence in db.execute("""
+                select e.question_id,e.evidence from situation_question_event_sessions v
+                join situation_question_events e on e.subject=v.subject and e.evidence=v.evidence
+                where v.subject=?1 and v.session=?2
+                union select e.question_id,e.evidence from situation_question_events e
+                join situation_question_sources s on s.subject=e.subject and s.event=e.evidence
+                join situation_refs r on r.subject_id=s.subject and r.kind='source' and r.reference=s.source
+                join situation_events a on a.event_id=r.event_id and a.process_id=?3 and a.session_id=?2
+                where e.subject=?1 and a.subject_id=?1 and a.source_id=s.source
+                and not exists(select 1 from situation_question_event_sessions v
+                               where v.subject=e.subject and v.evidence=e.evidence)
+                """, (subject_id,visual_session,process_id)):
+                current_ids.add(question)
+                current_evidence.add(evidence)
         rows = db.execute("""select * from situation_questions where subject=? and process=?
                              order by at desc,id""", (subject_id, process_id))
         ranked = []
@@ -130,6 +155,11 @@ class QuestionLedger:
             if open_only and not pending:
                 continue
             matched = bool(owners and targets is not None)
+            if current_ids is not None:
+                if row['id'] not in current_ids and not matched:
+                    continue
+                if row['state']=='defer' and row['last_evidence'] not in current_evidence:
+                    continue
             freshness = budget.recency(now, row['at'], 1200 if pending else 300)
             # A pending question about someone actually in this interaction can
             # carry across days. Keep the delivery status to avoid asking twice.
@@ -149,6 +179,19 @@ class QuestionLedger:
         chars -= budget.cost({f'Q{i}':item for i,(_,item) in enumerate(chosen, 1)})
         included = {_words(item['疑问']) for _, item in chosen}
         for row, item in chosen:
+            if current_ids is not None:
+                if row['id'] not in current_ids:
+                    continue
+                basis_event = row['last_evidence']
+                if basis_event.startswith('delivery:'):
+                    # Delivery updates the global status, even if another turn has
+                    # since revised the basis. Only thinking events replace the basis.
+                    last = db.execute("""select evidence from situation_question_events
+                        where subject=? and question_id=? and action!='asked' order by rowid desc limit 1""",
+                        (subject_id,row['id'])).fetchone()
+                    basis_event = last[0] if last else ''
+                if basis_event not in current_evidence:
+                    continue
             basis = row['basis']
             cost = budget.cost({'依据':basis}) - 1  # One extra member in the existing object.
             if _words(basis) not in included and cost <= chars:
@@ -172,12 +215,12 @@ class QuestionLedger:
         rows = cls._selected(db,subject_id,process_id,None,chars=budget.QUESTION_CHARS,now=time(),open_only=True)
         return [{'text':row['original'],'state':item['状态']} for row,item in rows]
 
-    def read(self, subject_id, process_id, target_ids=(), *, chars=budget.QUESTION_CHARS):
+    def read(self, subject_id, process_id, target_ids=(), *, chars=budget.QUESTION_CHARS, visual_session=None):
         targets = set(_targets(target_ids))
         ask_guard = []
         with closing(self._db()) as db:
             chosen = self._selected(db,subject_id,process_id,targets,chars=chars,now=time(),open_only=False,
-                                    ask_guard=ask_guard)
+                                    ask_guard=ask_guard, visual_session=visual_session)
         return {'process_id':process_id, 'targets':tuple(sorted(targets)), 'refs':{f'Q{i}':r['id'] for i,(r,_) in enumerate(chosen,1)},
                 'targets_by_ref':{f'Q{i}':tuple(json.loads(row['targets'])) for i,(row,_) in enumerate(chosen,1)},
                 'ask_guard':tuple(ask_guard),
@@ -238,6 +281,9 @@ class QuestionLedger:
                            (state,basis,occurred_at,evidence_id,key))
             db.execute('insert into situation_question_events values(?,?,?,?,?,?,?,?)',
                        (subject_id,evidence_id,key,action,occurred_at,basis,spoken.strip() if action=='ask' else '', ''))
+            if session_id:
+                db.execute('insert into situation_question_event_sessions values(?,?,?)',
+                           (subject_id,session_id,evidence_id))
             db.executemany('insert or ignore into situation_question_sources values(?,?,?)',
                            [(subject_id,evidence_id,ref) for ref in _targets((*evidence_refs,evidence_id))])
             return key

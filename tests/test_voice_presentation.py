@@ -6,6 +6,30 @@ from jshi.models import ModelResponse, ResponseItem, ResponsePlan
 from tests.test_voice import FakeCloud, Model, process
 
 
+def test_camera_wake_passes_only_this_visits_deliveries_to_main(process):
+    from time import time
+    from unittest.mock import AsyncMock
+
+    async def run():
+        c = VoiceConversation(process, 'stone', FakeCloud(), AsyncMock())
+        c.turn_worker.cancel()
+        await asyncio.gather(c.turn_worker, return_exceptions=True)
+        try:
+            stamp = time() * 1000
+            c.dialogue.input('stone', 'old', '网页上聊机器人。', '访客', stamp-2000, session='web-text')
+            c.dialogue.input('stone', 'now', '请看我手里的纸盒。', '访客', stamp-1000, session=c.session_id)
+            c.wakeups.offer('visual_contact', 'seen', '纸盒翻转了', snapshot='new-frame', ttl=12.)
+            c.wake_signal.set()
+            envelope, _ = await asyncio.wait_for(c.turn_queue.get(), timeout=2)
+            c.turn_queue.task_done()
+            assert envelope.visual_snapshot_id == 'new-frame'
+            assert '请看我手里的纸盒' in envelope.delivery_context
+            assert '机器人' not in envelope.delivery_context
+        finally:
+            await c.close()
+    asyncio.run(run())
+
+
 def test_silent_action_is_emitted_without_audio_and_with_real_phases(process):
     class Silent(Model):
         def generate(self, request):

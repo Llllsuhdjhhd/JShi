@@ -288,15 +288,30 @@ class SituationStore:
         return context, visible, state
 
     def current(self, subject_id, session_id='', *, people=(), places=(), field_chars=budget.FIELD_CHARS,
-                review_chars=budget.REVIEW_CHARS, interaction_frame=None):
+                review_chars=budget.REVIEW_CHARS, interaction_frame=None, visual_initiative=False):
         """Read the full write baseline and its budgeted model view in one transaction."""
         with self._transaction() as c:
             head = self._head(c, subject_id)
             fields = self._fields(c, subject_id, head['process_id'])
             now = time()
-            context, visible, _ = self._shared_view(c, subject_id, fields, session_id, now, people, places, field_chars, interaction_frame)
+            view = fields
+            if visual_initiative:
+                # Looking at someone again can recover familiarity. It does not
+                # establish that a conversation from a different visit has resumed.
+                people, places = set(people), set(places)
+                view = {}
+                for key, field in fields.items():
+                    support = field['support']
+                    here = support.get('place_id') in places
+                    familiar = here or bool(people.intersection(support.get('person_ids', ())))
+                    same_visit = bool(session_id and field['session_id'] == session_id)
+                    grounded_history = here if key == SPATIAL_SCOPE else familiar and not field['live']
+                    if same_visit or grounded_history:
+                        view[key] = field
+            context, visible, _ = self._shared_view(c, subject_id, view, session_id, now, people, places, field_chars, interaction_frame)
             extras = review.material(c,subject_id,head['process_id'],session_id,visible,fields,now=now,chars=review_chars,
-                                     excluded=() if VISUAL_INTERACTION in visible else (VISUAL_INTERACTION,))
+                                     excluded=() if VISUAL_INTERACTION in visible else (VISUAL_INTERACTION,),
+                                     visual_initiative=visual_initiative)
             return {'scope_refs':{}, 'review_refs':{}, 'review_context':{}, **extras, 'process_id':head['process_id'], 'revision':head['revision'], 'session_id':session_id,
                     'fields':fields, 'context':context}
 

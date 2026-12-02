@@ -227,11 +227,12 @@ class JEVSceneStore:
     def material_view(self, cutoff_ms, current_ids=(), *, knowledge_cutoff_ms=None):
         """Read scene and uncovered events atomically; age never implies coverage."""
         with self.lock:
-            scene, version = '', 0
+            scene, version, written_at = '', 0, None
             rows = list(self.state['events'])
             for revision in self.state.get('revisions', []):
                 if revision['at'] <= cutoff_ms:
                     scene, version = revision['scene'], revision.get('version', 0)
+                    written_at = revision['at']
                 else:
                     rows.extend(revision['events'])
             current, seen, visible = set(current_ids), set(), []
@@ -250,7 +251,7 @@ class JEVSceneStore:
                 for change in result.get('corrected_events', []):
                     change['ref'] = self.state['event_refs'].get(change['ref'], 'unknown')
                 visible.append(result)
-            return {'scene': scene, 'events': list(reversed(visible)), 'version': version,
+            return {'scene': scene, 'scene_written_at': written_at, 'events': list(reversed(visible)), 'version': version,
                     'generation': self.state['generation'],
                     'archived_unread_count': len(self.state.get('archived_unread', []))}
 

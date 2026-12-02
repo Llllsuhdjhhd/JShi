@@ -949,7 +949,7 @@ class VoiceJudgmentMixin:
         context.sort(key=lambda r:r.get('at') or 0)
         from jshi.voice.jev_scene import recent_episode
         heard = recent_episode(list(self.played_history), cutoff)
-        return context, "\n".join(r["text"] for r in heard)
+        return context, "\n".join(f"{(cutoff-r['at'])/1000:.1f}秒前已播：{r['text']}" for r in heard)
 
     def _capture_jev_inputs(self, current, items=(), *, entry_status=None, interaction=None):
         marks = {r.n: r for r in items}
@@ -960,7 +960,8 @@ class VoiceJudgmentMixin:
                 u = replace(u, text=latest.text)
             if self.input_records.get(u.input_id, {}).get('superseded_by'):
                 continue
-            self.dialogue.input(self.subject_id, u.input_id, u.text, u.speaker.label, u.received_at_ms, actor_id=u.speaker.object_id)
+            self.dialogue.input(self.subject_id, u.input_id, u.text, u.speaker.label, u.received_at_ms,
+                                actor_id=u.speaker.object_id, session=self.session_id)
             if u.input_id not in self.recorded_inputs:
                 if u.speaker.method == 'user_selected':
                     self.record('web_text_input', {'input_id':u.input_id, 'text':u.text,

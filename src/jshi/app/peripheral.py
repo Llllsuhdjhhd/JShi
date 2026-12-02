@@ -26,6 +26,7 @@ class Peripheral:
         self.audio_ready = False
         self.camera_token = ''
         self.echo = None
+        self.reference_frames = 0
         self.playback = playback
         self.stopping = False
 
@@ -34,6 +35,7 @@ class Peripheral:
             raise RuntimeError('手机来源暂不可用，请重新选择')
         self.session, self.controller = session, controller
         self.stopping = False
+        self.reference_frames = 0
         self.queue = asyncio.Queue(maxsize=12)
         self.pump = asyncio.create_task(self.read_controller())
         await self.socket.send_json({'type':'start', 'stream':session.token})
@@ -133,6 +135,22 @@ class Peripheral:
                 return
             if kind not in {'speech_start','speech_end','audio_clock'}:
                 return
+            if kind == 'audio_clock':
+                # Snapshot here so later frames waiting in the voice queue cannot
+                # be counted against an earlier report from the phone.
+                clock = {'reference_frames_received': self.reference_frames, 'reference_filter_active': self.echo is not None}
+                sent = event.get('reference_frames_sent')
+                if type(sent) is int and 0 <= sent <= 2**53-1:
+                    clock['reference_frames_sent'] = sent
+                settings = event.get('track_settings')
+                if isinstance(settings, dict):
+                    actual = {key: settings[key] for key in ('echoCancellation', 'noiseSuppression', 'autoGainControl')
+                              if type(settings.get(key)) is bool}
+                    if settings.get('echoCancellation') in ('all', 'remote-only'):
+                        actual['echoCancellation'] = settings['echoCancellation']
+                    clock['track_settings'] = actual
+                event['phone_audio'] = clock
+                message = WSMessage(WSMsgType.TEXT, json.dumps(event), '')
             if self.echo and kind in {'speech_start','speech_end'}:
                 return
             if kind in {'speech_start','speech_end'}:
@@ -142,8 +160,10 @@ class Peripheral:
         if not self.audio_ready:
             return
         if message.type == WSMsgType.BINARY and len(message.data) != 640:
-            if self.echo and len(message.data) == 644 and message.data.startswith(PlaybackEcho.tag):
-                self.echo.reference(message.data[4:])
+            if len(message.data) == 644 and message.data.startswith(PlaybackEcho.tag):
+                self.reference_frames += 1
+                if self.echo:
+                    self.echo.reference(message.data[4:])
             return
         activity = None
         if self.echo and message.type == WSMsgType.BINARY and len(message.data) == 640:

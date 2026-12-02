@@ -184,11 +184,11 @@ def test_frame_handoff_through_voice_capture_and_text_page(process, store, monke
     queued = []
     delivered = asyncio.Queue()
 
-    def observe_install(app, process, subject, deliver, *, captures):
+    def observe_install(app, process, subject, deliver, *, captures, record_presence=None):
         async def observed(environment, decision):
             await deliver(environment, decision)
             delivered.put_nowait(environment)
-        return install(app, process, subject, observed, captures=captures)
+        return install(app, process, subject, observed, captures=captures, record_presence=record_presence)
 
     def observe_enqueue(conversation, envelope):
         queued.append(envelope)

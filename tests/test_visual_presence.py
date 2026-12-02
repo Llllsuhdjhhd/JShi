@@ -1,0 +1,99 @@
+import asyncio
+from time import time
+from types import SimpleNamespace
+
+from jshi.vision import VisionConfig, VisionStore, VisionService
+from jshi.vision.contact import recent_presence
+from tests.test_vision import image
+
+
+def test_presence_changes_written_before_busy_delivery(tmp_path):
+    from aiohttp import web
+    from jshi.app.visual_arrival import VisualArrival
+    from jshi.situation import SituationStore
+    from jshi.vision.brief_sheet import prepare_brief_inputs
+    from jshi.vision.web import install_vision
+
+    class Detector:
+        raw_person_count = 0
+        def detect(self, data):
+            return [], False
+
+    class Faces:
+        count = 0
+        def analyze(self, image, **kwargs):
+            return {'faces':[{'box':[.1,.2,.4,.6]}] * self.count}
+
+    async def run():
+        cfg = VisionConfig(cloud_enabled=False, face_enabled=True)
+        store = VisionStore(tmp_path/'vision', cfg)
+        detector, faces = Detector(), Faces()
+        vision = VisionService(store, cfg, detector=detector, modules={'face': faces})
+        situation = SituationStore(tmp_path/'situation.sqlite3')
+        proc = SimpleNamespace(vision=vision, situation=situation)
+        session = SimpleNamespace(capture_id='visit', accepting=True)
+        captures = SimpleNamespace(active=session)
+        base = time() - 6
+        conversation = SimpleNamespace(session_id='visit', session_started_at_ms=(base-1)*1000)
+        arrival = VisualArrival(proc, 'stone', vision, captures, conversation=lambda:conversation,
+                                busy=lambda:True, text_wakes=None)
+        app = web.Application()
+        install_vision(app, proc, 'stone', arrival.deliver, captures=captures, record_presence=arrival.record_presence)
+        app.freeze()
+        await app.startup()
+        try:
+            store.set_capture('stone', 'visit')
+            frames = []
+            for i,(body, face) in enumerate([(1,1),(1,0),(1,0),(0,0),(0,0),(0,0),(1,0),(1,1)]):
+                detector.raw_person_count, faces.count = body, face
+                assert await asyncio.to_thread(vision.submit, 'stone', image(), base+.6*i, 'browser',
+                                               clock={'capture_id':'visit'})
+                frames.append(store.latest_sample('stone')['frame'])
+            events = situation.history('stone')
+            assert len(events) == 2
+            again, gone = events
+            assert frames[4] in gone['evidence'] and '连续2次' in str(gone['changes'])
+            assert frames[7] in again['evidence'] and '连续3次' in str(again['changes'])
+            for event in events:
+                snap = store.snapshot(event['source_id'], 'stone')
+                assert bool(snap['field']['initiative']) == (event is again)
+                assert snap['captured'] == event['occurred_at']
+                assert snap['frame'] in event['evidence']
+            frame = frames[-1]
+            material = prepare_brief_inputs(store,'stone',frame,store._brief_scope('stone',frame),{})
+            assert '连续3次' in material.context['相邻采样的人物检测变化']['所见']
+            # A new conversation cannot claim an earlier observation from the same camera.
+            conversation.session_started_at_ms = time()*1000
+            assert not arrival.record_presence(store.snapshot(again['source_id'],'stone'))
+            assert len(situation.history('stone')) == 2
+        finally:
+            await app.cleanup()
+    asyncio.run(run())
+
+
+def test_presence_comparisons_stop_at_missing_evidence_gaps_and_source_switches(tmp_path):
+    store = VisionStore(tmp_path/'vision', VisionConfig())
+    store.set_capture('stone','visit')
+    base = time()-50
+    def observe(offset, bodies, faces=0, source='browser'):
+        at = base + offset
+        frame = store.add_frame('stone',image(),at,source,capture_id='visit')
+        if bodies is not None:
+            store.add_evidence('stone', frame, [{'module':'local_detection','frame':frame,'status':'completed',
+                               'observed_at':at, 'result':{'raw_person_count':bodies}}])
+        store.add_evidence('stone', frame, [{'module':'face','frame':frame,'status':'completed',
+                           'observed_at':at, 'result':{'faces':[{}] * faces}}])
+        with store.db() as c:
+            return recent_presence(c,'stone',frame,2)
+    assert not observe(1,1,1)
+    assert not observe(2,0,1)  # A directly detected face contradicts the empty body result.
+    assert not observe(3,0)
+    assert not observe(4,None)
+    assert not observe(5,0)
+    assert not observe(6,0)
+    assert not observe(15,1,1)  # Unknown interval.
+    assert not observe(16,0)
+    assert not observe(17,0,source='other-camera')
+    assert not observe(18,1,1)
+    assert not observe(19,0)
+    assert not observe(20,1,1)  # One missing sample is not an absence.

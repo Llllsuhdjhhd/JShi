@@ -105,14 +105,27 @@ class VisionService:
         # A chain with a cloud fallback keeps the cloud budget and cadence.
         return all(getattr(model, 'service', {}).get('protocol') == 'mlx' for model in route.chain)
 
-    def _brief_contact(self, subject, frame, text):
+    def _brief_contact(self, subject, frame, text, *, presence=None):
         if not self.on_update or self.closed:
             return
         # Keep the quick interaction separately from the consolidated view.
+        field = {'contact':text, 'initiative':text, 'spatial_observation':''}
+        if presence:
+            field.update(presence_change='detected' if presence.present else 'not_detected',
+                         presence_since=presence.since, initiative=text if presence.present else '')
         event = self.store.publish(subject,frame,text,reason='brief_contact',model='local',
-            make_current=False,field={'contact':text,'initiative':text,'spatial_observation':''})
+                                   make_current=False,field=field)
         if event and self.on_update:
             self.on_update(event)
+
+    def _presence_update(self, subject, frame):
+        if not self.on_update:
+            return
+        from .contact import recent_presence
+        with self.store.db() as conn:
+            change = recent_presence(conn, subject, frame, self.config.sample_seconds)
+        if change and change.frame == frame:
+            self._brief_contact(subject, frame, change.text, presence=change)
 
     @property
     def model_name(self):
@@ -288,7 +301,8 @@ class VisionService:
         if recorded:
             # Stable samples can bypass semantic refresh and still have useful
             # local measurements for a text-only JEV request.
-            self.store.add_evidence(subject,accepted_frame,local_evidence(accepted_frame))
+            if self.store.add_evidence(subject,accepted_frame,local_evidence(accepted_frame)) and raw_person_count is not None:
+                self._presence_update(subject, accepted_frame)
         current = self.store.latest(subject)
         source_changed = current and current.get('envelope', {}).get('source') != source
         if adaptive and last_sample:
@@ -335,6 +349,8 @@ class VisionService:
                 return None
             if accepted_frame and self.config.face_enabled and self.brief_worker:
                 self.brief_worker.submit(subject,frame,captured)
+            if not recorded and capture_id and source != 'photo' and (raw_person_count is not None or self.config.face_enabled):
+                self._presence_update(subject, frame)
         finally:
             if not accepted_frame and self.config.face_enabled:
                 self.store.protect(frame,False)

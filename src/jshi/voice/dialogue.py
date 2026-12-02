@@ -88,12 +88,13 @@ class VoiceDialogue:
             loaded.append(subject)
             self._save()
 
-    def input(self, subject, event_id, text, label, at=None, *, actor_id=""):
+    def input(self, subject, event_id, text, label, at=None, *, actor_id="", session=""):
         with self.lock:
             rows = self.state['inputs']
             if not any(r['subject'] == subject and r['id'] == event_id for r in rows):
                 rows.append({'subject': subject, 'id': event_id, 'text': text, 'who': label,
-                             'at': at if at is not None else time()*1000, 'actor_id':actor_id})
+                             'at': at if at is not None else time()*1000, 'actor_id':actor_id,
+                             **({'session': session} if session else {})})
                 self.state['inputs'] = rows[-256:]
                 self._save()
 
@@ -194,15 +195,18 @@ class VoiceDialogue:
                     row['state'] = 'stopped'
             self._save()
 
-    def recent(self, subject, *, cutoff=None, exclude=(), session=None, include_ids=False):
+    def recent(self, subject, *, cutoff=None, exclude=(), session=None, include_ids=False, session_only=False):
         cutoff = time()*1000 if cutoff is None else cutoff
         with self.lock:
             rows = [{'who': list(r.get('person_links', {}).values())[-1]['who'] if r.get('person_links') else r['who'], 'text': r['text'], 'at': r['at'], 'basis': '收到的原话',
                      **({'input_id': r['id']} if include_ids else {})}
                     for r in self.state['inputs'] if r['subject'] == subject and r['id'] not in exclude
+                    and (not session_only or (session and r.get('session') == session))
                     and 0 <= cutoff-r['at'] <= 300000]
             for r in self.state['replies']:
                 if r['subject'] != subject or not 0 <= cutoff-r['at'] <= 300000:
+                    continue
+                if session_only and (not session or r.get('session') != session):
                     continue
                 for i, text in enumerate(r['texts']):
                     at = r.get('played_at', {}).get(str(i), r['at'])
@@ -224,7 +228,10 @@ class VoiceDialogue:
             return list(reversed(selected))
 
     def note(self, subject, **kwargs):
-        rows = self.recent(subject, **kwargs)
+        return self.format_note(self.recent(subject, **kwargs))
+
+    @staticmethod
+    def format_note(rows):
         if not rows:
             return ''
         # Human labels and relative times only; internal record IDs stay in storage.

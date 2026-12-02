@@ -67,9 +67,11 @@ class RecoveryIntake:
     # Each extra recognition is a new billed provider stream; partial words cost nothing.
     max_recognitions_per_minute = 20
 
-    def __init__(self, audio, recognize, deliver, report, *, identity=None):
+    def __init__(self, audio, recognize, deliver, report, *, identity=None, phone_echo=None):
         self.audio, self.recognize, self.deliver, self.report = audio, recognize, deliver, report
         self.identity = identity
+        self.phone_echo = phone_echo
+        self.playback_holds = deque(maxlen=64)
         self.covered = deque(maxlen=256)
         # Complete final sentences own their provider audio envelope even when
         # speaker alignment narrows the visible word bounds. Recovery alone uses
@@ -166,6 +168,8 @@ class RecoveryIntake:
 
     async def _offer_uncovered(self, s, end):
         if s.end_ms-s.start_ms < 160:
+            return
+        if (s.start_ms,s.end_ms) in self.playback_holds:
             return
         # Six seconds only prewarms identity. Ongoing speech does not create
         # an ASR request or a formal JEV input merely because time has elapsed.
@@ -489,10 +493,19 @@ class RecoveryIntake:
                         identity_tentative=not bool(identified.voiceprint_id)) for r in rows)
                     # Independent ASR can emit several packets for this one
                     # selected acoustic scope. They share one stable input.
+                    single_source = all(not r.overlap and r.audio_kind == 'original' for r in rows)
                     if len(rows) > 1:
                         rows = (replace(rows[0], text=''.join(r.text for r in rows),
                             start_ms=min(r.start_ms for r in rows), end_ms=max(r.end_ms for r in rows),
                             words=tuple(w for r in rows for w in r.words)),)
+                    if rows and self.phone_echo and single_source and (played := self.phone_echo(rows[0])):
+                        # Do not allocate an utterance or mark audio as covered.
+                        # A main-stream final may still supply genuine new words or a speaker.
+                        self.playback_holds.append((s.start_ms,s.end_ms))
+                        self.report('recovery_playback_candidate', {
+                            **played, 'text':rows[0].text, 'start_ms':rows[0].start_ms,
+                            'end_ms':rows[0].end_ms, 'source':source})
+                        continue
                     await self.publish(rows, preliminary=True, source_span=(s.start_ms,s.end_ms))
                     report_safely(self.report, 'recovery_work_timing', {'stage':'delivered',
                         'start_ms':s.start_ms,'end_ms':s.end_ms,'source':source,'row_count':len(rows),
@@ -509,10 +522,11 @@ class RecoveryIntake:
                     if not self.covered_span(*scope):
                         if scope in self.attempted:
                             self.attempted.remove(scope)
-                        old = self.failed_attempts.get(scope, (0, 0))
-                        self.failed_attempts[scope] = (monotonic(), old[1]+1, .5 if empty_success else 2)
-                        while len(self.failed_attempts) > 256:
-                            self.failed_attempts.pop(next(iter(self.failed_attempts)))
+                        if scope not in self.playback_holds:
+                            old = self.failed_attempts.get(scope, (0, 0))
+                            self.failed_attempts[scope] = (monotonic(), old[1]+1, .5 if empty_success else 2)
+                            while len(self.failed_attempts) > 256:
+                                self.failed_attempts.pop(next(iter(self.failed_attempts)))
 
     async def close(self):
         self.closed = True

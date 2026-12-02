@@ -4,7 +4,7 @@ from pathlib import Path
 from time import monotonic, time
 
 
-def install_vision(app, process, subject_id, deliver, *, captures):
+def install_vision(app, process, subject_id, deliver, *, captures, record_presence=None):
     from jshi.app.capture import DESKTOP
     from aiohttp import web
     vision = process.vision
@@ -293,7 +293,10 @@ def install_vision(app, process, subject_id, deliver, *, captures):
         while True:
             _, environment, quiet = await queue.get()
             try:
-                await deliver(environment, {'observation_only':True} if quiet else {})
+                decision = {'observation_only':True} if quiet else {}
+                if record_presence and (environment.get('field') or {}).get('presence_change'):
+                    decision['observation_recorded'] = True
+                await deliver(environment, decision)
             except Exception as exc:
                 await asyncio.to_thread(vision.store.error, subject_id, exc)
             finally:
@@ -317,7 +320,16 @@ def install_vision(app, process, subject_id, deliver, *, captures):
                         and capture_id == previous_capture and time()-pending['captured'] < 12):
                     s, quiet = pending, pending_quiet
             queue.put_nowait((capture_id, s, quiet))
-        vision.on_update = lambda s: loop.call_soon_threadsafe(enqueue, s)
+        def update(snapshot):
+            field = snapshot.get('field') or {}
+            if record_presence and field.get('presence_change'):
+                # A real transition belongs to its original samples even while the
+                # conversational delivery queue is busy and coalescing refreshes.
+                recorded = record_presence(snapshot)
+                if not recorded or not field.get('initiative'):
+                    return
+            loop.call_soon_threadsafe(enqueue, snapshot)
+        vision.on_update = update
         vision.on_quiet_observation = lambda s: loop.call_soon_threadsafe(enqueue, s, True)
         job = asyncio.create_task(watch())
 

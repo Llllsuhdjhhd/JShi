@@ -110,13 +110,14 @@ def test_an_identity_reminder_addresses_the_listener_and_refers_to_an_outstandin
 
 @pytest.mark.parametrize('case', ['self_report', 'known', 'main_question', 'offscreen', 'irrelevant',
                                   'fast_question','fast_after_aside','fast_expired','fast_declined','fast_interrupted',
-                                  'fast_reminder','fast_reminder_visual','fast_reminder_changed_face','fast_reminder_mentioned',
+                                  'fast_reminder','fast_reminder_visual','fast_reminder_visual_new_gesture',
+                                  'fast_reminder_changed_face','fast_reminder_mentioned',
                                   'fast_reminder_unplayed',
                                   'overlap', 'two_faces', 'new_capture', 'not_played', 'missing_observation', 'before_answer',
                                   'invented_name', 'invented_observation', 'bracket', 'bracket_offscreen', 'statement',
                                   'intro_known','intro_offscreen','intro_conflicting_name','intro_weak','intro_changed_face','intro_no_observation',
                                   'intro_overlap','intro_two_faces','intro_brief'])
-def test_open_spoken_name_is_bound_only_after_the_visible_person_answers(process, tmp_path, case):
+def test_open_spoken_name_is_bound_only_after_the_visible_person_answers(process, tmp_path, case, monkeypatch):
     from jshi.core.main_input import entry_assessments
     from tests.test_jev_split_modes import entry, main_preparation
 
@@ -148,12 +149,29 @@ def test_open_spoken_name_is_bound_only_after_the_visible_person_answers(process
     answer = f'我是 {reported_name}。'
     visual_reply = spoken
     received = []
+    gesture = '对方把胸牌举向镜头。'
+    old_reminder = case.startswith('fast_reminder') and case != 'fast_reminder_visual_new_gesture'
+    clock_offset = -180 if old_reminder else 0
+    wall_clock = time
+
+    def scene_clock():
+        return wall_clock() + clock_offset
+
+    if old_reminder:
+        # The initial capture, actual playback receipt and name question belong to
+        # the same earlier moment. Advance the visit once for the later check.
+        for module in (__name__, 'jshi.vision.store', 'jshi.vision.jev_field', 'jshi.app.voice',
+                       'jshi.app.voice_scene_response', 'jshi.voice.dialogue', 'jshi.vision.identity_question'):
+            monkeypatch.setattr(module+'.time', scene_clock)
 
     class Model:
         def generate(self, request):
             if request.purpose == 'voice_jev_reply':
                 data = ({'route': 'main', 'expression': ''} if case == 'main_question' else
                         {'route': 'speak', 'recipient': '现场', 'expression': visual_reply})
+                if case == 'fast_reminder_visual_new_gesture':
+                    assert json.loads(request.input_text)['正在等对方回应']['问题播完后的现场观察'] == gesture
+                    data['new_cue'] = '把胸牌举向镜头'
             elif request.purpose == 'voice_jev_entry':
                 received.append(request)
                 item = {'i': 1, 'person': 'unknown', 'certainty': 'unknown', 'why': '本句没有独立的实名确认'}
@@ -174,9 +192,11 @@ def test_open_spoken_name_is_bound_only_after_the_visible_person_answers(process
             return ModelResponse(text=json.dumps(data, ensure_ascii=False), model='test')
 
     async def scenario():
-        nonlocal count, capture_id, changed_face, visual_reply
+        nonlocal count, capture_id, changed_face, visual_reply, clock_offset
         async def send(event): pass
         c = VoiceConversation(process, 'stone', FakeCloud(), send, jev=VoiceJEV(Model(), mode='split', fallback_models=[]))
+        if old_reminder:
+            c.interaction_feedback.clock = scene_clock
         try:
             frame, snap = capture(time()-.1, '镜头前有一张匿名面孔。')
             env = InputEnvelope(c.session_id, 'initiative', (), SpeakerEvidence('environment'), visual_snapshot_id=snap['id'])
@@ -242,14 +262,16 @@ def test_open_spoken_name_is_bound_only_after_the_visible_person_answers(process
             if case == 'fast_expired':
                 c.face_question.created -= 121
             if case.startswith('fast_reminder'):
-                c.face_question.created -= 180
-                await c._finish_face_question(SceneUtterance('嗯。',stranger,0,500),None,{})
-                assert c.face_question is None
+                if old_reminder:
+                    clock_offset = 0
+                    await c._finish_face_question(SceneUtterance('嗯。',stranger,0,500),None,{})
+                    assert c.face_question is None
+                    assert not c.interaction_feedback.snapshot()['questions']
                 changed_face = case == 'fast_reminder_changed_face'
-                seen_frame, seen = capture(time(),'眼前有一张清楚的匿名面孔。')
+                seen_frame, seen = capture(time(), gesture if not old_reminder else '眼前有一张清楚的匿名面孔。')
                 reminder = ('我知道小林问过你的名字。' if case == 'fast_reminder_mentioned'
                             else '我是匠石，之前问过怎么称呼你，你还没回我。')
-                if case == 'fast_reminder_visual':
+                if case.startswith('fast_reminder_visual'):
                     visual_reply = reminder
                     signal = InputEnvelope(c.session_id, 'initiative', (), SpeakerEvidence('environment'), visual_snapshot_id=seen['id'])
                     await c._respond(signal,c.epoch)
@@ -257,6 +279,10 @@ def test_open_spoken_name_is_bound_only_after_the_visible_person_answers(process
                     await quick_reply(reminder,'follow-up',seen,seen_frame)
                 if case in ('fast_reminder','fast_reminder_visual','fast_reminder_unplayed'):
                     assert c.face_question.earlier_spoken == spoken and not c.face_question.played
+                elif case == 'fast_reminder_visual_new_gesture':
+                    staged, = c.unplayed_face_questions.values()
+                    assert staged.earlier_spoken == spoken and not staged.played
+                    assert c.face_question.played and c.face_question.spoken == spoken
                 else:
                     assert c.face_question is None
                 if case != 'fast_reminder_unplayed':
@@ -292,7 +318,7 @@ def test_open_spoken_name_is_bound_only_after_the_visible_person_answers(process
             _, record, items = await c._judge((u,), speaker, u.overlap)
             updated = c._apply_attribution((u,), items)
             await c._publish_attribution(updated, items, record)
-            renewed = case in ('fast_reminder','fast_reminder_visual')
+            renewed = case in ('fast_reminder','fast_reminder_visual','fast_reminder_visual_new_gesture')
             expected = renewed or case in ('self_report', 'known', 'main_question', 'bracket','fast_question','fast_after_aside',
                                            'intro_known','intro_brief')
             assert bool(received)
