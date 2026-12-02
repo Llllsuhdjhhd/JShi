@@ -158,7 +158,8 @@ def test_chat_and_stream_record_connection_and_cache_tokens(tmp_path, monkeypatc
     model = ProviderModel({'label': 'DeepSeek', 'protocol': 'chat', 'endpoint': 'https://api.deepseek.com',
                            'api_key': 'k'}, 'deepseek-v4-flash', route='voice_jev')
     try:
-        model.chat([{'role': 'user', 'content': 'hi'}], purpose='voice_jev_entry')
+        with call_log.voice_trace('session', ['input'], activity_id='attempt'):
+            model.chat([{'role': 'user', 'content': 'hi'}], purpose='voice_jev_entry')
         from types import SimpleNamespace
         model._messages = lambda request: [{'role': 'user', 'content': 'hi'}]
         request = SimpleNamespace(purpose='subject_activity', json_output=False, persona_schema=None)
@@ -172,6 +173,11 @@ def test_chat_and_stream_record_connection_and_cache_tokens(tmp_path, monkeypatc
         assert row['reused'] is False and row['connect_ms'] == 1500.0 and row['headers_ms'] == 400.0
         assert row['prompt_tokens'] == 3000 and row['cache_hit_tokens'] == 2800 and row['cache_miss_tokens'] == 200
     assert rows[0]['purpose'] == 'voice_jev_entry' and rows[1]['purpose'] == 'subject_activity'
+    assert rows[0]['voice_session_id'] == 'session' and rows[0]['voice_input_ids'] == ['input']
+    assert rows[0]['voice_activity_id'] == 'attempt' and 'voice_session_id' not in rows[1]
+    assert rows[0]['body_ready_ms'] >= 0 and 'first_text_ms' not in rows[0]
+    assert rows[1]['first_text_ms'] >= 0
+    assert 'voice_input_ids' not in sent[0]
     assert 'messages' not in json.dumps(rows) and 'k' not in {v for r in rows for v in r.values() if isinstance(v, str)}
 
 

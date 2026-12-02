@@ -557,6 +557,12 @@ class VoiceJudgmentMixin:
         gate_snapshot.capability_activity = prompt_activity_id
 
         def run():
+            from jshi.models.call_log import voice_trace
+            with voice_trace(self.session_id, [u.input_id for u in judgment.utterances if u.input_id],
+                             activity_id=prompt_activity_id):
+                return decide()
+
+        def decide():
             if hasattr(self.jev, "decide_batch"):
                 if isinstance(self.jev, VoiceJEV) and type(self.jev).decide_batch is VoiceJEV.decide_batch:
                     return gate_snapshot.decide_batch(self.subject_id, judgment.batch, judgment.context, delivery,
@@ -649,6 +655,10 @@ class VoiceJudgmentMixin:
             control_applied=result.control_applied, applied_epoch=result.applied_epoch, routing_error=result.routing_error)
         if record['failure_kind'] == 'stale' or set(attempt.stale_causes) - {'entry_job'}:
             record['stale_causes'] = attempt.stale_causes
+        self.trace_voice_stage('jev_attempt_finished', input_ids=record['input_ids'],
+            activity_id=attempt.prompt_activity_id, elapsed_ms=record['ms'],
+            stale_causes=attempt.stale_causes, timed_out=record['timed_out'],
+            failure_kind=record['failure_kind'])
         if judgment.situation and (result.situation_update or result.question_update):
             from jshi.voice.situation import apply_entry, audio_owners
             def write_situation():

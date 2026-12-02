@@ -1223,7 +1223,13 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             self._background(self._write_voice_latency(result))
         return result
 
-    def _record_stage_latency(self, envelope, main_started):
+    def trace_voice_stage(self, stage, **ids_and_clocks):
+        # Write outside the event loop and keep transcript, audio and images out.
+        self._background(self._write_voice_latency(dict(
+            stage=stage, at_ms=time()*1000, session_id=self.session_id,
+            subject_id=self.subject_id, **ids_and_clocks)))
+
+    def _record_stage_latency(self, envelope, main_started, turn_key=None):
         from jshi.voice.latency import elapsed_ms
         for u in envelope.current_utterances:
             r = self.input_records.get(u.input_id)
@@ -1233,6 +1239,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             first = r.get('jev_first_started_at')
             finished = r.get('jev_finished_at')
             self.schedule_voice_latency(u.input_id, 'main_started',
+                envelope_id=envelope.input_id, turn_key=turn_key,
                 audio_end_to_text_ms=elapsed_ms(r['at'], r.get('asr_timing', {}).get('_audio_end_received_mono')),
                 text_to_jev_start_ms=elapsed_ms(first, r['at']),
                 jev_span_ms=elapsed_ms(finished, first),
@@ -2159,6 +2166,10 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 pending.append(previous)
         self.turn_queue.put_nowait((self.merge_envelopes([*pending, envelope]), self.epoch))
         queued_at_ms = time()*1000
+        input_ids = [u.input_id for u in envelope.current_utterances if u.input_id]
+        if input_ids:
+            self.trace_voice_stage('main_queue_enter', input_ids=input_ids, envelope_id=envelope.input_id,
+                active_consumer_id=getattr(self, '_trace_turn_consumer', None), queued_at_ms=queued_at_ms)
         for u in envelope.current_utterances:
             self.stamp_pipeline(u.input_id, queued_at_ms=queued_at_ms)
         asyncio.create_task(self.emit('flow_phase', lane='input', stage='queued',
@@ -3145,6 +3156,10 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             wake_quiet = False
             outcome = 'skipped'
             self.turn_busy = True
+            consumer_id = envelope.input_id
+            self._trace_turn_consumer = consumer_id
+            queued_inputs = [u.input_id for u in envelope.current_utterances if u.input_id]
+            self.trace_voice_stage('main_queue_claim', input_ids=queued_inputs, envelope_id=consumer_id)
             current = ()
             try:
                 if epoch != self.epoch:
@@ -3309,6 +3324,9 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                         self.stamp_pipeline(iid, turn_complete_at_ms=self.last_settled_at_ms)
                 await self.publish_pipeline(complete_ids)
                 await self.emit('turn_complete', input_ids=complete_ids, outcome=outcome, at_ms=self.last_settled_at_ms)
+                self._trace_turn_consumer = None
+                self.trace_voice_stage('main_queue_release', input_ids=queued_inputs,
+                    envelope_id=consumer_id, outcome=outcome)
                 self.turn_queue.task_done()
 
     async def _start_reply(self, text: str, object_id: str, epoch: int) -> None:
@@ -3572,7 +3590,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                         if not self.delivery.accepts(d.reply_id):
                             return
                         measured = self.voice_timings.get(self.reply_epochs.get(d.reply_id))
-                        if measured and 'first_audio_ms' not in measured[1]:
+                        first_packet = bool(measured and 'first_audio_ms' not in measured[1])
+                        if first_packet:
                             measured[1]['first_audio_ms'] = round((monotonic() - measured[0]) * 1000)
                             measured[1]['synthesis_first_packet_ms'] = round((monotonic() - synthesis_started) * 1000)
                             self.record('voice_tts_first_packet', {
@@ -3580,8 +3599,14 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                                 'synthesis_first_packet_ms':measured[1]['synthesis_first_packet_ms'],
                                 'reply_ready_at_ms':measured[1].get('reply_ready_at_ms'),
                                 'transport':{k:v for k,v in getattr(getattr(self.cloud,'_tts',None),'last_metrics',{}).items() if k.endswith('_ms')}})
+                        packet_at_ms = time()*1000 if first_packet else None
                         await self.emit("audio", reply_id=d.reply_id, segment=segment,
                                         text=text, pcm=base64.b64encode(pcm).decode(), rate=self.cloud.config.template.sample_rate)
+                        if first_packet:
+                            turn_key = self.reply_epochs.get(d.reply_id)
+                            self.trace_voice_stage('audio_first_emit_complete', reply_id=d.reply_id, turn_key=turn_key,
+                                input_ids=self.reply_input_ids.get(turn_key, []), tts_packet_at_ms=packet_at_ms,
+                                synthesis_first_packet_ms=measured[1]['synthesis_first_packet_ms'])
                 finally:
                     await stream.aclose()
                 if not self.delivery.accepts(d.reply_id):
@@ -3611,6 +3636,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             await self._next_plan()
 
     async def acknowledge(self, payload: dict) -> None:
+        playback_ack_received_at_ms = time()*1000
         if self.delivery.acknowledge(str(payload.get("reply_id", "")), int(payload.get("segment", -1)), payload.get("phase", "")):
             self.record('voice_playback_clock', {'reply_id':payload.get('reply_id'),
                 'segment':payload.get('segment'), 'phase':payload.get('phase'),
@@ -3667,6 +3693,10 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                         self.face_question = None
             if measured and payload.get('phase') == 'started' and 'playback_start_ms' not in measured[1]:
                 measured[1]['playback_start_ms'] = round((monotonic() - measured[0]) * 1000)
+                self.trace_voice_stage('browser_playback_started', reply_id=payload.get('reply_id'), turn_key=key,
+                    input_ids=self.reply_input_ids.get(key, []), browser_at_ms=payload.get('browser_at_ms'),
+                    browser_audio_received_at_ms=payload.get('audio_received_at_ms'),
+                    browser_ack_received_at_ms=playback_ack_received_at_ms)
             self.record("voice_delivery", self.delivery.snapshot())
             if str(payload.get('reply_id', '')) in self.direct_reply_ids:
                 if payload.get('phase') == 'completed':

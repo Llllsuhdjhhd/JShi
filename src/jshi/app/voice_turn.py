@@ -78,7 +78,7 @@ class VoiceTurnMixin:
         for u in turn.envelope.current_utterances:
             self.stamp_pipeline(u.input_id, main_started_at_ms=main_started_at_ms)
         turn.rows = [self.input_records[u.input_id] for u in turn.envelope.current_utterances if u.input_id in self.input_records]
-        self._record_stage_latency(turn.envelope, turn.began)
+        self._record_stage_latency(turn.envelope, turn.began, turn.turn_key)
         calls = [*self.unreported_jev, *turn.envelope.jev_calls]
         self.unreported_jev.clear()
         turn.metrics = {'input_to_main_ms': round((turn.began - min(r['at'] for r in turn.rows)) * 1000) if turn.rows else None,
@@ -243,8 +243,10 @@ class VoiceTurnMixin:
             reviewed, turn.envelope, speaker = self.apply_main_review(response, incoming, turn.epoch)
             return reviewed, turn.envelope, speaker
         def experience():
+            from jshi.models.call_log import voice_trace
             from jshi.subject.cancellation import generation_scope
-            with generation_scope(lambda: not self.closed and turn.epoch == self.epoch and turn.turn_key not in self.retired_turns):
+            with voice_trace(self.session_id, [u.input_id for u in turn.envelope.current_utterances if u.input_id],
+                             turn_key=turn.turn_key), generation_scope(lambda: not self.closed and turn.epoch == self.epoch and turn.turn_key not in self.retired_turns):
                 call = self.process.experience
                 args = (self.subject_id, turn.envelope.text)
                 if turn.envelope.tool_event_ids:

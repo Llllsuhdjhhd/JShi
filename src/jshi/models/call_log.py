@@ -1,10 +1,26 @@
 """One line per model HTTP call: connection reuse, timings and token usage. Never prompts or keys."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from time import time
 
 _path: Path | None = None
+_voice_trace = ContextVar('model_call_voice_trace', default=None)
+
+
+@contextmanager
+def voice_trace(session_id, input_ids, *, activity_id=None, turn_key=None):
+    """Correlate timing rows only; do not add IDs to request payloads."""
+    token = _voice_trace.set({
+        'voice_session_id': session_id, 'voice_input_ids': tuple(input_ids),
+        'voice_activity_id': activity_id, 'voice_turn_key': turn_key,
+    })
+    try:
+        yield
+    finally:
+        _voice_trace.reset(token)
 
 
 def configure(path: Path | None) -> None:
@@ -33,4 +49,4 @@ def record(row: dict) -> None:
     if _path is None:
         return
     from jshi.voice.diagnostics import diagnostic_log
-    diagnostic_log(_path).write({'at_ms': round(time() * 1000), **row})
+    diagnostic_log(_path).write({'at_ms': round(time() * 1000), **(_voice_trace.get() or {}), **row})
