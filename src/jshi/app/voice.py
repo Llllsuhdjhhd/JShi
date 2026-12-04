@@ -204,6 +204,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self.jev_workers = 3
         self.jev_executor = ThreadPoolExecutor(max_workers=self.jev_workers, thread_name_prefix="jshi-voice-jev")
         self.jev_running = set()
+        self.replaced_jev_calls = set()
         self.entry_scheduler.running_calls = lambda: tuple(f for f in self.jev_running if not f.done())
         self.permit_sequence = 0
         self.write_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jshi-voice-write")
@@ -1457,9 +1458,16 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         if changed:
             self.scene = deque((changed[0] if u.input_id == first_id else u
                 for u in self.scene if u.input_id not in ids[1:]), maxlen=self.scene.maxlen)
-            if not cosmetic and any(row.get('processing_started') for _, row in rows):
+            replaced = self.entry_scheduler.replace_source(changed[0], ids[1:])
+            if replaced and replaced.model_call is not None and not replaced.model_call.done():
+                self.replaced_jev_calls.add(replaced.model_call)
+                replaced.model_call.add_done_callback(self.replaced_jev_calls.discard)
+            if replaced or (not cosmetic and any(row.get('processing_started') for _, row in rows)):
                 self.input_idle.clear()
-                self.entry_scheduler.notify(changed)
+                if not replaced:
+                    self.entry_scheduler.notify(changed)
+                else:
+                    self.trace_voice_stage('jev_source_replaced', input_ids=ids)
                 self.judge_pending.append({'current':list(changed), 'track_id':changed[0].speaker.track_id,
                     'expression_complete':None, 'collection_trigger':'revision', 'queued':0, 'queued_at':monotonic()})
                 for u in changed:

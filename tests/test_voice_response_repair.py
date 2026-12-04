@@ -428,3 +428,110 @@ def test_requeued_transcript_keeps_input_busy_until_judgment_finishes(process):
             await host.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('obsolete_effect', ['direct_reply', 'handoff', 'stop'])
+def test_corrected_speech_takes_entry_before_obsolete_result_returns(process, obsolete_effect):
+    from threading import Event
+    from jshi.voice.jev import VoiceJEV
+    from tests.test_jev_split_modes import Model, entry, preparation
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = Event()
+        messages, records = [], []
+
+        def obsolete(request):
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(8)
+            if obsolete_effect == 'direct_reply':
+                return entry(control='keep', front=preparation(route='self_reply', level=3, reply='旧回答'))
+            return entry(control='stop' if obsolete_effect == 'stop' else 'keep')
+
+        async def send(message):
+            messages.append(message)
+
+        fresh = entry(route='background', control='keep', interaction='none',
+                      items=[{'i': 1, 'person': 'unknown', 'certainty': 'unknown', 'why': '声音待定'}])
+        model = Model([obsolete, fresh])
+        c = VoiceConversation(process, 'stone', FakeCloud(), send,
+                              jev=VoiceJEV(model, mode='split', fallback_models=[]))
+        record = c.record
+        def observe(kind, data):
+            if kind == 'voice_jev_diagnostics':
+                records.append(data)
+            record(kind, data)
+        c.record = observe
+        try:
+            original = Transcript('匠石你看到我了吗', 'a', 100, 1100, True, input_id='one')
+            await c.accept(original)
+            await asyncio.wait_for(started.wait(), 4)
+            await c.accept(replace(original, text='匠石，你看到我了吗？', replaces_input_ids=('one',)))
+            assert c.entry_scheduler.current.valid
+            await c.accept(replace(original, text='我刚才在跟旁边的人讲话', replaces_input_ids=('one',)))
+            await asyncio.wait_for(c.input_idle.wait(), 3)
+            assert [(d['route'], d['judged']) for d in records] == [('background', True)]
+            assert c.input_records['one']['last_judged_revision_version'] == 1
+            assert any(not f.done() for f in c.replaced_jev_calls)
+            release.set()
+            await asyncio.gather(*tuple(c.replaced_jev_calls))
+            assert not c.replaced_jev_calls
+            assert [r.purpose for r in model.requests if r.purpose != 'voice_jev_scene'] == [
+                'voice_jev_entry', 'voice_jev_entry']
+            assert len(records) == 1 and not c.epoch
+            assert not any(m['type'] in ('reply', 'stop') for m in messages)
+        finally:
+            release.set()
+            await c.close()
+    asyncio.run(run())
+
+
+def test_successive_corrections_wait_for_capacity_and_run_only_latest_words(process):
+    from threading import Event
+    from jshi.voice.jev import VoiceJEV
+    from tests.test_jev_split_modes import Model, entry
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        started = [asyncio.Event() for _ in range(4)]
+        release = [Event() for _ in range(3)]
+        words = ['先说第一件事', '这是第二件事', '重新说第三件事', '更正为第四件事', '最终是第五件事']
+        fresh = entry(route='background', control='keep', interaction='none',
+                      items=[{'i': 1, 'person': 'unknown', 'certainty': 'unknown', 'why': '声音待定'}])
+
+        def response(i):
+            def answer(request):
+                loop.call_soon_threadsafe(started[i].set)
+                if i < len(release):
+                    assert release[i].wait(8)
+                return fresh
+            return answer
+
+        async def send(message):
+            pass
+
+        model = Model([response(i) for i in range(4)])
+        c = VoiceConversation(process, 'stone', FakeCloud(), send,
+                              jev=VoiceJEV(model, mode='split', fallback_models=[]))
+        try:
+            t = Transcript(words[0], 'a', 100, 1100, True, input_id='one')
+            await c.accept(t)
+            for i in range(3):
+                await asyncio.wait_for(started[i].wait(), 3)
+                await c.accept(replace(t, text=words[i + 1], replaces_input_ids=('one',)))
+            # No slot for version four. Version five arrives before a slot opens.
+            await c.accept(replace(t, text=words[-1], replaces_input_ids=('one',)))
+            assert not started[-1].is_set()
+            release[1].set()
+            await asyncio.wait_for(c.input_idle.wait(), 3)
+            assert started[-1].is_set() and len(c.replaced_jev_calls) == 2
+            entries = [r for r in model.requests if r.purpose == 'voice_jev_entry']
+            assert len(entries) == 4 and words[-1] in entries[-1].input_text
+            assert c.input_records['one']['last_judged_revision_version'] == 4
+        finally:
+            for gate in release:
+                gate.set()
+            await asyncio.gather(*tuple(c.jev_running), return_exceptions=True)
+            await c.close()
+    asyncio.run(run())

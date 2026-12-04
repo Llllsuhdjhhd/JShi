@@ -14,6 +14,7 @@ class EntryJob:
     execution: str = 'open'
     approved: asyncio.Event = field(default_factory=asyncio.Event)
     superseded: asyncio.Event = field(default_factory=asyncio.Event)
+    model_call: asyncio.Future | None = None
 
     async def permit(self):
         await self.approved.wait()
@@ -53,6 +54,23 @@ class EntryScheduler:
 
     def take_effect(self):
         return self.effects.pop() if self.effects else None
+
+    def replace_source(self, corrected, merged_ids):
+        """Withdraw an entry that read the old words, including an absorbed audio segment."""
+        from .transcripts import equivalent_input_revision
+        job = self.current
+        if not job or not job.valid:
+            return None
+        if not any(row.input_id in merged_ids or (row.input_id == corrected.input_id
+                   and not equivalent_input_revision(row.text, corrected.text)) for row in job.rows):
+            return None
+        job.valid = False
+        job.execution = 'revoked'
+        job.approved.set()
+        job.superseded.set()
+        if self.applies():
+            self.schedule.note_text(corrected.input_id, corrected.text)
+        return job
 
     def notify(self, rows):
         self.schedule.speech_hold = bool(self.service.config.get('speech_hold', False))
@@ -161,7 +179,7 @@ class EntryScheduler:
                     incoming = tuple(self.pending)
                     scope = self.schedule.capture()
                     relation = work = 'uncertain'
-                if self.current is not job:
+                if self.current is not job or not job.valid:
                     break  # A recorded-only call outlived its entry; pending now belongs to the next one.
                 self.pending.clear()
                 if not self.applies(config) or not self.applies():

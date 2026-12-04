@@ -25,6 +25,7 @@ class JudgeMaterial:
     envelope: InputEnvelope | None
     preparation_mono: float
     preparation_wall: float
+    source_versions: dict = field(init=False)
     snapshot: dict = field(init=False)
     context: list = field(init=False)
     shared_revision: tuple = field(init=False)
@@ -254,6 +255,8 @@ class VoiceJudgmentMixin:
 
     async def _judge_once(self, utterances, speaker, overlap, envelope=None, retry_labels=True):
         judgment = JudgeMaterial(utterances, speaker, overlap, envelope, monotonic(), time()*1000)
+        judgment.source_versions = {u.input_id: self.input_records.get(u.input_id, {}).get('revision_version', 0)
+                                    for u in utterances}
         self._warm_synthesis(utterances)
         schedule_scope = self.entry_scheduler.schedule.capture()
         entry_job = self.entry_scheduler.current
@@ -685,7 +688,8 @@ class VoiceJudgmentMixin:
                 source = self.input_records.get(utterance.input_id, {})
                 latest = source.get('transcript')
                 from jshi.voice.transcripts import equivalent_input_revision
-                if source.get('superseded_by') or (latest is not None and not equivalent_input_revision(latest.text, utterance.text)):
+                if (source.get('superseded_by') or source.get('revision_version', 0) != judgment.source_versions[utterance.input_id]
+                        or latest is not None and not equivalent_input_revision(latest.text, utterance.text)):
                     return False
             return True
 
@@ -750,15 +754,30 @@ class VoiceJudgmentMixin:
                                        asdict(judgment.speaker), legacy_delivery, overlap=judgment.overlap)
             return VoiceJEV()._from_legacy(decision, judgment.batch)
 
+        limit = self.timeout_s * (2 if getattr(self.jev, 'mode', 'legacy') in {'split', 'serial', 'decision'} else 1)
+        if len(self.jev_running) >= self.jev_workers and self.replaced_jev_calls:
+            # Corrections can leave synchronous provider calls finishing in the pool.
+            # Preserve the latest batch if every slot is occupied by waiting for a free slot.
+            deadline = loop.time() + limit
+            await asyncio.wait(self.jev_running, timeout=limit, return_when=asyncio.FIRST_COMPLETED)
+            limit = max(0, deadline - loop.time())
+            self.jev_running = {f for f in self.jev_running if not f.done()}
         if len(self.jev_running) >= self.jev_workers:
             path = "rule"
             result = open_batch("上一次初判尚未结束")
         else:
             self.jev_future = loop.run_in_executor(self.jev_executor, run)
-            self.jev_running.add(self.jev_future)
+            model_call = self.jev_future
+            self.jev_running.add(model_call)
+            if entry_job is not None:
+                entry_job.model_call = model_call
             try:
-                limit = self.timeout_s * (2 if getattr(self.jev, 'mode', 'legacy') in {'split', 'serial', 'decision'} else 1)
-                result = await asyncio.wait_for(asyncio.shield(self.jev_future), limit)
+                result = await asyncio.wait_for(asyncio.shield(model_call), limit)
+            except asyncio.CancelledError:
+                validity['expired'] = True
+                # The executor still owns the request. Consume a late provider exception.
+                model_call.add_done_callback(lambda call: None if call.cancelled() else call.exception())
+                raise
             except asyncio.TimeoutError:
                 path, timed_out = "timeout_rule", True
                 validity['expired'] = True
