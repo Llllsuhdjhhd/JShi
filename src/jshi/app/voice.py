@@ -1416,10 +1416,10 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 **{k:v for k,v in receipt.items() if k in {'audio_start_received_at_ms','audio_end_received_at_ms'} and v is not None})
         if not cosmetic:
             self.slow_work.begin_review((first_id,), force=True)
-        await self._archive_update(first_id,transcript=asdict(first['transcript']))
-        # Keep the original audio/evidence; a text correction cannot rename a person.
+        # Publish the merged text and retire its component rows before yielding to archive I/O.
         for _, row in rows[1:]:
             row['superseded_by'] = first_id
+        await self._archive_update(first_id,transcript=asdict(first['transcript']))
         self.environment_scene.revise_transcript(ids, transcript.text)
         self.dialogue.revise_input(self.subject_id, ids, transcript.text)
         correction = '【语音识别修订】此前转写“' + ' / '.join(old) + '”应为“' + transcript.text + '”；同一段声音的文字修正，不是新发言，不据此改变人物归属。'
@@ -1458,6 +1458,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             self.scene = deque((changed[0] if u.input_id == first_id else u
                 for u in self.scene if u.input_id not in ids[1:]), maxlen=self.scene.maxlen)
             if not cosmetic and any(row.get('processing_started') for _, row in rows):
+                self.input_idle.clear()
                 self.entry_scheduler.notify(changed)
                 self.judge_pending.append({'current':list(changed), 'track_id':changed[0].speaker.track_id,
                     'expression_complete':None, 'collection_trigger':'revision', 'queued':0, 'queued_at':monotonic()})

@@ -367,3 +367,64 @@ def test_handling_note_is_in_actual_main_request(process,action,reason):
         finally:
             await c.close()
     asyncio.run(run())
+
+
+def test_joined_transcript_replaces_both_rows_before_archive_finishes(process):
+    async def run():
+        async def send(message):
+            pass
+
+        host = VoiceConversation(process, 'stone', FakeCloud(), send)
+        first = speech('first', '我想问', start=0)
+        tail = speech('tail', '怎么走', start=1100)
+        unrelated = speech('next', '还有一件事', start=2200)
+        writing, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_archive(iid, **fields):
+            if 'transcript' in fields:
+                writing.set()
+                await release.wait()
+
+        host._archive_update = hold_archive
+        for u in (first, tail, unrelated):
+            host.input_records[u.input_id] = {'transcript': Transcript(u.text, 'a', u.start_ms, u.end_ms, True)}
+            host.scene.append(u)
+        merged = '我想问，怎么走？'
+        task = asyncio.create_task(host.accept(Transcript(merged, 'a', 0, 2100, True,
+                                                          replaces_input_ids=('first', 'tail'))))
+        try:
+            await asyncio.wait_for(writing.wait(), 3)
+            current = host._latest_utterances([first, tail, unrelated])
+            assert [(u.input_id, u.text) for u in current] == [('first', merged), ('next', unrelated.text)]
+        finally:
+            release.set()
+            try:
+                await task
+            finally:
+                await host.close()
+
+    asyncio.run(run())
+
+
+def test_requeued_transcript_keeps_input_busy_until_judgment_finishes(process):
+    async def run():
+        async def send(message):
+            pass
+
+        host = VoiceConversation(process, 'stone', FakeCloud(), send)
+        u = speech('word', '周一见')
+        host.input_records[u.input_id] = {
+            'processing_started': True,
+            'transcript': Transcript(u.text, 'a', u.start_ms, u.end_ms, True),
+        }
+        host.scene.append(u)
+        try:
+            assert host.input_idle.is_set()
+            await host.accept(Transcript('周五见', 'a', u.start_ms, u.end_ms, True, replaces_input_ids=('word',)))
+            assert host.judge_pending and not host.input_idle.is_set()
+            await asyncio.wait_for(host.input_idle.wait(), 3)
+            assert not host.judge_pending and not host.judging
+        finally:
+            await host.close()
+
+    asyncio.run(run())
