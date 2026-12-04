@@ -349,6 +349,139 @@ def test_live_visual_arrival_notifies_waiting_conversation(process, tmp_path, mo
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('case', ['speak', 'revise', 'expired_handoff', 'missing_decision', 'departure',
+                                  'quiet_pause', 'stale_queued_greeting'])
+def test_visual_review_while_main_worker_is_occupied(process, tmp_path, case):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from jshi.app.visual_arrival import VisualArrival
+    from jshi.core.envelope_sources import initiative_envelope
+    from jshi.models import ModelResponse, ResponsePlan
+    from tests.test_vision import image
+
+    config = VisionConfig()
+    store = VisionStore(tmp_path / 'vision', config)
+    store.set_capture('stone', 'phone')
+    process.vision = SimpleNamespace(store=store, config=config)
+    calls = []
+    writers_during_review = []
+    to_main = case in ('revise', 'expired_handoff')
+    class Gate:
+        def generate(self, request):
+            calls.append(json.loads(request.input_text))
+            writers_during_review.append(process.field_writers.material('stone', ''))
+            result = dict(route='quiet', expression='', work_updates={'W1':'hold'}, work_target='')
+            if to_main:
+                result.update(route='main', work_updates={'W1':'revise'}, work_target='W1')
+            elif case in ('speak','stale_queued_greeting'):
+                result.update(route='speak', recipient='现场', expression='我看见你啦！',
+                              work_coverage={'W1': {'scope': 'none'}})
+                if case == 'stale_queued_greeting':
+                    result.update(work_playback='continue')
+            elif case == 'quiet_pause':
+                result.update(work_playback='pause')
+            elif case == 'missing_decision':
+                result.pop('work_updates')
+            return ModelResponse(text=json.dumps(result), model='test')
+
+    async def run():
+        send = AsyncMock()
+        c = VoiceConversation(process, 'stone', FakeCloud(), send, jev=VoiceJEV(Gate(), fallback_models=[]))
+        started, release, settled, consumed = (asyncio.Event() for _ in range(4))
+        handoffs = []
+        review = c._review_contact_during_work
+        async def observe_review(batch):
+            await review(batch)
+            settled.set()
+        c._review_contact_during_work = observe_review
+        c._direct_reply = AsyncMock(wraps=c._direct_reply)
+        async def respond(env, epoch):
+            if not env.visual_snapshot_id:
+                started.set()
+                await release.wait()
+            else:
+                handled, _, checked = await c._respond_to_scene(env, epoch)
+                handoffs.append((handled, checked))
+                consumed.set()
+            return ResponsePlan('wait')
+        c._respond = respond
+        capture = SimpleNamespace(accepting=True, capture_id='phone')
+        arrival = VisualArrival(process, 'stone', process.vision, SimpleNamespace(active=capture),
+                                conversation=lambda: c, busy=lambda: False, text_wakes=WakeQueue())
+        try:
+            old = initiative_envelope(c.session_id, 'stone', contact=None, wake_context='门前的人是否还在？',
+                                      delivery_context='', voice_delivery=True)
+            old_work = c.slow_work.open((c.epoch, 1), old)
+            c.wake_batches[old.input_id] = ((), (), old.speaker.object_id)
+            c.turn_queue.put_nowait((old, c.epoch))
+            await asyncio.wait_for(started.wait(), 2)
+            if case in ('quiet_pause', 'stale_queued_greeting'):
+                playing = c.delivery.begin('前一句。', 'person')
+                c.delivery.generated(playing.reply_id)
+                c.delivery.acknowledge(playing.reply_id, 0, 'started')
+            frame = store.add_frame('stone', image(), time(), 'front', capture_id='phone')
+            field = {'initiative':'有人朝镜头挥手', 'contact':'有人朝镜头挥手'}
+            if case == 'departure':
+                field.update(initiative='', presence_change='not_detected', presence_since=time(),
+                             contact='此前有人，随后连续两次未检测到人。')
+            observation = store.publish('stone', frame, field['contact'], reason='brief_contact',
+                                        field=field, model='local', make_current=False)
+            await arrival.deliver(observation, {'observation_recorded':True, 'observation_only':case=='departure'})
+            await asyncio.wait_for(settled.wait(), 2)
+            assert c.turn_busy and len(calls) == 1 and '门前的人是否还在' in str(calls[0]['在途慢思考']['W1'])
+            assert '视觉快思考判断新画面' in str(writers_during_review[0])
+            assert '视觉快思考判断新画面' not in str(process.field_writers.material('stone', c.session_id))
+            assert old_work.disposition == ('revise' if to_main else 'hold') and not old_work.pending
+            assert c._direct_reply.await_count == (case in ('speak','stale_queued_greeting'))
+            if case == 'quiet_pause':
+                assert calls[0]['待判断的播放状态'] == '播放中' and c.delivery.snapshot()['state'] == 'paused'
+            elif case == 'stale_queued_greeting':
+                assert c.delivery.accepts(playing.reply_id) and len(c.pending_plans) == 1
+                store.set_capture('stone', 'switched')
+                c.delivery.acknowledge(playing.reply_id, 0, 'completed')
+                await c._next_plan()
+                assert not c.pending_plans and not any(call.args[0]['type'] == 'reply' for call in send.await_args_list)
+            await arrival.deliver(observation, {'observation_recorded':True})
+            if case == 'missing_decision':
+                assert c.wakeups.pending['visual_contact'].snapshot == observation['id']
+                assert not c.wakeups.claim(only_contact=True)
+            else:
+                assert 'visual_contact' not in c.wakeups.pending
+            if case == 'expired_handoff':
+                store.set_capture('stone', 'switched')
+            release.set()
+            await asyncio.wait_for(c.turn_queue.join(), 2)
+            assert consumed.is_set() == to_main
+            if to_main:
+                handled, env = handoffs[0]
+                assert handled == (case == 'expired_handoff')
+                assert env.jev_calls[-1]['work_target'] == 'W1'
+            assert len(calls) == 1 and not c.visual_handoffs
+        finally:
+            release.set()
+            await c.close()
+    asyncio.run(run())
+
+
+def test_active_slow_work_rechecks_measured_return_during_contact_cooldown():
+    now = [0.]
+    wakes = WakeQueue(clock=lambda: now[0])
+    def offer(frame, *, change=False):
+        wakes.offer('visual_contact', frame, '现场变化', snapshot=frame, fingerprint=frame, ttl=12.,
+                    presence_change=change)
+    offer('gone', change=True)
+    assert wakes.claim(only_contact=True)[0].snapshot == 'gone'
+    now[0] = 2.
+    offer('still_empty')
+    assert not wakes.claim(only_contact=True)
+    offer('returned', change=True)
+    assert not wakes.claim(allow_timer=False)
+    assert wakes.claim(only_contact=True)[0].snapshot == 'returned'
+    offer('gone', change=True)
+    assert not wakes.claim(only_contact=True)
+
+
 @pytest.mark.parametrize('case', [
     'same_scene', 'unchanged_sample', 'expired_at_start', 'no_new_observation', 'no_new_sample',
     'changed_sample', 'unmeasured_sample', 'new_field', 'switched_lens', 'stopped_capture',

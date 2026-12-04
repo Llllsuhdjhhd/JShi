@@ -32,10 +32,6 @@
   const conversation=el('section');conversation.className='model-card';conversation.append(el('h3','默认模型'),el('p','未单独设置的用途使用默认模型；展开下方可分别调整。'));form.append(conversation);
   const routing=el('details');routing.className='model-card model-advanced';routing.append(el('summary','高级：接话判断与快速决策'));
   const row=state.rows.cognition||Object.values(state.rows)[0];if(!row)return;
-  const displayLabel=el('label'),display=el('input');display.type='checkbox';
-  try{display.checked=localStorage.getItem('jshi.showModelInfo')==='true';}catch{}
-  display.onchange=()=>window.dispatchEvent(new CustomEvent('jshi-model-info',{detail:display.checked}));
-  displayLabel.append(display,document.createTextNode(' 默认展开对话中的模型调用信息'));routing.append(displayLabel);
   const current=el('p','默认使用：'+(state.global_profile?.choices?.[0]?.model||row.current));current.className='model-current';conversation.append(current);
   const jevMode=el('select');jevMode.append(new Option('快思考（分步，默认）· 先判断，按需再调用一次准备交接','split'),new Option('快思考（合并格式）· 一次请求','combined'),new Option('决策模型 · 按需选择处理方式','decision'));
   jevMode.value=['combined','decision'].includes(state.jev_mode)?state.jev_mode:'split';

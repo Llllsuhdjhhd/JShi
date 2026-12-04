@@ -306,6 +306,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         self.repository = repository
         from jshi.situation import SituationStore
         self.situation = SituationStore(repository.path)
+        self.field_writers = self.situation.writers
         from jshi.situation.questions import QuestionLedger
         self.situation_questions = QuestionLedger(repository.path)
         self.vision = vision
@@ -403,8 +404,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         self.values = getattr(personal_world, "values", None)
         self.profiles = ObjectProfileRepository(repository.path)
         self.situation.profiles = self.profiles
-        references = getattr(getattr(vision, 'faces', None), 'references', None)
-        self.situation.bound_face_owners = getattr(references, 'bound_objects', None)
+        self.situation.bound_face_owners = getattr(getattr(vision, 'faces', None), 'bound_objects', None)
         self.situation.active_place_sources = getattr(getattr(vision, 'store', None), 'active_place_sources', None)
         self.object_system = object_system or InProcessObjectSystem(self.profiles)
         self.recognition = recognition or ProfileObjectRecognition(
@@ -1246,6 +1246,8 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         if getattr(self, 'voice_dialogue', None) is not None:
             request = self.voice_dialogue.request(request)
         visible, reference_map = (), {}
+        from jshi.recognition.face_register import ground_face_names
+        request = ground_face_names(self, current.subject_state.subject_id, request)
         memory_fragments = [f for f in current.fragments if f.source == 'memory' and f.content.strip()]
         if memory_fragments:
             from jshi.models.prompt import build_user

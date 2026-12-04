@@ -275,6 +275,7 @@ def test_selected_text_completes_in_connected_voice_session(process):
         try:
             for text in ('哈喽', '再聊一句'):
                 await conversation.typed(text, 'lux-id')
+                await asyncio.wait_for(conversation.input_idle.wait(), 3)
                 await asyncio.wait_for(conversation.turn_queue.join(), 3)
             assert len(process.cognition.requests) == 2
             assert len(conversation.debug_history) == 2

@@ -1,0 +1,101 @@
+"""New typed input joins the voice conversation's actual quick / slow delivery flow."""
+import asyncio
+import json
+
+import pytest
+
+from jshi.app.voice import VoiceConversation
+from jshi.models import ResponseItem
+from jshi.voice.jev import VoiceJEV
+from tests.test_jev_split_modes import Model, entry, preparation
+from tests.test_slow_work_delivery import question
+from tests.test_voice import FakeCloud, process
+
+
+class FirstSynthesisFails(FakeCloud):
+    async def synthesize(self, text):
+        if text == '你好。':
+            raise RuntimeError('快答合成失败')
+        async for part in super().synthesize(text):
+            yield part
+
+
+@pytest.mark.parametrize('outcome', ['full', 'partial', 'failed', 'wait'])
+def test_incoming_followup_and_older_answer_share_one_delivery_owner(process, outcome):
+    async def run():
+        messages = []
+
+        async def send(message):
+            messages.append(message)
+
+        def judge(request):
+            wait = outcome == 'wait'
+            reply = entry('background' if wait else 'prepare', 'keep', work_updates={'W1': 'keep'},
+                          work_target='', front=None if wait else preparation(route='self_reply', reply='你好。', level=3))
+            if wait:
+                reply['work_links'] = {'I1': 'W1'}
+            else:
+                reply['work_coverage'] = {'W1': {'scope': 'partial', 'remaining': '核实之前是否见过'}
+                                                if outcome == 'partial' else {'scope': 'full'}}
+            schema = json.loads(request.system_extra.split('JSON Schema：')[-1])['properties']['items']['items']['properties']
+            reply['items'][0]['person'] = next(person for person in schema['person']['enum'] if person != 'unknown')
+            return reply
+
+        gate = VoiceJEV(Model([judge]), mode='split', fallback_models=[])
+        c = VoiceConversation(process, 'stone', FirstSynthesisFails() if outcome == 'failed' else FakeCloud(),
+                              send, jev=gate)
+        try:
+            original = '请和来客打招呼' + ('并核实是否见过' if outcome == 'partial' else '')
+            c.turn_sequence = 1
+            key = (c.epoch, 1)
+            work = c.slow_work.open(key, question(original, 'old'))
+            await c.typed('有结果了吗？' if outcome == 'wait' else '我就是那位来客。', 'lux-id')
+            iid = c.scene[-1].input_id
+            await c._start_plan((ResponseItem('verbal', '旧问候。'),), work.owner, c.epoch, key)
+            assert not any(row['type'] == 'reply' for row in messages)
+            await asyncio.wait_for(c.input_idle.wait(), 3)
+            if c.tts_task:
+                await asyncio.wait_for(asyncio.shield(c.tts_task), 3)
+            spoken = [row['text'] for row in messages if row['type'] == 'reply']
+            if outcome == 'wait':
+                assert list(work.waiters) == [iid]
+                assert work.waiters[iid][:2] == ('lux', '有结果了吗？')
+                assert spoken == ['旧问候。'] and not process.cognition.requests
+                assert iid not in c.jev_pending_inputs
+                return
+            if outcome == 'failed':
+                assert spoken == ['你好。', '旧问候。']
+                assert not work.coverage and not work.delivered
+                return
+            assert spoken == ['你好。'] and work.coverage and not work.closed
+            assert not c.slow_work.permits(key)
+            reply_id = c.delivery.current.reply_id
+            # A waiting expression can both receive the main turn's ack attribution
+            # and answer part of the previous work. It has one physical reply ID.
+            c.slow_ack_owners[c.reply_epochs[reply_id]] = work.key
+            for phase in ('started', 'completed', 'completed'):
+                await c.acknowledge({'reply_id': reply_id, 'segment': 0, 'phase': phase})
+                if phase == 'started':
+                    assert not work.closed and not work.delivered
+            await asyncio.wait_for(c.turn_queue.join(), 3)
+            delivered = work.delivered_expressions(full=True)
+            assert sum(part['原话'] == '你好。' for row in delivered for part in row['已播片段']) == 1
+            spoken = [row['text'] for row in messages if row['type'] == 'reply']
+            if outcome == 'full':
+                assert work.closed and work.delivered and spoken == ['你好。']
+                assert not process.cognition.requests
+            else:
+                revised = c.slow_work.current['W1']
+                assert revised.version == 2 and revised.remaining == '核实之前是否见过'
+                assert revised.question == original and '你好。' in revised.played
+                assert '旧问候。' not in spoken and spoken.count('你好。') == 1
+                from jshi.subject.domain import HistoryKind
+                facts = process.repository.list_history('stone', HistoryKind.FACT)
+                revision = next(f for f in facts if f.event_type == 'slow_revision')
+                assert iid in revision.source_ids and revision.content['source'] == '匠石续办'
+                assert not any(f.event_type == 'external_input' and
+                               f.content['text'] == revised.remaining for f in facts)
+        finally:
+            await c.close()
+
+    asyncio.run(run())

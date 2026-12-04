@@ -150,6 +150,10 @@ def build_snapshot(payload, batch, delivery, *, source_ids=None):
     waiting = deepcopy(payload.get('waiting', {'allowed': False}))
     if short.get('allowed') is not True:
         short = {'allowed': False}
+    elif len(lines) == 1 and lines[0].get('person_scope') in ('scene_only', 'unaligned_cloud_span'):
+        # This recording cannot carry the cached person's private replies.
+        # A single addressee can still receive a general answer if contact is established.
+        short = {'allowed':True, 'scope':'general', 'reason':'声音归属待核对，仅用本次现场作通用回答'}
     if waiting.get('allowed') is not True:
         waiting = {'allowed': False}
     envelope = payload['input'].get('envelope', {})
@@ -274,6 +278,13 @@ def scene_task_context(process, subject_id, events, codes):
     return task_context(process, subject_id, speakers, code_of=reverse.get)
 
 
+def entry_tasks(tasks):
+    """Old work is selectable by its original Q ref; the handoff retains its details."""
+    return [{k: row[k] for k in ('ref','owner','purpose','state','result_available','closed','updated_at') if k in row}
+            if isinstance(row.get('updated_at'), (int, float)) and row['updated_at'] < -86400 else row
+            for row in tasks]
+
+
 def entry_text(snapshot):
     from jshi.core.scene_context import KNOWN_PERSON_TASK, has_name_material, scene_cautions
     updates = [r for r in snapshot['events'] if r.get('kind') == 'understanding_update']
@@ -297,7 +308,7 @@ def entry_text(snapshot):
                    ('人物证据', snapshot['evidence']),
                    ('媒体关联', snapshot['media']),
                    ('任务材料范围', TASK_MATERIAL_SCOPE if snapshot['task_context'] else None),
-                   ('相关任务', snapshot['task_context']),
+                   ('相关任务', entry_tasks(snapshot['task_context'])),
                    ('材料范围', snapshot['scope'])])
 
 
@@ -328,7 +339,7 @@ def split_entry_text(snapshot):
     return entry_text(snapshot) + '\n\n' + blocks([('回应许可与材料可用性', permissions)])
 
 
-def split_handoff_text(snapshot, entry):
+def split_handoff_text(snapshot, entry, *, floor_available=False):
     """Use the frozen first-step evidence and its accepted scope, without re-attributing anyone."""
     from jshi.core.environment_scene import ADDITIONS, HISTORY
 
@@ -368,7 +379,7 @@ def split_handoff_text(snapshot, entry):
     may_acknowledge = (entry.get('interaction') == 'direct' and entry.get('control') != 'stop'
                        and entry.get('utterance_complete') == 'complete' and not pending
                        and not any(row.get('overlap') for row in snapshot['lines'])
-                       and state.get('state') not in {'thinking', 'playing', 'queued', 'paused'})
+                       and (floor_available or state.get('state') not in {'thinking', 'playing', 'queued', 'paused'}))
     waiting = snapshot['waiting'] if may_acknowledge else {}
     return blocks([('本次处理原话', lines), ('第一步已采纳的结论', conclusion),
                    ('认识场的待解疑问', snapshot.get('open_questions')),

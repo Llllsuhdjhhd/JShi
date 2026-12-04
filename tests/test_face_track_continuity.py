@@ -19,7 +19,7 @@ def observed_faces(tmp_path, monkeypatch):
     measured = []
     faces = LocalFaces(tmp_path, replace(VisionConfig(), face_enabled=True), extractor=lambda _: observations)
 
-    def measure(_decoded, face, _subject, _when, _frame, capture, *, defer_sample):
+    def measure(_decoded, face, _subject, _when, _frame, capture, *, defer_sample, allow_new=True):
         measured.append((face['box'], capture))
         number = observations.index(face) + 1
         return {'face':f'F{number}', 'object_id':f'person-{number}', 'certainty':'tentative'}
@@ -214,3 +214,32 @@ def test_simultaneous_binding_of_two_visible_faces_keeps_one_owner(tmp_path):
         jobs = [pool.submit(bind, ref, peer) for ref, peer in [('F1','F2'), ('F2','F1')]]
         assert sorted(job.result() for job in jobs) == [False, True]
     assert sorted(refs.bound_objects('stone', ('F1','F2')).values()) == ['', 'lux']
+
+
+def test_continuous_person_checks_competing_crops_before_switching(tmp_path):
+    from jshi.vision.faces import FaceReferences
+    from jshi.vision.evidence import face_basis
+    from tests.test_visual_pipeline import picture
+    config = replace(VisionConfig(), face_enabled=True, portrait_enabled=True)
+    refs = FaceReferences(tmp_path, config)
+    for owner, feature in [('one',[1,0]), ('two',[0,1])]:
+        known = refs.match_or_enroll('stone',feature,picture('red' if owner=='one' else 'blue'))
+        refs.bind('stone',known['face'],owner,basis='manual')
+    found = []
+    faces = LocalFaces(tmp_path,config,extractor=lambda _:found)
+    def observe(t, feature, crop, box):
+        found[:] = [{'box':box,'feature':feature,'image':picture((crop[0],100,160))}] if feature else []
+        return faces.analyze(b'',subject='stone',observed_at=t,frame=str(t),track_view=('front','visit'),
+                             raw_person_count=1,detections=[person(1,0,1)])['faces']
+    left, right = [.3,.2,.6,.6], [.43,.2,.73,.6]
+    assert observe(100,[1,0],b'a',left)[0]['object_id'] == 'one'
+    dubious, = observe(102,[0,1],b'b',right)
+    assert dubious['track_disagreement'] and dubious['object_id'] == 'one' and '分歧' in face_basis(dubious)
+    assert observe(104,[1,0],b'c',left)[0]['object_id'] == 'one'
+    assert not observe(106,None,None,None)
+    ambiguous, = observe(108,[.72,.7],b'd',left)
+    assert ambiguous['track_disagreement'] and ambiguous['face'] == 'F1'
+    assert observe(110,[0,1],b'e',right)[0]['track_disagreement']
+    assert observe(112,[0,1],b'e',right)[0]['track_disagreement']  # repeated copy of one crop
+    switched, = observe(114,[0,1],b'f',right)
+    assert switched['object_id'] == 'two' and 'track_disagreement' not in switched

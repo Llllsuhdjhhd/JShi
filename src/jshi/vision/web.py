@@ -326,7 +326,10 @@ def install_vision(app, process, subject_id, deliver, *, captures, record_presen
                 # A real transition belongs to its original samples even while the
                 # conversational delivery queue is busy and coalescing refreshes.
                 recorded = record_presence(snapshot)
-                if not recorded or not field.get('initiative'):
+                if not recorded:
+                    return
+                if not field.get('initiative'):
+                    loop.call_soon_threadsafe(enqueue, snapshot, True)
                     return
             loop.call_soon_threadsafe(enqueue, snapshot)
         vision.on_update = update

@@ -262,3 +262,31 @@ def test_refresh_worker_is_daemon_and_exit_wait_is_bounded(tmp_path) -> None:
     release.set()
     worker.join(2)
     assert refresh.items == ["OBJ-A"]
+
+
+def test_archive_bridge_uses_each_portrait_revision_even_when_version_is_unchanged(tmp_path):
+    import pytest
+    from datetime import datetime
+    database = pytest.importorskip('rems.storage.database')
+    from jshi.longtermexperience.rems import RemsLongTermExperience
+
+    db = database.Database(f'sqlite:///{tmp_path}/events.sqlite3')
+    try:
+        db.create_tables()
+        with db.session() as session:
+            for key, subject, action in [('foreign','another','initial'),('r1','stone','initial'),('r2','stone','confirm')]:
+                session.add(database.PersonExperienceRevisionRecord(
+                    revision_id=key, subject_id=subject, object_id='lin', version=1, kind=action,
+                    snapshot={'brief':'工作时先发消息。'}, evidence_event_ids=['event-'+key], created_at=datetime.now()))
+            session.add(database.PersonExperienceEvidenceRecord(summary_id='xp:lin:event-r2', subject_id='stone',
+                object_id='lin', text='她希望先收到消息。', source_event_id='event-r2', incorporated=True,
+                created_at=datetime.now()))
+            session.commit()
+        adapter = RemsLongTermExperience(None,None,db=db)
+        first = adapter.next_portrait_review('stone',0)
+        second = adapter.next_portrait_review('stone',first['seq'])
+        assert first['key']=='r1' and second['key']=='r2' and second['sources']==['event-r2']
+        assert second['paintings'] == [('event-r2','她希望先收到消息。')]
+        assert adapter.next_portrait_review('stone',second['seq']) is None
+    finally:
+        db.engine.dispose()

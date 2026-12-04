@@ -124,6 +124,11 @@ class ReflectionMemoryStore:
         situation = situation or self.situation
         if situation is None:
             return False
+        for ref in item['source_refs']:
+            if isinstance(ref,dict) and ref.get('named_visit'):
+                if not any(v == ref['named_visit'] and rev == ref['revision']
+                           for v, _, rev in situation.named_visits(subject, ref['place_id'])):
+                    return True
         dependencies = experience_updates.evidence_dependencies(item)
         refs = [ref for ref in dependencies if isinstance(ref,dict) and isinstance(ref.get('revision'),int)]
         for ref in dependencies:
@@ -133,13 +138,36 @@ class ReflectionMemoryStore:
         return any(disputed.get(ref['revision']) and
                    (not ref.get('fields') or disputed[ref['revision']].intersection(ref['fields'])) for ref in refs)
 
+    def inherited_place_experiences(self, subject, key, *, situation=None, people=None, limit=100):
+        situation = situation or self.situation
+        if situation is None:
+            return []
+        rows = []
+        with self.connect() as db:
+            for visit, evidence, revision in situation.named_visits(subject,key):
+                for item in self.situation_experiences(subject,'place',visit,limit=limit,
+                        people=people,places=(visit,),_named_evidence=evidence):
+                    if not item.get('entry_id'):
+                        from uuid import NAMESPACE_URL, uuid5
+                        item['entry_id'] = uuid5(NAMESPACE_URL,dump([subject,visit,item['content'],item['revision']])).hex
+                    if db.execute("""SELECT 1 FROM experience_versions
+                            WHERE subject=? AND scope='place' AND scope_key=? AND entry_id=? LIMIT 1""",
+                            (subject,key,item['entry_id'])).fetchone():
+                        continue
+                    rows.append(dict(item,scope_key=key,place_ids=[key],visit_id=visit,name_revision=revision))
+                    if len(rows) >= limit:
+                        return rows
+        return rows
+
     def situation_experiences(self, subject, scope, key, *, limit=3, people=None, places=None,
                               include_current_observation=True, _named_evidence=None):
         with self.connect() as db:
             result = []
             if limit <= 0:
                 return result
-            for row in db.execute("""SELECT e.*,v.entry_id,v.version,v.valid_from FROM situation_experiences e
+            for row in db.execute("""SELECT e.*,v.entry_id,v.version,v.valid_from,
+                    json_extract(v.record,'$.brief') as brief,json_extract(v.record,'$.essence') as essence
+                    FROM situation_experiences e
                     LEFT JOIN experience_versions v ON (v.subject,v.scope,v.scope_key,v.content)=
                     (e.subject,e.scope,e.scope_key,e.content) AND v.disposition='active'
                     WHERE e.subject=? AND e.scope=? AND e.scope_key=? ORDER BY e.revision DESC,e.rowid DESC""",
@@ -183,14 +211,10 @@ class ReflectionMemoryStore:
                         result.sort(key=lambda item:item['revision'],reverse=True)
                 if len(result) >= limit:
                     return result[:limit]
-                for visit, evidence, revision in self.situation.named_visits(subject,key):
-                    for item in self.situation_experiences(subject,'place',visit,limit=limit,
-                            people=people,places=(visit,),_named_evidence=evidence):
-                        if any(row['content']==item['content'] for row in result):
-                            continue
-                        result.append(dict(item, scope_key=key, place_ids=[key], visit_id=visit,
-                                           name_revision=revision))
-                        if len(result)==limit:
+                for item in self.inherited_place_experiences(subject,key,people=people,limit=limit):
+                    if all(row['content'] != item['content'] for row in result):
+                        result.append(item)
+                        if len(result) == limit:
                             return result
                 if observed and origin.get('source') != 'place_statement' and all(
                         row['content'] != observed['content'] for row in result):
@@ -713,6 +737,15 @@ class ReflectionMemoryStore:
                               'ORDER BY created DESC,id LIMIT ?', (subject, outlet, object_id, object_id, limit))
             return [dict(json.loads(row['payload']), created=row['created']) for row in rows]
 
+    def person_review_state(self, subject, person):
+        """Only the reconciled version is current after these source decisions have been consumed."""
+        with self.connect() as db:
+            receipts = {(row[0],row[1]) for row in db.execute(
+                'SELECT origin,source_key FROM person_review_receipts WHERE subject=? AND person=?', (subject,person))}
+            maintained = db.execute('''SELECT 1 FROM experience_versions
+                WHERE subject=? AND scope='person' AND scope_key=? LIMIT 1''', (subject,person)).fetchone()
+            return bool(maintained) or any(origin == 'portrait' for origin, _ in receipts), receipts
+
     def recall_insights(self, subject, query, object_id, limit, allowed_objects=()):
         from jshi.memory.port import RecalledFragment
         with self.connect() as db:
@@ -743,6 +776,13 @@ class ReflectionMemoryStore:
                 object_id=item['object_id'] or None, source_ids=tuple(item['source_ids']), score=score,
                 occurred_at=datetime.fromtimestamp(row['created']).astimezone()))
         return sorted(result, key=lambda r: r.score, reverse=True)[:limit]
+
+    def legacy_work_turn(self, subject, *, record=None):
+        with self.connect() as db:
+            if record:
+                db.execute('insert or replace into reflection_rotation values(?,?)', (subject, record))
+            row = db.execute('select last_kind from reflection_rotation where subject=?', (subject,)).fetchone()
+            return row[0] if row else None
 
     def last_run(self, subject):
         with self.connect() as db:

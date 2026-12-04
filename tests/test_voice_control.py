@@ -281,13 +281,18 @@ def test_jev_weather_question_reaches_following_main_context_after_playback(proc
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('control',['stop','redirect','keep'])
-def test_control_while_thinking_does_not_wait_for_old_model_or_revive_it(process,control):
-    entered,release,exited=Event(),Event(),Event()
+@pytest.mark.parametrize(('control', 'old_use', 'route', 'expected'), [
+    ('stop', 'end', 'background', []),
+    ('redirect', 'end', 'main', ['这是新问题的回答。']),
+    ('keep', 'keep', 'background', ['这是旧问题的回答。']),
+])
+def test_control_while_thinking_does_not_wait_for_old_model_or_revive_it(process, control, old_use, route, expected):
+    entered, release, exited = Event(), Event(), Event()
+
     class BlockingMain(Model):
-        def generate(self,request):
+        def generate(self, request):
             self.requests.append(request)
-            if len(self.requests)==1:
+            if len(self.requests) == 1:
                 entered.set()
                 from jshi.subject.cancellation import check
                 try:
@@ -295,42 +300,56 @@ def test_control_while_thinking_does_not_wait_for_old_model_or_revive_it(process
                         check()
                 finally:
                     exited.set()
-                text='这是一份不该复活的旧回答。'
+                text = '这是旧问题的回答。'
             else:
-                assert exited.is_set(), 'new cognition started before old execution exited'
-                text='这是新问题的回答。'
-            return ModelResponse(text=text,model='main',response_plan=ResponsePlan('respond',items=(ResponseItem('verbal',text,('lux-id',)),)))
-    process.cognition=BlockingMain()
-    model=ScriptedControl('redirect',control)
+                assert exited.is_set(), '新问题须等同一主体的旧推理收尾'
+                text = '这是新问题的回答。'
+            return ModelResponse(text=text, model='main',
+                response_plan=ResponsePlan('respond', items=(ResponseItem('verbal', text, ('lux-id',)),)))
+
+    process.cognition = BlockingMain()
+    model = ScriptedControl('redirect', {'control':control, 'route':route, 'work_updates':{'W1':old_use},
+        'work_target':'', 'utterance_complete':'complete', 'decision_reason':'本轮判断旧问题及新要求',
+        'decision_refs':['I1']})
+
     async def run():
-        sent=[]
-        async def send(message):sent.append(message)
-        c=VoiceConversation(process,'stone',FakeCloud(),send,jev=VoiceJEV(model, mode='legacy'),scene_idle_s=60)
-        c.person_reviewer=None
+        sent = []
+        async def send(message):
+            sent.append(message)
+        c = VoiceConversation(process, 'stone', FakeCloud(), send,
+                              jev=VoiceJEV(model, mode='legacy', fallback_models=[]), scene_idle_s=60)
+        c.person_reviewer = None
         try:
-            await c.typed('先回答第一个问题','lux-id')
-            assert await asyncio.to_thread(entered.wait,2)
-            stops_before=sum(m['type']=='stop' for m in sent)
-            await asyncio.wait_for(c.typed('我还有新的控制要求','lux-id'),2)
-            if control!='keep':
-                await asyncio.wait_for(c.turn_queue.join(),2)
-                assert not release.is_set()
-                assert exited.is_set()
-                assert any(m['type']=='stop' for m in sent)
-                assert not any('旧回答' in m.get('text','') for m in sent if m['type']=='reply')
-                if control=='redirect':assert any('新问题' in m.get('text','') for m in sent if m['type']=='reply')
-                assert '旧回答' not in c.dialogue.note('stone')
-            else:
-                assert sum(m['type']=='stop' for m in sent)==stops_before
+            await c.typed('先回答第一个问题', 'lux-id')
+            assert await asyncio.to_thread(entered.wait, 2)
+            generation = c.epoch
+            old = c.slow_work.current['W1']
+            stops_before = sum(m['type'] == 'stop' for m in sent)
+            await asyncio.wait_for(c.typed('我还有新的控制要求', 'lux-id'), 2)
+            await asyncio.wait_for(c.input_idle.wait(), 2)
+            assert '先回答第一个问题' in json.loads(model.requests[-1].input_text)['在途慢思考']['W1']['问题和条件']
+            assert old.disposition == old_use
+            assert not release.is_set() and not exited.is_set()
+            assert c.epoch == generation and sum(m['type'] == 'stop' for m in sent) == stops_before
+            assert not any(m['type'] == 'reply' for m in sent)
+
             release.set()
-            await asyncio.wait_for(c.turn_queue.join(),3)
-            await asyncio.sleep(.05)
-            if control!='keep':
-                assert not any('旧回答' in m.get('text','') for m in sent if m['type']=='reply')
-                assert '旧回答' not in process.pending_scene.render('stone')
+            await asyncio.wait_for(c.turn_queue.join(), 3)
+            assert exited.is_set()
+            replies = [m for m in sent if m['type'] == 'reply']
+            assert [m['text'] for m in replies] == expected
+            assert len(process.cognition.requests) == (2 if route == 'main' else 1)
+            for reply in replies:
+                for phase in ('started', 'completed'):
+                    await c.acknowledge({'reply_id':reply['reply_id'], 'segment':0, 'phase':phase})
+                assert reply['text'] in c.dialogue.note('stone')
+            if old_use == 'end':
+                assert '旧问题的回答' not in c.dialogue.note('stone')
+                assert '旧问题的回答' not in process.pending_scene.render('stone')
         finally:
             release.set()
             await c.close()
+
     asyncio.run(run())
 
 

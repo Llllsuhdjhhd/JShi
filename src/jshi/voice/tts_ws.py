@@ -71,9 +71,9 @@ class BidirectionalTTS:
             raise RuntimeError('TTS session failed: ' + result[3].decode('utf-8', 'replace'))
         return result
 
-    async def connect(self):
+    async def connect(self, *, reserve_seconds=0):
         # Cloud idle timeouts can precede aiohttp's local closed flag.
-        if self.ws is not None and monotonic() - self.last_used > 8:
+        if self.ws is not None and monotonic() - self.last_used + reserve_seconds > 8:
             await self.close()
         if self.ws is not None and not self.ws.closed:
             return
@@ -92,7 +92,8 @@ class BidirectionalTTS:
             return
         async with self.lock:
             try:
-                await asyncio.wait_for(self.connect(), 1.0)
+                # Refresh a nearly idle transport while speech judgment is still running.
+                await asyncio.wait_for(self.connect(reserve_seconds=3), 1.0)
             except BaseException:
                 await self.close()
                 raise

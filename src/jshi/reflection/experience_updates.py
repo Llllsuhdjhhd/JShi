@@ -19,6 +19,13 @@ CREATE TABLE IF NOT EXISTS experience_material (
     subject TEXT, scope TEXT, scope_key TEXT, field TEXT, source TEXT, first_revision INTEGER,
     PRIMARY KEY(subject,scope,scope_key,field,source));
 CREATE TABLE IF NOT EXISTS experience_scan(subject TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS person_review_receipts (
+    subject TEXT, origin TEXT, source_key TEXT, seq INTEGER, person TEXT, decisions TEXT NOT NULL,
+    PRIMARY KEY(subject,origin,source_key));
+CREATE INDEX IF NOT EXISTS person_review_owner ON person_review_receipts(subject,person);
+CREATE INDEX IF NOT EXISTS person_review_seq ON person_review_receipts(subject,origin,seq);
+CREATE TABLE IF NOT EXISTS experience_review_turn(subject TEXT PRIMARY KEY, lane TEXT);
+CREATE TABLE IF NOT EXISTS reflection_rotation(subject TEXT PRIMARY KEY, last_kind TEXT NOT NULL);
 """
 
 
@@ -37,7 +44,7 @@ def evidence_dependencies(item):
     refs = item['source_refs']
     archived = refs and all(isinstance(r,dict) and r.get('kind')=='archived_observation' for r in refs)
     if not archived or item['scope'] != 'place' or item['person_ids']:
-        return refs
+        return [*refs, *(dep for ref in refs if isinstance(ref,dict) for dep in ref.get('dependencies',()))]
     origins = {r.get('source') for r in refs}
     if 'vision_snapshot' not in origins or not origins <= {'vision_snapshot','historical_situation'}:
         return refs
@@ -78,13 +85,23 @@ def version(db, owner, ident, number, item, disposition, start, end=None):
                 json.dumps(item, ensure_ascii=False)))
 
 
-def commit(store, owner, base, revision, operations):
+def person_generation(db, owner):
+    if owner[1] != 'person':
+        return 0
+    return db.execute('SELECT count(*) FROM person_review_receipts WHERE subject=? AND person=?',
+                      (owner[0],owner[2])).fetchone()[0]
+
+
+def commit(store, owner, base, revision, operations, *, external=None, generation=None):
     with store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
         current = checkpoint(db, owner)
-        if current >= revision:
+        if external and db.execute('SELECT 1 FROM person_review_receipts WHERE subject=? AND origin=? AND source_key=?',
+                                   (owner[0], external['origin'], external['key'])).fetchone():
             return current
-        if current != base:
+        if not external and current >= revision:
+            return current
+        if current != base or generation is not None and person_generation(db,owner) != generation:
             raise SkillError('范围已被另一回顾更新，需要重新取材')
         archive = load_archive(db, owner)
         seen_this_batch = set()
@@ -95,19 +112,29 @@ def commit(store, owner, base, revision, operations):
             seen_this_batch.update(material)
             if op == 'skip':
                 continue
-            if not change.get('invalidation') and material and all(db.execute(
+            if not external and not change.get('distinct_from') and not change.get('invalidation') and material and all(db.execute(
                     'SELECT 1 FROM experience_material WHERE (subject,scope,scope_key,field,source)=(?,?,?,?,?)',
                     (*owner,field,root)).fetchone() for field,root in material):
                 change['outcome'] = 'already_processed'
                 continue
             old = archive.get(change['target'] or content)
+            inherited = change.get('inherited')
+            if inherited:
+                previous = load_archive(db,(owner[0],'place',inherited['visit_id'])).get(inherited['content'])
+                if old or not previous or previous['version'] != inherited['version'] or previous['revision'] != inherited['revision']:
+                    raise SkillError('命名前的地点经验已改变，需要重新取材')
+                scene = getattr(store, 'situation', None)
+                if scene and not any(visit == inherited['visit_id'] and rev == inherited['name_revision']
+                                     for visit, _, rev in scene.named_visits(owner[0],owner[2])):
+                    raise SkillError('地点命名已改变，需要重新取材')
+                old = dict(inherited)
             if old and old['revision'] > revision:
                 change['outcome'] = 'already_has_later_version'
                 continue
             if change['target'] and (not old or old['version'] != change['expected_version']
                                      or old['revision'] != change['expected_revision']):
                 raise SkillError('旧经验版本已改变')
-            if op == 'add' and not old:
+            if not external and not change.get('distinct_from') and op == 'add' and not old:
                 # A new activity ID or paraphrase of the same field is not new evidence.
                 fields = {f for r in refs for f in r['fields']}
                 if any(sources(refs) <= sources([r for r in prior['source_refs']
@@ -120,6 +147,9 @@ def commit(store, owner, base, revision, operations):
                 if not sources(refs) - sources(old['source_refs']):
                     continue
                 refs = old['source_refs'] + refs
+                if inherited:
+                    refs.append({'named_visit':inherited['visit_id'], 'revision':inherited['name_revision'],
+                                 'fields':['所处空间'], 'place_id':owner[2]})
             if content in archive and old is not archive[content]:
                 raise SkillError('目标正文与另一条经验冲突')
             ident = (old and old['entry_id']) or uuid4().hex
@@ -129,7 +159,10 @@ def commit(store, owner, base, revision, operations):
             if old:
                 disposition = 'superseded' if op == 'merge' else change['effect']
                 end = at if disposition == 'changed' else None
-                if old['entry_id']:
+                if inherited:
+                    version(db,owner,ident,number or 1,old,disposition,old['valid_from'],end)
+                    number = number or 1
+                elif old['entry_id']:
                     db.execute("""UPDATE experience_versions SET disposition=?,valid_until=?
                         WHERE (subject,scope,scope_key,entry_id,version)=(?,?,?,?,?)""",
                                (disposition,end,*owner,ident,number))
@@ -138,9 +171,10 @@ def commit(store, owner, base, revision, operations):
                     version(db,owner,ident,number,old,disposition,None,end)
                 db.execute('DELETE FROM situation_experiences WHERE (subject,scope,scope_key,content)=(?,?,?,?)',
                            (*owner,old['content']))
-                del archive[old['content']]
+                archive.pop(old['content'],None)
             item = dict(content=content, source_refs=refs, revision=revision,
-                        person_ids=change['person_ids'], place_ids=change['place_ids'])
+                        person_ids=change['person_ids'], place_ids=change['place_ids'],
+                        **{k:change[k] for k in ('brief','essence') if change.get(k)})
             if op == 'merge' and old:
                 for k in ('person_ids','place_ids'):
                     item[k] = sorted(set(item[k]) | set(old[k]))
@@ -154,6 +188,13 @@ def commit(store, owner, base, revision, operations):
             archive[content] = dict(item,entry_id=ident,version=number+1,valid_from=start)
         db.executemany('INSERT OR IGNORE INTO experience_material VALUES (?,?,?,?,?,?)',
                        ((*owner,field,root,revision) for field,root in seen_this_batch))
-        db.execute('INSERT INTO experience_batches VALUES (?,?,?,?,?,?)',
-                   (*owner, revision, base, json.dumps(operations, ensure_ascii=False)))
+        if external:
+            db.execute('INSERT INTO person_review_receipts VALUES (?,?,?,?,?,?)',
+                       (owner[0], external['origin'], external['key'], external['seq'], owner[2],
+                        json.dumps(operations, ensure_ascii=False)))
+        else:
+            db.execute('INSERT INTO experience_batches VALUES (?,?,?,?,?,?)',
+                       (*owner, revision, base, json.dumps(operations, ensure_ascii=False)))
+        db.execute('INSERT OR REPLACE INTO experience_review_turn VALUES (?,?)',
+                   (owner[0], 'external' if external else 'scene'))
     return revision

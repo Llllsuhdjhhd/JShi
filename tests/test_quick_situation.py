@@ -558,3 +558,47 @@ def test_wrong_recheck_cannot_claim_an_existing_dispute(tmp_path):
     latest=proc.situation.current('s','visit')
     assert latest['fields']['现场理解']['value']=='有人说是北门。'
     assert latest['review_refs']
+
+
+def test_curiosity_round_keeps_independent_questions_and_only_acknowledges_spoken_one(tmp_path):
+    from jshi.voice.situation import instructions, output_properties, pending_question_material
+    from jshi.models.schema_check import validate
+    proc = services(tmp_path/'s.db')
+    now = time()
+    r = read(proc,'stone','visit',{'I1':Evidence('hello',now,('lin',)), 'V1':Evidence('board',now,visual=True)})
+    words = '你刚才为什么笑？'
+    primary = dict(question('ask',text=words),wording=words,scope='person',sources=['I1'])
+    extra = dict(question('retain',text='厨房旁边的木板现在是做什么用的？'),scope='situation',sources=['V1'])
+    both = dict(primary,additional=[extra])
+    mat = r.material()
+    assert all(x in instructions(mat) for x in ('我想逐渐熟悉','家庭','逛街','月亮船','柳湾街'))
+    validate(both,output_properties(mat)['question_update'])
+    assert len(pending_question_material(mat,both))==2
+    update = delta('I1','她说上次我们聊过包饺子。')
+    update['changes'][0]['kind'] = '经过'
+    r.apply('quick_speech',update,activity='turn-1',question=both,spoken=words)
+    assert proc.situation_questions.acknowledge('stone','turn-1',words,medium='audio',receipt_id='played')
+    later = read(proc,'stone','visit',{'I1':Evidence('answer',now+5,('lin',))})
+    rows = later.material()['相关疑问']
+    assert {v['疑问']:v['状态'] for v in rows.values()} == {words:'已问，等待回答',extra['question']:'待弄清'}
+    assert '〔经过〕' in str(later.material()['已有认识'])
+    later.apply('quick_speech',None,activity='answers',question=dict(question('answered',next(k for k,v in rows.items() if v['疑问']==words)),additional=[
+        question('answered',next(k for k,v in rows.items() if v['疑问']==extra['question']))]))
+    assert not proc.situation.display('stone','visit',questions=proc.situation_questions)['questions']
+
+
+def test_crowded_field_keeps_a_bounded_read_and_all_open_questions_in_storage(tmp_path):
+    from jshi.situation import budget
+    proc = services(tmp_path/'s.db')
+    at = time()
+    first = read(proc,'stone','visit',{'I1':Evidence('origin',at)})
+    first.apply('quick_speech',delta('I1','我们走过拱桥。'))
+    for i in range(70):
+        r = read(proc,'stone','visit',{'I1':Evidence(f'input-{i}',at+i)})
+        r.apply('quick_speech',None,activity=f'turn-{i}',question=question('retain',text=f'第{i}段路上看到的木牌是做什么用的？'))
+    last = read(proc,'stone','visit',{'I1':Evidence('next',at+90)})
+    m = last.material()
+    assert 0 < len(m['相关疑问']) < 70
+    assert budget.cost({k:m[k] for k in ('已有认识','相关疑问','已有认识范围') if k in m}) <= m['当下场可读预算']
+    with proc.situation._transaction() as db:
+        assert db.execute("select count(*) from situation_questions where state='retain'").fetchone()[0]==70

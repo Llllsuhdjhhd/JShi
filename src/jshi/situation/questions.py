@@ -19,24 +19,39 @@ QUESTION_INSTRUCTION = ('【我想弄清的事】\n从自己和在场者的关�
     '新疑问用 scope 说明适用范围。要了解共同现场、活动或尚不认识的在场者，填 situation，换人说话也继续关心。'
     '只对已确认的特定人物适用时填 person，所引依据须指向那个人。谁提供线索、向谁请教和疑问涉及谁要分清。已有疑问沿用原范围。'
     'action 选 retain 留待了解、ask 随本轮实际说出、answered 对方已解答、observed 观察已解开、invalid 事情已失效、defer 暂缓、leave 不再打扰。'
-    'action=ask 时用 wording 照录这次真正要说的完整问句。没说过的不能当作问过，候选回答也可能没有解开疑问。')
+    'action=ask 时用 wording 照录这次真正要说的完整问句。没说过的不能当作问过，候选回答也可能没有解开疑问。'
+    '同轮出现或解开几个独立疑问时，主项保留本次要说的问句或最重要的一项，其余放 additional（最多三项，沿用同一结构，各写依据）；只有主项可以 ask。'
+    '平常的好奇默认 ordinary；具体缺口会影响眼下安全或马上要作的重要决定时可填 priority=urgent，并在 basis 写明缘由。时机变化可调回 ordinary。')
 ACTIONS = ('retain','ask','answered','observed','invalid','defer','leave')
 LABELS = dict(retain='待弄清',asked='已问，等待回答',answered='对方已解答',observed='观察已解开',
               invalid='已失效',defer='暂缓',leave='不再打扰')
 CLOSED = {'answered','observed','invalid','leave'}
 
 
-def question_schema(refs, *, materials=()):
+def question_schema(refs, *, materials=(), bundle=True):
     contract = {'type':'object','properties':{'ref':{'type':'string','enum':['new',*refs]},
         'question':{'type':'string','minLength':1,'maxLength':180},
         'basis':{'type':'string','minLength':1,'maxLength':220},
         'scope':{'type':'string','enum':['situation','person']},
+        'priority':{'type':'string','enum':['ordinary','urgent']},
         'action':{'type':'string','enum':list(ACTIONS)}, 'wording':{'type':'string','minLength':1,'maxLength':300}},
         'required':['ref','question','basis','action'],'additionalProperties':False}
     if materials:
         contract['properties']['sources'] = {'type':'array','minItems':1,'maxItems':len(materials),'uniqueItems':True,
                                              'items':{'type':'string','enum':list(materials)}}
+    if bundle:
+        extra = question_schema(refs, materials=materials, bundle=False)
+        extra['properties']['action']['enum'].remove('ask')
+        contract['properties']['additional'] = {'type':'array', 'maxItems':3, 'items':extra}
     return contract
+
+
+def question_items(update):
+    if isinstance(update, dict):
+        primary = dict(update)
+        extra = primary.pop('additional', ())
+        yield primary
+        yield from extra
 
 
 def _words(text):
@@ -106,6 +121,8 @@ class QuestionLedger:
                     subject text not null, evidence text not null, question_id text not null, action text not null,
                     at real not null, basis text not null, spoken text not null, medium text not null default '',
                     primary key(subject,evidence));
+                create table if not exists situation_question_priority(
+                    question_id text primary key, priority text not null);
                 create table if not exists situation_question_sources(
                     subject text not null, event text not null, source text not null,
                     primary key(subject,event,source));
@@ -144,7 +161,11 @@ class QuestionLedger:
                 """, (subject_id,visual_session,process_id)):
                 current_ids.add(question)
                 current_evidence.add(evidence)
-        rows = db.execute("""select * from situation_questions where subject=? and process=?
+        rows = db.execute("""select q.*,(select priority from situation_question_priority p where p.question_id=q.id) as priority,
+                             exists(select 1 from situation_question_events e
+                             where e.subject=q.subject and e.question_id=q.id and e.action='retain'
+                             and e.evidence like 'name-conflict:%') as identity_conflict
+                             from situation_questions q where subject=? and process=?
                              order by at desc,id""", (subject_id, process_id))
         ranked = []
         for row in rows:
@@ -164,8 +185,12 @@ class QuestionLedger:
             # A pending question about someone actually in this interaction can
             # carry across days. Keep the delivery status to avoid asking twice.
             score = freshness * (1 + pending + (row['state'] == 'asked'))
+            if row['priority'] == 'urgent' and pending and row['state'] != 'defer':
+                score += 4 * freshness
             if matched and pending:
                 score += 2 + (row['state'] == 'asked')
+            if row['identity_conflict'] and pending and row['state'] != 'defer':
+                score += 6 * budget.recency(now, row['at'], 86400)
             if score >= 0.25:
                 ranked.append((score, row))
                 if ask_guard is not None and (not pending or row['state'] == 'asked'):
@@ -174,7 +199,8 @@ class QuestionLedger:
         # Freeze every applicable open task before allocating any space to
         # explanations or reminders of past resolutions. Q numbers follow this
         # same order in the material, refs and optimistic version checks.
-        chosen = [(row, {'疑问':row['original'], '状态':LABELS[row['state']]})
+        chosen = [(row, {'疑问':row['original'], '状态':LABELS[row['state']],
+                         **({'紧迫程度':'眼下优先'} if row['priority']=='urgent' else {})})
                   for _, row in ranked if row['state'] not in CLOSED]
         chars -= budget.cost({f'Q{i}':item for i,(_,item) in enumerate(chosen, 1)})
         included = {_words(item['疑问']) for _, item in chosen}
@@ -233,7 +259,7 @@ class QuestionLedger:
         if not process_id or not evidence_id or not isinstance(update,dict) or not isfinite(occurred_at) or occurred_at <= 0:
             return ''
         try:
-            validate(update, question_schema(frozen['refs']))
+            validate(update, question_schema(frozen['refs'], bundle=False))
         except (TypeError, ValueError):
             return ''
         ref, action = update['ref'], update['action']
@@ -279,6 +305,8 @@ class QuestionLedger:
                 state = row['state'] if action in {'ask','retain'} else action
                 db.execute('update situation_questions set state=?,basis=?,at=?,version=version+1,last_evidence=? where id=?',
                            (state,basis,occurred_at,evidence_id,key))
+            if 'priority' in update:
+                db.execute('insert or replace into situation_question_priority values (?,?)', (key,update['priority']))
             db.execute('insert into situation_question_events values(?,?,?,?,?,?,?,?)',
                        (subject_id,evidence_id,key,action,occurred_at,basis,spoken.strip() if action=='ask' else '', ''))
             if session_id:

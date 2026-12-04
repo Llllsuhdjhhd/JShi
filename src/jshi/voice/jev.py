@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import json
 import math
 import os
@@ -20,6 +20,8 @@ from jshi.models.routing import (
     is_lite_model,
 )
 from jshi.skill.base import parse_json_object
+from .jev_work import (REMAINING_TASK, WAITER_TASK, handoff_instruction, handoff_material,
+                       read_work, receipt_material, refs_schema)
 from .jev_prompts import SINGLE_INSTRUCTION
 from .jev_material import SHORT_REPLY_LEVELS
 
@@ -144,6 +146,11 @@ class BatchDecision:
     question_update: dict | None = None
     situation_update: dict | None = None
     silent_operation: bool = False
+    work_updates: dict[str, str] = field(default_factory=dict)
+    work_target: str = ''
+    work_playback: str = ''
+    work_links: dict[str, str] = field(default_factory=dict)
+    work_coverage: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def handoff_without_preparation(self):
         """Use the accepted speakers, control and scope without guessing further material."""
@@ -341,7 +348,7 @@ class VoiceJEV:
         self._unavailable_until = 0.0
         self._unavailable_error = ''
 
-    def visual_response(self, subject_id, material, *, input_parts=(), on_request=None):
+    def visual_response(self, subject_id, material, *, input_parts=(), on_request=None, on_work=None, on_assignment=None):
         """Review the scene in the configured JEV; None delegates to main cognition."""
         from copy import copy, deepcopy
         from .jev_input import omit_field_attachments
@@ -360,7 +367,9 @@ class VoiceJEV:
         supported = available_screen_actions(getattr(self, 'capability_process', None), bool(offered))
         material = {**material, '可用屏幕动作': [command for command in supported if command in offered]}
         perception = ('现场观察文字', material.get('本帧识脸', ''))
-        packet = {k:v for k,v in material.items() if k != '本帧识脸'}
+        handoff = handoff_material(material)
+        packet = {k:v for k,v in material.items() if k not in {'本帧识脸', 'slow_work', 'field_handoff', 'playback_state'}}
+        packet.update(handoff)
         pending = packet.get('上次仍待弄清')
         questions = (packet.get('已有认识与本轮依据') or {}).get('相关疑问', {})
         if pending and any(row['疑问'].strip() == pending.strip() for row in questions.values()):
@@ -371,7 +380,11 @@ class VoiceJEV:
                       'recipient': {'type':'string', 'enum':['现场', *material.get('受话对象依据', {})]},
                       'neutral_expression': {'type':'string'}}
         schema = {'type':'object','properties':properties,'required':['route','expression'],'additionalProperties':False}
-        instruction = SCENE_REVIEW
+        instruction = SCENE_REVIEW + handoff_instruction(handoff, schema, input_refs=('V1',))
+        if '在途慢思考' in handoff:
+            # JSON-mode providers receive these constraints through the message.
+            work_fields = {key: value for key, value in properties.items() if key.startswith('work_')}
+            instruction += '\n本帧引用V1。始终返回route和expression。交接字段的格式：' + json.dumps(work_fields, ensure_ascii=False, separators=(',', ':'))
         if waiting:
             properties['new_cue'] = {'type': 'string'}
             instruction += '\n' + WAITING_FOR_ANSWER
@@ -418,11 +431,22 @@ class VoiceJEV:
                 spoken, grounded = _addressed_scene_speech(data, material)
                 if not grounded:
                     encounter = '这次取景还不足以把原表达中的受话对象与现场人物对应起来。'
-            retain = getattr(self, '_review_situation', None)
-            if retain and grounded and (route in {'main', 'quiet'} and expression == ''
-                           or route == 'speak' and isinstance(expression, str) and 0 < len(expression.strip()) <= 160
-                           or route == 'act' and expression in material['可用屏幕动作']):
-                retain((data.get('situation_update'),data.get('question_update')))
+            if grounded and (route in {'main', 'quiet'} and expression == ''
+                    or route == 'speak' and 0 < len(expression.strip()) <= 160
+                    or route == 'act' and expression in material['可用屏幕动作']):
+                if route != 'speak' and data.get('work_coverage'):
+                    import logging
+                    logging.getLogger(__name__).info('Visual JEV dropped coverage without a spoken expression')
+                    data = {**data, 'work_coverage': {}}
+                updates, target, playback, links, coverage = read_work(
+                    data, handoff, can_target=route in ('main', 'speak'), input_refs=('V1',), speaking=route == 'speak')
+                if on_assignment:
+                    on_assignment(links, coverage)
+                if on_work:
+                    on_work(updates, target, playback)
+                retain = getattr(self, '_review_situation', None)
+                if retain:
+                    retain((data.get('situation_update'), data.get('question_update')))
             if route == 'quiet' and expression == '':
                 return ResponsePlan('wait', reason=encounter, unsaid=pending)
             if route == 'speak' and isinstance(expression, str) and 0 < len(expression.strip()) <= 160:
@@ -447,6 +471,89 @@ class VoiceJEV:
             logging.getLogger(__name__).warning('Visual JEV review failed: %s at %s:%s',
                                                 type(exc).__name__, source.name, source.lineno)
         return fallback
+
+    def review_remaining(self, subject_id, *, goal, remaining, delivered, candidate, recipient, on_request=None):
+        """Review one partial replacement's actual receipts before delivering a revised answer."""
+        if self.model is None or not goal or not remaining:
+            return None
+        receipts = receipt_material(delivered)
+        if receipts is None:
+            return None
+        segments = (candidate,) if isinstance(candidate, str) else tuple(candidate or ())
+        if any(not isinstance(text, str) or not text.strip() for text in segments):
+            return None
+        material = {'原目标': goal, '仍需处理': remaining, '当前受话人': recipient,
+                    '已确认交付': receipts, '候选慢答': {str(i): t for i, t in enumerate(segments, 1)}}
+        schema = {'type': 'object', 'properties': {
+            'action': {'type': 'string', 'enum': ['keep', 'covered', 'hold']},
+            'keep_segments': refs_schema(range(1, len(segments) + 1), 'integer'),
+            'receipt_refs': refs_schema(receipts),
+            'after_delivery_remaining': {'type': 'string', 'maxLength': 160},
+            'reason': {'type': 'string', 'minLength': 1, 'maxLength': 180}},
+            'required': ['action', 'keep_segments', 'receipt_refs', 'reason'], 'additionalProperties': False}
+        data = self._review_work(subject_id, REMAINING_TASK, material, schema, on_request)
+        if data is None:
+            return None
+        action, retained, refs = data['action'], data['keep_segments'], data['receipt_refs']
+        if data.get('after_delivery_remaining'):
+            if action != 'keep' and data['after_delivery_remaining'].strip():
+                return None
+            data['after_delivery_remaining'] = data['after_delivery_remaining'].strip()
+        if (action == 'keep') != bool(retained) or retained != sorted(retained):
+            return None
+        if action == 'covered' and (not refs or any(not receipts[ref]['交付对象'] for ref in refs)):
+            return None
+        return data
+
+    def review_waiters(self, subject_id, *, goal, delivered, waiters, on_request=None):
+        """Decide once which linked inputs this delivered result actually answered."""
+        receipts = receipt_material(delivered)
+        if self.model is None or not goal or not receipts or not waiters:
+            return None
+        questions = {}
+        for i, row in enumerate(waiters, 1):
+            if (not isinstance(row, dict) or not isinstance(row.get('recipient'), str)
+                    or not isinstance(row.get('text'), str) or not row['text'].strip()):
+                return None
+            questions[f'K{i}'] = {'等答人': row['recipient'], '原话': row['text']}
+        material = {'旧事项原目标': goal, '已确认交付': receipts, '要逐句核对的原话': questions}
+        item = {'type': 'object', 'properties': {
+            'action': {'type': 'string', 'enum': ['covered', 'recheck']}, 'receipt_refs': refs_schema(receipts),
+            'reason': {'type': 'string', 'minLength': 1, 'maxLength': 180}},
+            'required': ['action', 'receipt_refs', 'reason'], 'additionalProperties': False}
+        schema = {'type': 'object', 'properties': {ref: item for ref in questions},
+                  'required': list(questions), 'additionalProperties': False}
+        data = self._review_work(subject_id, WAITER_TASK, material, schema, on_request)
+        if data is None:
+            return None
+        for ref, answer in data.items():
+            if answer['action'] == 'covered':
+                cited, person = answer['receipt_refs'], questions[ref]['等答人']
+                if not cited or not person or any(person not in receipts[d]['交付对象'] for d in cited):
+                    return None
+        return data
+
+    def _review_work(self, subject_id, instruction, material, schema, on_request):
+        from copy import copy
+        from .jev_serial import validate
+
+        system = instruction + '\nJSON Schema：' + json.dumps(schema, ensure_ascii=False, separators=(',', ':'))
+        user = json.dumps(material, ensure_ascii=False, separators=(',', ':'))
+        request = ModelRequest(purpose='voice_jev_work_review', input_text=user, persona_user_text=user,
+                               subject_state=SubjectState(subject_id, '匠石', '核对续办交付'),
+                               json_output=True, output_schema=schema, system_extra=system)
+        gate = copy(self)
+        gate._entry_deadline = monotonic() + self.budget_s
+        try:
+            if on_request:
+                on_request(request)
+            data = parse_json_object(gate._generate_gate(request).text)
+            validate(data, schema)
+            return data
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning('Remaining work review held: %s', type(exc).__name__)
+            return None
 
     def _generate_gate(self, request):
         from jshi.capabilities import confirm
@@ -697,9 +804,13 @@ class VoiceJEV:
         from .situation import pending_question_material
         if questions := pending_question_material(delivery.get('_situation_material')):
             payload['认识场的待解疑问'] = questions
+        handoff = handoff_material(delivery)
+        payload.update(handoff)
+        input_refs = tuple(r['evidence_ref'] for r in thin_batch)
+        instruction = ENTRY_INSTRUCTION + handoff_instruction(handoff, schema, input_refs=input_refs, speech=True)
         request = ModelRequest(purpose="voice_jev", input_text=json.dumps(names.value(payload), ensure_ascii=False, separators=(",", ":")),
             subject_state=SubjectState(subject_id, "匠石", "快速入口判断"),
-            system_extra=ENTRY_INSTRUCTION + "\nJSON Schema：" + json.dumps(names.schema(schema), ensure_ascii=False, separators=(",", ":")),
+            system_extra=instruction + "\nJSON Schema：" + json.dumps(names.schema(schema), ensure_ascii=False, separators=(",", ":")),
             input_parts=tuple(p for p in (packed or {}).get('parts', ()) if p.get('kind') != 'image'))
         request = bind_gate(request, self, batch, delivery)
         raw_text = ""
@@ -790,6 +901,20 @@ class VoiceJEV:
                         and budget.get('expected_seconds', 0) >= 2
                         and isinstance(brief, str) and 0 < len(brief.strip()) <= min(16, budget.get('max_chars', 0))):
                     result = replace(result, waiting_reply=brief.strip())
+                if modern and result.judged and not result.routing_error and result.decision_reason:
+                    if data.get('work_coverage') and not (result.direct_reply or result.waiting_reply):
+                        data = {**data, 'work_coverage': {}}
+                        result = replace(result, stage_records=({'stage': 'legacy_work', 'mode': 'legacy',
+                            'status': 'completed', 'discarded_coverage': '本轮没有拟交付的快答，保留原事项和等待关系'},))
+                    try:
+                        updates, target, playback, links, coverage = read_work(
+                            data, handoff, can_target=result.route in ('main', 'self_reply'), input_refs=input_refs,
+                            speaking=bool(result.direct_reply or result.waiting_reply))
+                    except ValueError as exc:
+                        result = replace(result, stage_records=({'stage':'legacy_work', 'mode':'legacy', 'status':'held', 'work_error':str(exc)},))
+                    else:
+                        result = replace(result, work_updates=updates, work_target=target, work_playback=playback,
+                                         work_links=links, work_coverage=coverage)
                 return replace(result, model_raw=raw_text,
                     main_prompt_hint=hint if modern else normalize_hint(data.get("main_prompt_hint")) or None)
             action = data.get("action")

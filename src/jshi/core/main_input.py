@@ -17,6 +17,8 @@ def render_inputs(items):
         number = str(item.get("number") or i).removeprefix("N")
         rows.append(f"{number}. {item['display']}：{item['text']}")
         note = "来源：工具内部事件；不是人物发言" if item['source'] == 'tool' else f"来源：{source}；人物：{item['identity_level']}"
+        if item['source'] == 'slow_revision':
+            note = '来源：匠石按交付回执续办'
         if item.get("identity_evidence"):
             note += "；依据：" + item["identity_evidence"]
         direction = {'yes': '入口初判对匠石说，须核对原话与接续',

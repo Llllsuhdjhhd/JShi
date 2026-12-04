@@ -16,8 +16,8 @@ def block(text, name):
 
 
 def test_split_business_text_matches_approved_revisions():
-    assert len(SPLIT_ENTRY_INSTRUCTION) == 4324
-    assert sha256(SPLIT_ENTRY_INSTRUCTION.encode()).hexdigest() == '3b3de36b9b6e0e109c4a624e2f3379d96bad250ef1589b1653caf790b3cd58a8'
+    assert len(SPLIT_ENTRY_INSTRUCTION) == 4469
+    assert sha256(SPLIT_ENTRY_INSTRUCTION.encode()).hexdigest() == 'f0bfb7381b1d21aa47acc80ac6ef9deddfc266665186f0634e03c59e08b721a0'
     assert len(SPLIT_HANDOFF_INSTRUCTION) == 1111
     assert sha256(SPLIT_HANDOFF_INSTRUCTION.encode()).hexdigest() == 'f656624dcfcff6991a7be7b800ebf0847b0eea89e87d1dae0e5ca5af7ff072f3'
 

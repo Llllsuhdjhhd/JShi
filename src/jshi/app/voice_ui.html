@@ -47,6 +47,7 @@
   #log{display:flex;flex-direction:column;gap:9px}#log p{margin:0;padding:9px 12px;border-radius:10px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid var(--line)}
   #log p.input{background:var(--input);margin-left:8%;border:1px solid transparent}#log p.reply{margin-right:6%;background:#fff;border:1px solid transparent;padding-left:0}
   #log p.notice{padding:8px 12px;font-size:12px;color:#6e737e;background:var(--surface);border:0;border-left:2px solid #edbc69;border-radius:0 8px 8px 0}
+  #log:not(.show-model-info) .model-info{display:none!important}
   #log .model-info details{display:inline-block;margin:0;vertical-align:top}
   #log time{display:inline-block;color:var(--muted);font-size:11px;margin:0 8px 3px 0}#log .message-meta{font-size:11px;color:var(--muted)}#log .message-body{display:block;clear:both}
   #log details{margin-top:4px}#log details>summary{font-size:11px;font-weight:400;color:var(--muted)}
@@ -106,6 +107,10 @@
   #media-view{border:0;border-radius:14px;max-width:94vw;padding:12px;background:#fff}#media-view::backdrop{background:#18243a99}#media-view img{display:block;max-width:88vw;max-height:78vh;border-radius:8px}#media-view button{display:block;margin:0 0 8px auto}
   @media(max-width:700px){.media-preview{width:104px;height:72px}.media-photos img{width:88px;height:64px}.composer-top{gap:5px}#composer select{min-width:95px;flex:1}}
 #start,#camera-toggle{background:#f0f2f6;color:#738095}#start[aria-pressed=true],#camera-toggle[aria-pressed=true]{background:#3275f5;color:#fff}#log p.input .message-body{display:inline}#log p.input .input-person{font-size:16px}#log p.input{position:relative;padding-right:65px}#log .input-toggle{position:absolute;right:14px;top:16px;font-size:11px;padding:3px 6px;background:#fff;color:#718099}#log .input-extra{margin-top:10px;padding-top:8px;border-top:1px solid #dfe7f3}#log .input-extra[hidden]{display:none}#log .jev-detail{display:block;white-space:pre-wrap;margin:6px 0}#log .jev-detail[hidden]{display:none}#log .input-extra .select-input{float:none;margin-top:8px}
+  #vision-dock[data-sized]:has([data-display=compact]){flex:0 1 var(--preview-height);min-height:0}
+  #vision-dock .preview-size{display:inline-flex;align-items:center;gap:4px;font-size:11px;color:#617188}
+  #vision-dock .preview-size input{width:clamp(48px,9vw,110px)}
+  #vision-dock .media-header{flex-wrap:wrap}
   /* The live picture is the main stage; chat stays below it. */
   #vision-dock{display:flex;flex:6 1 0;min-height:0;max-width:none;width:100%;margin-bottom:12px}
   #vision-dock:has([data-display=normal]){flex:12 1 0;min-height:0}
@@ -153,6 +158,11 @@
   .edge-tab::after{content:'';width:5px;height:5px;border-top:1.5px solid;border-right:1.5px solid;transform:rotate(45deg)}
   .edge-tab.left{left:0;border-left-width:2px;border-radius:0 4px 4px 0}
   .edge-tab.right{right:0;border-right-width:2px;border-radius:4px 0 0 4px}
+  #toggle-experiences{top:calc(clamp(120px,27dvh,260px) + 118px)}
+  #experience-view label{display:block;margin:12px 0 4px}
+  #experience-view select,#experience-view input{width:100%;min-width:0}
+  #experience-view button{margin:6px 4px 0 0}
+  #experience-view p{white-space:pre-wrap;overflow-wrap:anywhere}
   .edge-tab.right::after,.edge-tab.left[aria-expanded=true]::after{transform:rotate(225deg)}
   .edge-tab.right[aria-expanded=true]::after{transform:rotate(45deg)}
   button.edge-tab:hover:not(:disabled),.edge-tab[aria-expanded=true]{color:#345781;background:#eaf0f7;border-color:#6e8cad}
@@ -200,6 +210,7 @@
   <nav aria-label="侧栏">
     <button id="toggle-inspector" type="button" class="edge-tab left" aria-controls="debug-workspace" aria-expanded="false">设置与调试</button>
     <button id="toggle-situation" type="button" class="edge-tab right" aria-controls="situation-panel" aria-expanded="false">当前认识场</button>
+    <button id="toggle-experiences" type="button" class="edge-tab right" aria-controls="situation-panel" aria-expanded="false">环境与人物经验</button>
   </nav>
   <header class="page-header"><h1><span class="brand-mark" aria-hidden="true">匠</span>和匠石说话</h1>
     <div class="header-actions">
@@ -234,6 +245,7 @@
   <p id="text-status" class="tip" role="status" aria-live="polite">选择发言人物后即可发送。Enter 发送，Shift + Enter 换行。</p>
   </div></div></section>
   <section id="debug-workspace" class="debug-workspace" aria-labelledby="inspector-heading" hidden><header class="dialog-header"><div><h2 id="inspector-heading">设置与调试</h2><p>声音、数据与运行记录</p></div><div class="debug-toolbar"><button id="maximize-debug" class="secondary" aria-pressed="false">铺满</button><button id="close-inspector" class="secondary" aria-label="隐藏设置与调试">隐藏</button></div></header><nav class="debug-nav" aria-label="调试工作区"><button id="debug-settings-tab" aria-pressed="true">模型与声音</button><button id="debug-data-tab" aria-pressed="false">记录与数据</button></nav><div id="settings-pane"><aside class="inspector" id="inspector" aria-label="声音登记与检查">
+<label class="panel"><input type="checkbox" id="show-model-info"> 在对话中显示模型调用信息</label>
 <details class="panel" id="person-links-panel"><summary>人物归属更正</summary><p class="tip">查看哪些发言后来确认属于某人。撤销只影响关联范围内的材料。</p><button type="button" class="secondary" id="refresh-person-links">刷新</button><div id="person-links-list" role="status">展开后查看</div></details>
 
   <details class="panel" open><summary>保存的数据</summary><p class="tip">查看历史记录，或按人物、任务与活动查找。</p><div class="data-shortcuts"><button id="open-memory">记忆与肖像</button><button id="open-work">工件与工具任务</button><button id="open-prompts">实际提示词</button><button id="open-timing">运行与耗时</button><button id="open-all-data" class="all-data">打开数据工作台 →</button></div></details>
@@ -298,8 +310,29 @@
   </details>
   </aside></div><div id="data-pane" hidden><iframe id="data-frame" title="保存数据与调试工作台"></iframe></div></section></div>
   <aside id="situation-panel" hidden aria-labelledby="situation-title">
+    <div id="situation-view">
     <h2 id="situation-title">当前认识场</h2><p id="situation-status" role="status"></p><div id="situation-content"></div>
     <details id="situation-more" hidden><summary>更多现场线索</summary><div id="situation-detail-fields"></div></details>
+    </div>
+    <section id="experience-view" hidden>
+      <h2 id="experience-title">环境与人物经验</h2>
+      <p id="experience-current"></p>
+      <label for="experience-level">经验详略</label><select id="experience-level">
+        <option value="L0">详细 · 3000 字以内</option><option value="L1">简要 · 900 字以内</option>
+        <option value="L2">要点 · 270 字以内</option></select>
+      <label for="experience-place">查看环境</label><select id="experience-place"></select>
+      <div id="experience-environment"></div>
+      <details><summary>设置当前环境</summary>
+        <label for="experience-set-place">已有地点或新地点</label><select id="experience-set-place"></select>
+        <label id="experience-name-label" for="experience-name" hidden>新地点名称</label>
+        <input id="experience-name" maxlength="100" placeholder="例如：家庭" hidden>
+        <button id="experience-apply" class="secondary" type="button">设为当前环境</button>
+      </details>
+      <label for="experience-person">查看人物</label><select id="experience-person"></select>
+      <div id="experience-personal"></div>
+      <button id="experience-refresh" class="secondary" type="button">刷新经验</button>
+      <p id="experience-status" role="status"></p>
+    </section>
   </aside>
   </div></main><dialog id="media-view"><button id="close-media" type="button" class="secondary">关闭</button><video id="media-video" muted playsinline hidden></video><img id="media-large" alt="查看聊天图片"><p id="media-caption"></p></dialog>
 
@@ -336,6 +369,25 @@ function renderSituation(data){
   groups.set('所处空间',space?[[space.group,space.value]]:[['待了解','还没有单独记下对这个地方的认识。']]);
   groupSituationFields(groups,data.fields.filter(field=>field!==space));
   if(data.questions.length)groups.set('还想弄清的事',data.questions.map(q=>[q.state,q.text]));
+  const jobs=[];
+  for(const [ref,work] of Object.entries(data.slow_work||{})){
+    jobs.push([ref+' · '+work['进度'],work['问题和条件']]);
+    if(work['仍需处理'])jobs.push([ref+' · 仍需处理',work['仍需处理']]);
+    for(const question of work['等这份结果的追问']||[])jobs.push([ref+' · 正在等答',question]);
+  }
+  for(const row of data.waiter_reviews||[]){
+    jobs.push([row.work+' · '+(row.status==='failed'?'等待再次核对':'核对追问是否已答'),row.text]);
+  }
+  for(const row of data.waiter_rechecks||[])jobs.push(['交回快思考',row['原话']]);
+  for(const writer of data.handoff?.writers||[]){
+    const version=writer['所读认识场版'];
+    const matter=writer['事项']?writer['事项']+'（第 '+writer['事项版本']+' 版）':'';
+    jobs.push([writer['任务'],[matter,version==null?'':'读取第 '+version+' 版认识场',writer['材料摘要']].filter(Boolean).join(' · ')]);
+  }
+  for(const name of ['快思考片场尚待整理事件数','慢思考片场尚待整理事件数']){
+    if(data.handoff?.[name])jobs.push([name,String(data.handoff[name])]);
+  }
+  if(jobs.length)groups.set('思考与写场进度',jobs);
   displaySituationGroups($('situation-content'),groups);
   const more=$('situation-more'),details=data.detail_fields??[];
   more.hidden=!details.length;
@@ -345,7 +397,7 @@ function renderSituation(data){
 async function refreshSituation(){
   clearTimeout(situationTimer);
   situationRequest?.abort();situationRequest=null;
-  if(situationPanel.hidden||document.hidden)return;
+  if(situationPanel.hidden||!$('experience-view').hidden||document.hidden)return;
   const request=new AbortController();situationRequest=request;
   try{
     const response=await fetch('/api/situation',{cache:'no-store',signal:request.signal});
@@ -358,16 +410,94 @@ async function refreshSituation(){
     if(request===situationRequest)situationTimer=setTimeout(refreshSituation,3000);
   }
 }
-function showSituation(open){
+let experienceData=null,experienceRequest=0,experienceSaving=false;
+function showSituation(open,experience=false){
   situationPanel.hidden=!open;
-  situationToggle.setAttribute('aria-expanded',String(open));
+  $('situation-view').hidden=experience;
+  $('experience-view').hidden=!experience;
+  situationPanel.setAttribute('aria-labelledby',experience?'experience-title':'situation-title');
+  situationToggle.setAttribute('aria-expanded',String(open&&!experience));
+  $('toggle-experiences').setAttribute('aria-expanded',String(open&&experience));
   if(open&&!lastSituation)$('situation-status').textContent='正在读取…';
   if(open&&matchMedia('(max-width:960px)').matches&&panelVisibility.inspector){
     panelVisibility.inspector=false;refreshPanels();
   }
   refreshSituation();
+  if(open&&experience)refreshExperiences();
 }
-situationToggle.addEventListener('click',()=>showSituation(situationPanel.hidden));
+situationToggle.addEventListener('click',()=>showSituation(situationPanel.hidden||$('situation-view').hidden));
+$('toggle-experiences').addEventListener('click',()=>showSituation(situationPanel.hidden||$('experience-view').hidden,true));
+function experienceOptions(id,rows,value,empty){
+  const select=$(id),names=new Map(),options=[];
+  for(const row of rows)names.set(row.name,(names.get(row.name)||0)+1);
+  for(const row of [{id:'',name:empty},...rows]){
+    const option=document.createElement('option');option.value=row.id;
+    const detail=row.seen?new Date(row.seen*1000).toLocaleString():row.id.slice(-6);
+    option.textContent=row.name+(names.get(row.name)>1?' · '+detail:'');options.push(option);
+  }
+  select.replaceChildren(...options);select.value=value||'';
+}
+function experienceText(id,sections,review,empty){
+  const nodes=[];
+  for(const [title,items] of sections||[]){
+    if(!items.length)continue;
+    const h=document.createElement('h3');h.textContent=title;nodes.push(h);
+    for(const item of items){const p=document.createElement('p');p.textContent=item;nodes.push(p);}
+  }
+  if(!nodes.length){const p=document.createElement('p');p.textContent=empty;nodes.push(p);}
+  if(review){
+    const note=document.createElement('small');
+    note.textContent=(review.revision?'认识场已回顾至第 '+review.revision+' 版':'尚无已完成的认识场回顾')+(review.pending?' · 有材料待回顾':'');
+    nodes.push(note);
+  }
+  $(id).replaceChildren(...nodes);
+}
+function placeInput(){
+  const create=$('experience-set-place').value==='new';
+  $('experience-name-label').hidden=$('experience-name').hidden=!create;
+  $('experience-apply').disabled=experienceSaving||!experienceData||!$('experience-set-place').value||
+    (create&&!$('experience-name').value.trim());
+}
+async function refreshExperiences(message='', selectedPlace=''){
+  const request=++experienceRequest;
+  const query=new URLSearchParams({place:selectedPlace||$('experience-place').value||'',person:$('experience-person').value||''});
+  try{
+    query.set('level',$('experience-level').value||'L0');
+    const res=await fetch('/api/experiences?'+query,{cache:'no-store'});if(!res.ok)throw Error();
+    const data=await res.json();if(request!==experienceRequest)return;
+    const target=selectedPlace||$('experience-set-place').value;
+    experienceData=data;
+    $('experience-current').textContent='当前环境 · '+(data.current_name||'待确认');
+    const counts=new Map();
+    for(const p of data.places)counts.set(p.name,(counts.get(p.name)||0)+1);
+    const places=data.places.map(p=>counts.get(p.name)>1&&p.seen?
+      {...p,name:p.name+' · '+new Date(p.seen*1000).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})}:p);
+    experienceOptions('experience-place',places,data.place,'请选择环境');
+    experienceOptions('experience-person',data.people,data.person,'请选择人物');
+    const named=places.filter((p,i)=>data.places[i].name!=='未命名地点');
+    experienceOptions('experience-set-place',[...named,{id:'new',name:'新地点…'}],
+      target==='new'||named.some(p=>p.id===target)?target:named.some(p=>p.id===data.place)?data.place:'','请选择地点');
+    experienceText('experience-environment',data.environment,data.place_review,'尚无这处环境的描述。');
+    experienceText('experience-personal',data.personal,data.person_review,data.person?'尚无这个人物的经验。':'请选择要查看的人物。');
+    $('experience-status').textContent=message;placeInput();
+  }catch{if(request===experienceRequest)$('experience-status').textContent='读取失败，请刷新重试。';}
+}
+$('experience-level').onchange=$('experience-place').onchange=$('experience-person').onchange=$('experience-refresh').onclick=()=>refreshExperiences();
+$('experience-set-place').onchange=$('experience-name').oninput=placeInput;
+$('experience-apply').onclick=async()=>{
+  if(experienceSaving||!experienceData)return;
+  experienceSaving=true;placeInput();
+  try{
+    const picked=$('experience-set-place').value,create=picked==='new';
+    const res=await fetch('/api/experiences',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({session:experienceData.session,capture:experienceData.capture,place:create?'':picked,name:create?$('experience-name').value.trim():''})});
+    if(!res.ok)throw Error(await res.text());
+    const saved=await res.json();
+    $('experience-name').value='';
+    await refreshExperiences('当前环境已更新。',saved.place);
+  }catch(e){$('experience-status').textContent=e.message||'设置失败，请重试。';}
+  finally{experienceSaving=false;placeInput();}
+};
 document.addEventListener('visibilitychange',refreshSituation);
 const launchParams = new URLSearchParams(location.search);
 for (const [param, id] of [['asr','asr'], ['tts','tts-backend'], ['speaker','speaker-model']]) {
@@ -910,13 +1040,16 @@ function positionModelPanel(){
 }
 messageScroll.addEventListener('scroll',positionModelPanel,{passive:true});
 window.addEventListener('resize',positionModelPanel);
-let modelInfoVisible=false;
-try{modelInfoVisible=localStorage.getItem('jshi.showModelInfo')==='true';}catch{}
-window.addEventListener('jshi-model-info',event=>{
- modelInfoVisible=event.detail===true;
- try{localStorage.setItem('jshi.showModelInfo',String(modelInfoVisible));}catch{}
- document.querySelectorAll('#log .model-info details').forEach(detail=>detail.open=modelInfoVisible);
-});
+const modelInfoSwitch=$('show-model-info');
+try{modelInfoSwitch.checked=localStorage.getItem('jshi.showModelCalls')==='true';}catch{}
+function showModelInfo(){
+  $('log').classList.toggle('show-model-info',Boolean(modelInfoSwitch.checked));
+}
+showModelInfo();
+modelInfoSwitch.onchange=()=>{
+  try{localStorage.setItem('jshi.showModelCalls',String(modelInfoSwitch.checked));}catch{}
+  showModelInfo();
+};
 function connectionNote(text){
   const history=$('connection-history'),row=document.createElement('p');
   if(!history.children.length)history.textContent='';
@@ -927,14 +1060,16 @@ function connectionNote(text){
 function log(text, kind='notice', atMs=null, before=null) {
   // Also recognize model notices from a server that has not yet restarted.
   if(kind==='notice' && /：正在调用(?:可能计费的百炼模型|付费DeepSeek)（/.test(text))kind='model-info';
-  if($('empty') && $('empty').remove) $('empty').remove();
+  if(kind!=='model-info' && $('empty') && $('empty').remove) $('empty').remove();
   const p = document.createElement('p'); p.className = kind; p.textContent = text;
-  if(kind==='model-info'){p.className='notice model-info';p.textContent='';const detail=document.createElement('details'),summary=document.createElement('summary'),body=document.createElement('span');summary.textContent='模型调用信息';body.textContent=text;detail.open=modelInfoVisible;detail.appendChild(summary);detail.appendChild(body);p.appendChild(detail);}
+  if(kind==='model-info'){p.className='notice model-info';p.textContent='';const detail=document.createElement('details'),summary=document.createElement('summary'),body=document.createElement('span');summary.textContent='模型调用信息';body.textContent=text;detail.open=false;detail.appendChild(summary);detail.appendChild(body);p.appendChild(detail);}
   if(kind==='notice' && text.length>140){p.textContent=text.slice(0,90)+'…';const details=document.createElement('details'),summary=document.createElement('summary'),body=document.createElement('span');summary.textContent='查看完整信息';body.textContent=text;details.appendChild(summary);details.appendChild(body);p.appendChild(details);}
   const time=document.createElement('time');time.textContent=(kind==='input' ? '收到 ' : kind==='reply' ? '生成 ' : '')+new Date(atMs || Date.now()).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});p.prepend(time);
   if(before)$('log').insertBefore(p,before);else $('log').appendChild(p);
-  while ($('log').children.length > 100) {
-    const old=$('log').firstChild;
+  const modelRow=kind==='model-info';
+  const sameKind=Array.from($('log').children).filter(row=>(row.className==='notice model-info')===modelRow);
+  if(sameKind.length>100){
+    const old=sameKind[0];
     if(old.inputId){inputRows.delete(old.inputId);selectedInputs.delete(old.inputId);selectionChanged();}
     old.remove();
   }
@@ -1853,6 +1988,6 @@ $('start').onclick=()=>ready||connectionPromise?end():startVoice();
 </script>
 <script src="/recent_video.js"></script>
 <script src="/device_preview.js"></script>
-<script src="/vision_chat.js?v=environment-field-1"></script>
-<script src="/model_settings.js?v=20261105-effort"></script>
+<script src="/vision_chat.js?v=preview-height-1"></script>
+<script src="/model_settings.js?v=conversation-visibility-1"></script>
 </html>

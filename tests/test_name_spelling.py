@@ -28,16 +28,18 @@ def ambiguity(process):
     return state
 
 
-@pytest.mark.parametrize(('transcription', 'result'), [
-    ('我叫陆兴，高兴的兴。', '陆兴'),
-    ('我叫陆信，高兴的兴。', '陆兴'),
-    ('我叫陆信，我朋友叫陆兴，高兴的兴。', ''),
+@pytest.mark.parametrize(('known_label', 'transcription', 'result'), [
+    ('陆星', '我叫陆兴，高兴的兴。', '陆兴'),
+    ('陆星', '我叫陆信，高兴的兴。', '陆兴'),
+    ('陆星', '我叫陆信，我朋友叫陆兴，高兴的兴。', ''),
+    ('lux', '我叫陆兴，高兴的兴。', ''),
 ])
-def test_first_microphone_declaration_can_already_establish_spelling(process, transcription, result):
+def test_first_microphone_declaration_can_already_establish_spelling(process, known_label, transcription, result):
     from jshi.app.voice import VoiceConversation
     from jshi.voice.contracts import Transcript
     from jshi.voice.jev import VoiceJEV
     from tests.test_jev_split_modes import Model, entry
+    process.profiles.rename('lux-id', known_label)
     process.profiles.add_carrier('lux-id', CarrierEntry('voiceprint', 'volc:known'))
     state = acquaintance_store(process)
     async def run():

@@ -195,7 +195,8 @@ class VoiceDialogue:
                     row['state'] = 'stopped'
             self._save()
 
-    def recent(self, subject, *, cutoff=None, exclude=(), session=None, include_ids=False, session_only=False):
+    def recent(self, subject, *, cutoff=None, exclude=(), session=None, include_ids=False, session_only=False,
+               group_replies=False):
         cutoff = time()*1000 if cutoff is None else cutoff
         with self.lock:
             rows = [{'who': list(r.get('person_links', {}).values())[-1]['who'] if r.get('person_links') else r['who'], 'text': r['text'], 'at': r['at'], 'basis': '收到的原话',
@@ -214,6 +215,7 @@ class VoiceDialogue:
                     shown = r.get('displayed_at') is not None and r['displayed_at'] <= cutoff
                     if played or shown or r.get('text_basis') or self.state['include_unplayed']:
                         rows.append({'who': '匠石', 'text': text, 'at': at if played else r['at'],
+                            **({'reply_group':r['reply_id']} if group_replies and r.get('reply_id') else {}),
                             'basis': r.get('text_basis') or (('文字回复已发送，未确认阅读' if r['state'] == 'shown' else '已播') if played
                                      else ('页面已显示，未确认阅读或播出' if shown else '已生成但未确认播出' + ('，已中断' if r['state'] == 'stopped' else ''))),
                             **({'scope':'previous_session'} if session and r.get('session') != session else {})})
@@ -221,7 +223,7 @@ class VoiceDialogue:
             selected, size = [], 0
             for row in reversed(rows[-24:]):
                 # Host-only IDs must not reduce the established text window.
-                cost = len(json.dumps({k:v for k,v in row.items() if k != 'input_id'}, ensure_ascii=False))
+                cost = len(json.dumps({k:v for k,v in row.items() if k not in ('input_id','reply_group')}, ensure_ascii=False))
                 if size+cost > 4000:
                     break
                 selected.append(row); size += cost

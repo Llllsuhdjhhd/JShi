@@ -5,18 +5,13 @@ from math import isfinite
 import json
 import re
 
-from jshi.situation.questions import QUESTION_INSTRUCTION, question_schema
+from jshi.situation.questions import QUESTION_INSTRUCTION, question_items, question_schema
 from jshi.situation import SPATIAL_SCOPE
-from jshi.core.scene_context import SITUATION_OVERVIEW_TASK
+from jshi.core.scene_context import FIELD_KINDS, SITUATION_OVERVIEW_TASK
 
 
-INSTRUCTION = ('【我对这件事的认识】\n我的任务是逐渐弄清自己身处哪里、和谁在一起、正在发生什么。'
-    f'有空间新依据就用“{SPATIAL_SCOPE}”维护一份独立的环境综述，写下认得的布局、自己在其中的位置与活动范围。'
-    '把眼前所见放回已认识的地方。同一地点换视角时，保留先前布局，补上新看到的部分。视线暂时受挡，保留最后知道的位置。确有移动时交代从哪里到了哪里，把上一处压成一句经过。'
-    '尚不知道地名，也可以逐渐熟悉这个地方。已认出的地点沿用其既有经验，区分此前知道和此刻看见。'
-    + SITUATION_OVERVIEW_TASK +
-    '疑点影响下一步、且时机合适时主动问清。真实称呼依据当事人的说明，推测保留依据和不确定性。'
-    '起初不熟悉的地方也值得慢慢了解；区分一时所见与反复印证的规律。动机和风险只写有依据的判断。'
+INSTRUCTION = ('【我对这件事的认识】\n' + SITUATION_OVERVIEW_TASK +
+    f'空间出现新依据时，沿用“{SPATIAL_SCOPE}”，写清位置、布局、观察范围和变化。换视角接着原处写，视线受挡保留最后知道的位置，确有移动才把上一处压成经过。区分已识别地点的以往经验与本次眼见。'
     '有变化才附 situation_update，安静也可以更新。同一认识沿用相应字段；疑问得到解答时改写认识、清掉已解的疑问。'
     '每条 changes 各自用 refs 引用实际依据。'
     '在 changes 中用 field 命名、text 写短句（null 清除）、scope 区分眼下的 live 与可持续的 lasting。'
@@ -51,7 +46,7 @@ _PRIVATE_REF = re.compile(r'(?<![a-zA-Z0-9])(?:[QPIEFHV知核]\s*\d+|trk[-_]\w+)
 def schema(refs, *, boundary=False, scopes=(), checks=(), place_inputs=()):
     change = {'type':'object', 'properties':{'field':{'type':'string','minLength':1,'maxLength':40},
         'text':{'anyOf':[{'type':'string','minLength':1,'maxLength':240},{'type':'null'}]},
-        'scope':{'type':'string','enum':['live','lasting']}}, 'required':['field','text','scope'], 'additionalProperties':False}
+        'scope':{'type':'string','enum':['live','lasting']}, 'kind':{'type':'string','enum':list(FIELD_KINDS)}}, 'required':['field','text','scope'], 'additionalProperties':False}
     citations = {'type':'array','minItems':1,'maxItems':len(refs),'uniqueItems':True,'items':{'type':'string','enum':list(refs)}}
     change['properties']['refs'] = citations
     change['required'].append('refs')
@@ -103,12 +98,14 @@ class Reading:
     questions: dict
     targets: tuple
     place_inputs: tuple = ()
+    person_experiences: tuple = ()
 
     def material(self, *, scene_text='', inputs=None, labels_by_id=None):
         from jshi.situation import thinking_fields, question_context
         fields = thinking_fields(self.snap, scene_text=scene_text, inputs=inputs)
-        return {'已有认识':fields, '相关疑问':question_context(self.questions, labels_by_id or {}),
+        return {'当下场可读预算':self.snap['view_limit'], '已有认识':fields, '相关疑问':question_context(self.questions, labels_by_id or {}),
                 **(self.snap.get('review_context', {}) if self.refs else {}), '本轮可引用材料':list(self.refs),
+                **({'已确认发言人的相处经验':list(self.person_experiences)} if self.person_experiences else {}),
                 **({'待辨所指的原话':list(self.place_inputs)} if self.place_inputs else {})}
 
     def question_guard(self, labels_by_id=None):
@@ -127,11 +124,6 @@ class Reading:
         from .jev_serial import validate
         if not self.refs:
             return
-        if isinstance(question,dict):
-            question = dict(question)
-            for field in ('question','basis'):
-                if isinstance(question.get(field),str):
-                    question[field] = self._restore_text(question[field])
         if question is not None:
             try:
                 validate(question,question_schema(self.questions.get('refs',{}),materials=self.refs))
@@ -175,6 +167,8 @@ class Reading:
                      'person_ids':tuple(dict.fromkeys(p for r in cited for p in r.people)),
                      'place_id':next(iter(places)) if len(places)==1 else '',
                      'evidence':list(dict.fromkeys(v for r in cited for v in (r.material_id,*r.related)))}
+            if 'kind' in change:
+                basis['kind'] = change['kind']
             if scope:
                 basis['scope_ref'] = scope
             if check and change.get('decision') and reason:
@@ -215,33 +209,38 @@ class Reading:
             receipt['place_statement_input'] = place_input
         if (self.ledger and isinstance(question,dict) and transition != 'end' and receipt.get('status') != 'ended'
                 and receipt.get('process_id')):
-            proposal = dict(question)
-            cited = proposal.pop('sources', None)
-            if cited is not None and (not isinstance(cited,list) or not cited or
-                                      any(not isinstance(k,str) or k not in self.refs for k in cited)):
-                return receipt
-            origins = [self.refs[k] for k in cited] if cited else sources
-            targets = tuple(dict.fromkeys(p for r in origins for p in r.people))
-            if not cited and len(set(r.people for r in origins))>1 and proposal.get('action')=='answered':
-                return receipt  # Ambiguous attribution; keep the original question open.
-            question_at = max(r.at for r in origins)
-            if receipt['status'] == 'stale':
-                # Another thinker may have updated the same summary in the meantime.
-                # A separately sourced new question still belongs to the frozen process.
-                if (transition != 'continue' or proposal.get('ref') != 'new' or not cited or
-                        not set(cited).isdisjoint(ref for c in update['changes'] for ref in c['refs'])):
-                    return receipt
-                check = self.store.ensure_process(self.subject_id,
-                    **{**common, 'source':source + '_question', 'occurred_at':question_at})
-                if check['status'] == 'stale' or check['process_id'] != receipt['process_id']:
-                    return receipt
-            refs = tuple(dict.fromkeys(v for r in origins for v in (r.material_id,*r.related)))
-            frozen = self.questions
-            if transition=='start_new' and proposal.get('ref')=='new':
-                frozen = self.ledger.read(self.subject_id,receipt['process_id'],targets)
-            self.ledger.accept(self.subject_id,receipt['process_id'],frozen,proposal,
-                evidence_id=activity or source_id,occurred_at=question_at,target_ids=targets,
-                session_id=self.session_id,spoken=spoken,evidence_refs=refs)
+            for index, proposal in enumerate(question_items(question)):
+                question_event = activity or source_id
+                if index:
+                    question_event += f':question:{index}'
+                for field in ('question','basis'):
+                    proposal[field] = self._restore_text(proposal[field])
+                cited = proposal.pop('sources', None)
+                if cited is not None and (not isinstance(cited,list) or not cited or
+                                          any(not isinstance(k,str) or k not in self.refs for k in cited)):
+                    continue
+                origins = [self.refs[k] for k in cited] if cited else sources
+                targets = tuple(dict.fromkeys(p for r in origins for p in r.people))
+                if not cited and len(set(r.people for r in origins))>1 and proposal.get('action')=='answered':
+                    continue  # Ambiguous attribution; keep the original question open.
+                question_at = max(r.at for r in origins)
+                if receipt['status'] == 'stale':
+                    # Another thinker may have updated the same summary in the meantime.
+                    # A separately sourced new question still belongs to the frozen process.
+                    if (transition != 'continue' or proposal.get('ref') != 'new' or not cited or
+                            not set(cited).isdisjoint(ref for c in update['changes'] for ref in c['refs'])):
+                        continue
+                    check = self.store.ensure_process(self.subject_id,
+                        **{**common, 'source':source + '_question', 'occurred_at':question_at})
+                    if check['status'] == 'stale' or check['process_id'] != receipt['process_id']:
+                        continue
+                refs = tuple(dict.fromkeys(v for r in origins for v in (r.material_id,*r.related)))
+                frozen = self.questions
+                if transition=='start_new' and proposal.get('ref')=='new':
+                    frozen = self.ledger.read(self.subject_id,receipt['process_id'],targets)
+                self.ledger.accept(self.subject_id,receipt['process_id'],frozen,proposal,
+                    evidence_id=question_event,occurred_at=question_at,target_ids=targets,
+                    session_id=self.session_id,spoken=spoken if index == 0 else '',evidence_refs=refs)
         return receipt
 
 
@@ -256,6 +255,10 @@ def read(process, subject_id, session_id, refs, *, interaction_frame=None, visua
         ledger = getattr(process,'situation_questions',None)
         questions = ledger.read(subject_id,snap['process_id'],targets,
                                 visual_session=session_id if visual_initiative else None) if ledger else {}
+        from jshi.situation.budget import freeze_view
+        profiles = getattr(process, 'profiles', None)
+        labels = {p:profile.label for p in targets if profiles and (profile := profiles.get(p))}
+        snap, questions = freeze_view(snap, questions, labels=labels)
         if refs or pending_question_material({'相关疑问':questions.get('context', {})}):
             return Reading(store,subject_id,session_id,snap,refs,ledger,questions,targets)
 
@@ -327,6 +330,19 @@ def read_entry(process, subject, envelope, utterances, environment, owners=None)
         if abs(at-observed['V1'].at)>interval:
             observed = {}
     reading = read(process, subject, envelope.session_id, {**refs, **observed})
+    if reading:
+        # Use the already stored portrait. Reading the field should never trigger a model call.
+        from jshi.longtermexperience.port import stored_person_brief
+        notes = []
+        for owner in dict.fromkeys(person for ref in refs.values() for person in ref.people):
+            if len(notes) >= 2:
+                break
+            profile = process.profiles.get(owner)
+            if profile and profile.status != 'rejected' and (brief := stored_person_brief(process, subject, owner)):
+                notes.append({'原话':[code for code, ref in refs.items() if owner in ref.people],
+                              '人物':profile.label, '相处经验':brief})
+        if notes:
+            reading = replace(reading, person_experiences=tuple(notes))
     if reading and envelope.source == 'microphone':
         from jshi.vision.scene import explicitly_locates, place_answer
         inputs = tuple(f'I{i}' for i,row in enumerate(utterances,1)
@@ -351,13 +367,14 @@ def pending_question_material(material, update=None, *, guard=None):
     closed = {LABELS[key] for key in CLOSED}
     rows = {ref:dict(row) for ref,row in (material or {}).get('相关疑问', {}).items()
             if row['状态'] not in closed}
-    if update:
+    for index, update in enumerate(question_items(update)):
         ref, action = update['ref'], update['action']
         # This stage can see what the entry has learned even before persistence
         # or delivery. A proposed question is not a question the listener heard.
         if ref == 'new' and action in {'ask','retain','defer'}:
             proposal = {'疑问':update['question'], '状态':LABELS['defer' if action == 'defer' else 'retain'],
-                        '依据':update['basis'], '本轮入口判断':'新提出，待写回'}
+                        '依据':update['basis'], '本轮入口判断':'新提出，待写回',
+                        **({'紧迫程度':'眼下优先'} if update.get('priority')=='urgent' else {})}
             if guard and 'source_targets' in guard:
                 sources = guard['source_targets']
                 owners = () if update.get('scope') == 'situation' else tuple(sorted({
@@ -365,11 +382,11 @@ def pending_question_material(material, update=None, *, guard=None):
                 existing = next((code for code,row in rows.items() if row['疑问'].strip() == update['question'].strip()
                                  and guard.get('targets_by_ref', {}).get(code) == owners), None)
                 if existing:
-                    return list(rows.values())
+                    continue
                 from jshi.situation import question_context
                 proposal = question_context({'context':{ref:proposal},'targets_by_ref':{ref:owners}},
                                             guard.get('labels_by_id',{}))[ref]
-            rows[ref] = proposal
+            rows[f'new{index}'] = proposal
         elif ref in rows and action in CLOSED | {'defer'}:
             rows[ref]['本轮入口判断'] = LABELS[action]
     return list(rows.values())

@@ -204,15 +204,17 @@ def test_new_testimony_recalled_ahead_of_older_results_and_retracted_by_evidence
 def test_legacy_recall_backlog_shares_idle_slots_with_people_and_places(tmp_path, monkeypatch):
     repo = SubjectRepository(tmp_path / 'subject.sqlite3')
     scene = SituationStore(repo.path)
-    memories = ReflectionMemoryStore(tmp_path / 'reflection.sqlite3')
     model = ReviewModel()
-    worker = ReflectionExecutor(SimpleNamespace(situation=scene, repository=repo), SimpleNamespace(), memories, model)
     recall = []
-    monkeypatch.setattr(memories, 'pending', lambda _: {'stage':'evaluate'})
-    worker.handlers['evaluate'] = lambda *args: recall.append(True)
     update(scene, 'conversation', 10, '我在书店与人交谈', place_id='书店', person_ids=('lux',))
-    assert worker.inner.mode() == 0
-    for _ in range(6):
+    for i in range(6):
+        memories = ReflectionMemoryStore(tmp_path / 'reflection.sqlite3')
+        worker = ReflectionExecutor(SimpleNamespace(situation=scene, repository=repo), SimpleNamespace(), memories, model)
+        monkeypatch.setattr(memories, 'pending', lambda _: {'stage':'evaluate'})
+        worker.handlers['evaluate'] = lambda *args: recall.append(True)
+        assert worker.inner.mode() == 0
+        if i == 1:
+            assert len(model.requests) == 1 and not recall
         assert worker.tick('stone', force=True)
     assert len(recall) == 3
     assert len(model.requests) == 3
@@ -366,3 +368,24 @@ def test_archived_room_observation_survives_revising_a_person_but_honors_spatial
     assert not visible('spatial') and visible('unnamed')
     correct('现场理解','对方纠正了先前给出的地名',130)
     assert not visible('named') and visible('unnamed')
+
+
+def test_first_confirmed_place_gets_one_attributed_entry_even_if_model_skips(tmp_path):
+    repo = SubjectRepository(tmp_path/'subject.sqlite3')
+    scene = SituationStore(repo.path)
+    memory = ReflectionMemoryStore(tmp_path/'reflection.sqlite3')
+    memory.situation = scene
+    worker = ReflectionExecutor(SimpleNamespace(situation=scene,repository=repo),SimpleNamespace(),memory,ReviewModel())
+    worker.ask = lambda mode,subject,packet: {'operations':[
+        dict(op='skip',target='',effect='none',value='temporary',reason='未发现生活规律',
+             content='本次只说明了地点',sources=[e['材料'] for e in packet['过程材料']])]}
+    key = '小程的家'
+    for index in (1,2):
+        source = f'n{index}'
+        scene.apply(scene.propose('stone',session_id='visit',source='place_statement',source_id=source,
+            occurred_at=time.time(),changes={'地点陈述':'对方说这是他家。'},evidence=[source],place_id=key))
+        worker.tick('stone',force=True)
+    with memory.connect() as db:
+        entries = list(db.execute("select content,source_refs from situation_experiences where scope='place'"))
+    assert len(entries)==1 and key in entries[0]['content']
+    assert json.loads(entries[0]['source_refs'])[0]['source_id']=='n1'

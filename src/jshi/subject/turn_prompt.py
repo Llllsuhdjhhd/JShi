@@ -616,8 +616,11 @@ class TurnPromptMixin:
             if internal_tool:
                 items = (make_input(fact.id, '', '工具事件', text, source='tool',
                     evidence='内部事项事实，不是用户发言；服务对象为' + speaker.label),)
+            if envelope and envelope.source == 'slow_revision':
+                items = (make_input(fact.id, '', '匠石续办', text, source='slow_revision',
+                                    evidence='按已收到的材料和播放回执续办，受话人为' + speaker.label),)
             current = replace(current, input_items=items, input_parts=parts, media_source_ids=(fact.id,))
-            if envelope and envelope.speaker.status == "unknown" and not incoming:
+            if envelope and envelope.source != 'slow_revision' and envelope.speaker.status == "unknown" and not incoming:
                 self.unknown_inputs.append(envelope.input_id, envelope.speaker.object_id,
                     text, envelope.session_id, envelope.start_ms, envelope.end_ms)
         return current

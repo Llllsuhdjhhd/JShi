@@ -95,15 +95,17 @@ class VoiceIdentities:
     @classmethod
     def for_process(cls, process, subject, session):
         from functools import partial
-        from jshi.recognition.name_review import read_name_background
+        from jshi.recognition.name_review import read_name_background, retain_name_conflict
         return cls(process.profiles, subject, session, process.repository,
-                   read_background=partial(read_name_background, process))
+                   read_background=partial(read_name_background, process),
+                   retain_conflict=partial(retain_name_conflict, process, subject, session))
 
-    def __init__(self, profiles, subject_id: str, session_id: str, repository=None, *, read_background=None) -> None:
+    def __init__(self, profiles, subject_id: str, session_id: str, repository=None, *, read_background=None, retain_conflict=None) -> None:
         self.profiles = profiles
         self.subject_id = subject_id
         self.session_id = session_id
         self.repository = repository
+        self.retain_conflict = retain_conflict
         self.read_background = read_background
         self.tracks: dict[str, SpeakerEvidence] = {}
         self.clusters: dict[str, SpeakerEvidence] = {}
@@ -114,9 +116,10 @@ class VoiceIdentities:
         self.unassigned = SpeakerEvidence('unassigned', new_object_id(), '声音归属待定', 'unknown', 'unassigned_audio')
 
     def name_question_played(self, object_id, text):
-        if re.search(r'[？?]', text) and re.search(r'怎么称呼|如何称呼|叫什么(?:名字)?|你的名字|您叫什么', text):
+        from jshi.vision.identity_question import asks_addressee_name
+        if asks_addressee_name(text):
             profile = self.profiles.get(object_id)
-            if profile and profile.source == 'voice_anonymous' and profile.label.startswith(INTERNAL_PREFIX):
+            if profile and profile.status != 'rejected' and profile.source != 'voice_scene':
                 self.name_questions[object_id] = monotonic()
                 if self.acquaintance is not None:
                     self.acquaintance.record(self.subject_id, 'question:'+self.session_id+':'+object_id,
@@ -187,26 +190,27 @@ class VoiceIdentities:
         from jshi.recognition.name_sound import similar_spoken_name
         if not profile or profile.label.startswith(INTERNAL_PREFIX):
             return False
-        if any(similar_spoken_name(n, name) for n in (profile.label, *profile.aliases)):
-            return False
         others = [p.object_id for p in self.profiles.find_by_names(name)
                   if p.object_id != profile.object_id and p.status == 'confirmed']
+        if not others and any(similar_spoken_name(n, name) for n in (profile.label, *profile.aliases)):
+            return False
         store = self.acquaintance
         if not store:
-            return bool(others and not explicit)
+            return not explicit and (bool(others) or (profile.status == 'confirmed' and not nickname))
         key = self.session_id, input_id, profile.object_id, profile.label, name
         previous = store.name_review(self.subject_id, *key)
-        if previous and not previous['unavailable'] and previous['other_people'] == others:
+        if (previous and previous.get('review_version') == 2 and not previous['unavailable']
+                and previous['other_people'] == others):
             return previous['held'] and not explicit
         relation = store.context(self.subject_id, profile.object_id)
         history, errors = self.read_background(self.subject_id, profile, name, input_id) if self.read_background else ({}, [])
         established = (relation.get('confirmed_name_spelling') or relation['recorded_encounters'] >= 2
-                       or profile.status == 'confirmed' and relation.get('reported_name')
+                       or profile.status == 'confirmed'
                        or any(history.values()))
         held = bool(not explicit and (others or errors or (established and not nickname)))
         encounters = [r for r in store.events(self.subject_id, profile.object_id) if r['kind'] == 'encounter']
         store.save_name_review(self.subject_id, self.session_id, input_id, profile.object_id, {
-            'previous': profile.label, 'name': name, 'input_id': input_id, 'session': self.session_id,
+            'review_version': 2, 'previous': profile.label, 'name': name, 'input_id': input_id, 'session': self.session_id,
             'first_recorded_encounter': encounters[0]['at'] if encounters else None,
             'confirmed_spelling': relation.get('confirmed_name_spelling'), 'other_people': others,
             'history': history, 'unavailable': errors, 'held': held, 'explicit': explicit,
@@ -240,6 +244,8 @@ class VoiceIdentities:
                 return certainty
             held = self.review_name(profile, name, claim_id, explicit=basis in {'manual_annotation', 'typed_correction', 'operator_written_confirmation'},
                                     nickname=basis == 'spoken_nickname')
+            if held and self.retain_conflict:
+                self.retain_conflict(profile, name, claim_id)
             return 'possible' if held else certainty
         self.acquaintance.attribute_name_claim(self.subject_id, self.session_id, input_id, person, certainty,
                                               certainty_for=certainty_for,
@@ -317,6 +323,8 @@ class VoiceIdentities:
             previous = self.tracks.get(track_id)
             if previous and monotonic()-self.name_questions.get(previous.object_id, -1e20) <= 8:
                 old = previous
+        if basis == 'name_answer':
+            self.name_questions.pop(old.object_id, None)
         if basis != 'manual_selection':
             known = self.profiles.get(old.object_id)
             iid = input_id or uuid4().hex
@@ -332,6 +340,8 @@ class VoiceIdentities:
                 if self.acquaintance is not None:
                     self.acquaintance.record_name_claim(self.subject_id, self.session_id, iid,
                         name, original_text, basis, person=person, certainty='possible')
+                if self.retain_conflict:
+                    self.retain_conflict(known, name, iid)
                 return old, '本句自报与已有人物资料有冲突，保留原称呼，先核对是谁在说。'
             if old.method in {'unassigned_audio', 'voice_continuity'} or (known and known.source != 'voice_anonymous'):
                 certain = bool(person and old.status in {'introduced', 'recognized'})

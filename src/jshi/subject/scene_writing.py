@@ -283,8 +283,10 @@ class SceneWritingMixin:
                                       for row in rows for block in row.get('blocks',(row['text'],))),
                                   pending_through_sequence=max((row.get("sequence", 0) for row in rows), default=0))
             try:
-                wrote = self._commit_zone(sid, activity, current, response, speaker, recalled,
-                                          restore, pack, registry)
+                ids = (iid for row in rows for iid in row.get('input_ids', ()))
+                with self.field_writers.writing(subject_id, '慢思考写主任知片场', ids, rows[-1]['text']):
+                    wrote = self._commit_zone(sid, activity, current, response, speaker, recalled,
+                                              restore, pack, registry)
             except Exception:
                 logger.exception("pending scene batch failed; keeping input/output")
                 return False
@@ -524,6 +526,8 @@ class SceneWritingMixin:
             request = self.voice_dialogue.request(request)
         if correction:
             request = replace(request, persona_user_text=request.persona_user_text + "\n\n" + correction)
+        from jshi.recognition.face_register import ground_face_names
+        request = ground_face_names(self, subject_id, request)
         if attempt == 1 or correction:
             self._record_step_input(request, self.write_zone, subject_id=subject_id, activity_id=activity.id)
 

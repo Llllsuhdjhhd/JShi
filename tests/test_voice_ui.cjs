@@ -36,6 +36,23 @@ vm.runInContext('renderSituation({...situationView,detail_fields:[]})',ctx);
 assert.equal(node('situation-more').hidden,true);
 assert.equal(node('situation-more').open,false);
 assert.equal(node('situation-detail-fields').children.length,0);
+vm.runInContext(`renderSituation({...situationView,
+  slow_work:{W1:{进度:'慢思考进行中',问题和条件:'上次见面是在哪儿？'}},
+  handoff:{writers:[{任务:'主任知作答',事项:'W1',事项版本:1,所读认识场版:0,材料摘要:'在核对见面地点'}]}})`,ctx);
+const handoffChildren=node('situation-content').children;
+assert.equal(handoffChildren.at(-2).textContent,'思考与写场进度');
+assert.deepEqual(handoffChildren.at(-1).children.map(el=>el.textContent),[
+  'W1 · 慢思考进行中','上次见面是在哪儿？','主任知作答','W1（第 1 版） · 读取第 0 版认识场 · 在核对见面地点']);
+vm.runInContext(`renderSituation({...situationView,
+  slow_work:{W1:{进度:'暂放',问题和条件:'上次见面是在哪儿？',仍需处理:'等地点核实',等这份结果的追问:['来宾：查到了吗？']}},
+  waiter_reviews:[{work:'W2',text:'听到了吗？',status:'failed'}],
+  waiter_rechecks:[{原话:'你不跟他打招呼吗？'}]})`,ctx);
+assert.deepEqual(node('situation-content').children.at(-1).children.map(el=>el.textContent),[
+  'W1 · 暂放','上次见面是在哪儿？','W1 · 仍需处理','等地点核实','W1 · 正在等答','来宾：查到了吗？',
+  'W2 · 等待再次核对','听到了吗？','交回快思考','你不跟他打招呼吗？']);
+vm.runInContext('renderSituation(situationView)',ctx);
+assert.ok(node('situation-content').children.every(el=>el.textContent!=='思考与写场进度'));
+
 vm.runInContext(`ws={readyState:1,close(){},send:x=>sent.push(JSON.parse(x))};
 message({type:'timeline',input_id:'one',start_ms:1000,end_ms:3000,text:'第一句',speaker:{object_id:'unknown-A',label:'未知',track_id:'7'}});
 message({type:'timeline',input_id:'two',start_ms:3100,end_ms:5000,text:'第二句',speaker:{object_id:'unknown-B',label:'未知',track_id:'9'}});
@@ -160,7 +177,12 @@ assert.equal(vm.runInContext('typedRow.inputDetails.toggle.textContent',ctx),'�
 vm.runInContext('typedRow.inputDetails.toggle.onclick()',ctx);
 assert.equal(vm.runInContext('typedExtra.hidden',ctx),true);
 vm.runInContext(`var modelRow=log('JEV入口判断：DeepSeek（deepseek-v4-flash）','model-info');`,ctx);
-assert.notEqual(vm.runInContext('modelRow.hidden',ctx),true);
+assert.match(html, /#log:not\(\.show-model-info\) \.model-info\{display:none!important\}/);
+assert.equal(node('log').classList.contains('show-model-info'),false);
+node('show-model-info').checked=true;node('show-model-info').onchange();
+assert.equal(node('log').classList.contains('show-model-info'),true);
+node('show-model-info').checked=false;node('show-model-info').onchange();
+assert.equal(node('log').classList.contains('show-model-info'),false);
 assert.equal(vm.runInContext('modelRow.children[1].open',ctx),false);
 assert.match(vm.runInContext('modelRow.children[1].children[1].textContent',ctx),/deepseek-v4-flash/);
 assert.equal(vm.runInContext(`timingSummary({end_to_end:{jev_ms:1250,reply_ready_ms:2500}})`,ctx),'JEV判断 1.25秒 · 收到输入至回复就绪 2.50秒');

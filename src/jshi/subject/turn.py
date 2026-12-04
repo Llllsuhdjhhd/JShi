@@ -125,6 +125,7 @@ class Turn:
     _tool_event_ids: Sequence[str]
     clock: StepClock = field(init=False)
     internal_tool: bool = field(init=False)
+    internal_revision: bool = field(init=False)
     idle: bool = field(init=False)
     speaker: SpeakerCandidate = field(init=False)
     mentioned_object_ids: tuple = field(init=False)
@@ -170,6 +171,7 @@ class SubjectTurnMixin:
         subject_id = turn.subject_id
         turn.phase('resolve')
         turn.internal_tool = bool(turn._tool_event_ids)
+        turn.internal_revision = bool(turn.envelope and turn.envelope.source == 'slow_revision')
         if turn.internal_tool and (turn.envelope is None or turn.envelope.source != 'tool_event'):
             raise ValueError('tool events require an internal envelope')
         self.reflection_executor.note_input()
@@ -267,16 +269,22 @@ class SubjectTurnMixin:
             turn.recorded_text = '\n'.join(f'{u.speaker.label}：{u.text}' for u in turn.envelope.current_utterances)
         else:
             turn.recorded_text = (turn.code_restore(_plain_turn_input(turn.text)) if turn.code_restore else turn.text)
+        source_event = ('tool_event' if turn.internal_tool else 'slow_revision' if turn.internal_revision
+                        else 'initiative_stimulus' if turn.envelope and turn.envelope.source == 'initiative'
+                        else 'idle_stimulus' if turn.idle else 'external_input')
+        revision_sources = (tuple(turn.envelope.jev_calls[-1].get('input_ids', ()))
+                            if turn.internal_revision and turn.envelope.jev_calls else ())
         turn.fact = HistoryRecord(
             subject_id=subject_id,
             kind=HistoryKind.FACT,
-            event_type="tool_event" if turn.internal_tool else "initiative_stimulus" if turn.envelope and turn.envelope.source == "initiative" else "idle_stimulus" if turn.idle else "external_input",
+            event_type=source_event,
+            source_ids=revision_sources,
             content={
                 "text": turn.recorded_text,
                 **({"envelope": turn.envelope.to_dict()} if turn.envelope else {}),
-                "stimulus": STIMULUS_IDLE if turn.idle else STIMULUS_SPEECH,
+                "stimulus": "slow_revision" if turn.internal_revision else STIMULUS_IDLE if turn.idle else STIMULUS_SPEECH,
                 "objects": dict(turn.objects),
-                "source": "tool" if turn.internal_tool else "idle" if turn.idle else turn.speaker.label,
+                "source": "匠石续办" if turn.internal_revision else "tool" if turn.internal_tool else "idle" if turn.idle else turn.speaker.label,
                 **({'tool_task_ids': list(turn._tool_event_ids), 'owner_id': turn.speaker.object_id} if turn.internal_tool else {}),
                 "object_id": turn.speaker.object_id,
                 "object_status": turn.speaker.status,
@@ -300,7 +308,7 @@ class SubjectTurnMixin:
         turn.activity_id = new_id()
         turn.recall_request = self._recall_request(subject_id, turn.text, turn.speaker, turn.envelope, turn.profile, turn.activity_id, turn.fact.id)
         turn.recall_prefetch = self._start_recall_prefetch(subject_id, turn.speaker, turn.profile, turn.recall_request)
-        if turn.envelope is not None and not turn.internal_tool:
+        if turn.envelope is not None and not turn.internal_tool and not turn.internal_revision:
             from jshi.recognition.acquaintance import acquaintance_store
             ids=[u.input_id for u in turn.envelope.current_utterances if u.input_id]
             acquaintance_store(self).provenance(subject_id,turn.fact.id,ids or (turn.envelope.input_id,))
@@ -314,7 +322,7 @@ class SubjectTurnMixin:
                 turn.observed_environment = self.vision.store.latest_completed(subject_id)
         if turn.observed_environment and self.vision and turn.observed_environment.get('reason') != 'recall_image':
             from jshi.vision.store import description_current
-            scene_candidate = (not turn.idle and not turn.internal_tool and bool(turn.text.strip())
+            scene_candidate = (not turn.idle and not turn.internal_tool and not turn.internal_revision and bool(turn.text.strip())
                                and turn.observed_environment.get('reason') != 'observation_result'
                                and description_current(turn.observed_environment, datetime.now().timestamp()))
             turn.retained = self.vision.store.bind(subject_id, turn.fact.id, turn.observed_environment['id'],
@@ -323,7 +331,7 @@ class SubjectTurnMixin:
                 self.vision.store.error(subject_id, '记忆照片预算已满或媒体不可用，本轮未新增照片关联')
         turn.clock.sub("①视觉关联")
         turn.inbound = None
-        if not turn.idle and not turn.internal_tool:
+        if source_event == 'external_input':
             turn.inbound = self.activity_ledger.append_external(
                 subject_id,
                 actor_object_id=turn.speaker.actor_object_id,
@@ -335,7 +343,7 @@ class SubjectTurnMixin:
         turn.clock.sub("①活动账本")
 
         # 新对象落库（通过门禁后）：暂定档案，来源 = 输入事实 id
-        if not turn.internal_tool and self.profiles.get(turn.speaker.object_id) is None and turn.speaker.reason != "voice_pending" and not (turn.envelope and turn.envelope.speaker.status == "unknown"):
+        if not turn.internal_tool and not turn.internal_revision and self.profiles.get(turn.speaker.object_id) is None and turn.speaker.reason != "voice_pending" and not (turn.envelope and turn.envelope.speaker.status == "unknown"):
             self.object_system.ensure_provisional(
                 object_id=turn.speaker.object_id,
                 label=turn.speaker.label,
@@ -490,7 +498,7 @@ class SubjectTurnMixin:
         turn.activity = Activity(
             id=turn.activity_id,
             subject_id=subject_id,
-            kind=ActivityKind.INTERNAL if turn.internal_tool else ActivityKind.EXTERNAL,
+            kind=ActivityKind.INTERNAL if turn.internal_tool or turn.internal_revision else ActivityKind.EXTERNAL,
             trigger=fact.id,
         )
         self.repository.add_activity(turn.activity)
@@ -532,6 +540,7 @@ class SubjectTurnMixin:
             kind=CognitiveKind.PERCEPTION,
             content=(
                 ("工具内部事件：" + turn.recorded_text) if turn.internal_tool else
+                ("匠石续办原事项：" + turn.recorded_text) if turn.internal_revision else
                 ("自主审视：无新原话，当前在场情况按现场材料判断" if turn.idle else f"对方表达：{turn.recorded_text}")
             ),
             epistemic_status=EpistemicStatus.ACCEPTED,
@@ -559,11 +568,17 @@ class SubjectTurnMixin:
         spelling = acquaintance_store(self).spelling_options(subject_id, person) if person else ()
 
         turn.phase('cognition')
-        turn.response, turn.working_recalled = self._cognize(
-            subject_id, turn.activity, turn.current, turn.perception, clock=turn.clock,
-            on_reply=turn.deliver_verbal if turn.on_verbal is not None and not spelling and not
-                (turn.current.question_snapshot or {}).get('refs') else None,
-        )
+        snap = turn.current.situation_snapshot or {}
+        ids = ([u.input_id for u in turn.envelope.current_utterances] +
+               list(filter(None, (turn.envelope.input_id, turn.envelope.visual_snapshot_id,
+                                  turn.envelope.visual_field_anchor)))) if turn.envelope else []
+        with self.field_writers.writing(subject_id, '主任知作答，可提议更新认识场', ids,
+                                       turn.text, base=snap.get('revision')):
+            turn.response, turn.working_recalled = self._cognize(
+                subject_id, turn.activity, turn.current, turn.perception, clock=turn.clock,
+                on_reply=turn.deliver_verbal if turn.on_verbal is not None and not spelling and not
+                    (turn.current.question_snapshot or {}).get('refs') else None,
+            )
         tool_ids = dict(turn.current.tool_codes)
         if turn.response.tool_intent is not None:
             work_ids = dict(turn.current.work_codes)
@@ -786,6 +801,8 @@ class SubjectTurnMixin:
             handling = tuple({**item, "disposition": "deferred", "work_complete": False,
                               "reason": "silent_operation_not_delivered" if turn.silent_operation else "awaiting_voice_delivery"}
                              if item.get("disposition") == "answered" else item for item in handling)
+        if turn.action_allowed is not None and not turn.action_allowed():
+            handling, consumed = (), ()
         if handling:
             consumed = self.tool_service.handle_results(
                 subject_id, speaker.object_id if speaker else "", handling,
@@ -804,7 +821,7 @@ class SubjectTurnMixin:
             handled_ids,
         )
         from jshi.recognition.acquaintance import acquaintance_store
-        if not turn.internal_tool:
+        if not turn.internal_tool and not turn.internal_revision:
             acquaintance_store(self).provenance(subject_id,turn.activity.id,
                 [item['input_id'] for item in current.input_items if item.get('input_id')])
         if hasattr(self.tool_service, 'work_index'):
@@ -812,6 +829,7 @@ class SubjectTurnMixin:
                 self.tool_service.work_index.attempt_notices(handled_ids)
             else:
                 self.tool_service.work_index.acknowledge_notices(handled_ids)
-        self._intake_tool_if_requested(subject_id, turn.activity, speaker, response,
-                                       current.input_text, envelope=turn.envelope)
+        if turn.action_allowed is None or turn.action_allowed():
+            self._intake_tool_if_requested(subject_id, turn.activity, speaker, response,
+                                           current.input_text, envelope=turn.envelope)
         # 阶段⑦ 收尾：关闭本活动。30 失败不影响完成。

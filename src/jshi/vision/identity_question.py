@@ -14,14 +14,18 @@ def asks_identity(text, name):
                           text, re.I))
 
 
-_ADDRESSEE_NAME = r'(?:(?:怎么|如何|怎样)称呼[你您]|[你您](?:叫(?:什么|啥)(?:名字)?|怎么称呼)|[你您]的(?:名字|姓名|称呼))'
-_DIRECT_NAME = re.compile(r'(?:^|[，,。！？!?—])\s*(?:(?:我该|请问|请|方便|能不能|能否|能|可以|可否|再|说一遍|'
+_ADDRESSEE_NAME = r'(?:(?:怎么|如何|怎样)称呼[你您]|[你您](?:叫(?:什么|啥)(?:名字)?|怎么称呼|是哪位)|[你您]的(?:名字|姓名|称呼))'
+_DIRECT_NAME = re.compile(r'(?:^|[，,。！？!?—])\s*(?:(?:我还不知道|我该|请问|请|方便|能不能|能否|能|可以|可否|再|说一遍|'
                           r'说说|告诉我|一下|请教|该)\s*)*' + _ADDRESSEE_NAME + r'(?:吗|呢|呀|啊|么)?[？?]')
 _NAME_REMINDER = re.compile(
     r'(?:^|[，,。！？!?])\s*(?:(?:我)?(?:之前|刚才|先前|刚刚|前面)?(?:我)?问过(?:[你您])?(?:该)?' + _ADDRESSEE_NAME +
     r'[，,]\s*[你您](?:还|仍)?(?:没有|没|未)(?:回(?:答)?我|告诉我|说)|'
     r'(?:[你您](?:还|仍)(?:没有|没|未)(?:告诉我|说)|我还在等[你您](?:告诉我|说))[，,\s]*(?:我)?(?:该)?'
     + _ADDRESSEE_NAME + r')[。！!.？?\s]*$')
+
+
+def asks_addressee_name(text):
+    return bool(_DIRECT_NAME.search(text))
 
 
 def single_face(store, subject, frame):
@@ -42,7 +46,7 @@ def single_face(store, subject, frame):
     if len(found) != 1:
         return None
     face = found[0]
-    if (not face.get('face') or face.get('ambiguous') or face.get('object_id')
+    if (not face.get('face') or face.get('ambiguous') or face.get('track_disagreement') or face.get('object_id')
             or not re.fullmatch(r'F[0-9]+',face['face'])):
         return None
     return (scope['field_stream'], scope['start_seq']), face['face'], scope['captured']
@@ -166,7 +170,7 @@ class FaceQuestion:
         if self.earlier_spoken:
             return self.earlier_spoken
         return next((sentence.strip() for sentence in re.findall(r'[^。！？!?]+[？?]', self.spoken)
-                     if _DIRECT_NAME.search(sentence) or self.name and asks_identity(sentence,self.name)), '')
+                     if asks_addressee_name(sentence) or self.name and asks_identity(sentence,self.name)), '')
 
     def renewed_by(self, spoken):
         return bool(self.played and _NAME_REMINDER.search(spoken))

@@ -55,7 +55,10 @@ def test_direct_reply_restores_name_before_display_and_playback(tmp_path):
         seen.append(items[0].text)
     async def emit(kind, **kwargs):
         seen.append(kwargs['text'])
-    fake = SimpleNamespace(process=SimpleNamespace(_timings_path=tmp_path / 'timings.jsonl'),
+    class DirectHost(SimpleNamespace):
+        _bind_expression = VoiceConversation._bind_expression
+
+    fake = DirectHost(process=SimpleNamespace(_timings_path=tmp_path / 'timings.jsonl'),
                            subject_id='stone', voice_timings={}, debug_history=[], reply_input_ids={},
                            restore_codes=lambda text: text.replace('P3', 'lux'), _start_plan=start, emit=emit)
     utterance = SimpleNamespace(received_at_ms=None, input_id='input')

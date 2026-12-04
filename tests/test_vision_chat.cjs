@@ -1,7 +1,7 @@
 const assert=require('node:assert/strict');
 const VisionChat=require('../src/jshi/app/vision_chat.js');
 class Element {
-  constructor(){this.children=[];this.dataset={};this.classList={add(){}};this.videoWidth=640;this.videoHeight=480;}
+  constructor(){this.children=[];this.dataset={};this.style={setProperty:(k,v)=>this.style[k]=v};this.classList={add(){}};this.videoWidth=640;this.videoHeight=480;}
   appendChild(child){this.children.push(child);return child;}
   setAttribute(name,value){this[name]=value;}
   insertBefore(child,before){this.children.splice(this.children.indexOf(before),0,child);}
@@ -24,6 +24,9 @@ async function main(){
   assert.equal(first,second);await Promise.resolve();
   assert.equal(calls,1);
   release({getTracks:()=>[{stop:()=>stops++}]});assert.equal(await first,true);
+  const heightSlider=chat.card.node.children[0].children.find(x=>x.textContent==='画面高度').children[0];
+  heightSlider.value='21';heightSlider.oninput();
+  assert.equal(nodes.get('vision-dock').style['--preview-height'],'21dvh');
   chat.viewCamera();assert.equal(chat.card.node.dataset.display,'normal');assert.equal(nodes.has('media-view'),false);assert.equal(calls,1);
   const expand=chat.card.node.children[0].children.find(x=>x.textContent==='收起');
   assert.equal(expand['aria-pressed'],'true');expand.onclick();assert.equal(chat.card.node.dataset.display,'compact');

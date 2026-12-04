@@ -119,3 +119,23 @@ def test_prewarm_sends_no_text_and_reuses_transport():
         assert cloud._tts.last_metrics['connect_ms'] < 1
         await cloud.close()
     asyncio.run(run())
+
+
+def test_prewarm_replaces_expiring_socket_before_next_reply(monkeypatch):
+    clock = [10.0]
+    monkeypatch.setattr('jshi.voice.tts_ws.monotonic', lambda: clock[0])
+    async def exercise():
+        http = HTTP()
+        cloud = VolcVoice(VoiceConfig('secret'), http)
+        try:
+            assert [part async for part in cloud.synthesize('早上好。')]
+            clock[0] += 6
+            await cloud.prepare_synthesis()
+            assert len(http.connections) == 2 and http.connections[0].closed
+            assert http.connections[1].events == [1]
+            clock[0] += 3
+            assert [part async for part in cloud.synthesize('我在。')]
+            assert len(http.connections) == 2
+        finally:
+            await cloud.close()
+    asyncio.run(exercise())

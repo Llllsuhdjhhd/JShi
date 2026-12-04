@@ -288,16 +288,26 @@ def test_independent_review_stays_advice_and_next_jev_receives_it(process):
                 await asyncio.wait_for(c.turn_queue.join(), 3)
                 await asyncio.wait_for(c.write_queue.join(), 3)
                 await asyncio.wait_for(c.person_review_queue.join(), 3)
+            async def finish_playback(text):
+                reply = next(m for m in messages if m['type'] == 'reply' and m['text'] == text)
+                for phase in ('started', 'completed'):
+                    await c.acknowledge({'reply_id':reply['reply_id'], 'segment':0, 'phase':phase})
+                assert c.delivery.snapshot()['state'] == 'completed'
+
             await c.accept(Transcript('我是 lux', 'A', 0, 1800, True))
             await finish()
+            await finish_playback('听到了。')
             await c.accept(Transcript('我还要接着说', 'B', 2000, 2800, True, identity_uncertain=True))
             await finish()
-            assert '待定声音' in written[1]
-            assert 'lux（上下文推测）' not in written[1]
+            second_write = next(line for line in written if '我还要接着说' in line)
+            assert '待定声音' in second_write
+            assert 'lux（上下文推测）' not in second_write
             response = next(message for message in messages if message['type'] == 'reply' and '继续说吧' in message['text'])
             assert response['items'][0]['target_ids'] == ()
             from jshi.models.prompt import build_user
-            assert '前文与本批证据' not in build_user(writer.requests[1])
+            second_request = next(request for request in writer.requests if '我还要接着说' in request.input_text)
+            assert '前文与本批证据' not in build_user(second_request)
+            await finish_playback('继续说吧')
             await c.accept(Transcript('下一句', 'C', 3000, 3800, True, identity_uncertain=True))
             await finish()
             assert 'person_review' not in json.loads(calls[-1])

@@ -50,7 +50,7 @@ class FaceReferences:
                 (select 1 from samples where subject=? and frame=?)""",(subject,frame,description[:1000],subject,frame))
 
     def match_or_enroll(self, subject, feature, image, *, observed_at=None, frame='', capture='', collect=True,
-                        review_known=False, defer_matched_sample=False):
+                        review_known=False, defer_matched_sample=False, allow_new=True):
         with self.lock, sqlite3.connect(self.path) as c:
             rows = c.execute('select f.face,f.object_id,s.feature,s.hash from faces f join samples s on s.subject=f.subject and s.face=f.face where f.subject=?', (subject,)).fetchall()
             scores = {}
@@ -92,6 +92,8 @@ class FaceReferences:
                 if match is not None and score >= self.config.face_match_threshold:
                     return {'face':match, 'object_id':identities[match], 'certainty':'tentative',
                             'ambiguous':True, 'score':round(score,3), 'gap':round(gap,3)}
+                if not allow_new:
+                    return {'face':'', 'object_id':'', 'certainty':'unknown'}
                 if not collect:
                     return {'face':'','object_id':'','certainty':'unknown','reference_collection':'disabled'}
                 number = c.execute('select count(*) from faces where subject=?', (subject,)).fetchone()[0] + 1
@@ -180,6 +182,9 @@ class FaceReferences:
                     raise ValueError('another face in this frame already matches the specified person')
             if old_owner and old_owner != object_id and basis != 'manual':
                 raise ValueError('existing identity conflict requires manual correction')
+            if not old_owner and basis != 'manual' and c.execute(
+                    'select 1 from faces where subject=? and object_id=? limit 1', (subject, object_id)).fetchone():
+                raise ValueError('该人物已有另一张登记面孔，本次未独立匹配，需核对后再关联')
             latest = c.execute("""select l.seq,r.reason from face_labels l left join face_label_reasons r
                 on r.seq=l.seq where l.subject=? and l.face=? order by l.seq desc limit 1""",
                 (subject, face)).fetchone()
@@ -238,6 +243,9 @@ class TrackMatch:
     last_seen: float
     checked: float
     match: dict
+    recheck: bool = False
+    challenger: tuple = ()
+    body_box: list | None = None
 
 
 def _face_overlap(a, b):
@@ -268,6 +276,15 @@ class LocalFaces:
         self.matches = {}
         self.review_candidates = None
 
+    def bound_objects(self, subject, faces):
+        from jshi.recognition.face_register import read_face_register
+        if self.references is not None:
+            return self.references.bound_objects(subject, faces)
+        # Only synchronize lazy initialization. Once open, a name lookup need not
+        # wait for the detector or for alignment of the current camera frame.
+        with self.track_lock:
+            return read_face_register(self.root, subject, references=faces)
+
     def _detect(self, image):
         import cv2
         import numpy as np
@@ -275,19 +292,31 @@ class LocalFaces:
             self.detector = cv2.FaceDetectorYN.create(self.config.face_detector_model, '', (320,320), .9)
             self.recognizer = cv2.FaceRecognizerSF.create(self.config.face_recognizer_model, '')
         decoded = cv2.imdecode(np.frombuffer(image, np.uint8), cv2.IMREAD_COLOR)
-        height, width = decoded.shape[:2]
-        self.detector.setInputSize((width,height))
-        _, faces = self.detector.detect(decoded)
-        found = []
-        for face in faces if faces is not None else ():
-            x,y,w,h = face[:4]
-            if min(w,h) < self.config.face_min_size:
-                continue
-            found.append({'box':[round(float(max(0,min(1,v))),3) for v in (x/width,y/height,(x+w)/width,(y+h)/height)],
-                          'landmarks':face})
-        return decoded, found
+        # Some camera streams deliver landscape pixels with the face on its side.
+        # Align the portrait in detector coordinates, but track it in camera coordinates.
+        for rotation in (None, cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE):
+            view = decoded if rotation is None else cv2.rotate(decoded, rotation)
+            height, width = view.shape[:2]
+            self.detector.setInputSize((width, height))
+            _, faces = self.detector.detect(view)
+            found = []
+            for face in faces if faces is not None else ():
+                x, y, w, h = face[:4]
+                if min(w, h) < self.config.face_min_size:
+                    continue
+                left, top, right, bottom = x / width, y / height, (x+w) / width, (y+h) / height
+                if rotation == cv2.ROTATE_90_CLOCKWISE:
+                    box = (top, 1-right, bottom, 1-left)
+                elif rotation == cv2.ROTATE_90_COUNTERCLOCKWISE:
+                    box = (1-bottom, left, 1-top, right)
+                else:
+                    box = (left, top, right, bottom)
+                found.append({'box': [round(float(max(0, min(1, v))), 3) for v in box], 'landmarks': face})
+            if found:
+                return view, found
+        return decoded, []
 
-    def _measure(self, decoded, face, subject, observed_at, frame, capture, *, defer_sample=False):
+    def _measure(self, decoded, face, subject, observed_at, frame, capture, *, defer_sample=False, allow_new=True):
         if not self.config.portrait_enabled and not (self.root/'face_references.sqlite3').is_file():
             return {'face':'', 'object_id':'', 'certainty':'unknown', 'reference_collection':'disabled'}
         if self.references is None:
@@ -303,7 +332,7 @@ class LocalFaces:
         match = self.references.match_or_enroll(subject, feature, sample, observed_at=observed_at,
                                                frame=frame, capture=capture, collect=self.config.portrait_enabled,
                                                review_known=self.review_candidates is not None and bool(frame),
-                                               defer_matched_sample=defer_sample)
+                                               defer_matched_sample=defer_sample, allow_new=allow_new)
         if '_review_candidates' in match:
             match['_review_image'] = sample
         return match
@@ -320,12 +349,22 @@ class LocalFaces:
             people = [p for p in detections if p.get('class') == 'person' and len(p.get('box', ())) == 4]
             # Entering, leaving or replacing a participant can leave the same track at
             # the same position. Recheck the actual faces at that transition.
-            population = (len(found), len(people), raw_person_count, frozenset(p.get('track') for p in people))
+            single = len(people) == 1 and raw_person_count in (None, 1) and len(found) <= 1
+            population = (1 if single else len(found), len(people), raw_person_count, frozenset(p.get('track') for p in people))
             scope = (subject, track_view, population)
             tracks = [_person_track(face['box'], people) for face in found]
             counts = Counter(tracks)
             prior = self.matches if scope == self.track_scope and track_view and not view_changed else {}
             self.track_scope, self.matches = scope, {}
+            if single and not found and observed_at is not None:
+                # No visible face to report. Keep the last measurement briefly when
+                # the same single body remains, and remeasure as soon as a face returns.
+                for track, old in prior.items():
+                    body = people[0]['box']
+                    if (0 < observed_at - old.last_seen <= 4.5 and observed_at - old.checked <= 30
+                            and old.body_box and _face_overlap(old.body_box, body) >= .6):
+                        self.matches[track] = TrackMatch(old.box, observed_at, old.checked, old.match,
+                                                         recheck=True, body_box=body)
             result = []
             pending = []
             capture = track_view[1] if isinstance(track_view, tuple) and len(track_view) == 2 else ''
@@ -333,21 +372,46 @@ class LocalFaces:
                 box = face['box']
                 stable_track = track is not None and counts[track] == 1 and track_view and observed_at is not None
                 previous = prior.get(track) if stable_track else None
+                body_box = people[0]['box'] if single else None
                 # A gap, overlapping trajectories, or a discontinuous face position requires a fresh sample.
-                reuse = (previous is not None and 0 < observed_at - previous.last_seen <= 4
+                reuse = (previous is not None and not previous.recheck and 0 < observed_at - previous.last_seen <= 4
                          and observed_at - previous.checked < 12 and _face_overlap(previous.box, box) >= .5
                          and not any(_face_overlap(p.box, box) > .15 for t, p in prior.items() if t != track))
                 if reuse:
                     match = previous.match
-                    self.matches[track] = TrackMatch(box, observed_at, previous.checked, match)
+                    self.matches[track] = TrackMatch(box, observed_at, previous.checked, match, body_box=body_box)
                     result.append({'box':box, 'face':match['face'], 'object_id':match.get('object_id',''),
                                    'certainty':match['certainty'], 'track':track, 'basis':'人体轨迹延续',
                                    **({'prior_face_observation':match['prior_face_observation']} if match.get('prior_face_observation') else {}),
                                    'check_age_s':round(observed_at - previous.checked)})
                 else:
-                    match = self._measure(decoded, face, subject, observed_at, frame, capture, defer_sample=len(found) > 1)
+                    body_overlap = _face_overlap(previous.body_box, body_box) if single and previous and previous.body_box else 0
+                    continuous = (single and previous is not None and 0 < observed_at - previous.last_seen <= 4.5
+                                  and (body_overlap >= .8 or _face_overlap(previous.box, box) >= .25
+                                       or body_overlap >= .6 and _face_overlap(previous.box, box) >= .1))
+                    match = self._measure(decoded, face, subject, observed_at, frame, capture,
+                                          defer_sample=len(found) > 1 or continuous, allow_new=not continuous)
                     pending_sample = match.pop('_pending_sample', None)
                     candidates = match.pop('_review_candidates', ())
+                    if continuous and (match.get('ambiguous') or match.get('face') != previous.match['face']):
+                        # A run of low-quality or nearly tied matches cannot outvote
+                        # a clear measurement of the same continuously tracked body.
+                        minimum = max(self.config.face_match_threshold,
+                                      (previous.match.get('score') or 0) - self.config.face_match_gap)
+                        candidate = (match.get('face') if not match.get('ambiguous')
+                                     and (match.get('score') or 0) >= minimum else '')
+                        crop = pending_sample[1] if pending_sample else face.get('image', image)
+                        signature = sha256(crop).digest()
+                        corroborated = (candidate and previous.challenger and previous.challenger[0] == candidate
+                                        and previous.challenger[1] != signature)
+                        if not corroborated:
+                            self.matches[track] = TrackMatch(box, observed_at, previous.checked, previous.match,
+                                recheck=True, challenger=(candidate, signature) if candidate else (), body_box=body_box)
+                            result.append({'box':box, 'track':track, 'face':previous.match['face'],
+                                'object_id':previous.match.get('object_id',''), 'certainty':'tentative',
+                                'basis':'人体轨迹延续', 'track_disagreement':True,
+                                'check_age_s':round(observed_at - previous.checked)})
+                            continue
                     if candidates:
                         sample = match.pop('_review_image')
                         self.review_candidates(subject, frame, observed_at, track_view, track, box, sample, candidates)
@@ -358,7 +422,8 @@ class LocalFaces:
                     if pending_sample is not None:
                         pending.append((direct, pending_sample))
                     if stable_track and match.get('face') and not match.get('ambiguous'):
-                        self.matches[track] = TrackMatch(box, observed_at, observed_at, match)
+                        self.matches[track] = TrackMatch(box, observed_at, observed_at, match,
+                            recheck=bool(single and not previous and not match.get('object_id')), body_box=body_box)
             # One identity cannot establish two people at once. Resolve the whole frame
             # before extending any previously enrolled face with another person's crop.
             from .evidence import conflicting_face_matches

@@ -1,6 +1,8 @@
 """Explicit, scoped changes of understanding; never fabricated utterances."""
 from collections.abc import Mapping
 
+from .scene_context import FIELD_KINDS, SCENE_GROUNDING_RULE
+
 
 SCENE_UPDATES_SCHEMA = {
     'type': 'array', 'maxItems': 2,
@@ -19,13 +21,12 @@ SCENE_UPDATES_SCHEMA = {
     }, 'required': ['scope', 'understanding', 'basis'], 'additionalProperties': False},
 }
 
-from .scene_context import SCENE_GROUNDING_RULE
-
 
 def scoped_scene_schema(refs):
     base = SCENE_UPDATES_SCHEMA['items']
     props = {k:v for k,v in base['properties'].items()
              if k not in {'scope_ref','recheck_ref','decision','supersedes','evidence_refs'}}
+    props['kind'] = {'type':'string','enum':list(FIELD_KINDS)}
     if scopes := refs.get('scopes'):
         props['scope_ref'] = {'type':'string','enum':list(scopes)}
     if reviews := refs.get('reviews'):
@@ -77,6 +78,8 @@ def parse_scene_updates(value):
             item[key] = text.strip()
         if len(item) != 3:
             continue
+        if row.get('kind') in FIELD_KINDS:
+            item['kind'] = row['kind']
         if 'operation' in row:
             if row['operation'] not in ('start', 'end', 'clear'):
                 continue

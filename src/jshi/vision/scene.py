@@ -148,10 +148,18 @@ _LOCATION_STATEMENT = re.compile(
     r'此(?:处|地)(?:是|叫(?:作|做)?)|(?:我(?:们)?|咱们)(?:现在|目前|此刻)?(?:所在的地方(?:是|叫)|身处|位于|在))'
     r'(?P<place>[^，,。！？?!、；;\s]{1,32})')
 
+_RECALL_ASIDE = re.compile(
+    r'(?:我(?:们)?(?:之前|以前|上次|刚才)?(?:好像|应该|已经)?(?:跟你|和你|向你|给你)?'
+    r'(?:说过|提过|讲过|介绍过|说起过)(?:了)?(?:吧|呀|啊|吗)?|你(?:还)?记得吗)[。！？?!]*')
+
 
 def place_answer(text):
     """Parse a complete naming statement. A bare demonstrative still needs a grounded referent."""
-    statement = text.strip().rstrip('。！!').strip()
+    statement = text.strip()
+    clauses = re.split(r'[，,。；;]', statement, maxsplit=1)
+    if len(clauses) == 2 and _RECALL_ASIDE.fullmatch(clauses[1].strip()):
+        statement = clauses[0]
+    statement = statement.rstrip('。！!').strip()
     statement = re.sub(r'(?<=[\u4e00-\u9fff])[呀啊呢]$', '', statement)
     match = _LOCATION_STATEMENT.fullmatch(statement)
     if not match or match['place'].startswith(('不是', '不在', '不确定')) or match['place'].endswith(('吗','么','吧')):
@@ -400,17 +408,20 @@ def returning_place(c, subject, frame, cells, earlier_visit=None):
     keys = {term for clause in clauses for term in query_terms(_detail_text(clause)) if len(term) > 1}
     if not keys:
         return None
+    # Phone source IDs include an ephemeral pairing ID. The lens remains meaningful.
+    phone = re.fullmatch(r'phone-[0-9a-f]+-(user|environment)', current['source'])
+    phone_pattern = 'phone-*-'+phone[1] if phone else ''
     rows = c.execute("""with keys as (select value from json_each(?)), views as (
             select p.rowid as fact,p.feature,p.layout,p.feature_snapshot as snapshot,p.feature_pattern as pattern
-            from place_facts p where p.subject=? and p.source=? and p.feature_key in keys
+            from place_facts p where p.subject=? and p.feature_key in keys
             union all select fact,feature,layout,snapshot,pattern from place_view_features where feature_key in keys)
         select p.place,p.place_id,v.feature,p.observation,p.speaker_label,p.spoken_at,p.captured,v.layout,
                p.basis as observation_source,v.snapshot as visual_source,
                s.captured as feature_captured,s.description,v.pattern as feature_pattern
         from views v join active_place_facts p on p.fact_order=v.fact join snapshots s on s.id=v.snapshot
-        where p.subject=? and p.source=? and (p.capture!=? or s.captured<?) and max(s.captured,p.captured)<?
-        order by s.captured desc limit 65""", (json.dumps(sorted(keys)),subject,current['source'],subject,current['source'],
-            current['capture_id'],earlier_visit,current['captured'])).fetchall()
+        where p.subject=? and (p.source=? or (?!='' and p.source glob ?)) and (p.capture!=? or s.captured<?) and max(s.captured,p.captured)<?
+        order by s.captured desc limit 65""", (json.dumps(sorted(keys)),subject,subject,
+            current['source'],phone_pattern,phone_pattern,current['capture_id'],earlier_visit,current['captured'])).fetchall()
     if len(rows) > 64:
         return {'status':'unknown', 'references':[]}
     matched = None
@@ -532,7 +543,12 @@ def participant_context(recent, snapshot, object_codes):
     for row in recent:
         if row['faces']:
             previous.update(people(json.loads(row['faces'])))
+    from .evidence import frame_faces, previous_face_observation
     notes = []
+    for face in frame_faces(snapshot.get('analysis', ()), snapshot.get('frame'), snapshot.get('captured')):
+        prior = previous_face_observation(face)
+        if prior:
+            notes.append(face['face'] + '（姓名未关联）：' + prior)
     if now:
         notes.append('当前图中的已关联面孔：' + '、'.join(sorted(now)))
     if candidates - now:

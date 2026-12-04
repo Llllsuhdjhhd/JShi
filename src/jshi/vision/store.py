@@ -432,6 +432,28 @@ class VisionStore:
                 if scene and scene == observed_places.scene_at(c,subject,row[0]):
                     return scene
 
+    def preceding_place_frame(self, subject, frame, capture, place, candidates):
+        """Find a recent spatial observation in the exact witnessed visit named on this frame."""
+        if not candidates:
+            return ''
+        with self.db() as c:
+            scene = observed_places.scene_at(c, subject, frame, witness=True)
+            anchor = c.execute('select captured from frames where subject=? and id=? and capture_id=?',
+                               (subject, frame, capture)).fetchone()
+            if not scene or not anchor:
+                return ''
+            visit = observed_places.visit_key(subject, scene)
+            if not c.execute('select 1 from witnessed_place_names where subject=? and visit=? and at=? and named=?',
+                             (subject, visit, anchor['captured'], place)).fetchone():
+                return ''
+            for candidate in candidates:
+                seen = c.execute('select captured from frames where subject=? and id=? and capture_id=?',
+                                 (subject, candidate, capture)).fetchone()
+                if (seen and 0 <= anchor['captured'] - seen['captured'] <= self.config.recent_scene_seconds
+                        and observed_places.scene_at(c, subject, candidate, witness=True) == scene):
+                    return candidate
+        return ''
+
     def active_place_sources(self, subject, place):
         """Ground a stored sighting only in place reports that are still active."""
         with self.db() as c:
@@ -674,9 +696,20 @@ class VisionStore:
                 do update set frame=excluded.frame""", (subject,place,signature,frame))
 
     def record_place(self, subject, frame, place, feature, observation, basis, detections=(), *,
-                     feature_snapshot='', anchor='', speech_window=(), speaker_label='', spoken_at=None):
+                     feature_snapshot='', anchor='', speech_window=(), speaker_label='', spoken_at=None,
+                     selected_place='', current_capture=''):
         with self.db() as c:
             c.execute('begin immediate')
+            if current_capture:
+                # Reject a stale camera or a changed visit before attaching an operator's choice.
+                latest = c.execute("""select f.id,f.captured,f.field_stream from sample_current u
+                    join frames f on f.id=u.frame join live_capture l on l.subject=u.subject
+                    where u.subject=? and f.capture_id=l.capture_id and l.capture_id=? and f.source!='photo'""",
+                    (subject, current_capture)).fetchone()
+                if not latest or not image_current(dict(latest), time()) or (latest['id'] != frame and
+                        (not (scene := observed_places.scene_at(c, subject, frame, witness=True))
+                         or scene != observed_places.scene_at(c, subject, latest['id'], witness=True))):
+                    raise ValueError('当前画面已切换，请刷新后重新选择')
             if speech_window and not feature_snapshot:
                 # The speaker can identify the place before a vision model describes it.
                 # Bind only a contemporaneous camera exposure from this input's frozen stream.
@@ -755,6 +788,8 @@ class VisionStore:
             # similar storefront cannot establish that two visits share an address.
             if prior.get('place') == place and prior['status'] in ('reported','consistent'):
                 scope_id = prior.get('place_id') or scope_id
+            if selected_place:
+                scope_id = selected_place
             previous = c.execute('select place from active_place_facts where subject=? and frame=? limit 1',
                                  (subject,frame)).fetchone()
             if previous is None or previous[0] != place:
@@ -771,7 +806,7 @@ class VisionStore:
             learn_preceding_views(c, subject, frame, self.config)
             observed_places.link_name(c, subject, frame, scope_id)
 
-            if speech_window and not feature:
+            if (speech_window or current_capture) and not feature:
                 # Processing speech and describing a frame can finish in either order.
                 snapshots = c.execute("""select s.id from frames origin join frames f
                     on f.subject=origin.subject and f.field_stream=origin.field_stream
@@ -787,7 +822,7 @@ class VisionStore:
 
     def _complete_pending_place(self, c, subject, snapshot):
         """Attach one later independent feature to the last named place in this uninterrupted visit."""
-        row = c.execute("""select p.fact_order,p.feature,p.feature_snapshot,p.spoken_at,p.place,s.description,s.detections,
+        row = c.execute("""select p.fact_order,p.feature,p.feature_snapshot,p.spoken_at,p.basis,p.place,s.description,s.detections,
             s.frame,f.asset,exists(select 1 from field_selections fs where fs.stream=f.field_stream and coalesce(fs.witness_start,fs.start_seq)>old.rowid
                 and (fs.captured,fs.seq)<=(f.captured,f.rowid)) as scene_break
             from snapshots s join frames f on f.id=s.frame join active_place_facts p
@@ -804,7 +839,8 @@ class VisionStore:
                 and coalesce(json_extract(x.field_record,'$.place_relation')!='same',
                     x.change_degree='high' or json_extract(x.field_record,'$.scene_relation') in ('new','uncertain')))
             order by p.captured desc,p.fact_order desc limit 1""", (snapshot, subject, self.config.recent_scene_seconds)).fetchone()
-        if not row or row['feature'] or not (row['feature_snapshot'] or row['spoken_at']) or row['scene_break']:
+        if not row or row['feature'] or row['scene_break'] or not (
+                row['feature_snapshot'] or row['spoken_at'] or row['basis'].startswith('sidebar-place:')):
             return
         layout = layout_signature(json.loads(row['detections']))
         details = visual_details(row['description'])

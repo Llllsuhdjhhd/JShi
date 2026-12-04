@@ -52,7 +52,7 @@ class StepInputStore:
         capability: dict | None = None,
         source_refs=(),
     ) -> None:
-        if purpose not in {"subject_activity", "write_zone", "voice_jev", "voice_jev_entry", "voice_jev_identity", "voice_jev_prepare", "voice_jev_handoff", "voice_person_review", "voice_jev_scene", "voice_jev_reply", "voice_preparation", "introspection"}:
+        if purpose not in {"subject_activity", "write_zone", "voice_jev", "voice_jev_entry", "voice_jev_identity", "voice_jev_prepare", "voice_jev_handoff", "voice_person_review", "voice_jev_scene", "voice_jev_reply", "voice_jev_work_review", "voice_preparation", "introspection"}:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         digest = _hash(system_text)
@@ -104,7 +104,7 @@ class StepInputStore:
             facts = row['capability']
             stage = {'subject_activity': '主认知', 'voice_jev_entry': '入口判断',
                      'voice_jev_prepare': '回应准备', 'voice_jev_handoff': '快思考交接', 'voice_jev_identity': '人物核对',
-                     'voice_jev_reply': '快答', 'voice_jev_scene': '交往写场'}.get(row['purpose'], '快思考')
+                     'voice_jev_reply': '快答', 'voice_jev_work_review': '续办交付核对', 'voice_jev_scene': '交往写场'}.get(row['purpose'], '快思考')
             status = '模型已返回' if row['kind'] == 'capability_receipt' else '请求已组装，返回未确认'
             moment = datetime.fromisoformat(row['at']).astimezone().strftime('%Y-%m-%d %H:%M')
             selected[key] = (f'{moment} {stage}（{status}）：' +

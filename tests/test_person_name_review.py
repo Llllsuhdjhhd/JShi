@@ -10,6 +10,13 @@ from jshi.voice.identity import VoiceIdentities
 from tests.test_voice import process
 
 
+def test_unavailable_review_store_keeps_a_confirmed_profile_under_its_current_name(process):
+    ids = VoiceIdentities(process.profiles, 'stone', 'visit')
+    known = process.profiles.get('lux-id')
+    assert ids.review_name(known, '小何', 'spoken')
+    assert not ids.review_name(known, 'lux', 'same-name')
+
+
 def test_self_report_cannot_rename_familiar_person_or_be_promoted_by_repeating_the_attribution(process, monkeypatch):
     ids = VoiceIdentities.for_process(process, 'stone', 'together')
     state = ids.acquaintance
@@ -39,6 +46,10 @@ def test_self_report_cannot_rename_familiar_person_or_be_promoted_by_repeating_t
     report, = claim_review_material(ids, 'u', ['lux-id'])
     assert report['相处经验'] == '曾与我一同布置房间。' and report['旧事'] == '以前一起谈过布置。'
     assert report['原档称呼'] == '陆信' and report['已有肖像'] == '已登记的描述肖像。'
+    current = process.situation.current('stone', 'together')
+    questions = process.situation_questions.read('stone', current['process_id'])['context']
+    assert len(questions) == 1 and '陆广' in questions['Q1']['疑问']
+    assert report['面孔登记'] == '原档尚无已关联面孔'
     assert read == [('lux-id',)]  # Same-utterance retries reuse the scoped receipt.
     # An independent correction naming the real speaker can still move this one claim.
     ids.attribute_name_claim('u', replace(speaker, object_id='other', label='陆广', method='manual_annotation'))
@@ -208,3 +219,15 @@ def test_retry_and_undo_of_earlier_link_preserve_a_later_speaker_correction(proc
     with store.connect() as db:
         assert db.execute('select person,receipt from spoken_name_witnesses where input_id=?',
                           ('said',)).fetchall() == [('third','selection')]
+
+def test_confirmed_speaker_can_answer_a_played_name_question_without_being_renamed(process):
+    ids = VoiceIdentities.for_process(process, 'stone', 'visit')
+    who = SpeakerEvidence('mic','lux-id','lux','recognized','voiceprint_match',.9,'known')
+    ids.name_question_played('lux-id', '你知道怎么称呼他吗？')
+    assert not ids.name_answer(who,'小陈。')
+    ids.name_question_played('lux-id', '你是哪位？')
+    name = ids.name_answer(who,'小陈。')
+    assert name == '小陈'
+    ids.introduce('mic',name,basis='name_answer',speaker=who,input_id='answer',original_text='小陈。')
+    assert ids.acquaintance.name_claim('stone','visit','answer')['certainty'] == 'possible'
+    assert not ids.name_answer(who,'后续话') and process.profiles.get('lux-id').label == 'lux'

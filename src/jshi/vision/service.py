@@ -1,3 +1,4 @@
+import re
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -887,7 +888,8 @@ class VisionService:
         place, needs_question = answer
         if explicitly_locates(line.text) or named_here:
             return attributed_place(place, line.text, cls._place_speaker([line]))
-        recent = dialogue().recent(subject, session=session, cutoff=line.recorded_start_at_ms, exclude=(line.input_id,))
+        recent = dialogue().recent(subject, session=session, session_only=True, group_replies=True,
+                                   cutoff=line.recorded_start_at_ms, exclude=(line.input_id,))
         last = recent[-1] if recent else {}
         # Displayed fragments can share a delivery timestamp. A question may
         # precede a second sentence describing the still unnamed place.
@@ -895,12 +897,29 @@ class VisionService:
         topic = []
         for row in reversed(recent):
             if (row.get('who') != '匠石' or row.get('scope') or row.get('basis') not in delivered
-                    or row['at'] != last['at'] or not 0 <= line.recorded_start_at_ms - row['at'] <= 120000):
+                    or row.get('reply_group', row['at']) != last.get('reply_group', last['at'])
+                    or not 0 <= line.recorded_start_at_ms - row['at'] <= 120000):
                 break
             topic.append(row['text'])
         place_subject = line.text.strip().startswith(('这里是','这儿是','这个地方是','此处是','此地是'))
         if (place_subject or relative_place(place) == '家') and any(map(asks_current_place, topic)):
             return attributed_place(place, line.text, cls._place_speaker([line]))
+        # The human may have asked us first. A delivered admission that we
+        # cannot place the scene leaves that question open for their answer.
+        if topic and (place_subject or relative_place(place) == '家'):
+            unanswered = any(re.search(r'(?:说不上来|不知道|不清楚|认不出)(?:具体)?(?:是|在)?哪[里儿]'
+                                       r'|(?:具体)?(?:是|在)哪[里儿](?:我)?(?:说不上来|不知道|不清楚)', text)
+                             for text in topic)
+            for row in reversed(recent):
+                if row.get('who') == '匠石':
+                    continue
+                if row.get('scope') or not 0 <= line.recorded_start_at_ms - row['at'] <= 120000:
+                    break
+                if re.fullmatch(r'[嗯哦噢好的是对啊呀，,。！!\s]+', row['text']):
+                    continue
+                if unanswered and asks_current_place(row['text']):
+                    return attributed_place(place, line.text, cls._place_speaker([line]))
+                break
         question = ''
         if (last.get('who') == '匠石' and last.get('basis') == '已播' and not last.get('scope')
                 and 0 <= line.recorded_start_at_ms - last['at'] <= 120000):

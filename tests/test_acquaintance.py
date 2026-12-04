@@ -135,10 +135,12 @@ def test_independent_confirmation_supersedes_weak_name_only_while_supported(proc
     assert state.possible_names_for('stone', ['lux-id']) == {'lux-id': ['陆信']}
 
 
-def test_confirmed_self_report_from_weak_track_is_findable_and_revisable(process):
+@pytest.mark.parametrize('profile_status,held', [('confirmed', True), ('provisional', False)])
+def test_confirmed_self_report_from_weak_track_is_findable_and_revisable(process, profile_status, held):
     from dataclasses import replace
     from jshi.voice.identity import VoiceIdentities
     from jshi.recognition import CarrierEntry, ObjectProfileRepository
+    process.profiles.update_status('lux-id', profile_status)
     ids = VoiceIdentities(process.profiles, 'stone', 'one', process.repository)
     weak = replace(ids.resolve('0', cluster_id='local'), method='voice_continuity')
     ids.introduce('0', '陆兴', speaker=weak, input_id='report', original_text='我就是陆兴啊。')
@@ -147,11 +149,16 @@ def test_confirmed_self_report_from_weak_track_is_findable_and_revisable(process
     strong = ids.resolve('another-track', voiceprint_id='local:lux', confidence=.9)
     ids.attribute_name_claim('report', replace(strong, method='score_confirmation'))
     reloaded = ObjectProfileRepository(process.repository.path)
-    stored, = reloaded.find_by_names('陆兴')
-    assert stored.object_id == 'lux-id' and stored.label == 'lux' and stored.aliases == ('陆兴',)
+    stored = reloaded.get('lux-id')
+    assert stored.label == 'lux'
     assert reloaded.find_by_carrier('voiceprint', 'local:lux') == stored
     ids.introduce('0', '陆兴', speaker=weak, input_id='report', original_text='我就是陆兴啊。')
-    assert ids.acquaintance.context('stone', 'lux-id')['reported_name'] == '陆兴'
+    if held:
+        assert not stored.aliases and not reloaded.find_by_names('陆兴')
+        assert ids.acquaintance.name_claim('stone', 'one', 'report')['certainty'] == 'possible'
+    else:
+        assert stored.aliases == ('陆兴',) and reloaded.find_by_names('陆兴') == (stored,)
+        assert ids.acquaintance.context('stone', 'lux-id')['reported_name'] == '陆兴'
     ids.attribute_name_claim('report', ids.unassigned)
     assert not reloaded.find_by_names('陆兴')
     claim = ids.acquaintance.name_claim('stone', 'one', 'report')
@@ -213,6 +220,7 @@ def test_spelled_name_survives_recurring_asr_variants_and_person_reassignment(pr
 
     state = AcquaintanceStore(process.repository.path)
     who = 'lux-id'
+    process.profiles.update_status(who, 'provisional')
     voice = SpeakerEvidence('a', who, 'lux', 'recognized', 'voiceprint_match')
     ids = VoiceIdentities(process.profiles,'stone','visit',process.repository)
     for iid, name in [('first','陆信'),('second','陆兴')]:

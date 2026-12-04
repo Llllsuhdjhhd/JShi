@@ -2,6 +2,7 @@
 
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 import json
 import math
 from pathlib import Path
@@ -86,11 +87,16 @@ def _compact(fields, session_id, now, people, places, field_chars, interaction_f
         relevance = budget.recency(now, field['occurred_at'], 3600 if durable else 600)
         strength = 1 + 0.5 * same_session + 0.5 * durable + min(len(field['evidence']), 3) / 6
         score = relevance * strength + anchored * (2 if durable else relevance)
+        if same_session and support.get('kind') == '约定' and not field['live']:
+            score += 2 * budget.recency(now, field['occurred_at'], 3600)
         if score < 0.25:
             continue
         value = space.material(state, now, compact=True) if state else review.excerpt(field['value'])
         if name == VISUAL_INTERACTION:
             value = f"约{round(now-field['occurred_at'])}秒前的采样：{value}"
+        if support.get('kind'):
+            moment = datetime.fromtimestamp(field['occurred_at']).strftime('%m-%d %H:%M')
+            value = f"〔{support['kind']}〕{value}（依据时间 {moment}）"
         group = _group(field, session_id)
         if field['live'] and same_session and relevance < 0.5:
             group = '本次会话较早所见（当前待核）'
@@ -110,7 +116,13 @@ def _compact(fields, session_id, now, people, places, field_chars, interaction_f
     has_overview = bool(session_id and summary and summary['session_id'] == session_id and
                         any(r[0] == SUMMARY_SCOPE for r in candidates))
     detail_chars = field_chars // 3 if has_overview else field_chars
+    shown = set()
     for name, value, group, _, _ in candidates:
+        row = fields[name]
+        duplicate = (group, value, tuple(sorted(row['evidence'])), tuple(row['support'].get('person_ids', ())),
+                     row['support'].get('place_id'))
+        if name not in priority and duplicate in shown:
+            continue
         if core_chars >= 60 and name in priority:
             value = review.excerpt(value, core_chars)
         chars = budget.cost({name:value}) + (budget.cost(group) + 3 if group not in context else 1)
@@ -121,6 +133,7 @@ def _compact(fields, session_id, now, people, places, field_chars, interaction_f
                 detail_chars -= chars
             context.setdefault(group, {})[name] = value
             selected[name] = group
+            shown.add(duplicate)
             field_chars -= chars
     return context, selected
 
@@ -161,6 +174,8 @@ _VISIBLE = "e.status in ('applied','partial','started','ended','reviewed')"
 
 class SituationStore:
     def __init__(self, path):
+        from .handoff import FieldWriters
+        self.writers = FieldWriters()
         self.place_experiences = None
         self.bound_face_owners = None
         self.active_place_sources = None
@@ -358,7 +373,7 @@ class SituationStore:
         return self.apply(proposal)
 
     def name_observed_space(self, subject_id, frozen, *, scene, label, place_id, quote, input_id,
-                            snapshot, frame, at):
+                            snapshot, frame, at, compared_frame=''):
         """Attach a grounded spoken name to the observed scene in the answering turn's process."""
         if not (frozen.get('process_id') and frozen.get('session_id') and scene and label and place_id
                 and quote and input_id and snapshot and frame):
@@ -366,7 +381,7 @@ class SituationStore:
         proposal = self.propose(subject_id, session_id=frozen['session_id'], process_id=frozen['process_id'],
             base_revision=frozen['revision'], source=space.NAMING_SOURCE, source_id=input_id, occurred_at=at,
             changes={SPATIAL_SCOPE:label}, field_sources={SPATIAL_SCOPE:{'scene':list(scene),'reason':quote}},
-            evidence=(input_id,snapshot,frame), place_id=place_id, live_fields=(SPATIAL_SCOPE,))
+            evidence=_ids((input_id,snapshot,frame,compared_frame)), place_id=place_id, live_fields=(SPATIAL_SCOPE,))
         return self.apply(proposal)
 
     def display(self, subject_id, session_id, *, questions=None):
@@ -376,18 +391,30 @@ class SituationStore:
             baseline = self._fields(c, subject_id, head['process_id'])
             fields = []
             now = time()
-            _, visible, space_state = self._shared_view(c, subject_id, baseline, session_id, now, (), (), budget.FIELD_CHARS)
+            compact, visible, space_state = self._shared_view(c, subject_id, baseline, session_id, now, (), (), budget.FIELD_CHARS)
             for name, group in visible.items():
                 row = baseline[name]
                 state = space_state if name == SPATIAL_SCOPE else None
-                fields.append({'name':name, 'value':space.material(state, now, compact=False) if state else row['value'],
-                               'group':group})
+                value = space.material(state, now, compact=False) if state else row['value']
+                fields.append({'name':name, 'value': value, 'group':group})
+            current_questions = questions.open_items(c, subject_id, head['process_id']) if questions else []
+            if budget.cost([fields,current_questions]) > budget.VIEW_CHARS:
+                for item in fields:
+                    item['value'] = compact[item['group']][item['name']]
+                room = budget.VIEW_CHARS - budget.cost(fields) - 3
+                shown = []
+                for item in current_questions:
+                    size = budget.cost(item) + 1
+                    if size <= room:
+                        shown.append(item)
+                        room -= size
+                current_questions = shown
             detail_fields = [
                 {'name':name, 'value':row['value'], 'group':'本次会话留存的线索（按记录先后倒序）'}
                 for name, row in sorted(baseline.items(), key=lambda item:item[1]['revision'], reverse=True)
                 if name not in visible and session_id and row['session_id'] == session_id]
             return {'revision': head['revision'], 'detail_fields':detail_fields,
-                    'questions': questions.open_items(c, subject_id, head['process_id']) if questions else [],
+                    'questions': current_questions,
                     'fields':fields}
 
     def propose(self, subject_id, *, session_id, source, source_id, occurred_at, changes,
@@ -511,6 +538,7 @@ class SituationStore:
                 'person_ids':list(meta.get('person_ids',p.person_ids if len(p.person_ids)<=1 or not meta else ())),
                 'occurred_at':meta.get('occurred_at',p.occurred_at),
                 'evidence':list(meta.get('evidence',p.evidence)), 'reason':meta.get('reason',''),
+                **({'kind':meta['kind']} if meta.get('kind') else {}),
                 'scope_ref':meta.get('scope_ref',''), 'supersedes':bool(meta.get('supersedes')),
                 'decision':meta.get('decision',''), 'review_id':(meta.get('recheck') or {}).get('id')}
 
@@ -675,6 +703,8 @@ class SituationStore:
                 if visual_write and state == prior_space:
                     continue
                 support['space'] = state
+            if assertion.get('kind'):
+                support['kind'] = assertion['kind']
             support.update(person_ids=assertion['person_ids'],place_id=assertion['place_id'])
             assertion['support'] = support
             review.register(c,p.subject_id,target,name,revision)
@@ -690,7 +720,12 @@ class SituationStore:
 
     def apply(self, proposal):
         p = proposal
-        with self._transaction(write=True) as c:
+        lanes = {'quick_speech': '快思考', 'quick_visual': '视觉快思考', 'interaction_writer': '快思考写场',
+                 'main_cognition': '主任知', 'visual_space': '视觉观察'}
+        lane = lanes.get(p.source, '现场更新') + '正在提交认识场'
+        with (self.writers.writing(p.subject_id, lane, (*p.evidence, p.source_id),
+                                   '、'.join(k for k, _ in p.changes), base=p.base_revision),
+              self._transaction(write=True) as c):
             seen = c.execute("""select * from situation_events where subject_id=? and source=? and source_id=?""",
                             (p.subject_id,p.source,p.source_id)).fetchone()
             if seen:
@@ -756,13 +791,13 @@ class SituationStore:
                 result.setdefault(rev,set()).add(name)
             return result
 
-    def named_visits(self, subject, place):
+    def named_visits(self, subject, place=None):
         with self._transaction() as c:
-            rows = c.execute("""select n.* from situation_visit_names n where subject=? and place=?
+            rows = c.execute("""select n.* from situation_visit_names n where subject=?1 and (?2 is null or place=?2)
                 and revision=(select max(revision) from situation_visit_names later
                   where later.subject=n.subject and later.visit=n.visit)
                 and not exists(select 1 from situation_invalidations i where i.subject=n.subject
-                  and i.revision=n.revision and i.field=?)""",(subject,place,SPATIAL_SCOPE))
+                  and i.revision=n.revision and i.field=?3)""",(subject,place,SPATIAL_SCOPE))
             return [(r['visit'],set(json.loads(r['evidence'])),r['revision']) for r in rows]
 
     def place_person_experiences(self, subject, place, *, people, limit):
@@ -817,6 +852,21 @@ class SituationStore:
             if len(result) == limit:
                 break
         return result
+
+    def latest_place_statement(self, subject, place):
+        """A confirmed name is inspectable while its experience review is queued."""
+        with self._transaction() as c:
+            row = c.execute("""select e.source, f.value from situation_events e, json_each(e.field_details) f
+                where e.subject_id=? and e.place_id=? and e.source in ('spoken_place','place_statement')
+                and e.status in ('applied','partial','started') and f.key in (?, '地点陈述')
+                and json_extract(f.value,'$.value') is not null and not coalesce(json_extract(f.value,'$.historical_only'),0)
+                and e.source_id in (select value from json_each(f.value,'$.evidence'))
+                and not exists(select 1 from situation_invalidations i where i.subject=e.subject_id
+                    and i.revision=e.revision and i.field=f.key) order by e.revision desc limit 1""",
+                (subject,place,SPATIAL_SCOPE)).fetchone()
+        if row:
+            detail = json.loads(row['value'])
+            return detail['support'].get('reason') if row['source'] == 'spoken_place' else detail['value']
 
     def witnessed_place(self, subject, place):
         """Retrieve the latest directly supported observation or testimony for this place."""

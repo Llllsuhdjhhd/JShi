@@ -43,6 +43,7 @@ class JudgeMaterial:
     started: float = field(init=False)
     visual_contact: object = None
     situation: object = None
+    work_ticket: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -58,14 +59,109 @@ class JudgeRun:
 
 
 class VoiceJudgmentMixin:
+    def field_handoff(self, reading=None, inputs=()):
+        writers = getattr(self.process, 'field_writers', None)
+        if not writers:
+            return {}
+        material = writers.material(self.subject_id, self.session_id, reading, inputs)
+        pending = self.process.pending_scene.snapshot(self.subject_id)
+        if pending:
+            material['慢思考片场尚待整理事件数'] = len(pending)
+        with self.jev_scene_store.lock:
+            pending_fast = len(self.jev_scene_store.state['events'])
+        if pending_fast:
+            material['快思考片场尚待整理事件数'] = pending_fast
+        return material
+
+    async def apply_reviewed_playback(self, reply_id, choice):
+        if not reply_id or not self.delivery.accepts(reply_id):
+            return
+        if choice == 'pause':
+            if self.delivery.pause():
+                await self.emit('pause', reply_id=reply_id)
+        elif choice == 'continue':
+            if not self.speech_active() and not self.entry_scheduler.schedule.blocks_start() and self.delivery.resume():
+                await self.emit('resume', reply_id=reply_id)
+        elif choice == 'stop':
+            if self.tts_task and not self.tts_task.done():
+                self.tts_task.cancel()
+            self.pending_voice = False
+            self.delivery.stop('reviewed_playback')
+            self.slow_work.finish(self.reply_epochs.get(reply_id), calculation=False, failed=True)
+            await self.emit('stop', reply_id=reply_id, reason_id='reviewed_playback')
+
     async def _settle_judgment(self, current, decision, record, items, *, origin, explicit_stop=False):
         """Apply semantic control before the caller handles playback and queue ownership."""
         control = record.get('control')
         if origin == 'typed' and not control and decision.action == 'stop':
             control = 'stop'
         stopped = control in {'stop', 'redirect'} and not record.get('control_applied')
-        if stopped:
+        ids = [u.input_id for u in current]
+        valid_judgment = bool(record.get('judged') and not record.get('stale_causes')
+                              and not record.get('failure_kind') and not record.get('timed_out')
+                              and not record.get('work_error'))
+        if explicit_stop and self.slow_work.material(ids):
+            await self.settle_slow_work(ids, {}, defer_flush=True)
+            await self.apply_reviewed_playback(self.delivery.snapshot().get('reply_id'), 'stop')
+            return False, False
+        if (not record.get('reviewed_work') and not valid_judgment and not explicit_stop
+                and any(iid in self.waiter_rechecks for iid in ids)):
+            # The old work has closed. A failed recheck still owns these inputs;
+            # forwarding them through the ordinary fail-open path could answer twice.
+            self.unsettled_work_inputs.update((u.input_id, u) for u in self._latest_utterances(current))
+            self._capture_jev_inputs(current, items)
+            return False, False
+        if record.get('reviewed_work'):
+            valid = valid_judgment
+            # ASR can correct the same input ID while the older request is still running.
+            # The corrected request owns its review guard.
+            if 'source' in (record.get('stale_causes') or ()):
+                # Another ASR version owns the corrected word. Its unchanged batch
+                # neighbours still need a decision if their original ticket is open.
+                ticket = record.get('work_ticket') or {}
+                for u in current:
+                    serial = ticket.get(u.input_id)
+                    if serial is not None and any(w.pending.get(u.input_id) == serial
+                            for w in self.slow_work.current.values() if not w.closed):
+                        self.unsettled_work_inputs[u.input_id] = u
+                return False, False
+            if not valid and not record.get('legacy_single_gate'):
+                await self.settle_slow_work(ids, {}, ticket=record.get('work_ticket'), defer_flush=True)
+                self.unsettled_work_inputs.update((u.input_id, u) for u in current)
+                self._capture_jev_inputs(current, items)
+                self.record('slow_work_handoff_pending', {'input_ids':ids, 'reason':
+                            record.get('work_error') or record.get('failure_kind') or '待重新判断'})
+                return False, False
+            ref_ids = {f'I{n}': iid for n, iid in enumerate(record.get('input_ids', ids), 1) if iid in ids}
+            links = {ref_ids[ref]: w for ref, w in (record.get('work_links') or {}).items() if ref in ref_ids}
+            coverage = record.get('work_coverage') if valid and (record.get('direct_reply') or record.get('waiting_reply')) else {}
+            claim = (record.get('prompt_activity_id') or 'jev-' + ids[0]) if coverage else None
+            applied = await self.settle_slow_work(ids, record.get('work_updates', {}) if valid else {},
+                reason=record.get('reason', ''), defer_flush=True, ticket=record.get('work_ticket'),
+                links=links if valid else {},
+                inputs={u.input_id:(u.speaker.label, u.text, u.speaker.object_id) for u in current},
+                utterances={u.input_id:u for u in current},
+                coverage=coverage, claim_id=claim, work_target=record.get('work_target', ''))
+            if not applied and (record.get('work_target') or links or coverage):
+                self._preserve_background(current)
+                return False, False
+            if valid and applied:
+                record['linked_input_ids'] = links
+                if claim:
+                    record['expression_claim'] = claim
+                playback = record.get('work_playback') or ('stop' if control == 'stop' else '')
+                await self.apply_reviewed_playback(record.get('reviewed_reply_id'), playback)
+            stopped = False
+        elif stopped:
             await self.stop('semantic_' + control)
+        if record.get('judged') and not record.get('failure_kind'):
+            for iid in ids:
+                self.unsettled_work_inputs.pop(iid, None)
+        if valid_judgment and record.get('route') == 'main':
+            rechecks = {iid: material[0] for iid in ids if (material := self.waiter_recheck_material((iid,)))}
+            if rechecks:
+                record['waiter_handoff'] = rechecks
+        self._finish_waiter_rechecks(current, valid=valid_judgment or explicit_stop)
         if origin == 'speech':
             self._capture_jev_inputs(current, items, entry_status='rule' if explicit_stop else None,
                                      interaction=record.get('interaction'))
@@ -98,7 +194,7 @@ class VoiceJudgmentMixin:
             return False, stopped
         if control == 'keep' and record.get('route') not in {'main', 'self_reply'}:
             if origin != 'typed':
-                self._preserve_background(current)
+                self._preserve_background([u for u in current if u.input_id not in record.get('linked_input_ids', {})])
             return False, stopped
         if origin == 'typed' and not record.get('judged') and not record.get('fallback_to_main'):
             self._preserve_background(current)
@@ -110,13 +206,17 @@ class VoiceJudgmentMixin:
         if deferred and action in {'ignore', 'resume', 'stop'}:
             self.unreported_jev.extend(calls)
         if action in {'ignore', 'resume'}:
-            self._preserve_background(current)
+            linked = calls[-1].get('linked_input_ids', {}) if calls else {}
+            self._preserve_background([u for u in current if u.input_id not in linked])
             self._capture_jev_inputs(current, items)
             if not deferred:
                 self.unreported_jev.extend(calls)
-            await self.noise()
+            if not (calls and calls[-1].get('reviewed_work')):
+                await self.noise()
             return False, False
         record = calls[-1] if calls else {}
+        if record.get('reviewed_work'):
+            return action != 'stop', False
         interrupt = active and (not calls or
             (record.get('judged') and not record.get('timed_out') and not record.get('identity_only')))
         stopped = action == 'stop' or interrupt
@@ -127,14 +227,20 @@ class VoiceJudgmentMixin:
         return action != 'stop', stopped
 
     async def _judge(self, utterances, speaker, overlap, envelope=None, *, retry_labels=True) -> tuple[InterruptDecision, dict, tuple]:
-        """A judgement invalidated only by scene bookkeeping or its own stop is judged once more."""
+        """Give a stale snapshot or malformed active-work decision one fresh judgment."""
         self.judging = getattr(self, 'judging', 0) + 1
         try:
             decision, record, items = await self._judge_once(utterances, speaker, overlap, envelope, retry_labels)
             causes = set(record.get('stale_causes') or ())
             own_stop = record.get('control_applied') and record.get('applied_epoch') == self.epoch
-            if (causes and causes <= {'generation', 'epoch', 'playback'} and ('epoch' not in causes or own_stop)
-                    and not self.closed):
+            work_input = record.get('reviewed_work') or any(u.input_id in self.waiter_rechecks for u in utterances)
+            invalid_handoff = (work_input and not causes and not self.judge_pending
+                               and any(u.input_id not in self.unsettled_work_inputs for u in utterances)
+                               and (record.get('work_error') or record.get('failure_kind') == 'output_schema'))
+            if (not self.closed and (invalid_handoff or causes and causes <= {'generation', 'epoch', 'playback'}
+                    and ('epoch' not in causes or own_stop))):
+                if invalid_handoff:
+                    causes.add('work_handoff')
                 self.record('voice_jev_stale_retry', {'input_ids': record.get('input_ids', []),
                     'causes': sorted(causes), 'first_activity_id': record.get('prompt_activity_id', '')})
                 applied = record.get('applied_epoch') if record.get('control_applied') else None
@@ -169,7 +275,20 @@ class VoiceJudgmentMixin:
                     scene_text=judgment.delivery.get('jev_scene',''),
                     inputs={row.input_id:row.text for row in utterances},
                     labels_by_id={oid:code for code,oid in self.code_owner.items()})
-        attempt = await self._judge_call(judgment, entry_job, retry_labels)
+        judgment.delivery['field_handoff'] = self.field_handoff(judgment.situation, utterances)
+        ids = [u.input_id for u in utterances]
+        rechecks = self.waiter_recheck_material(ids)
+        if rechecks:
+            judgment.delivery['field_handoff']['仍需重新判断的原话'] = rechecks
+        judgment.delivery['slow_work'] = self.slow_work.begin_review(ids)
+        judgment.work_ticket = self.slow_work.ticket(ids)
+        from contextlib import nullcontext
+        writers = getattr(self.process, 'field_writers', None)
+        reading = judgment.situation
+        with (writers.writing(self.subject_id, '快思考判断新输入，可提议更新认识场',
+                              (u.input_id for u in utterances), ' / '.join(u.text for u in utterances),
+                              base=reading.snap['revision'] if reading else None) if writers else nullcontext()):
+            attempt = await self._judge_call(judgment, entry_job, retry_labels)
         if attempt is None:
             return await self._judge(utterances, speaker, overlap, judgment.envelope, retry_labels=False)
         return await self._judge_record(judgment, attempt, schedule_scope)
@@ -579,7 +698,7 @@ class VoiceJudgmentMixin:
                 return False
             if not is_current():
                 return False
-            if result.control in {'stop', 'redirect'}:
+            if result.control in {'stop', 'redirect'} and not judgment.delivery.get('slow_work'):
                 if judgment.delivery.get('_idle_review') and (judgment.snapshot is not self.active_turn
                         or (self.delivery.snapshot() or {}).get('state') in {'playing','paused','queued'}):
                     return False
@@ -703,6 +822,22 @@ class VoiceJudgmentMixin:
             prompt_policy_version=6, identity_only=bool(result.items) and all(item.identity_only for item in result.items),
             prompt_requested=bool(attempt.sent_requests) if type(self.jev) is VoiceJEV else None,
             control_applied=result.control_applied, applied_epoch=result.applied_epoch, routing_error=result.routing_error)
+        if judgment.situation:
+            record['situation_read_version'] = judgment.situation.snap['revision']
+        if judgment.delivery.get('slow_work'):
+            record['work_ticket'] = judgment.work_ticket
+            record['reviewed_work'] = {ref: card['版本'] for ref, card in judgment.delivery['slow_work'].items()}
+            if not hasattr(self.jev, 'decide_batch'):
+                record['legacy_single_gate'] = True
+            record['work_updates'] = dict(result.work_updates)
+            record['work_target'] = result.work_target
+            record['work_playback'] = result.work_playback
+            record['work_links'] = dict(result.work_links)
+            record['work_coverage'] = dict(result.work_coverage)
+            if not result.work_updates:
+                record['work_error'] = next((s['work_error'] for s in result.stage_records if s.get('work_error')), '')
+            if judgment.state in {'playing', 'paused', 'queued'}:
+                record['reviewed_reply_id'] = (judgment.snapshot or {}).get('reply_id', '')
         if record['failure_kind'] == 'stale' or set(attempt.stale_causes) - {'entry_job'}:
             record['stale_causes'] = attempt.stale_causes
         self.trace_voice_stage('jev_attempt_finished', input_ids=record['input_ids'],
@@ -797,7 +932,7 @@ class VoiceJudgmentMixin:
             await self.emit('notice', text=result.routing_error)
         schedule = self.entry_scheduler.schedule
         matter = schedule.current()
-        if (self.decisions.config['mode'] == 'active' and matter and not matter.cancelled
+        if (not record.get('reviewed_work') and self.decisions.config['mode'] == 'active' and matter and not matter.cancelled
                 and schedule_scope.input_version == matter.input_version
                 and not result.model_error and not result.routing_error and result.judged
                 and result.route != 'wait'):

@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
+from time import time
 from datetime import datetime
 
 from jshi.assembly.port import AssemblyContext, AssemblySpeaker
 from jshi.assembly.sources import PersonExperienceSource, PersonPortraitSource
+from .face_register import read_faces
 
 
 def read_name_background(process, subject, profile, name, input_id):
@@ -16,6 +19,14 @@ def read_name_background(process, subject, profile, name, input_id):
                           portrait_budget_chars=200)
     evidence = {}
     errors = []
+    try:
+        from .photos import PersonPhotos
+        faces = read_faces(process, subject, owner=owner)
+        photos = PersonPhotos(process.repository.path.parent).list(subject, owner, confirmed_only=True)
+        evidence['confirmed_photos'] = [{'text':f'原档有 {len(photos)} 张已确认参考照', 'sources':[p['id'] for p in photos]}] if photos else []
+        evidence['face_references'] = [{'text': '原档已关联面孔：' + '、'.join(faces), 'sources': list(faces)}] if faces else []
+    except sqlite3.Error:
+        errors.append('face_references')
     for source in (PersonPortraitSource(process.memory, budget_chars=200),
                    PersonExperienceSource(process.long_term_experience, budget_chars=500,
                                           reflection_store=process.reflection_memory)):
@@ -62,6 +73,11 @@ def claim_review_material(identities, input_id, candidates):
                 '本句自报': claim['name'], '状态': '称呼待核。这些旧记录与原档人物有关，本句说话人须另行核对。'}
         if first := receipt['first_recorded_encounter']:
             note['最早有记录的接触'] = datetime.fromtimestamp(first).astimezone().date().isoformat()
+        if 'face_references' in history:
+            faces = history['face_references']
+            note['面孔登记'] = faces[0]['text'] if faces else '原档尚无已关联面孔'
+        if photos := history.get('confirmed_photos'):
+            note['档案参考照'] = photos[0]['text']
         for key, label in [('person_portrait', '已有肖像'), ('person_experience', '相处经验'), ('memories', '旧事')]:
             if rows := history.get(key):
                 note[label] = rows[0]['text'][:120]
@@ -95,3 +111,21 @@ def name_evidence_for_utterance(identities, utterance, visible):
     notes = claim_review_material(identities, utterance.input_id, visible)
     spellings = previous_asr_spellings(identities, utterance.input_id, utterance.speaker, visible)
     return {key: entries for key, entries in [('人物档案核对', notes), ('此前听写', spellings)] if entries}
+
+def retain_name_conflict(process, subject, session, profile, name, input_id):
+    """Keep the disputed attribution available when the next speaker is unknown."""
+    now = time()
+    question = f'刚才报称“{name}”的人和原档中称为“{profile.label}”的人是同一位吗？'
+    evidence = 'name-conflict:' + session + ':' + input_id + ':' + profile.object_id
+    snapshot = process.situation.current(subject, session)
+    pid = snapshot['process_id']
+    if not pid:
+        opened = process.situation.ensure_process(subject, session_id=session, source='identity_review',
+            source_id=evidence, occurred_at=now, process_id=pid, base_revision=snapshot['revision'],
+            evidence=(input_id,))
+        pid = opened.get('process_id') if opened['status'] != 'stale' else None
+    if pid:
+        process.situation_questions.accept(subject, pid, {'refs': {}, 'process_id': pid},
+            {'ref':'new', 'scope':'situation', 'action':'retain', 'question':question,
+             'basis':'本句称呼与已有档案冲突。待对照同期面孔、发言归属、相处经验和旧事。'},
+            evidence_id=evidence, occurred_at=now, session_id=session, evidence_refs=(input_id,))

@@ -162,6 +162,14 @@ class VisualArrival:
         cue = visual_cue(environment) if live_observation else ''
         scope = None
         conversation = self.conversation()
+        # Loss of a visible person can invalidate an answer being prepared.
+        # The original measurement has already entered the recognition field.
+        if (environment.get('field') or {}).get('presence_change') == 'not_detected':
+            work = getattr(conversation, 'slow_work', None)
+            if not work or not work.active():
+                return
+            cue = environment['field']['contact']
+            observation_only = False
         independent = (live_observation and environment.get('field') and environment.get('description')
                        and environment.get('model') not in (None, '', 'local')
                        and environment.get('description_frame',environment['frame']) == environment['frame'])
@@ -215,8 +223,9 @@ class VisualArrival:
             context = space_cue if spatial_turn else contact_context(cue)
             if ttl > 0:
                 wakes = conversation.wakeups if conversation else self.text_wakes
+                transition = {'presence_change': True} if (environment.get('field') or {}).get('presence_change') else {}
                 wakes.offer('visual_contact', envelope.input_id, context,
-                            fingerprint=environment['frame'], snapshot=environment['id'], ttl=ttl,
+                            fingerprint=environment['frame'], snapshot=environment['id'], ttl=ttl, **transition,
                             scene_scope=(scope['field_stream'], scope['start_seq']) if scope else ())
                 if spatial_turn:
                     self.space_review.covered = True

@@ -77,9 +77,10 @@ class RecallReprocessingThought(MemoryThought):
 class SituationReviewThought(MemoryThought):
     name = 'situation_review'
     required = ('operations',)
-    instruction = """回顾当前范围的新认识，逐项对照旧经验。每份 E 都须处置；sources 只引支持该项的 E。
+    instruction = """先读这个人、地点或行程已有的经验，再逐项比较新材料改变了哪句话。没有旧经验时可以建立第一条；已有相同意思就沿用。补充、存疑、修正和撤回都要指出对应旧项和依据。每份 E 都须处置；sources 只引支持该项的 E。先判断这次多知道了什么，哪些下次仍能帮助我理解处境、熟悉关系或自然行动。已有认识能说明的细节和普通流水账可合并为一个 skip。
+人物材料也可来自白描形成的经验修订或已接纳的自省，注意其来源和适用条件。给出的同源提示表示有重叠，换种说法不增加独立见证。新解释可以质疑旧判断，只有独立依据才可增强把握；若同一事件还支持一条内容确实不同的新经验，在 add 的 distinct_from 列出同源旧项 A，reason 写明新学到了哪一点。矛盾暂未解开时可将原项修为有条件、待核实的认识。
 op 选 add 新增、merge 合并独立依据、revise 修正、withdraw 撤回、skip 不写。旧条目用本轮 A 代号，merge、revise、withdraw 必须指定 target；add、skip 的 target 为空。
-effect 在 revise、withdraw 时区分 changed（后来才改变）与 mistaken（原判断当时就错了），其他填 none。content 是独立可读的完整新经验，撤回或不写时说明原因。
+effect 在 revise、withdraw 时区分 changed（后来才改变）与 mistaken（原判断当时就错了），其他填 none。content 是独立可读的完整新经验，撤回或不写时说明原因。要留存时，可给 brief（90字内）和 essence（40字内）供不同容量的视图选择；保留时间、适用条件、例外和不确定性，压缩会失真就省略。
 value 选 temporary、impact 或 reusable，reason 说明只对当时有用、对我的具体影响或下次如何使用。普通路过只在行程保留；连续见证的无名停留有明确影响或可复用价值时可保留独立地点经验。
 保留人物与地点归属、适用条件和时间。一次性物品、偶然举动不写成长期特征。进入商店可以是同一行程中的一次停留。品牌、相似装潢和后来知道的商场名不能确定具体门店或回填其他停留，只使用能连回本次观察的归属。"""
     schema = {'type':'object','properties':{'operations':{'type':'array','items':{
@@ -87,7 +88,9 @@ value 选 temporary、impact 或 reusable，reason 说明只对当时有用、�
             'op':{'enum':['add','merge','revise','withdraw','skip']},
             'target':{'type':'string'},'effect':{'enum':['none','changed','mistaken']},
             'value':{'enum':['temporary','impact','reusable']},'reason':{'type':'string'},
-            'content':{'type':'string'},'sources':{'type':'array','items':{'type':'string'}}},
+            'distinct_from':{'type':'array','uniqueItems':True,'items':{'type':'string'}},
+            'content':{'type':'string'},'brief':{'type':'string','maxLength':90},
+            'essence':{'type':'string','maxLength':40},'sources':{'type':'array','items':{'type':'string'}}},
         'required':['op','target','effect','value','reason','content','sources']}}},'required':['operations']}
 
 

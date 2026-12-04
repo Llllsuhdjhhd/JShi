@@ -541,7 +541,14 @@ class JEVSceneWriter:
         if on_request:
             on_request(request)
         try:
-            raw = self.model.generate(request).text
+            from contextlib import nullcontext
+            writers = getattr(self.capability_process, 'field_writers', None)
+            coverage = (i for ref in refs.values() for i in (ref.material_id, *ref.related))
+            summary = next((r['payload'].get('text', '') for r in reversed(snapshot['events']) if r['id'] in included), '')
+            with (writers.writing(subject_id, '快思考写交往片场，可同时提议更新认识场',
+                                  coverage, summary, base=reading.snap['revision'] if reading else None)
+                  if writers else nullcontext()):
+                raw = self.model.generate(request).text
         except Exception as exc:
             from .jev_errors import failure_details
             snapshot['failure'] = failure_details(exc, 'model_call')

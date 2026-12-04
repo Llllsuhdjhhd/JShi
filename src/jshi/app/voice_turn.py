@@ -7,7 +7,7 @@ import logging
 from time import monotonic, time
 from dataclasses import asdict, dataclass, field, replace
 from jshi.capabilities import presentation_actions
-from jshi.core.envelope import InputEnvelope
+from jshi.core.envelope import InputEnvelope, InputPart, SpeakerEvidence
 from jshi.models import ResponseItem, ResponsePlan
 from jshi.voice.timing import stage
 
@@ -30,6 +30,8 @@ class VoiceTurn:
 class VoiceTurnMixin:
     async def _respond(self, envelope, epoch: int) -> ResponsePlan | None:
         loop = asyncio.get_running_loop()
+        original = envelope
+        visual_proof = self.visual_handoffs.get(envelope.input_id)
         if envelope.source == 'initiative' and envelope.visual_snapshot_id:
             handled, plan, envelope = await self._respond_to_scene(envelope, epoch)
             if handled:
@@ -38,10 +40,49 @@ class VoiceTurnMixin:
             from .visual_arrival import prepare_scene_review
             envelope = await prepare_scene_review(envelope, getattr(self.process, 'vision', None),
                                                   self.subject_id, self.environment_scene, self.jev_scene_store)
+        work = self.slow_work.revision_for(envelope)
+        if work and (work.pending or work.revision_paused):
+            wake = self.wake_batches.pop(envelope.input_id, None)
+            handoff = self.visual_handoffs.pop(envelope.input_id, None) or visual_proof
+            self.waiting_revisions[envelope.input_id] = (
+                work, replace(original, jev_calls=envelope.jev_calls), epoch, wake, handoff)
+            return None
+        self.visual_handoffs.pop(envelope.input_id, None)
+        work = self.queued_work.pop(envelope.input_id, None)
+        if work:
+            if work.closed or work.disposition in ('revise', 'end'):
+                return None
+            turn_key = work.key
+            work.phase = '慢思考进行中'
+        else:
+            self.turn_sequence += 1
+            turn_key = (epoch, self.turn_sequence)
+            work = self.slow_work.open(turn_key, envelope)
+            if work is None:
+                return None
+        for ack_key, ids in self.reply_input_ids.items():
+            if (set(ids) == set(work.source_ids) and ack_key not in self.slow_ack_owners
+                    and self.voice_timings.get(ack_key, (None, {}))[1].get('route') == 'waiting_ack'):
+                self.slow_ack_owners[ack_key] = work.key
+                if receipt := self.reply_records.get(ack_key):
+                    snap = receipt.snapshot()
+                    work.note_playback(receipt.reply_id, snap['played_text'], snap['partial_text'],
+                                       acknowledgment=True, audience=self._playback_audience(receipt))
+        if work.version > 1:
+            envelope = replace(envelope, delivery_context='\n'.join(filter(None, (envelope.delivery_context,
+                '【正在修订的同一事项】承接原问题和等答的人，根据已确认的交付只补足仍需处理的目标。'
+                '逐条核对已播的原话及其实际交付对象，受话人未辨明时保留未知。'
+                '若之前列出的余项已向相应的人办完，可以安静结束。已开播但未确认播完的内容保留为未知。\n'
+                + json.dumps(work.card(full=True), ensure_ascii=False)))))
         preparation_started = monotonic()
-        prepared, preparation_route = (None, 'tool_event') if envelope.source == 'tool_event' else await self.preparation.finish(envelope)
+        try:
+            prepared, preparation_route = (None, 'tool_event') if envelope.source == 'tool_event' else await self.preparation.finish(envelope)
+        except BaseException:
+            self.slow_work.finish(turn_key, failed=True)
+            raise
         preparation_finish_ms = round((monotonic() - preparation_started) * 1000)
         if self.closed or epoch != self.epoch:
+            self.slow_work.finish(turn_key)
             return
         from jshi.voice.transcripts import equivalent_input_revision
         if any(self.input_records.get(u.input_id, {}).get('superseded_by') or
@@ -50,14 +91,14 @@ class VoiceTurnMixin:
                for u in envelope.current_utterances):
             self.record('voice_answer_discarded', {'input_ids': [u.input_id for u in envelope.current_utterances],
                         'reason': 'source_changed_during_preparation'})
+            self.slow_work.finish(turn_key)
             return
         preparation_context = json.dumps(prepared.model_material(include_memories=False), ensure_ascii=False) if prepared else ''
         feedback_revision = self.feedback.revision
-        self.turn_sequence += 1
-        turn_key = (epoch, self.turn_sequence)
         if envelope.tool_event_ids:
             self.tool_notice_deliveries[turn_key] = tuple(envelope.tool_event_ids)
-        self.reply_input_ids[turn_key] = [u.input_id for u in envelope.current_utterances]
+        self.reply_input_ids[turn_key] = (list(work.source_ids) if envelope.source == 'slow_revision'
+                                          else [u.input_id for u in envelope.current_utterances])
         self.answer_status[turn_key] = 'running'
         envelope = replace(envelope, screen_avatar=self.screen_avatar, delivery_context='\n'.join(filter(None,
             (envelope.delivery_context, self._answer_handling_context()))))
@@ -65,12 +106,20 @@ class VoiceTurnMixin:
             old_key = next(iter(self.reply_input_ids))
             self.reply_input_ids.pop(old_key)
             self.answer_status.pop(old_key, None)
+            self.slow_ack_owners.pop(old_key, None)
         turn = VoiceTurn(envelope, epoch, turn_key, loop, feedback_revision)
         self._turn_metrics(turn, preparation_started, preparation_finish_ms)
         plan_ready = self._make_plan_ready(turn)
         self._schedule_waiting_ack(turn, preparation_route)
-        result, response, selected = await self._run_experience(turn, prepared, preparation_context, plan_ready)
-        return await self._finish_turn(turn, result, response, selected, plan_ready)
+        try:
+            result, response, selected = await self._run_experience(turn, prepared, preparation_context, plan_ready)
+            plan = await self._finish_turn(turn, result, response, selected, plan_ready)
+        except BaseException:
+            self.slow_work.finish(turn_key, failed=True)
+            raise
+        no_output = not turn.emitted or any(c.get('silent_operation') for c in turn.envelope.jev_calls)
+        self.slow_work.finish(turn_key, output=no_output)
+        return plan
 
     def _turn_metrics(self, turn, preparation_started, preparation_finish_ms):
         turn.began = monotonic()
@@ -143,9 +192,6 @@ class VoiceTurnMixin:
                 return
             turn.emitted = True
             actions = presentation_actions(self.process, self.screen_avatar, plan.items)
-            if actions and turn.epoch == self.epoch and not self.closed:
-                turn.loop.call_soon_threadsafe(lambda: asyncio.create_task(self.emit('embodied',
-                    turn_key=list(turn.turn_key), actions=actions)))
             turn.metrics['model_to_reply_ms'] = round((monotonic() - turn.began) * 1000)
             from jshi.voice.wait_ack import model_key
             level = (turn.envelope.jev_calls[-1].get('main_prompt_hint') or {}).get('level', 1) if turn.envelope.jev_calls else 1
@@ -163,31 +209,284 @@ class VoiceTurnMixin:
             # Only enqueue on the event loop. Neither synthesis nor playback
             # blocks cognition or the independent write-zone call.
             valid = {u.speaker.object_id for u in (*turn.envelope.utterances, *turn.envelope.current_utterances)} | {turn.envelope.speaker.object_id}
+            work = self.slow_work.by_key[turn.turn_key]
+            valid.add(work.owner)
+            valid.update(identity[0] for _, _, *identity in work.waiters.values() if identity)
             items = tuple(ResponseItem(i.channel, i.text, tuple(t for t in (self.object_of(token) for token in i.target_ids) if t in valid))
                           for i in plan.items if i.channel == "verbal" and i.text.strip()
                           and (not i.target_ids or any(self.object_of(t) in valid for t in i.target_ids))) if plan.mode == "respond" else ()
-            if not items:
-                self.answer_status[turn.turn_key] = 'silent'
-                return
-            self.answer_status[turn.turn_key] = 'ready'
-            from jshi.voice.delivery import sentences
-            self.dialogue.plan(self.subject_id, self.session_id + ':' + str(turn.turn_key), self.session_id,
-                [segment for item in items for segment in sentences(item.text)], owner=turn.envelope.speaker.object_id)
-            turn.loop.call_soon_threadsafe(lambda: asyncio.create_task(self._start_main_verbal(turn, items)))
+            def schedule_presentation():
+                task = asyncio.create_task(self._present_slow_plan(turn, actions, items))
+                self.background_tasks.add(task)
+                task.add_done_callback(self.background_tasks.discard)
+            turn.loop.call_soon_threadsafe(schedule_presentation)
         return plan_ready
 
+    def _slow_key(self, key):
+        if key in self.slow_ack_owners:
+            return self.slow_ack_owners[key]
+        if isinstance(key, tuple) and len(key) == 2 and isinstance(key[1], int) and key[1] < 0:
+            return (key[0], -key[1])
+        return key
+
+    def _slow_delivery_allowed(self, key):
+        key = self._slow_key(key)
+        return self.slow_work.permits(key) and key not in self.slow_flush_held
+
+    def _hold_slow_delivery(self, key, kind, callback, *args):
+        work = self.slow_work.by_key.get(key)
+        # Waiting acknowledgments expire with the moment for which they were generated.
+        if work and not work.closed and work.disposition not in ('revise', 'end'):
+            self.slow_candidates[key, kind] = (callback, args)
+            work.phase = '结果待交付'
+            self.answer_status[key] = 'held'
+
+    async def _present_slow_plan(self, turn, actions, items):
+        key = turn.turn_key
+        if self.closed or turn.epoch != self.epoch or key in self.retired_turns:
+            return
+        if not self._slow_delivery_allowed(key):
+            self._hold_slow_delivery(key, 'plan', self._present_slow_plan, turn, actions, items)
+            return
+        work = self.slow_work.by_key[key]
+        if work.needs_coverage_review:
+            reviewed = await self._review_remaining_plan(turn, work, actions, items)
+            if reviewed is None:
+                return
+            actions, items = reviewed
+        if not items and not actions:
+            self.answer_status[key] = 'silent'
+            self.slow_work.finish(key, calculation=False)
+            return
+        work.phase = '结果待交付'
+        if actions:
+            await self.emit('embodied', turn_key=list(key), actions=actions)
+        if items:
+            await self._start_main_verbal(turn, items)
+        else:
+            self.slow_work.finish(key, calculation=False)
+
+    def _recipient_reference(self, oid):
+        label = self.reply_target_name(oid)
+        return f'{self.assign_code(oid, label)}（{label}）' if oid else '受话人未确定'
+
+    def _playback_audience(self, delivery):
+        return [(delivery.texts[i], tuple(self._recipient_reference(oid)
+                        for oid in ((delivery.targets[i] if delivery.targets else ()) or (delivery.object_id,)) if oid))
+                for i in sorted(delivery.completed)]
+
+    async def _review_remaining_plan(self, turn, work, actions, items):
+        from jshi.voice.delivery import sentences
+        segments = [ResponseItem(item.channel, s, item.target_ids) for item in items for s in sentences(item.text)]
+        candidates = [s.text for s in segments] + ['动作：' + action for action in actions]
+        delivered = [{'text': part['原话'], 'recipients': part['受话人']}
+                     for expression in work.delivered_expressions(full=True)
+                     for part in expression['已播片段']]
+        review = getattr(self.jev, 'review_remaining', None)
+        version = work.last_review
+        work.phase = '快思考正在核对已播内容和续办候选'
+        def record_request(request):
+            self.process._record_step_input(request, self.jev.model, subject_id=self.subject_id,
+                                            activity_id='jev-remaining-' + turn.envelope.input_id)
+        decision = None
+        if review:
+            addresses = ['、'.join(self._recipient_reference(t) for t in (s.target_ids or (work.owner,)))
+                         for s in segments]
+            destination = f'委托人 {work.history.original_recipient or work.recipient}，本版受话人 {self._recipient_reference(work.owner)}'
+            if addresses:
+                destination += '。候选各段依次说给 ' + ' / '.join(addresses)
+            remaining = work.remaining
+            uncertain = work.card(full=True).get('已开播但未确认播完')
+            if uncertain:
+                remaining += '\n有起播记录、尚未确认播完的内容：' + uncertain
+            try:
+                decision = await asyncio.to_thread(review, self.subject_id, goal=work.question,
+                    remaining=remaining, delivered=delivered, candidate=candidates,
+                    recipient=destination, on_request=record_request)
+            except Exception:
+                logging.getLogger(__name__).exception('Remaining answer review failed')
+        if self.closed or turn.epoch != self.epoch or work.closed or self.slow_work.current.get(work.ref) is not work:
+            return None
+        if version != work.last_review or not self._slow_delivery_allowed(work.key):
+            self._hold_slow_delivery(work.key, 'plan', self._present_slow_plan, turn, actions, items)
+            if self._slow_delivery_allowed(work.key):
+                await self.flush_slow_work()
+            return None
+        choice = (decision or {}).get('action', 'hold')
+        self.record('slow_work_remaining_review', {'work': work.ref, 'version': work.version,
+                    'decision': decision, 'source_inputs': list(work.source_ids)})
+        if choice == 'keep':
+            work.needs_coverage_review = False
+            work.after_delivery_remaining = decision.get('after_delivery_remaining', '')
+            kept = set(decision['keep_segments'])
+            return ([a for i, a in enumerate(actions, len(segments) + 1) if i in kept],
+                    tuple(s for i, s in enumerate(segments, 1) if i in kept))
+        if choice == 'covered':
+            refs = [delivered[int(ref[1:])-1] for ref in decision['receipt_refs']]
+            audience = set.intersection(*(set(row['recipients']) for row in refs))
+            recipients = {self.code_owner[code] for label in audience
+                          if (code := label.partition('（')[0]) in self.code_owner}
+            work.needs_coverage_review = False
+            work.reason = decision['reason']
+            self._queue_remaining_work(self.slow_work.finish(work.key, calculation=False, delivered=True,
+                                                             recipients=recipients, records=refs))
+            self._schedule_waiter_reviews()
+            return None
+        work.disposition = 'hold'
+        work.reason = (decision or {}).get('reason') or '未取得有效的余项核对，等待新材料'
+        self._hold_slow_delivery(work.key, 'plan', self._present_slow_plan, turn, actions, items)
+        work.phase = '续办候选暂放，等待新材料核对'
+        return None
+
+    async def settle_slow_work(self, input_ids, updates, *, clear_missing=False, reason='', defer_flush=False,
+                               ticket=None, links=None, inputs=None, coverage=None, claim_id=None, work_target=None,
+                               utterances=None):
+        """Apply a decision to the versions actually reviewed, on the conversation event loop."""
+        ids = tuple(input_ids)
+        evidence = ' / '.join(f'{u.speaker.label}：{u.text}' for u in self.scene if u.input_id in ids)
+        applied, fresh = self.slow_work.settle(ids, updates, clear_missing=clear_missing,
+            reason=reason, evidence=evidence, ticket=ticket, links=links or {}, inputs=inputs or {},
+            coverage=coverage or {}, claim_id=claim_id, utterances=utterances)
+        if coverage and claim_id:
+            self.unbound_expressions[claim_id] = asyncio.current_task()
+        for work in applied:
+            if defer_flush:
+                self.slow_flush_held.setdefault(work.key, set()).add(asyncio.current_task())
+            if work.disposition not in ('revise', 'end'):
+                continue
+            for slot in tuple(self.slow_candidates):
+                if slot[0] == work.key:
+                    del self.slow_candidates[slot]
+            remaining = [plan for plan in self.pending_plans if self._slow_key(plan[3]) != work.key]
+            self.pending_plans.clear()
+            self.pending_plans.extend(remaining)
+            self.unplayed_face_questions.pop(work.key, None)
+            current = self.delivery.current
+            if current and self._slow_key(self.reply_epochs.get(current.reply_id)) == work.key and self.delivery.accepts(current.reply_id):
+                self.delivery.stop('slow_work_' + work.disposition)
+                if self.tts_task and not self.tts_task.done():
+                    self.tts_task.cancel()
+                await self.emit('stop', reply_id=current.reply_id, reason_id='slow_work_' + work.disposition)
+            self.answer_status[work.key] = work.disposition
+            if (work.resume_after_review or fresh and work_target is not None and work.ref != work_target
+                    and updates.get(work.ref) == 'revise'):
+                work.resume_after_review = False
+                self._queue_remaining_work(work)
+        self._schedule_waiter_reviews()
+        if not defer_flush:
+            await self.flush_slow_work()
+        return fresh
+
+    def _resume_waiting_revisions(self):
+        for iid, (previous, envelope, epoch, wake, handoff) in tuple(self.waiting_revisions.items()):
+            work = self.slow_work.revision_for(envelope)
+            eligible = work is previous and epoch == self.epoch and not self.closed
+            if eligible and (previous.pending or previous.revision_paused
+                             or getattr(self, '_trace_turn_consumer', None) == iid):
+                continue
+            del self.waiting_revisions[iid]
+            if wake is not None:
+                self.wake_batches[iid] = wake
+            if eligible:
+                if handoff is not None:
+                    self.visual_handoffs[iid] = handoff
+                self.turn_queue.put_nowait((envelope, epoch))
+            elif wake is not None:
+                self._finish_wakeup(iid, False)
+
+    def _bind_expression(self, call, key):
+        claim = call.get('expression_claim')
+        if claim and claim in self.unbound_expressions:
+            self.unbound_expressions.pop(claim)
+            self.covering_expressions[key] = (claim, self.epoch)
+
+    def _queue_remaining_work(self, work):
+        if not work or work.disposition != 'revise' or self.closed:
+            return
+        call = {'ms': 0, 'work_target': work.ref, 'reviewed_work': {work.ref: work.version},
+                'input_ids': list(work.revised_by), 'revision_review': work.revision_review}
+        speaker = SpeakerEvidence('work', work.owner, work.recipient, method='work_recipient')
+        if work.delivered and work.waiters:
+            label, _, *identity = next(iter(work.waiters.values()))
+            speaker = SpeakerEvidence('work', identity[0] if identity else '', label, method='work_recipient')
+        revision = InputEnvelope(self.session_id, 'slow_revision',
+                                 (InputPart('text', work.remaining or work.revision_reason or work.question),),
+                                 speaker, jev_calls=(call,), voice_delivery=True)
+        self.turn_queue.put_nowait((revision, self.epoch))
+
+    def _expression_receipt(self, key, *, delivered=False, played='', partial='', recipients=None):
+        binding = self.covering_expressions.pop(key, None)
+        if binding is None:
+            return
+        claim, epoch = binding
+        delivery = self.reply_records.get(key)
+        remaining = self.slow_work.coverage_receipt(claim, delivered=delivered, played=played,
+                                                    partial=partial, recipients=recipients,
+                                                    receipt_key=delivery.reply_id if delivery else None)
+        if self.closed or epoch != self.epoch:
+            return
+        self._schedule_waiter_reviews()
+        for work in remaining:
+            self._queue_remaining_work(work)
+        self.record('slow_work_expression_receipt', {'expression': claim, 'delivered': delivered,
+                    'played': played, 'partial': partial, 'revisions': [w.ref for w in remaining]})
+
+    async def flush_slow_work(self):
+        self._resume_waiting_revisions()
+        owner = asyncio.current_task()
+        for claim, deciding in tuple(self.unbound_expressions.items()):
+            if deciding is owner:
+                del self.unbound_expressions[claim]
+                self.slow_work.coverage_receipt(claim)
+        for key in tuple(self.covering_expressions):
+            delivery = self.reply_records.get(key)
+            if key in self.retired_turns or delivery and delivery.state in {'stopped', 'failed'}:
+                snap = delivery.snapshot() if delivery else {}
+                self._expression_receipt(key, played=snap.get('played_text', ''), partial=snap.get('partial_text', ''))
+        for key, owners in tuple(self.slow_flush_held.items()):
+            owners.discard(owner)
+            if not owners:
+                del self.slow_flush_held[key]
+        for key, args in tuple(self.waiting_expressions.items()):
+            binding = self.covering_expressions.get(key)
+            if not binding:
+                self.waiting_expressions.pop(key, None)
+            elif self.slow_work.claim_state(binding[0]) != 'waiting':
+                self.waiting_expressions.pop(key, None)
+                await self._start_plan(*args)
+        for slot in tuple(self.slow_candidates):
+            work = self.slow_work.by_key.get(slot[0])
+            if work and (work.closed or work.disposition in ('revise', 'end')):
+                self.slow_candidates.pop(slot, None)
+                continue
+            if self._slow_delivery_allowed(slot[0]) and slot in self.slow_candidates:
+                callback, args = self.slow_candidates.pop(slot)
+                await callback(*args)
+
     async def _start_main_verbal(self, turn, items):
+        if not self._slow_delivery_allowed(turn.turn_key):
+            self._hold_slow_delivery(turn.turn_key, 'verbal', self._start_main_verbal, turn, items)
+            return
         envelope = turn.envelope
         spoken = '\n'.join(i.text for i in items)
         targets = {target for i in items for target in i.target_ids}
         if len(targets) <= 1 and not (envelope.overlap or any(u.overlap for u in envelope.current_utterances)):
             await self._prepare_spoken_face_question(spoken, turn.turn_key, turn.epoch,
                 envelope.visual_snapshot_id, envelope.visual_field_anchor)
-        await self._start_plan(items, envelope.speaker.object_id, turn.epoch, turn.turn_key)
+        work = self.slow_work.by_key[turn.turn_key]
+        await self._start_plan(items, work.owner, turn.epoch, turn.turn_key)
 
     def _schedule_waiting_ack(self, turn, preparation_route):
         if len(turn.envelope.jev_calls) == 1:
             call = turn.envelope.jev_calls[0]
+            if call.get('waiting_ack_started'):
+                from jshi.voice.wait_ack import ack_context
+                turn.envelope = replace(turn.envelope, delivery_context='\n'.join(filter(None,
+                    (turn.envelope.delivery_context, ack_context(call['waiting_reply'])))))
+                return
+            if call.get('expression_claim'):
+                # Its first opportunity expired and the original candidate already owns delivery again.
+                return
             brief = ('我再想一下。' if preparation_route == 'restart' else call.get('waiting_reply', ''))
             if (brief and set(call.get('input_ids', ())) == turn.current_ids
                     and call.get('collection_complete') is not False
@@ -197,11 +496,12 @@ class VoiceTurnMixin:
                 from jshi.voice.wait_ack import ack_context
                 turn.envelope = replace(turn.envelope, delivery_context='\n'.join(filter(None,
                     (turn.envelope.delivery_context, ack_context(brief)))))
-                ack_key = (turn.epoch, -self.turn_sequence)
+                ack_key = (turn.epoch, -turn.turn_key[1])
+                self.slow_ack_owners[ack_key] = turn.turn_key
                 self.reply_input_ids[ack_key] = [u.input_id for u in turn.envelope.current_utterances]
                 self.voice_timings[ack_key] = (monotonic(), {'route':'waiting_ack'})
                 async def short_feedback():
-                    if (turn.emitted or self.closed or turn.epoch != self.epoch or not self.input_idle.is_set() or self.preparation.fragments
+                    if (turn.emitted or self.closed or turn.epoch != self.epoch or not self._slow_delivery_allowed(turn.turn_key) or not self.input_idle.is_set() or self.preparation.fragments
                             or not self.feedback.claim('reconsider_ack' if preparation_route == 'restart' else 'waiting_ack',
                                 turn.feedback_revision, busy=self.delivery.snapshot().get('state') in {'playing','paused','queued'},
                                 speaking=self.speech_active(), overlap=turn.envelope.overlap, enabled=True)
@@ -223,13 +523,14 @@ class VoiceTurnMixin:
                 input_ids=[u.input_id for u in turn.envelope.current_utterances if u.input_id])))
             if stage == 'reconsider':
                 async def reconsider_feedback():
-                    if (turn.emitted or self.closed or turn.epoch != self.epoch or not self.input_idle.is_set() or self.preparation.fragments
+                    if (turn.emitted or self.closed or turn.epoch != self.epoch or not self._slow_delivery_allowed(turn.turn_key) or not self.input_idle.is_set() or self.preparation.fragments
                             or not self.wait_ack_timing.claim_ack()
                             or not self.feedback.claim('reconsider_ack', turn.feedback_revision,
                                 busy=self.delivery.snapshot().get('state') in {'playing','paused','queued'},
                                 speaking=self.speech_active(), overlap=turn.envelope.overlap, enabled=True)):
                         return
-                    ack_key = (turn.epoch, -self.turn_sequence)
+                    ack_key = (turn.epoch, -turn.turn_key[1])
+                    self.slow_ack_owners[ack_key] = turn.turn_key
                     self.reply_input_ids[ack_key] = [u.input_id for u in turn.envelope.current_utterances]
                     self.voice_timings[ack_key] = (monotonic(), {'route':'waiting_ack'})
                     await self._start_plan((ResponseItem('verbal','我再想一下。',(turn.envelope.speaker.object_id,)),),
@@ -245,8 +546,10 @@ class VoiceTurnMixin:
         def experience():
             from jshi.models.call_log import voice_trace
             from jshi.subject.cancellation import generation_scope
-            with voice_trace(self.session_id, [u.input_id for u in turn.envelope.current_utterances if u.input_id],
-                             turn_key=turn.turn_key), generation_scope(lambda: not self.closed and turn.epoch == self.epoch and turn.turn_key not in self.retired_turns):
+            work = self.slow_work.by_key[turn.turn_key]
+            with self.process.field_writers.for_matter(self.session_id, work.ref, work.version), voice_trace(
+                    self.session_id, [u.input_id for u in turn.envelope.current_utterances if u.input_id],
+                    turn_key=turn.turn_key), generation_scope(lambda: not self.closed and turn.epoch == self.epoch and turn.turn_key not in self.retired_turns):
                 call = self.process.experience
                 args = (self.subject_id, turn.envelope.text)
                 if turn.envelope.tool_event_ids:
@@ -258,7 +561,8 @@ class VoiceTurnMixin:
                     on_phase=phase_ready,
                     defer_write=True, code_restore=self.restore_codes,
                     preparation_context=preparation_context, light_finalize=prepared is not None,
-                    action_allowed=lambda: not self.closed and turn.epoch == self.epoch and turn.turn_key not in self.retired_turns,
+                    action_allowed=lambda: not self.closed and turn.epoch == self.epoch
+                        and turn.turn_key not in self.retired_turns and self.slow_work.permits(turn.turn_key),
                     on_conversation_review=review_ready,
                     object_codes={oid: code for code, oid in self.code_owner.items()})
             return result, self.process.last_model_response, result.selected_tool_ids
@@ -310,7 +614,7 @@ class VoiceTurnMixin:
             self.tool_handling[turn.turn_key] = (turn.envelope.speaker.object_id, handling, selected,
                                         response.tool_intent.need if response.tool_intent else "")
             self._confirm_tool_delivery(turn.turn_key)
-        if not turn.emitted and result.action_text:
+        if not turn.emitted and (result.action_text or self.slow_work.by_key[turn.turn_key].needs_coverage_review):
             plan_ready(response.response_plan)
         if not result.response_plan.verbal_text():
             self.tool_notice_deliveries.pop(turn.turn_key, None)

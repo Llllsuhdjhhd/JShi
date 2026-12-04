@@ -234,3 +234,38 @@ def citations(state):
     return list(dict.fromkeys((*state.get('understanding_refs', ()), *state.get('label_refs', ()), *state.get('match_refs', ()), *state.get('comparison_refs', ()),
                                *(ref for v in state.get('views', ()) for ref in v['refs']),
                                *state.get('latest', {}).get('refs', ()))))
+
+def reported_place(snapshot, visual_place='', sampled_at=0):
+    """Resolve the latest explicit place report for this session against its camera evidence."""
+    from .store import SPATIAL_SCOPE
+    if not snapshot.get('session_id'):
+        return visual_place
+    fields = snapshot.get('fields', {})
+    rows = (fields[k] for k in (SPATIAL_SCOPE, '地点陈述') if k in fields)
+    for row in sorted(rows, key=lambda r:r['revision'], reverse=True):
+        if row['session_id'] != snapshot.get('session_id'):
+            continue
+        support = row['support']
+        space = support.get('space') or {}
+        key = space.get('place_id') or support.get('place_id')
+        if key and not space.get('pending') and (
+                not visual_place or row['source_id'].startswith('sidebar-place:') and row['occurred_at'] >= sampled_at):
+            return key
+        break
+    return visual_place
+
+
+def report_key(subject, snapshot, label, origin, *, visual=None):
+    """Continue this grounded visit, even when its name is reported several times."""
+    from jshi.vision.scene import current_place_id, new_place_id, place_name
+    observed = current_place_id(visual or {})
+    current = reported_place(snapshot, observed, (visual or {}).get('captured', 0))
+    if visual and not observed:
+        from .store import SPATIAL_SCOPE
+        row = snapshot['fields'].get(SPATIAL_SCOPE) or {}
+        state = row.get('support', {}).get('space') or {}
+        if row.get('session_id') != snapshot['session_id'] or state.get('pending') or visual.get('frame') not in last_refs(state):
+            current = ''
+    if current and place_name(current) == label:
+        return current
+    return new_place_id(subject, label, origin)

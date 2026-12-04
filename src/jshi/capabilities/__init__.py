@@ -355,6 +355,11 @@ def bind_gate(request, gate, batch=(), delivery=None, *, facts=()):
         rows.append('视觉观察文字')
     bound = bind(request, getattr(gate, 'capability_process', None), facts=rows or ('入口文字材料',),
                  observation=observation)
+    if request.purpose in {'voice_jev','voice_jev_entry','voice_jev_reply','voice_jev_identity','voice_jev_scene'}:
+        process = getattr(gate, 'capability_process', None)
+        if getattr(process, 'repository', None):
+            from jshi.recognition.face_register import ground_face_names
+            bound = ground_face_names(process, request.subject_state.subject_id, bound)
     refs = tuple(r['input_id'] for r in batch if r.get('input_id')) or getattr(gate, 'capability_refs', ())
     return replace(bound, capability_refs=refs)
 

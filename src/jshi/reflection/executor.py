@@ -29,7 +29,6 @@ class ReflectionExecutor:
         self.process, self.legacy, self.store = process, legacy, store
         self.inner = InnerActivityRuntime(process, legacy, store, discovery_assistant)
         self._next_phase = {}
-        self._last_legacy_work = {}
         self.model = model
         self.result_evaluator = getattr(process, 'reflection_result_evaluator', None)
         if self.result_evaluator is None:
@@ -137,20 +136,20 @@ class ReflectionExecutor:
                                                    or self.inner.questions.has_signals(subject_id))):
                 return self._routed_tick(subject_id, now, route, generic, task, projection)
             maintenance = not generic and not task and self.store.standard_due(subject_id)
-            last = self._last_legacy_work.get(subject_id)
+            last = self.store.legacy_work_turn(subject_id)
             # Finish the current recall pipeline; a backlog of new evaluations
             # must also leave idle turns for reviewing witnessed places and people.
-            review_turn = last == 'other' or (last is None and not (generic or task or maintenance))
+            review_turn = last != 'situation' or not (generic or task or maintenance)
             resuming_recall = task and task['stage'] != 'evaluate'
             explicit_review = generic and generic['mode'] == 'situation'
             if review_turn and not resuming_recall and not explicit_review and (
                     review_task := situation_review.pending_process(self, subject_id)):
                 self.checkpoint()
-                self._last_legacy_work[subject_id] = 'situation'
+                self.store.legacy_work_turn(subject_id, record='situation')
                 self.store.ran(subject_id, now)
                 situation_review.review(self, subject_id, review_task)
                 return True
-            self._last_legacy_work[subject_id] = 'situation' if explicit_review else 'other'
+            self.store.legacy_work_turn(subject_id, record='situation' if explicit_review else 'other')
             if generic:
                 self.checkpoint()
                 self.store.ran(subject_id, now)

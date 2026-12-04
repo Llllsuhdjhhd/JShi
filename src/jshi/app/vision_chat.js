@@ -27,6 +27,28 @@ class JShiVisionChat {
       button.onclick=()=>display(pinned&&mode==='normal'&&card.dataset.display==='normal'?'compact':mode);
       header.appendChild(button);
     }
+    if(pinned){
+      const size=this.element('label','preview-size','画面高度');
+      const slider=this.element('input','');
+      slider.type='range';slider.min='15';slider.max='70';slider.step='1';
+      slider.setAttribute('aria-label','画面高度（占窗口高度百分比）');
+      const dock=this.doc.getElementById('vision-dock');
+      const setSize=value=>{
+        slider.value=String(value);
+        dock.dataset.sized='true';
+        dock.style.setProperty('--preview-height',value+'dvh');
+      };
+      setSize(32);
+      try{
+        const saved=Number(localStorage.getItem('jshi.previewHeight'));
+        if(Number.isInteger(saved)&&saved>=15&&saved<=70)setSize(saved);
+      }catch{}
+      slider.oninput=()=>{
+        display('compact');setSize(Number(slider.value));
+        try{localStorage.setItem('jshi.previewHeight',slider.value);}catch{}
+      };
+      size.appendChild(slider);header.appendChild(size);
+    }
     const body=this.element('div','media-body'),video=this.element('video','media-preview');
     video.muted=true;video.playsInline=true;
     const copy=this.element('div','media-copy'),description=this.element('div','media-description','正在等待画面描述…');

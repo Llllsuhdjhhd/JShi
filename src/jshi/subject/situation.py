@@ -5,13 +5,8 @@ from dataclasses import replace
 from jshi.situation import SPATIAL_SCOPE, SUMMARY_SCOPE, question_context, thinking_fields
 from jshi.core.scene_context import SITUATION_OVERVIEW_TASK
 
-SITUATION_INSTRUCTION = ('【逐渐熟悉眼前的事】\n主动弄清我在哪里、从什么位置感知周围、我在和谁相处、眼前发生了什么。'
-    '这些认识决定怎样开口、怎样行动、什么需要留心。把新视角同先前的布局、相对位置和当事人说过的话对起来。'
-    '地名未知也能认识一处地方。结合连续观察与当事人的说明，把不同视角补进同一处的布局。视线暂时受挡时保留最后知道的位置，有搬移或到达的依据再更新所在地，把前一处压成近期经过。'
-    '有新依据就用独立的“所处空间”累计地点、布局和变化。已认出的地点沿用其既有经验，区分此前知道和此刻看见。'
-    + SITUATION_OVERVIEW_TASK +
-    '重访时先核对眼前与以往的依据。持续影响相处或行动的疑问，先观察，在对方方便时问清并接着用回答；'
-    '已经无关的疑点可以放下。设备能力、重要性和危险都依实际所见判断。')
+SITUATION_INSTRUCTION = ('【逐渐熟悉眼前的事】\n' + SITUATION_OVERVIEW_TASK +
+    '有空间依据时用独立的“所处空间”接续先前布局、位置和当事人的说明。地名未知也可熟悉一处地方；换视角接着原处写，受挡保留最后知道的位置，确有移动才把上一处压成经过。重访时用眼前见闻核对既有经验。')
 SCOPE_INSTRUCTION = '更新原栏目可填scope_ref的知号。过去确认过的认识也可由新证据纠正。'
 SUPERSEDES_INSTRUCTION = '若是原断言被独立依据推翻，以知号指明范围、supersedes填true；普通进展只更新当前状态。'
 RECHECK_INSTRUCTION = ('核号表示尚有异议，结合两边依据写recheck_ref与decision：'
@@ -34,7 +29,12 @@ def current_anchors(current):
             and all(i.get('actor_id') == speaker.object_id and i.get('identity_level') == '确定' for i in human)):
         people = (speaker.object_id,)
     from jshi.vision.scene import current_place_id
-    return people, current_place_id(current.visual_snapshot or {})
+    visual = current.visual_snapshot or {}
+    place = current_place_id(visual)
+    if snap := getattr(current, 'situation_snapshot', None):
+        from jshi.situation.spatial import reported_place
+        place = reported_place(snap, place, visual.get('captured', 0))
+    return people, place
 
 
 def link_spoken_place(process, subject, current, envelope):
@@ -66,15 +66,22 @@ def _link_place_frame(process, subject, snap, view, anchor, line):
         return
     # Credit a particular description only when it actually described the named frame.
     snapshot = (view or {}).get('id', '') if view and view['frame'] == frame and view.get('description_frame') == frame else ''
+    space = snap['fields'].get(SPATIAL_SCOPE, {}).get('support', {}).get('space', {})
+    comparison = ''
+    latest = space.get('pending') or space.get('latest') or {}
+    if (space.get('scene') == list(scene) and latest.get('refs')
+            and not {frame, snapshot}.intersection(latest['refs'])
+            and (not space.get('label') or space.get('place_id') == fact['place_id'])):
+        comparison = store.preceding_place_frame(subject, frame, fact['capture'], fact['place_id'], latest['refs'])
     return process.situation.name_observed_space(subject, snap, scene=scene, label=fact['place'],
         place_id=fact['place_id'], quote=fact['observation'], input_id=line.input_id,
-        snapshot=snapshot or frame, frame=frame, at=end/1000)
+        snapshot=snapshot or frame, frame=frame, at=end/1000, compared_frame=comparison)
 
 
 def remember_place_statement(process, subject, session, line, *, anchor, snapshot_id, dialogue, named_here=False):
     """A location explicitly reported to the subject is usable even on a silent turn."""
     from jshi.core.envelope_sources import speech_envelope
-    from jshi.vision.scene import new_place_id
+    from jshi.situation.spatial import report_key
     from jshi.vision.service import VisionService
     label = VisionService.spoken_place_name(subject, session, line, dialogue, named_here=named_here)
     if not label:
@@ -95,13 +102,13 @@ def remember_place_statement(process, subject, session, line, *, anchor, snapsho
         else:
             fact = None
     # Preserve the testimony independently of camera availability. A speech-only
-    # key identifies this report and cannot match an unrelated camera image by name.
+    # key can continue a grounded report in this session.
     field = '地点陈述' if SPATIAL_SCOPE in frozen['fields'] else SPATIAL_SCOPE
     at = line.recorded_end_at_ms/1000
     proposal = process.situation.propose(subject, session_id=session, process_id=frozen['process_id'],
         base_revision=frozen['revision'], source='place_statement', source_id=line.input_id, occurred_at=at,
         changes={field: f'眼下在{label}。对方说：“{line.text}”'}, evidence=(line.input_id,),
-        place_id=fact['place_id'] if fact else new_place_id(subject, label, line.input_id), live_fields=(field,))
+        place_id=fact['place_id'] if fact else report_key(subject, frozen, label, line.input_id), live_fields=(field,))
     return process.situation.apply(proposal)
 
 
@@ -141,6 +148,11 @@ def freeze_situation(process, current, *, visual_initiative=False, visual_frame=
         snap['reviewed_sample'] = reviewed_sample
     frozen = process.situation_questions.read(sid, snap['process_id'], people, chars=540,
         visual_session=session if visual_initiative else None)
+    from jshi.situation.budget import freeze_view, SHORT_VIEW_CHARS, VIEW_CHARS
+    labels = dict(current.object_codes)
+    if current.speaker and current.speaker.object_id and current.speaker.label:
+        labels[current.speaker.object_id] = current.speaker.label
+    snap, frozen = freeze_view(snap, frozen, chars=SHORT_VIEW_CHARS if short else VIEW_CHARS, labels=labels)
     return replace(current, situation_snapshot=snap, question_snapshot=frozen)
 
 
@@ -174,6 +186,8 @@ def situation_material(process, current):
         text.append('【当前认识场】\n' + '\n'.join(sections))
     if snap and snap.get('review_context'):
         text.append('【可复核的认识】\n' + json.dumps(snap['review_context'], ensure_ascii=False, separators=(',', ':')))
+    if text and snap and snap.get('view_limit'):
+        text.insert(0, f"当下场可读预算 {snap['view_limit']} 字符")
     people, place = current_anchors(current)
     keys = [('place', place)] if place else []
     keys.extend(('person', p) for p in people)
@@ -189,6 +203,7 @@ def situation_material(process, current):
     labels['candidate'] = '画面相似的旧地点，供核对'
     groups, witnessed = [], []
     delivered = '\n'.join(sections)
+    supplied_text = {f.content for f in current.fragments if f.source == 'person_experience'}
     for scope, key in keys:
         checking = scope == 'candidate'
         allowed_places = (key,) if checking else tuple(filter(None, (place,)))
@@ -197,6 +212,8 @@ def situation_material(process, current):
         group = []
         for item in items:
             content = item['content'].strip()
+            if scope == 'person' and any(item.get(k) in supplied_text for k in ('content','brief','essence')):
+                continue
             if scope == 'place' and content and content in delivered:
                 continue
             if content and item.get('kind') in ('observation', 'historical_presence'):
@@ -221,6 +238,24 @@ def situation_material(process, current):
             if line and line not in lines and len(line) + bool(lines) <= budget:
                 lines.append(line)
                 budget -= len(line) + (len(lines) > 1)
+    if visual.get('frame') and visual.get('reason') not in ('recall_image', 'observation_result', 'main_image'):
+        from time import time
+        from jshi.vision.evidence import visible_people
+        from jshi.vision.store import image_current
+        from jshi.longtermexperience.port import stored_person_brief
+        if image_current(visual, time()):
+            supplied = {f.object_id for f in current.fragments if f.source == 'person_experience' and f.content}
+            observed = []
+            for owner in visible_people(visual, direct_only=True):
+                profile = process.profiles.get(owner)
+                if owner in supplied or not profile or profile.status == 'rejected':
+                    continue
+                if brief := stored_person_brief(process, current.subject_state.subject_id, owner):
+                    observed.append(profile.label + '：' + brief)
+                    if len(observed) == 2:
+                        break
+            if observed:
+                text.append('【与本帧已认出的人以往的相处经验】\n' + '\n'.join(observed))
     if witnessed:
         text.append('【有观察依据的地点经验】\n' + '\n'.join(witnessed))
     if lines:
@@ -313,6 +348,8 @@ def apply_main_updates(process, turn):
             continue
         field = {'reason':basis, 'person_ids':list(people) if not picks and len(input_ids) <= 1 else [],
                  'place_id':place if 'V1' in picks or not picks and not input_ids else ''}
+        if 'kind' in row:
+            field['kind'] = row['kind']
         if not picks and len(input_ids) > 1:
             field['evidence'] = [turn.activity.id]
         if picks:
@@ -378,7 +415,10 @@ def apply_question(process, turn, receipt, *, spelling=(), recipient=''):
     if not update and not spelling:
         return
     snap, frozen = turn.current.situation_snapshot, turn.current.question_snapshot
-    from jshi.situation.questions import repeated_ask, without_repeated_question
+    from jshi.situation.questions import question_items, repeated_ask, without_repeated_question
+    for index, additional in enumerate(list(question_items(update))[1:], 1):
+        _record_question(process, turn, receipt, additional, event_id=f'{turn.activity.id}:question:{index}')
+    update = next(question_items(update), None)
     if repeated_ask(frozen, update):
         plan = turn.response.response_plan
         items = []
@@ -413,6 +453,11 @@ def apply_question(process, turn, receipt, *, spelling=(), recipient=''):
             turn.response = replace(turn.response, response_plan=replace(plan, items=items))
     if not update:
         return
+    _record_question(process, turn, receipt, update, event_id=turn.activity.id, primary=True)
+
+
+def _record_question(process, turn, receipt, update, *, event_id, primary=False):
+    snap, frozen = turn.current.situation_snapshot, turn.current.question_snapshot
     people, place = current_anchors(turn.current)
     at = turn.clock.started_at.timestamp()
     if update.get('action') == 'answered' and turn.envelope:
@@ -439,7 +484,7 @@ def apply_question(process, turn, receipt, *, spelling=(), recipient=''):
         except (TypeError,ValueError):
             return
         opened = process.situation.ensure_process(turn.subject_id, session_id=snap['session_id'], source='main_question',
-            source_id=turn.activity.id, occurred_at=at, process_id=snap['process_id'], base_revision=snap['revision'],
+            source_id=event_id, occurred_at=at, process_id=snap['process_id'], base_revision=snap['revision'],
             evidence=(turn.fact.id,), person_ids=people,place_id=place)
         if opened['status'] == 'stale':
             return
@@ -452,8 +497,8 @@ def apply_question(process, turn, receipt, *, spelling=(), recipient=''):
     visual_id = visual.get('id')
     if visual_id:
         evidence.append(visual_id)
-    key = process.situation_questions.accept(turn.subject_id, pid, frozen, update, evidence_id=turn.activity.id,
+    key = process.situation_questions.accept(turn.subject_id, pid, frozen, update, evidence_id=event_id,
         occurred_at=at,target_ids=frozen['targets'],session_id=snap['session_id'],spoken=spoken,evidence_refs=evidence)
-    if key:
+    if key and primary:
         turn.response = replace(turn.response, metadata={**(turn.response.metadata or {}),
             'situation_question_id':key, 'situation_question_ask':bool(spoken)})

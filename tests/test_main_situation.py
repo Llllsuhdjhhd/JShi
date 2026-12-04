@@ -101,7 +101,8 @@ def test_disputed_field_exposes_only_its_frozen_review_and_evidence_codes():
     assert fields['evidence_refs']['items']['enum'] == ['N4','M2'] and 'decision' in fields
     assert 'recheck_ref' in situation_instruction(refs)
     empty = scoped_scene_schema({})['items']['properties']
-    assert set(empty) == {'scope','understanding','basis','operation','ongoing'}
+    assert set(empty) == {'scope','understanding','basis','operation','ongoing','kind'}
+    assert empty['kind']['enum'] == ['已知','经过','判断','约定']
 
 
 def test_delayed_main_cannot_republish_an_obsolete_fast_field(tmp_path):
@@ -330,3 +331,25 @@ def test_recorded_bookstore_correction_replies_and_revises_only_the_location(tmp
     value = store.current('stone','visit')['fields']['当前地点']['value']
     assert '不是书店' in value and '工作室' in value and '知1' not in value and 'N1' not in value
     assert store.invalidated_fields('stone',[before['revision']])[before['revision']] == {'当前地点'}
+
+
+def test_main_silently_keeps_two_questions_in_an_initial_field(tmp_path):
+    class Listening(ReplyModel):
+        def generate(self, request):
+            self.request = request
+            return ModelResponse(model=self.name, response_plan=ResponsePlan(mode='wait'), question_update={
+                'ref':'new','action':'retain','scope':'situation','question':'这是我来过的街吗？','basis':'认得桥，还没看见路牌。',
+                'additional':[{'ref':'new','action':'retain','scope':'situation','question':'五点在哪里集合？',
+                               'basis':'即将分别走，集合地点还没听清。','priority':'urgent'}]})
+    model = Listening()
+    process, _ = runtime(tmp_path,model,None)
+    e = utterance('walk','先到前面看看。')
+    process.experience('stone',e.text,envelope=e,defer_write=True)
+    snap = process.situation.current('stone','walk')
+    frozen = process.situation_questions.read('stone',snap['process_id'])
+    assert {v['疑问'] for v in frozen['context'].values()} == {'这是我来过的街吗？','五点在哪里集合？'}
+    assert frozen['context']['Q1']['紧迫程度'] == '眼下优先'
+    assert all(v['状态']=='待弄清' for v in frozen['context'].values())
+    skill = CognitionSkill(model)
+    assert '柳湾街' in skill.system_extra(model.request)
+    assert 'additional' in skill.output_schema(model.request)['properties']['question_update']['properties']

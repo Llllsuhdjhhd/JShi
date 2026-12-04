@@ -506,6 +506,25 @@ class SubjectRepository:
             rows = connection.execute(query, arguments).fetchall()
         return tuple(reversed([_history(row) for row in rows]))
 
+    def input_sources(self, subject_id, person, fact_ids):
+        """Original statements linked to an input fact, scoped to its confirmed speaker."""
+        if not fact_ids:
+            return {}
+        self.flush_history()
+        with closing(self._connect()) as db:
+            rows = db.execute("""select id, json_extract(content,'$.envelope') as envelope from histories
+                where subject_id=? and id in (select value from json_each(?)) and event_type='external_input'""",
+                (subject_id,json.dumps(list(fact_ids))))
+            result = {}
+            for row in rows:
+                envelope = json.loads(row['envelope'] or '{}')
+                ids = [u['input_id'] for u in envelope.get('current_utterances', ()) if u.get('input_id')
+                       and not u.get('overlap') and u.get('speaker', {}).get('object_id') == person
+                       and u['speaker'].get('status') in ('recognized','confirmed')]
+                if ids:
+                    result[row['id']] = ids
+            return result
+
     def completed_reflection_sources(self, subject_id: str) -> tuple[str, ...]:
         """Recover exact segment and transition anchors from completed pre-upgrade reviews."""
         self.flush_history()

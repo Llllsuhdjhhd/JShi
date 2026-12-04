@@ -26,6 +26,7 @@ def test_answer_about_place_survives_a_turn_without_main_cognition(process, rout
     from jshi.voice.jev import BatchItem, InterruptDecision
 
     session = SimpleNamespace(process=process, subject_id='stone', session_id='visit',
+        unsettled_work_inputs={}, _finish_waiter_rechecks=lambda *a, **k: None,
         _capture_jev_inputs=lambda *a, **k: None, _update_jev_continuation=lambda *a: None,
         _preserve_background=lambda *a: None)
     speaker = SpeakerEvidence('t', 'p', '程禾', 'recognized', 'voiceprint_match')
@@ -86,6 +87,7 @@ def test_unsolicited_introduction_uses_the_accepted_referent_of_this_utterance(p
         change['names_current_place'] = 'I2'
     receipt = reading.apply('quick_speech',{'refs':['I1','I2'],'changes':[change]})
     session = SimpleNamespace(process=process, subject_id='stone', session_id='visit',
+        unsettled_work_inputs={}, _finish_waiter_rechecks=lambda *a, **k: None,
         _capture_jev_inputs=lambda *a,**k:None,_update_jev_continuation=lambda *a:None,
         _preserve_background=lambda *a:None)
     record = {'judged':True,'interaction':'direct','process_refs':['I1','I2'],'route':'background','control':'keep',
@@ -473,12 +475,12 @@ def test_revisit_uses_open_visual_detail_and_full_view_without_furniture(store):
 
     start = time() - 20
     store.config = replace(store.config, memory_bytes=1, retention_seconds=1)
-    def see(storage, capture, at, description, source='front', **image_args):
+    def see(storage, capture, at, description, source='phone-bbbb-user', **image_args):
         storage.set_capture('stone', capture)
         frame = storage.add_frame('stone', hall_image(**image_args), start+at, source, capture_id=capture)
         return storage.publish('stone', frame, description, model='vision')
 
-    first = see(store, 'first', 0, '入口有蓝色镶嵌波纹标志。')
+    first = see(store, 'first', 0, '入口有蓝色镶嵌波纹标志。', source='phone-aaaa-user')
     def name(storage, snap, place, at):
         return storage.record_place('stone', snap['frame'], place, '蓝色镶嵌波纹标志', '此地叫'+place,
             'statement-'+place, feature_snapshot=snap['id'], anchor=snap['frame'], speech_window=(start+at,start+at+.2))
@@ -494,7 +496,7 @@ def test_revisit_uses_open_visual_detail_and_full_view_without_furniture(store):
     assert found['references'][0]['speaker_label'] == ''
     wrong = see(reopened, 'third', 8, '入口有蓝色镶嵌波纹标志。', reverse=True)['environment_experience']
     assert wrong['status'] == 'unknown'
-    assert see(reopened, 'rear', 8.5, '入口有蓝色镶嵌波纹标志。', source='rear')['environment_experience']['status'] == 'unknown'
+    assert see(reopened, 'rear', 8.5, '入口有蓝色镶嵌波纹标志。', source='phone-bbbb-environment')['environment_experience']['status'] == 'unknown'
     generic = see(reopened, 'generic', 9, '房间有一张桌子和几把椅子。')['environment_experience']
     assert generic['status'] == 'unknown'
     other = see(reopened, 'fourth', 12, '入口有蓝色镶嵌波纹标志。')
@@ -678,3 +680,63 @@ def test_looking_around_keeps_one_place_but_only_linked_views_are_learned(store)
     next_place = view(8,'出口前方是路口。','new','changed',restored)
     assert store.live_spatial_scope('stone',restored,'walk') is None
     assert store.live_spatial_scope('stone',next_place,'walk') != place
+
+
+def test_home_report_with_recall_aside_is_recorded_and_inspectable(process):
+    from jshi.app.experience_panel import inspect
+    from jshi.core.envelope import SceneUtterance, SpeakerEvidence
+    from jshi.subject.situation import remember_place_statement
+    from jshi.voice.dialogue import dialogue_state
+    from jshi.vision.scene import place_answer
+    from jshi.situation import SPATIAL_SCOPE
+
+    dialogue = dialogue_state(process)
+    now = time()*1000
+    dialogue.state['inputs'].append({'subject':'stone', 'session':'visit','id':'where',
+        'who':'程禾','at':now-30000,'text':'我们现在在哪里？'})
+    dialogue.state['replies'].append({'subject':'stone','session':'visit','reply_id':'reply',
+        'texts':['我说不上来具体在哪儿。','我先不猜了。'], 'played':[0,1], 'state':'completed',
+        'at':now-20000,'played_at':{'0':now-18000,'1':now-16000}})
+    who = SpeakerEvidence('track','p','程禾','recognized','voiceprint_match')
+    text = '这是我家呀，我之前好像跟你说过吧？'
+    line = SceneUtterance(text, who, 0, 2000, input_id='naming',
+        recorded_start_at_ms=now-2000, recorded_end_at_ms=now)
+    for _ in range(2):
+        remember_place_statement(process,'stone','visit',line,anchor='',snapshot_id='',dialogue=lambda:dialogue)
+    snapshot = process.situation.current('stone','visit')
+    place = snapshot['fields'][SPATIAL_SCOPE]['support']['place_id']
+    records = process.situation.history('stone',place_id=place)
+    assert len(records) == 1 and records[0]['source_id'] == line.input_id
+    assert process.situation.pending_place_confirmation('stone') == (place,records[0]['revision'])
+    panel = inspect(process,'stone','visit','')
+    assert panel['current'] == place and panel['place_review']['pending']
+    assert panel['environment'][0][0] == '地点命名依据' and text in panel['environment'][0][1][0]
+    assert not place_answer('这是我家呀，不对，我是说照片里。')
+    assert not place_answer('这是我家吗，我之前好像跟你说过吧？')
+
+
+def test_place_comparison_requires_named_witness_in_same_capture_and_time(store, monkeypatch):
+    from jshi.vision import observed_places
+
+    start = time()
+    store.set_capture('stone','walk')
+    def frame(offset):
+        return store.add_frame('stone', image(), start+offset, 'front', capture_id='walk')
+    old = frame(-store.config.recent_scene_seconds-1)
+    other = frame(-3)
+    prior = frame(-2)
+    anchor = frame(0)
+    later = frame(1)
+    # Isolate the spatial boundary detector; use real capture, naming and timing records.
+    scope = ('stream', 1)
+    def witnessed(db, subject, key, *, witness=False):
+        assert witness
+        return ('stream', 2) if key == other else scope
+    monkeypatch.setattr(observed_places, 'scene_at', witnessed)
+    with store.db() as db:
+        observed_places.link_name(db, 'stone', anchor, 'home')
+    select = store.preceding_place_frame
+    assert select('stone',anchor,'walk','home',[old,other,later,prior]) == prior
+    assert not select('stone',anchor,'walk','home',[old,other,later])
+    assert not select('stone',anchor,'walk','shop',[prior])
+    assert not select('stone',anchor,'new-camera','home',[prior])

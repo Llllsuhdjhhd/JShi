@@ -10,6 +10,8 @@ def judgment_record(result, *, input_ids, mode, ms, input_prepare_ms, prompt_act
         'main_prompt_hint': result.main_prompt_hint, 'entry_support': list(result.entry_support),
         'decision_reason': result.decision_reason, 'decision_refs': list(result.decision_refs),
         'control': result.control, 'utterance_complete': result.utterance_complete,
+        'work_updates': dict(result.work_updates), 'work_target': result.work_target,
+        'work_playback': result.work_playback,
         'entry_route': result.entry_route, 'process_refs': list(result.process_refs),
         'pending_refs': list(result.pending_refs), 'interaction': result.interaction,
         'stages': list(result.stage_records), 'silent_operation': result.silent_operation,

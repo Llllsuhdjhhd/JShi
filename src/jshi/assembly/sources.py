@@ -374,44 +374,53 @@ class PersonExperienceSource:
             or self._budget_chars == 0
         ):
             return LoadResult()
-        hits = self._experience.recall_experience(
-            ctx.subject_id,
-            ctx.input_text,
-            object_ids=(speaker.object_id,),
-            budget_chars=self._budget_chars,
-        ) if self._experience is not None else ()
-        fragments = tuple(
-            AssemblyFragment(
-                source=self.name,
-                id=f"person-experience:{item.object_id}",
-                content=item.content,
-                kind=item.type,
-                object_id=item.object_id,
-                query_object_role="interlocutor",
-                status="active",
-                importance=0.7,
-                source_ids=item.source_event_ids,
-                always=False,
-                occurred_at=item.updated_at,
-                variant=item.variant,
-            )
-            for item in hits
-            if item.object_id == speaker.object_id and item.content.strip()
-        )
+        owner = speaker.object_id
+        remaining = self._budget_chars
+        fragments = []
+        seen = set()
+        handled = set()
+        maintained = False
+        rows = []
         if self._reflection_store is not None:
-            remaining = self._budget_chars - sum(len(f.content) for f in fragments)
-            additions = []
-            for row in self._reflection_store.experiences(ctx.subject_id, 'person_experience',
-                                                         object_id=speaker.object_id):
+            from jshi.reflection.experience_updates import sources
+            maintained, handled = self._reflection_store.person_review_state(ctx.subject_id, owner)
+            rows = self._reflection_store.situation_experiences(ctx.subject_id, 'person', owner,
+                                                                people=(owner,), places=(), limit=12)
+            for row in rows:
+                content = next((v for k in ('content','brief','essence') if (v := row.get(k))
+                                and len(v) <= remaining), '')
+                if not content or content in seen:
+                    continue
+                fragments.append(AssemblyFragment(source=self.name, id='experience:'+str(row['entry_id'] or row['revision']),
+                    content=content, kind=self.name, object_id=owner, query_object_role='interlocutor',
+                    status='active', importance=0.7, variant='reviewed', source_ids=tuple(sorted(sources(row['source_refs'])))))
+                seen.update((row['content'], content))
+                remaining -= len(content)
+        if self._experience and remaining and not rows and not maintained:
+            hits = self._experience.recall_experience(ctx.subject_id, ctx.input_text,
+                                                      object_ids=(owner,), budget_chars=remaining)
+            for item in hits:
+                if item.object_id != owner or not item.content.strip() or item.content in seen or len(item.content) > remaining:
+                    continue
+                fragments.append(AssemblyFragment(source=self.name, id=f'person-experience:{owner}',
+                    content=item.content, kind=item.type, object_id=owner, query_object_role='interlocutor',
+                    status='active', importance=0.7, source_ids=item.source_event_ids,
+                    occurred_at=item.updated_at, variant=item.variant))
+                seen.add(item.content)
+                remaining -= len(item.content)
+        if self._reflection_store and remaining and not rows and not maintained:
+            for row in self._reflection_store.experiences(ctx.subject_id, 'person_experience', object_id=owner):
+                if ('reflection',row['id']) in handled or row['content'] in seen:
+                    continue
                 content = '【自省形成的相处经验，可修订】' + row['content']
                 if len(content) <= remaining:
-                    additions.append(AssemblyFragment(source=self.name, id='reflection-person:' + row['id'],
-                        content=content, kind=self.name, object_id=speaker.object_id, query_object_role='interlocutor',
+                    fragments.append(AssemblyFragment(source=self.name, id='reflection-person:'+row['id'],
+                        content=content, kind=self.name, object_id=owner, query_object_role='interlocutor',
                         source_ids=tuple(row['source_ids']), occurred_at=datetime.fromtimestamp(row['created']).astimezone(),
                         variant='reflection', status='active', importance=0.7))
+                    seen.add(row['content'])
                     remaining -= len(content)
-            fragments += tuple(additions)
-        return LoadResult(fragments=fragments)
+        return LoadResult(fragments=tuple(fragments))
 
 
 class PersonPortraitSource:

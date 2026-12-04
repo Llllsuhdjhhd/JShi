@@ -80,6 +80,8 @@ def frame_faces(analysis, frame, captured):
 
 
 def face_basis(face):
+    if face.get('track_disagreement'):
+        return '同一人仍在原轨迹上。本帧比对有分歧，沿用先前面孔作现场判断，等待清晰画面复核'
     if face.get('ambiguous'):
         return '本帧面孔候选有歧义，身份待核对'
     if face.get('basis') == '人体轨迹延续':
@@ -95,7 +97,8 @@ def face_basis(face):
 FAMILIAR_FACE_TASK = (
     '对方问是否认识时，面孔可靠匹配旧照，就直接告诉对方你认得这张脸。'
     '眼前的人能对应到以前的交往，就按已有关系接话，说起具体往事时以当时的记录为据。已给并能对应眼前人的称呼直接沿用；'
-    '称呼未知也可以接着聊，眼下确实需要且对方还没给过才问。')
+    '称呼未知也可以接着聊，眼下确实需要且对方还没给过才问。'
+    '只有匿名面孔匹配时，把片场里的人名、附近听到的名字和自己以前说过的称呼留作待核线索。')
 
 
 def previous_face_observation(face):
@@ -139,7 +142,7 @@ def lone_face_track(sample):
     if detection.get('raw_person_count', 0) > 1 or len(faces) != 1 or len(people) != 1:
         return None
     face = faces[0]
-    if (not face.get('face') or face.get('ambiguous') or face.get('object_id')
+    if (not face.get('face') or face.get('ambiguous') or face.get('track_disagreement') or face.get('object_id')
             or face.get('track') is None or face['track'] != people[0].get('track')):
         return None
     return (sample['field_stream'], sample['field_start'], face['track'], face['face'])

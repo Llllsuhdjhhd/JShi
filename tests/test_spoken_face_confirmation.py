@@ -56,6 +56,7 @@ def test_microphone_self_introduction_can_recognize_face_on_next_visit(process, 
     def extract(_):
         return [{'box': [.1,.1,.7,.8], 'feature': [1.,0.], 'image': picture}]
     visual.faces.extractor = extract
+    process.profiles.add_alias('lux-id', '陆信')
     process.profiles.add_carrier('lux-id', CarrierEntry('voiceprint', 'volc:known'))
     def reply(request):
         assert 'self_introduction' in request.input_text
@@ -531,3 +532,14 @@ def test_name_conflict_rechecks_the_speech_frame_when_another_person_inherits_a_
         asyncio.run(scenario())
     finally:
         service.close()
+
+def test_another_unmatched_face_cannot_claim_an_already_registered_person(tmp_path):
+    from jshi.vision.faces import FaceReferences
+    refs = FaceReferences(tmp_path, VisionConfig())
+    for color, feature in [('red', [1.,0.]), ('blue', [0.,1.])]:
+        refs.match_or_enroll('stone', feature, image(color))
+    refs.bind('stone', 'F1', 'known', basis='manual')
+    for basis in ('spoken_identity_confirmation','main_visual_association'):
+        with pytest.raises(ValueError, match='已有另一张登记面孔'):
+            refs.bind('stone', 'F2', 'known', basis=basis)
+    assert refs.bound_objects('stone',['F1','F2']) == {'F1':'known','F2':''}
