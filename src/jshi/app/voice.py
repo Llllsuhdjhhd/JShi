@@ -98,6 +98,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self.process, self.subject_id, self.cloud, self.send = process, subject_id, cloud, send
         self.utterance_material = utterance_material
         self.screen_avatar = False
+        self.phone_screen_available = None
         self.personal_speakers = personal_speakers
         from jshi.voice.sources import SpeakerAudioPreparer
         self.audio_preparer = audio_preparer or SpeakerAudioPreparer()
@@ -300,6 +301,14 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         service = getattr(process, 'tool_service', None)
         self.estimate_bridge = (EstimateBridge(self, service)
                                 if callable(getattr(service, 'subscribe_estimates', None)) else None)
+
+    @property
+    def screen_avatar(self):
+        return self._desktop_screen_avatar or bool(self.phone_screen_available and self.phone_screen_available())
+
+    @screen_avatar.setter
+    def screen_avatar(self, visible):
+        self._desktop_screen_avatar = visible
 
     async def emit(self, kind: str, **payload) -> bool:
         if kind in {'pause', 'resume', 'stop', 'block_next', 'clear_block'}:
@@ -4180,6 +4189,14 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
     captures = CaptureSources()
     process.capture_sources = captures
     devices = {}
+    from .phone_device import PhoneExpressionDisplays
+    phone_displays = PhoneExpressionDisplays()
+
+    async def text_screen_actions(envelope, plan):
+        actions = presentation_actions(process, envelope.screen_avatar, plan.items)
+        await phone_displays.present(actions)
+        return actions
+
     if visual:
         async def reset_live_capture(app):
             await asyncio.to_thread(visual.store.set_capture, subject_id, '')
@@ -4756,7 +4773,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             return web.json_response({'reply': ''})
         page_context = '当前页面可交付文字；人物选择不证明仍在场，结合现场决定是否发起。'
         delivery_context = dialogue.note(subject_id, session='web-text', session_only=bool(contact))
-        screen_avatar = payload.get('screen_avatar') is True
+        screen_avatar = payload.get('screen_avatar') is True or bool(phone_displays.target())
         if ids:
             recipient = SpeakerEvidence('tool-recipient', owner, person.label, 'recognized', 'tool_recipient')
             envelope = envelope_sources.tool_envelope(
@@ -4791,8 +4808,9 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             reply = result.response_plan.verbal_text()
             if reply:
                 dialogue.plan(subject_id, result.activity.id, 'web-text', [reply], shown=True, hide_until_played=False, owner=owner)
+            actions = await text_screen_actions(envelope, result.response_plan)
             return web.json_response({'reply': reply, 'label': person.label, 'activity_id': result.activity.id,
-                                      'actions': presentation_actions(process, envelope.screen_avatar, result.response_plan.items)})
+                                      'actions': actions})
         except TurnCancelled:
             return web.json_response({'reply': ''})
         except Exception:
@@ -4866,7 +4884,8 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             name = explicit_name(text) or (typed_name_answer(process,subject_id,evidence,text)
                                            if profile.source == 'voice_anonymous' else '')
             envelope = envelope_sources.typed_envelope(
-                'web-text', text, evidence, screen_avatar=payload.get('screen_avatar') is True,
+                'web-text', text, evidence,
+                screen_avatar=payload.get('screen_avatar') is True or bool(phone_displays.target()),
                 entry_timing={'received_mono':received_mono, 'received_at_ms':received_at_ms,
                               'source':'web_text'})
             from jshi.voice.name_spelling import confirm_spelling
@@ -4996,8 +5015,9 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                     result = await asyncio.shield(job)
                     if not quick_reply:
                         record_text_jev_delivery(result.response_plan.verbal_text(), envelope)
+                    actions = await text_screen_actions(envelope, result.response_plan)
                     event = {'type':'complete','reply':result.response_plan.verbal_text(),
-                        'actions':presentation_actions(process, envelope.screen_avatar, result.response_plan.items),
+                        'actions':actions,
                         'mode':result.response_plan.mode,'label':profile.label,
                         'scene_write':getattr(result, 'scene_write', 'background'),
                         'route':getattr(result,'route','main'),
@@ -5023,8 +5043,9 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             if not quick_reply:
                 record_text_jev_delivery(result.response_plan.verbal_text(), envelope)
             reply = result.action_text or ''
+            actions = await text_screen_actions(envelope, result.response_plan)
             response = web.json_response({'reply': reply, 'mode': result.response_plan.mode,
-                'actions': presentation_actions(process, envelope.screen_avatar, result.response_plan.items),
+                'actions': actions,
                 'scene_write': getattr(result, 'scene_write', 'background'),
                 'route':getattr(result,'route','main'),
                 'jev_fallback':bool(result.timing and result.timing.end_to_end.get('jev_fallback')),
@@ -5168,6 +5189,10 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                         await peer.deliver(event, ws)
                     else:
                         await ws.send_json(event)
+                    if event['type'] == 'embodied' and phone_displays.target(device_id):
+                        job = asyncio.create_task(phone_displays.present(event['actions'], device_id))
+                        conversation.background_tasks.add(job)
+                        job.add_done_callback(conversation.background_tasks.discard)
                 conversation = VoiceConversation(process, subject_id, speech, send_event, jev=jev,
                     timeout_s=config.jev_timeout_s, local_speakers=speakers, input_pause_s=config.input_pause_s, sample_source=audio,
                     candidate_timeout_s=config.candidate_timeout_s, input_max_batch_s=config.input_max_batch_s,
@@ -5176,6 +5201,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                     personal_speakers=personal_speakers, audio_preparer=preparer,
                     utterance_material=config.utterance_material,
                     session_id=request.query.get("session") or None)
+                conversation.phone_screen_available = lambda: phone_displays.target(device_id)
                 active_conversation = conversation
                 conversation.record('capture_device', {'source': source.kind, 'device_id': source.device_id,
                     'session_id': conversation.session_id, 'capture_id': capture.capture_id})
@@ -5775,7 +5801,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
     if phone_listener is not None:
         from .phone_device import install_listener
         install_listener(app, phone_listener, devices, submit_frame, visual.config if visual else None,
-                         captures=captures)
+                         captures=captures, displays=phone_displays)
     return app
 
 

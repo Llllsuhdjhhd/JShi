@@ -4,6 +4,13 @@ const notice=text=>{ui('notice').textContent=text;};
 let device=null, info=null, muted=false, reconnect, retries=0;
 const preview=new DevicePreview(event=>send(device,event));
 const camera=new PhoneCamera(ui,()=>device,notice,preview);
+const face=new PhoneFace(ui,{
+  paired:()=>!!info?.paired,
+  goToPair:()=>{
+    notice(info ? '输入配对码，再选“仅配对表情联动”。' : '连上主机后可配对。');
+    if(info)ui('code').focus();
+  }
+});
 
 function send(s,event){
   if(s?.ws?.readyState===WebSocket.OPEN)s.ws.send(JSON.stringify({...event,stream:s.stream}));
@@ -147,13 +154,19 @@ function connect(context){
 }
 ui('pair').onsubmit=async e=>{
   e.preventDefault();
+  const faceOnly=e.submitter?.value==='face';
   let context;
   try{
-    context=new AudioContext({latencyHint:'interactive'});context.resume().catch(()=>{});
+    if(!faceOnly){
+      context=new AudioContext({latencyHint:'interactive'});context.resume().catch(()=>{});
+    }
     const r=await fetch('/pair',{method:'POST',body:ui('code').value.trim()});
     if(!r.ok)throw Error(await r.text());
     info=await clock();ui('code').value='';render();
-    if(!document.hidden)connect(context);
+    if(!document.hidden){
+      if(faceOnly){ui('faceRemote').checked=true;notice('');face.show('settings');}
+      else connect(context);
+    }
   }catch(err){notice(err.message);}
   finally{if(context&&device?.ctx!==context)context.close().catch(()=>{});}
 };
@@ -164,4 +177,9 @@ ui('mute').onclick=()=>{muted=!muted;device?.mic?.getAudioTracks().forEach(t=>{t
 ui('options').onclick=()=>{const p=ui('settings');p.hidden=!p.hidden;ui('options').setAttribute('aria-expanded',String(!p.hidden));};
 window.addEventListener('pagehide',()=>closeDevice());
 document.addEventListener('visibilitychange',()=>{if(document.hidden)closeDevice('返回前台后可重新启用设备');});
-clock().then(v=>{info=v;render();}).catch(e=>notice(e.message));
+clock().then(v=>{info=v;render();face.status();}).catch(()=>{
+  ui('detail').textContent='主机暂不可达。机器人表情仍可使用。';
+});
+if('serviceWorker' in navigator){
+  navigator.serviceWorker.register('/phone_offline.js').catch(()=>{});
+}

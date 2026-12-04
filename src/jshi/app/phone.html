@@ -1,7 +1,10 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#101310"><title>匠石 · 手机采集</title>
+<meta name="theme-color" content="#101310"><title>匠石 · 手机连接器</title>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="/phone.webmanifest"><link rel="stylesheet" href="/phone_face.css">
 <style>
 :root{color-scheme:dark;font:16px/1.45 -apple-system,BlinkMacSystemFont,sans-serif;color:#f6f7f2;background:#101310}
 *{box-sizing:border-box}[hidden]{display:none!important}body{margin:0}main{position:relative;height:100vh;height:100dvh;overflow:hidden;isolation:isolate}
@@ -27,12 +30,28 @@ footer button{font-size:14px;min-width:74px}#gate,#settings{background:#1a201cf5
 </style></head><body><main id="app">
 <div id="camEmpty">摄像头已关闭</div>
 <div id="stage" hidden><video id="sensor" muted playsinline autoplay disablepictureinpicture aria-hidden="true"></video><canvas id="preview" width="640" height="360" aria-label="完整取景与遮蔽预览"></canvas><button id="confirmFrame" class="primary" hidden>确认并传画面</button></div>
-<header><span id="state" role="status">未连接</span><button id="options" aria-expanded="false" aria-controls="settings" hidden>设置</button></header>
-<section id="gate"><h1>匠石采集设备</h1><p id="detail">正在连接主机…</p><form id="pair" hidden><label for="code">主机配对码</label><input id="code" required pattern="[0-9]{8}" maxlength="8" inputmode="numeric" autocomplete="one-time-code"><button class="primary">配对并连接</button></form><button id="connect" class="primary" hidden>启用手机设备</button></section>
+<header><span id="state" role="status">未连接</span><div class="phone-modes"><button id="faceOptions" aria-controls="faceSettings">机器人表情</button><button id="options" aria-expanded="false" aria-controls="settings" hidden>设置</button></div></header>
+<section id="gate"><h1>匠石采集设备</h1><p id="detail">正在连接主机…</p><form id="pair" hidden><label for="code">主机配对码</label><input id="code" required pattern="[0-9]{8}" maxlength="8" inputmode="numeric" autocomplete="one-time-code"><button class="primary" name="mode" value="device">配对并连接</button><button name="mode" value="face">仅配对表情联动</button></form><button id="connect" class="primary" hidden>启用手机设备</button></section>
 <footer id="toolbar" hidden><button id="unlockAudio" hidden>启用手机声音</button><button id="mute" aria-pressed="false">麦克风</button><button id="camera">摄像头</button><button id="switchLens">翻转镜头</button></footer>
 <div id="notice" role="status"></div>
 <section id="settings" hidden><label>发送分辨率<select id="resolution"><option value="640">640 px</option><option value="1280" selected>1280 px</option><option value="1920">1920 px</option></select></label>
 <label>识别采样间隔<select id="interval"><option value=".5">0.5 秒</option><option value="1">1 秒</option><option value="2" selected>2 秒</option><option value="5">5 秒</option><option value="10">10 秒</option></select></label>
 <div id="frameTools" hidden><small id="camState"></small><p id="camHint"></p><button id="mask" aria-pressed="false">画遮蔽区</button> <button id="undo">撤销遮蔽</button> <button id="sendFrame">恢复发送</button></div>
 <small id="network"></small><p><button id="disconnect">断开设备</button></p></section>
-</main><script src="/recent_video.js"></script><script src="/phone_camera.js"></script><script src="/device_preview.js"></script><script src="/phone_playback.js"></script><script src="/phone.js"></script></body></html>
+</main>
+<section id="faceSettings" aria-labelledby="faceTitle" hidden>
+  <div class="face-settings-card">
+    <div class="face-settings-header"><h1 id="faceTitle">机器人表情</h1><button id="faceBack">返回连接</button></div>
+    <div class="face-preview"><canvas id="facePreview" aria-label="机器人表情预览"></canvas></div>
+    <div id="facePresets" class="face-presets" role="group" aria-label="预览表情"></div>
+    <label class="face-option" for="faceRemote">接收匠石的动作<input type="checkbox" id="faceRemote" aria-describedby="faceConnection"></label>
+    <p id="faceConnection" role="status">本机表情可离线使用</p>
+    <button id="faceEnter" class="primary">进入全屏表情</button>
+    <p class="face-gesture">双击屏幕返回设置</p>
+  </div>
+</section>
+<section id="faceDisplay" aria-label="机器人表情" hidden>
+  <div id="faceSurface" class="face-surface"><canvas id="faceCanvas" aria-label="匠石像素脸"></canvas></div>
+  <button id="faceExit" class="face-accessible-exit">返回表情设置</button>
+</section>
+<script src="/recent_video.js"></script><script src="/phone_camera.js"></script><script src="/device_preview.js"></script><script src="/phone_playback.js"></script><script src="/phone_face.js"></script><script src="/phone.js"></script></body></html>

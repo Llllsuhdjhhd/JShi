@@ -1,0 +1,9 @@
+{
+  "name": "匠石手机连接器",
+  "short_name": "匠石",
+  "start_url": "/",
+  "display": "fullscreen",
+  "background_color": "#040b0d",
+  "theme_color": "#040b0d",
+  "lang": "zh-CN"
+}

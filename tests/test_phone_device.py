@@ -61,9 +61,15 @@ def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path):
                     return r.status
 
             assert '启用手机设备' in (await get('/'))[1]
+            assert '进入全屏表情' in (await get('/'))[1]
+            for path in ('/phone_face.js', '/phone_face.css', '/phone_offline.js', '/phone.webmanifest'):
+                assert (await get(path))[0] == 200
             assert (await get('/api/debug'))[0] == 404
             with pytest.raises(WSServerHandshakeError) as denied:
                 await phone.ws_connect(root+'/device-link', headers=origin, ssl=trust)
+            assert denied.value.status == 401
+            with pytest.raises(WSServerHandshakeError) as denied:
+                await phone.ws_connect(root+'/expression-link', headers=origin, ssl=trust)
             assert denied.value.status == 401
             assert await pair(listener.code, {'Origin':'https://other.invalid'}) == 403
             assert await pair('bad', origin) == 400
@@ -81,6 +87,52 @@ def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path):
                     return r.status
 
             local_origin = {'Origin':str(desktop.make_url('/')).rstrip('/')}
+            async def expression(command, headers=local_origin):
+                async with desktop.post('/api/phone-expression', json=command, headers=headers) as r:
+                    return r.status, await r.text()
+
+            assert (await expression({'expression':'nod'}))[0] == 409
+            assert (await expression({'expression':'nod'}, {'Origin':'https://other.invalid'}))[0] == 403
+            assert (await expression({'expression':'unknown'}))[0] == 400
+            assert (await expression({'expression':'happy','duration_ms':True}))[0] == 400
+            async with phone.ws_connect(root+'/expression-link', headers=origin, ssl=trust) as face:
+                assert not (await (await desktop.get('/api/capture-sources')).json())['phones']
+                assert not (await (await desktop.get('/status')).json())['busy']
+                status, body = await expression({'expression':'屏幕点头'})
+                assert status == 202
+                face_id = json.loads(body)['device_id']
+                assert await face.receive_json(timeout=2) == {'type':'expression','expression':'nod'}
+                assert (await expression({'device_id':face_id, 'expression':'wait'}))[0] == 202
+                assert await face.receive_json(timeout=2) == {'type':'expression','expression':'wait'}
+                from jshi.models import ModelResponse, ResponseItem, ResponsePlan
+                from tests.test_voice import Model
+                class ActionModel(Model):
+                    def generate(self, request):
+                        self.requests.append(request)
+                        return ModelResponse(model=self.name, response_plan=ResponsePlan('respond',
+                            items=(ResponseItem('embodied', '屏幕微笑'),)))
+                previous = process.cognition
+                process.cognition = action_model = ActionModel()
+                try:
+                    async with desktop.post('/text-input', headers=local_origin,
+                            json={'object_id':'lux-id', 'text':'给我一个笑脸'}) as response:
+                        assert response.status == 200
+                        assert (await response.json())['actions'] == ['屏幕微笑']
+                    expected = {'type':'expression','expression':'happy','duration_ms':2700}
+                    assert await face.receive_json(timeout=2) == expected
+                    async with desktop.ws_connect('/voice', headers=local_origin) as voice:
+                        assert (await voice.receive_json())['type'] == 'ready'
+                        await voice.send_json({'type':'text','text':'再笑一下','object_id':'lux-id'})
+                        assert await face.receive_json(timeout=3) == expected
+                        await voice.send_json({'type':'end'})
+                        async for _ in voice:
+                            pass
+                    assert all(request.screen_avatar for request in action_model.requests
+                               if request.purpose == 'subject_activity')
+                finally:
+                    process.cognition = previous
+            assert (await expression({'expression':'nod'}))[0] == 409
+
             async def desktop_frame(token, source='browser'):
                 async with desktop.post('/api/vision/frame', data=data.getvalue(),
                         headers={**local_origin, 'X-Device-Stream':token, 'X-Visual-Source':source}) as response:

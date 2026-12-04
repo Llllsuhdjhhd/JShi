@@ -125,7 +125,7 @@ async function checkPhoneDuplex(){
   const element={classList:{toggle(){}},setAttribute(){}};
   const scope=vm.createContext({performance,atob, WebSocket:{OPEN:1},document:{getElementById:()=>element,addEventListener(){}},
     window:{addEventListener(){}},fetch:async()=>({ok:true,json:async()=>({server_time:0})}),
-    DevicePreview:class{},PhoneCamera:class{render(){}},navigator:{mediaDevices:{getUserMedia:async()=>({
+    DevicePreview:class{},PhoneCamera:class{render(){}},PhoneFace:class{status(){}},navigator:{mediaDevices:{getUserMedia:async()=>({
       getTracks:()=>[track],getAudioTracks:()=>[track]})}},AudioWorkletNode:class extends AudioNode{
       constructor(ctx,name,opts){super();this.options=opts;this.port={};}
     },ctx,socket:{readyState:1,bufferedAmount:0,send:v=>sent.push(v)}});
