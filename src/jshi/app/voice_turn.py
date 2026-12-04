@@ -484,8 +484,8 @@ class VoiceTurnMixin:
                 turn.envelope = replace(turn.envelope, delivery_context='\n'.join(filter(None,
                     (turn.envelope.delivery_context, ack_context(call['waiting_reply'])))))
                 return
-            if call.get('expression_claim'):
-                # Its first opportunity expired and the original candidate already owns delivery again.
+            if call.get('waiting_ack_considered') or call.get('expression_claim'):
+                # The speech handoff already used or declined this opportunity.
                 return
             brief = ('我再想一下。' if preparation_route == 'restart' else call.get('waiting_reply', ''))
             if (brief and set(call.get('input_ids', ())) == turn.current_ids

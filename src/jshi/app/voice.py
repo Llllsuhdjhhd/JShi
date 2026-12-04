@@ -3265,13 +3265,26 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 for u in current:
                     if u.input_id in self.input_records:
                         self.input_records[u.input_id]["ready_at"] = ready_at
-                if record.get('reviewed_work'):
-                    if await self._try_quick_reply(envelope, current, input_epoch):
-                        continue
-                    await self._ack_while_main_busy(envelope, record, input_epoch, feedback_revision)
-                    if (not record.get('work_target') and
-                            all(u.input_id in record.get('linked_input_ids', {}) for u in current)):
-                        continue
+                reviewed = record.get('reviewed_work')
+                # The main worker can be occupied after JEV has already finished a direct answer.
+                # Unreviewed input may bypass it only while the judged speech still owns the floor.
+                fresh = (input_epoch == self.epoch and feedback_revision == self.feedback.revision
+                         and not self.closed and not self.output_disconnected and not self.judge_pending
+                         and not self.pending_voice and not self.pending_plans
+                         and not self.preparation.fragments and not self.speech_active()
+                         and not envelope.overlap and not self.entry_scheduler.schedule.blocks_start()
+                         and self.delivery.snapshot().get('state') not in {'playing', 'paused', 'queued'}
+                         and self._latest_utterances(current) == list(current))
+                if (reviewed or fresh) and await self._try_quick_reply(envelope, current, input_epoch):
+                    continue
+                if record.get('route') == 'main' and record.get('waiting_reply'):
+                    record['waiting_ack_considered'] = True
+                    if (fresh and record.get('collection_complete') is not False
+                            and set(record.get('input_ids', ())) == {u.input_id for u in current}):
+                        await self._start_entry_ack(envelope, record, input_epoch, feedback_revision)
+                if (reviewed and not record.get('work_target') and
+                        all(u.input_id in record.get('linked_input_ids', {}) for u in current)):
+                    continue
                 self.enqueue_turn(envelope)
             except Exception as exc:
                 await self.emit("notice", input_ids=[u.input_id for u in current], device_notice=True, text=f"语音轮次失败：{type(exc).__name__}：{exc}")
@@ -3284,24 +3297,26 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     self.queue.task_done()
                 self._refresh_input_idle()
 
-    async def _ack_while_main_busy(self, envelope, call, epoch, revision):
-        brief = call.get('waiting_reply')
-        if (not brief or call.get('route') != 'main' or not self.turn_busy
-                or epoch != self.epoch or self.closed or self.pending_voice or self.output_disconnected
-                or self.judge_pending or self.preparation.fragments or self.entry_scheduler.schedule.blocks_start()
-                or call.get('collection_complete') is False or self.delivery.snapshot().get('state') in {'playing','queued','paused'}):
+    async def _start_entry_ack(self, envelope, call, epoch, revision):
+        brief = call['waiting_reply']
+        refs = call.get('process_refs')
+        selected_ids = {iid for n, iid in enumerate(call['input_ids'], 1) if refs is None or f'I{n}' in refs}
+        selected = [u for u in envelope.current_utterances if u.input_id in selected_ids]
+        recipients = {u.speaker.object_id for u in selected}
+        if len(recipients) != 1 or '' in recipients:
             return
-        if (self.feedback.claim('waiting_ack', revision, speaking=self.speech_active(), overlap=envelope.overlap,
-                                enabled=True) and self.wait_ack_timing.claim_ack()):
-            key = 'ack-' + envelope.input_id
-            self.reply_input_ids[key] = [u.input_id for u in envelope.current_utterances]
-            self.voice_timings[key] = (monotonic(), {'route': 'waiting_ack'})
-            self._bind_expression(call, key)
-            call['waiting_ack_started'] = True
-            await self._start_plan((ResponseItem('verbal', brief, (envelope.speaker.object_id,)),),
-                                   envelope.speaker.object_id, epoch, key)
-            await self.emit('jev_reply', text=brief, route='waiting_ack', main_called=False,
-                            input_ids=self.reply_input_ids[key], memory_written=False)
+        if not self.feedback.claim('waiting_ack', revision, speaking=self.speech_active(),
+                                   overlap=envelope.overlap, enabled=True) or not self.wait_ack_timing.claim_ack():
+            return
+        recipient = selected[0].speaker.object_id
+        key = 'ack-' + envelope.input_id
+        self.reply_input_ids[key] = [u.input_id for u in selected]
+        self.voice_timings[key] = (monotonic(), {'route': 'waiting_ack'})
+        self._bind_expression(call, key)
+        call['waiting_ack_started'] = True
+        await self._start_plan((ResponseItem('verbal', brief, (recipient,)),), recipient, epoch, key)
+        await self.emit('jev_reply', text=brief, route='waiting_ack', main_called=False,
+                        input_ids=self.reply_input_ids[key], memory_written=False)
 
     async def _try_quick_reply(self, envelope, current, epoch):
         if len(envelope.jev_calls) == 1:

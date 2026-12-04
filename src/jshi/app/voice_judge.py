@@ -393,8 +393,16 @@ class VoiceJudgmentMixin:
             and judgment.snapshot.get('idle_review') and judgment.snapshot is self.active_turn)
         judgment.delivery['answer_handling'] = self._answer_handling_context()
         from jshi.voice.wait_ack import model_key
+        state = judgment.delivery['state']
+        # An outstanding, reviewable computation can coexist with an idle player.
+        # JEV still has to settle the work and select an eligible expression.
+        review_while_silent = (state == 'thinking' and self.slow_work.active()
+                               and getattr(self.jev, 'mode', '') in {'split', 'combined', 'decision'})
+        waiting_allowed = ((state in {'idle', 'completed'} or review_while_silent)
+                           and not self.pending_plans and not judgment.overlap
+                           and not self.pending_voice and not self.output_disconnected)
         judgment.delivery['waiting'] = self.wait_ack_timing.guidance(model_key(self.process),
-            allowed=judgment.delivery['state'] in {'idle', 'completed'} and not judgment.overlap and not self.pending_voice and not self.output_disconnected,
+            allowed=waiting_allowed,
             mode='text' if judgment.utterances and all(u.speaker.method == 'user_selected' for u in judgment.utterances) else 'voice'
                     )
         if judgment.delivery['short_chat']['allowed']:
