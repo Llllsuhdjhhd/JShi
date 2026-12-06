@@ -154,7 +154,7 @@ class MemoryShell:
                     self._with_situation(batch, item) for item in batch.experiences
                 ))
             except sqlite3.Error:
-                logging.getLogger(__name__).exception("认识场暂不可读，按原经历投递本批记忆")
+                logging.getLogger(__name__).exception("环境场暂不可读，按原经历投递本批记忆")
         result=self._backend.ingest_batch(batch)
         links=getattr(self,'person_links',None)
         if links is not None:

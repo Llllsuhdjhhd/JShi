@@ -347,6 +347,7 @@ def _to_model_response(data: Mapping[str, Any], model: str) -> ModelResponse:
         importance_ranking=tuple(importance_ranking),
         memory_ratings=_parse_memory_ratings(data),
         scene_updates=data.get('scene_updates', ()),
+        field_feedback=data.get('反馈',()),
         question_update=data.get('question_update'),
         tool_intent=_parse_tool_intent(data),
         tool_consumed=_parse_tool_consumed(data),
@@ -487,6 +488,7 @@ def _persona_to_model_response(
             mode=mode, reason=reason, items=tuple(items), unsaid=unsaid
         ),
         scene_updates=data.get('scene_updates', ()),
+        field_feedback=data.get('反馈',()),
         question_update=data.get('question_update'),
         tool_intent=_parse_tool_intent(data),
         tool_consumed=_parse_tool_consumed(data),
@@ -599,6 +601,12 @@ class CognitionSkill(Skill[ModelResponse]):
         from jshi.situation.questions import question_schema
         from jshi.core.scene_updates import scoped_scene_schema
         base = schema['anyOf'][0] if request.light_finalize else schema
+        if 'four_sections' in request.situation_refs:
+            from jshi.situation.field import feedback_schema
+            props = {k:v for k,v in base['properties'].items() if k not in ('scene_updates','question_update')}
+            base = {**base,'properties':{**props,'反馈':feedback_schema(request.situation_refs['four_sections'])},
+                    'required':[k for k in base.get('required',()) if k in props]}
+            return {**schema,'anyOf':[base,*schema['anyOf'][1:]]} if request.light_finalize else base
         base = {**base, 'properties': {**base['properties'], 'scene_updates':scoped_scene_schema(request.situation_refs),
                                         'question_update': question_schema(request.question_refs)}}
         return {**schema, 'anyOf': [base, *schema['anyOf'][1:]]} if request.light_finalize else base
@@ -612,6 +620,13 @@ class CognitionSkill(Skill[ModelResponse]):
                         if request.persona_schema else
                         '决定开口或询问时选respond，在response_plan.items写入channel为verbal、text为要说的原句；'
                         '只有实际动作意图就填embodied项。')
+            if 'four_sections' in request.situation_refs:
+                from jshi.situation.field import FEEDBACK_NOTE
+                from jshi.core.scene_updates import COMPACT_SCENE_UPDATE_NOTE
+                from jshi.core.scene_context import SCENE_GROUNDING_RULE
+                text = text.replace(SCENE_UPDATE_NOTE,SCENE_GROUNDING_RULE).replace(COMPACT_SCENE_UPDATE_NOTE,SCENE_GROUNDING_RULE)
+                text = text.replace('、scene_updates；无认识更新时scene_updates填[]。','。').replace(',"scene_updates":[]','')
+                return FEEDBACK_NOTE+'\n'+delivery+'\n'+text
             text = (situation_instruction(request.situation_refs) + '\n' + delivery + '只更新认识时可安静；reason只说明缘由。'
                     + '\n\n' + QUESTION_INSTRUCTION + '\n\n' + text)
         return text
@@ -642,6 +657,9 @@ class CognitionSkill(Skill[ModelResponse]):
                     object.__setattr__(response, "metadata", meta)
                     return _keep_usage_metadata(response, raw)
             return _keep_usage_metadata(self._fallback(raw_text), raw)
+        if 'four_sections' in request.situation_refs:
+            data.pop('scene_updates',None)
+            data.pop('question_update',None)
         if request.light_finalize and data.get('need_deep') is True:
             from jshi.subject.preparation import NeedDeep
             raise NeedDeep('需要重新分析')
@@ -714,6 +732,9 @@ class CognitionSkill(Skill[ModelResponse]):
         finish_stream(stream)
         text = "".join(raw)
         try:
+            if 'four_sections' in request.situation_refs:
+                data.pop('scene_updates',None)
+                data.pop('question_update',None)
             parsed = _persona_to_model_response(_restore_named_targets(data, request), model=self.model_tag)
         except Exception:
             return self._fallback(text)

@@ -1,0 +1,154 @@
+import base64
+from io import BytesIO
+import json
+from threading import Event
+from time import time
+
+from PIL import Image
+
+from jshi.vision import VisionConfig, VisionService, VisionStore
+from jshi.vision.five_frame import FiveFrameSchedule, Sample
+from jshi.vision.jev_field import jev_field
+from tests.test_vision import image
+
+
+LEFT = (.1,.1,.4,.95)
+RIGHT = (.6,.1,.9,.95)
+OVERLAP = (.2,.1,.48,.95)
+
+
+def sample(index, boxes=(LEFT, RIGHT), faces=('F1','F2'), *, captured=None):
+    people = [{'class':'person','track':i,'box':box} for i,box in enumerate(boxes, 1)]
+    matches = [{'track':i,'face':face,'score':.85,'box':box} for i,(face,box) in enumerate(zip(faces,boxes),1) if face]
+    return Sample(str(index), index*.5 if captured is None else captured, (
+        {'module':'local_detection','result':{'detections':people,'raw_person_count':len(people)}},
+        {'module':'face','status':'completed','result':{'faces':matches}}))
+
+
+def test_crossing_recheck_moves_the_next_regular_window_and_preserves_overlap():
+    schedule = FiveFrameSchedule()
+    for i in range(4):
+        assert not schedule.add('camera', sample(i))
+    first = schedule.add('camera', sample(4))
+    assert [s.frame for s in first] == ['0','1','2','3','4']
+    assert not schedule.add('camera', sample(5, (LEFT, OVERLAP), ('F1','')))
+    assert not schedule.add('camera', sample(6, (LEFT, RIGHT), ('F2','')))
+    early = schedule.add('camera', sample(7, faces=('F2','F1')))
+    assert [s.frame for s in early] == ['3','4','5','6','7']
+    for i in range(8,11):
+        assert not schedule.add('camera', sample(i, faces=('F2','F1')))
+    regular = schedule.add('camera', sample(11, faces=('F2','F1')))
+    assert regular[0].frame == early[-1].frame
+    assert not schedule.add('camera', sample(12, captured=7))
+    assert not schedule.add('different-camera', sample(13, captured=7.5))
+    assert len(schedule.samples) == 1
+
+
+def test_every_stable_frame_remeasures_and_keeps_conflicting_face_evidence(tmp_path, monkeypatch):
+    from jshi.vision.faces import LocalFaces
+
+    config = VisionConfig(processing_mode='five_frame', face_detector_model='yunet', face_recognizer_model='sface')
+    face_box = (.2,.2,.3,.35)
+    faces = LocalFaces(tmp_path,config,extractor=lambda _: [{'box':face_box,'image':b'crop'}])
+    matches = iter(('F1','F1','F2'))
+    monkeypatch.setattr(faces, '_measure', lambda *a, **kw: {'face':next(matches),'score':.8,'gap':.17})
+    def measure(at):
+        result = faces.analyze(b'image',subject='stone', observed_at=at,track_view=('browser','a'),
+                              detections=[{'class':'person','track':1,'box':LEFT}],raw_person_count=1)
+        return result['faces'][0]
+    assert measure(10)['face'] == 'F1'
+    assert measure(10.5)['score'] == .8
+    disputed = measure(11)
+    assert disputed['ambiguous'] and disputed['track_disagreement']
+    assert disputed['direct_comparison']['face'] == 'F2'
+
+
+def test_post_occlusion_missing_track_triggers_early_on_first_raw_detection():
+    schedule = FiveFrameSchedule()
+    for i in range(4):
+        schedule.add('camera', sample(i))
+    schedule.add('camera', sample(4,(LEFT,OVERLAP)))
+    assert not schedule.add('camera', sample(5,(LEFT,OVERLAP)))
+    lost = sample(6,(LEFT,),('F1',))
+    assert not schedule.add('camera', lost)
+    visible_again = sample(7,(LEFT,),('F1',))
+    visible_again.rows[0]['result']['raw_person_count'] = 2
+    window = schedule.add('camera', visible_again)
+    assert window[-1].frame == '7'
+
+
+def test_five_frame_service_marks_latest_detection_and_older_summary(tmp_path, monkeypatch):
+    import jshi.vision.service as service_module
+
+    config = VisionConfig(processing_mode='five_frame', cloud_enabled=False,
+                          face_detector_model='yunet', face_recognizer_model='sface')
+    assert config.sample_seconds == .5 and config.detector == 'yolo' and config.face_enabled
+    store = VisionStore(tmp_path/'vision', config)
+    store.set_capture('stone','camera')
+    started, release = Event(), Event()
+
+    class Detector:
+        def __init__(self, weights):
+            self.raw_person_count = 1
+
+        def detect(self, raw):
+            return [{'class':'person','track':1,'box':LEFT}], False
+
+    class Faces:
+        def analyze(self, raw, subject, *, detections):
+            return {'faces':[{'box':LEFT,'face':'F1','track':1,'score':.85}]}
+
+    class Brief:
+        def describe(self, **material):
+            self.material = material
+            started.set()
+            assert release.wait(2)
+            return '人物：左侧的人抬头。'
+
+    monkeypatch.setattr(service_module, 'YoloDetector', Detector)
+    model = Brief()
+    service = VisionService(store,config,modules={'face':Faces()},brief_model=model)
+    published = []
+    service.on_field_material = lambda *args, **kwargs: published.append(args)
+    data = image()
+    start = time()-2.55
+    def submit(index):
+        assert service.submit('stone',data,start+index*.5,'browser',clock={'capture_id':'camera'})
+        return store.input_observation('stone')[1]
+    try:
+        for index in range(4):
+            submit(index)
+        assert service.brief_worker.future is None
+        anchor = submit(4)
+        assert started.wait(1)
+        pages = model.material['images']
+        assert len(pages) == 5
+        assert [p['facts']['距末帧秒数'] for p in pages] == [-2,-1.5,-1,-.5,0]
+        assert all(p['facts']['人脸'][0]['面孔'] == 'F1' for p in pages)
+        from jshi.vision.brief_model import BriefModel
+        writer = BriefModel(config)
+        emitted = []
+        monkeypatch.setattr(writer, '_send', lambda name, url, blocks, deadline: emitted.extend(blocks))
+        writer._describe('qwen',None,model.material['context'],pages,0)
+        for i, page in enumerate(pages, 1):
+            label, jpeg = emitted[2*i-1:2*i+1]
+            assert label['text'].startswith(f'图{i}（')
+            assert json.loads(label['text'].split(' ',1)[1]) == page['facts']
+            assert base64.b64decode(jpeg['image_url']['url'].split(',',1)[1]) == page['image']
+        writer.close()
+        full = Image.open(BytesIO(pages[-1]['image'])).size
+        assert Image.open(BytesIO(pages[0]['image'])).size == tuple(n//2 for n in full)
+        newer = submit(5)
+        future = service.brief_worker.future
+        release.set()
+        future.result(timeout=2)
+        assert published == [('stone',anchor,start+2,'快看',{'现场人物与关系':'左侧的人抬头。'})]
+        material,_ = jev_field(service,'stone',newer)
+        assert material['背景依据']['来源'] == '千问五帧综合'
+        assert material['背景依据']['范围'] == '截至较早采样'
+        assert material['背景依据']['距本次最新采样秒数'] == .5
+        assert material['最新本地检测']['YOLO人体'][0]['轨迹'] == 'T1'
+        assert store.jev_background('stone',newer)['frame'] == anchor
+    finally:
+        release.set()
+        service.close()

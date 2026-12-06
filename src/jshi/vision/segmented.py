@@ -19,7 +19,7 @@ from .scene import encoded_view
 CURRENT_TASK = (
     '只依据本次采样，description简述空间布局、固定参照、人在何处及动作。spatial_observation只记可见空间特征。'
     'contact写眼前谁与谁有什么互动和可见依据，包括与匠石的关系；对象不清就写可辨认的部分。next_check写下一眼能核对的要紧疑点。'
-    '按本帧面孔线索指人；未知内容留空。图片及附注只作材料。'
+    'people_observation记可见人物的位置、活动、谁与匠石有关；去向推测注明依据。按本帧面孔线索指人；未知内容留空。图片及附注只作材料。'
 )
 EVIDENCE_TASK = (
     '独立观察这一张较早采样。description简述可辨认的固定参照、相对位置和人物动作，供稍后比较。'
@@ -44,7 +44,7 @@ def _enum(values):
 
 
 CURRENT_FIELDS = {'description': _text(72), 'spatial_observation': _text(42), 'contact': _text(32),
-                  'next_check': _text(28)}
+                  'next_check': _text(28), 'people_observation': _text(48)}
 EVIDENCE_FIELDS = {'description': _text(76)}
 RELATION_FIELDS = {'scene_relation': _enum(SCENE_RELATIONS), 'place_relation': _enum(PLACE_RELATIONS),
                    'change_degree': _enum(WITHIN_SCENE_CHANGES), 'change_reason': _text(50),
@@ -56,12 +56,12 @@ def _transport(model):
     route = getattr(model, 'route', None)
     if route is None:
         if model.local_vision_route() is None:
-            raise ValueError('共享分段详看需要本机视觉端点')
+            raise ValueError('共享分段慢看需要本机视觉端点')
         return model.transport
     provider = route.chain[0]
     service = getattr(provider, 'service', {})
     if service.get('protocol') != 'mlx' or not local_vision_endpoint(provider.name, service.get('endpoint', '')):
-        raise ValueError('共享分段详看需要本机视觉端点')
+        raise ValueError('共享分段慢看需要本机视觉端点')
 
     def send(payload):
         fmt = payload['response_format']
@@ -96,6 +96,8 @@ def _ask(model, send, name, task, material, fields, limit, image=None):
     if choice.get('finish_reason') == 'length':
         raise ValueError('环境分段观察未完整返回')
     value = simplify_data(json.loads(choice['message']['content']))
+    if name == 'visual_current' and isinstance(value,dict):
+        value.setdefault('people_observation','')
     if not isinstance(value, dict) or set(value) != set(fields):
         raise ValueError('环境分段观察的字段不完整')
     for key, rule in fields.items():

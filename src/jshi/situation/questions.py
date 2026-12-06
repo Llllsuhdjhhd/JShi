@@ -23,9 +23,9 @@ QUESTION_INSTRUCTION = ('【我想弄清的事】\n从自己和在场者的关�
     '同轮出现或解开几个独立疑问时，主项保留本次要说的问句或最重要的一项，其余放 additional（最多三项，沿用同一结构，各写依据）；只有主项可以 ask。'
     '平常的好奇默认 ordinary；具体缺口会影响眼下安全或马上要作的重要决定时可填 priority=urgent，并在 basis 写明缘由。时机变化可调回 ordinary。')
 ACTIONS = ('retain','ask','answered','observed','invalid','defer','leave')
-LABELS = dict(retain='待弄清',asked='已问，等待回答',answered='对方已解答',observed='观察已解开',
+LABELS = dict(resolved='已解决',partial='部分解决',retain='待弄清',asked='已问，等待回答',answered='对方已解答',observed='观察已解开',
               invalid='已失效',defer='暂缓',leave='不再打扰')
-CLOSED = {'answered','observed','invalid','leave'}
+CLOSED = {'resolved','answered','observed','invalid','leave'}
 
 
 def question_schema(refs, *, materials=(), bundle=True):
@@ -254,7 +254,7 @@ class QuestionLedger:
                 'context':{f'Q{i}':item for i,(_,item) in enumerate(chosen,1)}}
 
     def accept(self, subject_id, process_id, frozen, update, *, evidence_id, occurred_at,
-               target_ids=(), session_id='', spoken='', evidence_refs=()):
+               target_ids=(), session_id='', spoken='', evidence_refs=(), field_material=None, material_source='', reported_conflict=False):
         from jshi.voice.jev_serial import validate
         if not process_id or not evidence_id or not isinstance(update,dict) or not isfinite(occurred_at) or occurred_at <= 0:
             return ''
@@ -289,12 +289,17 @@ class QuestionLedger:
             if ref == 'new':
                 row = db.execute('select * from situation_questions where subject=? and process=? and targets=? and norm=?',
                     (subject_id,process_id,target_json,_words(question))).fetchone()
-                if row:  # A retry/paraphrase must explicitly refer to the displayed question before changing its state.
-                    return ''
-                key = uuid4().hex
-                state = 'retain' if action == 'ask' else action
-                db.execute('insert into situation_questions values(?,?,?,?,?,?,?,?,?,?,?)',
-                    (key,subject_id,process_id,target_json,question,_words(question),state,basis,occurred_at,1,evidence_id))
+                if row:
+                    if not reported_conflict or row['at'] > occurred_at or row['basis'] == basis:
+                        return ''
+                    key = row['id']
+                    db.execute("update situation_questions set state='retain',basis=?,at=?,version=version+1,last_evidence=? where id=?",
+                               (basis,occurred_at,evidence_id,key))
+                else:
+                    key = uuid4().hex
+                    state = 'retain' if action == 'ask' else action
+                    db.execute('insert into situation_questions values(?,?,?,?,?,?,?,?,?,?,?)',
+                        (key,subject_id,process_id,target_json,question,_words(question),state,basis,occurred_at,1,evidence_id))
             else:
                 key = frozen['refs'][ref]
                 row = db.execute('select * from situation_questions where id=? and subject=? and process=?',
@@ -303,8 +308,14 @@ class QuestionLedger:
                         or row['at'] > occurred_at or row['state'] in CLOSED or row['state']=='asked' and action=='ask'):
                     return ''
                 state = row['state'] if action in {'ask','retain'} else action
+                if field_material:
+                    state = 'partial' if action == 'retain' else 'resolved'
                 db.execute('update situation_questions set state=?,basis=?,at=?,version=version+1,last_evidence=? where id=?',
                            (state,basis,occurred_at,evidence_id,key))
+            if field_material:
+                from .field import add_material
+                section, text = field_material
+                add_material(db,subject_id,process_id,session_id,material_source,evidence_id,occurred_at,section,text)
             if 'priority' in update:
                 db.execute('insert or replace into situation_question_priority values (?,?)', (key,update['priority']))
             db.execute('insert into situation_question_events values(?,?,?,?,?,?,?,?)',

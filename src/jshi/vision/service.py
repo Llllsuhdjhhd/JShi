@@ -90,6 +90,9 @@ class VisionService:
         self.wants_scene_followup = None
         self.on_update = None
         self.on_quiet_observation = None
+        self.on_field_material = None
+        if self.brief_worker:
+            self.brief_worker.on_material = self._field_material
         self.action_future = None
         self.dirty = {}
         self.online_future = None
@@ -105,6 +108,10 @@ class VisionService:
             return self.config.local_mlx
         # A chain with a cloud fallback keeps the cloud budget and cadence.
         return all(getattr(model, 'service', {}).get('protocol') == 'mlx' for model in route.chain)
+
+    def _field_material(self, subject, frame, captured, source, material, *, place=''):
+        if self.on_field_material:
+            self.on_field_material(subject,frame,captured,source,material,place=place)
 
     def _brief_contact(self, subject, frame, text, *, presence=None):
         if not self.on_update or self.closed:
@@ -349,7 +356,10 @@ class VisionService:
             if evidence and not self.store.add_evidence(subject, frame, evidence, publish_sample=self.config.face_enabled):
                 return None
             if accepted_frame and self.config.face_enabled and self.brief_worker:
-                self.brief_worker.submit(subject,frame,captured)
+                if self.config.five_frame and source != 'photo':
+                    self.brief_worker.submit(subject,frame,captured,evidence=evidence)
+                else:
+                    self.brief_worker.submit(subject,frame,captured)
             if not recorded and capture_id and source != 'photo' and (raw_person_count is not None or self.config.face_enabled):
                 self._presence_update(subject, frame)
         finally:
@@ -546,6 +556,9 @@ class VisionService:
             field['place_relation'] = place_relation
             if place_relation == 'changed':
                 field.update(arrival_kind=observed.get('arrival_kind',''), arrival_detail=observed.get('arrival_detail',''))
+            people = observed.get('people_observation')
+            if isinstance(people,str) and people.strip():
+                field['people_observation'] = people.strip()
             spatial = observed.get('spatial_observation')
             if isinstance(spatial,str) and len(spatial.strip())<=160:
                 field['spatial_observation'] = spatial.strip()
@@ -591,6 +604,12 @@ class VisionService:
             self.store.publish(subject, frame, description, detections, reason, model,
                                change_degree=degree, change_reason=change_reason, field=field, make_current=False)
         if result:
+            if field and view['source'] != 'photo':
+                from jshi.situation.field import PLACE, PEOPLE, EVENTS, QUESTIONS
+                material = {PLACE:field.get('spatial_observation'), PEOPLE:field.get('people_observation') or field.get('contact'),
+                            EVENTS:field.get('scene_account'), QUESTIONS:field.get('next_check')}
+                from .scene import current_place_id
+                self._field_material(subject,frame,captured,'慢看',material,place=current_place_id(result))
             if self.faces.references is not None:
                 self.faces.references.note_frame(subject, frame, description)
                 from jshi.recognition.photos import PersonPhotos

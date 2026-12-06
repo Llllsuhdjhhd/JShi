@@ -38,11 +38,11 @@ assert.equal(node('situation-more').open,false);
 assert.equal(node('situation-detail-fields').children.length,0);
 vm.runInContext(`renderSituation({...situationView,
   slow_work:{W1:{进度:'慢思考进行中',问题和条件:'上次见面是在哪儿？'}},
-  handoff:{writers:[{任务:'主任知作答',事项:'W1',事项版本:1,所读认识场版:0,材料摘要:'在核对见面地点'}]}})`,ctx);
+  handoff:{writers:[{任务:'主任知作答',事项:'W1',事项版本:1,所读环境场版:0,材料摘要:'在核对见面地点'}]}})`,ctx);
 const handoffChildren=node('situation-content').children;
 assert.equal(handoffChildren.at(-2).textContent,'思考与写场进度');
 assert.deepEqual(handoffChildren.at(-1).children.map(el=>el.textContent),[
-  'W1 · 慢思考进行中','上次见面是在哪儿？','主任知作答','W1（第 1 版） · 读取第 0 版认识场 · 在核对见面地点']);
+  'W1 · 慢思考进行中','上次见面是在哪儿？','主任知作答','W1（第 1 版） · 读取第 0 版环境场 · 在核对见面地点']);
 vm.runInContext(`renderSituation({...situationView,
   slow_work:{W1:{进度:'暂放',问题和条件:'上次见面是在哪儿？',仍需处理:'等地点核实',等这份结果的追问:['来宾：查到了吗？']}},
   waiter_reviews:[{work:'W2',text:'听到了吗？',status:'failed'}],

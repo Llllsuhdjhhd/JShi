@@ -274,7 +274,7 @@ class VoiceJudgmentMixin:
                                   judgment.delivery['envelope'].get('environment'),owners)
             judgment.situation = await asyncio.to_thread(read_situation)
             if judgment.situation:
-                judgment.delivery['_situation_material'] = judgment.situation.material(
+                judgment.delivery['_situation_material'] = judgment.situation.material(four_sections=True,
                     scene_text=judgment.delivery.get('jev_scene',''),
                     inputs={row.input_id:row.text for row in utterances},
                     labels_by_id={oid:code for code,oid in self.code_owner.items()})
@@ -288,7 +288,7 @@ class VoiceJudgmentMixin:
         from contextlib import nullcontext
         writers = getattr(self.process, 'field_writers', None)
         reading = judgment.situation
-        with (writers.writing(self.subject_id, '快思考判断新输入，可提议更新认识场',
+        with (writers.writing(self.subject_id, '快思考判断新输入，可提议更新环境场',
                               (u.input_id for u in utterances), ' / '.join(u.text for u in utterances),
                               base=reading.snap['revision'] if reading else None) if writers else nullcontext()):
             attempt = await self._judge_call(judgment, entry_job, retry_labels)
@@ -871,7 +871,7 @@ class VoiceJudgmentMixin:
             activity_id=attempt.prompt_activity_id, elapsed_ms=record['ms'],
             stale_causes=attempt.stale_causes, timed_out=record['timed_out'],
             failure_kind=record['failure_kind'])
-        if judgment.situation and (result.situation_update or result.question_update):
+        if judgment.situation and (result.field_feedback or result.situation_update or result.question_update):
             from jshi.voice.situation import apply_entry, audio_owners
             def write_situation():
                 owners = audio_owners(judgment.batch,self.code_owner,self.process.profiles,result.items)

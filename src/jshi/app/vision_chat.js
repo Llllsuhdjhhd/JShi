@@ -59,7 +59,7 @@ class JShiVisionChat {
     let environmentField;
     if(pinned){
       const details=this.element('details','media-field'),summary=this.element('summary','');
-      const title=this.element('span','media-field-label','环境场'),preview=this.element('span','media-field-preview');
+      const title=this.element('span','media-field-label','慢看'),preview=this.element('span','media-field-preview');
       const full=this.element('div','media-field-text'),basis=this.element('div','media-meta');basis.hidden=true;
       preview.textContent='等待环境描述';full.textContent=preview.textContent;
       summary.appendChild(title);summary.appendChild(preview);
@@ -251,8 +251,8 @@ class JShiVisionChat {
       const error = currentError ? latestError.message : '';
       card.status.hidden=!error;card.status.textContent='';
       if(error){const reason=error.includes('API_KEY')?'视觉模型未配置':error.includes('未返回有效描述')?'模型未返回描述':'环境更新失败';
-        card.status.textContent=showingObservation?'环境场整理失败（'+reason+'）':s?.described_at?'最近更新失败，沿用已有描述（'+reason+'）':reason+'，尚无成功的环境描述';card.status.title=error;}
-      if(card.pinned&&s?.described_at){card.description.title=(showingObservation?'上次环境场描述：':'')+s.description+'\n描述依据 '+new Date(s.described_at*1000).toLocaleTimeString('zh-CN',{hour12:false});}
+        card.status.textContent=showingObservation?'慢看失败（'+reason+'）':s?.described_at?'最近更新失败，沿用已有描述（'+reason+'）':reason+'，尚无成功的环境描述';card.status.title=error;}
+      if(card.pinned&&s?.described_at){card.description.title=(showingObservation?'上次慢看结果：':'')+s.description+'\n描述依据 '+new Date(s.described_at*1000).toLocaleTimeString('zh-CN',{hour12:false});}
     }catch{}
   }
   async attachPhoto(file) {

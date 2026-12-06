@@ -101,7 +101,7 @@ def test_visual_review_after_a_quick_question_uses_this_turn_and_new_evidence(pr
             if case == 'old_fragment':
                 sent, = requests
                 assert '机器人' not in json.dumps(sent, ensure_ascii=False)
-                assert '门口那个人在向谁示意' in str(sent['已有认识与本轮依据']['相关疑问'])
+                assert '门口那个人在向谁示意' in str(sent['环境场与本轮依据']['环境场四部分']['未解疑问'])
             if case == 'asked_while_reading':
                 assert plan is None
             else:
@@ -610,9 +610,9 @@ def test_live_greeting_reaches_delivery_without_main(process, tmp_path, cue, ava
             else:
                 assert len(replies) == 1 and replies[0]['text'] == ('' if action else '我在这儿。')
                 assert replies[0]['main_called'] is False
-            assert len(requests) == 2 and '面向镜头，举手挥动。' in requests[0]['视觉场与新图']['已整理的环境']
+            assert len(requests) == 2 and '面向镜头，举手挥动。' in requests[0]['视觉观察与新采样']['慢看结果']
             assert requests[0]['观察到的互动'] == cue and '关注线索' not in requests[0]
-            assert '书房' in requests[1]['视觉场与新图']['已整理的环境']
+            assert '书房' in requests[1]['视觉观察与新采样']['慢看结果']
             assert not process.cognition.requests
             assert any(m.get('actions') == [action] for m in messages) == bool(action and not disconnect)
             assert bool(c.last_visual_action) == bool(action and not disconnect)
@@ -868,12 +868,12 @@ def test_speech_selects_first_and_last_and_only_consumes_explicit_coverage(proce
             assert record['visual_frames'] == ((frames[0], at), (frames[2], at+2))
             scene = record['environment_scene']
             assert scene['本批输入及新到的材料'][0]['条目'] == '言1'
-            assert '待判断的视觉线索' not in scene['视觉场与新图']
-            assert scene['视觉场与新图']['相较旧场的新观察'] == '杯子回到了桌面。'
+            assert '待判断的视觉线索' not in scene['视觉观察与新采样']
+            assert scene['视觉观察与新采样']['相较旧场的新观察'] == '杯子回到了桌面。'
             assert bool(c.wakeups.pending_contact()) == (not covered)
             request = model.requests[0]
-            assert '本轮环境场' in request.input_text and '言1' in request.input_text
-            assert '相较旧场的新观察' in request.input_text and '已整理的环境' in request.input_text
+            assert '本轮信封现场材料' in request.input_text and '言1' in request.input_text
+            assert '相较旧场的新观察' in request.input_text and '慢看结果' in request.input_text
             assert '有人举起杯子' in request.input_text and 'V0' in request.system_extra
             assert not request.input_parts and all(frame not in request.input_text for frame in frames)
             if covered:
@@ -881,9 +881,9 @@ def test_speech_selects_first_and_last_and_only_consumes_explicit_coverage(proce
                 c.enqueue_turn(speech_envelope(c.session_id, (u,), (u,), speaker, u.text, (record,)))
                 await asyncio.wait_for(c.turn_queue.join(), 3)
                 main = next(req for req in process.cognition.requests if req.purpose == 'subject_activity')
-                assert '输入当时的环境场' in main.transport_context and '言1' in main.transport_context
+                assert '输入当时的信封现场材料' in main.transport_context and '言1' in main.transport_context
                 assert '相较旧场的新观察' in main.transport_context and '杯子回到了桌面。' in main.transport_context
-                assert any('冻结环境场的快看涵盖本次最新采样' in fact for fact in main.perception_facts)
+                assert any('信封中的快看涵盖本次最新采样' in fact for fact in main.perception_facts)
                 photos = [p for p in main.input_parts if p.get('image_url')]
                 assert len(photos) == 2
                 assert '本轮起始观察' in photos[0]['label'] and '本轮最新采样' in photos[1]['label']
@@ -998,7 +998,7 @@ def test_late_scene_reopens_only_on_current_independent_evidence(process, tmp_pa
             if case == 'moving_greeter':
                 assert packet['刚才发生的互动']['当时观察'] == old_words
                 assert packet['刚才发生的互动']['距这次采样秒数'] == 17
-                assert old_words not in str(packet['视觉场与新图'])
+                assert old_words not in str(packet['视觉观察与新采样'])
             else:
                 assert old_words not in request.input_text
             if case == 'main':
@@ -1048,7 +1048,7 @@ def test_late_scene_reopens_only_on_current_independent_evidence(process, tmp_pa
             assert len(requests)==int(case in ('fresh_brief','main','new_detection','during_review','moving_greeter'))
             assert c._direct_reply.await_count==int(case in ('fresh_brief','new_detection','moving_greeter'))
             if case in ('fresh_brief','main'):
-                assert requests[0]['视觉场与新图']['本帧所见']=='桌前有人在看一本打开的册子。'
+                assert requests[0]['视觉观察与新采样']['本帧所见']=='桌前有人在看一本打开的册子。'
             if case=='main':
                 from jshi.models.prompt import build_user
                 assert returned.visual_context_fixed and not returned.visual_snapshot_id
@@ -1057,7 +1057,7 @@ def test_late_scene_reopens_only_on_current_independent_evidence(process, tmp_pa
                 assert '桌前有人在看一本打开的册子。' in build_user(request)
                 assert not any(p.get('kind')=='image' for p in request.input_parts)
             if case=='new_detection':
-                assert '检出' in str(requests[0]['视觉场与新图'])
+                assert '检出' in str(requests[0]['视觉观察与新采样'])
         finally:
             await c.close()
     asyncio.run(run())
@@ -1125,7 +1125,7 @@ def test_slow_description_wakes_voice_poll_on_verified_new_sample(process, tmp_p
                 accepting=True,capture_id='phone')),conversation=lambda:conversation,busy=lambda:False,text_wakes=WakeQueue())
             await arrival.deliver(slow,None)
             await asyncio.wait_for(reply.wait(),2)
-            assert len(requests)==1 and requests[0]['视觉场与新图']['本帧所见']=='桌前的人正在翻页。'
+            assert len(requests)==1 and requests[0]['视觉观察与新采样']['本帧所见']=='桌前的人正在翻页。'
             assert old_text not in str(requests[0]) and not process.cognition.requests
         finally:
             await conversation.close()

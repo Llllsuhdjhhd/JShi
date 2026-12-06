@@ -1,0 +1,40 @@
+<section id="jshi-person-flow">
+  <style>
+    #jshi-person-flow { display: grid; gap: calc(var(--font-size-base) * .75); }
+    #jshi-person-flow .flow { display: grid; gap: calc(var(--font-size-base) * .45); }
+    #jshi-person-flow .branches { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: calc(var(--font-size-base) * .65); }
+    #jshi-person-flow .node { padding: calc(var(--font-size-base) * .65); background: var(--muted); color: var(--foreground); }
+    #jshi-person-flow .decision { background: color-mix(in srgb, var(--viz-series-1) 13%, var(--background)); }
+    #jshi-person-flow h3 { margin-bottom: calc(var(--font-size-base) * .25); }
+    #jshi-person-flow .arrow { text-align: center; color: var(--muted-foreground); }
+  </style>
+  <h2>一、图片和声音怎样定人</h2>
+  <div class="nav nav-pills" role="tablist" aria-label="认人流程版本">
+    <button class="nav-link active" id="person-current" type="button" role="tab" aria-selected="true" aria-controls="person-current-flow">现有流程</button>
+    <button class="nav-link" id="person-proposed" type="button" role="tab" aria-selected="false" aria-controls="person-proposed-flow">拟改流程</button>
+  </div>
+  <div id="person-current-flow" role="tabpanel" aria-labelledby="person-current">
+    <div class="flow">
+      <div class="branches">
+        <section class="node"><h3>图片 · 谁在画面里</h3><p>默认约 2 秒采一帧 → YuNet 找脸 → SFace 比参考照，或沿用人体轨迹 → 把面孔编号、姓名候选和依据挂到原帧，供快看与后续取材。</p></section>
+        <section class="node"><h3>声音 · 谁说了这句</h3><p>录音与转写对齐 → 查叠音和可用范围 → 声纹与个人声音分类给出候选。短句拼接只供参考，局部对齐最多暂定。</p></section>
+      </div>
+      <div class="arrow">↓ 按原话时间取同期画面，加上前后交往和已有认识</div>
+      <section class="node decision"><h3>发言快思考 · P10-30</h3><p>逐句判断谁在说、对谁说。结论是确定、可能或待定，并交代理由。</p></section>
+      <div class="arrow">↓ 程序核对本句候选、声音范围和改判依据</div>
+      <section class="node"><h3>采纳与写回</h3><p>写下本句归属。唯一合格的声纹分数规则也可确认归属。熟脸与人物档案的持久关联另行核验。</p></section>
+    </div>
+  </div>
+  <div id="person-proposed-flow" role="tabpanel" aria-labelledby="person-proposed" hidden>
+    <div class="flow">
+      <div class="branches">
+        <section class="node"><h3>图片 · 先跟住人，再比脸</h3><p>试验 0.5 秒本地取样。用位置、动作和短时衣着接住相邻帧，挑几张清楚且有差别的脸比参考照，记录候选、分差与画面质量。</p></section>
+        <section class="node"><h3>声音 · 保留每句的证据范围</h3><p>记录当句对时、声音候选、叠音和冲突。问答接续帮助延续交谈。画外声音也可有自己的候选。</p></section>
+      </div>
+      <div class="arrow">↓ 结合本次轨迹、档案候选、环境和交谈经过</div>
+      <section class="node decision"><h3>快思考 · 同时读两项判断</h3><p><strong>眼前交谈对象</strong>沿用当前稳定判断，携带新冲突。<br><strong>本句发言人</strong>按当句声音和画面判定，可单独留待核。</p></section>
+      <div class="arrow">↓ 新证据决定接着聊、重新核对或提出疑问</div>
+      <section class="node"><h3>更新时机</h3><p>表情变化、短时遮挡或一句未对齐时保留连续性。人员交叉、轨迹中断或清楚证据冲突时复核。确认后再写长期关联。</p></section>
+    </div>
+  </div>
+</section>

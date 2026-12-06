@@ -43,7 +43,7 @@ class FieldWriters:
             writers.append({'任务': lane, '状态': '处理中', '材料摘要': summary,
                             **({'事项': matter[1], '事项版本': matter[2]} if matter and matter[0] == session else {}),
                             '本轮重合材料': [ref for ref, sources in refs.items() if sources.intersection(ids)],
-                            **({'所读认识场版': base} if base is not None else {})})
+                            **({'所读环境场版': base} if base is not None else {})})
         material = {'writers': writers} if writers else {}
         if reading is None:
             return material
@@ -57,7 +57,7 @@ class FieldWriters:
                 if origins.intersection(sources):
                     covered.setdefault(ref, []).append(name)
             if row.get('session_id') == session and len(recent) < 3:
-                recent.append({'已在当前场': name, '写入版': row['revision']})
+                recent.append({'已在环境场': name, '写入版': row['revision']})
         if recent:
             material['recent'] = recent
         if refs:

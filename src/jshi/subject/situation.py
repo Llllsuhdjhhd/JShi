@@ -178,16 +178,20 @@ def situation_material(process, current):
     text = []
     if questions:
         if core:
-            text.append('【当前认识场】\n' + '\n'.join(core))
+            text.append('【当前环境场】\n' + '\n'.join(core))
         text.append('【我想弄清的事】\n' + json.dumps(questions, ensure_ascii=False, separators=(',', ':')))
         if supporting:
             text.append('【相关现场线索】\n' + '\n'.join(supporting))
     elif sections:
-        text.append('【当前认识场】\n' + '\n'.join(sections))
+        text.append('【当前环境场】\n' + '\n'.join(sections))
     if snap and snap.get('review_context'):
         text.append('【可复核的认识】\n' + json.dumps(snap['review_context'], ensure_ascii=False, separators=(',', ':')))
     if text and snap and snap.get('view_limit'):
-        text.insert(0, f"当下场可读预算 {snap['view_limit']} 字符")
+        text.insert(0, f"环境场可读预算 {snap['view_limit']} 字符")
+    if snap and snap.get('view_limit'):
+        from jshi.situation.field import sections as field_sections
+        view = field_sections({**snap,'context':groups},questions,limit=snap['view_limit'])
+        text = ['【当前环境场】\n'+json.dumps(view,ensure_ascii=False,separators=(',',':'))]
     people, place = current_anchors(current)
     keys = [('place', place)] if place else []
     keys.extend(('person', p) for p in people)
@@ -299,6 +303,12 @@ def enduring_text(text, turn):
 
 
 def apply_main_updates(process, turn):
+    if turn.response.field_feedback:
+        from jshi.situation.field import register
+        snap = turn.current.situation_snapshot
+        register(process.situation,process.situation_questions,turn.subject_id,snap,turn.current.question_snapshot,
+                 turn.response.field_feedback,source='慢思考',event=turn.activity.id,at=turn.clock.started_at.timestamp(),
+                 evidence=[u.input_id for u in turn.envelope.current_utterances] if turn.envelope else ())
     updates = turn.response.scene_updates
     if not updates:
         return
@@ -402,7 +412,7 @@ def apply_main_updates(process, turn):
         final = receipt.get('field_results', {}).get(name, {})
         if final.get('decision') in ('accept','keep','unknown'):
             conclusion = (final.get('value') or '此前的确定判断已撤回，目前待核。').split('（依据：',1)[0]
-            row = {**row, 'understanding': conclusion if len(conclusion) <= 180 else '已按所引依据完成复核，详见当前认识场。'}
+            row = {**row, 'understanding': conclusion if len(conclusion) <= 180 else '已按所引依据完成复核，详见当前环境场。'}
         accepted.append({**row, 'scope': final.get('field') or name})
     process.pending_scene.append_updates(turn.subject_id, turn.activity.id, accepted,
         input_ids=input_ids or (turn.fact.id,), session_id=turn.current.source_session_id,

@@ -652,6 +652,15 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                 if isinstance(data, dict) and 'participation' not in data:
                     retry_control = True
                     raise ValueError('JEV缺少原表达参与依据判断，不能默认继续')
+            # Older clients can return a spoken question tied to a playback receipt.
+            # Keep that delivery contract without advertising another field-writing route.
+            if ('反馈' in output['properties'] and isinstance(data.get('question_update'),dict)
+                    and data['question_update'].get('action')=='ask'):
+                from jshi.situation.questions import question_schema
+                material = delivery.get('_situation_material') or {}
+                displayed = material.get('环境场四部分',{}).get('未解疑问',{})
+                legacy = question_schema(displayed,materials=material.get('本轮可引用材料',()))
+                validation_schema = {**validation_schema,'properties':{**validation_schema['properties'],'question_update':legacy}}
             validate(data, validation_schema)
             if stage == 'voice_jev_handoff' and data['recall_memory'] != bool(data['recall_query'].strip()):
                 raise ValueError('交接的记忆需求与检索意图不一致')
@@ -737,7 +746,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                 allowed = set(citations['items']['enum']) | set(extension['本轮可引用材料'])
                 output['properties']['decision_refs'] = {**citations, 'items': {**citations['items'], 'enum': sorted(allowed)}}
                 system += '\n\n' + instructions(extension)
-                user += '\n\n' + blocks([('已有认识与本轮依据', extension)])
+                user += '\n\n' + blocks([('环境场与本轮依据', extension)])
             system += handoff_instruction(handoff, output, input_refs=input_refs, speech=True)
             if handoff:
                 user += '\n\n' + blocks(handoff.items())
@@ -768,7 +777,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                 {k: v for k, v in line.items() if k not in {'人物档案核对', '此前听写'}} for line in snapshot['lines']]}
         native_material = entry_text(native_snapshot)
         if delivery.get('_situation_material'):
-            native_material += '\n\n' + blocks([('已有认识与本轮依据',delivery['_situation_material'])])
+            native_material += '\n\n' + blocks([('环境场与本轮依据',delivery['_situation_material'])])
         if handoff.get('在途慢思考') or handoff.get('仍需重新判断的原话'):
             reason = ('waiter_recheck_requires_chat' if '仍需重新判断的原话' in handoff
                       else 'work_disposition_requires_chat')
@@ -904,7 +913,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         native_choices_only = used_decision and getattr(delivery.get('_decision_entry'), 'protocol', '') == 'native-v3'
         accepted = gate._from_current(entry['items'], batch, '', model_explained=not native_choices_only,
                                       why_limit=160 if mode == 'split' else 120)
-        accepted = replace(accepted, situation_update=entry.pop('situation_update', None),
+        accepted = replace(accepted, field_feedback=tuple(entry.pop('反馈', ())), situation_update=entry.pop('situation_update', None),
                            question_update=entry.pop('question_update',None))
         from .situation import pending_question_material
         snapshot['open_questions'] = pending_question_material(delivery.get('_situation_material'), accepted.question_update,

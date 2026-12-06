@@ -151,7 +151,7 @@ class SlowAnswer:
         if self.history.original_recipient and self.history.original_recipient != self.recipient:
             row['原委托人'] = self.history.original_recipient
         if self.field_version is not None:
-            row['入口认识场版本'] = self.field_version
+            row['入口环境场版本'] = self.field_version
         if self.corrections:
             changes = list(self.corrections)
             row['补充或更正'] = changes if full else (

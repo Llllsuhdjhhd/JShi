@@ -66,11 +66,13 @@ def test_main_and_initiative_read_and_update_the_same_situation(tmp_path, pack, 
         envelope = InputEnvelope('same', 'initiative', (), envelope.speaker, cognition_mode='initiative')
     process.experience('stone', envelope.text, envelope=envelope,
                        stimulus=STIMULUS_IDLE if initiative else 'speech', defer_write=True)
-    assert '【当前认识场】\n本次现场线索\n轮到谁：他把盒子推向同伴。' in build_user(model.request)
+    user = build_user(model.request)
+    assert '【当前环境场】' in user and '轮到谁' in user and '他把盒子推向同伴。' in user
+    assert all(part in user for part in ('所处环境','现场人物与关系','近期过程','未解疑问'))
     assert 'fast-private-id' not in build_user(model.request)
     system = CognitionSkill(model).system_extra(model.request)
     prompt = build_system(replace(model.request, system_extra=system))
-    assert '现场综述' in prompt and '独立线索沿用原scope' in prompt
+    assert '发现矛盾' in prompt and '独立线索沿用原scope' not in prompt
     assert ('在response_plan.items写入channel为verbal' if pack == 'wood' else '在reply写出要说的原句') in system
     assert 'recheck_ref' not in system and '"decision":' not in system and '核1' not in system
     assert model.request.situation_refs['scopes'] == ('知1',)
@@ -229,7 +231,7 @@ def test_main_receives_independent_questions_on_a_new_input_even_without_a_summa
     assert question in user and '待弄清' in user and 'earlier-speaker' not in user
     assert user.count(question) == 1
     if has_summary:
-        assert user.index(SUMMARY_SCOPE) < user.index(question) < user.index('刚才还有人去取票。')
+        assert SUMMARY_SCOPE in user and '刚才还有人去取票。' in user and '未解疑问' in user
 
 
 def test_main_drops_copies_of_current_inputs_but_keeps_distinct_evidence(tmp_path):
@@ -286,7 +288,7 @@ def test_main_can_ask_then_accept_an_answer_and_suppress_the_repeated_question(t
 def test_main_revises_exact_program_field_on_independent_new_input(tmp_path,decision,expected):
     class Revising(ReplyModel):
         def generate(self, request):
-            assert '知1' in build_user(request)
+            assert '发言对象' in build_user(request) and '知1' in request.situation_refs['scopes']
             return ModelResponse(model=self.name,response_plan=ResponsePlan(mode='wait'),scene_updates=[{
                 'scope':'称呼的对象','scope_ref':'知1','understanding':'这句是对同伴说的。','basis':'N1明确纠正知1；不是在叫匠石。',
                 'supersedes':True,'evidence_refs':['N1'],**decision}])
@@ -351,5 +353,5 @@ def test_main_silently_keeps_two_questions_in_an_initial_field(tmp_path):
     assert frozen['context']['Q1']['紧迫程度'] == '眼下优先'
     assert all(v['状态']=='待弄清' for v in frozen['context'].values())
     skill = CognitionSkill(model)
-    assert '柳湾街' in skill.system_extra(model.request)
-    assert 'additional' in skill.output_schema(model.request)['properties']['question_update']['properties']
+    assert '部分解决' in skill.system_extra(model.request)
+    assert '反馈' in skill.output_schema(model.request)['properties']

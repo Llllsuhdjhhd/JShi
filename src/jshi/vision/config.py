@@ -29,6 +29,7 @@ class VisionConfig:
     cognition_images: bool = False  # Enable only for a main model accepting image input.
     weights: str = "yolo11n.pt"
     sample_seconds: float = 2.0
+    processing_mode: str = "standard"
     video_history_samples: int = 5  # Zero disables continuous video retention.
     refresh_strategy: str = 'auto'
     local_refresh_seconds: float = 2.0
@@ -50,6 +51,7 @@ class VisionConfig:
     brief_model: str = ""
     brief_endpoint: str = ""
     brief_deadline_seconds: float = 1.5
+    five_frame_deadline_seconds: float = 1.9
     brief_text_chars: int = 900
     max_image_bytes: int = 8 * 1024 * 1024
     timeout_seconds: float = 45
@@ -67,6 +69,15 @@ class VisionConfig:
     cloud_enabled: bool = True
 
     def __post_init__(self):
+        if self.processing_mode not in {'standard', 'five_frame'}:
+            raise ValueError('vision processing mode must be standard or five_frame')
+        if self.five_frame:
+            object.__setattr__(self, 'sample_seconds', .5)
+            object.__setattr__(self, 'detector', 'yolo')
+            object.__setattr__(self, 'face_enabled', True)
+            object.__setattr__(self, 'brief_enabled', True)
+            if not self.face_detector_model or not self.face_recognizer_model:
+                raise ValueError('五帧模式须配置 YuNet 与 SFace 权重')
         if self.video_history_samples not in range(11):
             raise ValueError("video_history_samples must be between 0 and 10")
         if self.brief_model or self.brief_endpoint:
@@ -75,6 +86,8 @@ class VisionConfig:
                 raise ValueError('单独指定视觉快背景模型时，须同时提供模型名和本机端点')
         if self.brief_text_chars < 1 or not 0 < self.brief_deadline_seconds < float('inf'):
             raise ValueError('invalid visual background budget')
+        if not 0 < self.five_frame_deadline_seconds <= 2:
+            raise ValueError('五帧背景时限须大于零且不超过两秒')
         if self.jev_field_mode not in {'auto', 'text', 'images', 'both'}:
             raise ValueError('vision JEV field mode must be auto, text, images or both')
         if self.refresh_strategy not in {'auto', 'change'}:
@@ -87,6 +100,10 @@ class VisionConfig:
                 raise ValueError(f"vision {name} must be positive")
         if not 0 < self.face_match_threshold < 1 or not 0 <= self.face_match_gap < 1 or not 0 < self.portrait_similarity_limit <= 1:
             raise ValueError('invalid face matching thresholds')
+
+    @property
+    def five_frame(self):
+        return self.processing_mode == 'five_frame'
 
     @classmethod
     def from_env(cls):

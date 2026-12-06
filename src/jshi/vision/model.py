@@ -27,6 +27,7 @@ FIELD_INSTRUCTION = (
     '逐个采样时刻写看得见的位置、姿态或动作，写到当前帧为止。两次采样之间的动作过程和速度需要另外的证据。'
     '只有scene_relation为same且能连起经过时才写，否则留空。\n'
     '交往：contact写眼前人物与谁有什么互动，包含与匠石的关系。给出能看清的依据，对象不清就写可辨认的部分。没有依据就留空。\n'
+    '人物：people_observation写谁在场、谁与匠石有关及位置、互动的变化。重要人物离开视野时分开写最后所见和有依据的去向推测。用本次可读的称呼或外观位置。'
     '待核对：只有当前证据存在影响理解的疑点，且后续画面能核实，next_check才写一个具体问题，否则留空。'
 )
 SCENE_COMPARISON = (
@@ -64,10 +65,11 @@ def observation_format(view_count=0):
             'contact': {'type':'string'},
             'next_check': {'type':'string'},
             'scene_account': {'type':'string'},
+            'people_observation': {'type':'string'},
             'observer_motion': {'type':'string', 'enum':list(OBSERVER_MOTIONS)},
             'observer_basis': {'type':'string'},
         },
-        'required': ['description', 'spatial_observation', 'scene_relation', 'change_degree', 'change_reason', 'arrival_kind', 'arrival_detail', 'place_relation', 'contact', 'next_check', 'scene_account', 'observer_motion', 'observer_basis'],
+        'required': ['description', 'spatial_observation', 'scene_relation', 'change_degree', 'change_reason', 'arrival_kind', 'arrival_detail', 'place_relation', 'contact', 'next_check', 'people_observation', 'scene_account', 'observer_motion', 'observer_basis'],
     }}}
     if view_count:
         schema = response['json_schema']['schema']

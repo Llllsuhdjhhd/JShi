@@ -76,7 +76,7 @@ class VoiceSceneResponseMixin:
         cue = field.get('initiative') or envelope.wake_context
         dialogue = self.dialogue.recent(self.subject_id, session=self.session_id, session_only=True)
         material = {
-            '视觉场与新图': visual_field,
+            '视觉观察与新采样': visual_field,
             '近期交谈和交付': self.dialogue.format_note(dialogue)[-1800:],
             '可用屏幕动作': list(available_screen_actions(self.process, self.screen_avatar)),
         }
@@ -310,15 +310,15 @@ class VoiceSceneResponseMixin:
             material, image_parts, anchor, scene_key, pending, sample = await self._scene_material(envelope, vision, observation)
             if delayed_anchor:
                 from jshi.vision.jev_field import current_sample_material
-                current_field = current_sample_material(material.get('视觉场与新图') or {})
+                current_field = current_sample_material(material.get('视觉观察与新采样') or {})
                 if not has_current_observation(current_field):
                     return True, None, envelope
-                material['视觉场与新图'] = current_field
+                material['视觉观察与新采样'] = current_field
                 if observation.get('prior_contact'):
                     material['刚才发生的互动'] = observation['prior_contact']
             envelope = self.environment_scene.freeze(replace(envelope, visual_field_anchor=sample['frame'], environment_scene={}),
-                                                     material.get('视觉场与新图'))
-            material['本轮环境场'] = envelope.environment_inputs()
+                                                     material.get('视觉观察与新采样'))
+            material['本轮信封现场材料'] = envelope.environment_inputs()
             if cards:
                 material['slow_work'] = cards
                 playback = self.delivery.snapshot()
@@ -339,7 +339,7 @@ class VoiceSceneResponseMixin:
             if isinstance(gate, VoiceJEV):
                 gate = copy(gate)
                 if reading:
-                    material['已有认识与本轮依据'] = reading.material(scene_text=material.get('交往片场',''),
+                    material['环境场与本轮依据'] = reading.material(four_sections=True, scene_text=material.get('交往片场',''),
                         labels_by_id={oid:code for code,oid in self.code_owner.items()})
                     gate._review_situation = changes.append
                     gate._situation_guard = reading.question_guard()
@@ -358,7 +358,7 @@ class VoiceSceneResponseMixin:
             progress = nullcontext()
             if review and reading and writers:
                 refs = [iid for ref in reading.refs.values() for iid in (ref.material_id, *ref.related)]
-                progress = writers.writing(self.subject_id, '视觉快思考判断新画面，可提议更新认识场', refs,
+                progress = writers.writing(self.subject_id, '视觉快思考判断新画面，可提议更新环境场', refs,
                                            material.get('观察到的互动') or material.get('关注线索') or '正在复核新画面',
                                            base=reading.snap['revision'])
             started = monotonic()
@@ -366,7 +366,7 @@ class VoiceSceneResponseMixin:
                 plan = await asyncio.to_thread(review, self.subject_id, material, input_parts=image_parts,
                                                on_request=record_request, **options) if review else None
             model_ms = round((monotonic() - started) * 1000)
-            reviewed_frame = anchor if has_current_observation(material.get('视觉场与新图')) else observation['frame']
+            reviewed_frame = anchor if has_current_observation(material.get('视觉观察与新采样')) else observation['frame']
             valid = await self._visual_review_live(vision, envelope.visual_snapshot_id, delayed_anchor, reviewed_frame)
             if not valid:
                 return True, None, envelope
@@ -410,6 +410,8 @@ class VoiceSceneResponseMixin:
                                 'reviewed_frame': reviewed_frame, 'work_updates': updates, 'work_target': target,
                                 'playback': playback_choice, 'mode': plan.mode if plan else 'main', 'ms': model_ms})
             if reading and changes:
+                if len(changes[-1])>2 and changes[-1][2]:
+                    await asyncio.to_thread(reading.register_feedback, changes[-1][2], '快思考', 'jev-'+envelope.input_id)
                 await asyncio.to_thread(reading.apply, 'quick_visual', changes[-1][0], question=changes[-1][1],
                                         spoken=plan.verbal_text() if plan else '', activity='jev-'+envelope.input_id)
             if plan is not None:

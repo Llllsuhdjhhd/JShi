@@ -301,8 +301,8 @@ def entry_text(snapshot):
     has_names = any(has_name_material(state) for state in acquaintance.values())
     return blocks([('当前表达状态', activity), ('当前状态', snapshot['state']),
                    ('当前输入', snapshot['lines']), ('现场认识更新·有范围的解释', updates),
-                   ('本轮环境场', snapshot.get('environment_scene')), ('有效观察', snapshot['environment']),
-                   ('视觉场与新图', snapshot.get('visual_field')), ('交往片场', snapshot['scene']),
+                   ('本轮信封现场材料', snapshot.get('environment_scene')), ('有效观察', snapshot['environment']),
+                   ('视觉观察与新采样', snapshot.get('visual_field')), ('交往片场', snapshot['scene']),
                    ('交往片场尚未整理的事件', events), ('本批材料用法', scene_cautions(snapshot['lines'], snapshot['environment'])),
                    ('相识情况', acquaintance), ('如何使用已有称呼', KNOWN_PERSON_TASK if has_names else None),
                    ('人物证据', snapshot['evidence']),
@@ -382,11 +382,11 @@ def split_handoff_text(snapshot, entry, *, floor_available=False):
                        and (floor_available or state.get('state') not in {'thinking', 'playing', 'queued', 'paused'}))
     waiting = snapshot['waiting'] if may_acknowledge else {}
     return blocks([('本次处理原话', lines), ('第一步已采纳的结论', conclusion),
-                   ('认识场的待解疑问', snapshot.get('open_questions')),
-                   ('本批引用的旁证', supporting), ('本轮环境场', field),
+                   ('环境场的待解疑问', snapshot.get('open_questions')),
+                   ('本批引用的旁证', supporting), ('本轮信封现场材料', field),
                    ('交往片场', snapshot['scene']), ('第一步引用的现场记录', events),
                    ('表达状态与时间依据', timing), ('有效观察', snapshot['environment']),
-                   ('视觉场与新图', snapshot.get('visual_field')),
+                   ('视觉观察与新采样', snapshot.get('visual_field')),
                    ('第一步引用的任务', tasks), ('任务材料范围', TASK_MATERIAL_SCOPE if tasks else None),
                    ('交接许可与材料可用性', {'waiting': _waiting_budget(waiting), **snapshot['availability']})])
 
@@ -533,11 +533,11 @@ def preparation_text(snapshot, entry):
                        if snapshot.get('state', {}).get('answer_handling') else {}),
                     **({'utterance_context': snapshot['state']['utterance_context']}
                        if snapshot.get('state', {}).get('utterance_context') else {})}),
-                   ('入口结论', preparation_entry), ('认识场的待解疑问', snapshot.get('open_questions')),
+                   ('入口结论', preparation_entry), ('环境场的待解疑问', snapshot.get('open_questions')),
                    ('处理许可与材料可用性', {'short_chat': short,
                     'waiting': snapshot['waiting'] if direct else {'allowed': False}, 'activity_state': snapshot.get('state', {}).get('state', 'unknown'),
                     **snapshot['availability']}),
-                   ('有效观察', snapshot['environment']), ('入口视觉场与新图·附件状态按入口记录', snapshot.get('visual_field')),
+                   ('有效观察', snapshot['environment']), ('入口视觉观察与新采样·附件状态按入口记录', snapshot.get('visual_field')),
                    ('任务材料范围', TASK_MATERIAL_SCOPE if snapshot['task_context'] else None),
                    ('相关任务', snapshot['task_context']),
                    ('材料范围', snapshot['scope'])])

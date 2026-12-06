@@ -419,7 +419,7 @@ def test_web_environment_event_can_review_during_recent_conversation(process, mo
             await response.read()
             assert len(process.cognition.requests)==count+1
             request=process.cognition.requests[-1]
-            assert request.cognition_mode=='initiative' and '交谈间隙，环境场有了更新' in request.wake_context
+            assert request.cognition_mode=='initiative' and '交谈间隙，现场观察有了更新' in request.wake_context
     asyncio.run(run())
 
 

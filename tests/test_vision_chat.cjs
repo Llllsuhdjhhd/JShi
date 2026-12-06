@@ -43,7 +43,7 @@ async function main(){
   assert.match(chat.card.description.textContent,/这帧检测到 1 张人脸/);
   assert.match(chat.card.description.textContent,/近景有一人/);
   assert.doesNotMatch(chat.card.description.textContent,/有人在门边/);
-  assert.match(chat.card.description.title,/上次环境场描述/);
+  assert.match(chat.card.description.title,/上次慢看结果/);
   data.environment_field={description:'门边一人向桌旁走近。\n门始终在画面左侧。',as_of:now+69};
   await chat.poll();
   assert.equal(chat.card.environmentField.preview.textContent,data.environment_field.description);

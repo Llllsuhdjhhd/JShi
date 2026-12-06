@@ -20,7 +20,7 @@ def question(text, iid, target=''):
 def test_consecutive_revisions_keep_the_original_and_bind_only_latest_version():
     registry = SlowWork()
     original = registry.open((0, 1), question('我们去哪天见的？', 'original'))
-    assert original.card()['入口认识场版本'] == 7
+    assert original.card()['入口环境场版本'] == 7
     assert registry.begin_review(['a'])['W1']['问题和条件'] == '我们去哪天见的？'
     registry.begin_review(['b'])
     registry.settle(['a'], {'W1':'revise'})

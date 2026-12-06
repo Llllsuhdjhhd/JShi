@@ -158,15 +158,15 @@ function appSettings(){
     <section><h3>模型</h3><div class="launch-fields">
       <label>默认对话模型<select name="chat">${option('','沿用匠石 · '+(launchConfig.current || '项目默认'))}${chatModels}</select></label>
       ${routeField('voice_jev','快思考作答')}${routeField('cognition','慢思考作答')}
-    </div><h4>三个写场</h4><div class="launch-fields">
-      <label>环境场 · 视觉理解<select name="vision">${option('','沿用匠石 · '+(currentVision || '项目默认'))}${visionModels}</select></label>
+    </div><h4>慢看与两项片场写场</h4><div class="launch-fields">
+      <label>慢看<select name="vision">${option('','沿用匠石 · '+(currentVision || '项目默认'))}${visionModels}</select></label>
       ${routeField('voice_jev_scene','快思考写场')}${routeField('write_zone','慢思考写场')}
       <label class="launch-key" hidden>OpenAI API Key<input name="apiKey" type="password" autocomplete="off" placeholder="已配置可留空"></label>
       </div><details class="prompt-guide"><summary>提示词分工</summary>
-        <dl><dt>快思考作答</dt><dd>读取当前认识场，判断谁在和谁说话、是否接话或转交慢思考。有新依据时可提出修订。</dd>
-        <dt>慢思考作答</dt><dd>读取当前认识场，结合现场、对话和相关记忆决定怎样回应或行动，也可提出有依据的修订。</dd>
-        <dt>环境场</dt><dd>对照新旧画面，记录现场有什么变化。</dd>
-        <dt>快思考写场</dt><dd>整理交往片场，记录谁对谁说了什么、回应实际到了哪一步。有新依据时可更新认识场。</dd>
+        <dl><dt>快思考作答</dt><dd>读取当前环境场，判断谁在和谁说话、是否接话或转交慢思考。有新依据时可提出修订。</dd>
+        <dt>慢思考作答</dt><dd>读取当前环境场，结合现场、对话和相关记忆决定怎样回应或行动，也可提出有依据的修订。</dd>
+        <dt>慢看</dt><dd>对照新旧画面，记录现场有什么变化。</dd>
+        <dt>快思考写场</dt><dd>整理交往片场，记录谁对谁说了什么、回应实际到了哪一步。有新依据时可更新环境场。</dd>
         <dt>慢思考写场</dt><dd>接收已采纳的认识修订，结合本轮经历与未完事项整理当前人格的主认知片场。</dd></dl></details>
       </section><section><h3>主体与采集</h3><div class="launch-fields">
       <label>主体<select name="subject">${subjects}</select></label>

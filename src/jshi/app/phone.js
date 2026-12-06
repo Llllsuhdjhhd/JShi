@@ -42,6 +42,8 @@ function timing(s,data){
     select.add(new Option(s.minInterval+' 秒',String(s.minInterval)));
   for(const o of select.options)o.disabled=+o.value<s.minInterval;
   if(+select.value<s.minInterval)select.value=Array.from(select.options).find(o=>!o.disabled).value;
+  select.disabled=data.fixed_interval!=null;
+  if(select.disabled)select.value=Array.from(select.options).find(o=>+o.value===data.fixed_interval).value;
 }
 function stopMic(s){
   s.releaseMouth?.();s.releaseMouth=null;

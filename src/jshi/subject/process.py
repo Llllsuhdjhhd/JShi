@@ -314,6 +314,13 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         from uuid import uuid4
         self._main_images = MainImageGate()
         self._media_context = uuid4().hex
+        if vision is not None and hasattr(vision,'on_field_material'):
+            from jshi.situation.field import record_observation
+            self.visual_field_session = lambda at: self._media_context
+            def record_field(subject, frame, at, source, material, *, place=''):
+                record_observation(self.situation,self.situation_questions,subject,self.visual_field_session(at),
+                                   source,frame,at,material,place=place)
+            vision.on_field_material = record_field
         self.identities = identities
         self.cognition = cognition
         self.person_review_model = person_review_model or (cognition if hasattr(cognition, '_skill') else None)
@@ -1260,7 +1267,8 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             evidence = [code for code,item in numbered_inputs(current) if item.get('input_id')]
             if (current.visual_snapshot or {}).get('id'):
                 evidence.append('V1')
-            request = replace(request, situation_refs={'scopes':tuple(current.situation_snapshot.get('scope_refs',())),
+            from jshi.situation.field import open_refs
+            request = replace(request, situation_refs={'four_sections':open_refs(current.question_snapshot['context']), 'scopes':tuple(current.situation_snapshot.get('scope_refs',())),
                 'reviews':tuple(current.situation_snapshot.get('review_refs',())),
                 'evidence':tuple(dict.fromkeys((*evidence,*reference_map)))})
         if current.recall_batch is not None:

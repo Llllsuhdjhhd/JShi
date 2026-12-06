@@ -244,7 +244,7 @@ def apply_models(chat, vision, key, routes=None):
             with http.open(request,timeout=15) as response:
                 json.load(response)
         except (OSError,ValueError) as exc:
-            label = {**THINKING_ROUTES,"vision":"环境场模型","all":"默认对话模型",None:"服务密钥"}[name]
+            label = {**THINKING_ROUTES,"vision":"慢看模型","all":"默认对话模型",None:"服务密钥"}[name]
             raise ValueError(("前面的模型设置已保存。" if index else "")+label+"保存失败，请重试") from exc
 
 

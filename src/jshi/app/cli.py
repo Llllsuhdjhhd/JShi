@@ -383,7 +383,7 @@ def _parser() -> argparse.ArgumentParser:
     introspect_idle.add_argument("subject_id")
     introspect_idle.add_argument("--object-id", default=None)
 
-    situation = commands.add_parser("situation", help="查看当前认识场及最近的修订")
+    situation = commands.add_parser("situation", help="查看当前环境场及最近的修订")
     situation.add_argument("subject_id")
     review = commands.add_parser("situation-review", help="查看范围经验，或将该范围交给下一次闲时反思")
     review.add_argument("subject_id")

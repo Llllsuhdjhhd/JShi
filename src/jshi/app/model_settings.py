@@ -15,7 +15,7 @@ from jshi.models.routing import MLX_FIELD_ROUTES, MLX_FIELD_THINKING_TOKENS, Pro
 from jshi.vision.config import MLX_MODEL, mlx_deployment
 
 LABELS = {'cognition':'慢思考作答','voice_jev':'快思考作答','write_zone':'慢思考写场','voice_jev_scene':'快思考写场',
-          'introspection':'自省','vision':'视觉理解／环境场写场','tool_plan':'工具规划','tool_wrap':'工具结果整理','memory':'记忆整理与人物经验'}
+          'introspection':'自省','vision':'慢看','tool_plan':'工具规划','tool_wrap':'工具结果整理','memory':'记忆整理与人物经验'}
 MODELS = {'openai':['gpt-4','gpt-4o'], 'mlx':[MLX_MODEL], 'deepseek':['deepseek-v4-flash','deepseek-v4-pro'],
           'qwen':['qwen3.5-flash','qwen3.5-flash-2026-02-23'],
           # Hot path prefers gemini-3-flash-preview (empirically ~1s); flash-lite is slow/fallback only.

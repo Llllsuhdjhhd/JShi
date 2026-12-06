@@ -1,6 +1,8 @@
 """JEV decides whether an utterance warrants interrupting ongoing playback."""
 from __future__ import annotations
 
+from jshi.situation.field import question_rows
+
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass, field, replace
 import json
@@ -145,6 +147,7 @@ class BatchDecision:
     applied_epoch: int | None = None
     question_update: dict | None = None
     situation_update: dict | None = None
+    field_feedback: tuple = ()
     silent_operation: bool = False
     work_updates: dict[str, str] = field(default_factory=dict)
     work_target: str = ''
@@ -209,7 +212,7 @@ def _scene_greeting(expression, material):
     if not match:
         return expression
     ref = match['ref']
-    field = material.get('视觉场与新图') or {}
+    field = material.get('视觉观察与新采样') or {}
     anonymous = False
     for frame in (*field.get('场内代表图', ()), *field.get('尚未入场的新图', ())):
         for person in frame.get('人物', ()):
@@ -228,7 +231,7 @@ def _scene_greeting(expression, material):
         return expression
     # Preserve any term that also occurs in speech, a person's name or prior dialogue.
     context = [material[k] for k in ('同场邻近发言', '近期交谈和交付', '近期片场事件', '近期已播问题与随后回应',
-                                    '在场人物证据', '候选人物的相识记录', '交往片场', '本轮环境场') if k in material]
+                                    '在场人物证据', '候选人物的相识记录', '交往片场', '本轮信封现场材料') if k in material]
     if re.search(rf'(?<![A-Za-z0-9_]){re.escape(ref)}(?![A-Za-z0-9_])', json.dumps(context, ensure_ascii=False), re.I):
         return expression
     return match['greeting'] + expression[match.end():]
@@ -246,7 +249,7 @@ def _addressed_scene_speech(data, material):
     for record in records.values():
         names.update([record.get('confirmed_name_spelling'), record.get('reported_name')])
         names.update(record.get('possible_reported_names', ()))
-    environment = material.get('本轮环境场') or {}
+    environment = material.get('本轮信封现场材料') or {}
     for row in (*environment.get(HISTORY, ()), *environment.get(ADDITIONS, ())):
         names.add(explicit_name(row.get('原话摘录', '')))
     names.discard('')
@@ -353,16 +356,24 @@ class VoiceJEV:
         from copy import copy, deepcopy
         from .jev_input import omit_field_attachments
         from jshi.models import ResponseItem, ResponsePlan
+        from jshi.core.envelope import normalize_envelope_observations
         waiting = material.get('正在等对方回应')
         fallback = ResponsePlan('wait', reason='问题已经播完，等待对方回应。') if waiting else None
         if self.model is None:
             return fallback
+        # Visual callers may replay an envelope recorded with earlier display labels.
+        material = normalize_envelope_observations(material)
+        for previous, current in (('本轮环境场', '本轮信封现场材料'), ('已有认识与本轮依据', '环境场与本轮依据')):
+            if previous in material:
+                material = material.copy()
+                old_value = material.pop(previous)
+                material.setdefault(current, old_value)
         # Older callers may still pass image references or an old page legend.
         # The visual background writer is the only model that opens these images.
-        if material.get('视觉场与新图'):
-            field = deepcopy(material['视觉场与新图'])
+        if material.get('视觉观察与新采样'):
+            field = deepcopy(material['视觉观察与新采样'])
             omit_field_attachments(field)
-            material = {**material, '视觉场与新图':field}
+            material = {**material, '视觉观察与新采样':field}
         offered = material.get('可用屏幕动作') or ()
         supported = available_screen_actions(getattr(self, 'capability_process', None), bool(offered))
         material = {**material, '可用屏幕动作': [command for command in supported if command in offered]}
@@ -371,7 +382,7 @@ class VoiceJEV:
         packet = {k:v for k,v in material.items() if k not in {'本帧识脸', 'slow_work', 'field_handoff', 'playback_state'}}
         packet.update(handoff)
         pending = packet.get('上次仍待弄清')
-        questions = (packet.get('已有认识与本轮依据') or {}).get('相关疑问', {})
+        questions = question_rows(packet.get('环境场与本轮依据'))
         if pending and any(row['疑问'].strip() == pending.strip() for row in questions.values()):
             del packet['上次仍待弄清']
         user = json.dumps(packet, ensure_ascii=False, separators=(',', ':'))
@@ -391,14 +402,13 @@ class VoiceJEV:
         request = ModelRequest(purpose='voice_jev_reply', input_text=user, persona_user_text=user,
                                json_output=True, output_schema=schema,
                                subject_state=SubjectState(subject_id, '匠石', '感知现场'), system_extra=instruction)
-        if '已有认识与本轮依据' in material:
+        if '环境场与本轮依据' in material:
             from .situation import instructions, output_properties
-            props = output_properties(material['已有认识与本轮依据'])
+            props = output_properties(material['环境场与本轮依据'])
             properties.update(props)
-            note = instructions(material['已有认识与本轮依据'])
+            note = instructions(material['环境场与本轮依据'])
             if props:
-                note += '\npending供同一现场下次看图核对。独立影响后续交往、需要快慢思考接着弄清的疑问，用question_update记入认识场。'
-                note += '\n两个可选输出字段的格式：' + json.dumps(props, ensure_ascii=False, separators=(',', ':'))
+                note += '\n可选反馈格式：' + json.dumps(props, ensure_ascii=False, separators=(',', ':'))
             request = replace(request, system_extra=instruction+'\n\n'+note)
         request = bind_gate(request, self, facts=perception)
         request = replace(request, screen_avatar=bool(material.get('可用屏幕动作')))
@@ -446,7 +456,10 @@ class VoiceJEV:
                     on_work(updates, target, playback)
                 retain = getattr(self, '_review_situation', None)
                 if retain:
-                    retain((data.get('situation_update'), data.get('question_update')))
+                    if '反馈' in properties:
+                        retain((None,None,data.get('反馈',[])))
+                    else:
+                        retain((data.get('situation_update'),data.get('question_update')))
             if route == 'quiet' and expression == '':
                 return ResponsePlan('wait', reason=encounter, unsaid=pending)
             if route == 'speak' and isinstance(expression, str) and 0 < len(expression.strip()) <= 160:
@@ -454,7 +467,7 @@ class VoiceJEV:
                     return ResponsePlan('wait', reason=encounter, unsaid=pending)
                 spoken = _scene_greeting(spoken, material)
                 from jshi.situation.questions import repeated_ask, without_repeated_question
-                questions = (material.get('已有认识与本轮依据') or {}).get('相关疑问',{})
+                questions = question_rows(material.get('环境场与本轮依据'))
                 if repeated_ask(getattr(self,'_situation_guard',{'context':questions}), data.get('question_update')):
                     spoken = without_repeated_question(spoken,data['question_update'])
                     if not spoken:
@@ -710,7 +723,7 @@ class VoiceJEV:
             result = decide_serial(self, subject_id, batch, context, delivery, overlap=overlap,
                                    on_request=on_request, on_entry=on_entry, is_current=is_current)
             from jshi.situation.questions import repeated_ask, without_repeated_question
-            questions = (delivery.get('_situation_material') or {}).get('相关疑问',{})
+            questions = question_rows(delivery.get('_situation_material'))
             if result.direct_reply and repeated_ask(getattr(self,'_situation_guard',{'context':questions}),result.question_update):
                 remaining = without_repeated_question(result.direct_reply,result.question_update)
                 if not remaining:
@@ -803,7 +816,7 @@ class VoiceJEV:
         names = PersonNames(delivery.get('named_people', {}))
         from .situation import pending_question_material
         if questions := pending_question_material(delivery.get('_situation_material')):
-            payload['认识场的待解疑问'] = questions
+            payload['环境场的待解疑问'] = questions
         handoff = handoff_material(delivery)
         payload.update(handoff)
         input_refs = tuple(r['evidence_ref'] for r in thin_batch)

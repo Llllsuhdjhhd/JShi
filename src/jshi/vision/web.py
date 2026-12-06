@@ -172,7 +172,7 @@ def install_vision(app, process, subject_id, deliver, *, captures, record_presen
             value = await request.json()
             await asyncio.to_thread(vision.store.set_field_preference, subject_id, value['mode'])
         except (ValueError, TypeError, KeyError) as exc:
-            raise web.HTTPBadRequest(text='请选择可用的视觉场输入方式') from exc
+            raise web.HTTPBadRequest(text='请选择可用的视觉观察输入方式') from exc
         return web.json_response({'mode': value['mode'], 'effective_mode':'text'})
 
     async def field_history(request):

@@ -143,5 +143,5 @@ def compact_jev_input(payload):
             'start_ms/end_ms仍为音频内偏移毫秒，gap_ms仍为间隔毫秒，与事件时间不同。'
         )
         if envelope and envelope.get('visual_field'):
-            target['time_basis'] += '环境场的发生、获知和图目采样时间含当地日期和时区；图目的相对秒以本次最新采样为零。'
+            target['time_basis'] += '信封现场材料的发生、获知和图目采样时间含当地日期和时区；图目的相对秒以本次最新采样为零。'
     return result

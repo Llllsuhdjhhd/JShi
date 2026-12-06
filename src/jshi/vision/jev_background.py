@@ -8,6 +8,7 @@ from time import monotonic, time
 from .brief_model import BriefModel, CONTACT_MARK
 from .contact import ContactContinuity
 from .brief_sheet import SAME_VIEW, prepare_brief_inputs
+from .five_frame import FiveFrameSchedule, Sample, prepare_window
 
 
 class BriefWorker:
@@ -22,21 +23,36 @@ class BriefWorker:
         self.closed = False
         self.last_arrival = 0
         self.on_contact = on_contact
+        self.on_material = None
         self.contacts = ContactContinuity()
+        self.five_frame_schedules = {}
 
-    def _deadline(self, captured):
-        budget = min(self.config.brief_deadline_seconds, .75 * self.config.sample_seconds)
+    def _deadline(self, captured, *, window=False):
+        budget = self.config.five_frame_deadline_seconds if window else min(
+            self.config.brief_deadline_seconds, .75 * self.config.sample_seconds)
         age = time() - captured
         return monotonic() + budget - age if 0 <= age < budget else None
 
     def preparing_sample(self, captured):
+        if self.config.five_frame:
+            return nullcontext()
         deadline = self._deadline(captured)
         if deadline is not None and isinstance(self.model, BriefModel):
             return self.model.capture_priority(until=deadline)
         return nullcontext()
 
-    def submit(self, subject, frame, captured):
-        deadline = self._deadline(captured)
+    def submit(self, subject, frame, captured, *, evidence=None):
+        window, scope_key = (), None
+        if self.config.five_frame and evidence is not None:
+            scope = self.store._brief_scope(subject, frame)
+            if not scope:
+                return
+            scope_key = (scope['field_stream'], scope['start_seq'])
+            schedule = self.five_frame_schedules.setdefault(subject, FiveFrameSchedule())
+            window = schedule.add(scope_key, Sample(frame, captured, tuple(evidence)))
+            if not window:
+                return
+        deadline = self._deadline(captured, window=bool(window))
         if deadline is None:
             return
         with self.condition:
@@ -56,7 +72,8 @@ class BriefWorker:
                     self.future = self.executor.submit(self._drain)
                 if self.pending is not None:
                     self.pending[1].close()
-                self.pending = ((subject, frame, deadline), priority.pop_all())
+                args = (subject,frame,deadline,window,scope_key) if window else (subject,frame,deadline)
+                self.pending = (args, priority.pop_all())
             self.condition.notify_all()
 
     def before_deep_observation(self, shared_model):
@@ -92,14 +109,17 @@ class BriefWorker:
             except Exception:
                 logging.getLogger(__name__).debug('Fast visual description unavailable', exc_info=True)
 
-    def _produce(self, subject, frame, deadline):
+    def _produce(self, subject, frame, deadline, window=(), scope_key=None):
         if monotonic() >= deadline or not getattr(self.model, 'available', True):
             return
         scope = self.store._brief_scope(subject, frame)
         if not scope:
             return
+        if window and scope_key != (scope['field_stream'], scope['start_seq']):
+            return
         names = self.store.known_visual_names()
-        prepared = prepare_brief_inputs(self.store, subject, frame, scope, names)
+        prepared = (prepare_window(self.store, subject, window, names) if window else
+                    prepare_brief_inputs(self.store, subject, frame, scope, names))
         remaining = deadline - monotonic()
         if prepared is None or self.closed or remaining <= 0:
             return
@@ -113,12 +133,20 @@ class BriefWorker:
                   if key in prepared.context}
         contact = text.strip().startswith(CONTACT_MARK)
         text = text.strip().removeprefix(CONTACT_MARK).removeprefix('观察：').strip()[:self.config.brief_text_chars]
+        from jshi.situation.field import PREFIXES, EVENTS, PEOPLE
+        section = PEOPLE if contact else EVENTS
+        for prefix, target in PREFIXES.items():
+            if text.startswith(prefix):
+                section, text = target, text[len(prefix):].strip()
+                break
         if not text:
             return
         saved = self.store.save_jev_background(subject, frame, text,
                                        prepared.frames, prepared.since, scope['start_seq'], deadline,
                                        revision=scope['revision'], names=tuple((o, names.get(o)) for o in sorted(prepared.owners)),
                                        kind=prepared.kind, history_frame=prepared.history_frame, timing=timing)
+        if saved and not self.closed and self.on_material and prepared.kind != 'same' and text != '未见明显变化':
+            self.on_material(subject,frame,scope['captured'],'快看',{section:text})
         if not saved or self.closed or not self.on_contact:
             return
         if contact:

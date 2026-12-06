@@ -1163,7 +1163,7 @@ class VisionStore:
 
     def set_field_preference(self, subject, mode):
         if mode not in ('text', 'images', 'both', 'default'):
-            raise ValueError('未知的视觉场输入方式')
+            raise ValueError('未知的视觉观察输入方式')
         with self.db() as c:
             c.execute('insert or replace into jev_field_preferences values(?,?)', (subject, mode))
 

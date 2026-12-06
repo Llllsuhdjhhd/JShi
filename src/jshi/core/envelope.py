@@ -6,6 +6,23 @@ from typing import Any
 from uuid import uuid4
 
 
+def normalize_envelope_observations(scene: dict) -> dict:
+    """Read frozen visual evidence from current envelopes or older handoff records."""
+    old_key = '视觉场与新图'
+    key = '视觉观察与新采样'
+    visual = scene.get(key, scene.get(old_key))
+    if old_key not in scene and not (isinstance(visual, dict) and '已整理的环境' in visual):
+        return scene
+    result = scene.copy()
+    result.pop(old_key, None)
+    if isinstance(visual, dict) and '已整理的环境' in visual:
+        visual = visual.copy()
+        previous = visual.pop('已整理的环境')
+        visual.setdefault('慢看结果', previous)
+    result[key] = visual
+    return result
+
+
 @dataclass(frozen=True)
 class InputPart:
     kind: str  # text / audio; other modalities can add parts
@@ -85,6 +102,7 @@ class InputEnvelope:
     environment_scene: dict = field(default_factory=dict)  # Frozen cross-modal materials at entry.
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "environment_scene", normalize_envelope_observations(self.environment_scene))
         if not self.speaker.object_id and self.speaker.status == "unknown":
             object.__setattr__(self, "speaker", replace(self.speaker, object_id="input:" + self.input_id))
         if not self.session_id or not self.source or not self.speaker.track_id:
@@ -101,7 +119,7 @@ class InputEnvelope:
 
     def environment_inputs(self):
         """The gate already receives the visual portion in its frame-indexed material."""
-        return {k:v for k,v in self.environment_scene.items() if k != '视觉场与新图'}
+        return {k:v for k,v in self.environment_scene.items() if k != '视觉观察与新采样'}
 
     def context_note(self) -> str:
         notes = ["【输入信封】来源：" + self.source + "；文字与可选媒体已统一封装。设备来源不等于说话人身份。"]

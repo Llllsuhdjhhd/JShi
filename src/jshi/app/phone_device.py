@@ -151,7 +151,9 @@ def create_device_app(code, devices, submit_frame, vision_config, *, captures, e
         if is_paired and captures.active:
             state = 'this_device' if captures.active and captures.active.source == source(request) else 'in_use'
         return web.json_response({'paired': is_paired, 'server_time': time(), 'voice_state': state,
-            'min_interval': vision_config.sample_seconds if vision_config else None, 'video_review':video_review_capability(vision_config)},
+            'min_interval': vision_config.sample_seconds if vision_config else None,
+            'fixed_interval': vision_config.sample_seconds if vision_config and vision_config.five_frame else None,
+            'video_review':video_review_capability(vision_config)},
             headers={'Cache-Control': 'no-store'})
 
     async def peripheral(request):

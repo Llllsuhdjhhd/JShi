@@ -348,9 +348,9 @@ def bind_gate(request, gate, batch=(), delivery=None, *, facts=()):
     split_step = (request.purpose == 'voice_jev_handoff'
                   or request.purpose == 'voice_jev_entry' and getattr(gate, 'mode', '') in {'split', 'serial'})
     if split_step and field and not ('visual_environment' in sources or (observation or {}).get('description')
-            or any(field.get(key) for key in ('本帧所见', '已整理的环境', '相较旧场的新观察',
+            or any(field.get(key) for key in ('本帧所见', '慢看结果', '相较旧场的新观察',
                                                 '较早采样的快看结果', '相同采样图核对', '此前的视觉观察'))):
-        rows.append('视觉场的采样及处理记录')
+        rows.append('视觉采样及快慢看记录')
     elif field or 'visual_environment' in sources or (observation and observation.get('description')):
         rows.append('视觉观察文字')
     bound = bind(request, getattr(gate, 'capability_process', None), facts=rows or ('入口文字材料',),

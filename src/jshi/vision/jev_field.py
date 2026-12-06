@@ -10,7 +10,7 @@ BRIEF_HEADINGS = {'scene': '本帧所见', 'change': '相较旧场的新观察',
 
 def current_sample_material(field):
     """For a delayed review, present observations of the new sample only."""
-    current = {k:field[k] for k in ('最新采样时间','最新采样距今秒数') if k in field}
+    current = {k:field[k] for k in ('最新采样时间','最新采样距今秒数','最新本地检测') if k in field}
     if (field.get('背景依据') or {}).get('范围') == '包含本次最新采样':
         for key in (*BRIEF_HEADINGS.values(),'快看结果','背景依据'):
             if key in field:
@@ -26,6 +26,8 @@ def has_current_observation(field):
     """Whether the frozen field offers something observed at the latest sample."""
     if not field:
         return False
+    if field.get('最新本地检测'):
+        return True
     cue = field.get('待判断的视觉线索') or {}
     if cue.get('引用') == 'V0' and (cue.get('观察') or cue.get('线索')):
         return True
@@ -90,6 +92,15 @@ def jev_field(vision, subject, anchor, *, label=None, include_familiarity=True):
     progress = {'最近入场采样时间':sample_time(boundary['captured']) if boundary else '尚无已入场图',
                 '场内代表图数':len(history), '待入场总数':field['pending_total'], '本次列出待入场数':0}
     material = {'最新采样时间':sample_time(cutoff), '最新采样距今秒数':round(time()-cutoff,1), '场整理进度':progress}
+    if vision.config.five_frame:
+        from .five_frame import Sample, frame_time, sample_material
+        material['最新采样时间'] = frame_time(cutoff)
+        try:
+            rows = store.evidence(anchor, subject)
+        except KeyError:
+            return {}, []
+        if rows:
+            material['最新本地检测'] = sample_material(Sample(anchor, cutoff, rows), store.known_visual_names())
     brief = store.jev_background(subject, anchor)
     if brief:
         current = brief['frame'] == anchor
@@ -97,21 +108,25 @@ def jev_field(vision, subject, anchor, *, label=None, include_familiarity=True):
         material[heading] = brief['text'][:vision.config.brief_text_chars]
         if brief['kind'] in ('change', 'same'):
             if field['description']:
-                material['已整理的环境'] = field['description'][:vision.config.field_text_chars]
+                material['慢看结果'] = field['description'][:vision.config.field_text_chars]
             if prior := brief.get('prior'):
                 material['此前的视觉观察'] = {'采样时间':sample_time(prior['captured']), '描述':prior['text']}
-        material['背景依据'] = {'来源':'相同采样图核对' if brief['kind'] == 'same' else '快速视觉归纳', '起始采样时间':sample_time(brief['since']),
+        material['背景依据'] = {'来源':'相同采样图核对' if brief['kind'] == 'same' else '快看', '起始采样时间':sample_time(brief['since']),
                              '截止采样时间':sample_time(brief['captured']), '实际采用采样数':len(brief['frames']),
                              '距本次最新采样秒数':round(cutoff-brief['captured'],1),
                              '范围':'包含本次最新采样' if current else '截至较早采样'}
+        if vision.config.five_frame and len(brief['frames']) == 5:
+            material['背景依据']['来源'] = '千问五帧综合'
+            material['背景依据']['起始采样时间'] = frame_time(brief['since'])
+            material['背景依据']['截止采样时间'] = frame_time(brief['captured'])
         if brief['timing']:
             material['背景依据']['该次看图的时间依据'] = brief['timing']
     elif field['description']:
-        material['已整理的环境'] = field['description'][:vision.config.field_text_chars]
-        material['背景依据'] = {'来源':'已整理场的文字，快速视觉归纳尚不可用',
+        material['慢看结果'] = field['description'][:vision.config.field_text_chars]
+        material['背景依据'] = {'来源':'慢看结果，快看尚不可用',
                              '截止采样时间':sample_time(boundary['captured']) if boundary else '未知'}
     else:
-        material['背景依据'] = {'来源':'仅有采样记录及本地线索，快速视觉归纳尚不可用'}
+        material['背景依据'] = {'来源':'仅有采样记录及本地线索，快看尚不可用'}
 
     if boundary:
         ref = next(((f'场图{i}',row) for i,row in enumerate(history,1) if row['frame']==boundary['frame']), None)

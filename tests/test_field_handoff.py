@@ -19,8 +19,8 @@ def test_writers_and_frozen_field_have_independent_coverage():
             handoff = writers.material('匠石', 'here', read)
     assert handoff['current_version'] == 8
     assert handoff['writers'] == [{'任务': '快思考写交往片场', '状态': '处理中', '材料摘要': '在窗前',
-                                   '本轮重合材料': ['V0', 'I1'], '所读认识场版': 7}]
-    assert handoff['recent'] == [{'已在当前场': '所处空间', '写入版': 8}]
+                                   '本轮重合材料': ['V0', 'I1'], '所读环境场版': 7}]
+    assert handoff['recent'] == [{'已在环境场': '所处空间', '写入版': 8}]
     assert handoff['本轮材料在当前栏目中的写入依据'] == {'V0': ['所处空间'], 'I1': '未见对应依据'}
     assert not writers.material('匠石', 'here', read).get('writers')
 

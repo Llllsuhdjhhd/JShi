@@ -520,10 +520,10 @@ class JEVSceneWriter:
         schema = deepcopy(SCENE_SCHEMA)
         instruction = SCENE_INSTRUCTION
         if reading:
-            extra = reading.material(scene_text=material['scene'],
+            extra = reading.material(four_sections=True, scene_text=material['scene'],
                 inputs={event['id']:event['payload'].get('text','') for event in snapshot['events'] if event['id'] in included},
                 labels_by_id={oid:code for code,oid in snapshot['codes'].items()})
-            user += '\n\n' + blocks([('已有认识与本轮依据',extra)])
+            user += '\n\n' + blocks([('环境场与本轮依据',extra)])
             instruction += '\n\n'+instructions(extra,boundary=True)
             schema['properties'].update(output_properties(extra,boundary=True))
         user = names.material(user)
@@ -545,7 +545,7 @@ class JEVSceneWriter:
             writers = getattr(self.capability_process, 'field_writers', None)
             coverage = (i for ref in refs.values() for i in (ref.material_id, *ref.related))
             summary = next((r['payload'].get('text', '') for r in reversed(snapshot['events']) if r['id'] in included), '')
-            with (writers.writing(subject_id, '快思考写交往片场，可同时提议更新认识场',
+            with (writers.writing(subject_id, '快思考写交往片场，可同时提议更新环境场',
                                   coverage, summary, base=reading.snap['revision'] if reading else None)
                   if writers else nullcontext()):
                 raw = self.model.generate(request).text

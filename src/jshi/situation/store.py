@@ -208,6 +208,11 @@ class SituationStore:
                     evidence text not null, person_ids text not null, place_id text not null, previous_process_id text not null,
                     unique(subject_id,source,source_id)
                 );
+                create table if not exists environment_material(
+                    subject text not null, process text not null, session text not null, source text not null,
+                    event text not null, at real not null, section text not null, text text not null,
+                    primary key(subject,source,event,section));
+                create index if not exists environment_section_time on environment_material(subject,process,section,at);
                 create index if not exists situation_revision on situation_events(subject_id,revision);
                 create index if not exists situation_process_revision on situation_events(subject_id,process_id,revision);
                 create table if not exists situation_visit_names(
@@ -327,7 +332,11 @@ class SituationStore:
             extras = review.material(c,subject_id,head['process_id'],session_id,visible,fields,now=now,chars=review_chars,
                                      excluded=() if VISUAL_INTERACTION in visible else (VISUAL_INTERACTION,),
                                      visual_initiative=visual_initiative)
-            return {'scope_refs':{}, 'review_refs':{}, 'review_context':{}, **extras, 'process_id':head['process_id'], 'revision':head['revision'], 'session_id':session_id,
+            from .field import recent_material
+            materials = recent_material(c,subject_id,head['process_id'])
+            if visual_initiative:
+                materials = [r for r in materials if r['session']==session_id]
+            return {**({'environment_material':materials} if materials else {}), 'scope_refs':{}, 'review_refs':{}, 'review_context':{}, **extras, 'process_id':head['process_id'], 'revision':head['revision'], 'session_id':session_id,
                     'fields':fields, 'context':context}
 
     def context(self, subject_id, session_id=''):
@@ -413,7 +422,11 @@ class SituationStore:
                 {'name':name, 'value':row['value'], 'group':'本次会话留存的线索（按记录先后倒序）'}
                 for name, row in sorted(baseline.items(), key=lambda item:item[1]['revision'], reverse=True)
                 if name not in visible and session_id and row['session_id'] == session_id]
-            return {'revision': head['revision'], 'detail_fields':detail_fields,
+            from .field import recent_material, sections
+            view = sections({'fields':baseline,'context':compact,'session_id':session_id,
+                             'environment_material':recent_material(c,subject_id,head['process_id'])},
+                            {q['text']:q['state'] for q in current_questions}, limit=budget.VIEW_CHARS)
+            return {'revision': head['revision'], 'sections':view,'detail_fields':detail_fields,
                     'questions': current_questions,
                     'fields':fields}
 
@@ -718,11 +731,11 @@ class SituationStore:
                  max(old['occurred_at'], observed) if naming else observed,_json(assertion['evidence']),_json(support)))
         return changed,previous,rejected,details
 
-    def apply(self, proposal):
+    def apply(self, proposal, *, visual_material=None):
         p = proposal
         lanes = {'quick_speech': '快思考', 'quick_visual': '视觉快思考', 'interaction_writer': '快思考写场',
                  'main_cognition': '主任知', 'visual_space': '视觉观察'}
-        lane = lanes.get(p.source, '现场更新') + '正在提交认识场'
+        lane = lanes.get(p.source, '现场更新') + '正在提交环境场'
         with (self.writers.writing(p.subject_id, lane, (*p.evidence, p.source_id),
                                    '、'.join(k for k, _ in p.changes), base=p.base_revision),
               self._transaction(write=True) as c):
@@ -752,6 +765,10 @@ class SituationStore:
             opening = p.start_new or not active
             target = uuid4().hex if opening else active
             floor = (p.occurred_at if p.start_new else process['not_before'] if process else head['last_occurred'])
+            if visual_material:
+                from .field import add_material
+                for section, text in visual_material.items():
+                    add_material(c,p.subject_id,target,p.session_id,p.source,p.source_id,p.occurred_at,section,text)
             changed,previous,rejected,details = self._apply_fields(c,p,target,version+1,floor=floor)
             if not (opening or p.end or details):
                 return self._log(c,p,target,version,'stale' if rejected else 'unchanged',{}, {},rejected)

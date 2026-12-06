@@ -99,7 +99,7 @@ def test_quiet_speech_can_learn_without_speaking_and_rejects_stale(tmp_path,mode
     decision, model = run(mode, first=request, delivery={'state':'completed','now':now*1000,
         '_situation_material':reading.material()})
     assert decision.judged and decision.route=='background', decision.model_error
-    assert len(model.requests)==1 and '已有认识与本轮依据' in model.requests[0].input_text
+    assert len(model.requests)==1 and '环境场与本轮依据' in model.requests[0].input_text
     apply_entry(reading,decision,'real-activity',stale=True)
     assert not proc.situation.current('stone')['process_id']
     apply_entry(reading,decision,'real-activity')
@@ -144,11 +144,11 @@ def test_independent_question_reaches_entry_and_read_only_handoff_even_if_added_
     assert dec.judged and dec.route == 'main'
     initial, transfer = model.requests
     assert first['question'] in initial.input_text and proposed['question'] not in initial.input_text
-    material = transfer.input_text.split('【认识场的待解疑问】\n')[1].split('\n\n')[0]
+    material = transfer.input_text.split('【环境场的待解疑问】\n')[1].split('\n\n')[0]
     pending = json.loads(material)
     assert [row['疑问'] for row in pending] == [first['question'], proposed['question']]
     assert pending[1]['状态'] == '待弄清' and pending[1]['本轮入口判断'] == '新提出，待写回'
-    assert '已有认识与本轮依据' not in transfer.input_text
+    assert '环境场与本轮依据' not in transfer.input_text
 
     stale_read = read(proc,'stone','visit',{})
     quiet, model = run('combined',first=entry('background','keep',interaction='none'),
@@ -172,16 +172,17 @@ def test_same_question_for_two_people_stays_distinct_in_handoff():
     assert duplicate == [material['相关疑问']['Q1']]
 
 
-def test_pending_visual_and_shared_question_are_sent_once_with_shared_state():
+@pytest.mark.parametrize('section', ['环境场与本轮依据', '已有认识与本轮依据'])
+def test_pending_visual_and_shared_question_are_sent_once_with_shared_state(section):
     from tests.test_jev_split_modes import Model
     query = '在入口等候的人要一起走吗？'
     shared = {'已有认识':{},'相关疑问':{'Q1':{'疑问':query, '状态':'已问，等待回答'}},'本轮可引用材料':['V1']}
-    material = {'上次仍待弄清':query,'已有认识与本轮依据':shared,'近期已播问题与随后回应':[{'已播问题':'我们还等谁？'}]}
+    material = {'上次仍待弄清':query,section:shared,'近期已播问题与随后回应':[{'已播问题':'我们还等谁？'}]}
     model = Model([{'route':'quiet','expression':''}])
     result = VoiceJEV(model,fallback_models=[]).visual_response('stone',material)
     assert result and model.requests[0].input_text.count(query) == 1
     sent = json.loads(model.requests[0].input_text)
-    assert sent['已有认识与本轮依据']['相关疑问']['Q1']['状态'] == '已问，等待回答'
+    assert sent['环境场与本轮依据']['相关疑问']['Q1']['状态'] == '已问，等待回答'
     assert '近期已播问题与随后回应' in sent and '上次仍待弄清' in material
 
 
@@ -303,7 +304,7 @@ def test_question_acknowledgement_requires_completed_delivery_and_same_coordinat
     assert not ledger.accept('s',pid,old,question('defer','Q1'),evidence_id='late-writer',occurred_at=time(),target_ids=('someone',))
 
 
-def test_scene_writer_grounds_only_accepted_independent_observations(tmp_path):
+def test_scene_writer_reads_the_field_and_only_writes_interaction_history(tmp_path):
     proc=services(tmp_path/'s.sqlite')
     now=time()*1000
     db=JEVSceneStore(tmp_path/'scene.json')
@@ -313,15 +314,16 @@ def test_scene_writer_grounds_only_accepted_independent_observations(tmp_path):
     ref=snapshot['event_refs']['snapshot-abc']
     class Writer:
         def generate(self,req):
-            assert '相关疑问' in req.input_text and '视觉' not in req.purpose
+            assert '未解疑问' in req.input_text and '视觉' not in req.purpose
+            assert '反馈' not in req.output_schema['properties'] and 'situation_update' not in req.output_schema['properties']
             assert 'original-frame' not in req.input_text and 'true-place' not in req.input_text
-            return ModelResponse(model='fixture',text=json.dumps({'scene':'人已离开镜头。','situation_update':delta(ref,'我已经看不见他。')}))
+            return ModelResponse(model='fixture',text=json.dumps({'scene':'人已离开镜头。'}))
     result,_=JEVSceneWriter(Writer(),process=proc).run('s',snapshot,'')
     assert not proc.situation.current('s')['process_id']
     assert db.commit(snapshot,result)
     apply_scene_situation(snapshot,'actual-write')
     stored=proc.situation.history('s',place_id='true-place')
-    assert stored and 'original-frame' in stored[0]['evidence'] and 'known' in stored[0]['person_ids']
+    assert not stored and result=='人已离开镜头。'
 
 
 def test_fast_context_retains_spatial_overview_when_people_fill_the_budget(tmp_path):
@@ -457,7 +459,7 @@ def test_visual_model_respects_answered_ref_without_discarding_other_sentence():
     reminder['wording']='我们在哪里会合？'
     gate=VoiceJEV(Model([dict(route='speak',recipient='现场',expression=spoken,encounter='收到。',pending='',question_update=reminder)]),
                   fallback_models=[])
-    material={'已有认识与本轮依据':{'已有认识':{},'本轮可引用材料':['V1'],
+    material={'环境场与本轮依据':{'已有认识':{},'本轮可引用材料':['V1'],
                 '相关疑问':{'Q1':{'疑问':'我们在哪里会合？','状态':'对方已解答','依据':'对方约好门口。'}}}}
     plan=gate.visual_response('s',material)
     assert plan.verbal_text()=='我等你回来。'
@@ -599,6 +601,6 @@ def test_crowded_field_keeps_a_bounded_read_and_all_open_questions_in_storage(tm
     last = read(proc,'stone','visit',{'I1':Evidence('next',at+90)})
     m = last.material()
     assert 0 < len(m['相关疑问']) < 70
-    assert budget.cost({k:m[k] for k in ('已有认识','相关疑问','已有认识范围') if k in m}) <= m['当下场可读预算']
+    assert budget.cost({k:m[k] for k in ('已有认识','相关疑问','已有认识范围') if k in m}) <= m['环境场可读预算']
     with proc.situation._transaction() as db:
         assert db.execute("select count(*) from situation_questions where state='retain'").fetchone()[0]==70

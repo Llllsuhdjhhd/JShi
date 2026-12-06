@@ -25,6 +25,9 @@ RECHECK_INSTRUCTION = ('只可复核本次“待重审”中实际给出的分�
 
 
 def instructions(material, *, boundary=False):
+    if '环境场四部分' in material:
+        from jshi.situation.field import FEEDBACK_NOTE
+        return '本轮只整理交往片场。' if boundary else FEEDBACK_NOTE
     if '本轮可引用材料' in material and not material['本轮可引用材料']:
         return '结合当前认识和仍待弄清的问题理解眼前的事。留意已经问过的事及其答复。本次仅读取这些认识。'
     parts = [INSTRUCTION]
@@ -99,14 +102,28 @@ class Reading:
     targets: tuple
     place_inputs: tuple = ()
     person_experiences: tuple = ()
+    place_experiences: tuple = ()
 
-    def material(self, *, scene_text='', inputs=None, labels_by_id=None):
+    def material(self, *, scene_text='', inputs=None, labels_by_id=None, four_sections=False):
         from jshi.situation import thinking_fields, question_context
         fields = thinking_fields(self.snap, scene_text=scene_text, inputs=inputs)
-        return {'当下场可读预算':self.snap['view_limit'], '已有认识':fields, '相关疑问':question_context(self.questions, labels_by_id or {}),
+        if four_sections:
+            from jshi.situation.field import sections
+            view = sections({**self.snap,'context':fields},question_context(self.questions,labels_by_id or {}),limit=self.snap['view_limit'])
+            return {'环境场四部分':view,'本轮可引用材料':list(self.refs),
+                    **({'地点经验（历史参照）':list(self.place_experiences)} if self.place_experiences else {}),
+                    **({'相关人物的以往经验':list(self.person_experiences)} if self.person_experiences else {})}
+        return {'环境场可读预算':self.snap['view_limit'], '已有认识':fields, '相关疑问':question_context(self.questions, labels_by_id or {}),
                 **(self.snap.get('review_context', {}) if self.refs else {}), '本轮可引用材料':list(self.refs),
                 **({'已确认发言人的相处经验':list(self.person_experiences)} if self.person_experiences else {}),
                 **({'待辨所指的原话':list(self.place_inputs)} if self.place_inputs else {})}
+
+    def register_feedback(self, feedback, source, event):
+        from jshi.situation.field import register
+        if event:
+            from time import time
+            register(self.store,self.ledger,self.subject_id,self.snap,self.questions,feedback,source=source,event=event,
+                     at=max((r.at for r in self.refs.values()), default=time()),evidence=[r.material_id for r in self.refs.values()])
 
     def question_guard(self, labels_by_id=None):
         return {**self.questions, 'source_targets':{ref:e.people for ref,e in self.refs.items()},
@@ -259,8 +276,28 @@ def read(process, subject_id, session_id, refs, *, interaction_frame=None, visua
         profiles = getattr(process, 'profiles', None)
         labels = {p:profile.label for p in targets if profiles and (profile := profiles.get(p))}
         snap, questions = freeze_view(snap, questions, labels=labels)
-        if refs or pending_question_material({'相关疑问':questions.get('context', {})}):
-            return Reading(store,subject_id,session_id,snap,refs,ledger,questions,targets)
+        notes = []
+        memory = getattr(process,'reflection_memory',None)
+        if memory:
+            for place in sorted(places):
+                for item in memory.situation_experiences(subject_id,'place',place,places=(place,)):
+                    if item.get('content'):
+                        notes.append({'关联材料':[code for code,row in refs.items() if row.place==place],
+                                      '以往经验':item.get('brief') or item['content']})
+                        break
+        from jshi.longtermexperience.port import stored_person_brief
+        people_notes = []
+        for owner in targets:
+            if len(people_notes) == 2:
+                break
+            profile = profiles.get(owner) if profiles else None
+            if profile and profile.status != 'rejected' and (brief := stored_person_brief(process,subject_id,owner)):
+                words = [code for code,row in refs.items() if owner in row.people and not row.visual]
+                pictures = [code for code,row in refs.items() if owner in row.people and row.visual]
+                people_notes.append({'人物':profile.label,'相处经验':brief,**({'原话':words} if words else {}),
+                                     **({'观察':pictures} if pictures else {})})
+        return Reading(store,subject_id,session_id,snap,refs,ledger,questions,targets,
+                       place_experiences=tuple(notes[:2]),person_experiences=tuple(people_notes))
 
 
 def visual_ref(snapshot, process, *, direct_faces=False):
@@ -330,19 +367,14 @@ def read_entry(process, subject, envelope, utterances, environment, owners=None)
         if abs(at-observed['V1'].at)>interval:
             observed = {}
     reading = read(process, subject, envelope.session_id, {**refs, **observed})
-    if reading:
-        # Use the already stored portrait. Reading the field should never trigger a model call.
-        from jshi.longtermexperience.port import stored_person_brief
-        notes = []
-        for owner in dict.fromkeys(person for ref in refs.values() for person in ref.people):
-            if len(notes) >= 2:
-                break
-            profile = process.profiles.get(owner)
-            if profile and profile.status != 'rejected' and (brief := stored_person_brief(process, subject, owner)):
-                notes.append({'原话':[code for code, ref in refs.items() if owner in ref.people],
-                              '人物':profile.label, '相处经验':brief})
-        if notes:
-            reading = replace(reading, person_experiences=tuple(notes))
+    if reading and observed and (environment.get('environment_experience') or {}).get('status') == 'candidate':
+        candidate = environment.get('previous_place_candidate') or environment.get('place_scope_id')
+        memory = getattr(process,'reflection_memory',None)
+        if candidate and memory and candidate != observed['V1'].place:
+            matches = memory.situation_experiences(subject,'place',candidate,places=(candidate,),limit=1)
+            if matches:
+                clue = {'关联材料':['V1'],'匹配':'候选地点，待确认','以往经验':matches[0].get('brief') or matches[0]['content']}
+                reading = replace(reading,place_experiences=(*reading.place_experiences,clue))
     if reading and envelope.source == 'microphone':
         from jshi.vision.scene import explicitly_locates, place_answer
         inputs = tuple(f'I{i}' for i,row in enumerate(utterances,1)
@@ -354,6 +386,8 @@ def read_entry(process, subject, envelope, utterances, environment, owners=None)
 
 
 def apply_entry(reading, result, activity, *, stale=False, owners=None):
+    if reading and not stale and result.judged and not result.model_error and not result.routing_error and result.field_feedback:
+        reading.register_feedback(result.field_feedback,'快思考',activity)
     if (reading and not stale and result.judged and not result.model_error and not result.routing_error
             and (result.situation_update or result.question_update)):
         if owners:
@@ -365,7 +399,9 @@ def pending_question_material(material, update=None, *, guard=None):
     """Question-only reading for later stages of the same decision; they cannot edit the ledger."""
     from jshi.situation.questions import CLOSED, LABELS
     closed = {LABELS[key] for key in CLOSED}
-    rows = {ref:dict(row) for ref,row in (material or {}).get('相关疑问', {}).items()
+    from jshi.situation.field import question_rows
+    questions = question_rows(material)
+    rows = {ref:dict(row) for ref,row in questions.items()
             if row['状态'] not in closed}
     for index, update in enumerate(question_items(update)):
         ref, action = update['ref'], update['action']
@@ -394,6 +430,9 @@ def pending_question_material(material, update=None, *, guard=None):
 
 def output_properties(material, *, boundary=False):
     refs = material['本轮可引用材料']
+    if '环境场四部分' in material:
+        from jshi.situation.field import feedback_schema, QUESTIONS
+        return {} if boundary else {'反馈':feedback_schema(material['环境场四部分'][QUESTIONS])}
     if not refs:
         return {}
     return {'situation_update':schema(refs,boundary=boundary, scopes=material.get('已有认识范围',{}),
@@ -404,7 +443,7 @@ def output_properties(material, *, boundary=False):
 def optional_updates(data, properties):
     """Keep a valid response or scene when an independent optional annotation is invalid."""
     from .jev_serial import validate
-    for name in ('situation_update','question_update'):
+    for name in ('situation_update','question_update','反馈'):
         if isinstance(data,dict) and name in data and name in properties:
             value = data[name]
             if name=='situation_update' and isinstance(value,dict) and isinstance(value.get('changes'),list):

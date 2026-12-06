@@ -8,10 +8,10 @@ body{font:16px/1.65 system-ui;margin:0;background:#f5f7fb;color:#263247}main{max
 <label>或选择照片 <input id="file" type="file" accept="image/*" disabled></label></section>
 <p id="visual-capabilities"></p><p id="status" role="status"></p>
 <section><h2>当前环境</h2><small id="time"></small><pre id="description">暂无环境描述</pre><img id="scene" alt="当前环境画面" hidden></section>
-<section><h2>当前的场</h2>
-<small>JEV 接收现场背景文字。最新背景尚未写好时，先使用带时间的已有观察和本帧的本地线索。</small>
+<section><h2>快看与慢看</h2>
+<small>信封收录已完成的快看和慢看文字。最新背景尚未写好时，先使用带时间的已有观察和本帧的本地线索。</small>
 <button id="read-recent-field">查看近期场景</button><pre id="recent-field-text"></pre><div id="recent-field-images"></div></section>
-<section><h2>场的观察记录</h2><button id="read-field">查看最近观察</button><div id="field-rows"></div></section>
+<section><h2>视觉观察记录</h2><button id="read-field">查看最近观察</button><div id="field-rows"></div></section>
 <section><h2>地点标注</h2><span id="place-name"></span><button id="label-place" disabled>标注或纠正此图地点</button></section>
 <section id="face-section" hidden><h2>人物关联</h2><p><small>面孔参考自动积累。认错或尚未关联时，可以在这里选择人物。</small></p><div id="faces"></div></section>
 <section><h2>人物与地点档案</h2><button id="load-archives">查看档案</button>
@@ -87,11 +87,11 @@ $('read-recent-field').onclick=async()=>{
   const field=await response.json(), photos=$('recent-field-images');
   if(request!==fieldRequest)return;
   const stamp=seconds=>Number.isFinite(seconds)?new Date(seconds*1000).toLocaleString():'未知';
-  const progress=field.formed_through?'场已整理至 '+stamp(field.formed_through.captured):'这段采集还没有完成的场景观察';
+  const progress=field.formed_through?'慢看已整理至 '+stamp(field.formed_through.captured):'这段采集还没有完成的场景观察';
   const pending=field.pending_total??field.pending.length;
   const brief=field.jev_background;
-  const jev=brief?'给 JEV 的背景（截至 '+stamp(brief.captured)+'，采样后 '+(brief.completed_at-brief.captured).toFixed(2)+' 秒写好）\n'+brief.text:'给 JEV 的背景尚未就绪';
-  $('recent-field-text').textContent=[progress,'最新采样 '+stamp(field.as_of)+'，待入场 '+pending+' 张',field.description,jev].filter(Boolean).join('\n');
+  const jev=brief?'快看结果（截至 '+stamp(brief.captured)+'，采样后 '+(brief.completed_at-brief.captured).toFixed(2)+' 秒写好）\n'+brief.text:'快看结果尚未就绪';
+  $('recent-field-text').textContent=[progress,'最新采样 '+stamp(field.as_of)+'，待慢看 '+pending+' 张',field.description,jev].filter(Boolean).join('\n');
   photos.replaceChildren();
   function card(row, cell){
    const item=document.createElement('figure'),link=document.createElement('a'),img=document.createElement('img'),caption=document.createElement('figcaption');
@@ -104,13 +104,13 @@ $('read-recent-field').onclick=async()=>{
    if(row.people?.length)parts.push('人物线索：'+row.people.map(p=>p.label).join('、'));
    if(row.place?.name)parts.push(row.place.name+'（'+({reported:'本图标注',consistent:'布局吻合',candidate:'地点候选',previously_reported:'此前陈述'}[row.place.status]||'待核对')+'）');
    if(row.source)parts.push(row.source.startsWith('phone-')?'手机镜头':({browser:'浏览器摄像头',camera:'摄像头',photo:'手动选入照片，所示为选入时间',visual:'视觉输入'}[row.source]||'其他采集来源'));
-   if(row.status)parts.push({sampled:'已采样，尚无独立描述',queued:'等待独立看图',observing:'正在独立看图'}[row.status]||row.status);
+   if(row.status)parts.push({sampled:'已采样，尚无独立描述',queued:'等待慢看',observing:'正在慢看'}[row.status]||row.status);
    if(row.description)parts.push(row.description);
    if(row.observer_motion)parts.push('观察点'+row.observer_motion+(row.observer_basis?'：'+row.observer_basis:''));
    caption.textContent=parts.join(' · ');
    link.append(img);item.append(link,caption);return item;
   }
-  for(const [name,rows] of [['场内代表图',field.frames],['待入场的新图',field.pending]]){
+  for(const [name,rows] of [['慢看保留的代表图',field.frames],['等待慢看的新图',field.pending]]){
    for(let start=0;start<rows.length;start+=6){
     const title=document.createElement('h3'),page=document.createElement('div'),cells=rows.slice(start,start+6);
     title.textContent=name+' · 第 '+(1+start/6)+' 页，本页 '+cells.length+' 张（从左到右、从上到下）';page.className='field-page';
@@ -133,7 +133,7 @@ $('read-field').onclick=async()=>{
      ...(row.next_check?['下一步观察：'+row.next_check]:[])].join('\n');
    container.append(line);
   }
-  if(!rows.length)container.textContent='尚无场的观察记录';
+  if(!rows.length)container.textContent='尚无视觉观察记录';
  }catch(e){say('场的记录暂时无法读取')}
 };
 let archiveRequest=0;

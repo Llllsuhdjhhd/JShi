@@ -131,7 +131,7 @@ class WakeQueue:
 
 def review_reason(signals, *, conversation_active):
     if any(signal.source != 'timer' for signal in signals):
-        reason = '交谈间隙，环境场有了更新。' if conversation_active else '环境场有了更新。'
+        reason = '交谈间隙，现场观察有了更新。' if conversation_active else '现场观察有了更新。'
     else:
         reason = '空闲定时审视。'
     return '\n'.join([reason, *(signal.description for signal in signals)])

@@ -1,0 +1,54 @@
+<section id="jshi-situation-flow">
+  <style>
+    #jshi-situation-flow { display: grid; gap: calc(var(--font-size-base) * .75); }
+    #jshi-situation-flow .flow { display: grid; gap: calc(var(--font-size-base) * .45); }
+    #jshi-situation-flow .branches { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: calc(var(--font-size-base) * .65); }
+    #jshi-situation-flow .node { padding: calc(var(--font-size-base) * .65); background: var(--muted); color: var(--foreground); }
+    #jshi-situation-flow .shared { background: color-mix(in srgb, var(--viz-series-1) 13%, var(--background)); }
+    #jshi-situation-flow h3 { margin-bottom: calc(var(--font-size-base) * .25); }
+    #jshi-situation-flow .arrow { text-align: center; color: var(--muted-foreground); }
+    #jshi-situation-flow ul { margin: 0; padding-inline-start: 1.15em; }
+    #jshi-situation-flow li + li { margin-top: .3em; }
+  </style>
+  <h2>二、环境场和经验怎样更新与取用</h2>
+  <div class="nav nav-pills" role="tablist" aria-label="环境场流程版本">
+    <button class="nav-link active" id="situation-current" type="button" role="tab" aria-selected="true" aria-controls="situation-current-flow">现有流程</button>
+    <button class="nav-link" id="situation-proposed" type="button" role="tab" aria-selected="false" aria-controls="situation-proposed-flow">拟改流程</button>
+  </div>
+  <div id="situation-current-flow" role="tabpanel" aria-labelledby="situation-current">
+    <div class="flow">
+      <section class="node"><h3>谁写 · 什么时候写</h3>
+        <ul>
+          <li>视觉到达登记有效的空间观察和所见交往。口述地点所指清楚后，程序登记地点陈述。</li>
+          <li>新发言或值得处理的画面变化触发快思考 P10-30／P10-27。转交或主动审视触发慢思考 P20。作答时可提议修订或更新疑问。</li>
+          <li>交往事件积成一批后，P60 整理交往片场，有新依据可补写认识。问句实际播出或显示，由交付回执标记已问。</li>
+        </ul>
+      </section>
+      <div class="arrow">↓ 按对象、过程、原证据和版本写入</div>
+      <section class="node shared"><h3>共享环境场</h3><p>当前人物、空间与交往判断，相关疑问及状态，旧判断的分歧和待复核依据。</p></section>
+      <div class="arrow">↓ 组装请求时读当时版本，按相关性与预算取用</div>
+      <div class="branches">
+        <section class="node"><h3>快思考怎么读</h3><p>短版已有认识、相关疑问、待复核项和本轮可引用材料。另带原话、视觉和交往材料。发言人有归属时可带已存的相处摘要。</p></section>
+        <section class="node"><h3>慢思考怎么读</h3><p>现场和过程认识、旧会话待核线索、相关疑问与分歧。按范围查人物、地点、行程经验，也可取相似旧地点的布局来核对。</p></section>
+      </div>
+      <section class="node"><h3>什么时候形成经验</h3><p>闲时反思按人物、地点或行程取已采纳的修订，连同旧经验核对后写入。P50 用已采纳的修订整理主认知片场。</p></section>
+    </div>
+  </div>
+  <div id="situation-proposed-flow" role="tabpanel" aria-labelledby="situation-proposed" hidden>
+    <div class="flow">
+      <section class="node"><h3>触发 · 有值得核对的新材料</h3><p>人物进出、录音或画面补强、说法发生冲突、换镜头或得到地点说明，都可更新对应对象。归属未明时保留本次人物轨迹或到访记录。</p></section>
+      <div class="arrow">↓ 认知提出判断，程序按证据与版本采纳</div>
+      <div class="branches">
+        <section class="node shared"><h3>认人 · 这位是旧档案里的谁？</h3><p>保留在场轨迹、首选人物、脸和声音的支持与冲突，以及下一步如何区分。</p></section>
+        <section class="node shared"><h3>认地方 · 这里是旧地点吗？</h3><p>保留当前到访、候选旧地点、匹配的布局和待核的新视角。地点是否同一处、名字是否已知分别记录。</p></section>
+      </div>
+      <div class="arrow">↓ 同一条疑问带进相关请求，沿用已问与待答状态</div>
+      <div class="branches">
+        <section class="node"><h3>快思考 · 眼下怎么接</h3><p>读当前判断、关键依据、冲突缺口和询问状态。决定继续聊、观察、等待或得体地问一句。</p></section>
+        <section class="node"><h3>慢思考 · 还缺什么依据</h3><p>读同一疑问和可追溯的历史对照。查旧照、声线、人物经历或布局，写回确认、修正或继续待核。</p></section>
+      </div>
+      <div class="arrow">↓ 实际播出记已问，回答或新观察对得上再更新</div>
+      <section class="node"><h3>足够确认后积累经验</h3><p>同一个人续用原档案，同一地点把本次到访和新视角接回原记录。以后遇到相似对象，再取这些经验作为核对线索。</p></section>
+    </div>
+  </div>
+</section>

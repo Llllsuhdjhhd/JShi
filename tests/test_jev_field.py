@@ -64,7 +64,7 @@ def test_text_gate_uses_latest_observation_and_local_evidence_without_reading_ph
     monkeypatch.setattr(store, 'image', lambda *_: pytest.fail('纯文字 JEV 不应读取图片'))
     material, parts = jev_field(SimpleNamespace(store=store,config=cfg),'s',pending[-1])
     assert parts == [] and '拼图说明' not in material
-    assert len(material['已整理的环境']) <= 18 and material['场整理进度']['场内代表图数'] == 5
+    assert len(material['慢看结果']) <= 18 and material['场整理进度']['场内代表图数'] == 5
     assert '本帧所见' not in material and '场的描述' not in material
     latest, = material['场内代表图']
     assert latest['本帧背景'] == stored['description'] and latest['图'] == '场图5'
@@ -147,7 +147,7 @@ def test_proactive_spoken_greeting_uses_only_anonymous_face_refs(spoken, people,
             return ModelResponse(text=json.dumps({'encounter': '现场观察', 'route': 'speak', 'recipient': '现场', 'expression': spoken}),
                                  model='test')
 
-    material = {'视觉场与新图': {'场内代表图': [{'人物': people}]}, **context}
+    material = {'视觉观察与新采样': {'场内代表图': [{'人物': people}]}, **context}
     plan = VoiceJEV(Judge(), fallback_models=[]).visual_response('s', material)
     assert plan.items[0].text == expected
 
@@ -173,7 +173,7 @@ def test_proactive_jev_ignores_legacy_parts_before_recording_or_calling_model():
         def generate(self,request):
             assert not request.input_parts
             return ModelResponse(text='{"encounter":"旁人在看窗边的桌子","route":"quiet","expression":""}', model='test')
-    material = {'视觉场与新图':{'场的描述':'窗边有一张桌子',
+    material = {'视觉观察与新采样':{'场的描述':'窗边有一张桌子',
                       '尚未入场的新图':[{'图片':'随附','附件':'新图拼图1','格号':2,'处理状态':'正在独立看图'}],
                       '拼图说明':{'各页':[{'附件':'新图拼图1','格数':2}]}}, '可用屏幕动作':[]}
     plan = VoiceJEV(Judge(),fallback_models=[]).visual_response('s',material,input_parts=[
@@ -209,7 +209,7 @@ def test_cached_background_is_bounded_and_earlier_observations_keep_their_own_cl
     latest,parts=jev_field(vision,'s',second)
     assert not parts and latest[current_key]==text and latest['背景依据']['范围']=='包含本次最新采样'
     if kind in ('change', 'same'):
-        assert '红杯' in latest['已整理的环境']
+        assert '红杯' in latest['慢看结果']
     older,parts=jev_field(vision,'s',third)
     assert not parts and older['背景依据']['范围']=='截至较早采样'
     assert older['较早采样的快看结果']==text and current_key not in older

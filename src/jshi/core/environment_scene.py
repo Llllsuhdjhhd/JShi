@@ -6,14 +6,14 @@ from time import time
 from jshi.vision.contact_sheet import sample_time
 from jshi.vision.jev_field import BRIEF_HEADINGS
 
-from .envelope import SceneUtterance
+from .envelope import SceneUtterance, normalize_envelope_observations
 
 
 HISTORY = '此前现场发言'
 ADDITIONS = '本批输入及新到的材料'
 
 
-class EnvironmentScene:
+class EnvelopeJournal:
     """Only the session's event loop writes this journal. Workers receive snapshots."""
 
     def __init__(self):
@@ -141,8 +141,12 @@ class EnvironmentScene:
         if additions:
             field[ADDITIONS] = additions
         if visual:
-            field['视觉场与新图'] = deepcopy(visual)
+            field['视觉观察与新采样'] = deepcopy(visual)
         return replace(envelope, environment_scene=field)
+
+
+# Previous import path used by existing integrations.
+EnvironmentScene = EnvelopeJournal
 
 
 def main_scene(calls, current):
@@ -183,9 +187,9 @@ def main_scene(calls, current):
 
 def subject_scene(scene):
     """Present frozen observations as text. Attached images travel in separate input parts."""
-    result = dict(scene)
-    if '视觉场与新图' in result:
-        visual = dict(result.pop('视觉场与新图') or {})
+    result = dict(normalize_envelope_observations(scene))
+    if '视觉观察与新采样' in result:
+        visual = dict(result.pop('视觉观察与新采样') or {})
         if older := _earlier_quick_look(visual):
             visual[older] = {'采样时所见': visual[older], '此后的画面': '本条没有后续观察，无法判断是否变化或变成什么样。'}
         result['视觉观察文字'] = visual
@@ -208,7 +212,7 @@ def subject_quick_look_scope(field):
     scope = (field.get('背景依据') or {}).get('范围')
     unlabelled = field.get('快看结果')
     if _earlier_quick_look(field):
-        return '冻结环境场含较早采样的快看文字'
+        return '信封中的快看止于较早采样'
     if any(field.get(key) for key in BRIEF_HEADINGS.values()) or (unlabelled and scope == '包含本次最新采样'):
-        return '冻结环境场的快看涵盖本次最新采样'
+        return '信封中的快看涵盖本次最新采样'
     return ''

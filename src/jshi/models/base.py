@@ -320,6 +320,7 @@ class ModelResponse:
     speaker_judgments: tuple[Mapping[str, Any], ...] = ()
     next_jev_note: str = ""
     scene_updates: tuple[Mapping[str, Any], ...] = ()
+    field_feedback: tuple = ()
     question_update: Mapping[str, Any] | None = None
 
     @property
@@ -359,6 +360,7 @@ class ModelResponse:
         speaker_judgments: tuple[Mapping[str, Any], ...] = (),
         next_jev_note: str = "",
         scene_updates: tuple[Mapping[str, Any], ...] = (),
+        field_feedback: tuple = (),
         question_update: Mapping[str, Any] | None = None,
         text: str | None = None,
         response_statuses: tuple[str, ...] = (),
@@ -399,6 +401,7 @@ class ModelResponse:
         object.__setattr__(self, "next_jev_note", str(next_jev_note or "")[:120])
         from jshi.core.scene_updates import parse_scene_updates
         object.__setattr__(self, "scene_updates", parse_scene_updates(scene_updates))
+        object.__setattr__(self, "field_feedback", tuple(field_feedback) if isinstance(field_feedback,(list,tuple)) else ())
         object.__setattr__(self, "question_update", dict(question_update) if isinstance(question_update, Mapping) else None)
         object.__setattr__(self, "tool_intent", tool_intent)
         from jshi.core.tool_handling import parse_tool_handling

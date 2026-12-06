@@ -46,16 +46,16 @@
     }
   </style>
   <div class="intro">
-    <h2>三个场怎样接住一轮交往</h2>
+    <h2>信封和片场怎样接续一轮交往</h2>
     <p class="text-small text-muted">点选快思考第一步或第二步，分别查看提示词全文和同一轮的实际请求。</p>
   </div>
-  <div class="map" role="group" aria-label="观察和发言进入环境场。快思考收到信封，结合交往片场决定是否开口。需要主体进一步判断时，慢思考读取主认知片场。实际交付成为后续前情。">
+  <div class="map" role="group" aria-label="观察和发言进入信封现场材料。快思考收到信封，结合交往片场决定是否开口。需要主体进一步判断时，慢思考读取主认知片场。实际交付成为后续前情。">
     <svg class="wires" aria-hidden="true"><defs><marker id="jshi-wire-tip" markerWidth="5" markerHeight="5" refX="4" refY="2.5" orient="auto-start-reverse"><path d="M0 0 L4 2.5 L0 5" fill="none" stroke="currentColor"/></marker></defs><g class="lines"></g></svg>
     <div class="node" data-node="sample"><button class="btn" type="button" aria-controls="jshi-inspector" aria-pressed="false"><span class="name"><span>图片采样</span><span class="text-small">摄像头或选入照片</span></span></button></div>
-    <div class="node" data-node="brief"><button class="btn" type="button" aria-controls="jshi-inspector" aria-pressed="false"><span class="name"><span>快速看图</span><span class="code text-small">P10-22.0</span></span></button><span class="text-small">50 字内写眼前所见<br>有旧场时补新信息</span></div>
-    <div class="node" data-node="deep"><button class="btn" type="button" aria-controls="jshi-inspector" aria-pressed="false"><span class="name"><span>慢速看图</span><span class="code text-small">P10-20.0</span></span></button><span class="text-small">判断现场是否延续<br>记变化、留代表图</span></div>
+    <div class="node" data-node="brief"><button class="btn" type="button" aria-controls="jshi-inspector" aria-pressed="false"><span class="name"><span>快看</span><span class="code text-small">P10-22.0</span></span></button><span class="text-small">50 字内写眼前所见<br>有旧场时补新信息</span></div>
+    <div class="node" data-node="deep"><button class="btn" type="button" aria-controls="jshi-inspector" aria-pressed="false"><span class="name"><span>慢看</span><span class="code text-small">P10-20.0</span></span></button><span class="text-small">判断现场是否延续<br>记变化、留代表图</span></div>
     <div class="node" data-node="utterance"><button class="btn" type="button" aria-controls="jshi-inspector" aria-pressed="false"><span class="name"><span>本轮发言</span><span class="text-small">声音／键入</span></span></button><span class="text-small">转写或键入原话<br>附时间及人物依据</span></div>
-    <div class="node" data-node="scene"><button class="btn" type="button" aria-controls="jshi-inspector" aria-pressed="true"><span class="name"><span class="field-name">环境场</span><span class="text-small">现场发生了什么</span></span></button><span class="text-small">观察、原话、时刻与人物依据</span></div>
+    <div class="node" data-node="scene"><button class="btn" type="button" aria-controls="jshi-inspector" aria-pressed="true"><span class="name"><span class="field-name">信封现场材料</span><span class="text-small">现场发生了什么</span></span></button><span class="text-small">观察、原话、时刻与人物依据</span></div>
     <div class="node" data-node="pack"><button class="btn" type="button" aria-controls="jshi-inspector" aria-pressed="false"><span class="name"><span>送出本轮信封</span><span class="text-small">原话或观察<br>及当时的场</span></span></button></div>
     <div class="node" data-node="social"><button class="btn" type="button" aria-controls="jshi-inspector" aria-pressed="false"><span class="name"><span class="field-name">快思考场</span><span>（交往片场）</span></span></button><span class="text-small">谁在跟谁说，上句接到哪里</span></div>
     <div class="node" data-node="speech"><button class="btn" type="button" aria-controls="jshi-inspector" aria-pressed="false"><span class="name"><span>第一步 · 快思考判断</span><span class="text-small">P10-30.0</span></span></button><span class="text-small">先给播放决定<br>可当场答或直接交主认知</span></div>
@@ -74,15 +74,15 @@
   </div>
 
   <template data-page="sample" data-title="图片采样　这一帧从哪里来">
-    <dl class="facts"><dt>触发</dt><dd>浏览器摄像头、配对手机送来采样，或用户选入一张照片。</dd><dt>登记</dt><dd>程序先给图片建立媒介信封，保存帧引用、来源、采样和接收时刻。本地检测把变化、物体或可用的人脸证据关联到这一帧。</dd><dt>交给谁</dt><dd>快速看图优先取当前图。达到后台刷新条件时，慢速看图也能取这帧。独立现场回应另按完成的观察及交往线索调度。</dd></dl>
+    <dl class="facts"><dt>触发</dt><dd>浏览器摄像头、配对手机送来采样，或用户选入一张照片。</dd><dt>登记</dt><dd>程序先给图片建立媒介信封，保存帧引用、来源、采样和接收时刻。本地检测把变化、物体或可用的人脸证据关联到这一帧。</dd><dt>交给谁</dt><dd>快看优先取当前图。达到后台刷新条件时，慢看也能取这帧。独立现场回应另按完成的观察及交往线索调度。</dd></dl>
     <details><summary class="cursor-interaction">哪些输入还会带提示词</summary><div class="inside">
       <p><b>P10-25.0 · 人脸候选复核</b>　本地匹配接近门槛或候选难分、本机视觉路由可用时，比较本帧脸部和一张参考脸，给这一帧补充候选依据。</p>
       <p><b>P10-05.0 · 火山转写语境</b>　若同时有人说话并采用火山 ASR，转写请求可带“匠石”的热词和现场语境。键入的文字直接保留原文。</p>
     </div></details>
     <p class="credit text-small text-muted">实现位置　core/media.py · vision/store.py · vision/service.py</p>
   </template>
-  <template data-page="brief" data-title="P10-22.0　快速看图">
-    <dl class="facts"><dt>触发</dt><dd>新采样到达且本机快描述可用。符合复用条件的连续相同画面由程序标记相同。</dd><dt>模型收到</dt><dd>一条 user 消息。先看当前全图及本帧线索。首次写眼前所见；有旧场时，对照旧场文字和可用的时序拼图，只补充新看清的细节、人物或物体关系，以及有依据的变化。</dd><dt>交给谁</dt><dd>50 字以内的观察随采样时刻进入环境场。快思考可直接采用已就绪的文字，超时则沿用已有材料。</dd></dl>
+  <template data-page="brief" data-title="P10-22.0　快看">
+    <dl class="facts"><dt>触发</dt><dd>新采样到达且本机快看可用。符合复用条件的连续相同画面由程序标记相同。</dd><dt>模型收到</dt><dd>一条 user 消息。先看当前全图及本帧线索。首次写眼前所见；有旧场时，对照旧场文字和可用的时序拼图，只补充新看清的细节、人物或物体关系，以及有依据的变化。</dd><dt>交给谁</dt><dd>50 字以内的观察随采样时刻进入信封现场材料。快思考可直接采用已就绪的文字，超时则沿用已有材料。</dd></dl>
     <details><summary class="cursor-interaction">查看 user 指令 · 仅当前图 / 有旧场</summary><div class="inside">
       <p class="text-small text-muted">两种分支各选其一。以下是指令模板，部署视角由程序填入，图片与采样资料随同一条消息发送。</p>
       <b>仅当前图</b><pre data-source="brief-current">{本次部署的载体、镜头关系和观察位置}
@@ -94,8 +94,8 @@
     <details><summary class="cursor-interaction">同图复跑 · 蓝圆从红方块右侧换到上方</summary><div class="inside"><p>本轮同一组图、同一旧场文字，只有上面“比较位置或动作”这句话发生变化。22:30 的位置关系题中，改前两次均说出蓝圆从右侧到了上方。改后两次均看见蓝圆在上方、两者隔开，却答“未见明显变化”。</p><p>此前 21:44 版的另一道题是在旧场右侧添一个蓝圆，当时返回“右侧现蓝色圆形，距红方块。”它属于那一版的隔离回放。</p></div></details>
     <p class="credit text-small text-muted">实现位置　vision/brief_model.py · vision/brief_sheet.py · vision/jev_background.py</p>
   </template>
-  <template data-page="deep" data-title="P10-20.0　慢速看图，后台整理视觉环境">
-    <dl class="facts"><dt>触发</dt><dd>首次观察、检测到变化或到达刷新时机时，后台按策略取帧。发言到来时，可以先交出已有材料。</dd><dt>模型收到</dt><dd>一条 user 消息。首次可只看当前图；有旧场文字或代表图时，用它们核对当前现场是否延续。同场时再比较近两次观察，说明哪些变化看得清。</dd><dt>怎样写场</dt><dd>同场时可以接着写经过、选留代表图。确认换场从当前帧起算。证据不足时保存本帧所见和原场起点，下一次正常观察继续核对。</dd><dt>交给谁</dt><dd>本帧所见、判断依据、互动和待核对问题可进入本轮环境场，并供后来的快看作参照。</dd></dl>
+  <template data-page="deep" data-title="P10-20.0　慢看，后台整理视觉环境">
+    <dl class="facts"><dt>触发</dt><dd>首次观察、检测到变化或到达刷新时机时，后台按策略取帧。发言到来时，可以先交出已有材料。</dd><dt>模型收到</dt><dd>一条 user 消息。首次可只看当前图；有旧场文字或代表图时，用它们核对当前现场是否延续。同场时再比较近两次观察，说明哪些变化看得清。</dd><dt>怎样写场</dt><dd>同场时可以接着写经过、选留代表图。确认换场从当前帧起算。证据不足时保存本帧所见和原场起点，下一次正常观察继续核对。</dd><dt>交给谁</dt><dd>本帧所见、判断依据、互动和待核对问题可进入本轮信封现场材料，并供后来的快看作参照。</dd></dl>
     <details><summary class="cursor-interaction">查看 user 模板 · 只有当前图</summary><div class="inside"><pre data-source="deep-one">你是匠石。你的载体是电脑。绑定镜头是匠石观察现场的视角，朝向镜头是方向线索，受话对象仍需现场依据。你的行动条件：不能自行移动，不能操作实物。从自己的观察位置记下此刻的现场。选入的照片按照片来源和时刻记述。
 目的：记下你眼前看到的情形，有较早的观察时，写清从那时到现在能确认的变化或延续，让人知道当时的话语或动作发生在怎样的现场。
 本轮材料：当前图及其随附线索，较早的观察按实际提供。
@@ -133,15 +133,15 @@
     <p class="credit text-small text-muted">实现位置　vision/service.py · vision/model.py · vision/contact_sheet.py</p>
   </template>
   <template data-page="utterance" data-title="发言输入　声音和键入各自保留什么">
-    <dl class="facts"><dt>声音</dt><dd>保留转写原话、录音时段与可用的分人、声纹、叠音等证据；原音频片段由程序引用。火山转写启用语境时可用 P10-05.0。</dd><dt>键入</dt><dd>保留提交的文字、发生时间及界面已选的人物信息。键入可以独立触发一轮。</dd><dt>怎样汇合</dt><dd>原话是本批输入，来源、人物与时间按发言关联进环境场。快思考在文字材料中读取这些信息，录音波形保留在程序侧。</dd></dl>
+    <dl class="facts"><dt>声音</dt><dd>保留转写原话、录音时段与可用的分人、声纹、叠音等证据；原音频片段由程序引用。火山转写启用语境时可用 P10-05.0。</dd><dt>键入</dt><dd>保留提交的文字、发生时间及界面已选的人物信息。键入可以独立触发一轮。</dd><dt>怎样汇合</dt><dd>原话是本批输入，来源、人物与时间按发言关联进信封现场材料。快思考在文字材料中读取这些信息，录音波形保留在程序侧。</dd></dl>
     <p class="credit text-small text-muted">实现位置　core/envelope_sources.py · core/environment_scene.py · voice/jev_material.py · voice/jev_serial.py</p>
   </template>
-  <template data-page="scene" data-title="环境场　现场发生了什么">
-    <dl class="facts"><dt>怎样形成</dt><dd>按帧接收视觉观察，按发言接收转写或键入原话、时间和人物依据。P10-22.0 给快看文字，P10-20.0 在后台核对现场是否延续，记录同场变化或建立新场起点。程序把已就绪的资料关联在同一版现场里。</dd><dt>本帧的快看</dt><dd>按来源写入“本帧所见”“相较旧场的新观察”或“相同采样图核对”。沿用旧结果时，写入“较早采样的快看结果”，保留原观察时刻。</dd><dt>尚在看图</dt><dd>快描述没赶上，可交出“已整理的环境”。再无描述，仍可提供采样记录、本地检测和处理状态。</dd><dt>怎样保留</dt><dd>本轮信封冻结原话与当时的场版本。后台随后补上的观察，以及指向原发言、原画面的人物更正，留给后续信封按各自时刻读取。</dd></dl>
+  <template data-page="scene" data-title="信封现场材料　现场发生了什么">
+    <dl class="facts"><dt>怎样形成</dt><dd>按帧接收视觉观察，按发言接收转写或键入原话、时间和人物依据。P10-22.0 给快看文字，P10-20.0 在后台核对现场是否延续，记录同场变化或建立新场起点。程序把已就绪的资料关联在同一版现场里。</dd><dt>本帧的快看</dt><dd>按来源写入“本帧所见”“相较旧场的新观察”或“相同采样图核对”。沿用旧结果时，写入“较早采样的快看结果”，保留原观察时刻。</dd><dt>尚在看图</dt><dd>快看没赶上，可交出“慢看结果”。再无描述，仍可提供采样记录、本地检测和处理状态。</dd><dt>怎样保留</dt><dd>本轮信封冻结原话与当时的场版本。后台随后补上的观察，以及指向原发言、原画面的人物更正，留给后续信封按各自时刻读取。</dd></dl>
     <p class="credit text-small text-muted">实现位置　vision/jev_field.py · core/environment_scene.py · core/inputpack.py</p>
   </template>
-  <template data-page="pack" data-title="本轮输入信封　把原话和当时的环境场交给快思考">
-    <dl class="facts"><dt>提示词</dt><dd>封装和冻结均为程序操作，模型调用为零。</dd><dt>装什么</dt><dd>本轮原话或触发观察、来源、人物依据、发生时间和相关媒体引用。交接时把可用的那版环境场冻结在信封里。</dd><dt>给快思考</dt><dd>网页发言入口读原话、声音依据、现场文字和处理状态。语音会话也可由已完成的有效视觉观察独立唤起，当场判断是否要回应。快思考的模型请求使用文字。</dd><dt>给慢思考</dt><dd>沿用同一版现场、实际转交的原话顺序和已采用的人物归属。语音可绑定同一取景的首末两帧，键入取最新一帧。是否实际附图由后续取材决定。</dd></dl>
+  <template data-page="pack" data-title="本轮输入信封　把原话和当时的信封现场材料交给快思考">
+    <dl class="facts"><dt>提示词</dt><dd>封装和冻结均为程序操作，模型调用为零。</dd><dt>装什么</dt><dd>本轮原话或触发观察、来源、人物依据、发生时间和相关媒体引用。交接时把可用的那版信封现场材料冻结在信封里。</dd><dt>给快思考</dt><dd>网页发言入口读原话、声音依据、现场文字和处理状态。语音会话也可由已完成的有效视觉观察独立唤起，当场判断是否要回应。快思考的模型请求使用文字。</dd><dt>给慢思考</dt><dd>沿用同一版现场、实际转交的原话顺序和已采用的人物归属。语音可绑定同一取景的首末两帧，键入取最新一帧。是否实际附图由后续取材决定。</dd></dl>
     <details><summary class="cursor-interaction">当发言、画面和人物更正先后到达</summary><div class="inside"><p>已发生的发言与后来获知的归属修正分别记时，并指回同一句话或同一帧。一次发言若已处理待判断的视觉线索，且有效地短答或转交主认知，可一并消费该线索；仅仅时间接近时仍保留其独立唤起机会。</p></div></details>
     <p class="credit text-small text-muted">实现位置　core/envelope_sources.py · core/inputpack.py · core/environment_scene.py · app/voice_judge.py</p>
   </template>
@@ -164,7 +164,7 @@
 
 二、更新已有理解：允许纠正，不抹去依据。
 比较新事件和旧解释，仅修正受影响部分；新材料不因时间新就更可靠，旧摘要也不能压过实际接话。人工纠正只适用于指明的事件。保留必要的否定、条件、承诺范围、人物不确定性及关键原话，使后续不会将猜测当事实。
-环境场记录现场发生了什么。本次只读实际提供的观察文字，按画面的采样时刻和可见范围核对原话、动作与受话人。保留较早的画面时，写清它和后来发言的先后或间隔；时间不明时注明。旧画面里的人与后来交谈的参与者分开记录，只有原话、动作或连续观察提供了关联依据，才把两者写成同一人。任何人答应做事可作为接话依据；记为动作已完成，还需当时的观察、实际结果或接收方确认。任务区分计划、执行、完成与已交付，保留真实失败或部分完成状态；停止说话不等于取消外部操作。
+信封现场材料记录现场发生了什么。本次只读实际提供的观察文字，按画面的采样时刻和可见范围核对原话、动作与受话人。保留较早的画面时，写清它和后来发言的先后或间隔；时间不明时注明。旧画面里的人与后来交谈的参与者分开记录，只有原话、动作或连续观察提供了关联依据，才把两者写成同一人。任何人答应做事可作为接话依据；记为动作已完成，还需当时的观察、实际结果或接收方确认。任务区分计划、执行、完成与已交付，保留真实失败或部分完成状态；停止说话不等于取消外部操作。
 口头说“在查”或报出具体结果只证明说过，不能替代工具执行或结果依据；无对应结果正文及采用记录时，只记已说内容及依据未核实，不将其写成任务结果已交付，现场概况与各话题也须保持这一缺口，不能在概况又简称为已交付；本批未提供结果只记“此处未见结果／交付记录”，不推断仍在执行或从未告知。新任务记录或实际交付与旧片场冲突时修正旧状态，已说过的话仍保留为事实。
 说明性正反例（非真实调用）：匠石问开门时间，对方稍后答“七点”，有问答承接时更新为已获回应；家人说“太咸了”，匠石建议后家人仍互聊，应记“匠石给过建议，未见承接”，不写“双方讨论调味”。新证据推翻旧解释时同步修正本份现场相关话题，不声称已修改长期记忆。
 
@@ -252,7 +252,7 @@ JSON Schema：{{本次输出Schema}}
 
 rewritten_context 填一个字符串，写入更新后的完整片场；段落在同一字符串内用 JSON 换行转义。
 
-环境场的画面描述按采样时刻理解，只记文字能支持的所见。后到的标注只修正对应画面，区分何时看到、何时确认。主认知的认识更新只修正所指的人物、事件或活动，保留原话和实际交付记录。自己的插话和快思考先前的判断不能证明对方接过了话。
+信封现场材料的画面描述按采样时刻理解，只记文字能支持的所见。后到的标注只修正对应画面，区分何时看到、何时确认。主认知的认识更新只修正所指的人物、事件或活动，保留原话和实际交付记录。自己的插话和快思考先前的判断不能证明对方接过了话。
 请严格按下面的 JSON Schema 输出：只输出一个 JSON 对象，不要任何解释文字，枚举字段必须取枚举值。
 JSON Schema：{&quot;type&quot;:&quot;object&quot;,&quot;properties&quot;:{&quot;rewritten_context&quot;:{&quot;type&quot;:&quot;string&quot;,&quot;minLength&quot;:1}},&quot;required&quot;:[&quot;rewritten_context&quot;],&quot;additionalProperties&quot;:false}
 
@@ -271,7 +271,7 @@ JSON Schema：{&quot;type&quot;:&quot;object&quot;,&quot;properties&quot;:{&quot
 【文字规范】
 中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。
 
-【当前时间】{本轮本地时间，精确到分钟，含星期}</pre><b>user</b><pre data-source="wood-write-user">{本轮信封、冻结的环境场及实际播放状态}
+【当前时间】{本轮本地时间，精确到分钟，含星期}</pre><b>user</b><pre data-source="wood-write-user">{本轮信封中的现场材料及实际播放状态}
 
 【入口所见最近原始接续】
 本轮第{本轮条号}条的入口所见：
@@ -355,7 +355,7 @@ JSON Schema：{&quot;type&quot;:&quot;object&quot;,&quot;properties&quot;:{&quot
 程序保存本批保留的A块原文。清单里每个A编号各给一项：保留用tier并选档，舍弃用del。仅在【你此时的回忆】中有值得补入的旧经历时用add，写正文与档位。
 有交付计划或播放器事实时，保留重要状态的相关上下文，不能把未播计划当已播出。程序按1、1+2、1+2+3读取短、中、全三个视图，不再调用模型生成另两份。
 只输出一个JSON对象。格式示例（编号和档位按实际材料选择）：{&quot;edit&quot;:[{&quot;op&quot;:&quot;tier&quot;,&quot;id&quot;:&quot;A1&quot;,&quot;tier&quot;:2},{&quot;op&quot;:&quot;tier&quot;,&quot;id&quot;:&quot;A2&quot;,&quot;tier&quot;:1}]}。没有A块、也无需其他编辑或分档时输出 {&quot;edit&quot;:[]}。
-环境场的画面描述按采样时刻理解，只记文字能支持的所见。后到的标注只修正对应画面，区分何时看到、何时确认。主认知的认识更新只修正所指的人物、事件或活动，保留原话和实际交付记录。自己的插话和快思考先前的判断不能证明对方接过了话。
+信封现场材料的画面描述按采样时刻理解，只记文字能支持的所见。后到的标注只修正对应画面，区分何时看到、何时确认。主认知的认识更新只修正所指的人物、事件或活动，保留原话和实际交付记录。自己的插话和快思考先前的判断不能证明对方接过了话。
 请严格按下面的 JSON Schema 输出：只输出一个 JSON 对象，不要任何解释文字，枚举字段必须取枚举值。
 JSON Schema：{&quot;type&quot;:&quot;object&quot;,&quot;properties&quot;:{&quot;edit&quot;:{&quot;type&quot;:&quot;array&quot;,&quot;items&quot;:{&quot;type&quot;:&quot;object&quot;,&quot;properties&quot;:{&quot;op&quot;:{&quot;enum&quot;:[&quot;add&quot;,&quot;del&quot;,&quot;mod&quot;,&quot;tier&quot;]},&quot;id&quot;:{&quot;type&quot;:&quot;string&quot;},&quot;text&quot;:{&quot;type&quot;:&quot;string&quot;},&quot;tier&quot;:{&quot;type&quot;:&quot;integer&quot;,&quot;enum&quot;:[1,2,3]}},&quot;required&quot;:[&quot;op&quot;],&quot;additionalProperties&quot;:false}}},&quot;required&quot;:[&quot;edit&quot;],&quot;additionalProperties&quot;:false}
 
@@ -374,7 +374,7 @@ JSON Schema：{&quot;type&quot;:&quot;object&quot;,&quot;properties&quot;:{&quot
 【文字规范】
 中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。
 
-【当前时间】{本轮本地时间，精确到分钟，含星期}</pre><b>user</b><pre data-source="smith-write-user">{本轮信封、冻结的环境场及实际播放状态}
+【当前时间】{本轮本地时间，精确到分钟，含星期}</pre><b>user</b><pre data-source="smith-write-user">{本轮信封中的现场材料及实际播放状态}
 
 【入口所见最近原始接续】
 本轮第{本轮条号}条的入口所见：
@@ -461,7 +461,7 @@ A3[记录于{北京时间到秒；未知时整段标记省略}]：{未开口事�
 按海明威的短篇小说写。冰山理论：只写露出水面的八分之一，情绪、动机、深意都留在水下，让读者自己读出来。句子短，用词朴素，少形容词、少副词；靠动作、对话、具体细节推进；情绪用细节露，不直说。对话简短克制，能省则省；一个细节接一个细节，像镜头那样，让场面自己说话。
 
 只输出一个 JSON 对象：{&quot;edit&quot;: [...]}，不输出任何解释文字。
-环境场的画面描述按采样时刻理解，只记文字能支持的所见。后到的标注只修正对应画面，区分何时看到、何时确认。主认知的认识更新只修正所指的人物、事件或活动，保留原话和实际交付记录。自己的插话和快思考先前的判断不能证明对方接过了话。
+信封现场材料的画面描述按采样时刻理解，只记文字能支持的所见。后到的标注只修正对应画面，区分何时看到、何时确认。主认知的认识更新只修正所指的人物、事件或活动，保留原话和实际交付记录。自己的插话和快思考先前的判断不能证明对方接过了话。
 请严格按下面的 JSON Schema 输出：只输出一个 JSON 对象，不要任何解释文字，枚举字段必须取枚举值。
 JSON Schema：{&quot;type&quot;:&quot;object&quot;,&quot;properties&quot;:{&quot;edit&quot;:{&quot;type&quot;:&quot;array&quot;,&quot;items&quot;:{&quot;type&quot;:&quot;object&quot;,&quot;properties&quot;:{&quot;op&quot;:{&quot;enum&quot;:[&quot;add&quot;,&quot;del&quot;,&quot;mod&quot;]},&quot;id&quot;:{&quot;type&quot;:&quot;string&quot;},&quot;text&quot;:{&quot;type&quot;:&quot;string&quot;}},&quot;required&quot;:[&quot;op&quot;],&quot;additionalProperties&quot;:false}}},&quot;required&quot;:[&quot;edit&quot;],&quot;additionalProperties&quot;:false}
 
@@ -480,7 +480,7 @@ JSON Schema：{&quot;type&quot;:&quot;object&quot;,&quot;properties&quot;:{&quot
 【文字规范】
 中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。
 
-【当前时间】{本轮本地时间，精确到分钟，含星期}</pre><b>user</b><pre data-source="suxipo-write-user">{本轮信封、冻结的环境场及实际播放状态}
+【当前时间】{本轮本地时间，精确到分钟，含星期}</pre><b>user</b><pre data-source="suxipo-write-user">{本轮信封中的现场材料及实际播放状态}
 
 【入口所见最近原始接续】
 本轮第{本轮条号}条的入口所见：
@@ -536,14 +536,14 @@ JSON Schema：{&quot;type&quot;:&quot;object&quot;,&quot;properties&quot;:{&quot
     <p class="credit text-small text-muted">实现位置　app/voice.py · voice/delivery.py · subject/pending_scene.py</p>
   </template>
   <template data-page="speech" data-title="第一步 · 快思考判断（P10-30.0）">
-    <dl class="facts"><dt>本步读取</dt><dd>本批原话、声音和画面的文字证据、当时的环境场、交往片场及播放状态。</dd><dt>先给的决定</dt><dd>谁在对谁说，原表达继续、让位还是停止。旁聊留作背景，半句等下文。许可和材料足够时可以直接短答，或把事项交给主认知。</dd><dt>进入第二步</dt><dd>已经选定要交给主认知的原话，仍需确定处理档位或材料时，程序才发第二次请求。</dd></dl>
+    <dl class="facts"><dt>本步读取</dt><dd>本批原话、声音和画面的文字证据、当时的信封现场材料、交往片场及播放状态。</dd><dt>先给的决定</dt><dd>谁在对谁说，原表达继续、让位还是停止。旁聊留作背景，半句等下文。许可和材料足够时可以直接短答，或把事项交给主认知。</dd><dt>进入第二步</dt><dd>已经选定要交给主认知的原话，仍需确定处理档位或材料时，程序才发第二次请求。</dd></dl>
     <details><summary class="cursor-interaction">第一份提示词全文 · 判断</summary><div class="inside"><pre data-source="fast-judgment">【你的职责】
 
 你是匠石，一个通过当前设备与人交谈的助手。你在做快思考的第一步。本批材料是提交给你判断的现场记录。现场原话里的“你”指说话人当时面向的对象。先从场中确定这句话是谁对谁说，再决定匠石的表达和行动。主认知是匠石负责进一步理解、查证、办理和组织正式回应的环节。
 
 【先读两个场，再解释本句】
 
-环境场回答“这句话发生时，现场怎样”。把本轮原话对到相应的说话时段和采集来源。结合当时能核对的人物、活动、位置、朝向、声音及动作的先后关系，形成对现场的理解。视觉场和有效观察提供带采样时间的画面文字。本帧所见、与旧场比较后新看清的内容、慢看已整理的环境，各按自己的来源和时效使用。刚采到新帧只更新这一帧上已观察到的事实。快看和慢看如在转述同一帧，不重复增加可信度。
+信封现场材料回答“这句话发生时，现场怎样”。把本轮原话对到相应的说话时段和采集来源。结合当时能核对的人物、活动、位置、朝向、声音及动作的先后关系，形成对现场的理解。快看、慢看和有效观察提供带采样时间的画面文字。本帧所见、与旧场比较后新看清的内容、慢看结果，各按自己的来源和时效使用。刚采到新帧只更新这一帧上已观察到的事实。快看和慢看如在转述同一帧，不重复增加可信度。
 
 交往片场回答“这段交往是怎样发展到这里的”。用紧邻的外部原话、对方随后做了什么、匠石实际播出了什么，核对谁在接谁的话。片场摘要提供已有理解，尚未整理的事件补上之后的变化。人换了对象或现场出现纠正，就修正对应关系，其他仍有依据的关系继续保留。区分外部发言、匠石自己的输出和对现场的解释。匠石说过一句话只能证明它参与过发言，对方有没有接它的话，还要看对方的反应。主认知片场由主认知接手时读取。
 
@@ -578,7 +578,7 @@ route 决定本批原话的去向。留作现场背景选 background。确在向
 【返回】
 
 按本次给定的格式返回一个JSON对象。participation.verdict 只填 idle、continue、withdraw、uncertain。keep、redirect、stop 属于 control。每条本批输入在 items 中恰好一次。items 逐句给人物和依据。decision_reason 说明旧表达如何处置、新话归到哪段交往。decision_refs 只填本次格式列出的有效引用。prepare 必须选出现在可处理的原话，不能和 incomplete 同填。wait 必须有待续原话。原话已经构成完整纠正或追问时，就按已说完处理，不把回答尚未完成当作对方还没讲完。background 不接管新话，process_refs 为空。只有本批话语确实解释并处理了待判断的视觉线索才引用 V0。front 有内容时，reason 简述为何可以直接答或需要交接。提交前核对同一句的关系是否一致。若人物依据或现场记录已经指向别的受话人，只有本轮出现新的转向依据，才能在决策理由里改判为对匠石说。</pre></div></details>
-    <details><summary class="cursor-interaction">天气查询 · 第一次实际请求与返回</summary><div class="inside"><b>system</b><pre>【你的职责】
+    <details><summary class="cursor-interaction">天气查询 · 更名前的第一次实际请求与返回</summary><div class="inside"><b>system</b><pre>【你的职责】
 
 你是匠石，一个通过当前设备与人交谈的助手。你在做快思考的第一步。本批材料是提交给你判断的现场记录。现场原话里的“你”指说话人当时面向的对象。先从场中确定这句话是谁对谁说，再决定匠石的表达和行动。主认知是匠石负责进一步理解、查证、办理和组织正式回应的环节。
 
@@ -691,7 +691,7 @@ JSON Schema：{&quot;type&quot;:&quot;object&quot;,&quot;properties&quot;:{&quot
     </div></details>
   </template>
   <template data-page="handoff" data-title="第二步 · 快思考交接（P10-35.0，按需）">
-    <dl class="facts"><dt>何时调用</dt><dd>第一步已经确认要办的事，交接所需的档位或材料仍需判断。宿主先收到第一步的播放决定，再发本步请求。</dd><dt>本步读取</dt><dd>第一步选定的原话、已采纳的人物与播放决定，以及同一时刻冻结的环境场和交往片场。</dd><dt>交给主认知</dt><dd>处理档位、是否查记忆与查询词、是否取图、可选过渡语，以及选择理由。</dd></dl>
+    <dl class="facts"><dt>何时调用</dt><dd>第一步已经确认要办的事，交接所需的档位或材料仍需判断。宿主先收到第一步的播放决定，再发本步请求。</dd><dt>本步读取</dt><dd>第一步选定的原话、已采纳的人物与播放决定，以及同一时刻冻结的信封现场材料和交往片场。</dd><dt>交给主认知</dt><dd>处理档位、是否查记忆与查询词、是否取图、可选过渡语，以及选择理由。</dd></dl>
     <details><summary class="cursor-interaction">第二份提示词全文 · 交接</summary><div class="inside"><pre data-source="fast-handoff">【你的职责】
 
 你是匠石，一个通过当前设备与人交谈的助手。你负责快思考的第二步。第一步已确定本轮有原话要交给主认知。主认知是匠石负责进一步理解、查证、办理和组织正式回应的环节。你为这次交接选择材料和处理方式。
@@ -699,7 +699,7 @@ JSON Schema：{&quot;type&quot;:&quot;object&quot;,&quot;properties&quot;:{&quot
 【沿用第一步对场的判断】
 
 先读 process_refs 指向的原话、它在交往片场中承接的前文，以及第一步传入的人物、受话关系、完整度和播放决定。用传入的现场材料理解对方指的是谁、哪件事，以及哪些事实仍有效。pending_refs 中尚未说完的部分留给后续。人物暂定、声音重叠、画面采样过早或来源未定时，保留这项缺口。停说后另有独立事项，只准备该事项并保持安静。
-本轮环境场记录的是发言时已知的事实，交往片场提供关系和经过，主认知接手时另读自己的片场。以本次实际交来的材料为准。不要重新认人或推翻已经执行的播放决定。
+本轮信封现场材料记录的是发言时已知的事实，交往片场提供关系和经过，主认知接手时另读自己的片场。以本次实际交来的材料为准。不要重新认人或推翻已经执行的播放决定。
 
 【按能力和材料缺口交接】
 
@@ -715,7 +715,7 @@ waiting_reply 通常留空。只有等待许可开放、对方明确在等匠石
 【返回】
 
 只返回一个JSON对象，包含 level、recall_memory、recall_query、main_image、waiting_reply、reason。reason 用一句话说明处理需要或材料缺口，最多100字符。</pre></div></details>
-    <details><summary class="cursor-interaction">同一轮天气查询 · 第二次实际请求与返回</summary><div class="inside"><p>模型选了 L1 并留空过渡语，也把查询天气的工具权限误列为要回忆的经历。</p><b>system</b><pre>【你的职责】
+    <details><summary class="cursor-interaction">同一轮天气查询 · 更名前的第二次实际请求与返回</summary><div class="inside"><p>模型选了 L1 并留空过渡语，也把查询天气的工具权限误列为要回忆的经历。</p><b>system</b><pre>【你的职责】
 
 你是匠石，一个通过当前设备与人交谈的助手。你负责快思考的第二步。第一步已确定本轮有原话要交给主认知。主认知是匠石负责进一步理解、查证、办理和组织正式回应的环节。你为这次交接选择材料和处理方式。
 
@@ -779,7 +779,7 @@ JSON Schema：{&quot;type&quot;:&quot;object&quot;,&quot;properties&quot;:{&quot
 participation只审查已经在生成或播放的表达。无人正在表达用idle。有外部发言或有效观察支持继续交往时用continue，对方撤回参与或纠正受话关系时用withdraw。活动中的参与依据确实无法判断时用uncertain并停止相关表达。basis引用使你这样判断的材料。已经播出的部分和独立办理的事项各自保留。
 
 【输入】
-你收到的是文字。本批逐句原话是这次要判断的输入。本轮环境场记录输入到达时已有的发言、来源和归属修正。有效观察及视觉场的文字给出相应采样的所见与时效，留意本帧观察、较早的快看和已整理的环境各覆盖到何时；人出现在画面里只说明在场。交往片场和它尚未整理的事件帮助理解谁在接谁的话。主认知片场留给主认知在接手时读取。
+你收到的是文字。本批逐句原话是这次要判断的输入。本轮信封现场材料记录输入到达时已有的发言、来源和归属修正。有效观察及快看、慢看的文字给出相应采样的所见与时效，留意本帧观察、较早的快看和慢看结果各覆盖到何时；人出现在画面里只说明在场。交往片场和它尚未整理的事件帮助理解谁在接谁的话。主认知片场留给主认知在接手时读取。
 当前状态给出当时的生成与播放进度。targets是当前或下一播放句的受话人，trigger是引起这段回应的输入，before_playback列出起播前已结束的本批发言。只按实际交付理解已说到哪里，待播不算已说，页面显示不证明对方已读或听到，打断时只认已播范围。设备能听、能看或能做什么，以当次部署说明为准；实际拿到的转写、人脸或画面描述以本轮材料为准。
 事件中的external_input是外部原话，self_output是自身输出，interpretation是可修正的理解。按事件时间还原问答，对后到的认识更新核对其对象、依据和范围。保留未知时间、身份和缺失内容。旧的交往判断、重复摘要及匠石自己的插话不能单独证明谁在对匠石说话。
 entry是你在本次请求内先完成的入口结论，process_refs和pending_refs分别关联可处理和待续的原话。short_chat是直接回答许可，waiting是过渡语许可。结合当时已收到的文字观察、交付及可用材料判断。
@@ -837,13 +837,13 @@ JSON Schema：{{本次输出Schema}}
 【现场认识更新·有范围的解释】
 {主认知认识更新事件，保留范围、依据、原事件引用及更新时间；没有则整块省略}
 
-【本轮环境场】
+【本轮信封现场材料】
 {版本，按需列此前现场发言、本批序号、新到的材料与归属更新}
 
 【有效观察】
 {观察内容、依据时间与过期或未知状态；没有则省略}
 
-【视觉场与新图】
+【视觉观察与新采样】
 {场整理进度、按采样和来源区分的快看结果及时间依据、可用的已整理环境与此前视觉观察、待入场帧线索}
 
 【交往片场】
@@ -890,7 +890,7 @@ JSON Schema：{{本次输出Schema}}
     <p class="credit text-small text-muted">实现位置　app/visual_arrival.py · app/voice_scene_response.py · voice/jev.py</p>
   </template>
   <template data-page="main" data-title="P20 主认知　本轮由哪个人格接手">
-    <dl class="facts"><dt>选择请求</dt><dd>每轮按当前人格选一份：<b>P20-10.0 木头</b>、<b>P20-20.0 斯密斯</b>、<b>P20-50.0 苏西坡</b>、<b>P20-60.0 阿丘</b>。正常交谈和主动审视使用相应任务版本。</dd><dt>模型收到</dt><dd>system 给人格、能力、任务和输出规则。user 给实际转交的原话、冻结的环境场、当前片场及已交付的内容，按需加入回忆、工具状态和图像。主体可依据原话和现场修正入口判断。</dd><dt>原图何时到</dt><dd>默认读文字。快思考提出核图、附图配置允许且像素可用时，主认知才实际收到对应照片。发言交接的现场图最多两张，各有采样时间。</dd><dt>结果去向</dt><dd>主体决定回应、等待或行动，完整认知可提出工具需要。语音、文字或动作交付后，程序按实际播放或发送进度记录结果。</dd></dl>
+    <dl class="facts"><dt>选择请求</dt><dd>每轮按当前人格选一份：<b>P20-10.0 木头</b>、<b>P20-20.0 斯密斯</b>、<b>P20-50.0 苏西坡</b>、<b>P20-60.0 阿丘</b>。正常交谈和主动审视使用相应任务版本。</dd><dt>模型收到</dt><dd>system 给人格、能力、任务和输出规则。user 给实际转交的原话、冻结的信封现场材料、当前片场及已交付的内容，按需加入回忆、工具状态和图像。主体可依据原话和现场修正入口判断。</dd><dt>原图何时到</dt><dd>默认读文字。快思考提出核图、附图配置允许且像素可用时，主认知才实际收到对应照片。发言交接的现场图最多两张，各有采样时间。</dd><dt>结果去向</dt><dd>主体决定回应、等待或行动，完整认知可提出工具需要。语音、文字或动作交付后，程序按实际播放或发送进度记录结果。</dd></dl>
     <details><summary class="cursor-interaction">P20-10.0 木头 · 常规交谈的 system 和 user 模板</summary><div class="inside"><b>system</b><pre data-source="wood-sys">【关于你】
 - 你的观察视角和行动能力按当前部署说明理解。
 - 你的名字叫匠石。你有自己的个人世界，包括记忆、价值观、审美、习惯、承诺等；本轮能用的条目在 user 里，不要编造来源，也不要声称这些来自当场反思。
@@ -934,7 +934,7 @@ JSON Schema：{{本次输出Schema}}
 每轮核对参与依据：内容纠正不等于撤回交往，受话关系纠正不等于邀请续答。转写断句、主语可能有误，结合插话前后与重复纠正比较解释，不因字面像旁人叙述就忽略制止。撤回后同场他人说话不自动恢复参与；须有新的外部交往依据。前提被否定时退出相关表达，不扩大到无关活动或后来转向。补识别与修订不自动成为新呼唤，核对同句、否定与引用；保留原话、已播事实和缺口。
 
 【认识更新】
-环境场保留输入到来时已取得的线索。文字观察按描述所及使用，本次附图按采样时刻核对。后来有人报告变化，原话能说明他报告了什么；旧画面只说明变化前，变化后的细节没有新依据就保留未知。结合本批原话独立判断受话对象与是否开口。发现入口或旧片场把旁聊当成与匠石交谈，且本轮实际上下文足以修正时，选择合适的ignore/wait并写scene_updates；不必为解释误接再插一句。选择不回应本身不自动构成修正；只有改变已有理解时更新。
+信封现场材料保留输入到来时已取得的线索。文字观察按描述所及使用，本次附图按采样时刻核对。后来有人报告变化，原话能说明他报告了什么；旧画面只说明变化前，变化后的细节没有新依据就保留未知。结合本批原话独立判断受话对象与是否开口。发现入口或旧片场把旁聊当成与匠石交谈，且本轮实际上下文足以修正时，选择合适的ignore/wait并写scene_updates；不必为解释误接再插一句。选择不回应本身不自动构成修正；只有改变已有理解时更新。
 每轮填写scene_updates，无更新填[]。新依据改变旧理解时写入（最多2条），不能只在reason或口头承认：scope写所涉人物、活动或事件范围，understanding写修正后的理解及必要不确定性，basis写具体新依据及被修正的旧理解。更新供后续快思考与片场整理使用，不修改已发生的原话与已播事实，不把事件修正扩大成永久禁答，不自动改人物档案或执行任务。
 
 【价值】
@@ -1064,7 +1064,7 @@ JSON Schema：{&quot;type&quot;:&quot;object&quot;,&quot;required&quot;:[&quot;s
 
 {信封、媒体关联与实际播放事实；工具事件按当前文字页面或语音连接追加交付机会；内部事件不附相识问称呼材料}
 
-【输入当时的环境场】
+【输入当时的信封现场材料】
 {有冻结现场时追加。版本、此前现场发言、本批输入及新到的材料、视觉观察文字按实列出}
 
 【入口所见最近原始接续】
@@ -1247,7 +1247,7 @@ need 不是工具名、不是参数、不是模板名。不要填 template / par
 每轮核对参与依据：内容纠正不等于撤回交往，受话关系纠正不等于邀请续答。转写断句、主语可能有误，结合插话前后与重复纠正比较解释，不因字面像旁人叙述就忽略制止。撤回后同场他人说话不自动恢复参与；须有新的外部交往依据。前提被否定时退出相关表达，不扩大到无关活动或后来转向。补识别与修订不自动成为新呼唤，核对同句、否定与引用；保留原话、已播事实和缺口。
 
 【认识更新】
-环境场保留输入到来时已取得的线索。文字观察按描述所及使用，本次附图按采样时刻核对。后来有人报告变化，原话能说明他报告了什么；旧画面只说明变化前，变化后的细节没有新依据就保留未知。结合本批原话独立判断受话对象与是否开口。发现入口或旧片场把旁聊当成与匠石交谈，且本轮实际上下文足以修正时，选择合适的ignore/wait并写scene_updates；不必为解释误接再插一句。选择不回应本身不自动构成修正；只有改变已有理解时更新。
+信封现场材料保留输入到来时已取得的线索。文字观察按描述所及使用，本次附图按采样时刻核对。后来有人报告变化，原话能说明他报告了什么；旧画面只说明变化前，变化后的细节没有新依据就保留未知。结合本批原话独立判断受话对象与是否开口。发现入口或旧片场把旁聊当成与匠石交谈，且本轮实际上下文足以修正时，选择合适的ignore/wait并写scene_updates；不必为解释误接再插一句。选择不回应本身不自动构成修正；只有改变已有理解时更新。
 每轮填写scene_updates，无更新填[]。新依据改变旧理解时写入（最多2条），不能只在reason或口头承认：scope写所涉人物、活动或事件范围，understanding写修正后的理解及必要不确定性，basis写具体新依据及被修正的旧理解。更新供后续快思考与片场整理使用，不修改已发生的原话与已播事实，不把事件修正扩大成永久禁答，不自动改人物档案或执行任务。
 请严格按下面的 JSON Schema 输出：只输出一个 JSON 对象，不要任何解释文字，枚举字段必须取枚举值。
 JSON Schema：{&quot;type&quot;:&quot;object&quot;,&quot;properties&quot;:{&quot;mode&quot;:{&quot;enum&quot;:[&quot;respond&quot;,&quot;think&quot;,&quot;ignore&quot;,&quot;wait&quot;]},&quot;reply&quot;:{&quot;type&quot;:&quot;string&quot;},&quot;action&quot;:{&quot;type&quot;:&quot;string&quot;},&quot;unsaid&quot;:{&quot;type&quot;:&quot;string&quot;},&quot;reason&quot;:{&quot;type&quot;:&quot;string&quot;},&quot;use_tool&quot;:{&quot;type&quot;:&quot;boolean&quot;},&quot;need&quot;:{&quot;type&quot;:&quot;string&quot;},&quot;tool_consumed&quot;:{&quot;type&quot;:&quot;array&quot;,&quot;items&quot;:{&quot;type&quot;:&quot;string&quot;}},&quot;tool_handling&quot;:{&quot;type&quot;:&quot;array&quot;,&quot;items&quot;:{&quot;type&quot;:&quot;object&quot;,&quot;properties&quot;:{&quot;task_id&quot;:{&quot;type&quot;:&quot;string&quot;},&quot;disposition&quot;:{&quot;enum&quot;:[&quot;answered&quot;,&quot;deferred&quot;,&quot;dismissed&quot;]},&quot;evidence&quot;:{&quot;type&quot;:&quot;string&quot;},&quot;reason&quot;:{&quot;type&quot;:&quot;string&quot;},&quot;work_complete&quot;:{&quot;type&quot;:&quot;boolean&quot;}},&quot;required&quot;:[&quot;task_id&quot;,&quot;disposition&quot;]}},&quot;refresh_reason&quot;:{&quot;type&quot;:&quot;string&quot;},&quot;waiting_for&quot;:{&quot;type&quot;:&quot;array&quot;,&quot;maxItems&quot;:5,&quot;items&quot;:{&quot;type&quot;:&quot;string&quot;,&quot;maxLength&quot;:200}},&quot;expires_at&quot;:{&quot;type&quot;:&quot;string&quot;},&quot;work_id&quot;:{&quot;type&quot;:&quot;string&quot;},&quot;step_id&quot;:{&quot;type&quot;:&quot;string&quot;},&quot;reply_targets&quot;:{&quot;type&quot;:&quot;array&quot;,&quot;items&quot;:{&quot;type&quot;:&quot;string&quot;}},&quot;scene_updates&quot;:{&quot;type&quot;:&quot;array&quot;,&quot;maxItems&quot;:2,&quot;items&quot;:{&quot;type&quot;:&quot;object&quot;,&quot;properties&quot;:{&quot;scope&quot;:{&quot;type&quot;:&quot;string&quot;,&quot;minLength&quot;:1,&quot;maxLength&quot;:100},&quot;understanding&quot;:{&quot;type&quot;:&quot;string&quot;,&quot;minLength&quot;:1,&quot;maxLength&quot;:180},&quot;basis&quot;:{&quot;type&quot;:&quot;string&quot;,&quot;minLength&quot;:1,&quot;maxLength&quot;:180}},&quot;required&quot;:[&quot;scope&quot;,&quot;understanding&quot;,&quot;basis&quot;],&quot;additionalProperties&quot;:false}}},&quot;required&quot;:[&quot;mode&quot;,&quot;reply&quot;,&quot;action&quot;,&quot;unsaid&quot;,&quot;reason&quot;,&quot;reply_targets&quot;,&quot;scene_updates&quot;],&quot;additionalProperties&quot;:false}
@@ -1282,7 +1282,7 @@ JSON Schema：{&quot;type&quot;:&quot;object&quot;,&quot;properties&quot;:{&quot
 
 {信封、媒体关联与实际播放事实；按需包含下述发言接续记录；工具事件追加当前交付机会且不附相识问称呼材料}
 
-【输入当时的环境场】
+【输入当时的信封现场材料】
 {有冻结现场时追加。版本、此前现场发言、本批输入及新到的材料、视觉观察文字按实列出}
 
 【入口所见最近原始接续】

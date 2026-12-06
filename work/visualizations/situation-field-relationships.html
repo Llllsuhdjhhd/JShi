@@ -1,0 +1,127 @@
+<section id="jshi-situation-relationships">
+  <style>
+    #jshi-situation-relationships, #jshi-situation-relationships .flow {
+      display: grid;
+      gap: calc(var(--font-size-base) * .7);
+    }
+    #jshi-situation-relationships .flow { padding-block-start: calc(var(--font-size-base) * .4); }
+    #jshi-situation-relationships .card,
+    #jshi-situation-relationships .module { display: grid; gap: calc(var(--font-size-base) * .35); align-content: start; }
+    #jshi-situation-relationships .module { padding-block: calc(var(--font-size-base) * .3); }
+    #jshi-situation-relationships .arrow { text-align: center; color: var(--muted-foreground); }
+    #jshi-situation-relationships dl { display: grid; grid-template-columns: max-content 1fr; gap: .25em .7em; margin: 0; }
+    #jshi-situation-relationships dt { font-weight: 500; }
+    #jshi-situation-relationships dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+    #jshi-situation-relationships .steps { display: grid; gap: .65em; padding-inline-start: 1.4em; margin: 0; }
+    #jshi-situation-relationships .steps p { margin-block-start: .2em; }
+    #relationship-overview-panel .pair { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: .8em; }
+    #relationship-overview-panel .pair > div { min-width: 0; }
+    #relationship-overview-panel .node { border-inline-start: 3px solid var(--viz-series-1); padding-inline-start: .8em; }
+    #relationship-overview-panel .memory { border-color: var(--viz-series-2); }
+    #relationship-overview-panel details summary { color: var(--foreground); font-weight: 500; }
+    #relationship-overview-panel details p { margin-block-start: .35em; }
+    #relationship-overview-panel .join { text-align: center; }
+    @media (max-width: 440px) { #relationship-overview-panel .pair { grid-template-columns: 1fr; } }
+  </style>
+  <h2>从快看、慢看到本轮判断</h2>
+  <div class="nav nav-pills" role="tablist" aria-label="环境场各部分">
+    <button type="button" class="nav-link active" role="tab" id="relationship-overview" aria-controls="relationship-overview-panel" aria-selected="true">系统总图</button>
+    <button type="button" class="nav-link" role="tab" id="relationship-agents" aria-controls="relationship-agents-panel" aria-selected="false">谁载入、谁写回</button>
+    <button type="button" class="nav-link" role="tab" id="relationship-fields" aria-controls="relationship-fields-panel" aria-selected="false">场里维护什么</button>
+    <button type="button" class="nav-link" role="tab" id="relationship-experience" aria-controls="relationship-experience-panel" aria-selected="false">经验如何进出</button>
+    <button type="button" class="nav-link" role="tab" id="relationship-conflict" aria-controls="relationship-conflict-panel" aria-selected="false">冲突怎么走完</button>
+  </div>
+
+  <div role="tabpanel" id="relationship-overview-panel" aria-labelledby="relationship-overview">
+    <div class="flow">
+      <div class="join"><h3>摄像头采样</h3><span>每帧保留采样时间和已有的检测依据</span></div>
+      <div class="arrow">↓ 按各自条件看图</div>
+      <div class="pair">
+        <div class="node"><details><summary class="cursor-interaction">快看 · 短时观察</summary><p>标准模式以当前帧为主。五帧模式每 0.5 秒采一帧，逐帧关联 YOLO、轨迹和人脸；常规每 2 秒综合五帧，相邻窗口共用边界帧。交叉后身份仍有疑问时可提前复核。</p></details></div>
+        <div class="node"><details><summary class="cursor-interaction">慢看 · 连续画面的经过</summary><p>本机自动刷新在首帧、检测到变化、稳定画面到期又收到新帧时安排。后台比较新旧观察，更新经过和代表帧；共用模型时快看优先。</p></details></div>
+      </div>
+      <div class="arrow">↓ 取已完成的结果，各带自己的截止时间</div>
+      <div class="pair">
+        <div class="node"><h3>组装本轮信封</h3><p>语音原话或键入 ＋ 人物线索 ＋ 最新本地检测 ＋ 可用的快看和慢看结果。图片引用单列。</p></div>
+        <div class="node memory"><h3>载入当前环境场</h3><p>取与本轮有关的地点、人物、关系、近期经过和疑问。按需调取人物或地点经验。</p></div>
+      </div>
+      <div class="arrow">↓ 请求开始时，把这两份材料一起交给思考</div>
+      <div class="join"><h3>快思考判断 → 按需转交慢思考</h3><p>快思考结合交往片场决定回应、等待或转交。慢思考接手时再读主认知片场，按需核对原图或记忆。</p></div>
+      <div class="arrow">↓ 快慢看给材料 · 快慢思考有答案或矛盾时附 JSON</div>
+      <div class="node memory"><h3>写回环境场 ↺ 下一轮载入</h3><p>程序按栏目登记材料，把答案或矛盾挂到对应疑问。实际播出或显示的问句凭回执登记为已问。</p></div>
+    </div>
+  </div>
+
+  <div role="tabpanel" id="relationship-agents-panel" aria-labelledby="relationship-agents" hidden>
+    <div class="flow">
+      <div class="card"><h3>载入发生在模型调用前</h3><p>程序读取环境场的当前版本，选取与本轮有关的内容，放进本轮请求。只载入时，环境场没有新增修订。</p></div>
+      <div class="module"><h3>具体是哪一轮载入</h3><dl>
+        <dt>快思考</dt><dd>新发言或键入进入发言判断，或某条现场线索进入现场回应时，程序按本轮人、地点和过程取相关认识、疑问及待复核项。有可引用材料或适用的未解疑问时，才把这份认识随请求发送。连续采到画面可以先积累证据，直到其中的线索被选来发起一轮判断。</dd>
+        <dt>慢思考</dt><dd>快思考把事项转交给主认知，或 Say Hello 等入口选中主认知并启动一轮时，程序在组装请求时取当下认识、过程、疑问和分歧。需要查旧事时，相关人物或地点经验另随请求提供。</dd>
+        <dt>交往写场</dt><dd>后台开始整理一批有可引用事件的交往材料时，可以带入相关认识和疑问，帮助它核对这批事件。</dd>
+      </dl></div>
+      <div class="arrow">↓ 模型收到该版认识，作答或提出修订</div>
+      <div class="card"><h3>看图完成或思考给出反馈时登记</h3><p>快看和慢看给新材料，写明观察时间和栏目。快慢思考仅在解答疑问或发现矛盾时附反馈，程序记录到原问题和对应栏目。交往写场读取现场背景。</p></div>
+      <div class="module"><h3>这些事件由程序直接登记</h3><dl>
+        <dt>看到空间</dt><dd>视觉到达模块收到符合登记条件的空间观察时，写入本帧观察和来源。</dd>
+        <dt>听到地点</dt><dd>明确地点说明的所指后，写入地点陈述和原话依据。</dd>
+        <dt>问句送达</dt><dd>完整问句实际播出或显示后，依据交付回执把同一条疑问标成「已问」。</dd>
+        <dt>称呼冲突</dt><dd>姓名核对发现自报与现有档案冲突时，登记一条待核疑问。</dd>
+      </dl></div>
+      <hr>
+      <div class="module"><h3>用一句话走一遍</h3><dl>
+        <dt>载入</dt><dd>听见「这里是我家」。快思考启动，读到「当前地点待确认」，并拿到这句原话。</dd>
+        <dt>写入</dt><dd>地点说明的所指核清后，程序把「说话人的家」和原话依据记进环境场。</dd>
+        <dt>下一轮载入</dt><dd>下一次快思考或慢思考启动时，读到刚登记的地点认识。</dd>
+      </dl></div>
+    </div>
+  </div>
+
+  <div role="tabpanel" id="relationship-fields-panel" aria-labelledby="relationship-fields" hidden>
+    <div class="flow">
+      <div class="card"><h3>拟维护的四项内容</h3><p>当前目标是弄清这里是什么环境、眼前有哪些人、匠石和他们是什么关系，以及刚发生的事怎样影响下一步。</p></div>
+      <div class="module"><h3>环境 · 我现在在哪，来过吗</h3><dl>
+        <dt>长期对应</dt><dd>候选旧地点、能对上的固定参照。这次是否同一处、地点叫什么，各有自己的判断。</dd>
+        <dt>当下空间</dt><dd>以明确的观察视角记前、后、左、右、上、下。能看清的写实况，尚未观察的方位保留空缺。</dd>
+        <dt>何时更新</dt><dd>镜头换角度继续补同地点。真实换地后开始新到访，身份未明时保留待确认地点。</dd>
+      </dl></div>
+      <div class="module"><h3>人物 · 我认识这位吗，他现在怎样</h3><dl>
+        <dt>身份线索</dt><dd>已确认、熟脸待核、候选或陌生。分别记谁可见、谁说了当句、谁正在和匠石交谈。</dd>
+        <dt>关系与状态</dt><dd>和匠石的熟悉程度、本轮是否相关、人与人之间可见的互动。记位置、动作、何时最后见到。</dd>
+        <dt>暂不可见</dt><dd>依据最后所见或同期声音给有来源的推测。比如“刚才在电脑旁，可能仍在那里”。证据太少时保留未知。</dd>
+      </dl></div>
+      <div class="module"><h3>最近经过 · 哪些事值得继续带</h3><p>回看最近约半小时；四部分摘要合计上限 3000 字。聚焦代表性事件、已确定的变化、说过或做过的事及仍有效的约定。信息少时自然简短。</p></div>
+      <div class="module"><h3>疑问 · 现在还要弄清哪一件</h3><p>按人、地点或过程独立登记。每条带当前判断、已有证据、冲突或缺口、下一步、是否已问与处理进展。问过的等待回音，避开重复追问。</p></div>
+      <div class="arrow">↑ 新证据只更新相关项 · 保留原始观察的时间与来源</div>
+    </div>
+  </div>
+
+  <div role="tabpanel" id="relationship-experience-panel" aria-labelledby="relationship-experience" hidden>
+    <div class="flow">
+      <div class="viz-grid">
+        <div class="module"><h3>认人的回查</h3><p>有候选人物时，按档案取面孔、已核称呼、相处经历和可区分的旧事。熟脸还没名字时，先留本次轨迹和匿名面孔，等关联有足够依据。</p></div>
+        <div class="module"><h3>认地方的回查</h3><p>有候选地点时，取可审查的原图、已知布局、不同角度和当时的命名证据。同名或相似地点作为候选核对。</p></div>
+      </div>
+      <div class="arrow">↓ 取材时加载相关经验 · 对照当下的图、声音和交往</div>
+      <div class="card"><h3>环境场保留当下判断及其依据</h3><p>经验可以支持候选，也可引出新疑点。把旧经验的来源和本次观察的时刻标清，让后一轮知道结论是怎么来的。</p></div>
+      <div class="arrow">↓ 经采纳的有效认识与原证据进入经验回顾</div>
+      <div class="viz-grid">
+        <div class="module"><h3>续入原人物档案</h3><p>归属清楚后补相处经验、经过和有用的特征。更正时保留来历，并撤下依赖错误关联的内容。</p></div>
+        <div class="module"><h3>续入原地点经验</h3><p>同一处就补新视角和确认经过。一个人的在场记录可以关联到本次到访，地点和人物各凭自己的证据维持判断。</p></div>
+      </div>
+    </div>
+  </div>
+
+  <div role="tabpanel" id="relationship-conflict-panel" aria-labelledby="relationship-conflict" hidden>
+    <div class="flow">
+      <h3>例 · 镜头里像 A，对方却自报 B</h3>
+      <ol class="steps">
+        <li><strong>先核对是不是同一个问题</strong><p>脸是哪个时刻拍到的？自报是谁说的？是当事人改称呼、另一个人插话，还是两份身份依据真的相撞？地点冲突也先分清是视角变化还是真的换地方。</p></li>
+        <li><strong>环境场登记一条持续可读的疑问</strong><p>保留「目前像 A」和「本句报 B」，注明缺的是对时或能区分两人的证据。下一轮沿用这条记录。</p></li>
+        <li><strong>眼下回应与后台查证可以并行</strong><p>快思考决定接话、观察或得体地问。问句完整交付后才标已问。慢思考按同一疑问查旧照、称呼记录和相处经过。</p></li>
+        <li><strong>把确认、修正或待核带回同一条记录</strong><p>下一帧更清楚、当事人解释，或回查找到独立证据，都可能改变结论。写回先核对当前版本与对象，迟到结果保留自己的证据时间。</p></li>
+      </ol>
+      <div class="arrow">↺ 下一次快慢思考从已有进展接续</div>
+    </div>
+  </div>
+</section>

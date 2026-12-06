@@ -433,7 +433,7 @@ class SubjectTurnMixin:
                 from json import dumps
                 from jshi.core.environment_scene import subject_quick_look_scope, subject_scene
                 scene = subject_scene(envelope.environment_scene)
-                scene_note = '【输入当时的环境场】\n' + dumps(
+                scene_note = '【输入当时的信封现场材料】\n' + dumps(
                     scene, ensure_ascii=False, separators=(',', ':'))
                 if scope := subject_quick_look_scope(scene.get('视觉观察文字') or {}):
                     turn.current = replace(turn.current, visual_material_note='，'.join(
@@ -572,7 +572,7 @@ class SubjectTurnMixin:
         ids = ([u.input_id for u in turn.envelope.current_utterances] +
                list(filter(None, (turn.envelope.input_id, turn.envelope.visual_snapshot_id,
                                   turn.envelope.visual_field_anchor)))) if turn.envelope else []
-        with self.field_writers.writing(subject_id, '主任知作答，可提议更新认识场', ids,
+        with self.field_writers.writing(subject_id, '主任知作答，可提议更新环境场', ids,
                                        turn.text, base=snap.get('revision')):
             turn.response, turn.working_recalled = self._cognize(
                 subject_id, turn.activity, turn.current, turn.perception, clock=turn.clock,

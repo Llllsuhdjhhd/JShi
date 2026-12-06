@@ -374,7 +374,7 @@ class LocalFaces:
                 previous = prior.get(track) if stable_track else None
                 body_box = people[0]['box'] if single else None
                 # A gap, overlapping trajectories, or a discontinuous face position requires a fresh sample.
-                reuse = (previous is not None and not previous.recheck and 0 < observed_at - previous.last_seen <= 4
+                reuse = (not self.config.five_frame and previous is not None and not previous.recheck and 0 < observed_at - previous.last_seen <= 4
                          and observed_at - previous.checked < 12 and _face_overlap(previous.box, box) >= .5
                          and not any(_face_overlap(p.box, box) > .15 for t, p in prior.items() if t != track))
                 if reuse:
@@ -407,10 +407,14 @@ class LocalFaces:
                         if not corroborated:
                             self.matches[track] = TrackMatch(box, observed_at, previous.checked, previous.match,
                                 recheck=True, challenger=(candidate, signature) if candidate else (), body_box=body_box)
-                            result.append({'box':box, 'track':track, 'face':previous.match['face'],
+                            finding = {'box':box, 'track':track, 'face':previous.match['face'],
                                 'object_id':previous.match.get('object_id',''), 'certainty':'tentative',
                                 'basis':'人体轨迹延续', 'track_disagreement':True,
-                                'check_age_s':round(observed_at - previous.checked)})
+                                'check_age_s':round(observed_at - previous.checked)}
+                            if self.config.five_frame:
+                                finding['ambiguous'] = True
+                                finding['direct_comparison'] = {k:match[k] for k in ('face','score','gap','ambiguous') if k in match}
+                            result.append(finding)
                             continue
                     if candidates:
                         sample = match.pop('_review_image')
@@ -437,6 +441,8 @@ class LocalFaces:
                     winner = ranked[0]
                 for candidate in group:
                     if candidate is not winner:
+                        if self.config.five_frame:
+                            candidate['direct_comparison'] = {k:candidate[k] for k in ('face','score','gap') if k in candidate}
                         candidate.update(face='', object_id='', certainty='unknown', ambiguous=True)
                         candidate.pop('prior_face_observation', None)
             if pending:

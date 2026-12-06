@@ -59,7 +59,7 @@ from jshi.voice.contracts import Transcript
 from jshi.voice.volc import VolcVoice
 
 
-from jshi.core.environment_scene import EnvironmentScene, main_scene
+from jshi.core.environment_scene import EnvelopeJournal, main_scene
 from .voice_judge import VoiceJudgmentMixin
 from .voice_scene_response import VoiceSceneResponseMixin
 from .voice_turn import VoiceTurnMixin
@@ -126,7 +126,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self.pending_visual_question = None
         self.previous_visual_review = None
         self.recent_scene_voice = None
-        self.environment_scene = EnvironmentScene()
+        self.environment_scene = EnvelopeJournal()
         self.last_visual_action = None
         from jshi.decision import decision_service
         from jshi.voice.entry_scheduler import EntryScheduler
@@ -4237,7 +4237,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
     text_page = TextPageState(scene_store, WakeQueue(), reply_state(process))
     initiative_processing = False
 
-    text_environment = EnvironmentScene()
+    text_environment = EnvelopeJournal()
 
     async def judge_standalone(envelope, *, waiting_allowed=False):
         from jshi.voice.jev_scene import JEVSceneStore
@@ -4291,7 +4291,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                     if selected_code and envelope.speaker.method == 'user_selected' else {})
         result = await asyncio.to_thread(judge.decide_envelope, subject_id, envelope,
             {'_decision_entry': entry_bridge(decision_service(process)),
-             '_situation_material': reading.material(scene_text=material['scene'],
+             '_situation_material': reading.material(four_sections=True, scene_text=material['scene'],
                  inputs={envelope.input_id:envelope.text, **{row.input_id:row.text for row in envelope.current_utterances}},
                  labels_by_id={oid:code for code,oid in codes.items()}) if reading else None,
              'state':'completed', 'unwritten':unwritten,
@@ -5793,6 +5793,12 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             if not conversation:
                 schedule_text_jev()
 
+        def visual_field_session(at):
+            conversation = active_conversation
+            if conversation and at * 1000 >= conversation.session_started_at_ms:
+                return conversation.session_id
+            return '' if conversation else 'web-text'
+        process.visual_field_session = visual_field_session
         arrival = VisualArrival(process, subject_id, visual, captures, text_wakes=text_page.wakes,
                                 conversation=lambda: active_conversation, busy=lambda: registry_busy,
                                 offer_scene_observation=offer_scene_observation)

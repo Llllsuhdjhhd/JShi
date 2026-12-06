@@ -1,4 +1,4 @@
-"""从每个范围连续消费认识场修订，保留可复核的处置结果。"""
+"""从每个范围连续消费环境场修订，保留可复核的处置结果。"""
 from datetime import datetime, timezone
 import re
 

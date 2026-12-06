@@ -209,7 +209,7 @@
 <main>
   <nav aria-label="侧栏">
     <button id="toggle-inspector" type="button" class="edge-tab left" aria-controls="debug-workspace" aria-expanded="false">设置与调试</button>
-    <button id="toggle-situation" type="button" class="edge-tab right" aria-controls="situation-panel" aria-expanded="false">当前认识场</button>
+    <button id="toggle-situation" type="button" class="edge-tab right" aria-controls="situation-panel" aria-expanded="false">当前环境场</button>
     <button id="toggle-experiences" type="button" class="edge-tab right" aria-controls="situation-panel" aria-expanded="false">环境与人物经验</button>
   </nav>
   <header class="page-header"><h1><span class="brand-mark" aria-hidden="true">匠</span>和匠石说话</h1>
@@ -311,7 +311,16 @@
   </aside></div><div id="data-pane" hidden><iframe id="data-frame" title="保存数据与调试工作台"></iframe></div></section></div>
   <aside id="situation-panel" hidden aria-labelledby="situation-title">
     <div id="situation-view">
-    <h2 id="situation-title">当前认识场</h2><p id="situation-status" role="status"></p><div id="situation-content"></div>
+    <h2 id="situation-title">当前环境场</h2>
+    <details><summary>查看系统流程</summary>
+      <ol>
+        <li><strong>摄像头 → 快看、慢看</strong><br>快看记录短时变化，慢看整理连续经过。两份结果各带观察截止时间。</li>
+        <li><strong>组装本轮信封</strong><br>把原话、人物线索、本地检测与当时可用的观察放在一起，图片引用单列。</li>
+        <li><strong>载入环境场 → 快思考</strong><br>结合已有认识、疑问和本轮证据，决定回应、等待或转交慢思考。</li>
+        <li><strong>修订 → 下一轮</strong><br>快看和慢看给新材料；快慢思考有答案或矛盾时随本轮反馈。程序按栏目及原问题登记。</li>
+      </ol>
+    </details>
+    <p id="situation-status" role="status"></p><div id="situation-content"></div>
     <details id="situation-more" hidden><summary>更多现场线索</summary><div id="situation-detail-fields"></div></details>
     </div>
     <section id="experience-view" hidden>
@@ -365,10 +374,17 @@ function renderSituation(data){
   if(signature===lastSituation)return;
   lastSituation=signature;
   const groups=new Map();
+  if(data.sections){
+    for(const [section,items] of Object.entries(data.sections)){
+      const rows=Object.entries(items);
+      groups.set(section,rows.length?rows:[['','暂无记录']]);
+    }
+  }else{
   const space=data.fields.find(field=>field.name==='所处空间');
   groups.set('所处空间',space?[[space.group,space.value]]:[['待了解','还没有单独记下对这个地方的认识。']]);
   groupSituationFields(groups,data.fields.filter(field=>field!==space));
   if(data.questions.length)groups.set('还想弄清的事',data.questions.map(q=>[q.state,q.text]));
+  }
   const jobs=[];
   for(const [ref,work] of Object.entries(data.slow_work||{})){
     jobs.push([ref+' · '+work['进度'],work['问题和条件']]);
@@ -380,9 +396,9 @@ function renderSituation(data){
   }
   for(const row of data.waiter_rechecks||[])jobs.push(['交回快思考',row['原话']]);
   for(const writer of data.handoff?.writers||[]){
-    const version=writer['所读认识场版'];
+    const version=writer['所读环境场版'] ?? writer['所读认识场版'];
     const matter=writer['事项']?writer['事项']+'（第 '+writer['事项版本']+' 版）':'';
-    jobs.push([writer['任务'],[matter,version==null?'':'读取第 '+version+' 版认识场',writer['材料摘要']].filter(Boolean).join(' · ')]);
+    jobs.push([writer['任务'],[matter,version==null?'':'读取第 '+version+' 版环境场',writer['材料摘要']].filter(Boolean).join(' · ')]);
   }
   for(const name of ['快思考片场尚待整理事件数','慢思考片场尚待整理事件数']){
     if(data.handoff?.[name])jobs.push([name,String(data.handoff[name])]);
@@ -405,7 +421,7 @@ async function refreshSituation(){
     const data=await response.json();
     if(request===situationRequest)renderSituation(data);
   }catch{
-    if(request===situationRequest)$('situation-status').textContent=lastSituation?'更新失败，显示上次读取的认识':'暂时无法读取当前认识场';
+    if(request===situationRequest)$('situation-status').textContent=lastSituation?'更新失败，显示上次读取的认识':'暂时无法读取当前环境场';
   }finally{
     if(request===situationRequest)situationTimer=setTimeout(refreshSituation,3000);
   }
@@ -447,7 +463,7 @@ function experienceText(id,sections,review,empty){
   if(!nodes.length){const p=document.createElement('p');p.textContent=empty;nodes.push(p);}
   if(review){
     const note=document.createElement('small');
-    note.textContent=(review.revision?'认识场已回顾至第 '+review.revision+' 版':'尚无已完成的认识场回顾')+(review.pending?' · 有材料待回顾':'');
+    note.textContent=(review.revision?'环境场已回顾至第 '+review.revision+' 版':'尚无已完成的环境场回顾')+(review.pending?' · 有材料待回顾':'');
     nodes.push(note);
   }
   $(id).replaceChildren(...nodes);

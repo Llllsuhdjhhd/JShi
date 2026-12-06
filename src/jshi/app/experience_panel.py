@@ -128,5 +128,5 @@ def set_place(process, subject, session, capture, key, name):
     if field not in result['applied_fields']:
         if (old := scene.current(subject, session)['fields'].get(field)) and old['session_id'] == session and old['support'].get('place_id') == key:
             return key
-        raise ValueError('当前认识场已变化，请刷新后重新选择')
+        raise ValueError('当前环境场已变化，请刷新后重新选择')
     return key

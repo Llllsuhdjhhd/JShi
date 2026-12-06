@@ -16,10 +16,10 @@ def block(text, name):
 
 
 def test_split_business_text_matches_approved_revisions():
-    assert len(SPLIT_ENTRY_INSTRUCTION) == 4469
-    assert sha256(SPLIT_ENTRY_INSTRUCTION.encode()).hexdigest() == 'f0bfb7381b1d21aa47acc80ac6ef9deddfc266665186f0634e03c59e08b721a0'
-    assert len(SPLIT_HANDOFF_INSTRUCTION) == 1111
-    assert sha256(SPLIT_HANDOFF_INSTRUCTION.encode()).hexdigest() == 'f656624dcfcff6991a7be7b800ebf0847b0eea89e87d1dae0e5ca5af7ff072f3'
+    assert len(SPLIT_ENTRY_INSTRUCTION) == 4470
+    assert sha256(SPLIT_ENTRY_INSTRUCTION.encode()).hexdigest() == 'aa4543b9544ac6ac42d68c75bac7d7d62a921a1e2dd92d20de25b470bdb0b16f'
+    assert len(SPLIT_HANDOFF_INSTRUCTION) == 1114
+    assert sha256(SPLIT_HANDOFF_INSTRUCTION.encode()).hexdigest() == '1bebe91090c29101ebf52c59c0fef91669d7731879ede655988d2f9118f1e8a6'
 
 
 def test_handoff_scopes_inputs_and_uses_the_same_frozen_frames_and_budget():
@@ -45,11 +45,11 @@ def test_handoff_scopes_inputs_and_uses_the_same_frozen_frames_and_budget():
     assert '"samples"' not in first and '私人接续' in first
     assert [r['text'] for r in block(handoff, '本次处理原话')] == ['原话1']
     assert [r['text'] for r in block(handoff, '本批引用的旁证')] == ['原话3']
-    assert block(handoff, '本轮环境场')[ADDITIONS] == [snapshot['environment_scene'][ADDITIONS][n] for n in [0, 2]]
+    assert block(handoff, '本轮信封现场材料')[ADDITIONS] == [snapshot['environment_scene'][ADDITIONS][n] for n in [0, 2]]
     assert block(handoff, '第一步引用的现场记录') == [snapshot['events'][0]]
     assert block(handoff, '第一步引用的任务') == [snapshot['task_context'][0]]
     assert block(handoff, '有效观察') == snapshot['environment']
-    assert block(handoff, '视觉场与新图') == snapshot['visual_field']
+    assert block(handoff, '视觉观察与新采样') == snapshot['visual_field']
     assert block(handoff, '表达状态与时间依据')['spoken'] == '已经交付的部分'
     assert '私人接续' not in handoff and '原话4' not in handoff
     assert block(handoff, '交接许可与材料可用性')['waiting'] == {
@@ -68,7 +68,7 @@ def test_handoff_capabilities_distinguish_sample_metadata_and_visual_observation
     packet = {'visual_field': {'最新采样时间': '2026-11-29T10:00:00+08:00'}}
     gate = SimpleNamespace(mode='split')
     material = describe(bind_gate(request, gate, [{'source': 'voice'}], {'envelope': packet}))
-    assert '语音转写' in material and '视觉场的采样及处理记录' in material
+    assert '语音转写' in material and '视觉采样及快慢看记录' in material
     assert '视觉观察文字' not in material and '请求未附画面像素' in material
     assert '主认知可使用的记忆与工具' in material
     packet['visual_field']['本帧所见'] = '有人举起手'

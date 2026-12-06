@@ -59,7 +59,7 @@ def packet(envelope, vision=None, subject_id='', *, label=None):
         from jshi.vision.jev_field import jev_field
         anchor = envelope.visual_field_anchor or (data.get('environment') or {}).get('frame')
         if envelope.environment_scene:
-            field = deepcopy(envelope.environment_scene.get('视觉场与新图', {}))
+            field = deepcopy(envelope.environment_scene.get('视觉观察与新采样', {}))
         else:
             field, _ = jev_field(vision, subject_id, anchor, label=label)
         if field:
