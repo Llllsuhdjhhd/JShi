@@ -95,13 +95,13 @@ def test_open_name_uses_existing_chat_entry_and_current_observation(mode):
     bridge = SimpleNamespace(protocol='native-v3', report=lambda *args: dispatch.append(args))
     field = 'preparation' if mode == 'combined' else 'front'
     first = entry(items=[{'i': 1, 'person': 'unknown', 'certainty': 'unknown', 'why': '无独立实名',
-                          'face_name_answer': {'name': 'Lux', 'basis': 2}}], **{field: preparation()})
+                          'face_name_answer': {'decision':'bind','referent':'答话者本人','stance':'承认','quote':'我是 Lux','name':'Lux','name_source':'answer','reason':'当面回答','basis':2}}], **{field: preparation()})
     model = Model([first])
     batch = [{'n': 1, 'who': 'P1', 'text': '我是 Lux', 'face_name_exchange': {
         'face_ref': 'F1', 'played': '我该怎么称呼你？', 'observations': ['镜头前有一人。', '他指自己开口作答。']}}]
     result = VoiceJEV(model, mode=mode, fallback_models=[]).decide_batch(
         'stone', batch, [], {'state': 'completed', '_decision_entry': bridge})
-    assert result.judged and result.items[0].face_name_answer == {'name': 'Lux', 'basis': '他指自己开口作答。'}
+    assert result.judged and result.items[0].face_name_answer == {'decision':'bind','referent':'答话者本人','stance':'承认','quote':'我是 Lux','name':'Lux','name_source':'answer','reason':'当面回答','basis':'他指自己开口作答。'}
     assert len(model.requests) == 1
     assert dispatch == ([('split', 'spoken_name_requires_quotation')] if mode == 'decision' else [])
 

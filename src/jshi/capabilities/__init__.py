@@ -45,7 +45,7 @@ def scene_perspective(data_dir=None):
     return (f"你是匠石。你的载体是{d['carrier']}。{d['camera_relation']}。"
             f"你的行动条件：{d['mobility']}，{d['manipulation']}。"
             "从自己的观察位置理解这一刻。区分看清的事实和对人物用意的猜想。照片按来源和采样时刻记述，"
-            "单张图只看得见嘴的形态，本次看图没有语音对齐证据。")
+            "若看见嘴部，只按可见口形描述。本次看图没有语音对齐证据。")
 
 
 def _name(component):
@@ -149,9 +149,10 @@ def video_review_capability(config):
             delivery = 'frames'
         elif config.cloud_enabled:
             delivery = 'description'
+    from jshi.vision.sampling import QUICK_FRAME_INTERVAL
     return {'supported': enabled, 'sample_intervals': count,
             'review_delivery': delivery,
-            'window_seconds': config.sample_seconds * count if enabled else 0}
+            'window_seconds': (QUICK_FRAME_INTERVAL if getattr(config,'five_frame',False) else config.sample_seconds) * count if enabled else 0}
 
 
 def web_capabilities(process):

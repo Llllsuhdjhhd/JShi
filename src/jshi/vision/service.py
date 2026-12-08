@@ -1,7 +1,6 @@
 import re
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
 from threading import Lock
 from time import monotonic, time
 from typing import NamedTuple
@@ -10,6 +9,7 @@ from jshi.models.mlx_scheduler import BackgroundSuperseded, LocalQueueBusy
 
 from .local import ChangeDetector, YoloDetector
 from .model import VisionModel
+from .sampling import CaptureClock, ENVIRONMENT_INTERVAL, PERSON_INTERVAL
 
 
 class _Sample(NamedTuple):
@@ -73,10 +73,23 @@ class VisionService:
         self.face_review = FaceReview(store, config, self.model, self.faces)
         self.faces.review_candidates = self.face_review.submit
         self.modules = EvidenceModules({**({'face':self.faces} if config.face_enabled else {}), **dict(modules)})
+        self.people = None
+        self.room_review = None
+        self.field_organizer = None
+        if config.cloud_enabled and hasattr(self.model, 'background_json'):
+            from .fixed_room import FixedRoomReview
+            self.room_review = FixedRoomReview(store, self.model.background_json, self._room_material)
+        if config.five_frame:
+            from .people import PeopleWorker
+            face_module = self.modules.modules['face']
+            self.people = PeopleWorker(store, face_module, self._people_material)
+            self.tracking_modules = EvidenceModules({name: module for name, module in self.modules.modules.items()
+                                                     if name != 'face'})
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='vision')
         self.model_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='vision-model')
         self.lock = Lock()
         self.ingress_lock = Lock()
+        self.sample_clocks = {}
         from .archive import ArchiveExperience
         self.archive_experience = ArchiveExperience(self)
         self.pending = OrderedDict()
@@ -93,6 +106,8 @@ class VisionService:
         self.on_field_material = None
         if self.brief_worker:
             self.brief_worker.on_material = self._field_material
+            if self.people:
+                self.brief_worker.on_track_review = self._track_review
         self.action_future = None
         self.dirty = {}
         self.online_future = None
@@ -100,6 +115,7 @@ class VisionService:
         self.online_active = None
         self.local_timing = {}
         self.completed_actions = set()
+        self.person_state = {}
 
     @property
     def local_model(self):
@@ -112,6 +128,49 @@ class VisionService:
     def _field_material(self, subject, frame, captured, source, material, *, place=''):
         if self.on_field_material:
             self.on_field_material(subject,frame,captured,source,material,place=place)
+
+    def _track_review(self, subject, frame, review):
+        sample = self.store.frame(frame, subject)
+        first, last, box = review
+        self.people.review(subject, sample['source'], sample['capture_id'], first, last, box)
+
+    def _people_material(self, item, snapshot, stage):
+        if not self.field_organizer:
+            return
+        from jshi.situation.field import PEOPLE
+        persons = sorted(snapshot['result'], key=lambda p: (
+            p['identity_status'] != 'conflict', p['presence'] != 'present', not p['object_id']))
+        key = (item.subject, item.source, (item.clock or {}).get('capture_id', ''))
+        signature = tuple((p['track'],p['presence'],p['identity_status'],p['object_id']) for p in persons)
+        with self.lock:
+            if self.closed or (previous := self.person_state.get(item.subject)) and previous[1] > item.captured:
+                return
+            same = previous and (previous[0],previous[2]) == (key,signature)
+            self.person_state[item.subject] = (key,item.captured,signature)
+        if not persons:
+            return
+        names = self.store.known_visual_names()
+        conflicts = tuple(dict.fromkeys(key for person in persons if person['identity_status'] == 'conflict'
+                          for key in (f"T{person['track']}", names.get(person['withheld_object_id'])) if key))
+        marks = {'confirmed':'已确认','candidate':'候选','familiar':'熟悉但未认准','unknown':'未知','conflict':'冲突'}
+        text = '；'.join(f"T{p['track']} {'现在在场' if p['presence']=='present' else '暂未看见'}，"
+                        f"最后所见距采样{item.captured-p['last_seen']:.1f}秒，"
+                        f"位置{[round(v*100) for v in p['box']]}，"
+                        f"身份{marks[p['identity_status']]} {names.get(p['object_id'],'')}".strip() for p in persons[:8])
+        face_frame = snapshot.get('face_frame', '')
+        evidence = list(dict.fromkeys(ref for ref in (item.frame,face_frame) if ref))
+        self._field_material(item.subject,item.frame,item.captured,'人物',{PEOPLE:text,'evidence':evidence,'capture_id':key[2],
+            'suggestion':'刷新' if same else '新增', 'material_id':f'{item.frame}:{stage}:{face_frame}', 'conflicts':conflicts})
+
+    def _room_material(self, subject, frame, captured, review):
+        from jshi.situation.field import PLACE
+        location = ('相机所在房间已确认：' + review['place'] if review['status'] == 'confirmed' else
+                    '已到达新的空间，地点名称待确认' if review['status'] == 'new' else '所在位置待确认')
+        self._field_material(subject, frame, captured, '固定场景', {
+            PLACE:location + '。复核依据：' + '；'.join(review['basis']) + '。画面看到：' + review['seen'],
+            'suggestion':'刷新' if review.get('change') == '无新增' else '新增',
+            'evidence':[view['frame'] for view in review['views']], 'capture_id':review.get('capture_id','')
+        }, place=review['place_id'])
 
     def _brief_contact(self, subject, frame, text, *, presence=None):
         if not self.on_update or self.closed:
@@ -131,7 +190,7 @@ class VisionService:
             return
         from .contact import recent_presence
         with self.store.db() as conn:
-            change = recent_presence(conn, subject, frame, self.config.sample_seconds)
+            change = recent_presence(conn, subject, frame, PERSON_INTERVAL if self.people else self.config.sample_seconds)
         if change and change.frame == frame:
             self._brief_contact(subject, frame, change.text, presence=change)
 
@@ -174,6 +233,10 @@ class VisionService:
         return broad, local, changed
 
     def submit(self, subject, data, captured, source='visual', *, clock=None):
+        independent = self.people is not None and source != 'photo'
+        capture_id = (clock or {}).get('capture_id', '')
+        scope = (source, capture_id)
+        superseded = None
         view = None
         if (self.config.face_enabled or self._shared_vision()) and source != 'photo':
             normalized, view = self.store.prepare_image(data, with_preview=True)
@@ -183,21 +246,34 @@ class VisionService:
             with self.lock:
                 if self.closed:
                     raise RuntimeError('vision closed')
+                if independent:
+                    if subject not in self.sample_clocks:
+                        self.sample_clocks[subject] = (CaptureClock(PERSON_INTERVAL), CaptureClock(ENVIRONMENT_INTERVAL))
+                    person_clock, environment_clock = self.sample_clocks[subject]
+                person_due = not independent or person_clock.due(scope, captured)
+                environment_due = not independent or environment_clock.due(scope, captured)
                 frame = self.store.add_prepared_frame(subject, normalized, captured, source, live_sample=True,
-                                                      defer_current=self.config.face_enabled, **(clock or {}))
+                                                      environment_sample=environment_due, person_sample=person_due,
+                                                      defer_current=self.config.face_enabled and not independent, **(clock or {}))
                 if frame is None:
                     return False
-                capture_id = (clock or {}).get('capture_id', '')
-                if self.brief_worker and not self.config.face_enabled:
-                    self.brief_worker.submit(subject,frame,captured)
+                if independent and person_due:
+                    person_clock.accept(scope, captured)
+                if independent and environment_due:
+                    if environment_clock.scope != scope:
+                        self.local_timing.pop((subject,source), None)
+                        self.last_online.pop((subject,source), None)
+                    environment_clock.accept(scope, captured)
+                if self.brief_worker and (not self.config.face_enabled or independent):
+                    self.brief_worker.submit(subject,frame,captured,evidence=() if independent else None)
                 semantic = bool(self.modules.modules or self.config.detector == 'yolo'
                                 or hasattr(self.detector, 'raw_classes'))
-                witness, local_change, pixel_change = self._submitted_view_change(subject, source, capture_id,
-                                                                                  view, semantic)
+                witness, local_change, pixel_change = (self._submitted_view_change(subject, source, capture_id, view, semantic)
+                                                       if environment_due else (False, False, None))
                 item = _Sample(subject, normalized, captured, source, clock, witness, pixel_change, frame)
-                if not self.config.face_enabled:
+                if person_due and (self.people or not self.config.face_enabled):
                     group = (subject, source, frame if source == 'photo' else capture_id)
-                    retain = witness or (local_change and semantic)
+                    retain = not independent and (witness or (local_change and semantic))
                     superseded = self.pending.pop(group, None) if retain else self.pending.get(group)
                     if superseded and pixel_change is False and superseded.pixel_change:
                         # The new sample inherits an ordinary refresh already
@@ -206,13 +282,31 @@ class VisionService:
                     self.pending[(*group, frame) if retain else group] = item
                     if self.future is None or self.future.done():
                         self.future = self.executor.submit(self._drain)
-            if self.config.face_enabled:
+            if independent and environment_due and self.config.cloud_enabled:
+                key = (subject, source)
+                if (witness or pixel_change) and time() - self.last_archive.get(key, 0) >= self.config.archive_seconds:
+                    self.store.archive(frame)
+                    self.last_archive[key] = time()
+                if self.local_model and self.config.refresh_strategy == 'auto':
+                    reason = self._local_reason(key, witness or pixel_change, capture_id)
+                else:
+                    elapsed = time() - self.last_online.get(key, 0)
+                    reason = 'change_or_refresh' if elapsed >= self.config.refresh_seconds or (
+                        (witness or pixel_change or local_change) and elapsed >= self.config.cooldown_seconds) else None
+                if reason:
+                    self.last_online[key] = time()
+                    self._schedule_online(subject, frame, [], key, reason, capture_id=capture_id)
+            if independent and not person_due:
+                self.store.protect(frame, False)
+            if self.config.face_enabled and not self.people:
                 # Every accepted image gets its own local face attempt before
                 # it becomes visible to JEV. Only semantic inference coalesces.
                 # Reserve the shared endpoint until the ready frame is handed
                 # to the brief worker, bounded by the original capture deadline.
-                priority = self.brief_worker.preparing_sample(captured) if self.brief_worker else nullcontext()
-                with priority:
+                if self.brief_worker:
+                    with self.brief_worker.preparing_sample(captured):
+                        self._process_sample(item)
+                else:
                     self._process_sample(item)
             elif superseded:
                 self.store.protect(superseded.frame, False)
@@ -255,6 +349,7 @@ class VisionService:
         normalized = data if accepted_frame else self.store.prepare_image(data)
         # Detector state must not cross subjects or physical input sources.
         key = (subject, source)
+        independent = self.people is not None and accepted_frame is not None and source != 'photo'
         capture_id = (clock or {}).get('capture_id', '')
         local = self.local_model
         adaptive = local and self.config.cloud_enabled and self.config.refresh_strategy == 'auto'
@@ -267,11 +362,14 @@ class VisionService:
         comparable = bool(capture_id and source != 'photo' and same_capture and last_sample[1] == source
                           and last_sample[0] < captured and self.previous.get('_detector_key') == detector_key)
         if self.detector is None or self.previous.get('_detector_key') != detector_key:
+            if self.people:
+                self.people.reset()
             if self.previous.get(('capture', key)) != capture_id:
-                with self.lock:
-                    self.local_timing.pop(key, None)
-                self.last_online.pop(key, None)
-                self.last_archive.pop(key, None)
+                if not independent:
+                    with self.lock:
+                        self.local_timing.pop(key, None)
+                    self.last_online.pop(key, None)
+                    self.last_archive.pop(key, None)
                 self.previous.pop(('image', key), None)
                 self.previous.pop(('modules', key), None)
                 self.previous[('capture', key)] = capture_id
@@ -287,7 +385,7 @@ class VisionService:
                            and prior_classes != self.detector.raw_classes)
         raw_person_count = getattr(self.detector, 'raw_person_count', None)
         field_witness = view_witness or classes_changed
-        if (accepted_frame and source != 'photo' and not self.config.face_enabled
+        if (accepted_frame and source != 'photo' and (independent or not self.config.face_enabled)
                 and not self.store.frame_is_live(subject, accepted_frame, capture_id)):
             return None
         from dataclasses import asdict
@@ -305,12 +403,21 @@ class VisionService:
             if not self.config.face_enabled:
                 rows.append(asdict(VisualEvidence('face',frame,captured,'not_run',{'reason':'disabled','faces':[]},time())))
             return rows
-        recorded = bool(accepted_frame and not self.config.face_enabled)
+        recorded = bool(accepted_frame and (independent or not self.config.face_enabled))
         if recorded:
             # Stable samples can bypass semantic refresh and still have useful
             # local measurements for a text-only JEV request.
             if self.store.add_evidence(subject,accepted_frame,local_evidence(accepted_frame)) and raw_person_count is not None:
                 self._presence_update(subject, accepted_frame)
+            if independent:
+                self.people.tracked(_Sample(subject, normalized, captured, source, clock, view_witness,
+                                            pixel_change, accepted_frame), detections, raw_person_count)
+                # The environment sample has already been admitted on its own clock.
+                extra = self.tracking_modules.analyze(normalized, accepted_frame, captured, subject=subject,
+                        detections=detections, track_view=(source, capture_id), raw_person_count=raw_person_count)
+                if extra:
+                    self.store.add_evidence(subject, accepted_frame, extra)
+                return None
         current = self.store.latest(subject)
         source_changed = current and current.get('envelope', {}).get('source') != source
         if adaptive and last_sample:
@@ -348,14 +455,15 @@ class VisionService:
         self.previous[('image',key)] = image_signature
         track_view = (source, capture_id) if capture_id and source != 'photo' else None
         try:
-            evidence = self.modules.analyze(normalized, frame, captured, subject=subject,
+            modules = self.tracking_modules if independent else self.modules
+            evidence = modules.analyze(normalized, frame, captured, subject=subject,
                                             detections=detections, track_view=track_view,
                                             raw_person_count=raw_person_count, view_changed=view_witness)
             if not recorded:
                 evidence = [*local_evidence(frame), *evidence]
             if evidence and not self.store.add_evidence(subject, frame, evidence, publish_sample=self.config.face_enabled):
                 return None
-            if accepted_frame and self.config.face_enabled and self.brief_worker:
+            if accepted_frame and self.config.face_enabled and not independent and self.brief_worker:
                 if self.config.five_frame and source != 'photo':
                     self.brief_worker.submit(subject,frame,captured,evidence=evidence)
                 else:
@@ -505,6 +613,8 @@ class VisionService:
                         field_views.sort(key=lambda r:r['captured'])
             observe = self.model.observe_segmented if segmented else self.model.observe
             current_view = recent['anchor_context']
+            if self.field_organizer:
+                current_view = {**current_view,'field_summary':self.field_organizer.summary(subject,captured,view['capture_id'],recent.get('place_start',0))}
             options = {}
             if segmented:
                 current_view = {**current_view, 'frame': frame}
@@ -553,6 +663,8 @@ class VisionService:
             if not compared or place_relation not in ('same', 'changed') or (
                     place_relation == 'changed' and relation != observed['scene_relation']):
                 place_relation = 'unknown'
+            if self.room_review and place_relation == 'changed' and observed.get('arrival_kind') != '穿过空间边界':
+                place_relation = 'unknown'
             field['place_relation'] = place_relation
             if place_relation == 'changed':
                 field.update(arrival_kind=observed.get('arrival_kind',''), arrival_detail=observed.get('arrival_detail',''))
@@ -596,6 +708,10 @@ class VisionService:
         else:
             description, degree, change_reason = self._observe(subject, frame, None)
         model = getattr(getattr(self.model, 'response', None), 'model', self.model_name)
+        if self.people and not detections:
+            measured = next((row for row in self.store.evidence(frame, subject)
+                             if row['module'] == 'local_detection' and row['status'] == 'completed'), {})
+            detections = (measured.get('result') or {}).get('detections', [])
         result = self.store.publish(subject, frame, description, detections, reason, model,
                                     change_degree=degree, change_reason=change_reason, field=field, reviewed_views=reviewed_views)
         if result is None and key[1] == 'photo':
@@ -609,6 +725,19 @@ class VisionService:
                 material = {PLACE:field.get('spatial_observation'), PEOPLE:field.get('people_observation') or field.get('contact'),
                             EVENTS:field.get('scene_account'), QUESTIONS:field.get('next_check')}
                 from .scene import current_place_id
+                if self.room_review:
+                    self.room_review.submit(subject, result)
+                    material.pop(QUESTIONS)
+                    material['capture_id'] = view['capture_id']
+                    from .look_result import look_decision
+                    material.update(look_decision(observed,current_view.get('field_summary')))
+                    material.setdefault('suggestion',observed.get('field_suggestion','无'))
+                    if look := material.get('look'):
+                        if field.get('place_relation')=='changed':
+                            look.update(place_start=recent['anchor_seq'],target=None)
+                            material['suggestion'] = '新增' if look['delta'] else '无'
+                        material[look['section']] = material.get(look['section']) or observed['description']
+                    material['evidence'] = [frame, *(r['frame'] for r in field.get('scene_account_sources', ()))]
                 self._field_material(subject,frame,captured,'慢看',material,place=current_place_id(result))
             if self.faces.references is not None:
                 self.faces.references.note_frame(subject, frame, description)
@@ -784,11 +913,11 @@ class VisionService:
                                    frame=question.frame, reason=reason)
 
     def associate_face(self, subject, frame, face, object_id, *, basis='main_visual_association', reason=''):
+        from .labels import associable_faces
         evidence = self.store.evidence(frame, subject)
         measured = [f for r in evidence if r['module'] == 'face' and r['status'] == 'completed'
                     for f in (r.get('result') or {}).get('faces', ())]
-        matches = [f for f in measured if f.get('face') == face]
-        if not face or len(matches) != 1 or matches[0].get('ambiguous') or matches[0].get('basis') == '人体轨迹延续':
+        if face not in associable_faces(measured):
             raise ValueError('face is missing or ambiguous in the referenced observation')
         if basis != 'manual' and any(f.get('face') != face and f.get('object_id') == object_id
                                      and not f.get('ambiguous') for f in measured):
@@ -1019,4 +1148,10 @@ class VisionService:
         self.archive_experience.close()
         self.face_review.close()
         self.executor.shutdown(wait=True, cancel_futures=True)
+        if self.people:
+            self.people.close()
         self.model_executor.shutdown(wait=True, cancel_futures=False)
+        if self.room_review:
+            self.room_review.close()
+        if self.field_organizer:
+            self.field_organizer.close()

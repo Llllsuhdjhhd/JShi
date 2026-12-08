@@ -8,6 +8,7 @@ import logging
 from threading import Lock
 from time import monotonic, time
 
+from jshi.recognition.face_register import profile_statuses
 from .evidence import VisualEvidence
 
 
@@ -57,12 +58,14 @@ class FaceReview:
                 return
             expected = {face:oid for face, oid, _ in candidates}
             with references.lock:
-                if references.bound_objects(subject, expected) != expected:
+                statuses = profile_statuses(references.path.parent, set(expected.values()))
+                if (references.bound_objects(subject, expected) != expected or
+                        any(statuses.get(owner) != 'confirmed' for owner in expected.values())):
                     return
                 if supported:
                     face, object_id, _ = candidates[verdicts.index('支持')]
                     item = {'face':face, 'object_id':object_id, 'certainty':'tentative',
-                            'basis':'本机双图复核', 'box':box}
+                            'basis':'本机双图复核', 'box':box, 'match_pool':'confirmed'}
                     if track is not None:
                         item['track'] = track
                     result['faces'].append(item)

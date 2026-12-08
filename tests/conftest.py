@@ -32,3 +32,16 @@ def _pin_memory_control_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     fixed = lambda: datetime(2026, 8, 1, 12, 0, tzinfo=timezone.utc)
     monkeypatch.setattr("jshi.memorycontrol.inprocess.local_now", fixed)
+
+
+@pytest.fixture
+def confirm_people():
+    """Give face matching tests the same confirmed profiles as the camera service."""
+    from jshi.recognition.profile import ObjectProfile, ObjectProfileRepository
+
+    def create(root, *owners):
+        profiles = ObjectProfileRepository(root / 'subject.sqlite3')
+        for owner in owners:
+            profiles.create(ObjectProfile(owner, owner, status='confirmed'))
+        return profiles
+    return create

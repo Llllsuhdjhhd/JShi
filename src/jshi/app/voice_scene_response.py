@@ -30,9 +30,7 @@ class VoiceSceneResponseMixin:
 
     async def _prepare_spoken_face_question(self, spoken, turn, epoch, snapshot, anchor):
         vision = getattr(self.process, 'vision', None)
-        reminder = self.last_face_name_question and self.last_face_name_question.renewed_by(spoken)
-        if (not snapshot or not (reminder or any(mark in spoken for mark in ('？','?')))
-                or not getattr(getattr(vision, 'config', None), 'portrait_enabled', False)):
+        if not snapshot or not spoken.strip() or not getattr(getattr(vision, 'config', None), 'portrait_enabled', False):
             return
         try:
             if not await asyncio.to_thread(vision.store.contact_is_live, self.subject_id, snapshot,
@@ -47,11 +45,11 @@ class VoiceSceneResponseMixin:
         except (KeyError, ValueError, OSError, sqlite3.Error):
             logging.getLogger(__name__).exception('Could not verify the visible face for this spoken turn')
 
-    async def _ground_face_utterance(self, vision, original_frame, anchor, spoken, turn, owner='', name=''):
+    async def _ground_face_utterance(self, vision, original_frame, anchor, spoken, turn, *, voice_names=()):
         from jshi.vision.identity_question import FaceQuestion, single_face
         prior = self.last_face_name_question
         renewal = prior and prior.renewed_by(spoken)
-        if not renewal and not any(mark in spoken for mark in ('？', '?')):
+        if not spoken.strip():
             return
         sample = await asyncio.to_thread(single_face, vision.store, self.subject_id, anchor)
         original = (sample if anchor == original_frame else
@@ -59,8 +57,22 @@ class VoiceSceneResponseMixin:
         if sample and original and sample[:2] == original[:2]:
             if renewal and (prior is not self.last_face_name_question or sample[:2] != (prior.scene, prior.face)):
                 return
+            owner = name = ''
+            if len(voice_names) == 1:
+                target, = voice_names
+                matches = await asyncio.to_thread(self.process.profiles.find_by_names, target)
+                eligible = [p for p in matches if p.status != 'rejected' and p.source != 'voice_scene']
+                if len(eligible) == 1:
+                    owner, name = eligible[0].object_id, target
+            prior_check = ''
+            pending = self.face_question
+            if (pending and pending.clarification_pending and pending.played and time() <= pending.created + 120
+                    and sample[:2] == (pending.scene, pending.face) and not (owner and pending.owner and owner != pending.owner)):
+                prior_check = pending.prior_check or pending.spoken
+                if not owner:
+                    owner, name = pending.owner, pending.name
             return FaceQuestion(anchor, sample[1], sample[0], owner, name, turn, time(), spoken=spoken,
-                                earlier_spoken=prior.name_request() if renewal else '')
+                                earlier_spoken=prior.name_request() if renewal else '', prior_check=prior_check)
 
     async def _scene_material(self, envelope, vision, observation):
         from jshi.core.person_names import visual_labels
@@ -434,15 +446,9 @@ class VoiceSceneResponseMixin:
                         return True, ResponsePlan('wait'), envelope
                     speech = material.get('同场邻近发言') or {}
                     if item.channel == 'verbal' and not speech.get('重叠声音') and getattr(vision.config,'portrait_enabled',False):
-                        from jshi.vision.identity_question import asks_identity
-                        from jshi.core.person_names import visual_labels
                         names = {c['人物'] for c in speech.get('声音候选', ())}
-                        owners = [(oid,name) for oid,name in visual_labels(self.process.profiles, {}).items()
-                                  if name in names and asks_identity(item.text,name)]
-                        if len(owners) <= 1:
-                            owner, name = owners[0] if owners else ('', '')
-                            self._stage_face_question(await self._ground_face_utterance(vision, observation['frame'],
-                                sample['frame'], item.text, 'jev-'+envelope.input_id, owner, name))
+                        self._stage_face_question(await self._ground_face_utterance(vision, observation['frame'],
+                            sample['frame'], item.text, 'jev-'+envelope.input_id, voice_names=names))
                     call = {'route': 'self_reply', 'source': 'visual_environment', 'basis': cue,
                             'prompt_activity_id':'jev-' + envelope.input_id, 'expression_claim': claim}
                     if cards and item.channel == 'verbal':

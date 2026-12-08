@@ -1,5 +1,6 @@
 """Several independently observed viewpoints can support one explicitly named place."""
 import json
+from io import BytesIO
 
 from .scene import _layout_matches, _same_detail, feature_key, layout_signature, same_view_pattern, view_pattern, visual_details
 
@@ -42,7 +43,8 @@ def _continuous(c, stream, start, end, max_gap):
     return end-previous<=max_gap
 
 
-def _remember(c, fact, row, limit):
+def _remember(c, subject, fact, row, config):
+    limit = config.field_capacity
     features = visual_details(row['description'])
     if not features:
         return
@@ -68,8 +70,51 @@ def _remember(c, fact, row, limit):
         return
     c.execute('insert or ignore into place_view_features values(?,?,?,?,?,?,?)',
               (fact,row['id'],feature,key,json.dumps(layout),pattern,row['captured']))
+    _retain_original(c, subject, fact, row, config)
     if len(saved)>=limit:
         c.execute('delete from place_view_features where fact=? and snapshot=?',(fact,saved[0]['snapshot']))
+
+
+def clear_reference(data):
+    from PIL import Image, ImageFilter, ImageStat
+
+    with Image.open(BytesIO(data)) as image:
+        gray = image.convert('L')
+    gray.thumbnail((256,256))
+    w, h = gray.size
+    if min(w,h) < 16:
+        return False
+    # Clear fixed boundaries have a measurable second derivative even when
+    # most of the room is a plain wall. Exclude the convolution border.
+    edges = gray.filter(ImageFilter.Kernel((3,3),(0,-1,0,-1,4,-1,0,-1,0),scale=1,offset=128))
+    return ImageStat.Stat(edges.crop((1,1,w-1,h-1))).stddev[0] >= 2
+
+
+def _retain_original(c, subject, fact, row, config):
+    place = c.execute('select place_id,place from active_place_facts where fact_order=? and subject=?',
+                      (fact, subject)).fetchone()
+    asset = c.execute('select a.size,a.data from frames f join assets a on a.id=f.source_asset '
+                      'where f.id=? and f.asset=f.source_asset', (row['frame'],)).fetchone()
+    if not place or not asset or not clear_reference(asset['data']):
+        return
+    prefix = '@room:' + place['place_id'] + ':'
+    saved = c.execute("""select v.signature, f.source_asset from place_views v join frames f on f.id=v.frame
+        where v.subject=? and substr(v.signature,1,?)=? order by f.captured""", (subject,len(prefix),prefix)).fetchall()
+    pattern = view_pattern(c, row['asset'])
+    if any(old['source_asset'] == row['asset'] or same_view_pattern(pattern, view_pattern(c, old['source_asset']))
+           for old in saved):
+        return
+    used = c.execute('select coalesce(sum(size),0) from assets where id in (select asset from visual_views)').fetchone()[0]
+    if used + asset[0] > config.memory_bytes:
+        return
+    if len(saved) >= min(4, config.field_capacity):
+        oldest = saved[0]
+        c.execute("""delete from visual_views where subject=? and target=? and frame in
+            (select frame from place_views where subject=? and signature=?)""",
+            (subject, prefix, subject, oldest['signature']))
+        c.execute('delete from place_views where subject=? and signature=?', (subject, oldest['signature']))
+    c.execute('insert or ignore into visual_views values(?,?,?,?,?)', (subject,row['frame'],prefix,'null',row['asset']))
+    c.execute('insert or ignore into place_views values(?,?,?,?)', (subject,place['place'],prefix+row['asset'],row['frame']))
 
 
 def learn_current_view(c, subject, snapshot, config):
@@ -83,7 +128,7 @@ def learn_current_view(c, subject, snapshot, config):
                      (name['fact_order'],row['captured'])).fetchone()[0]
     since = max(name['captured'],last or name['captured'])
     if _continuous(c,row['field_stream'],since,row['captured'],config.recent_scene_seconds):
-        _remember(c,name['fact_order'],row,config.field_capacity)
+        _remember(c,subject,name['fact_order'],row,config)
 
 
 def learn_preceding_views(c, subject, frame, config):
@@ -109,4 +154,4 @@ def learn_preceding_views(c, subject, frame, config):
         if _continuous(c,anchor['field_stream'],row['captured'],anchor['captured'],config.recent_scene_seconds):
             earlier_name = _last_name(c,subject,row)
             if not earlier_name or earlier_name['place_id']==name['place_id']:
-                _remember(c,name['fact_order'],row,config.field_capacity)
+                _remember(c,subject,name['fact_order'],row,config)

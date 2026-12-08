@@ -72,7 +72,8 @@ class VisionConfig:
         if self.processing_mode not in {'standard', 'five_frame'}:
             raise ValueError('vision processing mode must be standard or five_frame')
         if self.five_frame:
-            object.__setattr__(self, 'sample_seconds', .5)
+            from .sampling import CAMERA_INTERVAL
+            object.__setattr__(self, 'sample_seconds', CAMERA_INTERVAL)
             object.__setattr__(self, 'detector', 'yolo')
             object.__setattr__(self, 'face_enabled', True)
             object.__setattr__(self, 'brief_enabled', True)

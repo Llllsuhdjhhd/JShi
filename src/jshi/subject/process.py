@@ -317,9 +317,21 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         if vision is not None and hasattr(vision,'on_field_material'):
             from jshi.situation.field import record_observation
             self.visual_field_session = lambda at: self._media_context
+            if getattr(vision, 'room_review', None):
+                from jshi.situation.organizer import FieldOrganizer
+                vision.field_organizer = FieldOrganizer(self.situation, self.situation_questions,
+                                                         vision.model.background_json, on_error=vision.store.error,
+                                                         session_for_time=lambda at:self.visual_field_session(at))
+                if vision.brief_worker:
+                    vision.brief_worker.field_summary = vision.field_organizer.summary
             def record_field(subject, frame, at, source, material, *, place=''):
-                record_observation(self.situation,self.situation_questions,subject,self.visual_field_session(at),
-                                   source,frame,at,material,place=place)
+                if getattr(vision, 'field_organizer', None):
+                    if source in ('慢看','固定场景'):
+                        material = {**material,'room_anchor':bool(place)}
+                    vision.field_organizer.submit(subject,self.visual_field_session(at),source,frame,at,material)
+                else:
+                    record_observation(self.situation,self.situation_questions,subject,self.visual_field_session(at),
+                                       source,frame,at,material,place=place)
             vision.on_field_material = record_field
         self.identities = identities
         self.cognition = cognition
@@ -1268,8 +1280,11 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             if (current.visual_snapshot or {}).get('id'):
                 evidence.append('V1')
             from jshi.situation.field import open_refs
+            field_version = current.situation_snapshot.get('field_feedback_version')
             request = replace(request, situation_refs={'four_sections':open_refs(current.question_snapshot['context']), 'scopes':tuple(current.situation_snapshot.get('scope_refs',())),
                 'reviews':tuple(current.situation_snapshot.get('review_refs',())),
+                **({'field_version':field_version, 'feedback_evidence':tuple(dict.fromkeys(evidence)),
+                    'field_facts':current.situation_snapshot.get('environment_fact_refs',())} if field_version is not None else {}),
                 'evidence':tuple(dict.fromkeys((*evidence,*reference_map)))})
         if current.recall_batch is not None:
             visible_ids = set(reference_map.values())

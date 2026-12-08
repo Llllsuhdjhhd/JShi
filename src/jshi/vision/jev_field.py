@@ -101,6 +101,27 @@ def jev_field(vision, subject, anchor, *, label=None, include_familiarity=True):
             return {}, []
         if rows:
             material['最新本地检测'] = sample_material(Sample(anchor, cutoff, rows), store.known_visual_names())
+        if worker := getattr(vision,'people',None):
+            info = store.frame(anchor, subject)
+            if people := worker.snapshot(subject, info['source'], info['capture_id'], cutoff, read_frame=anchor):
+                names = store.known_visual_names()
+                values = []
+                for person in people['result'][:8]:
+                    label = {'confirmed':'已确认','candidate':'候选','familiar':'熟悉但未认准',
+                             'unknown':'未知','conflict':'冲突'}[person['identity_status']]
+                    item = {'轨迹':f"T{person['track']}", '人体框':[round(v*100) for v in person['box']],
+                            '在场':'现在在场' if person['presence']=='present' else '暂未看见',
+                            '距末帧最后所见秒数':round(cutoff-person['last_seen'], 1), '身份状态':label}
+                    if name := names.get(person['object_id']):
+                        item['称呼' if label == '已确认' else '人物候选'] = name
+                    if len(person['identity_evidence']) > 1:
+                        item['独立直接比对次数'] = len(person['identity_evidence'])
+                    values.append(item)
+                material['最新人物轨迹'] = values
+                if '最新本地检测' in material:
+                    material['最新本地检测'].pop('人脸', None)
+                    material['最新本地检测'].pop('人脸状态', None)
+                    material['最新本地检测'].pop('YOLO人体', None)
     brief = store.jev_background(subject, anchor)
     if brief:
         current = brief['frame'] == anchor

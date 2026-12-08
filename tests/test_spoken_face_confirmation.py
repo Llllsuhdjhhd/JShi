@@ -10,7 +10,7 @@ from jshi.models import ModelResponse
 from jshi.recognition.photos import PersonPhotos
 from jshi.vision import VisionConfig, VisionService, VisionStore
 from jshi.vision.faces import LocalFaces
-from jshi.voice.jev import BatchDecision, BatchItem, VoiceJEV
+from jshi.voice.jev import VoiceJEV
 from tests.test_vision import image
 from tests.test_voice import FakeCloud, process
 
@@ -61,7 +61,8 @@ def test_microphone_self_introduction_can_recognize_face_on_next_visit(process, 
     def reply(request):
         assert 'self_introduction' in request.input_text
         result = {'i':1, 'person':'P1', 'certainty':'confirmed', 'why':'同句已经匹配登记声纹',
-                  'face_name_answer': {'name':asr_name,'basis':1} if visible else 'unconfirmed'}
+                  'face_name_answer': {'decision':'bind','referent':'答话者本人','stance':'承认','quote':f'我是{asr_name}啊。',
+                                       'name':asr_name,'name_source':'answer','basis':1,'reason':'回答与独立视觉观察相符。'} if visible else {'decision':'defer'}}
         return entry(items=[result], front={'route':'main','level':2})
     model = Model([reply, main_preparation()])
     async def run():
@@ -116,7 +117,7 @@ def test_an_identity_reminder_addresses_the_listener_and_refers_to_an_outstandin
                                   'fast_reminder_unplayed',
                                   'overlap', 'two_faces', 'new_capture', 'not_played', 'missing_observation', 'before_answer',
                                   'invented_name', 'invented_observation', 'bracket', 'bracket_offscreen', 'statement',
-                                  'intro_known','intro_offscreen','intro_conflicting_name','intro_weak','intro_changed_face','intro_no_observation',
+                                  'intro_known','intro_paraphrase','intro_offscreen','intro_conflicting_name','intro_weak','intro_changed_face','intro_no_observation',
                                   'intro_overlap','intro_two_faces','intro_brief'])
 def test_open_spoken_name_is_bound_only_after_the_visible_person_answers(process, tmp_path, case, monkeypatch):
     from jshi.core.main_input import entry_assessments
@@ -147,7 +148,7 @@ def test_open_spoken_name_is_bound_only_after_the_visible_person_answers(process
     if case == 'statement':
         spoken = '你好，很高兴见到你。'
     reported_name = '陆广' if case == 'intro_conflicting_name' else 'Lux'
-    answer = f'我是 {reported_name}。'
+    answer = '熟人都管我叫 Lux，你也这么叫吧。' if case=='intro_paraphrase' else f'我是 {reported_name}。'
     visual_reply = spoken
     received = []
     gesture = '对方把胸牌举向镜头。'
@@ -176,14 +177,16 @@ def test_open_spoken_name_is_bound_only_after_the_visible_person_answers(process
             elif request.purpose == 'voice_jev_entry':
                 received.append(request)
                 item = {'i': 1, 'person': 'unknown', 'certainty': 'unknown', 'why': '本句没有独立的实名确认'}
-                if case == 'irrelevant' or '门开着' in request.input_text and '我是 Lux。' not in request.input_text:
+                if case in ('irrelevant','statement','fast_reminder_mentioned') or '门开着' in request.input_text and '我是 Lux。' not in request.input_text:
                     item['face_name_answer'] = None
                 elif case == 'fast_declined':
-                    item['face_name_answer'] = 'unconfirmed'
+                    item['face_name_answer'] = {'decision':'decline'}
                 elif case in ('offscreen', 'bracket_offscreen', 'intro_offscreen'):
-                    item['face_name_answer'] = 'unconfirmed'
+                    item['face_name_answer'] = {'decision':'defer'}
                 elif 'face_name_exchange' in request.input_text:
-                    item['face_name_answer'] = {'name': 'Lin' if case == 'invented_name' else reported_name,
+                    item['face_name_answer'] = {'decision':'bind','referent':'答话者本人','stance':'承认','quote':answer,
+                                                'name_source':'answer','reason':'本人回应所问称呼，与所见相符。',
+                                                'name': 'Lin' if case == 'invented_name' else reported_name,
                                                 'basis': [1, 2] if case == 'bracket' else 99 if case == 'invented_observation' else 1}
                 data = entry(control='keep', items=[item], front={'route': 'main', 'level': 2})
             elif request.purpose == 'voice_jev_handoff':
@@ -234,7 +237,7 @@ def test_open_spoken_name_is_bound_only_after_the_visible_person_answers(process
                         break
                     await asyncio.sleep(.01)
                 assert len(c.delivery.current.texts) == 2
-            if case == 'statement' or case.startswith('intro_'):
+            if case.startswith('intro_'):
                 assert c.face_question is None
             else:
                 assert c.face_question.spoken.endswith(spoken) and not c.face_question.owner
@@ -284,6 +287,8 @@ def test_open_spoken_name_is_bound_only_after_the_visible_person_answers(process
                     staged, = c.unplayed_face_questions.values()
                     assert staged.earlier_spoken == spoken and not staged.played
                     assert c.face_question.played and c.face_question.spoken == spoken
+                elif case == 'fast_reminder_mentioned':
+                    assert c.face_question.spoken == reminder and not c.face_question.earlier_spoken
                 else:
                     assert c.face_question is None
                 if case != 'fast_reminder_unplayed':
@@ -321,15 +326,15 @@ def test_open_spoken_name_is_bound_only_after_the_visible_person_answers(process
             await c._publish_attribution(updated, items, record)
             renewed = case in ('fast_reminder','fast_reminder_visual','fast_reminder_visual_new_gesture')
             expected = renewed or case in ('self_report', 'known', 'main_question', 'bracket','fast_question','fast_after_aside',
-                                           'intro_known','intro_brief')
+                                           'intro_known','intro_paraphrase','intro_brief')
             assert bool(received)
-            eligible = case not in ('new_capture','two_faces','overlap','not_played','missing_observation','before_answer','statement',
-                                    'fast_expired','fast_interrupted','fast_reminder_changed_face','fast_reminder_mentioned',
+            eligible = case not in ('new_capture','two_faces','overlap','not_played','missing_observation','before_answer',
+                                    'fast_expired','fast_interrupted','fast_reminder_changed_face',
                                     'fast_reminder_unplayed','intro_changed_face','intro_no_observation','intro_overlap','intro_two_faces')
             assert ('face_name_exchange' in received[0].input_text) == eligible
             assert ('face_name_answer' in received[0].system_extra) == eligible
             if case.startswith('intro_'):
-                assert ('kind=self_introduction' in received[0].system_extra) == eligible
+                assert ('本句没有前置身份问答' in received[0].system_extra) == eligible
             assert ('此前对同一面孔已播的称呼问题' in received[0].input_text) == renewed
             assert ('两张静态采样分别在录音前后' in received[0].input_text) == case.startswith('bracket')
             assert (record.get('spoken_face_check', {}).get('status') == 'confirmed') == expected
@@ -356,7 +361,12 @@ def test_open_spoken_name_is_bound_only_after_the_visible_person_answers(process
                 # A same-name voice profile is never selected by ordinary self-report.
                 assert process.profiles.get(owner).label.casefold() == 'lux'
                 again = LocalFaces(tmp_path, cfg, extractor=extract).analyze(picture, subject='stone')
-                assert again['faces'][0]['object_id'] == owner
+                face, = again['faces']
+                if owner=='OBJ-visitor':
+                    assert face['object_id']=='' and face['candidate_object_id']==owner
+                    assert face['match_pool']=='unconfirmed'
+                else:
+                    assert face['object_id']==owner and face['match_pool']=='confirmed'
                 assert PersonPhotos(tmp_path).get('stone', owner)
                 seen, _ = capture(time(), '来访者又出现在镜头前。')
                 evidence = store.evidence(seen, 'stone')
@@ -371,12 +381,21 @@ def test_open_spoken_name_is_bound_only_after_the_visible_person_answers(process
         vis.close()
 
 
-@pytest.mark.parametrize('case', ['confirmed','two_faces','other_voice','weak_voice','not_played','overlap','denial'])
+@pytest.mark.parametrize('case', ['confirmed','fast_confirmation','natural_confirmation','five_frame_confirmation','two_faces',
+                                  'other_voice','weak_voice','not_played','overlap','denial','unrelated_answer',
+                                  'ask','ask_then_bind','defer','no_model_decision','old_name_without_verdict','uncited_name','invalid_basis','wrong_referent','denied_stance','invented_quote'])
 def test_spoken_face_confirmation_and_next_encounter(process,tmp_path,case):
-    cfg = VisionConfig(face_enabled=True)
+    camera = case == 'five_frame_confirmation'
+    should_bind = case in ('confirmed','fast_confirmation','natural_confirmation','ask_then_bind') or camera
+    cfg = (VisionConfig(processing_mode='five_frame',cloud_enabled=False,face_detector_model='yunet',
+                        face_recognizer_model='sface') if camera else VisionConfig(face_enabled=True))
     store = VisionStore(tmp_path/'vision', cfg)
     store.set_capture('stone','visit')
-    vis = process.vision = VisionService(store,cfg)
+    class Tracker:
+        raw_person_count = 1
+        def detect(self, _):
+            return [{'class':'person','track':1,'box':[0,0,1,1]}], False
+    vis = process.vision = VisionService(store,cfg,detector=Tracker() if camera else None)
     picture = image('blue')
     count = 1
 
@@ -385,34 +404,83 @@ def test_spoken_face_confirmation_and_next_encounter(process,tmp_path,case):
                 for i in range(count)]
 
     vis.faces.extractor = extract
+    if camera:
+        # A prior visit supplied an anonymous reference, with no person attached.
+        assert vis.faces.analyze(picture,subject='stone')['faces'][0]['face'] == 'F1'
 
     def capture(at):
+        if camera:
+            assert vis.submit('stone',picture,at,'camera',clock={'capture_id':'visit'})
+            vis.executor.submit(lambda:None).result(timeout=2)
+            vis.people.executor.submit(lambda:None).result(timeout=2)
+            return store.latest_sample('stone',read_only=True)['frame']
         f = store.add_frame('stone',picture,at,'camera',capture_id='visit')
         result = vis.faces.analyze(picture, subject='stone', frame=f, observed_at=at)
         store.add_evidence('stone',f,[dict(module='face',status='completed',observed_at=at,frame=f,result=result)])
         return f
 
-    class Gate(VoiceJEV):
-        def decide_batch(self,*args,**kwargs):
-            return BatchDecision('ignore','记录确认',(BatchItem(1,'yes',speaker_pick='unknown'),),'',True)
-
+    answer = {'denial':'不是我', 'unrelated_answer':'对，是我朋友说的。',
+              'confirmed':'是我，Lux', 'natural_confirmation':'你上次见到的那个就是我呀。'}.get(case,'对，是我。')
+    followup = '刚才是你本人在回答吗？'
+    second_answer = '对，刚才回答的是我本人。'
+    requests = []
     class Model:
         def generate(self,request):
-            return ModelResponse(text='{"route":"speak","recipient":"核对","expression":"听声音很像你，是{称呼}吗？","pending":""}',model='test')
+            from tests.test_jev_split_modes import entry, main_preparation
+            if request.purpose == 'voice_jev_reply':
+                data = {'route':'speak','recipient':'核对','expression':'听声音很像你，是{称呼}吗？','pending':''}
+            elif request.purpose == 'voice_jev_entry':
+                requests.append(request)
+                item = {'i':1, 'person':'unknown', 'certainty':'unknown', 'why':'按本句独立声纹核对'}
+                if 'face_name_exchange' in request.input_text and case != 'no_model_decision':
+                    verdict = {'decision':'bind','referent':'答话者本人','stance':'承认','quote':answer,
+                               'name':'Lux','name_source':'question','basis':1,'reason':'本人面向镜头回应上一句身份核对。'}
+                    if case == 'wrong_referent':
+                        verdict['referent'] = '他人'
+                    if case == 'denied_stance':
+                        verdict['stance'] = '否认'
+                    if case == 'invented_quote':
+                        verdict['quote'] = '不是这句录音里的话'
+                    if case == 'invalid_basis':
+                        verdict['basis'] = 99
+                    if case == 'uncited_name':
+                        verdict['name'] = '另一个人'
+                    item['face_name_answer'] = {
+                        'ask':{'decision':'ask','question':followup},
+                        'defer':{'decision':'defer'}, 'denial':{'decision':'decline'},
+                        'unrelated_answer':None, 'old_name_without_verdict':{'name':'Lux','basis':1}}.get(case,verdict)
+                    if case == 'ask_then_bind':
+                        item['face_name_answer'] = ({'decision':'ask','question':followup} if len(requests)==1
+                                                    else dict(verdict,quote=second_answer))
+                data = entry(control='keep',items=[item], front={'route':'main','level':2})
+            elif request.purpose == 'voice_jev_handoff':
+                data = main_preparation()
+            else:
+                data = {'scene':'当前在交谈。'}
+            return ModelResponse(text=json.dumps(data,ensure_ascii=False),model='test')
 
     async def scenario():
         nonlocal count
         async def send(event): pass
-        c = VoiceConversation(process,'stone',FakeCloud(),send,jev=Gate(Model(),fallback_models=[]))
+        c = VoiceConversation(process,'stone',FakeCloud(),send,jev=VoiceJEV(Model(),mode='split',fallback_models=[]))
         try:
-            at = time()-.1
+            at = time()-(1 if camera else .1)
             original = capture(at)
             snap = store.publish('stone',original,'一个人面向镜头说话。',model='test')
             scope = store._brief_scope('stone',original)
             c.recent_scene_voice = ((scope['field_stream'],scope['start_seq']),at,
                 {'原话':'认得我吗？','声音候选':[{'人物':'lux','来源':'voiceprint'}],'重叠声音':False})
             env = InputEnvelope(c.session_id,'initiative',(),SpeakerEvidence('environment'),visual_snapshot_id=snap['id'])
-            await c._respond(env,c.epoch)
+            if case in ('fast_confirmation','ask_then_bind'):
+                from jshi.core.envelope_sources import speech_envelope
+                visitor = SpeakerEvidence('visitor','OBJ-visitor')
+                line = SceneUtterance('你认得我吗？',visitor,0,500,input_id='initial')
+                call = {'input_ids':[line.input_id], 'direct_reply':'我想和你核实一下，眼前这位就是 Lux。',
+                        'prompt_activity_id':'quick-name-check','visual_snapshot_id':snap['id'],'visual_field_anchor':original}
+                await c.turn_queue.put((speech_envelope(c.session_id,(line,),(line,),visitor,line.text,(call,)),c.epoch))
+                await asyncio.wait_for(c.turn_queue.join(),timeout=2)
+            else:
+                await c._respond(env,c.epoch)
             assert c.face_question.frame == original
             if case != 'not_played':
                 reply = c.delivery.current
@@ -421,9 +489,10 @@ def test_spoken_face_confirmation_and_next_encounter(process,tmp_path,case):
                 assert c.face_question.played
             count = 2 if case=='two_faces' else 1
             start = time()
-            capture(start)
+            seen = capture(start)
+            store.publish('stone',seen,'眼前人转向匠石并指着自己作答。',model='test')
             speaker = SpeakerEvidence('visitor')
-            utterance = SceneUtterance('不是我' if case=='denial' else '是我，Lux',speaker,0,500,input_id='answer',
+            utterance = SceneUtterance(answer,speaker,0,500,input_id='answer',
                 recorded_start_at_ms=start*1000, recorded_end_at_ms=time()*1000,received_at_ms=time()*1000,
                 overlap=case=='overlap')
             c.candidate_cache['answer']=[dict(object_id='other-id' if case=='other_voice' else 'lux-id',
@@ -432,12 +501,45 @@ def test_spoken_face_confirmation_and_next_encounter(process,tmp_path,case):
             _,record,items=await c._judge((utterance,),speaker,case=='overlap')
             updated=c._apply_attribution((utterance,),items)
             await c._publish_attribution(updated,items,record)
-            if case in ('confirmed','denial'):
+            if should_bind or case in {'ask','defer','denial','uncited_name','invalid_basis'}:
+                assert len(requests) == 1
+                assert '眼前人转向匠石' in requests[0].input_text and answer in requests[0].input_text
+                assert 'played' in requests[0].input_text and '面孔绑定由你判定' in requests[0].system_extra
+            expected_frame = original
+            if case in ('ask','ask_then_bind'):
+                from jshi.core.main_input import entry_assessments
+                assert record['spoken_face_check']['question'] == followup
+                assert followup in entry_assessments((record,),('answer',))
+            if case == 'ask_then_bind':
+                with vis.faces.references.lock, store.db() as db:
+                    db.execute('attach database ? as refs',(str(vis.faces.references.path),))
+                    assert not db.execute('select 1 from refs.face_labels').fetchone()
+                latest = store.prior_observation('stone',seen,independent=True)
+                prompt = dict(input_ids=['answer'],direct_reply=followup,prompt_activity_id='clarify',
+                              visual_snapshot_id=latest['id'],visual_field_anchor=seen)
+                await c.turn_queue.put((speech_envelope(c.session_id,updated,updated,updated[0].speaker,answer,(prompt,)),c.epoch))
+                await asyncio.wait_for(c.turn_queue.join(),timeout=2)
+                reply = c.delivery.current
+                for phase in ('started','completed'):
+                    await c.acknowledge(dict(reply_id=reply.reply_id,segment=0,phase=phase))
+                assert c.face_question.spoken == followup and c.face_question.prior_check == call['direct_reply']
+                later = time()
+                latest_frame = capture(later)
+                store.publish('stone',latest_frame,'面前这位点头回答。',model='test')
+                response = SceneUtterance(second_answer,speaker,0,500,input_id='answer2',
+                    recorded_start_at_ms=later*1000,recorded_end_at_ms=time()*1000,received_at_ms=time()*1000)
+                c.candidate_cache['answer2'] = list(c.candidate_cache['answer'])
+                _,next_record,next_items = await c._judge((response,),speaker,False)
+                assert len(requests)==2 and '上次待核对的已播原话' in requests[-1].input_text
+                await c._publish_attribution(c._apply_attribution((response,),next_items),next_items,next_record)
+                assert next_record['spoken_face_check']['status'] == 'confirmed'
+                expected_frame = seen
+            if should_bind or case=='denial':
                 assert c.face_question is None
             with vis.faces.references.lock, store.db() as db:
                 db.execute('attach database ? as refs',(str(vis.faces.references.path),))
                 rows = db.execute('select frame,basis from refs.face_labels').fetchall()
-                assert [tuple(r) for r in rows] == ([(original,'spoken_identity_confirmation')] if case=='confirmed' else [])
+                assert [tuple(r) for r in rows] == ([(expected_frame,'spoken_identity_confirmation')] if should_bind else [])
         finally:
             await c.close()
 
@@ -448,8 +550,8 @@ def test_spoken_face_confirmation_and_next_encounter(process,tmp_path,case):
     count=1
     next_visit=LocalFaces(tmp_path,cfg,extractor=extract)
     recognized=next_visit.analyze(picture,subject='stone')['faces'][0]
-    assert recognized['object_id']==('lux-id' if case=='confirmed' else '')
-    assert bool(PersonPhotos(tmp_path).get('stone','lux-id')) == (case=='confirmed')
+    assert recognized['object_id']==('lux-id' if should_bind else '')
+    assert bool(PersonPhotos(tmp_path).get('stone','lux-id')) == should_bind
 
 
 @pytest.mark.parametrize('new_person', ['luguang', 'unregistered', 'unavailable'])

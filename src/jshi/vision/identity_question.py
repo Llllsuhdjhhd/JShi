@@ -89,6 +89,14 @@ def name_exchange(store, subject, question, answer, samples):
     exchange = observed_name_exchange(store, subject, answer, samples, question.face)
     if exchange:
         exchange['played'] = question.spoken
+        if all(frame != question.frame for frame, _ in samples):
+            seen = store.prior_observation(subject, question.frame, independent=True)
+            if seen and seen.get('description'):
+                exchange['问话时所见'] = seen['description'][:240]
+        if question.name:
+            exchange['候选称呼'] = question.name
+        if question.prior_check:
+            exchange['上次待核对的已播原话'] = question.prior_check
         if question.earlier_spoken:
             exchange['此前对同一面孔已播的称呼问题'] = question.earlier_spoken
     return exchange
@@ -149,7 +157,7 @@ def visible_introduction(store, subject, anchor, utterance):
         reference = previous[0]
     exchange = observed_name_exchange(store, subject, utterance, samples, face)
     if exchange:
-        exchange['kind'] = 'self_introduction'
+        exchange['kind'] = 'possible_self_introduction'
         return VisibleIntroduction(reference, face, scene, tuple(f for f, _ in samples)), exchange
 
 
@@ -165,6 +173,8 @@ class FaceQuestion:
     played: float = 0
     spoken: str = ''
     earlier_spoken: str = ''
+    clarification_pending: bool = False
+    prior_check: str = ''
 
     def name_request(self):
         if self.earlier_spoken:
@@ -176,7 +186,7 @@ class FaceQuestion:
         return bool(self.played and _NAME_REMINDER.search(spoken))
 
     def acknowledge(self, turn, segment, *, finished=False):
-        if turn == self.turn and not self.played and (asks_identity(segment, self.name) if self.name else finished):
+        if turn == self.turn and not self.played and finished:
             self.played = time()
 
     def same_encounter(self, answer, sample):
@@ -184,10 +194,3 @@ class FaceQuestion:
         return bool(self.played and start and self.played <= start / 1000 <= time() <= self.created + 120
                     and not answer.overlap and sample and sample[:2] == (self.scene, self.face)
                     and sample[2] >= self.played and contemporaneous_faces({'captured':sample[2]}, answer))
-
-    def accepts(self, answer, owner, sample):
-        if owner != self.owner or not self.same_encounter(answer, sample):
-            return False
-        name = re.escape(self.name)
-        return bool(re.fullmatch(rf'(?:是我(?:本人)?[，,、\s]*(?:我是)?(?:{name})?|(?:对[，,、\s]*)?我是{name})[。！!.\s]*',
-                                 answer.text.strip(), re.I))

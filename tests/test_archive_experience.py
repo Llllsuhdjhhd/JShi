@@ -104,7 +104,8 @@ def test_ordinary_place_keeps_first_and_later_visit_with_same_layout(store):
     assert store.archive_frames('stone','place','书房')==[first,latest]
 
 
-def test_later_face_match_is_retained_after_enrollment_is_full(store):
+def test_later_face_match_is_retained_after_enrollment_is_full(store, confirm_people):
+    confirm_people(store.root.parent, 'lux')
     from dataclasses import replace
     from jshi.vision.faces import FaceReferences
     lib=FaceReferences(store.root.parent,replace(store.config,portrait_limit=1),important_person=lambda *_:False)

@@ -129,6 +129,15 @@ def has_visual_alternative(lines):
     return False
 
 
+FACE_BINDING_TASK = (
+    '这轮还有一项单独决定：是否把面孔长期绑定到人物档案。先通读本句 text，再看已播原话和同期观察。'
+    '辨清两个问题：称呼指谁？答话者对“这就是我”的态度是什么？'
+    '即使声纹吻合、眼前人看着镜头指向自己，也只能帮助确定谁在说话。'
+    '对方把名字归给他人、纠正猜测或拒绝承认时选 decline。原话含混可选 ask 或 defer。'
+    '只有名字指答话者本人且他承认这层身份时才选 bind；逐字引用本句表达这一含义的完整分句作为 quote，'
+    '保留否定、转折和归属对象。判断整句意思，允许自然的间接承认。')
+
+
 def entry_schema(lines, refs, *, why_limit=120):
     # Every code shown in the material is selectable; temporary voices are limited to tentative later.
     people = sorted({'unknown', *[r.get('p', 'unknown') for r in lines],
@@ -147,31 +156,31 @@ def entry_schema(lines, refs, *, why_limit=120):
             '在 why 写明谁在说话的依据。有本句独立反证时选 independent_basis，按实际证据给确定度。'
             '没有可核对的发言依据时最多暂定。仅仅入镜不能说明在说话。')
     if exchange := next((line['face_name_exchange'] for line in lines if line.get('face_name_exchange')), None):
-        introduction = exchange.get('kind') == 'self_introduction'
-        reminder = bool(exchange.get('此前对同一面孔已播的称呼问题'))
-        question = ('“此前对同一面孔已播的称呼问题”和本次已播的 played 共同表明匠石仍在等待眼前人回答称呼'
-                    if reminder else '已播的 played 确实询问眼前人的称呼')
+        played = bool(exchange.get('played'))
+        context = ('结合匠石实际播出的原话 played、可能的上文、当前答话及发言人依据，判断本人是否在确认身份或自报称呼。'
+                   if played else '本句没有前置身份问答。判断说话者是否在主动介绍自己，并核对声音和画面能否归给同一人。')
+        timing = bool(exchange.get('timing'))
+        basis_rule = ('录音前后各有一张静帧。只有两帧的具体变化能支持发言归属才可绑定，basis 填 [1,2]。'
+                      if timing else 'basis 选 observations 中支持这句原话归属的观察序号，从 1 数起。')
+        basis_schema = ({'type':'array', 'enum':[[1, 2]], 'items':{'type':'integer'}} if timing else
+                        {'type':'integer', 'enum':list(range(1,len(exchange['observations'])+1))})
+        source_rule = (' 若本人确认的是已播问话中的身份，name_source 选 question，引用已问的名字或对应候选称呼。'
+                       if played else '')
         item['properties']['face_name_answer'] = {
-            'description': f'结合 face_name_exchange 判断这句能否给面孔登记称呼。{question}、且能把本句自报称呼归给同一面孔时，填对象：name 逐字摘本人原话中的称呼，basis 选同帧 observations 中最能区分画内回答与画外代答的一句，填从 1 数起的序号。确是称呼问答但归属或称呼未核实，填 unconfirmed；与询问称呼无关填 null。单人入镜、同代号、同名或声音分数都不能单独确认。',
-            'anyOf': [object_schema({'name': text_schema(32, minimum=1),
-                                     'basis': {'type': 'integer', 'enum': list(range(1, len(exchange['observations'])+1))}}),
-                      {'enum': ['unconfirmed', None]}]}
-        if exchange.get('timing'):
-            answer = item['properties']['face_name_answer']
-            spoken = ('结合此前已播的称呼问题、本次已播的续问 played 与录音前后两次 observations'
-                      if reminder else '结合已播问话 played 与录音前后两次 observations')
-            answer['description'] = (spoken + '，判断本句是否是眼前人的自报称呼。'
-                '只有两帧具体变化与交往能辨清由谁作答时，name 逐字摘原话的称呼，basis 填两帧序号 [1,2]。'
-                '这两帧不能证明口形与原话同步。称呼问答但归属或称呼未核实填 unconfirmed；与询问称呼无关填 null。')
-            answer['anyOf'][0]['properties']['basis'] = {'type': 'array', 'enum': [[1, 2]],
-                                                       'items': {'type': 'integer'}}
-        if introduction:
-            basis_rule = ('basis 选同帧 observations 中最能区分画内发言人与画外人的一句，填从 1 数起的序号。'
-                          if not exchange.get('timing') else 'basis 填 [1,2]，两帧交流变化须能说明是谁在自报，静帧不能证明口形同步。')
-            item['properties']['face_name_answer']['description'] = (
-                'kind=self_introduction 表示本句本人主动介绍，没有前置问话。结合当时的画面、声音与交往，'
-                '判断原话是否出自这张面孔。能关联时 name 逐字摘录原话中的称呼。' + basis_rule +
-                '仅一人入镜、同名或声音分数不能单独证明正在发声。画外音、归属不清填 unconfirmed，其他原话填 null。')
+            'description': ('面孔绑定由你判定。' + context + '区分本人回答、画外代答、转述和否定。'
+                '结合当时所见、对话对象及独立身份线索。仅一人入镜、面孔编号相同或声音得分均不足以认名。'
+                '证据明确选 bind 并说明 reason。本人自报时 name_source 选 answer，name 逐字引用原话中的称呼。'
+                + source_rule + basis_rule + '有具体缺口可向本人核实时选 ask 并给出问题，暂缺证据选 defer，'
+                '本人否认或拒绝选 decline，与身份核实无关填 null。'),
+            'anyOf': [
+                object_schema({'decision':{'enum':['defer','decline']}}),
+                object_schema({'decision':{'const':'ask'}, 'question':text_schema(100, minimum=1)}),
+                object_schema({'referent':{'enum':['他人','不明','答话者本人']},
+                               'stance':{'enum':['否认','未表态','承认']}, 'quote':text_schema(160, minimum=1),
+                               'decision':{'const':'bind'}, 'name':text_schema(32, minimum=1),
+                               'name_source':{'enum':['answer','question'] if played else ['answer']},
+                               'basis':basis_schema, 'reason':text_schema(160, minimum=1)}),
+                {'enum':['unconfirmed', None]}]}
         item['required'].append('face_name_answer')
     current = [r['evidence_ref'] for r in lines]
     def references(values, minimum=0, maximum=None):
@@ -737,6 +746,8 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             output['required'] = [*schema['required'], field]
         extension = delivery.get('_situation_material')
         def with_situation(stage, system, user):
+            if 'face_name_answer' in output['properties']['items']['items']['properties']:
+                system += '\n\n' + FACE_BINDING_TASK
             if extension:
                 from .situation import instructions, output_properties
                 output['properties'].update(output_properties(extension))

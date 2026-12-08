@@ -1,8 +1,20 @@
 """Read durable face ownership independently of names inferred in conversation."""
 from contextlib import closing
 from dataclasses import replace
+import json
 import re
 import sqlite3
+
+
+def profile_statuses(root, owners):
+    path = root / 'subject.sqlite3'
+    if not owners or not path.is_file():
+        return {}
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+        if not db.execute("select 1 from sqlite_master where type='table' and name='object_profiles'").fetchone():
+            return {}
+        return dict(db.execute('select object_id,status from object_profiles where object_id in '
+                               '(select value from json_each(?))', (json.dumps(sorted(owners)),)))
 
 
 def read_faces(process, subject, *, owner='', references=()):
@@ -18,9 +30,9 @@ def read_face_register(root, subject, *, owner='', references=()):
     with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=.2)) as db:
         if owner:
             return dict(db.execute('select face,object_id from faces where subject=? and object_id=?', (subject, owner)))
-        marks = ','.join('?' for _ in references)
-        return dict(db.execute(f'select face,object_id from faces where subject=? and face in ({marks})',
-                               (subject, *references)))
+        return dict(db.execute('select face,object_id from faces where subject=? '
+                               'and face in (select value from json_each(?))',
+                               (subject, json.dumps(list(references)))))
 
 
 def ground_face_names(process, subject, request):
@@ -40,7 +52,11 @@ def ground_face_names(process, subject, request):
             if ref not in records:
                 continue
             profile = process.profiles.get(records[ref]) if records[ref] else None
-            label = profile.label if profile and profile.status != 'rejected' else '姓名未关联'
+            label = '姓名未关联'
+            if profile and profile.status == 'confirmed':
+                label = profile.label
+            elif profile and profile.status == 'provisional':
+                label = '待确认档案（' + profile.label + '）'
             lines.append(ref + '：' + label)
         note = '；'.join(lines) + '。'
     note = ('【面孔登记核对】\n' + note + '登记描述面孔与人物档案的对应关系，本轮是否在场另看同期采样。'

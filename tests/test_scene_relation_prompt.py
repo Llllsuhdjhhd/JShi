@@ -79,7 +79,7 @@ def test_cloud_json_requests_receive_both_judgments_in_the_prompt(tmp_path, prot
     ('无','','转动','unknown'),
     ('穿过空间边界','玻璃门','转动','unknown'),
     ('读到新地点标识','南京路','无法判断','unknown'),
-    ('读到新地点标识','中山路','无法判断','changed'),
+    ('读到新地点标识','中山路','无法判断','unknown'),
     ('穿过空间边界','越过玻璃门来到街面','平移','changed'),
 ])
 def test_physical_arrival_requires_current_evidence(tmp_path,kind,detail,motion,expected):

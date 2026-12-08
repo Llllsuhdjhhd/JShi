@@ -54,6 +54,8 @@ def install_vision(app, process, subject_id, deliver, *, captures, record_presen
         errors = await asyncio.to_thread(vision.store.errors, subject_id)
         profiles = getattr(process, 'profiles', None)
         people = await asyncio.to_thread(profiles.list) if profiles else ()
+        people = sorted((p for p in people if getattr(p, 'status', '') != 'rejected'),
+                        key=lambda p: getattr(p, 'status', '') != 'confirmed')
         preference = await asyncio.to_thread(vision.store.field_preference, subject_id)
         field = None
         if include_field and owner and owner.accepting and environment:
@@ -218,6 +220,13 @@ def install_vision(app, process, subject_id, deliver, *, captures, record_presen
             raise web.HTTPBadRequest(text=str(exc))
         return web.json_response({'place': place})
 
+    async def association_frames(request):
+        if request.headers.get('Sec-Fetch-Site') == 'cross-site':
+            raise web.HTTPForbidden(text='人物关联需要同源请求')
+        rows = (await asyncio.to_thread(vision.store.association_frames, subject_id)
+                if vision.config.face_enabled and vision.config.portrait_enabled else [])
+        return web.json_response({'faces':rows}, headers={'Cache-Control':'no-store'})
+
     async def associate_face(request):
         same_origin(request)
         try:
@@ -374,5 +383,6 @@ def install_vision(app, process, subject_id, deliver, *, captures, record_presen
     app.router.add_post('/api/vision/interpret', interpret)
     app.router.add_post('/api/vision/label-place', label_place)
     app.router.add_post('/api/vision/associate-face', associate_face)
+    app.router.add_get('/api/vision/association-frames', association_frames)
     app.router.add_post('/api/vision/compare', compare)
     return accept_frame

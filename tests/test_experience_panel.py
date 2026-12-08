@@ -68,6 +68,8 @@ def test_anonymous_face_in_old_scene_is_checked_before_model_sees_it(process):
     assert 'F1：姓名未关联' in build_user(ground_face_names(process,'stone',base))
     refs.bind('stone','F1','lux-id',basis='manual')
     assert 'F1：lux' in build_user(ground_face_names(process,'stone',base))
+    process.profiles.update_status('lux-id','provisional')
+    assert 'F1：待确认档案（lux）' in build_user(ground_face_names(process,'stone',base))
 
 
 def test_scene_can_resolve_face_owners_before_and_after_the_first_detection(process):

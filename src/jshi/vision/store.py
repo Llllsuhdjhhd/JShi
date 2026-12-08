@@ -222,6 +222,10 @@ class VisionStore:
                 c.execute('alter table frames add column sample_ready integer not null default 1')
             if 'users' not in {r[1] for r in c.execute('pragma table_info(inflight)')}:
                 c.execute('alter table inflight add column users integer not null default 1')
+            if 'environment_sample' not in {r[1] for r in c.execute('pragma table_info(frames)')}:
+                c.execute('alter table frames add column environment_sample integer not null default 1')
+            if 'person_sample' not in {r[1] for r in c.execute('pragma table_info(frames)')}:
+                c.execute('alter table frames add column person_sample integer not null default 1')
 
     def set_capture(self, subject, capture_id):
         """Switch the live view atomically. Historical frames and bindings keep their IDs."""
@@ -508,7 +512,8 @@ class VisionStore:
                                        source_time=source_time, clock_offset=clock_offset, clock_uncertainty=clock_uncertainty)
 
     def add_prepared_frame(self, subject, encoded, captured, source, *, capture_id="", source_time=None,
-                           clock_offset=0, clock_uncertainty=0, live_sample=False, defer_current=False, video_run=''):
+                           clock_offset=0, clock_uncertainty=0, live_sample=False, defer_current=False, video_run='',
+                           environment_sample=True, person_sample=True):
         if not subject or not source or not isinstance(captured, (int, float)):
             raise ValueError("invalid visual envelope")
         import math
@@ -532,8 +537,10 @@ class VisionStore:
                          and previous['source']==source and previous['captured']<=captured)
             stream = previous['field_stream'] if same_view else frame
             c.execute("insert or ignore into assets values(?,?,?)", (asset, encoded, len(encoded)))
-            c.execute("""insert into frames(id,subject,source,captured,received,asset,capture_id,source_asset,field_stream,sample_ready)
-                      values(?,?,?,?,?,?,?,?,?,?)""", (frame,subject,source,captured,time(),asset,capture_id,asset,stream,int(not defer_current)))
+            c.execute("""insert into frames(id,subject,source,captured,received,asset,capture_id,source_asset,
+                      field_stream,sample_ready,environment_sample,person_sample) values(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                      (frame,subject,source,captured,time(),asset,capture_id,asset,stream,int(not defer_current),
+                       int(environment_sample),int(person_sample)))
             if live_sample or defer_current:
                 c.execute('insert into inflight(frame) values(?)', (frame,))
             metadata = asdict(envelope)
@@ -802,7 +809,14 @@ class VisionStore:
                 (place,feature,observation,basis,json.dumps(layout_signature(detections)),feature_snapshot,key,speaker_label,pattern,spoken_at,scope_id,subject,frame))
             layout = layout_signature(detections)
             self._retain_place(c, subject, place, frame, json.dumps(layout) if layout else feature)
-            from .place_views import learn_preceding_views
+            from .place_views import _retain_original, learn_preceding_views
+            if selected_place or feature_snapshot:
+                original = c.execute('select id as frame,asset from frames where id=? and subject=?',
+                                     (frame,subject)).fetchone()
+                fact = c.execute('select fact_order from active_place_facts where subject=? and frame=? and place_id=? '
+                                 'order by fact_order desc limit 1',(subject,frame,scope_id)).fetchone()
+                if original and fact:
+                    _retain_original(c,subject,fact[0],original,self.config)
             learn_preceding_views(c, subject, frame, self.config)
             observed_places.link_name(c, subject, frame, scope_id)
 
@@ -878,9 +892,29 @@ class VisionStore:
         with self.db() as c:
             return labels.frame_evidence(c, subject, frame)
 
+    def association_frames(self, subject):
+        """Latest retained, directly measured crop for each selectable face."""
+        from jshi.recognition.face_register import read_face_register
+        photos = {}
+        with self.db() as c:
+            rows = c.execute("""select f.id,f.captured,e.data from frames f
+                join evidence e on e.frame=f.id and e.module='face'
+                join assets a on a.id=f.asset where f.subject=? order by f.captured desc,f.rowid desc""", (subject,))
+            for frame, captured, data in rows:
+                evidence = json.loads(data)
+                if evidence.get('status') != 'completed':
+                    continue
+                measured = (evidence.get('result') or {}).get('faces', ())
+                for key, face in labels.associable_faces(measured).items():
+                    box = face.get('box') or ()
+                    if key not in photos and len(box) == 4 and 0 <= box[0] < box[2] <= 1 and 0 <= box[1] < box[3] <= 1:
+                        photos[key] = dict(face=key, frame=frame, captured=captured, box=box)
+        owners = read_face_register(self.root.parent, subject, references=list(photos))
+        return [dict(row, object_id=owners[key]) for key, row in photos.items() if key in owners]
+
     def frame(self, frame, subject):
         with self.db() as c:
-            row = c.execute("select id,source,captured,received,asset,capture_id from frames where id=? and subject=?", (frame, subject)).fetchone()
+            row = c.execute("select id,source,captured,received,asset,capture_id,field_stream from frames where id=? and subject=?", (frame, subject)).fetchone()
         if row is None:
             raise KeyError("photo unavailable")
         return dict(row)
@@ -1007,7 +1041,7 @@ class VisionStore:
             c.execute('pragma busy_timeout=25')
             c.execute('begin')
             try:
-                row = c.execute("""select f.rowid as seq,f.field_stream,f.captured,
+                row = c.execute("""select f.rowid as seq,f.field_stream,f.captured,f.capture_id,
                     coalesce(fs.start_seq,0) as start_seq, coalesce(fs.place_start,fs.start_seq,0) as place_start
                     from frames f left join field_selections fs on fs.frame=(select s.frame from field_selections s
                         where s.stream=f.field_stream and (s.captured,s.seq)<=(f.captured,f.rowid)

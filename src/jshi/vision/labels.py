@@ -1,13 +1,23 @@
 """Resolve scoped visual labels against the same object IDs used by speech."""
+from collections import Counter
 from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
 
+from jshi.recognition.face_register import profile_statuses
+
 
 def _reference_path(c):
     main = next(r[2] for r in c.execute('pragma database_list') if r[1] == 'main')
     return Path(main).parent.parent / 'face_references.sqlite3'
+
+
+def associable_faces(measured):
+    counts = Counter(face.get('face') for face in measured)
+    return {face['face']: face for face in measured
+            if face.get('face') and counts[face['face']] == 1 and not face.get('ambiguous')
+            and face.get('basis') != '人体轨迹延续'}
 
 
 def annotation_revision(c, subject, *, timeout=5):
@@ -49,6 +59,8 @@ def frame_evidence(c, subject, frame):
         bindings = {key: (owner, basis, at, why) for key, owner, basis, at, why in refs.execute(
             f"select f.face,f.object_id,f.basis,{recorded},{reason} from faces f {join} "
             f"where f.subject=? and f.face in ({placeholders})", (subject, *keys))}
+    measured_owners = {bindings[f['face']][0] for f in faces if f.get('match_pool') and f['face'] in bindings}
+    statuses = profile_statuses(path.parent, measured_owners - {''})
     for face in faces:
         binding = bindings.get(face['face'])
         if not binding:
@@ -56,6 +68,12 @@ def frame_evidence(c, subject, frame):
         owner, basis, at, why = binding
         if not (owner or at):
             continue
+        if face.get('match_pool'):
+            face.pop('candidate_object_id', None)
+            if statuses.get(owner)=='provisional':
+                face['candidate_object_id'] = owner
+            if statuses.get(owner)!='confirmed':
+                owner = ''
         if owner:
             face.pop('prior_face_observation', None)
         if owner != face.get('object_id'):

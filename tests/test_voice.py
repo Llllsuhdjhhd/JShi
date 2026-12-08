@@ -44,7 +44,7 @@ class Model:
 def process(tmp_path):
     identities = IdentityRepository(tmp_path / "identity.json")
     identities.create(IdentityProfile("stone", "匠石", "测试", "我是匠石"))
-    p = SubjectProcess(SubjectRepository(tmp_path / "subjects.db"), identities, Model())
+    p = SubjectProcess(SubjectRepository(tmp_path / "subject.sqlite3"), identities, Model())
     p.profiles.create(ObjectProfile("lux-id", "lux", status="confirmed", channel="family-mic"))
     return p
 

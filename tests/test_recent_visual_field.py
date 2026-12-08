@@ -341,13 +341,20 @@ def test_uncertain_scene_rechecks_established_field_across_cleanup(tmp_path, loc
     requests = []
     relation = 'uncertain'
     def transport(payload):
-        requests.append(payload['messages'][0]['content'])
+        parts = payload['messages'][0]['content']
+        from jshi.vision.fixed_room import ROOM_REVIEW_TASK
+        if parts[0]['text'].startswith(ROOM_REVIEW_TASK):
+            count = sum(part.get('text','').startswith('当前图') for part in parts[1:])
+            row = {'所在':'未知','看到':'街景','关系':'待确认','依据':['没有已登记房间可供对照']}
+            return {'choices':[{'message':{'content':json.dumps({'逐图':[row]*count}, ensure_ascii=False)}}]}
+        requests.append(parts)
         response = {'description':'雾中只看得到一条线。', 'scene_relation':relation,
                     'change_degree':'unknown', 'change_reason':'前后环境暂时无法辨清。',
                     'scene_account':'未经证实的连续经过。'}
         if relation == 'new':
-            response.update(description='公交车停在街边，路牌上写着和宁街。', change_reason='旧场是看台，当前到达有路牌的街道。',
-                            place_relation='changed', arrival_kind='读到新地点标识', arrival_detail='和宁街')
+            response.update(description='镜头穿过出口门槛来到街上，公交车停在街边。', change_reason='镜头越过看台出口到达街道。',
+                            place_relation='changed', arrival_kind='穿过空间边界', arrival_detail='穿过出口门槛',
+                            observer_motion='平移', observer_basis='原在前方的门槛已经位于镜头后方。')
         return {'choices':[{'message':{'content':json.dumps(response, ensure_ascii=False)}}]}
 
     service = VisionService(store, config, VisionModel(config, transport))

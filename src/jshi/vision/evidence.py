@@ -21,7 +21,8 @@ class EvidenceModules:
     def __init__(self, modules=()):
         self.modules = dict(modules)
 
-    def analyze(self, image, frame, captured, *, subject, detections=(), track_view=None, raw_person_count=None, view_changed=False):
+    def analyze(self, image, frame, captured, *, subject, detections=(), track_view=None, raw_person_count=None,
+                view_changed=False, compare_only=False):
         def run(name, module):
             try:
                 import inspect
@@ -33,6 +34,7 @@ class EvidenceModules:
                 if 'track_view' in parameters: kwargs['track_view'] = track_view
                 if 'raw_person_count' in parameters: kwargs['raw_person_count'] = raw_person_count
                 if 'view_changed' in parameters: kwargs['view_changed'] = view_changed
+                if 'compare_only' in parameters: kwargs['compare_only'] = compare_only
                 value = module.analyze(image, **kwargs)
                 status = value.pop('_status', 'completed') if isinstance(value, dict) else 'completed'
                 return asdict(VisualEvidence(name, frame, captured, status, value, time()))
@@ -81,6 +83,8 @@ def frame_faces(analysis, frame, captured):
 
 def face_basis(face):
     if face.get('track_disagreement'):
+        if not face.get('face'):
+            return '当前轨迹的身份有冲突，暂停称名，等待争议时点之后的清晰人脸复核'
         return '同一人仍在原轨迹上。本帧比对有分歧，沿用先前面孔作现场判断，等待清晰画面复核'
     if face.get('ambiguous'):
         return '本帧面孔候选有歧义，身份待核对'

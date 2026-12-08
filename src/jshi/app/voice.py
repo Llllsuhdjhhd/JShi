@@ -2620,31 +2620,45 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         owner = (comparison.get('confirmation') or {}).get('object_id')
         if comparison.get('confirmation_conflict') or comparison.get('state') == 'conflict':
             return
+        if (not owner and item.evidence_relation == 'scene_attribution' and item.speaker_level == '确定'
+                and item.attribution_basis and utterance.speaker.status == 'recognized'
+                and self.code_owner.get(item.speaker_pick) == utterance.speaker.object_id):
+            owner = utterance.speaker.object_id
         addressed = item.to_jiangshi == 'yes' or (record.get('interaction') == 'direct'
                     and f'I{item.n}' in record.get('process_refs', ()))
         if not addressed or not all(question.same_encounter(utterance, sample) for _, sample in samples):
             return
-        # A side conversation does not use up a played question. A refusal
-        # belongs to this exchange only when the speaker and timing also fit it.
-        refusal = re.fullmatch(r'(?:我?不(?:想|方便)(?:说|透露|告诉你)(?:名字|姓名|称呼)?|'
-                               r'别问(?:我)?(?:名字|姓名|称呼)了)[。！!.\s]*', utterance.text.strip())
-        named_denial = question.name and re.fullmatch(
-            r'(?:不是我|我不是\s*' + re.escape(question.name) + r')[。！!.\s]*', utterance.text.strip(), re.I)
-        if (question.owner and owner == question.owner and (named_denial or refusal)
-                or not question.owner and item.face_name_answer == 'unconfirmed' and refusal):
+        answer = item.face_name_answer
+        if not isinstance(answer, dict):
+            return
+        decision = answer.get('decision')
+        if decision:
+            check['binding_decision'] = decision
+        if decision == 'ask':
+            check['question'] = answer['question']
+            question.clarification_pending = True
+            return
+        if decision == 'decline':
             self.face_question = None
             self.last_face_name_question = None
             return
-        options = {}
-        if question.owner:
-            if utterance.speaker.object_id != question.owner or not question.accepts(utterance, owner, samples[0][1]):
+        if decision != 'bind' or not answer.get('name') or not answer.get('basis'):
+            return
+        if question.owner and owner != question.owner:
+            return
+        if answer.get('name_source') == 'question':
+            # The model interpreted the exchange. Resolve only the person independently
+            # attributed to this utterance, and retain the model's cited observation.
+            if not owner or utterance.speaker.object_id != owner:
                 return
+            profile = self.process.profiles.get(owner)
+            if not profile or profile.status == 'rejected' or answer['name'].casefold() not in {
+                    n.casefold() for n in (profile.label, *profile.aliases)}:
+                return
+            options = {'resolve_owner': lambda: owner, 'reason': f"{answer['reason']}。{answer['basis']}"}
         else:
-            answer = item.face_name_answer
-            if not isinstance(answer, dict):
-                return
             options = {'resolve_owner': lambda: self._owner_of_spoken_name(utterance, answer['name'], owner),
-                       'reason': f'当场自报称呼“{answer["name"]}”。{answer["basis"]}'}
+                       'reason': f'当场自报称呼“{answer["name"]}”。{answer["basis"]}。{answer["reason"]}'}
         # Claim the answer before the asynchronous face verification so a retry
         # or another audio item cannot commit the same question twice.
         self.face_question = None
@@ -2653,21 +2667,25 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             revision = await asyncio.to_thread(self.process.vision.confirm_spoken_face, self.subject_id, question,
                                                *(frame for frame, _ in samples), **options)
             if revision is not None:
-                check.update(status='confirmed', name=question.name or item.face_name_answer['name'])
+                check.update(status='confirmed', name=answer['name'])
                 self.record('spoken_face_confirmed', {**check, 'revision': revision, 'frame': question.frame})
         except (ValueError, KeyError) as exc:
             self.process.vision.store.error(self.subject_id, str(exc))
 
     async def _finish_visible_introduction(self, capture, utterance, item, record):
         """Only the self-reporter's independently attributed utterance may name this face."""
-        from jshi.recognition.name_sound import spoken_letters
-        from jshi.voice.jev import explicit_name
         check = {'face_ref': capture.face, 'input_id': utterance.input_id, 'status': 'unconfirmed'}
         record['spoken_face_check'] = check
         if not item or not isinstance(item.face_name_answer, dict) or utterance.overlap:
             return
         answer = item.face_name_answer
-        if spoken_letters(answer['name']).casefold() != explicit_name(utterance.text).casefold():
+        decision = answer.get('decision')
+        if not decision:
+            return
+        check['binding_decision'] = decision
+        if decision == 'ask':
+            check['question'] = answer['question']
+        if decision != 'bind' or answer.get('name_source') != 'answer':
             return
         if not (item.to_jiangshi == 'yes' or record.get('interaction') == 'direct'
                 and f'I{item.n}' in record.get('process_refs', ())):
@@ -2691,7 +2709,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         try:
             revision = await asyncio.to_thread(self.process.vision.confirm_spoken_face, self.subject_id, capture,
                 *capture.frames, resolve_owner=lambda: self._owner_of_spoken_name(utterance, answer['name'], speaker.object_id),
-                reason=f'本句主动自报“{answer["name"]}”，同句发言人已归属{profile.label}。{answer["basis"]}')
+                reason=f'本句主动自报“{answer["name"]}”，同句发言人已归属{profile.label}。{answer["basis"]}。{answer["reason"]}')
         except (ValueError, KeyError) as exc:
             self.process.vision.store.error(self.subject_id, str(exc))
             return
@@ -4471,8 +4489,9 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
     async def current_situation(request):
         session_id = active_conversation.session_id if active_conversation else 'web-text'
         conversation = active_conversation
+        organizer = getattr(getattr(process,'vision',None),'field_organizer',None)
         snapshot = await asyncio.to_thread(process.situation.display, subject_id, session_id,
-                                           questions=process.situation_questions)
+                                           questions=process.situation_questions, organizer=organizer)
         if conversation is not None and conversation is active_conversation:
             snapshot['handoff'] = conversation.field_handoff()
             snapshot['slow_work'] = {work.ref: work.card() for work in conversation.slow_work.current.values()

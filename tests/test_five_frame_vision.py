@@ -25,7 +25,7 @@ def sample(index, boxes=(LEFT, RIGHT), faces=('F1','F2'), *, captured=None):
         {'module':'face','status':'completed','result':{'faces':matches}}))
 
 
-def test_crossing_recheck_moves_the_next_regular_window_and_preserves_overlap():
+def test_five_frame_cadence_does_not_change_at_a_person_crossing():
     schedule = FiveFrameSchedule()
     for i in range(4):
         assert not schedule.add('camera', sample(i))
@@ -33,15 +33,54 @@ def test_crossing_recheck_moves_the_next_regular_window_and_preserves_overlap():
     assert [s.frame for s in first] == ['0','1','2','3','4']
     assert not schedule.add('camera', sample(5, (LEFT, OVERLAP), ('F1','')))
     assert not schedule.add('camera', sample(6, (LEFT, RIGHT), ('F2','')))
-    early = schedule.add('camera', sample(7, faces=('F2','F1')))
-    assert [s.frame for s in early] == ['3','4','5','6','7']
-    for i in range(8,11):
-        assert not schedule.add('camera', sample(i, faces=('F2','F1')))
-    regular = schedule.add('camera', sample(11, faces=('F2','F1')))
-    assert regular[0].frame == early[-1].frame
-    assert not schedule.add('camera', sample(12, captured=7))
-    assert not schedule.add('different-camera', sample(13, captured=7.5))
+    assert not schedule.add('camera', sample(7, faces=('F2','F1')))
+    regular = schedule.add('camera', sample(8, faces=('F2','F1')))
+    assert [s.frame for s in regular] == ['4','5','6','7','8']
+    assert not schedule.add('camera', sample(9, captured=7))
+    assert not schedule.add('different-camera', sample(10, captured=7.5))
     assert len(schedule.samples) == 1
+
+
+def test_three_camera_clocks_keep_their_own_cadence_under_load(tmp_path, monkeypatch):
+    config = VisionConfig(processing_mode='five_frame', face_detector_model='yunet', face_recognizer_model='sface')
+    store = VisionStore(tmp_path/'vision', config)
+    store.set_capture('stone', 'live')
+    started, release = Event(), Event()
+    class Detector:
+        raw_person_count = 0
+        def detect(self, data):
+            started.set()
+            assert release.wait(3)
+            return [], False
+
+    service = VisionService(store, config, detector=Detector(), brief_model=object())
+    frames, observations = [], []
+    at = time()-4
+    monkeypatch.setattr(service, '_schedule_online', lambda *args, **kwargs: observations.append(args[1]))
+    monkeypatch.setattr(service.brief_worker, '_deadline', lambda *args, **kwargs: None)
+    monkeypatch.setattr(service, '_local_reason', lambda *args: 'periodic_refresh')
+    raw = image()
+    try:
+        for i in range(31):
+            assert service.submit('stone', raw, at+i/10, 'browser', clock={'capture_id':'live'})
+            if i == 0:
+                assert started.wait(1)
+            window = service.brief_worker.five_frame_schedules['stone']
+            if window.steps == 0 and len(window.samples) == 5 and window.samples[-1].frame not in frames:
+                frames.append(window.samples[-1].frame)
+        def stamps(ids):
+            return [round(store.frame(frame,'stone')['captured']-at,2) for frame in ids]
+        assert stamps(observations) == [0,.6,1.2,1.8,2.4,3]
+        assert stamps(frames) == [2]
+        assert stamps([row.frame for row in window.samples]) == [1,1.5,2,2.5,3]
+        release.set()
+        service.executor.submit(lambda: None).result(timeout=2)
+        with store.db() as db:
+            tracks = [row[0] for row in db.execute("select frame from evidence where module='local_detection' order by rowid")]
+        assert stamps(tracks) == [0,3]  # The stalled tracker coalesces to the latest person frame.
+    finally:
+        release.set()
+        service.close()
 
 
 def test_every_stable_frame_remeasures_and_keeps_conflicting_face_evidence(tmp_path, monkeypatch):
@@ -63,29 +102,16 @@ def test_every_stable_frame_remeasures_and_keeps_conflicting_face_evidence(tmp_p
     assert disputed['direct_comparison']['face'] == 'F2'
 
 
-def test_post_occlusion_missing_track_triggers_early_on_first_raw_detection():
-    schedule = FiveFrameSchedule()
-    for i in range(4):
-        schedule.add('camera', sample(i))
-    schedule.add('camera', sample(4,(LEFT,OVERLAP)))
-    assert not schedule.add('camera', sample(5,(LEFT,OVERLAP)))
-    lost = sample(6,(LEFT,),('F1',))
-    assert not schedule.add('camera', lost)
-    visible_again = sample(7,(LEFT,),('F1',))
-    visible_again.rows[0]['result']['raw_person_count'] = 2
-    window = schedule.add('camera', visible_again)
-    assert window[-1].frame == '7'
-
-
 def test_five_frame_service_marks_latest_detection_and_older_summary(tmp_path, monkeypatch):
     import jshi.vision.service as service_module
 
     config = VisionConfig(processing_mode='five_frame', cloud_enabled=False,
                           face_detector_model='yunet', face_recognizer_model='sface')
-    assert config.sample_seconds == .5 and config.detector == 'yolo' and config.face_enabled
+    assert config.sample_seconds == .1 and config.detector == 'yolo' and config.face_enabled
     store = VisionStore(tmp_path/'vision', config)
     store.set_capture('stone','camera')
     started, release = Event(), Event()
+    face_started, face_release = Event(), Event()
 
     class Detector:
         def __init__(self, weights):
@@ -96,6 +122,8 @@ def test_five_frame_service_marks_latest_detection_and_older_summary(tmp_path, m
 
     class Faces:
         def analyze(self, raw, subject, *, detections):
+            face_started.set()
+            assert face_release.wait(2)
             return {'faces':[{'box':LEFT,'face':'F1','track':1,'score':.85}]}
 
     class Brief:
@@ -124,7 +152,8 @@ def test_five_frame_service_marks_latest_detection_and_older_summary(tmp_path, m
         pages = model.material['images']
         assert len(pages) == 5
         assert [p['facts']['距末帧秒数'] for p in pages] == [-2,-1.5,-1,-.5,0]
-        assert all(p['facts']['人脸'][0]['面孔'] == 'F1' for p in pages)
+        assert face_started.wait(1)
+        assert all(set(p['facts']) == {'距末帧秒数'} for p in pages)
         from jshi.vision.brief_model import BriefModel
         writer = BriefModel(config)
         emitted = []
@@ -147,8 +176,9 @@ def test_five_frame_service_marks_latest_detection_and_older_summary(tmp_path, m
         assert material['背景依据']['来源'] == '千问五帧综合'
         assert material['背景依据']['范围'] == '截至较早采样'
         assert material['背景依据']['距本次最新采样秒数'] == .5
-        assert material['最新本地检测']['YOLO人体'][0]['轨迹'] == 'T1'
+        assert store.input_observation('stone')[1] == newer
         assert store.jev_background('stone',newer)['frame'] == anchor
     finally:
         release.set()
+        face_release.set()
         service.close()

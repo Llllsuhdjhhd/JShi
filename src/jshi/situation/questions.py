@@ -123,6 +123,8 @@ class QuestionLedger:
                     primary key(subject,evidence));
                 create table if not exists situation_question_priority(
                     question_id text primary key, priority text not null);
+                create table if not exists environment_question_details(
+                    question_id text primary key, object text not null, gap text not null);
                 create table if not exists situation_question_sources(
                     subject text not null, event text not null, source text not null,
                     primary key(subject,event,source));
@@ -161,11 +163,12 @@ class QuestionLedger:
                 """, (subject_id,visual_session,process_id)):
                 current_ids.add(question)
                 current_evidence.add(evidence)
-        rows = db.execute("""select q.*,(select priority from situation_question_priority p where p.question_id=q.id) as priority,
+        rows = db.execute("""select q.*, d.object, d.gap,(select priority from situation_question_priority p where p.question_id=q.id) as priority,
                              exists(select 1 from situation_question_events e
                              where e.subject=q.subject and e.question_id=q.id and e.action='retain'
                              and e.evidence like 'name-conflict:%') as identity_conflict
-                             from situation_questions q where subject=? and process=?
+                             from situation_questions q left join environment_question_details d on d.question_id=q.id
+                             where subject=? and process=?
                              order by at desc,id""", (subject_id, process_id))
         ranked = []
         for row in rows:
@@ -191,7 +194,9 @@ class QuestionLedger:
                 score += 2 + (row['state'] == 'asked')
             if row['identity_conflict'] and pending and row['state'] != 'defer':
                 score += 6 * budget.recency(now, row['at'], 86400)
-            if score >= 0.25:
+            # An outstanding field check must remain addressable until the
+            # organizer resolves it, including after a quiet interval.
+            if score >= 0.25 or (pending and row['object'] in ('地点','交谈对象')):
                 ranked.append((score, row))
                 if ask_guard is not None and (not pending or row['state'] == 'asked'):
                     ask_guard.append(_ask_key(owners, row['norm']))
@@ -218,6 +223,12 @@ class QuestionLedger:
                     basis_event = last[0] if last else ''
                 if basis_event not in current_evidence:
                     continue
+            if row['object']:
+                details = {'对象':row['object'],'缺口':row['gap'], '优先级':row['priority'] or 'ordinary'}
+                size = budget.cost(details)
+                if size <= chars:
+                    item.update(details)
+                    chars -= size
             basis = row['basis']
             cost = budget.cost({'依据':basis}) - 1  # One extra member in the existing object.
             if _words(basis) not in included and cost <= chars:
@@ -239,7 +250,9 @@ class QuestionLedger:
     def open_items(cls, db, subject_id, process_id):
         """Read pending questions in the same snapshot as the field displayed beside them."""
         rows = cls._selected(db,subject_id,process_id,None,chars=budget.QUESTION_CHARS,now=time(),open_only=True)
-        return [{'text':row['original'],'state':item['状态']} for row,item in rows]
+        return [{'text':row['original'],'state':item['状态'],
+                 **({'id':row['id'],'对象':row['object'],'缺口':row['gap'],'已有依据':row['basis'],
+                     '优先级':row['priority'] or 'ordinary'} if row['object'] else {})} for row,item in rows]
 
     def read(self, subject_id, process_id, target_ids=(), *, chars=budget.QUESTION_CHARS, visual_session=None):
         targets = set(_targets(target_ids))
@@ -254,7 +267,8 @@ class QuestionLedger:
                 'context':{f'Q{i}':item for i,(_,item) in enumerate(chosen,1)}}
 
     def accept(self, subject_id, process_id, frozen, update, *, evidence_id, occurred_at,
-               target_ids=(), session_id='', spoken='', evidence_refs=(), field_material=None, material_source='', reported_conflict=False):
+               target_ids=(), session_id='', spoken='', evidence_refs=(), field_material=None, material_source='',
+               reported_conflict=False, field_question=None):
         from jshi.voice.jev_serial import validate
         if not process_id or not evidence_id or not isinstance(update,dict) or not isfinite(occurred_at) or occurred_at <= 0:
             return ''
@@ -308,6 +322,8 @@ class QuestionLedger:
                         or row['at'] > occurred_at or row['state'] in CLOSED or row['state']=='asked' and action=='ask'):
                     return ''
                 state = row['state'] if action in {'ask','retain'} else action
+                if action=='retain' and field_question and field_question.get('处理')=='部分解答':
+                    state = 'partial'
                 if field_material:
                     state = 'partial' if action == 'retain' else 'resolved'
                 db.execute('update situation_questions set state=?,basis=?,at=?,version=version+1,last_evidence=? where id=?',
@@ -318,6 +334,9 @@ class QuestionLedger:
                 add_material(db,subject_id,process_id,session_id,material_source,evidence_id,occurred_at,section,text)
             if 'priority' in update:
                 db.execute('insert or replace into situation_question_priority values (?,?)', (key,update['priority']))
+            if field_question:
+                db.execute('insert or replace into environment_question_details values(?,?,?)',
+                           (key,field_question['对象'][:100],field_question['缺口'][:180]))
             db.execute('insert into situation_question_events values(?,?,?,?,?,?,?,?)',
                        (subject_id,evidence_id,key,action,occurred_at,basis,spoken.strip() if action=='ask' else '', ''))
             if session_id:

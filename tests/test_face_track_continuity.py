@@ -85,7 +85,8 @@ def test_uncertain_face_cannot_create_an_identity_association(face):
 
 @pytest.mark.parametrize('reverse', [False, True])
 @pytest.mark.parametrize('competing_score', [.87, .60])
-def test_two_faces_cannot_train_the_same_known_person(tmp_path, reverse, competing_score):
+def test_two_faces_cannot_train_the_same_known_person(tmp_path, reverse, competing_score, confirm_people):
+    confirm_people(tmp_path, 'lux')
     import math
     import sqlite3
 
@@ -145,7 +146,8 @@ def test_cognition_cannot_bind_second_face_to_first_person_in_same_frame():
     assert VisionService.associate_face(vision, 'stone','together','F2','lux',basis='manual') == 'lux'
 
 
-def test_faces_are_remeasured_when_someone_enters_leaves_or_the_camera_turns(tmp_path):
+def test_faces_are_remeasured_when_someone_enters_leaves_or_the_camera_turns(tmp_path, confirm_people):
+    confirm_people(tmp_path, 'lux','luguang')
     from jshi.vision.faces import FaceReferences
     from tests.test_visual_pipeline import picture
 
@@ -216,7 +218,8 @@ def test_simultaneous_binding_of_two_visible_faces_keeps_one_owner(tmp_path):
     assert sorted(refs.bound_objects('stone', ('F1','F2')).values()) == ['', 'lux']
 
 
-def test_continuous_person_checks_competing_crops_before_switching(tmp_path):
+def test_continuous_person_checks_competing_crops_before_switching(tmp_path, confirm_people):
+    confirm_people(tmp_path, 'one','two')
     from jshi.vision.faces import FaceReferences
     from jshi.vision.evidence import face_basis
     from tests.test_visual_pipeline import picture

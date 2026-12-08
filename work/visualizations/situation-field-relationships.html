@@ -37,7 +37,7 @@
       <div class="join"><h3>摄像头采样</h3><span>每帧保留采样时间和已有的检测依据</span></div>
       <div class="arrow">↓ 按各自条件看图</div>
       <div class="pair">
-        <div class="node"><details><summary class="cursor-interaction">快看 · 短时观察</summary><p>标准模式以当前帧为主。五帧模式每 0.5 秒采一帧，逐帧关联 YOLO、轨迹和人脸；常规每 2 秒综合五帧，相邻窗口共用边界帧。交叉后身份仍有疑问时可提前复核。</p></details></div>
+        <div class="node"><details><summary class="cursor-interaction">快看 · 短时观察</summary><p>标准模式以当前帧为主。五帧模式下，快看每 0.5 秒取一帧，五帧覆盖 2 秒。人体每 0.2 秒独立取帧，交叉后由人物模块复核身份。环境每 0.6 秒取帧。</p></details></div>
         <div class="node"><details><summary class="cursor-interaction">慢看 · 连续画面的经过</summary><p>本机自动刷新在首帧、检测到变化、稳定画面到期又收到新帧时安排。后台比较新旧观察，更新经过和代表帧；共用模型时快看优先。</p></details></div>
       </div>
       <div class="arrow">↓ 取已完成的结果，各带自己的截止时间</div>

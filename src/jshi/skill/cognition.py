@@ -604,7 +604,9 @@ class CognitionSkill(Skill[ModelResponse]):
         if 'four_sections' in request.situation_refs:
             from jshi.situation.field import feedback_schema
             props = {k:v for k,v in base['properties'].items() if k not in ('scene_updates','question_update')}
-            base = {**base,'properties':{**props,'反馈':feedback_schema(request.situation_refs['four_sections'])},
+            base = {**base,'properties':{**props,'反馈':feedback_schema(request.situation_refs['four_sections'],
+                    version=request.situation_refs.get('field_version'), evidence=request.situation_refs.get('feedback_evidence',()),
+                    facts=request.situation_refs.get('field_facts',()))},
                     'required':[k for k in base.get('required',()) if k in props]}
             return {**schema,'anyOf':[base,*schema['anyOf'][1:]]} if request.light_finalize else base
         base = {**base, 'properties': {**base['properties'], 'scene_updates':scoped_scene_schema(request.situation_refs),
@@ -621,12 +623,13 @@ class CognitionSkill(Skill[ModelResponse]):
                         '决定开口或询问时选respond，在response_plan.items写入channel为verbal、text为要说的原句；'
                         '只有实际动作意图就填embodied项。')
             if 'four_sections' in request.situation_refs:
-                from jshi.situation.field import FEEDBACK_NOTE
+                from jshi.situation.field import FEEDBACK_NOTE, VERSIONED_FEEDBACK_NOTE
                 from jshi.core.scene_updates import COMPACT_SCENE_UPDATE_NOTE
                 from jshi.core.scene_context import SCENE_GROUNDING_RULE
                 text = text.replace(SCENE_UPDATE_NOTE,SCENE_GROUNDING_RULE).replace(COMPACT_SCENE_UPDATE_NOTE,SCENE_GROUNDING_RULE)
                 text = text.replace('、scene_updates；无认识更新时scene_updates填[]。','。').replace(',"scene_updates":[]','')
-                return FEEDBACK_NOTE+'\n'+delivery+'\n'+text
+                note = VERSIONED_FEEDBACK_NOTE if 'field_version' in request.situation_refs else FEEDBACK_NOTE
+                return note+'\n'+delivery+'\n'+text
             text = (situation_instruction(request.situation_refs) + '\n' + delivery + '只更新认识时可安静；reason只说明缘由。'
                     + '\n\n' + QUESTION_INSTRUCTION + '\n\n' + text)
         return text

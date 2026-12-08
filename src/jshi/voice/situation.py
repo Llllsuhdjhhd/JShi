@@ -26,8 +26,11 @@ RECHECK_INSTRUCTION = ('只可复核本次“待重审”中实际给出的分�
 
 def instructions(material, *, boundary=False):
     if '环境场四部分' in material:
-        from jshi.situation.field import FEEDBACK_NOTE
-        return '本轮只整理交往片场。' if boundary else FEEDBACK_NOTE
+        from jshi.situation.field import FEEDBACK_NOTE, VERSIONED_FEEDBACK_NOTE
+        if boundary:
+            return '本轮只整理交往片场。'
+        version = material.get('环境场版本')
+        return VERSIONED_FEEDBACK_NOTE if version is not None else FEEDBACK_NOTE
     if '本轮可引用材料' in material and not material['本轮可引用材料']:
         return '结合当前认识和仍待弄清的问题理解眼前的事。留意已经问过的事及其答复。本次仅读取这些认识。'
     parts = [INSTRUCTION]
@@ -103,14 +106,18 @@ class Reading:
     place_inputs: tuple = ()
     person_experiences: tuple = ()
     place_experiences: tuple = ()
+    organizer: object = None
 
     def material(self, *, scene_text='', inputs=None, labels_by_id=None, four_sections=False):
         from jshi.situation import thinking_fields, question_context
         fields = thinking_fields(self.snap, scene_text=scene_text, inputs=inputs)
         if four_sections:
-            from jshi.situation.field import sections
+            from jshi.situation.field import sections, visible_facts
             view = sections({**self.snap,'context':fields},question_context(self.questions,labels_by_id or {}),limit=self.snap['view_limit'])
+            if self.organizer:
+                self.snap['environment_fact_refs'] = visible_facts(view)
             return {'环境场四部分':view,'本轮可引用材料':list(self.refs),
+                    **({'环境场版本':self.snap.get('environment_assessment',{}).get('version',0)} if self.organizer else {}),
                     **({'地点经验（历史参照）':list(self.place_experiences)} if self.place_experiences else {}),
                     **({'相关人物的以往经验':list(self.person_experiences)} if self.person_experiences else {})}
         return {'环境场可读预算':self.snap['view_limit'], '已有认识':fields, '相关疑问':question_context(self.questions, labels_by_id or {}),
@@ -122,6 +129,10 @@ class Reading:
         from jshi.situation.field import register
         if event:
             from time import time
+            if self.organizer:
+                self.organizer.feedback(self.subject_id, self.session_id, source, event, self.snap,
+                                        self.questions, self.refs, feedback)
+                return
             register(self.store,self.ledger,self.subject_id,self.snap,self.questions,feedback,source=source,event=event,
                      at=max((r.at for r in self.refs.values()), default=time()),evidence=[r.material_id for r in self.refs.values()])
 
@@ -276,6 +287,11 @@ def read(process, subject_id, session_id, refs, *, interaction_frame=None, visua
         profiles = getattr(process, 'profiles', None)
         labels = {p:profile.label for p in targets if profiles and (profile := profiles.get(p))}
         snap, questions = freeze_view(snap, questions, labels=labels)
+        organizer = getattr(getattr(process,'vision',None),'field_organizer',None)
+        if organizer:
+            represented = set(snap.get('environment_assessment',{}).get('evidence', ()))
+            represented.update(value for row in refs.values() for value in row.related)
+            snap['environment_live'] = organizer.live(subject_id, session=session_id, exclude=represented)
         notes = []
         memory = getattr(process,'reflection_memory',None)
         if memory:
@@ -297,7 +313,7 @@ def read(process, subject_id, session_id, refs, *, interaction_frame=None, visua
                 people_notes.append({'人物':profile.label,'相处经验':brief,**({'原话':words} if words else {}),
                                      **({'观察':pictures} if pictures else {})})
         return Reading(store,subject_id,session_id,snap,refs,ledger,questions,targets,
-                       place_experiences=tuple(notes[:2]),person_experiences=tuple(people_notes))
+                       place_experiences=tuple(notes[:2]),person_experiences=tuple(people_notes),organizer=organizer)
 
 
 def visual_ref(snapshot, process, *, direct_faces=False):
@@ -367,6 +383,19 @@ def read_entry(process, subject, envelope, utterances, environment, owners=None)
         if abs(at-observed['V1'].at)>interval:
             observed = {}
     reading = read(process, subject, envelope.session_id, {**refs, **observed})
+    if reading and reading.organizer and refs and envelope.source in ('microphone','web_text'):
+        at = max(ref.at for ref in refs.values())
+        people = {owner for ref in refs.values() for owner in ref.people}
+        heard = next(iter(people)) if len(people) == 1 else ''
+        if not heard and len(refs) == 1 and envelope.speaker.method == 'user_selected':
+            heard = envelope.speaker.object_id
+        profile = getattr(process, 'profiles', None)
+        speaker = profile.get(heard) if profile and heard else None
+        if not speaker or speaker.status == 'rejected':
+            speaker = None
+        text = '收到当轮交谈。交谈对象已确认：' + speaker.label if speaker else '收到当轮交谈，发言者身份待确认。'
+        reading.organizer.conversation(subject, envelope.session_id, envelope.input_id, at, text,
+                                       tuple(ref.material_id for ref in refs.values()))
     if reading and observed and (environment.get('environment_experience') or {}).get('status') == 'candidate':
         candidate = environment.get('previous_place_candidate') or environment.get('place_scope_id')
         memory = getattr(process,'reflection_memory',None)
@@ -431,8 +460,9 @@ def pending_question_material(material, update=None, *, guard=None):
 def output_properties(material, *, boundary=False):
     refs = material['本轮可引用材料']
     if '环境场四部分' in material:
-        from jshi.situation.field import feedback_schema, QUESTIONS
-        return {} if boundary else {'反馈':feedback_schema(material['环境场四部分'][QUESTIONS])}
+        from jshi.situation.field import feedback_schema, visible_facts, QUESTIONS
+        return {} if boundary else {'反馈':feedback_schema(material['环境场四部分'][QUESTIONS],
+                            version=material.get('环境场版本'), evidence=refs, facts=visible_facts(material['环境场四部分']))}
     if not refs:
         return {}
     return {'situation_update':schema(refs,boundary=boundary, scopes=material.get('已有认识范围',{}),

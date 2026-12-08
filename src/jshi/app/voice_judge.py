@@ -617,8 +617,6 @@ class VoiceJudgmentMixin:
             if scoped:
                 from jshi.vision.evidence import contemporaneous_faces
                 from jshi.vision.identity_question import VisibleIntroduction, visible_introduction
-                from jshi.voice.jev import explicit_name
-                introductions = [u.input_id for u in judgment.utterances if explicit_name(u.text)]
                 for row, u in zip(judgment.batch, judgment.utterances):
                     answers_known_face = False
                     prior = self.face_answer_samples.get(u.input_id)
@@ -631,14 +629,13 @@ class VoiceJudgmentMixin:
                         samples = await asyncio.to_thread(answer_samples, judgment.visual.store, self.subject_id,
                             judgment.envelope.visual_field_anchor, u, open_question=not question.owner)
                         self.face_answer_samples[u.input_id] = (question, samples)
-                        answers_known_face = bool(question.owner and samples
-                                                  and question.accepts(u, question.owner, samples[0][1]))
-                        if not question.owner and len(judgment.utterances) == 1:
+                        answers_known_face = bool(question.owner and samples)
+                        if len(judgment.utterances) == 1:
                             exchange = await asyncio.to_thread(name_exchange, judgment.visual.store, self.subject_id,
                                                                question, u, samples)
                             if exchange:
                                 row['face_name_exchange'] = exchange
-                    if (introductions == [u.input_id] and row.get('source') == 'voice'
+                    if (len(judgment.utterances) == 1 and row.get('source') == 'voice'
                             and judgment.visual.config.face_enabled and judgment.visual.config.portrait_enabled
                             and not (judgment.overlap or u.overlap or row.get('person_scope') or row.get('face_name_exchange'))
                             and not answers_known_face

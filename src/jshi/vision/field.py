@@ -167,14 +167,14 @@ def _frame_people(analysis, row, label, aliases):
             name = label(owner) if label else None
             if not name:
                 name = aliases.setdefault(owner, '关联人物' + str(len(aliases) + 1))
-            if face.get('association_basis'):
-                basis += '；' + face['association_basis']
-                if face.get('association_reason'):
-                    basis += '，依据：' + face['association_reason']
-                if face.get('association_at'):
-                    basis += '（关联于' + sample_time(face['association_at']) + '）'
         else:
             name = ref
+        if (owner or face.get('candidate_object_id')) and face.get('association_basis'):
+            basis += '；' + ('' if owner else '待确认档案的') + face['association_basis']
+            if face.get('association_reason'):
+                basis += '，依据：' + face['association_reason']
+            if face.get('association_at'):
+                basis += '（关联于' + sample_time(face['association_at']) + '）'
         box = face.get('box') or ()
         if (len(box) == 4 and all(type(v) in (float, int) and 0 <= v <= 1 for v in box)
                 and box[0] < box[2] and box[1] < box[3]):
@@ -229,7 +229,7 @@ def _pending_rows(c, store, subject, anchor, inclusive, cutoff):
     # full available suffix, but load labels and pixels only for the chosen rows.
     after = (cutoff['captured'], cutoff['seq']) if cutoff else (0, 0)
     through = (anchor['captured'], anchor['seq'] - int(not inclusive))
-    span = """from frames f where f.subject=? and f.field_stream=? and f.sample_ready=1
+    span = """from frames f where f.subject=? and f.field_stream=? and f.sample_ready=1 and f.environment_sample=1
         and (f.captured,f.rowid)>(?,?) and (f.captured,f.rowid)<=(?,?)"""
     bounds = (subject, anchor['field_stream'], *after, *through)
     total = c.execute('select count(*) ' + span, bounds).fetchone()[0]
@@ -266,6 +266,8 @@ def recent_field(store, subject, *, anchor_frame=None, label=None, include_ancho
         start = anchor['captured'] - config.recent_scene_seconds
         ranked, start_seq, cutoff = _selection(c, anchor, include_anchor)
         result['scene_start_seq'] = start_seq
+        result['place_start'] = (cutoff['place_start'] if cutoff is not None and cutoff['place_start'] is not None else start_seq)
+        result['anchor_seq'] = anchor['seq']
         if cutoff is None:
             cutoff = c.execute(_OBSERVATIONS + """where f.subject=? and f.field_stream=?
                 and (f.captured,f.rowid)<=(?,?) and s.description is not null

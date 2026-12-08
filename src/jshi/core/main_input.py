@@ -76,6 +76,8 @@ def entry_assessments(calls, input_ids):
         if check.get('input_id') in numbers and check.get('status') in {'confirmed', 'unconfirmed'}:
             result = (f'已将这张面孔与“{check["name"]}”关联' if check.get('status') == 'confirmed'
                       else '这次问答未确认面孔与姓名的关联')
+            if check.get('binding_decision') == 'ask' and check.get('question'):
+                result += '。入口建议向本人核对：' + check['question']
             evidence.append(f'第{numbers[check["input_id"]]}条现场登记结果：{result}。')
         for support in call.get('entry_support', ()):
             index = support.get('n', 0) - 1

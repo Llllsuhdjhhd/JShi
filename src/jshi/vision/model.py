@@ -6,12 +6,13 @@ from math import isfinite
 from threading import local
 from urllib.request import Request, urlopen
 from jshi.models.mlx_scheduler import background_slot
+from .look_result import IMAGE_LOOK_FIELDS, IMAGE_JUDGMENT
 
 
 OBSERVER_MOTIONS = ('基本稳定', '转动', '平移', '复合运动', '无法判断')
 SCENE_RELATIONS = ('same', 'new', 'uncertain')
 PLACE_RELATIONS = ('same', 'changed', 'unknown')
-ARRIVALS = ('无', '穿过空间边界', '读到新地点标识')
+ARRIVALS = ('无', '穿过空间边界')
 WITHIN_SCENE_CHANGES = ('none', 'low', 'medium', 'unknown')
 CURRENT_OBSERVATION = (
     '眼前：单独看当前图，用description写从这个视角能辨认的空间布局和固定参照，再写其中谁在哪里、在做什么。'
@@ -28,7 +29,8 @@ FIELD_INSTRUCTION = (
     '只有scene_relation为same且能连起经过时才写，否则留空。\n'
     '交往：contact写眼前人物与谁有什么互动，包含与匠石的关系。给出能看清的依据，对象不清就写可辨认的部分。没有依据就留空。\n'
     '人物：people_observation写谁在场、谁与匠石有关及位置、互动的变化。重要人物离开视野时分开写最后所见和有依据的去向推测。用本次可读的称呼或外观位置。'
-    '待核对：只有当前证据存在影响理解的疑点，且后续画面能核实，next_check才写一个具体问题，否则留空。'
+    '记录观察及证据缺口，不提出环境场疑问，next_check留空。'
+    + IMAGE_JUDGMENT
 )
 SCENE_COMPARISON = (
     '现场：先判断当前图能否接上先前的现场。以旧场的图或当时的描述为参照；只提供前后两张图时，就比较两图。'
@@ -36,8 +38,8 @@ SCENE_COMPARISON = (
     '能看出已换到另一现场，填new；缺少区分两者的依据，填uncertain。主体的位置或大小变了，仍要看周围环境是否延续。\n'
     '地点：判断镜头持有者身在何处。把一段连续取景当作察看同一地方的过程，随转身补上另一侧的布局。'
     'place_relation填same（仍在同地且取景可接续）、unknown（空间关系暂时接不上）或changed（确实抵达别处）。'
-    '另交代抵达的可见证据。arrival_kind填无、穿过空间边界或读到新地点标识。若能看出观察者实际通过边界，或能读出标明新地点的文字，'
-    '把当前图description中对应的原文摘入arrival_detail；其余填空串，地点关系只能填same或unknown。仅看到门、另一面墙、模糊或近景时没有抵达证据。\n'
+    '另交代抵达的可见证据。arrival_kind填无或穿过空间边界。若能看出观察者实际通过边界，'
+    '把当前图description中对应的原文摘入arrival_detail；其余填空串，地点关系只能填same或unknown。仅看到门、邻室或地点标识时没有抵达证据。\n'
     '变化：只在same时比较最近两次能够确认同场的所见。change_degree填none（未见变化）、low（细微）、medium（明显）或unknown（看不清）。'
     'new和uncertain一律填unknown。change_reason先写支持现场判断的前后参照或证据缺口，再写能确认的场内变化。'
     '区分镜头移动、取景和遮挡变化与现场状态变化；间隔久时只比较两端。'
@@ -66,10 +68,11 @@ def observation_format(view_count=0):
             'next_check': {'type':'string'},
             'scene_account': {'type':'string'},
             'people_observation': {'type':'string'},
+            **IMAGE_LOOK_FIELDS,
             'observer_motion': {'type':'string', 'enum':list(OBSERVER_MOTIONS)},
             'observer_basis': {'type':'string'},
         },
-        'required': ['description', 'spatial_observation', 'scene_relation', 'change_degree', 'change_reason', 'arrival_kind', 'arrival_detail', 'place_relation', 'contact', 'next_check', 'people_observation', 'scene_account', 'observer_motion', 'observer_basis'],
+        'required': ['description', 'spatial_observation', 'scene_relation', 'change_degree', 'change_reason', 'arrival_kind', 'arrival_detail', 'place_relation', 'contact', 'next_check', 'people_observation', 'scene_account', 'observer_motion', 'observer_basis', *IMAGE_LOOK_FIELDS],
     }}}
     if view_count:
         schema = response['json_schema']['schema']
@@ -222,6 +225,30 @@ class VisionModel:
             raise ValueError('视觉档案归纳不完整')
         return parse_json_object(choice['message']['content'])
 
+    def background_json(self, instruction, *, images=(), material=None, response_schema=None):
+        from jshi.simplified import LANGUAGE_RULE, simplify_data
+        from jshi.skill.base import parse_json_object
+        content = [{'type':'text', 'text':instruction + '\n' + LANGUAGE_RULE}]
+        if material is not None:
+            content.append({'type':'text','text':json.dumps(material, ensure_ascii=False, separators=(',', ':'))})
+        for label, image in images:
+            content.extend(({'type':'text', 'text':label},
+                            {'type':'image_url','image_url':{'url':'data:image/jpeg;base64,' +
+                                                           base64.b64encode(image).decode('ascii')}}))
+        # A field update can contain several full person records plus both
+        # mandatory checks. Room comparisons only describe the sampled views.
+        field_update = (response_schema or {}).get('name') == 'environment_field'
+        payload = {'model':self.config.model, 'messages':[{'role':'user','content':content}],
+                   'max_tokens':4096 if field_update else 1600, 'stream':False}
+        if response_schema:
+            payload['response_format'] = {'type':'json_schema','json_schema':response_schema}
+        if self.config.local_mlx:
+            payload['enable_thinking'] = False
+        choice = self.transport(payload)['choices'][0]
+        if choice.get('finish_reason') == 'length':
+            raise ValueError('环境场后台请求输出不完整')
+        return simplify_data(parse_json_object(choice['message']['content']))
+
     def observe_segmented(self, image, *, previous="", scene="", previous_image=None, comparison_time="", chronological=False,
                           field_views=(), as_of=None, current_view=None, previous_view=None, still_current=None):
         from .segmented import observe_segmented
@@ -304,6 +331,8 @@ class VisionModel:
         if structured and current_view:
             context = frame_context(current_view)
             context.pop('本帧背景')  # This is the image whose independent description we are requesting.
+            if current_view.get('field_summary'):
+                context['环境场检查摘要'] = current_view['field_summary']
             instruction += '\n当前图的采样与本帧线索：' + json.dumps(context, ensure_ascii=False)
         # Keep legacy arguments compatible, but never send scene to the image model.
         # Previous descriptions belong only to the separate change comparison.

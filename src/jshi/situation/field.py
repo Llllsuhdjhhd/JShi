@@ -8,6 +8,9 @@ PLACE, PEOPLE, EVENTS, QUESTIONS = SECTIONS = ('所处环境', '现场人物与�
 FEEDBACK_NOTE = ('读取当前环境场。仅在解答已有疑问或发现矛盾时，在本次 JSON 附「反馈」列表。'
                  '回答用本轮问题代号，写内容、记入栏目、进度；部分解决时写仍待解。'
                  '矛盾写对象、原说法和新线索，保留自述、候选和推测的区别。其余省略反馈。')
+VERSIONED_FEEDBACK_NOTE = ('读取当前环境场。有反馈时给出所读场版本。回答引用问题代号、本轮新证据，写结论、记入栏目和进度。'
+                           '部分解决时写仍待解。矛盾引用问题或事实代号及新证据，写对象、原说法和新线索。'
+                           '保留自述、候选和推测的区别。核对过问题但暂无线索时可引用问题并将新证据留空。其余省略反馈。')
 LOOK_NOTE = '用「环境：」「人物：」「经过：」或「疑问：」标明本条材料的栏目。人脸候选和推测保留原意。'
 PREFIXES = dict(zip(('环境：','人物：','经过：','疑问：'), SECTIONS))
 
@@ -23,22 +26,37 @@ def open_refs(context):
     return tuple(code for code, item in context.items() if item.get('状态') not in closed)
 
 
-def feedback_schema(refs):
+def feedback_schema(refs, *, version=None, evidence=(), facts=()):
     text = {'type':'string','minLength':1,'maxLength':84}
     def item(kind, fields, optional=()):
         properties = {'类型':{'type':'string','enum':[kind]}, **fields}
+        if version is not None:
+            properties['场版本'] = {'type':'integer','enum':[version]}
+            if kind == '暂无线索':
+                properties['新证据'] = {'type':'array','maxItems':0,'items':{'type':'string'}}
+            else:
+                properties['新证据'] = {'type':'array','items':{'type':'string','enum':list(evidence)},
+                                     'minItems':1,'maxItems':max(1,len(evidence)), 'uniqueItems':True}
         return {'type':'object','properties':properties,'required':[k for k in properties if k not in optional],
                 'additionalProperties':False}
-    variants = [item('矛盾', {'对象':text,'原说法':text,'新线索':text})]
+    conflict = {'对象':text,'原说法':text,'新线索':text}
+    variants = [item('矛盾', conflict)] if version is None else []
+    if version is not None and evidence:
+        for key, targets in (('事实',facts),('问题',refs)):
+            if targets:
+                variants.append(item('矛盾',{**conflict,key:{'type':'string','enum':list(targets)}}))
     if refs:
         answer = {'问题':{'type':'string','enum':list(refs)},'内容':text,
                   '记入':{'type':'string','enum':list(SECTIONS[:3])}}
-        for progress in ('部分解决','已解决'):
+        for progress in ('部分解决','已解决') if version is None or evidence else ():
             fields = {**answer,'进度':{'type':'string','enum':[progress]}}
             if progress == '部分解决':
                 fields['仍待解'] = text
             variants.append(item('回答',fields))
-    return {'type':'array','maxItems':4,'items':{'anyOf':variants}}
+        if version is not None:
+            variants.append(item('暂无线索', {'问题':{'type':'string','enum':list(refs)}}))
+    return {'type':'array','maxItems':4,'items':{'anyOf':variants}} if variants else {
+        'type':'array','maxItems':0,'items':{'type':'object'}}
 
 
 def add_material(db, subject, process, session, source, event, at, section, text):
@@ -52,18 +70,28 @@ def recent_material(db, subject, process):
         # Reserve slots for resolved answers even after many camera samples.
         for sources, count in ((('快思考','慢思考'), 12), (('快看','慢看'), 24)):
             rows.extend(dict(row) for row in db.execute(
-                'select session,source,at,section,text from environment_material where subject=? and process=? '
+                'select session,source,event,at,section,text from environment_material where subject=? and process=? '
                 'and section=? and source in (?,?) order by at desc,rowid desc limit ?',
                 (subject,process,section,*sources,count)))
+        rows.extend(dict(row) for row in db.execute(
+            "select session,source,event,at,section,text from environment_material where subject=? and process=? "
+            "and section=? and source='环境场' order by at desc,rowid desc limit 12", (subject,process,section)))
     return rows
 
 
-def sections(snap, questions, *, limit):
+def reading_facts(snap):
+    """Resolve the short fact references against the exact frozen reading."""
+    rows = snap.get('environment_material', ())
+    summaries = snap.get('environment_assessment', {}).get('概况', {})
+    return [*(summaries[s] for s in SECTIONS[:3] if s in summaries), *rows]
+
+
+def sections(snap, questions, *, limit, references=True):
     """Whole entries only. Preserve time and session when a previous observation is shown."""
     result = {section:{} for section in SECTIONS}
     def put(section, label, value):
         bucket = result[section]
-        if value in bucket.values() or label in bucket:
+        if label in bucket:
             return
         bucket[label] = value
         if cost(result) > limit:
@@ -74,20 +102,103 @@ def sections(snap, questions, *, limit):
             continue
         put(QUESTIONS, code, question)
     now = time()
-    rows = snap.get('environment_material', ())
     groups = {section:[] for section in SECTIONS[:3]}
-    for row in rows:
-        if row['section']==EVENTS and now-row['at']>1800 and row['source'] in ('快看','慢看'):
+    assessment = snap.get('environment_assessment', {})
+    live = snap.get('environment_live', ())
+    session = snap['session_id']
+    current_assessment = assessment.get('session', session) == session
+    summaries = assessment.get('概况', {})
+    conflicted = {}
+    for row in live:
+        for key in row.conflicts:
+            conflicted[key] = max(row.at, conflicted.get(key, 0))
+    for section, check in ((PLACE,'地点'), (PEOPLE,'交谈对象')):
+        if current_assessment and (row := assessment.get('检查', {}).get(check)):
+            reconnected = any(r.capture and row.get('capture') and r.capture!=row['capture']
+                              and r.at>=row.get('captured_at',assessment['timestamp']) for r in live)
+            put(section, check+'检查', '待确认' if reconnected else row['状态'])
+        elif assessment or snap.get('environment_material') or live:
+            put(section, check+'检查', '待确认')
+    pending = assessment.get('待复核身份') if current_assessment else None
+    if pending and not any(r.at >= pending['at'] and (r.source=='人物' or
+                           (r.capture and pending['capture'] and r.capture!=pending['capture'])) for r in live):
+        put(PEOPLE,'身份待复核',pending['text'])
+    latest_visibility = {}
+    for r in live:
+        if (r.session==session and r.look and r.look['visibility']!='看不清' and
+                (r.capture not in latest_visibility or r.at>latest_visibility[r.capture].at)):
+            latest_visibility[r.capture] = r
+    unseen = [r for r in latest_visibility.values() if r.look['visibility']=='未见']
+    if current_assessment and assessment.get('现场人物'):
+        from .organizer import mark_unseen
+        person_rows = [dict(r) for r in assessment['现场人物']]
+        for r in unseen:
+            mark_unseen(person_rows,r.at,r.capture)
+        people = [{**{k:v for k,v in row.items() if k not in ('依据','captured_at','evidence','last_seen_at','capture')},
+                   **({'最后看见时间':datetime.fromtimestamp(seen).strftime('%m-%d %H:%M:%S')}
+                      if (seen:=row.get('last_seen_at',row.get('captured_at') if row['在场']=='现在在场' else None)) else {}),
+                   **({'依据时刻':datetime.fromtimestamp(row['captured_at']).strftime('%m-%d %H:%M:%S')} if row.get('captured_at') else {})}
+                  for row in person_rows if not any(
+                      key in conflicted and conflicted[key] >= row.get('captured_at',assessment['timestamp'])
+                      for key in (row.get('对象'),row.get('身份'),row.get('候选')))]
+        if people:
+            put(PEOPLE,'人物表',people)
+    summary_rows = [summaries[s] for s in SECTIONS[:3] if s in summaries]
+    for index, fact in enumerate(summary_rows,1):
+        if not fact['text'] or fact['session'] != session or (fact['section'] == PEOPLE and conflicted):
             continue
-        when = datetime.fromtimestamp(row['at']).strftime('%m-%d %H:%M:%S')
-        previous = '此前会话 ' if row['session']!=snap['session_id'] else ''
-        groups[row['section']].append((previous+when+' '+row['source'], row['text']))
+        if any(r.capture and fact.get('capture') and r.capture!=fact['capture'] and r.at>=fact['at'] for r in live):
+            continue
+        if fact['section']==PEOPLE and any(r.at>=fact['at'] for r in unseen):
+            continue
+        label = '当前认识'
+        put(fact['section'], f'F{index} · {label}' if references else label, fact['text'])
+    for row in live:
+        for section, text in row.text.items():
+            if row.session != session:
+                continue
+            if row.look and not row.look['delta'] and not row.conflicts:
+                if section!=PEOPLE or row.look['visibility']!='可见':
+                    continue
+            summary = summaries.get(section)
+            if (summary and summary['session']==session and row.at < summary['at'] and not row.conflicts):
+                continue
+            if (summary and summary['session']==session and summary['text'] and row.suggestion=='刷新'
+                    and not row.conflicts and (not row.capture or summary.get('capture')==row.capture)):
+                continue
+            put(section, '最新线索 · '+row.source, text)
     for status, fields in snap.get('context',{}).items():
         for key, value in fields.items():
             if snap.get('fields',{}).get(key,{}).get('source') in ('快看','慢看'):
                 continue
             section = PLACE if key=='所处空间' else PEOPLE if key=='最近看见的交往' else EVENTS
+            if key in ('所处空间','现场综述','最近看见的交往') and section in summaries and current_assessment:
+                continue
             groups[section].append((status+' · '+key, value))
+
+    # Old databases hold a row per exposure. A row is an observation, so
+    # keep one labelled fallback when no synthesized account covers the section.
+    candidates = sorted(enumerate(snap.get('environment_material', ()),len(summary_rows)+1),
+                        key=lambda item:(item[1]['session']==session, item[1]['at']), reverse=True)
+    selected = set()
+    for index, row in candidates:
+        section = row['section']
+        if current_assessment and '概况' in assessment:
+            continue
+        visual = row['source'] in ('快看','慢看')
+        slot = (section, visual)
+        historical = row['session'] != session
+        if slot in selected or historical:
+            continue
+        if visual and (groups[section] or section==EVENTS and now-row['at']>1800):
+            continue
+        if section==PEOPLE and (conflicted or (visual and current_assessment and assessment.get('现场人物'))):
+            continue
+        selected.add(slot)
+        when = datetime.fromtimestamp(row['at']).strftime('%m-%d %H:%M')
+        label = '最近所见' if visual else '最近认识'
+        code = f'F{index} · ' if assessment and references and not visual else ''
+        groups[section].append((f'{code}{label}（{when}）', row['text']))
     # Give each section a turn before filling remaining space.
     for i in range(max(map(len,groups.values()),default=0)):
         for section, items in groups.items():
@@ -97,6 +208,11 @@ def sections(snap, questions, *, limit):
                     label += ' · '+str(i+1)
                 put(section,label,value)
     return result
+
+
+def visible_facts(view):
+    return tuple(label.split(' · ',1)[0] for section in SECTIONS[:3] for label in view.get(section, {})
+                 if label.startswith('F') and label.partition(' · ')[0][1:].isdigit())
 
 
 def register(store, ledger, subject, snap, frozen, feedback, *, source, event, at, evidence=()):

@@ -370,13 +370,18 @@ function displaySituationGroups(container,groups){
 }
 function renderSituation(data){
   const status=$('situation-status'),signature=JSON.stringify(data);
-  status.textContent=data.revision?'第 '+data.revision+' 版':'尚未形成认识';
+  status.textContent=data.field_version?'环境场第 '+data.field_version+' 版':
+    (data.revision?'最近修订 '+data.revision:'尚未形成认识');
   if(signature===lastSituation)return;
   lastSituation=signature;
   const groups=new Map();
   if(data.sections){
     for(const [section,items] of Object.entries(data.sections)){
-      const rows=Object.entries(items);
+      const rows=Object.entries(items).flatMap(([name,value])=>{
+        if(name!=='人物表'||!Array.isArray(value))return [[name,value]];
+        return value.map(person=>[person['对象'],Object.entries(person)
+          .filter(([key,text])=>key!=='对象'&&text).map(([key,text])=>key+'：'+text).join('；')]);
+      });
       groups.set(section,rows.length?rows:[['','暂无记录']]);
     }
   }else{

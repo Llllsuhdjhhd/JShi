@@ -13,7 +13,9 @@ body{font:16px/1.65 system-ui;margin:0;background:#f5f7fb;color:#263247}main{max
 <button id="read-recent-field">查看近期场景</button><pre id="recent-field-text"></pre><div id="recent-field-images"></div></section>
 <section><h2>视觉观察记录</h2><button id="read-field">查看最近观察</button><div id="field-rows"></div></section>
 <section><h2>地点标注</h2><span id="place-name"></span><button id="label-place" disabled>标注或纠正此图地点</button></section>
-<section id="face-section" hidden><h2>人物关联</h2><p><small>面孔参考自动积累。认错或尚未关联时，可以在这里选择人物。</small></p><div id="faces"></div></section>
+<section id="face-section" hidden><h2>人物关联</h2><div id="faces"></div>
+<button id="load-face-history">查看可关联的历史画面</button><p id="face-history-status" role="status"></p>
+<label id="history-choice" hidden>拍摄时间与面孔 <select id="history-face"></select></label><div id="history-row"></div></section>
 <section><h2>人物与地点档案</h2><button id="load-archives">查看档案</button>
 <label>档案 <select id="archive-owner"></select></label><label>档位 <select id="archive-tier" disabled><option value="ordinary">普通</option><option value="important">重要</option></select></label>
 <div id="archive-findings"></div><div id="archive-images" class="photos"></div></section>
@@ -38,25 +40,70 @@ function captureState(capture){
    '这些操作使用同一浏览器中已连接的交谈页面采集画面。':'请在当前采集设备上操作摄像头。';
 }
 window.addEventListener('pagehide',()=>controls?.close(),{once:true});
-let faceSignature='';
+let faceSignature='',facePeople=[],historyFaces=[];
+function faceRow(face,frame,people,onSaved){
+ const row=document.createElement('p'),select=document.createElement('select'),button=document.createElement('button');
+ const label=document.createElement('span');
+ label.textContent=face.face+' · '+(face.object_id?'已有人物关联':'尚未关联')+' ';
+ select.setAttribute('aria-label','为 '+face.face+' 选择人物');
+ select.append(new Option('选择人物',''));
+ for(const p of people)select.append(new Option(p.label,p.object_id));
+ select.value=face.object_id||'';
+ button.textContent='关联 / 纠正';
+ const canvas=document.createElement('canvas'),image=new Image();
+ canvas.width=128;canvas.height=128;canvas.setAttribute('aria-label',face.face+' 的面孔区域');
+ let visible=false,saving=false;
+ const enable=()=>{select.disabled=saving;button.disabled=saving||!visible||!select.value};
+ select.onchange=enable;enable();
+ image.onload=()=>{
+  const [x1,y1,x2,y2]=face.box;
+  canvas.getContext('2d').drawImage(image,x1*image.width,y1*image.height,(x2-x1)*image.width,(y2-y1)*image.height,0,0,128,128);
+  visible=true;enable();
+ };
+ image.onerror=()=>{label.textContent=face.face+' · 原图已不可用 ';};
+ image.src='/api/vision/photo/'+encodeURIComponent(frame);
+ button.onclick=async()=>{
+  const owner=select.value;
+  saving=true;enable();
+  try{
+   const r=await fetch('/api/vision/associate-face',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({frame,face:face.face,object_id:owner})});
+   if(!r.ok){say(await r.text());return}
+   say('人物关联已更新');if(onSaved)onSaved(owner);await refreshLabels();
+  }catch(e){say('人物关联暂未完成')}finally{saving=false;enable()}
+ };
+ row.append(canvas,label,select,button);
+ return row;
+}
 function showFaces(data){
  const s=data.environment;
- const faces=(s?.analysis||[]).filter(r=>r.module==='face'&&r.status==='completed').flatMap(r=>r.result?.faces||[]).filter(face=>face.basis!=='人体轨迹延续');
- $('face-section').hidden=!data.face_enabled||!data.portrait_enabled||!faces.length;
- const signature=JSON.stringify([s?.frame,faces,data.people]);if(signature===faceSignature)return;faceSignature=signature;
- $('faces').replaceChildren();
- for(const face of faces){
-  if(!face.face)continue;
-  const row=document.createElement('p'),label=document.createElement('span'),select=document.createElement('select'),button=document.createElement('button');
-  label.textContent=face.face+' · '+(face.object_id?'已有身份候选':'尚未关联')+' ';
-  const empty=document.createElement('option');empty.value='';empty.textContent='选择人物';select.append(empty);
-  for(const p of data.people||[]){const option=document.createElement('option');option.value=p.object_id;option.textContent=p.label;select.append(option)}
-  select.value=face.object_id||'';button.textContent='关联 / 纠正';
-  button.onclick=async()=>{if(!select.value)return;button.disabled=true;try{const r=await fetch('/api/vision/associate-face',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({frame:s.frame,face:face.face,object_id:select.value})});say(r.ok?'人物关联已更新':await r.text());if(r.ok)await refreshLabels()}catch(e){say('人物关联暂未完成')}finally{button.disabled=false}};
-  if(face.box&&s.image_available){const canvas=document.createElement('canvas'),image=new Image();canvas.width=128;canvas.height=128;canvas.setAttribute('aria-label',face.face+'的面孔区域');image.onload=()=>{const [x1,y1,x2,y2]=face.box;canvas.getContext('2d').drawImage(image,x1*image.width,y1*image.height,(x2-x1)*image.width,(y2-y1)*image.height,0,0,128,128)};image.src='/api/vision/photo/'+s.frame;row.append(canvas)}
-  row.append(label,select,button);$('faces').append(row);
- }
+ const measured=(s?.analysis||[]).filter(r=>r.module==='face'&&r.status==='completed').flatMap(r=>r.result?.faces||[]);
+ const faces=measured.filter(f=>f.face&&f.box?.length===4&&!f.ambiguous&&f.basis!=='人体轨迹延续'&&measured.filter(other=>other.face===f.face).length===1);
+ $('face-section').hidden=!data.face_enabled||!data.portrait_enabled;
+ facePeople=data.people||[];
+ const signature=JSON.stringify([s?.frame,s?.image_available,faces,facePeople]);if(signature===faceSignature)return;faceSignature=signature;
+ const rows=$('faces');rows.replaceChildren();
+ if(s?.image_available)for(const face of faces)rows.append(faceRow(face,s.frame,facePeople));
+ if(!rows.childElementCount)rows.textContent='当前画面没有可关联的面孔。';
 }
+function showHistoricalFace(){
+ const chosen=historyFaces[$('history-face').selectedIndex],row=$('history-row');
+ row.replaceChildren();
+ if(chosen)row.append(faceRow(chosen,chosen.frame,facePeople,owner=>{chosen.object_id=owner;showHistoricalFace()}));
+}
+$('history-face').onchange=showHistoricalFace;
+$('load-face-history').onclick=async()=>{
+ const button=$('load-face-history');button.disabled=true;
+ try{
+  const r=await fetch('/api/vision/association-frames');if(!r.ok)throw Error();
+  historyFaces=(await r.json()).faces;
+  const list=$('history-face');list.replaceChildren();
+  for(const f of historyFaces)list.append(new Option(new Date(f.captured*1000).toLocaleString()+' · '+f.face,f.face));
+  $('history-choice').hidden=!historyFaces.length;
+  $('face-history-status').textContent=historyFaces.length?'核对当时的面孔照片后选择人物。':'已有记录中没有可供核对的面孔原图。';
+  showHistoricalFace();
+ }catch(e){$('face-history-status').textContent='历史画面暂时无法读取。'}finally{button.disabled=false}
+};
 function showPlace(s){
  const place=s?.environment_experience;
  $('place-name').textContent=place?.place?place.place+'（'+({reported:'本图标注',consistent:'布局吻合',candidate:'待确认'}[place.status]||'历史陈述')+'）':'';

@@ -247,8 +247,6 @@ def review(executor, subject, task):
         base = updates.checkpoint(db,owner)
         archive = updates.load_archive(db,owner)
         generation = updates.person_generation(db,owner)
-        first_place = scope == 'place' and not db.execute(
-            'select 1 from experience_versions where subject=? and scope=? and scope_key=? limit 1', owner).fetchone()
     rows = situation.review_page(subject,after_revision=base,**{FILTER[scope]:key})
     profiles = getattr(executor.process,'profiles',None)
     while rows:
@@ -286,19 +284,6 @@ def review(executor, subject, task):
         finally:
             executor._record_activity_id = previous
         proposed = _decisions(answer,refs,targets,scope,key,profiles)
-        if first_place and not visible and all(item['op'] == 'skip' for item in proposed):
-            # A confirmed name is itself reusable. If there is nothing else to
-            # generalize, retain precisely that attributed fact under the normal
-            # version, evidence, invalidation and deduplication rules.
-            named = [code for code, row in refs.items() if row['named_here'] and not row['historical']]
-            if named:
-                from jshi.vision.scene import place_name
-                name = place_name(key)
-                seed = dict(op='add', target='', effect='none', value='reusable',
-                            reason='当事人在现场指明地点，供再次到访时核对。', sources=named,
-                            content=f'当事人将当时所在的地方指认为“{name}”。')
-                proposed.extend(_decisions({'operations':[seed]}, {code:refs[code] for code in named},
-                                           {},scope,key,profiles))
         handled = {item['target'] for item in proposed if item['op'] in ('revise','withdraw')}
         operations = [item for item in operations if not item.get('invalidation') or item['target'] not in handled]
         operations.extend(proposed)

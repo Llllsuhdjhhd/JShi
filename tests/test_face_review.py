@@ -31,7 +31,8 @@ class ReviewingModel:
 
 
 @pytest.mark.parametrize('finish', ['normal', 'other_capture', 'corrected'])
-def test_async_face_review_only_enriches_its_original_frame(store, finish):
+def test_async_face_review_only_enriches_its_original_frame(store, finish, confirm_people):
+    confirm_people(store.root.parent, 'old-person','new-person')
     conf = replace(store.config, face_enabled=True, cloud_enabled=True, portrait_enabled=True)
     model = ReviewingModel()
     service = VisionService(store, conf, model)
@@ -110,7 +111,8 @@ def test_face_review_uses_only_selected_loopback_without_fallback(monkeypatch):
     assert len(sent)==1
 
 
-def test_only_ambiguous_known_faces_use_their_closest_reference(tmp_path):
+def test_only_ambiguous_known_faces_use_their_closest_reference(tmp_path, confirm_people):
+    confirm_people(tmp_path, 'a','b')
     from math import cos, radians, sin
     from jshi.vision.faces import LocalFaces
 

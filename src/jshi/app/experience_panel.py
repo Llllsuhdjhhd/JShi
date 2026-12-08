@@ -46,7 +46,7 @@ def place_details(process, subject, key, level='L0'):
     items = process.reflection_memory.situation_experiences(subject, 'place', key, limit=100)
     learned = [i for i in items if i.get('kind') not in ('observation','historical_presence')]
     witnessed = [i for i in items if i.get('kind') == 'historical_presence']
-    statement = process.situation.latest_place_statement(subject, key) if not learned else None
+    statement = process.situation.latest_place_statement(subject, key)
     return experience_sections([('地点经验', learned), ('地点命名依据', [{'content':statement}] if statement else []),
                                 ('有依据的以往到访', witnessed)], level)
 

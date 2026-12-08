@@ -370,22 +370,41 @@ def test_archived_room_observation_survives_revising_a_person_but_honors_spatial
     assert not visible('named') and visible('unnamed')
 
 
-def test_first_confirmed_place_gets_one_attributed_entry_even_if_model_skips(tmp_path):
+def test_place_testimony_survives_skipped_review_and_later_experience(tmp_path):
+    from jshi.app.experience_panel import place_details
+    from jshi.reflection.situation import review
     repo = SubjectRepository(tmp_path/'subject.sqlite3')
     scene = SituationStore(repo.path)
     memory = ReflectionMemoryStore(tmp_path/'reflection.sqlite3')
     memory.situation = scene
-    worker = ReflectionExecutor(SimpleNamespace(situation=scene,repository=repo),SimpleNamespace(),memory,ReviewModel())
+    process = SimpleNamespace(situation=scene,repository=repo,reflection_memory=memory)
+    worker = ReflectionExecutor(process,SimpleNamespace(),memory,ReviewModel())
     worker.ask = lambda mode,subject,packet: {'operations':[
         dict(op='skip',target='',effect='none',value='temporary',reason='未发现生活规律',
              content='本次只说明了地点',sources=[e['材料'] for e in packet['过程材料']])]}
     key = '小程的家'
+    latest = '对方再次确认这里是他家。'
     for index in (1,2):
         source = f'n{index}'
         scene.apply(scene.propose('stone',session_id='visit',source='place_statement',source_id=source,
-            occurred_at=time.time(),changes={'地点陈述':'对方说这是他家。'},evidence=[source],place_id=key))
+            occurred_at=time.time(),changes={'地点陈述':'对方说这是他家。' if index == 1 else latest},
+            evidence=[source],place_id=key))
         worker.tick('stone',force=True)
-    with memory.connect() as db:
-        entries = list(db.execute("select content,source_refs from situation_experiences where scope='place'"))
-    assert len(entries)==1 and key in entries[0]['content']
-    assert json.loads(entries[0]['source_refs'])[0]['source_id']=='n1'
+    def entries():
+        with memory.connect() as db:
+            return db.execute("select content,source_refs from situation_experiences where scope='place'").fetchall()
+    assert not entries()
+    assert not scene.pending_place_confirmation('stone')
+    assert scene.witnessed_place('stone',key)['source_refs'][0]['source_id'] == 'n2'
+    assert place_details(process,'stone',key) == [('地点命名依据',[latest])]
+
+    content = '从门口向里看，挂钟墙与电视墙相对。'
+    scene.apply(scene.propose('stone',session_id='visit',source='main',source_id='layout',
+        occurred_at=time.time(),changes={'现场理解':content},evidence=['door-view','wall-view'],place_id=key))
+    worker.ask = lambda mode,subject,packet: {'operations':[
+        operation([e['材料'] for e in packet['过程材料']],content)]}
+    review(worker,'stone',{'scope':'place','key':key})
+    learned, = entries()
+    assert learned['content'] == content
+    assert json.loads(learned['source_refs'])[0]['evidence'] == ['door-view','wall-view']
+    assert dict(place_details(process,'stone',key)) == {'地点经验':[content],'地点命名依据':[latest]}

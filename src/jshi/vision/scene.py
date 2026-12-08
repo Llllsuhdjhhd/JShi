@@ -392,6 +392,8 @@ def place_name(key):
 
 def current_place_id(snapshot):
     experience = (snapshot or {}).get('environment_experience') or {}
+    if experience.get('review_pending'):
+        return ''
     if experience.get('status') in ('reported', 'consistent'):
         return snapshot.get('place_scope_id', '')
     return (snapshot or {}).get('witnessed_place', '')
@@ -452,6 +454,21 @@ def returning_place(c, subject, frame, cells, earlier_visit=None):
 
 def place_experience(c, subject, frame, detections):
     """Keep the last named place as history unless this frame supports it."""
+    from .fixed_room import room_at
+
+    primary = _place_from_features(c, subject, frame, detections)
+    if primary['status'] == 'reported' or not (review := room_at(c, subject, frame)):
+        return primary
+    supported = primary['status'] in ('consistent','candidate')
+    candidate = primary.get('place_id','') if supported else ''
+    if review['status'] == 'confirmed' and (not supported or primary.get('place') == review['place']):
+        return {'status':'consistent', 'place':review['place'], 'place_id':review['place_id'],
+                'primary_candidate':candidate, 'basis':'；'.join(review['basis']), 'references':primary['references']}
+    return {'status':'unknown', 'seen_place':review['seen'], 'review_pending':True,
+            'primary_candidate':candidate, 'references':[]}
+
+
+def _place_from_features(c, subject, frame, detections):
     cells = set(layout_signature(detections))
     anchor = c.execute("""select p.place, p.place_id, p.frame, p.captured, p.layout,
         exists(select 1 from place_view_features v where v.fact=p.fact_order and v.last_seen=current.captured) as learned_view,

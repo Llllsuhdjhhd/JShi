@@ -213,6 +213,9 @@ class SituationStore:
                     event text not null, at real not null, section text not null, text text not null,
                     primary key(subject,source,event,section));
                 create index if not exists environment_section_time on environment_material(subject,process,section,at);
+                create table if not exists environment_assessments(
+                    subject text primary key, process text not null, session text not null,
+                    event text not null, at real not null, version integer not null, data text not null);
                 create index if not exists situation_revision on situation_events(subject_id,revision);
                 create index if not exists situation_process_revision on situation_events(subject_id,process_id,revision);
                 create table if not exists situation_visit_names(
@@ -332,12 +335,86 @@ class SituationStore:
             extras = review.material(c,subject_id,head['process_id'],session_id,visible,fields,now=now,chars=review_chars,
                                      excluded=() if VISUAL_INTERACTION in visible else (VISUAL_INTERACTION,),
                                      visual_initiative=visual_initiative)
-            from .field import recent_material
-            materials = recent_material(c,subject_id,head['process_id'])
-            if visual_initiative:
-                materials = [r for r in materials if r['session']==session_id]
-            return {**({'environment_material':materials} if materials else {}), 'scope_refs':{}, 'review_refs':{}, 'review_context':{}, **extras, 'process_id':head['process_id'], 'revision':head['revision'], 'session_id':session_id,
+            environment = self._environment(c,subject_id,head['process_id'])
+            if visual_initiative and 'environment_material' in environment:
+                environment['environment_material'] = [r for r in environment['environment_material'] if r['session']==session_id]
+            return {**environment,
+                    'scope_refs':{}, 'review_refs':{}, 'review_context':{}, **extras, 'process_id':head['process_id'], 'revision':head['revision'], 'session_id':session_id,
                     'fields':fields, 'context':context}
+
+    @staticmethod
+    def _environment(db, subject, process):
+        from .field import recent_material
+        rows = recent_material(db,subject,process)
+        snapshot = db.execute('select version,session,data from environment_assessments where subject=? and process=?',
+                              (subject,process)).fetchone()
+        result = {'environment_material':rows} if rows else {}
+        if snapshot:
+            result['environment_assessment'] = {**json.loads(snapshot['data']),
+                                                'version':snapshot['version'], 'session':snapshot['session']}
+        return result
+
+    def refresh_field_facts(self, subject, targets, at):
+        with self._transaction(write=True) as db:
+            for process, source, event, section in targets:
+                db.execute('update environment_material set at=max(at,?) where subject=? and process=? '
+                           'and source=? and event=? and section=?', (at,subject,process,source,event,section))
+
+    def refresh_look(self, observation):
+        from .field import PEOPLE
+        from .organizer import mark_unseen
+        with self._transaction(write=True) as db:
+            subject, session, at = observation.subject, observation.session, observation.at
+            pid = self._head(db,subject)['process_id']
+            snapshot = db.execute('select data from environment_assessments where subject=? and process=? and session=?',
+                                  (subject,pid,session)).fetchone()
+            if not snapshot:
+                return False
+            if observation.look['visibility']=='可见':
+                return False
+            if target := observation.look['target']:
+                db.execute("update environment_material set at=max(at,?) where subject=? and process=? and session=? "
+                           "and source='环境场' and event=? and section=?", (at,subject,pid,session,*target))
+            data = json.loads(snapshot['data'])
+            if (observation.look['visibility']=='未见' and
+                    at >= data.get('画面人物时点',{}).get('at',0)):
+                changed = mark_unseen(data['现场人物'],at,observation.capture)
+                data['画面人物时点'] = {'at':at,'capture':observation.capture,'visibility':'未见'}
+                if data.get('概况',{}).get(PEOPLE,{}).get('at',0)<=at:
+                    changed = data.get('概况',{}).pop(PEOPLE,None) is not None or changed
+                data['timestamp'] = max(at,data['timestamp'])
+                db.execute('update environment_assessments set at=?,data=?,version=version+? where subject=? and process=?',
+                           (data['timestamp'],_json(data),int(changed),subject,pid))
+            return True
+
+    def save_field_assessment(self, subject, base, event, assessment, updates, old, targets=()):
+        from .field import add_material
+        pid, at = base['process_id'], assessment['timestamp']
+        with self._transaction(write=True) as db:
+            if self._head(db, subject)['process_id'] != pid:
+                return False
+            prior = db.execute('select process,event,at,version from environment_assessments where subject=?',
+                               (subject,)).fetchone()
+            if prior and prior['process'] == pid and (
+                prior['version'] != base.get('environment_assessment', {}).get('version') or prior['event'] == event
+            ):
+                return False
+            version = prior['version'] + 1 if prior else 1
+            db.execute('insert or replace into environment_assessments values(?,?,?,?,?,?,?)',
+                       (subject,pid,base['session_id'],event,at,version,_json(assessment)))
+            for i, row in enumerate(updates):
+                if row['处理'] == '新增':
+                    add_material(db,subject,pid,base['session_id'],'环境场',row.get('event',f'{event}:{i}'),row['at'],
+                                 row['栏目'],row['内容'])
+                else:
+                    fact = old[row['旧事实代号']]
+                    db.execute('update environment_material set at=max(at,?) where subject=? and process=? '
+                               'and source=? and event=? and section=?',
+                               (row['at'],subject,pid,fact['source'],fact['event'],row['栏目']))
+            db.executemany("update environment_material set at=max(at,?) where subject=? and process=? and session=? "
+                           "and source='环境场' and event=? and section=?",
+                           ((seen,subject,pid,base['session_id'],ref,section) for seen,ref,section in targets))
+            return True
 
     def context(self, subject_id, session_id=''):
         return self.current(subject_id, session_id)['context']
@@ -393,7 +470,7 @@ class SituationStore:
             evidence=_ids((input_id,snapshot,frame,compared_frame)), place_id=place_id, live_fields=(SPATIAL_SCOPE,))
         return self.apply(proposal)
 
-    def display(self, subject_id, session_id, *, questions=None):
+    def display(self, subject_id, session_id, *, questions=None, organizer=None):
         """Expand the selected working view for display, in the same priority order."""
         with self._transaction() as c:
             head = self._head(c, subject_id)
@@ -422,11 +499,24 @@ class SituationStore:
                 {'name':name, 'value':row['value'], 'group':'本次会话留存的线索（按记录先后倒序）'}
                 for name, row in sorted(baseline.items(), key=lambda item:item[1]['revision'], reverse=True)
                 if name not in visible and session_id and row['session_id'] == session_id]
-            from .field import recent_material, sections
-            view = sections({'fields':baseline,'context':compact,'session_id':session_id,
-                             'environment_material':recent_material(c,subject_id,head['process_id'])},
-                            {q['text']:q['state'] for q in current_questions}, limit=budget.VIEW_CHARS)
-            return {'revision': head['revision'], 'sections':view,'detail_fields':detail_fields,
+            from .field import sections
+            environment = self._environment(c,subject_id,head['process_id'])
+            assessment = environment.get('environment_assessment', {})
+            if organizer:
+                environment['environment_live'] = organizer.live(subject_id,session=session_id,exclude=assessment.get('evidence',()))
+            view = sections({**environment,'fields':baseline,'context':compact,'session_id':session_id},
+                            {q['text']:q['state'] for q in current_questions}, limit=budget.VIEW_CHARS, references=False)
+            records = {(r['source'],r['event'],r['section']):r for r in environment.get('environment_material',())}
+            for section,summary in assessment.get('概况',{}).items():
+                for r in summary.get('basis',()):
+                    records.setdefault((r['source'],r['event'],section),{**r,'section':section})
+            for row in sorted(records.values(),key=lambda row:row['at'],reverse=True):
+                stamp = datetime.fromtimestamp(row['at']).strftime('%m-%d %H:%M:%S')
+                scope = '本次会话' if row['session']==session_id else '此前会话'
+                detail_fields.append({'name':f"{stamp} {row['source']} · {row['section']}",'value':row['text'],
+                                      'group':scope+'的采集与整理依据','evidence':row.get('evidence',[row['event']])})
+            return {'revision': head['revision'],'field_version':assessment.get('version',0),
+                    'sections':view,'detail_fields':detail_fields,
                     'questions': current_questions,
                     'fields':fields}
 

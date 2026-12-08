@@ -38,6 +38,8 @@ function timing(s,data){
   ui('network').textContent='主机往返 '+data.rtt+' ms'+
     (s.stream && s.referenceFrames ? ' · 已发送 '+(s.referenceFrames*.02).toFixed(1)+' 秒播报参考' : '');
   const select=ui('interval');
+  if(data.fixed_interval!=null&&!Array.from(select.options).some(o=>+o.value===data.fixed_interval))
+    select.add(new Option(data.fixed_interval+' 秒',String(data.fixed_interval)),0);
   if(s.minInterval!=null&&!Array.from(select.options).some(o=>+o.value>=s.minInterval))
     select.add(new Option(s.minInterval+' 秒',String(s.minInterval)));
   for(const o of select.options)o.disabled=+o.value<s.minInterval;

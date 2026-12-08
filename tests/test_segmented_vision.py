@@ -174,3 +174,27 @@ def test_route_swap_keeps_started_observation_on_one_local_provider():
     assert purposes == ['visual_current', 'visual_relation']
     with pytest.raises(ValueError, match='本机视觉端点'):
         model.observe_segmented(picture('white'))
+
+
+def test_visual_delta_uses_this_samples_people_and_frozen_room_refs():
+    from jshi.vision.look_result import LookSummary, look_decision
+
+    history = LookSummary({'地点':'待确认'},[{'section':'所处环境','text':'窗边放有椅子','event':'private-event-id'}])
+    calls = []
+    def send(payload):
+        name = payload['response_format']['json_schema']['name']
+        calls.append((name,payload['messages'][0]['content'][0]['text']))
+        if name=='visual_current':
+            return reply({**CURRENT,'people_observation':'靠门一人站在右侧'})
+        return reply({**RELATION,'keep_scene_views':[], '栏目':'环境','参照':1,'新发现':'',
+                      '画面人物':'可见','所见位置':'右侧'})
+
+    model = VisionModel(VisionConfig(),transport=send)
+    result = model.observe_segmented(picture('blue'), previous='昨日的椅子在窗旁',
+                                     current_view={'captured':NOW,'field_summary':history})
+    assert [name for name,_ in calls] == ['visual_current','visual_relation']
+    assert '窗边放有椅子' not in calls[0][1]
+    assert '靠门一人站在右侧' in calls[1][1] and '窗边放有椅子' in calls[1][1]
+    assert all('private-event-id' not in text for _,text in calls)
+    action = look_decision(result,history)
+    assert action['suggestion']=='刷新' and action['look']['target']==('private-event-id','所处环境')

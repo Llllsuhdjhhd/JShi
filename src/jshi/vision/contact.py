@@ -26,7 +26,7 @@ def recent_presence(connection, subject, frame, sample_seconds):
         from frames f left join evidence d on d.frame=f.id and d.module='local_detection'
             and json_extract(d.data,'$.status')='completed'
         left join evidence v on v.frame=f.id and v.module='face' and json_extract(v.data,'$.status')='completed'
-        where f.field_stream=? and (f.captured,f.rowid)<=(?,?)
+        where f.field_stream=? and f.person_sample=1 and (f.captured,f.rowid)<=(?,?)
         order by f.captured desc,f.rowid desc limit 32""", tuple(bound)).fetchall()
     samples = []
     for fid, at, bodies, faces in rows:

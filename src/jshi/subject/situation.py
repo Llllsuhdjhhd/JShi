@@ -153,6 +153,13 @@ def freeze_situation(process, current, *, visual_initiative=False, visual_frame=
     if current.speaker and current.speaker.object_id and current.speaker.label:
         labels[current.speaker.object_id] = current.speaker.label
     snap, frozen = freeze_view(snap, frozen, chars=SHORT_VIEW_CHARS if short else VIEW_CHARS, labels=labels)
+    if organizer := getattr(getattr(process,'vision',None),'field_organizer',None):
+        represented = set(snap.get('environment_assessment',{}).get('evidence', ()))
+        if visual.get('frame'):
+            represented.add(visual['frame'])
+        represented.update(item['input_id'] for item in current.input_items if item.get('input_id'))
+        snap['environment_live'] = organizer.live(sid,session=session,exclude=represented)
+        snap['field_feedback_version'] = snap.get('environment_assessment',{}).get('version',0)
     return replace(current, situation_snapshot=snap, question_snapshot=frozen)
 
 
@@ -192,6 +199,10 @@ def situation_material(process, current):
         from jshi.situation.field import sections as field_sections
         view = field_sections({**snap,'context':groups},questions,limit=snap['view_limit'])
         text = ['【当前环境场】\n'+json.dumps(view,ensure_ascii=False,separators=(',',':'))]
+        if 'field_feedback_version' in snap:
+            from jshi.situation.field import visible_facts
+            snap['environment_fact_refs'] = visible_facts(view)
+            text.append('环境场版本 ' + str(snap['field_feedback_version']))
     people, place = current_anchors(current)
     keys = [('place', place)] if place else []
     keys.extend(('person', p) for p in people)
@@ -306,9 +317,22 @@ def apply_main_updates(process, turn):
     if turn.response.field_feedback:
         from jshi.situation.field import register
         snap = turn.current.situation_snapshot
-        register(process.situation,process.situation_questions,turn.subject_id,snap,turn.current.question_snapshot,
-                 turn.response.field_feedback,source='慢思考',event=turn.activity.id,at=turn.clock.started_at.timestamp(),
-                 evidence=[u.input_id for u in turn.envelope.current_utterances] if turn.envelope else ())
+        organizer = getattr(getattr(process,'vision',None),'field_organizer',None)
+        if organizer and 'field_feedback_version' in snap:
+            from jshi.voice.situation import Evidence
+            clocks = {u.input_id:(u.recorded_end_at_ms or u.recorded_start_at_ms or u.received_at_ms or 0)/1000
+                      for u in turn.envelope.current_utterances} if turn.envelope else {}
+            refs = {code:Evidence(item['input_id'],clocks[item['input_id']]) for code,item in numbered_inputs(turn.current)
+                    if item.get('input_id') in clocks and clocks[item['input_id']] > 0}
+            visual = turn.current.visual_snapshot or {}
+            if visual.get('id') and visual.get('captured') and visual.get('frame'):
+                refs['V1'] = Evidence(visual['id'],visual['captured'],related=(visual['frame'],),visual=True)
+            organizer.feedback(turn.subject_id,snap['session_id'],'慢思考',turn.activity.id,snap,
+                               turn.current.question_snapshot,refs,turn.response.field_feedback)
+        else:
+            register(process.situation,process.situation_questions,turn.subject_id,snap,turn.current.question_snapshot,
+                     turn.response.field_feedback,source='慢思考',event=turn.activity.id,at=turn.clock.started_at.timestamp(),
+                     evidence=[u.input_id for u in turn.envelope.current_utterances] if turn.envelope else ())
     updates = turn.response.scene_updates
     if not updates:
         return

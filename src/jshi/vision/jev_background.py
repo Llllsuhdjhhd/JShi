@@ -24,6 +24,8 @@ class BriefWorker:
         self.last_arrival = 0
         self.on_contact = on_contact
         self.on_material = None
+        self.on_track_review = None
+        self.field_summary = None
         self.contacts = ContactContinuity()
         self.five_frame_schedules = {}
 
@@ -117,8 +119,8 @@ class BriefWorker:
             return
         if window and scope_key != (scope['field_stream'], scope['start_seq']):
             return
-        names = self.store.known_visual_names()
-        prepared = (prepare_window(self.store, subject, window, names) if window else
+        names = {} if window else self.store.known_visual_names()
+        prepared = (prepare_window(self.store, subject, window) if window else
                     prepare_brief_inputs(self.store, subject, frame, scope, names))
         remaining = deadline - monotonic()
         if prepared is None or self.closed or remaining <= 0:
@@ -126,32 +128,51 @@ class BriefWorker:
         if prepared.kind == 'same':
             text = SAME_VIEW
         else:
+            if self.field_summary:
+                prepared.context['结构化观察'] = True
+                prepared.context['环境场检查摘要'] = self.field_summary(subject, scope['captured'],scope['capture_id'],scope['place_start'])
             text = self.model.describe(context=prepared.context, images=prepared.images, timeout=remaining)
         if self.closed or monotonic() >= deadline or not isinstance(text, str) or not text.strip():
             return
         timing = {key:prepared.context[key] for key in ('当前采样','距上次采样','旧场截止','距旧场截止','取景','观察间断')
                   if key in prepared.context}
-        contact = text.strip().startswith(CONTACT_MARK)
-        text = text.strip().removeprefix(CONTACT_MARK).removeprefix('观察：').strip()[:self.config.brief_text_chars]
         from jshi.situation.field import PREFIXES, EVENTS, PEOPLE
-        section = PEOPLE if contact else EVENTS
-        for prefix, target in PREFIXES.items():
-            if text.startswith(prefix):
-                section, text = target, text[len(prefix):].strip()
-                break
+        material = review = None
+        structured = bool(isinstance(self.model, BriefModel) and (window or self.field_summary)
+                          and prepared.kind != 'same')
+        if structured:
+            from .look_result import parse_look
+            anchors = tuple(group for group in ((frame,), tuple(prepared.frames[:-1])) if group) if not window else ()
+            text, material, contact_text, review = parse_look(text, window, anchors=anchors,
+                                                             summary=prepared.context.get('环境场检查摘要'))
+        else:
+            contact = text.strip().startswith(CONTACT_MARK)
+            text = text.strip().removeprefix(CONTACT_MARK).removeprefix('观察：').strip()[:self.config.brief_text_chars]
+            section = PEOPLE if contact else EVENTS
+            for prefix, target in PREFIXES.items():
+                if text.startswith(prefix):
+                    section, text = target, text[len(prefix):].strip()
+                    break
+            contact_text = text if contact else ''
         if not text:
             return
         saved = self.store.save_jev_background(subject, frame, text,
                                        prepared.frames, prepared.since, scope['start_seq'], deadline,
                                        revision=scope['revision'], names=tuple((o, names.get(o)) for o in sorted(prepared.owners)),
                                        kind=prepared.kind, history_frame=prepared.history_frame, timing=timing)
-        if saved and not self.closed and self.on_material and prepared.kind != 'same' and text != '未见明显变化':
-            self.on_material(subject,frame,scope['captured'],'快看',{section:text})
+        if saved and not self.closed:
+            if review and self.on_track_review:
+                self.on_track_review(subject, frame, review)
+            if self.on_material and prepared.kind != 'same' and (structured or text != '未见明显变化'):
+                if material is not None:
+                    self.on_material(subject,frame,scope['captured'],'快看',{**material,'capture_id':scope['capture_id']})
+                elif not structured:
+                    self.on_material(subject,frame,scope['captured'],'快看',{section:text})
         if not saved or self.closed or not self.on_contact:
             return
-        if contact:
+        if contact_text:
             scope_key = (subject, scope['start_seq'], scope['field_stream'])
-            cue = self.contacts.observe(scope_key, scope['captured'], interaction=text,
+            cue = self.contacts.observe(scope_key, scope['captured'], interaction=contact_text,
                                         question='', image=frame)
             if cue:
                 self.on_contact(subject, frame, cue)

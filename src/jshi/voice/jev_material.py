@@ -359,7 +359,8 @@ def split_handoff_text(snapshot, entry, *, floor_available=False):
             lines.append(words)
         elif ref in cited and ref not in pending:
             supporting.append(words)
-    conclusion = {**entry, 'items': [{k: v for k, v in item.items() if k != 'face_name_answer'}
+    conclusion = {**entry, 'items': [{k: v for k, v in item.items() if k != 'face_name_answer'
+                                      or isinstance(v, dict) and v.get('decision') == 'ask'}
                                      for item in entry['items'] if f"I{item['i']}" in relevant]}
     events = [r for r in snapshot['events'] if r.get('ref', r.get('evidence_ref')) in cited]
     tasks = [r for r in snapshot['task_context'] if r.get('ref') in cited]

@@ -118,6 +118,40 @@ class BatchItem:
         return self.to_jiangshi != "no" or self.relevance != "unrelated"
 
 
+def reviewed_face_binding(answer, source):
+    """Validate the model's decision against this utterance and its frozen references."""
+    exchange = source.get('face_name_exchange')
+    if not exchange:
+        return None
+    if not isinstance(answer, dict):
+        return 'unconfirmed' if answer == 'unconfirmed' else None
+    if answer.get('decision') in {'ask','defer','decline'}:
+        return answer
+    if answer.get('decision') != 'bind':
+        return 'unconfirmed'
+    name, quote = answer.get('name'), answer.get('quote')
+    if (answer.get('referent') != '答话者本人' or answer.get('stance') != '承认' or not answer.get('reason')
+            or not isinstance(quote, str) or not quote.strip() or quote not in source['text']
+            or not isinstance(name, str) or not name.strip()):
+        return 'unconfirmed'
+    if answer.get('name_source') == 'answer':
+        cited = name in source['text']
+    else:
+        played = exchange.get('played', '')
+        prior = exchange.get('上次待核对的已播原话', '')
+        cited = (answer.get('name_source') == 'question' and played and
+                 (name.casefold() in played.casefold() or name.casefold() in prior.casefold()
+                  or name == exchange.get('候选称呼')))
+    observations, index = exchange['observations'], answer.get('basis')
+    if exchange.get('timing') and index == [1, 2] and len(observations) == 2:
+        basis = '；'.join(s[:55].rstrip('。；;') for s in observations)
+    elif not exchange.get('timing') and type(index) is int and 1 <= index <= len(observations):
+        basis = observations[index-1]
+    else:
+        return 'unconfirmed'
+    return dict(answer, basis=basis) if cited else 'unconfirmed'
+
+
 @dataclass(frozen=True)
 class BatchDecision:
     action: str = "respond"
@@ -718,7 +752,8 @@ class VoiceJEV:
                        and re.fullmatch(r'P\d+', who)) else ''
 
     def decide_batch(self, subject_id: str, batch: list, context: list, delivery: dict, *, overlap: bool = False, on_request=None, on_entry=None, is_current=None) -> BatchDecision:
-        if self.mode != 'legacy' and self.model is not None and any(str(r.get('text', '')).strip() for r in batch):
+        review_face = any(r.get('face_name_exchange') for r in batch)
+        if (self.mode != 'legacy' or review_face) and self.model is not None and any(str(r.get('text', '')).strip() for r in batch):
             from .jev_serial import decide_serial
             result = decide_serial(self, subject_id, batch, context, delivery, overlap=overlap,
                                    on_request=on_request, on_entry=on_entry, is_current=is_current)
@@ -1162,23 +1197,7 @@ class VoiceJEV:
             if relation == 'semantic_only' and any(c['who'] == pick and c.get('source') in
                     {'scene', 'visual_presence', 'recent_speaker', 'partial_audio', 'partial_audio_conflict'} for c in source.get('candidates', [])):
                 relation = 'scene_attribution'
-            answer = row.get('face_name_answer')
-            if not source.get('face_name_exchange'):
-                answer = None
-            elif isinstance(answer, dict):
-                name, index = answer.get('name'), answer.get('basis')
-                exchange = source['face_name_exchange']
-                observations = exchange['observations']
-                basis = ''
-                if exchange.get('timing'):
-                    if index == [1, 2] and len(observations) == 2:
-                        basis = '；'.join(s[:55].rstrip('。；;') for s in observations)
-                elif type(index) is int and 1 <= index <= len(observations):
-                    basis = observations[index-1]
-                answer = ({'name': name, 'basis': basis} if basis and isinstance(name, str)
-                          and name.strip() and len(name) <= 32 and name in source['text'] else 'unconfirmed')
-            elif answer != 'unconfirmed':
-                answer = None
+            answer = reviewed_face_binding(row.get('face_name_answer'), source)
             items.append(BatchItem(row["i"], "", reason=why, relevance="", identity_only=True, face_name_answer=answer,
                 attribution_basis=evidence[evidence_index-1] if grounded else '',
                 speaker_pick=pick, speaker_level={"confirmed": "确定", "tentative": "可能", "unknown": "不确定"}[certainty],

@@ -76,7 +76,8 @@ def test_local_only_collects_independent_evidence_and_failure_does_not_hide_resu
     finally: service.close()
 
 
-def test_faces_enroll_without_names_then_main_links_multiple_references(tmp_path):
+def test_faces_enroll_without_names_then_main_links_multiple_references(tmp_path, confirm_people):
+    confirm_people(tmp_path, 'lux')
     config = VisionConfig(face_enabled=True, portrait_limit=2, face_match_threshold=.5)
     library = FaceReferences(tmp_path, config)
     first = library.match_or_enroll('stone', [1,0], picture())
@@ -96,7 +97,8 @@ def test_faces_enroll_without_names_then_main_links_multiple_references(tmp_path
     assert len(PersonPhotos(tmp_path).list('stone','other',confirmed_only=True)) == 2
 
 
-def test_anonymous_revisit_requires_an_independent_sample_and_keeps_the_old_context(tmp_path):
+def test_anonymous_revisit_requires_an_independent_sample_and_keeps_the_old_context(tmp_path, confirm_people):
+    confirm_people(tmp_path, 'named-person')
     from jshi.capabilities import face_observation
     from jshi.vision.field import _frame_people
     from jshi.vision.evidence import FAMILIAR_FACE_TASK
@@ -346,7 +348,29 @@ def test_visual_route_state_and_manual_correction_are_same_origin(store):
         assert state['people']==[{'object_id':'lux','label':'lux'}]
         payload={'frame':frame,'face':'F1','object_id':'lux'}
         with pytest.raises(web.HTTPForbidden):await routes['/api/vision/associate-face'](request(payload,'http://other'))
+        # The newest environment frame has no face. A restarted service can still
+        # offer a retained direct measurement and bind exactly the displayed crop.
+        newest = store.add_frame('stone',picture('blue'),time())
+        store.publish('stone',newest,'空镜头')
+        service.faces.references = None
+        history = routes['/api/vision/association-frames']
+        async def choices():
+            return json.loads((await history(request())).text)['faces']
+        assert json.loads((await routes['/api/vision'](request())).text)['environment']['frame'] == newest
+        assert [(f['face'], f['frame'], f['object_id']) for f in await choices()] == [('F1', frame, '')]
+        assert (await routes['/api/vision/photo/{frame}'](SimpleNamespace(match_info={'frame':frame}))).body
+        cross_site = request()
+        cross_site.headers['Sec-Fetch-Site'] = 'cross-site'
+        with pytest.raises(web.HTTPForbidden):await history(cross_site)
         assert (await routes['/api/vision/associate-face'](request(payload))).status==200
+        assert (await choices())[0]['object_id'] == 'lux'
+        with pytest.raises(web.HTTPBadRequest):await routes['/api/vision/associate-face'](request({**payload,'frame':newest}))
+        measured = next(r for r in evidence if r['module']=='face')
+        face = measured['result']['faces'][0]
+        for ineligible in ([dict(face, ambiguous=True)], [dict(face, basis='人体轨迹延续')], [face,face]):
+            store.add_evidence('stone',newest,[dict(measured, frame=newest, result={'faces':ineligible})])
+            assert [f['frame'] for f in await choices()] == [frame]
+            with pytest.raises(web.HTTPBadRequest):await routes['/api/vision/associate-face'](request({**payload,'frame':newest}))
         with pytest.raises(web.HTTPBadRequest):await routes['/api/vision/associate-face'](request({**payload,'face':'F9'}))
         with pytest.raises(web.HTTPBadRequest):await routes['/api/vision/compare'](request({'previous_frame':frame,'current_frame':frame}))
     try:asyncio.run(run())
