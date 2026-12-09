@@ -22,6 +22,7 @@ class Track:
     present: bool = True
     support: dict = field(default_factory=dict)
     unknown_image: bytes = b''
+    disputed_frames: tuple = ()
 
 
 class PeopleWorker:
@@ -113,6 +114,7 @@ class PeopleWorker:
         row.disputed = max(row.disputed, at)
         row.disputed_owner = row.match.get('object_id') or row.disputed_owner
         row.match = {}
+        row.disputed_frames=tuple(row.support.values()) or row.disputed_frames
         row.support.clear()
         row.unknown_image=b''
 
@@ -157,22 +159,44 @@ class PeopleWorker:
         findings = (evidence.get('result') or {}).get('faces', ())
         counts = Counter(row.get('track') for row in findings)
         fingerprint = sha256(item.image).digest() if findings else None
+        enroll=False
+        before={}
         with self.lock:
             if self.closed or scope != self.scope or generation != self.generation:
                 return
+            for finding in findings:
+                key=finding.get('track')
+                track=self.tracks.get(key)
+                if track and track.disputed and track.disputed_frames and not finding.get('ambiguous'):
+                    before[key]=track.disputed_frames
             if self.collect_unknown and self.collect_unknown() and len(findings)==1 and raw_count==1:
                 candidate=findings[0]
                 track=self.tracks.get(candidate.get('track'))
                 if (track and track.present and not track.disputed and not track.match and not self.overlap and
                         not candidate.get('face') and not candidate.get('ambiguous') and not candidate.get('reason')):
-                    if track.unknown_image and fingerprint!=track.unknown_image and self.store.frame_is_live(item.subject,item.frame,scope[2]):
-                        # Re-examine the isolated face before enrolling an anonymous reference.
-                        rows=self.faces.analyze(item.image,item.frame,now,subject=item.subject,detections=detections,
-                                                track_view=scope[1:],raw_person_count=raw_count)
-                        evidence=rows[0]
-                        findings=(evidence.get('result') or {}).get('faces',())
-                        counts=Counter(r.get('track') for r in findings)
+                    enroll=bool(track.unknown_image and fingerprint!=track.unknown_image)
                     track.unknown_image=fingerprint
+        if enroll and self.store.frame_is_live(item.subject,item.frame,scope[2]):
+            rows=self.faces.analyze(item.image,item.frame,now,subject=item.subject,detections=detections,
+                                    track_view=scope[1:],raw_person_count=raw_count)
+            evidence=rows[0]
+            findings=(evidence.get('result') or {}).get('faces',())
+            counts=Counter(r.get('track') for r in findings)
+        prior={}
+        for key,frames in before.items():
+            for frame in reversed(frames):
+                try:
+                    records=self.store.evidence(frame,item.subject)
+                except KeyError:
+                    continue
+                candidates=[f for record in records if record['module']=='face' and record['status']=='completed'
+                            for f in record['result'].get('faces',[]) if f.get('track')==key and not f.get('ambiguous')]
+                if len(candidates)==1:
+                    prior[key]={'frame':frame,'box':candidates[0]['box'],'object_id':candidates[0].get('object_id','')}
+                    break
+        with self.lock:
+            if self.closed or scope != self.scope or generation != self.generation:
+                return
             for finding in findings:
                 key = finding.get('track')
                 row = self.tracks.get(key)
@@ -198,7 +222,10 @@ class PeopleWorker:
                     self._dispute(duplicate, now)
                     self._dispute(row, now)
                     continue
-                finding['identity_status'] = 'confirmed' if finding.get('object_id') else 'familiar'
+                if row.disputed and key in prior:
+                    finding['before_crossing']=prior[key]
+                finding['identity_status'] = ('confirmed' if finding.get('object_id') else
+                                              'familiar' if finding.get('score') is not None else 'unknown')
                 if earlier != finding['face']:
                     row.support.clear()
                 row.support.setdefault(fingerprint, item.frame)
@@ -206,6 +233,7 @@ class PeopleWorker:
                     del row.support[next(iter(row.support))]
                 row.match, row.checked, row.disputed = dict(finding), now, 0
                 row.disputed_owner = ''
+                row.disputed_frames = ()
             self.completed = max(self.completed, evidence['completed_at'])
             self.timeline.append((self.at, self._current()))
         if self.store.frame_is_live(item.subject, item.frame, scope[2]):
@@ -249,13 +277,14 @@ class PeopleWorker:
         if snap:
             return [{'轨迹':'T'+str(p['track']),'框':[round(v*100) for v in p['box']],
                      '可见':p['presence']=='present','距实见秒':round(at-p['last_seen'],1),
-                     '归属':'待复核' if p['identity_status']=='conflict' else '轨迹连续'}
+                     '归属':{'conflict':'待复核','confirmed':'已确认','candidate':'候选',
+                           'familiar':'匿名熟悉','unknown':'未知'}[p['identity_status']]}
                     for p in snap['result']]
         # Delayed observers can still look up the detector result on their exact source frame.
         for row in self.store.evidence(frame,subject):
             if row['module']=='local_detection' and row['status']=='completed':
                 return [{'轨迹':'T'+str(p['track']),'框':[round(v*100) for v in p['box']],'可见':True}
-                        for p in row['result']['detections'] if p.get('class')=='person' and p.get('track') is not None]
+                        for p in (row.get('result') or {}).get('detections',()) if p.get('class')=='person' and p.get('track') is not None]
         return []
 
     def _current(self):
@@ -263,8 +292,8 @@ class PeopleWorker:
                 {'track': key, 'box': row.box, 'last_seen': row.seen,
                  'presence': 'present' if row.present else 'not_seen',
                  'identity_at': row.checked or None, 'conflicted_at':row.disputed or None,
-                 'withheld_object_id':row.disputed_owner,
-                 'identity_evidence':list(row.support.values()),
+                 'withheld_object_id':row.disputed_owner,'disputed_frames':list(row.disputed_frames),
+                 'identity_evidence':list(row.support.values()),'before_crossing':row.match.get('before_crossing'),
                  'identity_status': 'conflict' if row.disputed else row.match.get('identity_status','unknown'),
                  'object_id': row.match.get('object_id', '') if not row.disputed else ''}
                 for key, row in self.tracks.items()], self.completed))

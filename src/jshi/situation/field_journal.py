@@ -279,6 +279,8 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
                     changes.append(
                         {
                             '处置': '补记当时',
+                            '类别': current['kind'],
+                            '对象': current['owner'],
                             '事实': target['id'],
                             '内容': item['内容'],
                             '依据': basis,

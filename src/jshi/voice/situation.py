@@ -300,7 +300,8 @@ def read(process, subject_id, session_id, refs, *, interaction_frame=None, visua
         profiles = getattr(process, 'profiles', None)
         labels = {p:profile.label for p in targets if profiles and (profile := profiles.get(p))}
         snap, questions = freeze_view(snap, questions, labels=labels)
-        organizer = getattr(getattr(process,'vision',None),'field_organizer',None)
+        from jshi.situation.environment import field_port
+        organizer = field_port(process,snap)
         if organizer:
             represented = set(snap.get('environment_assessment',{}).get('evidence', ()))
             represented.update(value for row in refs.values() for value in row.related)

@@ -153,7 +153,12 @@ def test_five_frame_service_marks_latest_detection_and_older_summary(tmp_path, m
         assert len(pages) == 5
         assert [p['facts']['距末帧秒数'] for p in pages] == [-2,-1.5,-1,-.5,0]
         assert face_started.wait(1)
-        assert all(set(p['facts']) == {'距末帧秒数'} for p in pages)
+        assert all(set(p['facts']) <= {'距末帧秒数','同期人体轨迹'} for p in pages)
+        assert any(p['facts'].get('同期人体轨迹') for p in pages)
+        for page in pages:
+            for track in page['facts'].get('同期人体轨迹',[]):
+                assert track['轨迹'].startswith('T') and len(track['框'])==4
+                assert track.get('距实见秒',0)>=0 and 'object_id' not in track
         from jshi.vision.brief_model import BriefModel
         writer = BriefModel(config)
         emitted = []

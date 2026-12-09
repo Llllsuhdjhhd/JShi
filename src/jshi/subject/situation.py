@@ -153,7 +153,8 @@ def freeze_situation(process, current, *, visual_initiative=False, visual_frame=
     if current.speaker and current.speaker.object_id and current.speaker.label:
         labels[current.speaker.object_id] = current.speaker.label
     snap, frozen = freeze_view(snap, frozen, chars=SHORT_VIEW_CHARS if short else VIEW_CHARS, labels=labels)
-    if organizer := getattr(getattr(process,'vision',None),'field_organizer',None):
+    from jshi.situation.environment import field_port
+    if organizer := field_port(process,snap):
         represented = set(snap.get('environment_assessment',{}).get('evidence', ()))
         if visual.get('frame'):
             represented.add(visual['frame'])
@@ -323,7 +324,8 @@ def apply_main_updates(process, turn):
     if turn.response.field_feedback:
         from jshi.situation.field import register
         snap = turn.current.situation_snapshot
-        organizer = getattr(getattr(process,'vision',None),'field_organizer',None)
+        from jshi.situation.environment import field_port
+        organizer = field_port(process,snap)
         if organizer and 'field_feedback_version' in snap:
             from jshi.voice.situation import Evidence
             clocks = {u.input_id:(u.recorded_end_at_ms or u.recorded_start_at_ms or u.received_at_ms or 0)/1000

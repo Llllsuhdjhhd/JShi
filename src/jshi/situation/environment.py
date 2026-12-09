@@ -52,25 +52,22 @@ def group_tracks(rows):
     return grouped
 
 
-class EnvironmentField:
-    def __init__(self, store, ask, slow_ask, *, original=None, session_for_time=None, on_error=None):
-        self.store, self.ask, self.slow_ask = store, ask, slow_ask
-        self.original, self.session_for_time, self.on_error = original, session_for_time, on_error
-        self.condition = Condition()
-        self.closed = False
-        self.threads = []
-        self.review_retry = 0
-        with store._transaction() as db:
-            journal.initialize(db)
-        from .field_upgrade import import_existing
+def field_port(process, snapshot):
+    running = getattr(getattr(process, 'vision', None), 'field_organizer', None)
+    if running:
+        return running
+    if snapshot and 'field_state' in snapshot:
+        return FieldInbox(process.situation)
+    return None
 
-        with store._transaction(write=True) as db:
-            import_existing(db)
-        store.environment_field = self
-        for lane in ('field', 'review'):
-            thread = Thread(target=self._worker, args=(lane,), name='environment-' + lane, daemon=True)
-            self.threads.append(thread)
-            thread.start()
+
+class FieldInbox:
+    """A frozen reading can return evidence even when the background model is stopped."""
+
+    def __init__(self, store, *, original=None):
+        self.store = store
+        self.original = original
+        self.condition = Condition()
 
     def submit(self, subject, session, source, event, at, material):
         parts = {
@@ -205,6 +202,31 @@ class EnvironmentField:
                 },
             )
 
+    def live(self, *args, **kwargs):
+        # Native readers freeze the inbox and the accepted state in the same SQLite transaction.
+        return ()
+
+
+class EnvironmentField(FieldInbox):
+    def __init__(self, store, ask, slow_ask, *, original=None, session_for_time=None, on_error=None):
+        super().__init__(store, original=original)
+        self.ask, self.slow_ask = ask, slow_ask
+        self.session_for_time, self.on_error = session_for_time, on_error
+        self.closed = False
+        self.threads = []
+        self.review_retry = 0
+        with store._transaction() as db:
+            journal.initialize(db)
+        from .field_upgrade import import_existing
+
+        with store._transaction(write=True) as db:
+            import_existing(db)
+        store.environment_field = self
+        for lane in ('field', 'review'):
+            thread = Thread(target=self._worker, args=(lane,), name='environment-' + lane, daemon=True)
+            self.threads.append(thread)
+            thread.start()
+
     def summary(self, subject, at, capture='', place_start=0):
         from jshi.vision.look_result import LookSummary
 
@@ -227,10 +249,6 @@ class EnvironmentField:
             item = json.loads(row['snapshot'])
             facts.append({'event': str(item['id']), 'section': item['kind'], 'text': item['text']})
         return LookSummary({}, facts, place_start)
-
-    def live(self, *args, **kwargs):
-        # Native readers freeze the inbox and the accepted state in the same SQLite transaction.
-        return ()
 
     def _worker(self, lane):
         while True:
@@ -326,19 +344,26 @@ class EnvironmentField:
         delays = [max(0.05, retry - now)] if retry else []
         if lane == 'review':
             delays.append(5)
-        return None, min(delays) if delays else None
+        return None, min([5, *delays])
 
     def _review_dispute(self, row):
         meta = json.loads(row['meta'])
         f = meta['feedback']
         with self.store._transaction() as db:
             old = db.execute(
-                'select text,source from field_inputs where subject=? and id in (select value from json_each(?))',
+                'select text,source,captured from field_inputs where subject=? and id in (select value from json_each(?))',
                 (row['subject'], journal.pack(f['sources'])),
             ).fetchall()
         material = {
             '原认识': f['text'],
-            '当时依据': [{'来源': r['source'], '原描述': r['text'][:400]} for r in old],
+            '当时依据': [
+                {
+                    '来源': r['source'],
+                    '原描述': r['text'][:400],
+                    '相对新证据秒': round(r['captured'] - row['captured'], 1),
+                }
+                for r in old
+            ],
             '新证据原话': f.get('新证据原话', []),
             '新观察': f.get('新观察', []),
             '快思考提请': row['text'],
@@ -448,6 +473,16 @@ class EnvironmentField:
                         '可见': p['presence'] == 'present',
                         '距末见秒': round(row['captured'] - p['last_seen'], 1),
                         '身份状态': p['identity_status'],
+                        **(
+                            {
+                                '交叉前依据': '已回查原帧与人体对应',
+                                '前后身份归属': '相同'
+                                if p['before_crossing']['object_id'] == p['object_id'] and p['object_id']
+                                else '分别记录',
+                            }
+                            if p.get('before_crossing')
+                            else {}
+                        ),
                         '称呼': meta.get('owners', {}).get(p.get('object_id'), ''),
                     }
                     for p in meta['tracks']
