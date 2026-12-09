@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; media-src 'self' file:; img-src 'self' file: data:; base-uri 'none'; form-action 'none'">
+  <title>匠石调试台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23264b3a'/%3E%3Cpath fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' d='m8 10 5 6-5 6m9 0h7'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+  <script defer src="init.js"></script>
+  <script defer src="data/manifest.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <a class="brand" href="#prompts">
+        <span id="brand-icon" class="brand-icon" aria-hidden="true"></span>
+        <span>匠石调试台 <small>JSHI INSPECTOR</small></span>
+      </a>
+      <nav id="navigation" aria-label="查看器导航"></nav>
+      <div class="sidebar-footer">
+        <button type="button" id="snapshot" class="snapshot">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span><strong>本地快照</strong><small id="snapshot-date">正在读取</small></span>
+          <span class="snapshot-arrow" aria-hidden="true">›</span>
+        </button>
+      </div>
+    </aside>
+    <main class="main">
+      <header class="topbar">
+        <div class="breadcrumb"><span>匠石</span><span aria-hidden="true">/</span><h1 id="heading"></h1></div>
+        <div class="top-actions">
+          <span class="readonly"><span class="status-dot"></span>只读</span>
+          <button type="button" id="filter-button" class="button" aria-controls="filters" aria-expanded="false">筛选</button>
+          <div class="filters" id="filters" hidden>
+            <label>分类<select id="category"></select></label>
+            <label id="source-filter">来源<select id="source-select"></select></label>
+            <label id="from-filter">开始日期<input id="from" type="date"></label>
+            <label id="to-filter">结束日期<input id="to" type="date"></label>
+            <button type="button" id="reset" class="text-button">清除筛选</button>
+          </div>
+          <button type="button" id="help" class="icon-button" title="快照信息" aria-label="快照信息">?</button>
+        </div>
+      </header>
+      <section id="workspace" class="workspace">
+        <section class="browser-list" aria-label="记录列表">
+          <div class="list-tools">
+            <label class="search"><span id="search-icon" aria-hidden="true"></span>
+              <input id="search" type="search" autocomplete="off" placeholder="搜索当前页面" aria-label="搜索当前页面">
+              <kbd title="搜索快捷键">/</kbd>
+            </label>
+            <div class="list-meta"><span id="list-label"></span><span id="list-count" aria-live="polite"></span></div>
+          </div>
+          <div id="records" class="records" tabindex="0" role="region" aria-label="记录"></div>
+        </section>
+        <section id="detail" class="detail" aria-label="记录详情" tabindex="0"></section>
+      </section>
+    </main>
+  </div>
+  <dialog id="snapshot-dialog">
+    <div class="dialog-title"><h2>快照信息</h2><form method="dialog"><button class="icon-button" aria-label="关闭">×</button></form></div>
+    <div id="snapshot-details"></div>
+  </dialog>
+  <div id="announcement" class="visually-hidden" role="status"></div>
+</body>
+</html>
