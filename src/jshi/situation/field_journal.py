@@ -1,0 +1,384 @@
+"""Durable evidence, versioned facts, and request-local views. All writes use the subject DB."""
+
+import json
+from hashlib import sha256
+from time import time
+
+from .field_protocol import COLUMN, COLUMNS
+from .budget import cost
+
+
+def pack(value):
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+
+
+def initialize(db):
+    db.executescript("""
+        create table if not exists field_inputs(
+          id integer primary key, subject text not null, session text not null, source text not null,
+          event text not null, part text not null, captured real not null, received real not null,
+          text text not null, meta text not null, lane text not null, urgent integer not null,
+          done integer not null default 0, retry real not null default 0, attempts integer not null default 0,
+          receipt text, unique(subject,session,source,event,part));
+        create index if not exists field_work on field_inputs(done,retry,urgent,id);
+        create index if not exists field_visit on field_inputs(subject,session,done,id);
+        create table if not exists field_pixels(hash text primary key, data blob not null);
+        create table if not exists field_frames(subject text, frame text, hash text not null, primary key(subject,frame));
+        create table if not exists field_facts(
+          id integer primary key, subject text not null, session text not null, version integer not null,
+          kind text not null, owner text not null, text text not null, gap text not null, captured real not null,
+          first_seen real, last_seen real, sources text not null, active integer not null);
+        create index if not exists field_fact_visit on field_facts(subject,session,active);
+        create table if not exists field_versions(
+          subject text, version integer, session text not null, created real not null, changes text not null,
+          inputs text not null, primary key(subject,version));
+        create table if not exists field_review_cursor(subject text primary key,version integer not null);
+        create table if not exists field_profiles(
+          id integer primary key,subject text not null,kind text not null,anchor text not null,name text not null,
+          category text not null default '',parent integer,relation text not null default '',active integer not null default 1);
+        create unique index if not exists field_owner_anchor on field_profiles(subject,kind,anchor) where anchor!='' and active=1;
+        create table if not exists field_experiences(
+          id integer primary key, profile integer not null,category text not null,content text not null,
+          basis text not null, active integer not null default 1);
+        create index if not exists field_experience_owner on field_experiences(profile,active);
+        create table if not exists field_review_receipts(subject text,through_version integer,
+          result text not null,primary key(subject,through_version));
+    """)
+
+    from .place_recall import initialize as initialize_places
+
+    initialize_places(db)
+    if 'last_error' not in {r[1] for r in db.execute('pragma table_info(field_inputs)')}:
+        db.execute("alter table field_inputs add column last_error text not null default ''")
+    columns = {r[1] for r in db.execute('pragma table_info(field_facts)')}
+    if 'details' not in columns:
+        db.execute("alter table field_facts add column details text not null default '{}'")
+    if 'basis_type' not in columns:
+        db.execute("alter table field_facts add column basis_type text not null default ''")
+    db.execute('''create table if not exists field_portrait_jobs(subject text,person text,frame text,
+        captured real,box text,traits text,description text,done integer default 0,primary key(subject,person,frame))''')
+    db.execute(
+        'create table if not exists field_fact_evidence(fact integer,input integer,primary key(fact,input))'
+    )
+    db.execute('''create table if not exists field_fact_history(subject text,session text,fact integer,version integer,
+        captured real not null,snapshot text not null,primary key(fact,version))''')
+    db.execute(
+        'create index if not exists field_history_at on field_fact_history(subject,session,captured,fact)'
+    )
+    db.execute(
+        'create table if not exists field_event_links(fact integer,event integer,primary key(fact,event))'
+    )
+
+
+def save_pixels(db, subject, frames):
+    for frame, image in frames.items():
+        digest = sha256(image).hexdigest()
+        db.execute('insert or ignore into field_pixels values(?,?)', (digest, image))
+        db.execute('insert or ignore into field_frames values(?,?,?)', (subject, frame, digest))
+
+
+def version(db, subject):
+    return db.execute(
+        'select coalesce(max(version),0) from field_versions where subject=?', (subject,)
+    ).fetchone()[0]
+
+
+def facts(db, subject, session):
+    return [
+        dict(r)
+        for r in db.execute(
+            'select * from field_facts where subject=? and session=? and active=1 order by captured desc,id',
+            (subject, session),
+        )
+    ]
+
+
+def aliases(rows):
+    result = {}
+    counts = {'Q': 0, 'F': 0}
+    for r in rows:
+        prefix = 'Q' if r['kind'] == '疑问' else 'F'
+        counts[prefix] += 1
+        result[prefix + str(counts[prefix])] = r
+    return result
+
+
+def snapshot(db, subject, session):
+    rows = aliases(facts(db, subject, session))
+    proof_ids = {json.loads(r['sources'])[-1] for r in rows.values() if json.loads(r['sources'])}
+    proof = {
+        r['id']: r
+        for r in db.execute(
+            'select id,source,text from field_inputs where subject=? and id in (select value from json_each(?))',
+            (subject, pack(sorted(proof_ids))),
+        )
+    }
+    for r in rows.values():
+        refs = json.loads(r['sources'])
+        if refs and (source := proof.get(refs[-1])):
+            r['proof'] = {'来源': source['source'], '材料摘录': source['text'][:72]}
+    by_id = {r['id']: code for code, r in rows.items()}
+    for fact, event in db.execute(
+        'select l.fact,l.event from field_event_links l join field_facts f on l.fact=f.id where f.subject=? and f.session=? and f.active=1',
+        (subject, session),
+    ):
+        if fact in by_id and event in by_id:
+            rows[by_id[fact]].setdefault('events', []).append(by_id[event])
+    pending = db.execute(
+        """select source,part,captured,text,lane,meta from field_inputs
+                    where subject=? and session=? and done=0 order by urgent desc,id""",
+        (subject, session),
+    )
+    unprocessed = []
+    for row in pending:
+        evidence = json.loads(row['meta'])
+        item = {
+            '来源': row['source'],
+            '涉及': row['part'],
+            '采集': row['captured'],
+            '线索': row['text'],
+            '状态': '待慢思考复核' if row['lane'] == 'slow' else '待整理',
+        }
+        if evidence.get('conflicts'):
+            item['待核身份'] = evidence['conflicts']
+        unprocessed.append(item)
+    return {'version': version(db, subject), 'facts': rows, 'pending': unprocessed}
+
+
+def coverage(db, subject, session, refs):
+    if not refs:
+        return {}
+    rows = db.execute(
+        """select distinct src.value as origin,i.part,i.done,i.receipt,i.lane
+        from field_inputs i join json_each(i.meta,'$.evidence') src
+        where i.subject=? and i.session=? and src.value in (select value from json_each(?)) order by i.id""",
+        (subject, session, pack(list(refs))),
+    )
+    result = {}
+    for row in rows:
+        status = '待慢思考复核' if row['lane'] == 'slow' else '待整理'
+        if row['done']:
+            receipt = json.loads(row['receipt'] or '[]')
+            status = (
+                '、'.join(dict.fromkeys(r.get('操作', '已处理') for r in receipt))
+                if isinstance(receipt, list)
+                else '已处理'
+            )
+        label = row['part'] + ' · ' + status
+        values = result.setdefault(row['origin'], [])
+        if label not in values:
+            values.append(label)
+    return result
+
+
+def describe_fact(row):
+    out = {'类别': row['kind'], '对象': row['owner'], '内容': row['text']}
+    if row.get('basis_type'):
+        out['依据性质'] = row['basis_type']
+    if row.get('proof'):
+        out['最近依据'] = row['proof']
+    if detail := json.loads(row.get('details', '{}')):
+        out['细项'] = detail
+    if row.get('events'):
+        out['关联经过'] = row['events']
+    if row['kind'] == '疑问':
+        out['疑问'] = out.pop('内容')
+        out['状态'] = '待弄清'
+    if row['gap']:
+        out['缺口'] = row['gap']
+    from datetime import datetime
+
+    for key, label in (('captured', '依据时刻'), ('first_seen', '首次实见'), ('last_seen', '末次实见')):
+        if row.get(key):
+            out[label] = datetime.fromtimestamp(row[key]).strftime('%Y-%m-%d %H:%M:%S')
+    return out
+
+
+def view(state, limit):
+    result = {k: {} for k in COLUMNS}
+    grouped = {k: [] for k in COLUMNS}
+    for ref, row in state['facts'].items():
+        grouped[COLUMN[row['kind']]].append((ref, row))
+    for i in range(max(map(len, grouped.values()), default=0)):
+        for section, rows in grouped.items():
+            if i < len(rows):
+                key, row = rows[i]
+                result[section][key] = describe_fact(row)
+                if cost(result) > limit:
+                    del result[section][key]
+    return result
+
+
+def uncovered(state):
+    from datetime import datetime
+
+    result = []
+    latest = None
+    for row in state['pending']:
+        signature = {k: v for k, v in row.items() if k != '采集'}
+        stamp = datetime.fromtimestamp(row['采集']).strftime('%m-%d %H:%M:%S')
+        if signature == latest:
+            result[-1]['重复采样数'] = result[-1].get('重复采样数', 1) + 1
+            result[-1]['末次采集'] = stamp
+        else:
+            result.append({**signature, '采集': stamp})
+            latest = signature
+    return result
+
+
+def questions(state, previous, limit):
+    shown = view(state, limit)['未解疑问']
+    rows = {key: state['facts'][key] for key in shown}
+    return {
+        **previous,
+        'refs': {key: r['id'] for key, r in rows.items()},
+        'versions': {r['id']: r['version'] for r in rows.values()},
+        'targets_by_ref': {},
+        'ask_guard': (),
+        'context': {
+            key: {'疑问': r['text'], '对象': r['owner'], '缺口': r['gap'], '状态': '待弄清'}
+            for key, r in rows.items()
+        },
+    }
+
+
+def commit_field(db, subject, session, batch, targets, actions, base_version):
+    if version(db, subject) != base_version:
+        return False
+    number = base_version + 1
+    changes = []
+    event_ids = {}
+    links = []
+    for key, items in actions.items():
+        origin = batch[key]
+        receipt = []
+        for item in items:
+            op = item['操作']
+            target = targets.get(item['目标'])
+            cited = [batch[c] for c in dict.fromkeys(item['依据'])]
+            if key not in item['依据']:
+                raise ValueError('处置须引用本条材料')
+            basis = list(dict.fromkeys(i for r in cited for i in r.get('members', [r['id']])))
+            stamp = max(r['captured'] for r in cited)
+            receipt.append({'操作': op, '目标': target['id'] if target else None, '依据': basis})
+            if op == '不写':
+                continue
+            if op in ('修正', '补充', '刷新', '撤回', '已解决') and not target:
+                raise ValueError('变更缺少原条目')
+            if op == '新增' and target or target and target['kind'] != item['类别']:
+                raise ValueError('事实类别或新增目标无效')
+            question_sources = [json.loads(r['meta']).get('feedback', {}) for r in cited]
+            answers = {f['target'] for f in question_sources if f.get('kind') in ('部分解决', '已解决')}
+            if item['类别'] == '疑问' and answers and target and target['id'] not in answers:
+                raise ValueError('答复只能处置对应疑问')
+            if op == '已解决' and item['类别'] != '疑问':
+                raise ValueError('已解决须引用原疑问')
+            if target:
+                current = db.execute('select * from field_facts where id=?', (target['id'],)).fetchone()
+                if not current['active'] or stamp < current['captured']:
+                    changes.append(
+                        {
+                            '处置': '补记当时',
+                            '事实': target['id'],
+                            '内容': item['内容'],
+                            '依据': basis,
+                            '时刻': stamp,
+                        }
+                    )
+                    continue
+            seen = stamp if item['实见人体'] and item['类别'] == '人物现况' else None
+            first_seen = min(r.get('start', r['captured']) for r in cited) if seen else None
+            if target:
+                updated = op not in ('刷新', '撤回', '已解决')
+                text = item['内容'] if updated else current['text']
+                owner = item['对象'] if updated else current['owner']
+                gap = item['缺口'] if updated else current['gap']
+                merged = list(dict.fromkeys([*json.loads(current['sources']), *basis]))
+                db.execute(
+                    """update field_facts set version=?,owner=?,text=?,gap=?,captured=?,
+                      first_seen=coalesce(first_seen,?),last_seen=coalesce(?,last_seen),sources=?,active=? where id=?""",
+                    (
+                        number,
+                        owner,
+                        text,
+                        gap,
+                        stamp,
+                        first_seen,
+                        seen,
+                        pack(merged[-32:]),
+                        int(op not in ('撤回', '已解决')),
+                        target['id'],
+                    ),
+                )
+                ident = target['id']
+            else:
+                if not item['内容'].strip():
+                    raise ValueError('新增认识为空')
+                ident = db.execute(
+                    'insert into field_facts(subject,session,version,kind,owner,text,gap,captured,first_seen,last_seen,sources,active) values(?,?,?,?,?,?,?,?,?,?,?,1)',
+                    (
+                        subject,
+                        session,
+                        number,
+                        item['类别'],
+                        item['对象'],
+                        item['内容'],
+                        item['缺口'],
+                        stamp,
+                        first_seen,
+                        seen,
+                        pack(basis),
+                    ),
+                ).lastrowid
+            if not target or updated:
+                db.execute(
+                    'update field_facts set details=?,basis_type=? where id=?',
+                    (pack(item['细项']), item['依据性质'], ident),
+                )
+            if item['类别'] == '经过':
+                event_ids.setdefault(key, []).append(ident)
+            links.extend((ident, ref) for ref in item['关联经过'])
+            receipt[-1]['目标'] = ident
+            db.executemany(
+                'insert or ignore into field_fact_evidence values(?,?)', [(ident, i) for i in basis]
+            )
+            saved = dict(db.execute('select * from field_facts where id=?', (ident,)).fetchone())
+            db.execute(
+                'insert or replace into field_fact_history values(?,?,?,?,?,?)',
+                (subject, session, ident, number, stamp, pack(saved)),
+            )
+            changes.append(
+                {
+                    '处置': op,
+                    '事实': ident,
+                    '类别': saved['kind'],
+                    '对象': saved['owner'],
+                    '内容': saved['text'],
+                    '缺口': saved['gap'],
+                    '依据': basis,
+                    '时刻': stamp,
+                    '快照': saved,
+                }
+            )
+        db.executemany(
+            'update field_inputs set done=1,receipt=? where id=?',
+            [(pack(receipt), i) for i in origin.get('members', [origin['id']])],
+        )
+    for ident, ref in links:
+        related = event_ids.get(ref, []) if ref in batch else [targets[ref]['id']]
+        for event in related:
+            if event != ident:
+                db.execute('insert or ignore into field_event_links values(?,?)', (ident, event))
+    if changes:
+        db.execute(
+            'insert into field_versions values(?,?,?,?,?,?)',
+            (
+                subject,
+                number,
+                session,
+                time(),
+                pack(changes),
+                pack([i for r in batch.values() for i in r.get('members', [r['id']])]),
+            ),
+        )
+    return True

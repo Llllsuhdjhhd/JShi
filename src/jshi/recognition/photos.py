@@ -2,6 +2,8 @@
 from io import BytesIO
 from pathlib import Path
 import sqlite3
+import os
+from . import portrait_budget
 from time import time
 from hashlib import sha256
 import json
@@ -11,8 +13,24 @@ MANUAL_PHOTO_SUPPORT = '人工独立设置参考照'
 
 
 class PersonPhotos:
-    def __init__(self, root):
+    def __init__(self, root, *, budget_bytes=None):
         self.path = Path(root) / 'person_photos.sqlite3'
+        self.default_budget = int(os.getenv('JSHI_PERSON_PORTRAIT_BYTES','10000000') if budget_bytes is None else budget_bytes)
+        if self.default_budget <= 0:
+            raise ValueError('人物肖像预算须为正数')
+
+    def set_budget(self, subject, person, capacity):
+        if type(capacity) is not int or capacity <= 0:
+            raise ValueError('人物肖像预算须为正整数')
+        self.path.parent.mkdir(parents=True,exist_ok=True)
+        with sqlite3.connect(self.path,timeout=3) as db:
+            db.execute('begin immediate')
+            portrait_budget.initialize(db)
+            db.execute('create table if not exists person_photos(subject_id text, object_id text, image blob not null, updated real not null, primary key(subject_id,object_id))')
+            db.execute('insert or replace into portrait_budget values(?,?,?)',(subject,person,capacity))
+            if db.execute("select 1 from sqlite_master where name='person_photo_history'").fetchone():
+                portrait_budget.enforce(db,subject,person,self.default_budget)
+
 
     def get(self, subject_id, object_id):
         if not self.path.is_file():
@@ -26,7 +44,7 @@ class PersonPhotos:
         return bytes(row[0]) if row else None
 
     def put(self, subject_id, object_id, data, *, captured=None, frame='', snapshot='',
-            box=None, basis='manual', evidence=(), status='confirmed', event_ids=()):
+            box=None, basis='manual', evidence=(), status='confirmed', event_ids=(), observations=()):
         from PIL import Image, ImageOps
         if not data or len(data) > 8_000_000:
             raise ValueError('人物照片须小于 8 MB')
@@ -39,6 +57,7 @@ class PersonPhotos:
                     raise ValueError('人物照片区域无效')
                 image = image.crop((int(box[0]*image.width),int(box[1]*image.height),int(box[2]*image.width),int(box[3]*image.height)))
                 if min(image.size) < 8: raise ValueError('人物照片区域过小')
+            appearance = bytes(v//48 for v in image.resize((3,3)).tobytes()).hex()
             image.thumbnail((1200, 1200))
             out = BytesIO()
             image.save(out, 'JPEG', quality=85)
@@ -54,6 +73,8 @@ class PersonPhotos:
         encoded = out.getvalue()
         photo_id = sha256((subject_id+'\0'+object_id+'\0').encode()+encoded).hexdigest()
         with sqlite3.connect(self.path, timeout=3) as c:
+            c.execute('begin immediate')
+            portrait_budget.initialize(c)
             c.execute('create table if not exists person_photos(subject_id text, object_id text, image blob not null, updated real not null, primary key(subject_id,object_id))')
             c.execute('''create table if not exists person_photo_history(id text primary key, subject_id text,
                 object_id text, image blob, captured real, last_seen real, frame text, snapshot text,
@@ -63,13 +84,11 @@ class PersonPhotos:
                 c.execute("update person_photo_history set captured=null where frame='' and basis='manual'")
                 c.execute('pragma user_version=1')
             # Migrate previously selected photos without losing them on the first update.
-            for subject, obj, old, at in c.execute('select * from person_photos').fetchall():
+            for subject, obj, old, at in c.execute('select * from person_photos p where not exists (select 1 from person_photo_history h where h.subject_id=p.subject_id and h.object_id=p.object_id)').fetchall():
                 old_id = sha256((subject+'\0'+obj+'\0').encode()+old).hexdigest()
                 c.execute('insert or ignore into person_photo_history values(?,?,?,?,?,?,?,?,?,?,?,?,?)',
                     (old_id,subject,obj,old,None,at,'','', 'null','manual','[]','confirmed','[]'))
             existing = c.execute('select status,event_ids,evidence,basis from person_photo_history where id=?',(photo_id,)).fetchone()
-            if not existing and c.execute('select coalesce(sum(length(image)),0) from person_photo_history').fetchone()[0] + len(encoded) > 512*1024*1024:
-                raise ValueError('人物照片记忆已达到512 MB上限')
             if existing:
                 status = 'confirmed' if 'confirmed' in (status,existing[0]) else 'candidate'
                 event_ids = sorted(set(event_ids)|set(json.loads(existing[1])))
@@ -82,13 +101,13 @@ class PersonPhotos:
                 do update set last_seen=max(last_seen,excluded.last_seen),captured=coalesce(captured,excluded.captured),status=excluded.status,
                 event_ids=excluded.event_ids,evidence=excluded.evidence''',
                 (photo_id,subject_id,object_id,encoded,captured,captured if captured is not None else received,frame,snapshot,json.dumps(box),basis,json.dumps(evidence,ensure_ascii=False),status,json.dumps(list(event_ids))))
-            if basis == 'period_face_match':
-                c.execute("""delete from person_photo_history where subject_id=? and object_id=?
-                    and basis='period_face_match' and status='candidate' and id not in (
-                    select id from person_photo_history where subject_id=? and object_id=? and basis='period_face_match'
-                    and status='candidate' order by captured desc limit 2)""",(subject_id,object_id,subject_id,object_id))
-            if status == 'confirmed':
-                c.execute('insert or replace into person_photos values(?,?,?,?)',(subject_id,object_id,encoded,time()))
+            previous=c.execute('select observations from portrait_traits where id=?',(photo_id,)).fetchone()
+            traits=set(json.loads(previous[0])) if previous else set()
+            traits.update(str(v) for v in observations if v)
+            c.execute('insert or replace into portrait_traits values(?,?,?)',(photo_id,appearance,json.dumps(sorted(traits),ensure_ascii=False)))
+            portrait_budget.enforce(c,subject_id,object_id,self.default_budget)
+            if not c.execute('select 1 from person_photo_history where id=?',(photo_id,)).fetchone():
+                return None
         return photo_id
 
     def list(self, subject_id, object_id, *, confirmed_only=False):
@@ -105,6 +124,11 @@ class PersonPhotos:
                              basis='manual',evidence=[],status='confirmed',event_ids=[])]
             known_clock = c.execute('pragma user_version').fetchone()[0] >= 1
             rows = [dict(r) for r in c.execute('select id,captured,last_seen,frame,snapshot,box,basis,evidence,status,event_ids from person_photo_history where subject_id=? and object_id=?'+(" and status='confirmed'" if confirmed_only else '')+' order by captured desc limit 200',(subject_id,object_id))]
+            if c.execute("select 1 from sqlite_master where name='portrait_traits'").fetchone():
+                for row in rows:
+                    traits=c.execute('select observations from portrait_traits where id=?',(row['id'],)).fetchone()
+                    row['observations']=json.loads(traits[0]) if traits else []
+                    row['original_descriptions']=[item[0] for item in c.execute('select description from portrait_descriptions where subject=? and frame=? order by rowid',(subject_id,row['frame']))]
         for row in rows:
             if not known_clock and not row['frame'] and row['basis']=='manual':
                 row['captured']=None
@@ -116,6 +140,8 @@ class PersonPhotos:
             return
         with sqlite3.connect(self.path,timeout=3) as c:
             if c.execute("select 1 from sqlite_master where name='person_photo_history'").fetchone():
+                portrait_budget.initialize(c)
+                c.execute('insert or ignore into portrait_descriptions select ?,?,? where exists(select 1 from person_photo_history where subject_id=? and frame=?)',(subject,frame,description,subject,frame))
                 c.execute('create table if not exists photo_scene(subject text,frame text,description text,primary key(subject,frame))')
                 c.execute("""insert or replace into photo_scene select ?,?,? where exists
                     (select 1 from person_photo_history where subject_id=? and frame=?)""",(subject,frame,description[:1000],subject,frame))

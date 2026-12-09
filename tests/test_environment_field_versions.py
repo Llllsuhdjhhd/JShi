@@ -1,0 +1,404 @@
+from io import BytesIO
+from threading import Event
+from time import monotonic, sleep, time
+
+from PIL import Image
+
+from jshi.situation import field_journal as journal, field_experience as experience
+from jshi.situation.environment import EnvironmentField
+from jshi.situation.field import PLACE, EVENTS
+from jshi.situation.store import SituationStore
+from jshi.voice.situation import Evidence
+
+
+def wait_for(test):
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        if result := test():
+            return result
+        sleep(0.02)
+    raise AssertionError('后台未在隔离测试时限内完成')
+
+
+def jpeg(color):
+    out = BytesIO()
+    Image.new('RGB', (48, 48), color).save(out, 'JPEG')
+    return out.getvalue()
+
+
+def update(key, kind='物品与状况', op='新增', target='新', text='入口有一排衣架'):
+    return {
+        '操作': op,
+        '目标': target,
+        '类别': kind,
+        '对象': '服装店',
+        '内容': text,
+        '缺口': '',
+        '依据性质': '目击',
+        '实见人体': False,
+        '依据': [key],
+        '细项': {},
+        '关联经过': [],
+    }
+
+
+def test_pending_same_original_late_arrival_feedback_and_restart(tmp_path):
+    store = SituationStore(tmp_path / 'isolated.db')
+    started, release = Event(), Event()
+    errors = []
+    verdicts = []
+
+    def ask(prompt, *, material: dict, response_schema):
+        incoming = material['新材料']
+        started.set()
+        assert release.wait(4)
+        out = {}
+        for key, item in incoming.items():
+            source = item['来源']
+            if source == '快看':
+                out[key] = [update(key), update(key, '疑问', text='衣架旁是哪一个出口？')]
+            elif source == '慢看':
+                out[key] = [update(key, '经过', text='有人走到门边')]
+            elif source == '乱序':
+                target = next(k for k, r in material['旧场'].items() if r['类别'] == '物品与状况')
+                out[key] = [update(key, op='修正', target=target, text='过去的观察')]
+            elif source == '快思考':
+                ref = item['反馈']['对应项']
+                out[key] = [update(key, '疑问', '已解决', ref, '北门')]
+            else:
+                out[key] = [update(key, op='不写')]
+        return out
+
+    def slow(subject, prompt, *, material, response_schema):
+        verdicts.append(material)
+        return {'结论': '排除', '涉及对象与时段': '本次出口', '理由': '原话支持北门'}
+
+    def read():
+        with store._transaction() as db:
+            return journal.snapshot(db, 'stone', 'visit')
+
+    def finished():
+        state = read()
+        return state if state['version'] and not state['pending'] else None
+
+    engine = EnvironmentField(
+        store, ask, slow, original=lambda *_: jpeg('blue'), on_error=lambda *e: errors.append(e)
+    )
+    t = time()
+    try:
+        engine.submit('stone', 'visit', '快看', 'frame', t, {PLACE: '有衣架', 'evidence': ['frame']})
+        assert started.wait(2)
+        engine.submit('stone', 'visit', '慢看', 'frame', t, {EVENTS: '有人走到门边', 'evidence': ['frame']})
+        assert len(read()['pending']) == 2 and read()['version'] == 0
+        release.set()
+        initial = wait_for(finished)
+        engine.submit('stone', 'visit', '乱序', 'earlier', t - 20, {PLACE: '过去的观察', 'urgent': True})
+        later = wait_for(finished)
+        assert later['version'] > initial['version']
+        fact = next(k for k, r in initial['facts'].items() if r['kind'] == '物品与状况')
+        assert later['facts'][fact]['text'] == '入口有一排衣架'
+        frozen = journal.questions(initial, {}, 3000)
+        snap = {'field_state': initial, 'environment_fact_refs': [fact]}
+        evidence = {'I1': Evidence('utterance', t + 1, text='是北门')}
+        reply = {
+            '类型': '回答',
+            '问题': 'Q1',
+            '进度': '已解决',
+            '内容': '北门',
+            '记入': '所处环境',
+            '场版本': initial['version'],
+            '新证据': ['I1'],
+        }
+        conflict = {
+            '类型': '矛盾',
+            '事实': fact,
+            '对象': '门边',
+            '原说法': '有衣架',
+            '新线索': '可能没有',
+            '场版本': initial['version'],
+            '新证据': ['I1'],
+        }
+        engine.feedback('stone', 'visit', '快思考', 'turn', snap, frozen, evidence, [reply, conflict])
+        wait_for(lambda: verdicts and finished())
+        assert verdicts[0]['新证据原话'] == ['是北门']
+        assert not any(r['kind'] == '疑问' for r in read()['facts'].values())
+        engine.feedback('stone', 'visit', '快思考', 'turn', snap, frozen, evidence, [reply, conflict])
+        assert not read()['pending']
+        with store._transaction() as db:
+            assert db.execute('select count(*) from field_pixels').fetchone()[0] == 1
+            assert (
+                db.execute(
+                    "select count(*) from field_inputs where source='慢思考复核' and done=1"
+                ).fetchone()[0]
+                == 1
+            )
+            assert db.execute("select count(*) from field_versions").fetchone()[0] >= 3
+        assert not errors
+    finally:
+        release.set()
+        engine.close()
+    assert not any(th.is_alive() for th in engine.threads)
+    with SituationStore(store.path)._transaction() as db:
+        assert journal.snapshot(db, 'stone', 'visit')['version'] == read()['version']
+
+
+def test_incremental_experience_and_originals(tmp_path):
+    store = SituationStore(tmp_path / 'review.db')
+    with store._transaction() as db:
+        journal.initialize(db)
+    data = jpeg('green')
+    with store._transaction(write=True) as db:
+        journal.save_pixels(db, 's', {'frame': data})
+        source = db.execute(
+            """insert into field_inputs(subject,session,source,event,part,captured,received,text,meta,lane,urgent,done)
+            values('s','v','慢看','f','所处环境',10,10,'当时原描述',?,'field',0,1)""",
+            (journal.pack({'place': 'mall', 'place_name': '商场', 'evidence': ['frame']}),),
+        ).lastrowid
+
+        def version(n):
+            db.execute(
+                "insert into field_versions values('s',?,'v',?,?,?)",
+                (
+                    n,
+                    time(),
+                    journal.pack([{'处置': '新增', '内容': '衣架', '依据': [source]}]),
+                    journal.pack([source]),
+                ),
+            )
+
+        for i in range(1, 11):
+            version(i)
+        assert experience.due(db, time())['n'] == 10
+
+    def ask(prompt, *, material, response_schema):
+        first = not material['已有条目']
+        return {
+            k: [
+                {
+                    '操作': '新增' if first and k == 'V1' else '跳过',
+                    '档案': 'L1',
+                    '称呼': '商场',
+                    '地点类型': '商场',
+                    '上级': '无',
+                    '位置关系': '',
+                    '替换地点': '无',
+                    '肖像所见': [],
+                    '目标': '新',
+                    '类别': '典型陈设',
+                    '内容': '入口有衣架',
+                    '依据': [k],
+                }
+            ]
+            for k in material['待回顾']
+        }
+
+    experience.review(store, 's', ask)
+    with store._transaction(write=True) as db:
+        assert experience.recall(db, 's', [('place', 'mall')])[0]['经验条目'] == [
+            {'类别': '典型陈设', '内容': '入口有衣架'}
+        ]
+        assert db.execute('select description from field_place_views').fetchone()[0] == '当时原描述'
+        version(11)
+        assert not experience.due(db, time())
+        assert experience.due(db, time() + 601)
+    experience.review(store, 's', ask)
+    with store._transaction() as db:
+        assert db.execute('select count(*) from field_experiences').fetchone()[0] == 1
+        assert not experience.due(db, time() + 601)
+
+
+def test_individual_portrait_budget(tmp_path):
+    from jshi.recognition.photos import PersonPhotos
+
+    photos = PersonPhotos(tmp_path)
+    owned = []
+    for year, color in [(2016, 'red'), (2021, 'green'), (2026, 'blue')]:
+        from datetime import datetime, timezone
+
+        stamp = datetime(year, 1, 1, tzinfo=timezone.utc).timestamp()
+        owned.append(
+            photos.put(
+                's',
+                'a',
+                jpeg(color),
+                captured=stamp,
+                frame=str(year),
+                observations=['微笑' if year == 2016 else '侧面'],
+            )
+        )
+    other = photos.put('s', 'b', jpeg('yellow'))
+    limit = max(len(photos.image('s', 'a', i)) for i in owned) * 2
+    photos.set_budget('s', 'a', limit)
+    gallery = photos.list('s', 'a')
+    assert len(gallery) == 2 and sum(len(photos.image('s', 'a', r['id'])) for r in gallery) <= limit
+    assert photos.image('s', 'b', other)
+    photos.note_frame('s', gallery[0]['frame'], '当时的原始观察')
+    assert '当时的原始观察' in photos.list('s', 'a')[0]['original_descriptions']
+
+
+def test_normal_camera_handoff_to_both_thinkers_and_related_event(tmp_path):
+    from jshi.vision import VisionConfig, VisionService, VisionStore
+    from jshi.subject import SubjectProcess
+    from jshi.models.prompt import build_user
+    from jshi.voice.situation import read
+    from tests.test_write_zone_split import ReplyModel, runtime
+    from tests.test_main_situation import utterance
+
+    received = []
+
+    class Thinking(ReplyModel):
+        def generate(self, request):
+            received.append(build_user(request))
+            return super().generate(request)
+
+    waiting, release = Event(), Event()
+
+    class Vision:
+        def background_json(self, prompt, *, material, response_schema, images=()):
+            if any(r['原描述'] == '待整理的橱窗' for r in material['新材料'].values()):
+                waiting.set()
+                assert release.wait(5)
+            out = {}
+            for key in material['新材料']:
+                event = update(key, '经过', text='店员将衣架移到入口')
+                fact = update(key, text='入口现在有衣架')
+                fact['关联经过'] = [key]
+                out[key] = [event, fact]
+            return out
+
+    thinking = Thinking()
+    initial, repo = runtime(tmp_path, thinking, None)
+    conf = VisionConfig(cloud_enabled=True, brief_enabled=False)
+    camera = VisionService(VisionStore(tmp_path / 'vision', conf), conf, model=Vision())
+    process = SubjectProcess(repo, initial.identities, thinking, vision=camera)
+    process.visual_field_session = lambda at: 'visit'
+    at = time()
+    try:
+        camera.on_field_material('stone', 'first', at, '快看', {PLACE: '看到店员和衣架', 'capture_id': 'cam'})
+        wait_for(lambda: process.situation.current('stone', 'visit')['field_state']['version'])
+        camera.on_field_material('stone', 'next', at + 1, '慢看', {PLACE: '待整理的橱窗', 'urgent': True})
+        assert waiting.wait(2)
+        fast = read(process, 'stone', 'visit', {'I1': Evidence('speech', at, text='信封里的原话')}).material(
+            four_sections=True
+        )
+        assert fast['待整理证据'][0]['线索'] == '待整理的橱窗'
+        fact = next(iter(fast['当前环境场']['所处环境'].values()))
+        assert fact['关联经过'][0] in fast['当前环境场']['近期经过']
+        envelope = utterance('visit', '信封里的原话')
+        process.experience('stone', envelope.text, envelope=envelope, defer_write=True)
+        assert all(t in received[-1] for t in ('待整理的橱窗', '入口现在有衣架', '信封里的原话'))
+        assert camera.field_organizer.summary('stone', at, 'cam')['已知发现']
+    finally:
+        release.set()
+        camera.close()
+
+
+def test_legacy_field_import_restarts_without_duplicate_records(tmp_path):
+    from jshi.situation.questions import QuestionLedger
+    from jshi.situation.field import record_observation, QUESTIONS
+
+    store = SituationStore(tmp_path / 'old.db')
+    ledger = QuestionLedger(store.path)
+    record_observation(
+        store, ledger, 'one', 'old', '慢看', 'first', time(), {PLACE: '旧场的木门', QUESTIONS: '门外是哪？'}
+    )
+    for _ in range(2):
+        engine = EnvironmentField(store, lambda *a, **k: {}, lambda *a, **k: {})
+        try:
+            state = store.current('one', 'old')['field_state']
+            assert len(state['facts']) == 2 and state['version'] == 1
+            assert {r['text'] for r in state['facts'].values()} == {'旧场的木门', '门外是哪？'}
+        finally:
+            engine.close()
+
+
+def test_recall_compares_original_and_requires_a_confirmed_candidate(tmp_path):
+    from jshi.situation import place_recall
+
+    store = SituationStore(tmp_path / 'match.db')
+    with store._transaction() as db:
+        journal.initialize(db)
+    pixels = jpeg('purple')
+    with store._transaction(write=True) as db:
+        ident = db.execute(
+            "insert into field_profiles(subject,kind,anchor,name,category) values('s','place','one','一楼服装店','店')"
+        ).lastrowid
+        journal.save_pixels(db, 's', {'old': pixels, 'current': jpeg('pink')})
+        place_recall.remember(
+            db,
+            ident,
+            's',
+            [{'source': '慢看', 'text': '收银台左侧有立柱', 'meta': journal.pack({'evidence': ['old']})}],
+        )
+
+    def decide(prompt, *, material, images, response_schema):
+        assert material['候选地点']['L1']['原描述'] == ['收银台左侧有立柱']
+        assert len(images) == 2 and images[-1][1] == pixels
+        return {'所在': choice, '支持与反证': '比较立柱和门口的位置'}
+
+    for choice, expected in [('未知', ''), ('L1', 'one')]:
+        result = place_recall.recognize(
+            store, 's', {'source': '慢看', 'text': '镜头正对立柱'}, {'evidence': ['current']}, decide
+        )
+        assert result['recognized_unit'] == expected
+
+
+def test_place_capacity_hierarchy_and_same_names_are_separate(tmp_path):
+    store = SituationStore(tmp_path / 'capacity.db')
+    with store._transaction() as db:
+        journal.initialize(db)
+    with store._transaction(write=True) as db:
+        for i in range(100):
+            db.execute(
+                "insert into field_profiles(subject,kind,anchor,name) values('s','place',?,?)",
+                (str(i), '店' + str(i)),
+            )
+        db.execute(
+            "insert into field_profiles(subject,kind,anchor,name) values('s','person','friend','阿慧')"
+        )
+        meta = {'place': '0', 'place_name': '商场', 'evidence': ['frame']}
+        source = db.execute(
+            """insert into field_inputs(subject,session,source,event,part,captured,received,text,meta,lane,urgent,done)
+            values('s','trip','慢看','frame','所处环境',10,10,'两家同名花店分处扶梯两侧',?,'field',0,1)""",
+            (journal.pack(meta),),
+        ).lastrowid
+        db.execute(
+            "insert into field_versions values('s',1,'trip',?,?,?)",
+            (
+                time(),
+                journal.pack([{'处置': '新增', '内容': '扶梯两侧各有一家花店', '依据': [source]}]),
+                journal.pack([source]),
+            ),
+        )
+
+    def decide(prompt, *, material, response_schema):
+        assert material['地点容量'] == {'最多': 100, '在用': 100}
+
+        def unit(code, victim, where):
+            return {
+                '操作': '新增',
+                '档案': code,
+                '目标': '新',
+                '称呼': '花店',
+                '替换地点': victim,
+                '上级': 'L1',
+                '地点类型': '店铺',
+                '位置关系': where,
+                '类别': '典型陈设',
+                '内容': '有鲜切花冷柜',
+                '依据': ['V1'],
+                '肖像所见': [],
+            }
+
+        return {'V1': [unit('新地点', 'L2', '扶梯左侧'), unit('新地点2', 'L3', '扶梯右侧')]}
+
+    experience.review(store, 's', decide)
+    with store._transaction() as db:
+        active = experience.active_profiles(db, 's')
+        assert sum(p['kind'] == 'place' for p in active) == 100
+        assert sum(p['kind'] == 'person' for p in active) == 1
+        shops = [p for p in active if p['name'] == '花店']
+        assert len({p['anchor'] for p in shops}) == 2
+        assert {p['relation'] for p in shops} == {'扶梯左侧', '扶梯右侧'}
+        assert len({p['parent'] for p in shops}) == 1
+        assert experience.recall(db, 's', [('place', shops[0]['anchor'])])[0]['上级'] == '店0'

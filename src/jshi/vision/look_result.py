@@ -6,7 +6,8 @@ LOOK_JUDGMENT = (
     '先独立观察当前取景。当前有可辨人体或局部才填画面人物可见，只有物件填未见，完全遮挡填看不清。所见位置写可见人体在画面的位置，多人分开写。'
     '逐项对照已知发现与旧场。新发现只写以前没有的物件、布局关系或实际变化，哪怕仍在原房间。'
     '例如先见窗边座椅，复见窗旁的白椅，新发现留空并引用旧项；这次还看见饮水机，新发现只写饮水机。'
-    '物件改称、换角度、补写颜色或仅见已知布局的一部分都只刷新。参照填最相关的已知发现序号，没有对应项填0。'
+    '判断填首次观察、现场变化、补看清、复见、疑似冲突或看不清。换角度首次看清原有属性写补看清；'
+    '复见只刷新实见时间；疑似冲突写出差异和涉及对象。参照填最相关的已知发现序号，没有对应项填0。'
     '首次没有旧参照就将看清的事实写入新发现。无可登记的事实时新发现留空、参照填0。栏目取环境、人物或经过。人物是否入镜独立填写。'
 )
 IMAGE_JUDGMENT = (LOOK_JUDGMENT + '人物可见性和位置要与本次采样的独立观察一致。看见人体、脸或肢体就选可见并写位置；'
@@ -17,10 +18,11 @@ LOOK_FIELDS = {
     '画面人物':{'type':'string','enum':list(VISIBILITY)}, '所见位置':{'type':'string','maxLength':40},
     '栏目':{'type':'string','enum':list(SECTIONS_BY_LABEL)}, '参照':{'type':'integer','minimum':0,'maximum':8},
     '新发现':{'type':'string','maxLength':64},
+    '判断':{'type':'string','enum':['首次观察','现场变化','补看清','复见','疑似冲突','看不清']},
 }
 
 # On a direct image the model describes the discovery before filing it.
-IMAGE_LOOK_FIELDS = {key:LOOK_FIELDS[key] for key in ('画面人物','所见位置','新发现','参照','栏目')}
+IMAGE_LOOK_FIELDS = {key:LOOK_FIELDS[key] for key in ('画面人物','所见位置','新发现','参照','栏目','判断')}
 
 
 class LookSummary(dict):
@@ -43,7 +45,8 @@ def look_decision(answer, summary):
     target = getattr(summary,'targets',{}).get(reference) if type(reference) is int else None
     delta = delta.strip()[:64]
     decision = '新增' if delta else '刷新' if target else '无'
-    return {'suggestion':decision,'look':{'section':section,'delta':delta,
+    return {'suggestion':decision,'urgent':answer.get('判断')=='疑似冲突',
+            'look':{'judgment':answer.get('判断',''),'section':section,'delta':delta,
             'target':target,'place_start':getattr(summary,'place_start',0),'visibility':visibility,
             'position':str(answer.get('所见位置') or '')[:40] if visibility=='可见' else ''}}
 

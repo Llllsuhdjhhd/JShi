@@ -667,7 +667,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                     and data['question_update'].get('action')=='ask'):
                 from jshi.situation.questions import question_schema
                 material = delivery.get('_situation_material') or {}
-                displayed = material.get('环境场四部分',{}).get('未解疑问',{})
+                displayed = material.get('当前环境场',material.get('环境场四部分',{})).get('未解疑问',{})
                 legacy = question_schema(displayed,materials=material.get('本轮可引用材料',()))
                 validation_schema = {**validation_schema,'properties':{**validation_schema['properties'],'question_update':legacy}}
             validate(data, validation_schema)

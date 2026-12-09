@@ -21,13 +21,15 @@ class Track:
     disputed_owner: str = ''
     present: bool = True
     support: dict = field(default_factory=dict)
+    unknown_image: bytes = b''
 
 
 class PeopleWorker:
-    def __init__(self, store, faces, on_update=None):
+    def __init__(self, store, faces, on_update=None, *, collect_unknown=None):
         self.store = store
         self.faces = EvidenceModules({'face': faces})
         self.on_update = on_update
+        self.collect_unknown = collect_unknown
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='vision-identity')
         self.lock = RLock()
         self.scope = None
@@ -36,7 +38,9 @@ class PeopleWorker:
         self.completed = 0
         self.tracks = {}
         self.overlap = set()
+        self.last_probe = None
         self.history = deque(maxlen=20)
+        self.timeline = deque(maxlen=160)
         self.reads = deque(maxlen=128)
         self.last_item = None
         self.pending = None
@@ -74,11 +78,19 @@ class PeopleWorker:
                     self._dispute(row, now)
             self.overlap = overlap
             self.history.append((now,bodies))
-            if bodies:
+            self.timeline.append((now,self._current()))
+            # Stable, recently confirmed tracks can carry identity between direct face checks.
+            # Unknown people still need a current frame for a spoken confirmation.
+            assignment=tuple((track,tuple(body)) for track,body in bodies.items())
+            settled=all(self.tracks[key].match.get('identity_status')=='confirmed'
+                        and 0<=now-self.tracks[key].checked<.45 for key in bodies)
+            probe=assignment if bodies else None
+            if probe and (not settled or probe!=self.last_probe or overlap):
                 self.pending = (scope, self.generation, item, detections, raw_count)
                 if not self.running:
                     self.running = True
                     self.executor.submit(self._drain)
+            self.last_probe = probe
         self._notify(item, scope, 'track')
 
     def _reset(self):
@@ -86,7 +98,9 @@ class PeopleWorker:
         self.scope = None
         self.tracks.clear()
         self.overlap.clear()
+        self.last_probe = None
         self.history.clear()
+        self.timeline.clear()
         self.pending = None
         self.last_item = None
 
@@ -100,6 +114,7 @@ class PeopleWorker:
         row.disputed_owner = row.match.get('object_id') or row.disputed_owner
         row.match = {}
         row.support.clear()
+        row.unknown_image=b''
 
     def review(self, subject, source, capture, first, at, box):
         """Apply a camera observation to tracks at the cited time and position."""
@@ -114,6 +129,8 @@ class PeopleWorker:
                 if row and row.checked <= at and _face_overlap(position, box) >= .12:
                     self._dispute(row, at)
                     changed = True
+            if changed:
+                self.timeline.append((self.at,self._current()))
             item = self.last_item
         if changed and item:
             self._notify(item, scope, 'review')
@@ -143,6 +160,19 @@ class PeopleWorker:
         with self.lock:
             if self.closed or scope != self.scope or generation != self.generation:
                 return
+            if self.collect_unknown and self.collect_unknown() and len(findings)==1 and raw_count==1:
+                candidate=findings[0]
+                track=self.tracks.get(candidate.get('track'))
+                if (track and track.present and not track.disputed and not track.match and not self.overlap and
+                        not candidate.get('face') and not candidate.get('ambiguous') and not candidate.get('reason')):
+                    if track.unknown_image and fingerprint!=track.unknown_image and self.store.frame_is_live(item.subject,item.frame,scope[2]):
+                        # Re-examine the isolated face before enrolling an anonymous reference.
+                        rows=self.faces.analyze(item.image,item.frame,now,subject=item.subject,detections=detections,
+                                                track_view=scope[1:],raw_person_count=raw_count)
+                        evidence=rows[0]
+                        findings=(evidence.get('result') or {}).get('faces',())
+                        counts=Counter(r.get('track') for r in findings)
+                    track.unknown_image=fingerprint
             for finding in findings:
                 key = finding.get('track')
                 row = self.tracks.get(key)
@@ -177,6 +207,7 @@ class PeopleWorker:
                 row.match, row.checked, row.disputed = dict(finding), now, 0
                 row.disputed_owner = ''
             self.completed = max(self.completed, evidence['completed_at'])
+            self.timeline.append((self.at, self._current()))
         if self.store.frame_is_live(item.subject, item.frame, scope[2]):
             self.store.add_evidence(item.subject, item.frame, rows)
             self._notify(item, scope, 'identity', generation=generation)
@@ -198,11 +229,37 @@ class PeopleWorker:
 
     def snapshot(self, subject, source, capture, at, *, read_frame=''):
         with self.lock:
-            if self.scope != (subject, source, capture) or self.at > at or at - self.at > 4.5:
+            if self.scope != (subject, source, capture):
                 return None
-            if read_frame:
-                self.reads.append({'frame':read_frame, 'captured_at':self.at, 'completed_at':self.completed, 'read_at':time()})
-            return asdict(VisualEvidence('people', '', self.at, 'completed', [
+            for stamp, sample in reversed(self.timeline):
+                if stamp <= at:
+                    if at-stamp > 4.5:
+                        return None
+                    if read_frame:
+                        self.reads.append({'frame':read_frame,'captured_at':stamp,
+                                           'completed_at':sample['completed_at'],'read_at':time()})
+                    from copy import deepcopy
+                    return deepcopy(sample)
+            return None
+
+    def at_frame(self,subject,frame):
+        view=self.store.frame(frame,subject)
+        at=view['captured']
+        snap=self.snapshot(subject,view['source'],view['capture_id'],at,read_frame=frame)
+        if snap:
+            return [{'轨迹':'T'+str(p['track']),'框':[round(v*100) for v in p['box']],
+                     '可见':p['presence']=='present','距实见秒':round(at-p['last_seen'],1),
+                     '归属':'待复核' if p['identity_status']=='conflict' else '轨迹连续'}
+                    for p in snap['result']]
+        # Delayed observers can still look up the detector result on their exact source frame.
+        for row in self.store.evidence(frame,subject):
+            if row['module']=='local_detection' and row['status']=='completed':
+                return [{'轨迹':'T'+str(p['track']),'框':[round(v*100) for v in p['box']],'可见':True}
+                        for p in row['result']['detections'] if p.get('class')=='person' and p.get('track') is not None]
+        return []
+
+    def _current(self):
+        return asdict(VisualEvidence('people', '', self.at, 'completed', [
                 {'track': key, 'box': row.box, 'last_seen': row.seen,
                  'presence': 'present' if row.present else 'not_seen',
                  'identity_at': row.checked or None, 'conflicted_at':row.disputed or None,

@@ -159,7 +159,7 @@ def freeze_situation(process, current, *, visual_initiative=False, visual_frame=
             represented.add(visual['frame'])
         represented.update(item['input_id'] for item in current.input_items if item.get('input_id'))
         snap['environment_live'] = organizer.live(sid,session=session,exclude=represented)
-        snap['field_feedback_version'] = snap.get('environment_assessment',{}).get('version',0)
+        snap['field_feedback_version'] = snap.get('field_state',snap.get('environment_assessment',{})).get('version',0)
     return replace(current, situation_snapshot=snap, question_snapshot=frozen)
 
 
@@ -199,6 +199,12 @@ def situation_material(process, current):
         from jshi.situation.field import sections as field_sections
         view = field_sections({**snap,'context':groups},questions,limit=snap['view_limit'])
         text = ['【当前环境场】\n'+json.dumps(view,ensure_ascii=False,separators=(',',':'))]
+        if 'field_state' in snap:
+            from jshi.situation.field_journal import uncovered
+            state = snap['field_state']
+            text.append('【已收到的待整理证据】'+json.dumps(uncovered(state),ensure_ascii=False))
+            if state.get('experience'):
+                text.append('【人物与地点历史经验】'+json.dumps(state['experience'],ensure_ascii=False))
         if 'field_feedback_version' in snap:
             from jshi.situation.field import visible_facts
             snap['environment_fact_refs'] = visible_facts(view)
@@ -322,11 +328,15 @@ def apply_main_updates(process, turn):
             from jshi.voice.situation import Evidence
             clocks = {u.input_id:(u.recorded_end_at_ms or u.recorded_start_at_ms or u.received_at_ms or 0)/1000
                       for u in turn.envelope.current_utterances} if turn.envelope else {}
-            refs = {code:Evidence(item['input_id'],clocks[item['input_id']]) for code,item in numbered_inputs(turn.current)
+            if turn.envelope and turn.envelope.entry_timing.get('received_at_ms'):
+                clocks.setdefault(turn.envelope.input_id,turn.envelope.entry_timing['received_at_ms']/1000)
+            from jshi.voice.situation import utterance_refs
+            quotes={r.material_id:r for r in utterance_refs(turn.envelope.current_utterances).values()} if turn.envelope else {}
+            refs = {code:quotes.get(item['input_id']) or Evidence(item['input_id'],clocks[item['input_id']],text=item.get('text','')) for code,item in numbered_inputs(turn.current)
                     if item.get('input_id') in clocks and clocks[item['input_id']] > 0}
             visual = turn.current.visual_snapshot or {}
             if visual.get('id') and visual.get('captured') and visual.get('frame'):
-                refs['V1'] = Evidence(visual['id'],visual['captured'],related=(visual['frame'],),visual=True)
+                refs['V1'] = Evidence(visual['id'],visual['captured'],related=(visual['frame'],),visual=True,text=visual.get('description',''))
             organizer.feedback(turn.subject_id,snap['session_id'],'慢思考',turn.activity.id,snap,
                                turn.current.question_snapshot,refs,turn.response.field_feedback)
         else:

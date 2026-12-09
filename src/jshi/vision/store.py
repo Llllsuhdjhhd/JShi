@@ -564,6 +564,12 @@ class VisionStore:
                 where s.subject=? and (f.source != newest.source or
                     (f.capture_id!='' and f.field_stream!=newest.field_stream)))""", (subject, subject))
 
+    def field_original(self, subject, frame):
+        with self.db() as db:
+            row = db.execute('select a.data from frames f join assets a on a.id=f.source_asset where f.subject=? and f.id=?',
+                             (subject,frame)).fetchone()
+        return bytes(row[0]) if row else None
+
     def image(self, frame, subject):
         with self.db() as c:
             row = c.execute("select a.data from frames f join assets a on a.id=f.asset where f.id=? and f.subject=?",

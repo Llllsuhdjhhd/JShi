@@ -1,0 +1,116 @@
+"""Retrieve a few visually similar place records and compare their original views."""
+
+from io import BytesIO
+import json
+from math import dist
+from .field_protocol import choices, contract, string, checked
+
+TASK = (
+    '辨认当前镜头所在的地点单位。逐一对照典型原图、当时原描述、固定陈设、入口和上级位置关系。'
+    '区分所在和透过门看见的地点。相似、同名、向量靠近只能提出候选。只有独特参照及关系吻合才选代号；'
+    '仅确认上级或证据不足时选未知。说明支持与反证。只输出JSON。'
+)
+
+
+def initialize(db):
+    db.execute('''create table if not exists field_place_views(profile integer,subject text,frame text,
+        vector text not null,description text not null,primary key(profile,frame))''')
+
+
+def vector(data):
+    from PIL import Image, ImageOps, UnidentifiedImageError
+
+    try:
+        with Image.open(BytesIO(data)) as picture:
+            thumb = ImageOps.exif_transpose(picture).convert('RGB').resize((4, 4))
+            return [n / 255 for n in thumb.tobytes()]
+    except (ValueError, OSError, UnidentifiedImageError):
+        return []
+
+
+def image(db, subject, frame):
+    row = db.execute(
+        'select p.data from field_frames f join field_pixels p on p.hash=f.hash where f.subject=? and f.frame=?',
+        (subject, frame),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def remember(db, profile, subject, records):
+    for source in records:
+        meta = json.loads(source['meta'])
+        if source['source'] not in ('慢看', '固定场景', '快看'):
+            continue
+        for frame in [meta['sample_frame']] if meta.get('sample_frame') else meta.get('evidence', ())[:1]:
+            if db.execute(
+                'select 1 from field_place_views where profile=? and frame=?', (profile, frame)
+            ).fetchone():
+                continue
+            pixels = image(db, subject, frame)
+            if pixels and (values := vector(pixels)):
+                db.execute(
+                    'insert into field_place_views values(?,?,?,?,?)',
+                    (profile, subject, frame, json.dumps(values), meta.get('原描述') or source['text']),
+                )
+
+
+def recognize(store, subject, row, meta, ask):
+    if row['source'] not in ('慢看', '固定场景') or not meta.get('evidence'):
+        return None
+    with store._transaction() as db:
+        candidates = db.execute(
+            '''select v.profile,v.frame,v.vector,v.description,p.name,p.anchor,p.category,
+                    p.relation,parent.name as parent from field_place_views v join field_profiles p on v.profile=p.id
+                    left join field_profiles parent on parent.id=p.parent where v.subject=? and p.active=1''',
+            (subject,),
+        ).fetchall()
+        if not candidates:
+            return None
+        frame = meta.get('sample_frame') or meta['evidence'][0]
+        pixels = image(db, subject, frame)
+        if not pixels or not (values := vector(pixels)):
+            return None
+        ranked = sorted(candidates, key=lambda c: dist(values, json.loads(c['vector'])))
+        chosen = {}
+        for candidate in ranked:
+            ident = candidate['profile']
+            if ident not in chosen and len(chosen) >= 3:
+                continue
+            group = chosen.setdefault(ident, [])
+            if len(group) < 2:
+                group.append(candidate)
+        from jshi.vision.scene import encoded_view
+
+        def view(data):
+            return encoded_view(data, side=448)
+
+        images = [('当前原图', view(pixels))]
+        aliases = {}
+        prompts = {}
+        for i, group in enumerate(chosen.values(), 1):
+            code = f'L{i}'
+            candidate = group[0]
+            aliases[code] = candidate['anchor']
+            prompts[code] = {
+                '称呼': candidate['name'],
+                '上级': candidate['parent'],
+                '位置关系': candidate['relation'],
+                '原描述': [c['description'][:200] for c in group],
+            }
+            for j, c in enumerate(group, 1):
+                images.append((f'{code} 参考图{j}', view(image(db, subject, c['frame']))))
+    schema = contract(
+        'place_unit_recognition', {'所在': choices(('未知', *aliases)), '支持与反证': string(200)}
+    )
+    material = {
+        '当前原描述': meta.get('原描述') or row['text'],
+        '已知所在': meta.get('place_name', ''),
+        '候选地点': prompts,
+    }
+    answer = checked(lambda p, **k: ask(p, images=images, **k), TASK, material, schema)
+    code = answer['所在']
+    return {
+        'recognized_unit': aliases.get(code, ''),
+        'unit_name': prompts.get(code, {}).get('称呼', ''),
+        'unit_basis': answer['支持与反证'],
+    }

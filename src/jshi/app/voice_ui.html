@@ -378,6 +378,11 @@ function renderSituation(data){
   if(data.sections){
     for(const [section,items] of Object.entries(data.sections)){
       const rows=Object.entries(items).flatMap(([name,value])=>{
+        if(value && typeof value==='object' && !Array.isArray(value)){
+          const describe=v=>Array.isArray(v)?v.map(describe).join('、'):
+            v && typeof v==='object'?Object.entries(v).filter(([,text])=>text).map(([k,text])=>k+'：'+describe(text)).join('，'):String(v);
+          return [[name,describe(value)]];
+        }
         if(name!=='人物表'||!Array.isArray(value))return [[name,value]];
         return value.map(person=>[person['对象'],Object.entries(person)
           .filter(([key,text])=>key!=='对象'&&text).map(([key,text])=>key+'：'+text).join('；')]);
@@ -458,7 +463,7 @@ function experienceOptions(id,rows,value,empty){
   }
   select.replaceChildren(...options);select.value=value||'';
 }
-function experienceText(id,sections,review,empty){
+function experienceText(id,sections,review,empty,sources=[]){
   const nodes=[];
   for(const [title,items] of sections||[]){
     if(!items.length)continue;
@@ -470,6 +475,20 @@ function experienceText(id,sections,review,empty){
     const note=document.createElement('small');
     note.textContent=(review.revision?'环境场已回顾至第 '+review.revision+' 版':'尚无已完成的环境场回顾')+(review.pending?' · 有材料待回顾':'');
     nodes.push(note);
+  }
+  if(sources.length){
+    const details=document.createElement('details'),summary=document.createElement('summary');
+    summary.textContent='原始观察与图片';details.append(summary);
+    for(const source of sources){
+      const description=document.createElement('p');
+      description.textContent=source.来源+' · '+new Date(source.采集*1000).toLocaleString()+' · '+source.原描述;
+      details.append(description);
+      for(const frame of source.原图){
+        const a=document.createElement('a');a.textContent='查看原图';a.target='_blank';a.rel='noopener';
+        a.href='/api/experiences/image/'+encodeURIComponent(frame);details.append(a,' ');
+      }
+    }
+    nodes.push(details);
   }
   $(id).replaceChildren(...nodes);
 }
@@ -498,8 +517,8 @@ async function refreshExperiences(message='', selectedPlace=''){
     const named=places.filter((p,i)=>data.places[i].name!=='未命名地点');
     experienceOptions('experience-set-place',[...named,{id:'new',name:'新地点…'}],
       target==='new'||named.some(p=>p.id===target)?target:named.some(p=>p.id===data.place)?data.place:'','请选择地点');
-    experienceText('experience-environment',data.environment,data.place_review,'尚无这处环境的描述。');
-    experienceText('experience-personal',data.personal,data.person_review,data.person?'尚无这个人物的经验。':'请选择要查看的人物。');
+    experienceText('experience-environment',data.environment,data.place_review,'尚无这处环境的描述。',data.place_sources);
+    experienceText('experience-personal',data.personal,data.person_review,data.person?'尚无这个人物的经验。':'请选择要查看的人物。',data.person_sources);
     $('experience-status').textContent=message;placeInput();
   }catch{if(request===experienceRequest)$('experience-status').textContent='读取失败，请刷新重试。';}
 }

@@ -311,7 +311,7 @@ class SituationStore:
         return context, visible, state
 
     def current(self, subject_id, session_id='', *, people=(), places=(), field_chars=budget.FIELD_CHARS,
-                review_chars=budget.REVIEW_CHARS, interaction_frame=None, visual_initiative=False):
+                review_chars=budget.REVIEW_CHARS, interaction_frame=None, visual_initiative=False, evidence_refs=()):
         """Read the full write baseline and its budgeted model view in one transaction."""
         with self._transaction() as c:
             head = self._head(c, subject_id)
@@ -335,15 +335,22 @@ class SituationStore:
             extras = review.material(c,subject_id,head['process_id'],session_id,visible,fields,now=now,chars=review_chars,
                                      excluded=() if VISUAL_INTERACTION in visible else (VISUAL_INTERACTION,),
                                      visual_initiative=visual_initiative)
-            environment = self._environment(c,subject_id,head['process_id'])
+            environment = self._environment(c,subject_id,head['process_id'],session_id)
+            if 'field_state' in environment:
+                from .field_experience import recall
+                from .field_journal import coverage
+                environment['field_state']['coverage']=coverage(c,subject_id,session_id,evidence_refs)
+                latest=c.execute("select meta from field_inputs where subject=? and session=? and source in ('慢看','固定场景') and done=1 order by captured desc,id desc limit 1",(subject_id,session_id)).fetchone()
+                m=json.loads(latest[0]) if latest else {}
+                anchors = [('place',v) for v in (m.get('place'),m.get('recognized_unit')) if v]+[('person',p) for p in people] + [('place',p) for p in places]
+                environment['field_state']['experience'] = recall(c,subject_id,anchors)
             if visual_initiative and 'environment_material' in environment:
                 environment['environment_material'] = [r for r in environment['environment_material'] if r['session']==session_id]
             return {**environment,
                     'scope_refs':{}, 'review_refs':{}, 'review_context':{}, **extras, 'process_id':head['process_id'], 'revision':head['revision'], 'session_id':session_id,
                     'fields':fields, 'context':context}
 
-    @staticmethod
-    def _environment(db, subject, process):
+    def _environment(self, db, subject, process, session=''):
         from .field import recent_material
         rows = recent_material(db,subject,process)
         snapshot = db.execute('select version,session,data from environment_assessments where subject=? and process=?',
@@ -352,6 +359,12 @@ class SituationStore:
         if snapshot:
             result['environment_assessment'] = {**json.loads(snapshot['data']),
                                                 'version':snapshot['version'], 'session':snapshot['session']}
+        native = getattr(self, 'environment_field', None)
+        if native or db.execute("select 1 from sqlite_master where type='table' and name='field_inputs'").fetchone():
+            from .field_journal import snapshot
+            state = snapshot(db, subject, session)
+            if native or state['version'] or state['pending']:
+                result['field_state'] = state
         return result
 
     def refresh_field_facts(self, subject, targets, at):
@@ -500,12 +513,19 @@ class SituationStore:
                 for name, row in sorted(baseline.items(), key=lambda item:item[1]['revision'], reverse=True)
                 if name not in visible and session_id and row['session_id'] == session_id]
             from .field import sections
-            environment = self._environment(c,subject_id,head['process_id'])
+            environment = self._environment(c,subject_id,head['process_id'],session_id)
             assessment = environment.get('environment_assessment', {})
             if organizer:
                 environment['environment_live'] = organizer.live(subject_id,session=session_id,exclude=assessment.get('evidence',()))
             view = sections({**environment,'fields':baseline,'context':compact,'session_id':session_id},
                             {q['text']:q['state'] for q in current_questions}, limit=budget.VIEW_CHARS, references=False)
+            if 'field_state' in environment:
+                from .field_journal import uncovered
+                state = environment['field_state']
+                assessment = {**assessment, 'version':state['version']}
+                current_questions = [{'text':r['text'],'state':'待弄清'} for r in state['facts'].values() if r['kind']=='疑问']
+                for item in uncovered(state):
+                    detail_fields.append({'name':item['来源']+' · '+item['采集'],'value':item['线索'],'group':item['状态']})
             records = {(r['source'],r['event'],r['section']):r for r in environment.get('environment_material',())}
             for section,summary in assessment.get('概况',{}).items():
                 for r in summary.get('basis',()):

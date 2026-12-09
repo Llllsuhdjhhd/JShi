@@ -26,6 +26,7 @@ class BriefWorker:
         self.on_material = None
         self.on_track_review = None
         self.field_summary = None
+        self.frame_tracks = None
         self.contacts = ContactContinuity()
         self.five_frame_schedules = {}
 
@@ -128,6 +129,14 @@ class BriefWorker:
         if prepared.kind == 'same':
             text = SAME_VIEW
         else:
+            if self.frame_tracks:
+                frames=[s.frame for s in window] if window else [frame]
+                for page,ref in zip(prepared.images,frames):
+                    if tracks:=self.frame_tracks(subject,ref):
+                        if window:
+                            page.setdefault('facts',{})['同期人体轨迹']=tracks
+                        else:
+                            prepared.context['同期人体轨迹']=tracks
             if self.field_summary:
                 prepared.context['结构化观察'] = True
                 prepared.context['环境场检查摘要'] = self.field_summary(subject, scope['captured'],scope['capture_id'],scope['place_start'])

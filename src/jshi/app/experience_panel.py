@@ -9,8 +9,37 @@ from jshi.vision.scene import current_place_id, place_name
 from jshi.vision.store import image_current
 
 
+def field_archive(process,subject,kind,anchor):
+    if not anchor:
+        return []
+    with process.situation._transaction() as db:
+        if not db.execute("select 1 from sqlite_master where name='field_profiles'").fetchone():
+            return []
+        from jshi.situation.field_experience import recall
+        return recall(db,subject,[(kind,anchor)])
+
+
+def field_sources(process,subject,kind,anchor):
+    import json
+    with process.situation._transaction() as db:
+        if not anchor or not db.execute("select 1 from sqlite_master where name='field_profiles'").fetchone():
+            return []
+        rows=db.execute("""select distinct i.id,i.text,i.source,i.captured,i.meta from field_profiles p
+            join field_experiences e on e.profile=p.id join field_inputs i on i.id in
+            (select value from json_each(e.basis)) where p.subject=? and p.kind=? and p.anchor=?
+            and i.subject=p.subject and p.active=1 and e.active=1 order by i.captured desc limit 24""",(subject,kind,anchor))
+        result=[]
+        for r in rows:
+            meta=json.loads(r['meta'])
+            frames=[ref for ref in meta.get('evidence',[]) if db.execute(
+                'select 1 from field_frames where subject=? and frame=?',(subject,ref)).fetchone()]
+            result.append({'来源':r['source'],'采集':r['captured'],'原描述':meta.get('原描述') or r['text'],'原图':frames})
+        return result
+
+
 def place_catalog(process, subject):
     places = {}
+    names = {}
     vision = getattr(process, 'vision', None)
     if vision:
         with vision.store.db() as db:
@@ -26,10 +55,15 @@ def place_catalog(process, subject):
     with process.reflection_memory.connect() as db:
         for (key,) in db.execute("select distinct scope_key from situation_experiences where subject=? and scope='place'", (subject,)):
             places.setdefault(key, 0)
+    with process.situation._transaction() as db:
+        if db.execute("select 1 from sqlite_master where name='field_profiles'").fetchone():
+            for anchor,name in db.execute("select anchor,name from field_profiles where subject=? and kind='place' and active=1",(subject,)):
+                places.setdefault(anchor,0)
+                names[anchor]=name
     # A grounded unnamed visit remains in the audit trail under its original key.
     for visit, _, _ in process.situation.named_visits(subject):
         places.pop(visit, None)
-    return [{'id': key, 'name': place_name(key), 'seen': places[key]}
+    return [{'id': key, 'name': names.get(key) or place_name(key), 'seen': places[key]}
             for key in sorted(filter(None, places), key=places.get, reverse=True)]
 
 
@@ -47,7 +81,10 @@ def place_details(process, subject, key, level='L0'):
     learned = [i for i in items if i.get('kind') not in ('observation','historical_presence')]
     witnessed = [i for i in items if i.get('kind') == 'historical_presence']
     statement = process.situation.latest_place_statement(subject, key)
-    return experience_sections([('地点经验', learned), ('地点命名依据', [{'content':statement}] if statement else []),
+    profiles=field_archive(process,subject,'place',key)
+    sections=[(p['称呼']+' · '+p['位置关系'] if p['位置关系'] else p['称呼'],
+               [{'content':e['类别']+' · '+e['内容']} for e in p['经验条目']]) for p in profiles]
+    return experience_sections([*sections,('地点经验', learned), ('地点命名依据', [{'content':statement}] if statement else []),
                                 ('有依据的以往到访', witnessed)], level)
 
 
@@ -75,6 +112,8 @@ def inspect(process, subject, session, capture, place='', person='', level='L0')
             stamp = (portrait.get('updated_at') or '')[:10]
             title = f"长期相处经验 · 第 {portrait['version']} 版"
             person_sections.append((title + (' · ' + stamp if stamp else ''), [portrait]))
+        for profile in field_archive(process,subject,'person',person):
+            person_sections.append(('从环境场整理的人物经验',[{'content':e['类别']+' · '+e['内容']} for e in profile['经验条目']]))
         insights = memory.experiences(subject, 'person_experience', object_id=person, limit=30)
         person_sections.append(('从交往中整理的经验', reviewed))
         person_sections.append(('自省所得，待对照旧经验', [i for i in insights if ('reflection',i['id']) not in handled]))
@@ -82,6 +121,12 @@ def inspect(process, subject, session, capture, place='', person='', level='L0')
     def review_status(scope, key):
         if not key:
             return None
+        with process.situation._transaction() as db:
+            if db.execute("select 1 from sqlite_master where name='field_review_cursor'").fetchone():
+                from jshi.situation.field_journal import version
+                cursor=db.execute('select version from field_review_cursor where subject=?',(subject,)).fetchone()
+                revision=cursor[0] if cursor else 0
+                return {'revision':revision,'pending':version(db,subject)>revision}
         from jshi.reflection.experience_updates import checkpoint
         with memory.connect() as db:
             revision = checkpoint(db, (subject, scope, key))
@@ -91,6 +136,7 @@ def inspect(process, subject, session, capture, place='', person='', level='L0')
     return dict(places=places, people=people, current=current, current_name=place_name(current),
                 session=session, capture=capture, place=place, person=person,
                 environment=place_details(process, subject, place, level) if place else [], personal=person_sections,
+                place_sources=field_sources(process,subject,'place',place),person_sources=field_sources(process,subject,'person',person),
                 place_review=review_status('place', place), person_review=review_status('person', person))
 
 

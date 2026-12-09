@@ -48,6 +48,12 @@ class FieldWriters:
         if reading is None:
             return material
         snap = reading.snap
+        if state:=snap.get('field_state'):
+            material['current_version']=state['version']
+            material['本轮材料在当前栏目中的写入依据']={ref:list(dict.fromkeys(
+                status for origin in origins for status in state.get('coverage',{}).get(origin,()))) or '未见对应依据'
+                for ref,origins in refs.items()}
+            return material
         material['current_version'] = snap['revision']
         covered = {}
         recent = []

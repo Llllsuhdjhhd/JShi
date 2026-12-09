@@ -116,6 +116,8 @@ def _ask(model, send, name, task, material, fields, limit, image=None):
 def _sample(view, *, with_summary=False):
     context = frame_context(view)
     material = {'采样时间': context['采样时间'], '来源': context['来源']}
+    if view.get('aligned_tracks'):
+        material['同期人体轨迹']=view['aligned_tracks']
     if with_summary and view.get('field_summary'):
         material['环境场检查摘要'] = view['field_summary']
     if '人物' in context:

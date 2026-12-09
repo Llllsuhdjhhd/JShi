@@ -406,7 +406,7 @@ def test_camera_matches_confirmed_people_before_unconfirmed_faces(tmp_path, conf
         assert (track['identity_status'],face['object_id'],face['face'])==('confirmed','a','F2')
         track, face = capture(2,-6)
         assert track['identity_status']=='candidate' and face['ambiguous'] and face['gap']==0
-        assert len(compared)==3
+        assert len(compared)==6 and face['anonymous_familiarity']=='F4'
         track, face = capture(3,90)
         assert len(compared)==6
         assert track['identity_status']=='familiar' and not face['object_id']

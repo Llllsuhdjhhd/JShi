@@ -4504,6 +4504,17 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             snapshot['waiter_rechecks'] = conversation.waiter_recheck_material(conversation.waiter_rechecks)
         return web.json_response(snapshot, headers={'Cache-Control': 'no-store'})
 
+    async def experience_image(request):
+        from jshi.situation.place_recall import image
+        def read():
+            with process.situation._transaction() as db:
+                if db.execute("select 1 from sqlite_master where name='field_frames'").fetchone():
+                    return image(db,subject_id,request.match_info['frame'])
+        pixels=await asyncio.to_thread(read)
+        if not pixels:
+            raise web.HTTPNotFound()
+        return web.Response(body=pixels,content_type='image/jpeg',headers={'Cache-Control':'no-store'})
+
     async def experiences(request):
         from . import experience_panel
         session = active_conversation.session_id if active_conversation else 'web-text'
@@ -5731,6 +5742,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
     app.router.add_get("/status", status)
     app.router.add_get('/api/situation', current_situation)
     app.router.add_get('/api/experiences', experiences)
+    app.router.add_get('/api/experiences/image/{frame}',experience_image)
     app.router.add_post('/api/experiences', experiences)
     async def recent_video_script(request):
         return web.FileResponse(Path(__file__).with_name('recent_video.js'), headers={'Cache-Control':'no-cache'})

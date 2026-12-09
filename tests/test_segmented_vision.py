@@ -187,7 +187,7 @@ def test_visual_delta_uses_this_samples_people_and_frozen_room_refs():
         if name=='visual_current':
             return reply({**CURRENT,'people_observation':'靠门一人站在右侧'})
         return reply({**RELATION,'keep_scene_views':[], '栏目':'环境','参照':1,'新发现':'',
-                      '画面人物':'可见','所见位置':'右侧'})
+                      '画面人物':'可见','所见位置':'右侧','判断':'复见'})
 
     model = VisionModel(VisionConfig(),transport=send)
     result = model.observe_segmented(picture('blue'), previous='昨日的椅子在窗旁',

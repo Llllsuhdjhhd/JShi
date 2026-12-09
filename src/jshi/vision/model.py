@@ -237,7 +237,7 @@ class VisionModel:
                                                            base64.b64encode(image).decode('ascii')}}))
         # A field update can contain several full person records plus both
         # mandatory checks. Room comparisons only describe the sampled views.
-        field_update = (response_schema or {}).get('name') == 'environment_field'
+        field_update = (response_schema or {}).get('name') in ('environment_field','environment_experience')
         payload = {'model':self.config.model, 'messages':[{'role':'user','content':content}],
                    'max_tokens':4096 if field_update else 1600, 'stream':False}
         if response_schema:
@@ -330,6 +330,8 @@ class VisionModel:
         from .contact_sheet import frame_context
         if structured and current_view:
             context = frame_context(current_view)
+            if current_view.get('aligned_tracks'):
+                context['同期人体轨迹']=current_view['aligned_tracks']
             context.pop('本帧背景')  # This is the image whose independent description we are requesting.
             if current_view.get('field_summary'):
                 context['环境场检查摘要'] = current_view['field_summary']

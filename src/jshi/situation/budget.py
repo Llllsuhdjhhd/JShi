@@ -57,4 +57,7 @@ def freeze_view(snapshot, questions, *, chars=VIEW_CHARS, labels=None):
         row.pop('所涉人物', None)
     frozen = dict(questions, context=kept, refs={r:questions['refs'][r] for r in kept},
                   targets_by_ref={r:questions.get('targets_by_ref', {}).get(r, ()) for r in kept})
+    if 'field_state' in snap:
+        from .field_journal import questions as field_questions
+        frozen = field_questions(snap['field_state'], frozen, chars)
     return snap, frozen

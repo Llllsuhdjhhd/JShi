@@ -114,7 +114,7 @@ def test_later_face_match_is_retained_after_enrollment_is_full(store, confirm_pe
     for seq,color in enumerate(['green','yellow','blue'],1):
         lib.match_or_enroll('stone',[1,0],image(color),observed_at=100+90000*seq,frame=f'next-{seq}')
     photos=PersonPhotos(store.root.parent).list('stone','lux')
-    assert [p['frame'] for p in photos]==['next-3','next-2','first']
-    assert [p['status'] for p in photos]==['candidate','candidate','confirmed']
+    assert [p['frame'] for p in photos]==['next-3','next-2','next-1','first']
+    assert [p['status'] for p in photos]==['candidate','candidate','candidate','confirmed']
     lib.bind('stone','F1','another',basis='manual')
     assert not any(p['basis']=='period_face_match' for p in PersonPhotos(store.root.parent).list('stone','lux'))

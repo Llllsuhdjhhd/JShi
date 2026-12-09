@@ -606,7 +606,7 @@ class CognitionSkill(Skill[ModelResponse]):
             props = {k:v for k,v in base['properties'].items() if k not in ('scene_updates','question_update')}
             base = {**base,'properties':{**props,'反馈':feedback_schema(request.situation_refs['four_sections'],
                     version=request.situation_refs.get('field_version'), evidence=request.situation_refs.get('feedback_evidence',()),
-                    facts=request.situation_refs.get('field_facts',()))},
+                    facts=request.situation_refs.get('field_facts',()), native=request.situation_refs.get('native_field',False),slow=True)},
                     'required':[k for k in base.get('required',()) if k in props]}
             return {**schema,'anyOf':[base,*schema['anyOf'][1:]]} if request.light_finalize else base
         base = {**base, 'properties': {**base['properties'], 'scene_updates':scoped_scene_schema(request.situation_refs),
@@ -629,6 +629,9 @@ class CognitionSkill(Skill[ModelResponse]):
                 text = text.replace(SCENE_UPDATE_NOTE,SCENE_GROUNDING_RULE).replace(COMPACT_SCENE_UPDATE_NOTE,SCENE_GROUNDING_RULE)
                 text = text.replace('、scene_updates；无认识更新时scene_updates填[]。','。').replace(',"scene_updates":[]','')
                 note = VERSIONED_FEEDBACK_NOTE if 'field_version' in request.situation_refs else FEEDBACK_NOTE
+                if request.situation_refs.get('native_field'):
+                    from jshi.situation.field import NATIVE_FEEDBACK_NOTE
+                    note=NATIVE_FEEDBACK_NOTE
                 return note+'\n'+delivery+'\n'+text
             text = (situation_instruction(request.situation_refs) + '\n' + delivery + '只更新认识时可安静；reason只说明缘由。'
                     + '\n\n' + QUESTION_INSTRUCTION + '\n\n' + text)

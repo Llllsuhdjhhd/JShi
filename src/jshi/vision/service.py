@@ -79,10 +79,11 @@ class VisionService:
         if config.cloud_enabled and hasattr(self.model, 'background_json'):
             from .fixed_room import FixedRoomReview
             self.room_review = FixedRoomReview(store, self.model.background_json, self._room_material)
-        if config.five_frame:
+        if config.five_frame or config.detector=='yolo':
             from .people import PeopleWorker
-            face_module = self.modules.modules['face']
-            self.people = PeopleWorker(store, face_module, self._people_material)
+            face_module = self.modules.modules.get('face',self.faces)
+            self.people = PeopleWorker(store, face_module, self._people_material,
+                                        collect_unknown=lambda: bool(self.field_organizer and config.portrait_enabled and config.face_enabled))
             self.tracking_modules = EvidenceModules({name: module for name, module in self.modules.modules.items()
                                                      if name != 'face'})
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='vision')
@@ -108,6 +109,7 @@ class VisionService:
             self.brief_worker.on_material = self._field_material
             if self.people:
                 self.brief_worker.on_track_review = self._track_review
+                self.brief_worker.frame_tracks = self.people.at_frame
         self.action_future = None
         self.dirty = {}
         self.online_future = None
@@ -127,7 +129,7 @@ class VisionService:
 
     def _field_material(self, subject, frame, captured, source, material, *, place=''):
         if self.on_field_material:
-            self.on_field_material(subject,frame,captured,source,material,place=place)
+            self.on_field_material(subject,frame,captured,source,{**material,'sample_frame':frame},place=place)
 
     def _track_review(self, subject, frame, review):
         sample = self.store.frame(frame, subject)
@@ -160,7 +162,9 @@ class VisionService:
         face_frame = snapshot.get('face_frame', '')
         evidence = list(dict.fromkeys(ref for ref in (item.frame,face_frame) if ref))
         self._field_material(item.subject,item.frame,item.captured,'人物',{PEOPLE:text,'evidence':evidence,'capture_id':key[2],
-            'suggestion':'刷新' if same else '新增', 'material_id':f'{item.frame}:{stage}:{face_frame}', 'conflicts':conflicts})
+            'owners':{p['object_id']:names.get(p['object_id'],'已确认人物') for p in persons
+                      if p['object_id'] and p['identity_status']=='confirmed' and p['presence']=='present'},
+            'tracks':persons,'suggestion':'刷新' if same else '新增', 'material_id':f'{item.frame}:{stage}:{face_frame}', 'conflicts':conflicts})
 
     def _room_material(self, subject, frame, captured, review):
         from jshi.situation.field import PLACE
@@ -169,7 +173,7 @@ class VisionService:
         self._field_material(subject, frame, captured, '固定场景', {
             PLACE:location + '。复核依据：' + '；'.join(review['basis']) + '。画面看到：' + review['seen'],
             'suggestion':'刷新' if review.get('change') == '无新增' else '新增',
-            'evidence':[view['frame'] for view in review['views']], 'capture_id':review.get('capture_id','')
+            'evidence':[view['frame'] for view in review['views']], 'capture_id':review.get('capture_id',''),'place_name':review.get('place','')
         }, place=review['place_id'])
 
     def _brief_contact(self, subject, frame, text, *, presence=None):
@@ -613,6 +617,8 @@ class VisionService:
                         field_views.sort(key=lambda r:r['captured'])
             observe = self.model.observe_segmented if segmented else self.model.observe
             current_view = recent['anchor_context']
+            if self.people:
+                current_view={**current_view,'aligned_tracks':self.people.at_frame(subject,frame)}
             if self.field_organizer:
                 current_view = {**current_view,'field_summary':self.field_organizer.summary(subject,captured,view['capture_id'],recent.get('place_start',0))}
             options = {}
@@ -738,6 +744,7 @@ class VisionService:
                             material['suggestion'] = '新增' if look['delta'] else '无'
                         material[look['section']] = material.get(look['section']) or observed['description']
                     material['evidence'] = [frame, *(r['frame'] for r in field.get('scene_account_sources', ()))]
+                material['原描述'] = description
                 self._field_material(subject,frame,captured,'慢看',material,place=current_place_id(result))
             if self.faces.references is not None:
                 self.faces.references.note_frame(subject, frame, description)

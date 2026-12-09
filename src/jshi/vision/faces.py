@@ -93,7 +93,15 @@ class FaceReferences:
             gap = score - ranked[1][0] if len(ranked)>1 else None
             reliable = match is not None and score >= threshold and (gap is None or gap >= min_gap)
             owner = confirmed.get(match, '')
+            if owner and gap is None:
+                reliable = reliable and score >= min(1,threshold+min_gap)
             if not reliable:
+                familiar={}
+                if known_hit:
+                    pool={f:f for f,o in identities.items() if states.get(o) not in ('confirmed','rejected')}
+                    anonymous,_=self._rank_samples(c,subject,feature,pool)
+                    if anonymous and anonymous[0][0]>=threshold and (len(anonymous)==1 or anonymous[0][0]-anonymous[1][0]>=min_gap):
+                        familiar={'anonymous_familiarity':anonymous[0][1]}
                 if review_known and known and (known_hit or match is None or score < threshold):
                     candidates = []
                     for value, face, sample_hash in known[:2]:
@@ -104,11 +112,11 @@ class FaceReferences:
                         candidates.append((face, confirmed[face], sample[0]))
                     if candidates:
                         return {'face':'', 'object_id':'', 'certainty':'unknown', 'ambiguous':True,
-                                '_review_candidates':candidates}
+                                '_review_candidates':candidates,**familiar}
                 # Ambiguous close matches must not seed another identity or contaminate one.
                 if match is not None and score >= self.config.face_match_threshold:
                     return {'face':match, 'object_id':owner, 'certainty':'tentative' if owner else 'unknown',
-                            'ambiguous':True, 'score':round(score,3), 'gap':round(gap,3)}
+                            'ambiguous':True, 'score':round(score,3), 'gap':round(gap,3) if gap is not None else None,**familiar}
                 if not allow_new:
                     return {'face':'', 'object_id':'', 'certainty':'unknown'}
                 if not collect:
@@ -345,7 +353,7 @@ class LocalFaces:
         else:
             import cv2
             aligned = self.recognizer.alignCrop(decoded, face['landmarks'])
-            if compare_only:
+            if compare_only or self.config.portrait_enabled:
                 detail = cv2.Laplacian(cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY), cv2.CV_64F)
                 if detail[8:-8, 8:-8].var() < 16:
                     return {'face':'', 'object_id':'', 'certainty':'unknown', 'reason':'low_detail'}

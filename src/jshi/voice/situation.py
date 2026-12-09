@@ -25,10 +25,13 @@ RECHECK_INSTRUCTION = ('只可复核本次“待重审”中实际给出的分�
 
 
 def instructions(material, *, boundary=False):
-    if '环境场四部分' in material:
+    if '当前环境场' in material or '环境场四部分' in material:
         from jshi.situation.field import FEEDBACK_NOTE, VERSIONED_FEEDBACK_NOTE
         if boundary:
             return '本轮只整理交往片场。'
+        if '当前环境场' in material:
+            from jshi.situation.field import NATIVE_FEEDBACK_NOTE
+            return NATIVE_FEEDBACK_NOTE
         version = material.get('环境场版本')
         return VERSIONED_FEEDBACK_NOTE if version is not None else FEEDBACK_NOTE
     if '本轮可引用材料' in material and not material['本轮可引用材料']:
@@ -79,6 +82,7 @@ class Evidence:
     place: str = ''
     related: tuple = ()
     visual: bool = False
+    text: str = ''
 
 
 def utterance_refs(utterances):
@@ -88,7 +92,7 @@ def utterance_refs(utterances):
         if row.input_id and stamp:
             speaker = row.speaker
             people = (speaker.object_id,) if speaker.object_id and (speaker.method in {'user_selected','manual_annotation'} or speaker.status == 'recognized') else ()
-            refs[f'I{i}'] = Evidence(row.input_id, stamp / 1000, people)
+            refs[f'I{i}'] = Evidence(row.input_id, stamp / 1000, people,text=row.text)
     return refs
 
 
@@ -116,6 +120,14 @@ class Reading:
             view = sections({**self.snap,'context':fields},question_context(self.questions,labels_by_id or {}),limit=self.snap['view_limit'])
             if self.organizer:
                 self.snap['environment_fact_refs'] = visible_facts(view)
+            if 'field_state' in self.snap:
+                from jshi.situation.field_journal import uncovered
+                state = self.snap['field_state']
+                return {'当前环境场':view,'环境场版本':state['version'],'待整理证据':uncovered(state),
+                        '本轮可引用材料':list(self.refs),
+                        **({'历史经验':state['experience']} if state.get('experience') else {}),
+                        **({'地点经验（历史参照）':list(self.place_experiences)} if self.place_experiences else {}),
+                        **({'相关人物的以往经验':list(self.person_experiences)} if self.person_experiences else {})}
             return {'环境场四部分':view,'本轮可引用材料':list(self.refs),
                     **({'环境场版本':self.snap.get('environment_assessment',{}).get('version',0)} if self.organizer else {}),
                     **({'地点经验（历史参照）':list(self.place_experiences)} if self.place_experiences else {}),
@@ -279,7 +291,8 @@ def read(process, subject_id, session_id, refs, *, interaction_frame=None, visua
         targets = tuple(dict.fromkeys(p for row in refs.values() for p in row.people))
         places = {row.place for row in refs.values() if row.place}
         snap = store.current(subject_id, session_id, people=targets, places=places, review_chars=1000,
-                             interaction_frame=interaction_frame, visual_initiative=visual_initiative)
+                             interaction_frame=interaction_frame, visual_initiative=visual_initiative,
+                             evidence_refs={v for ref in refs.values() for v in (ref.material_id,*ref.related)})
         ledger = getattr(process,'situation_questions',None)
         questions = ledger.read(subject_id,snap['process_id'],targets,
                                 visual_session=session_id if visual_initiative else None) if ledger else {}
@@ -326,7 +339,7 @@ def visual_ref(snapshot, process, *, direct_faces=False):
     from jshi.vision.scene import current_place_id
     return {'V1': Evidence(snapshot['id'], snapshot['captured'], people,
                            current_place_id(snapshot),
-                           (snapshot['frame'],),True)}
+                           (snapshot['frame'],),True,text=snapshot.get('description',''))}
 
 
 def audio_owners(rows, codes, profiles, items=()):
@@ -373,7 +386,7 @@ def read_entry(process, subject, envelope, utterances, environment, owners=None)
     refs = with_owners(utterance_refs(utterances),owners or {})
     if not refs and envelope.source == 'web_text' and envelope.entry_timing.get('received_at_ms'):
         people = (envelope.speaker.object_id,) if envelope.speaker.object_id and envelope.speaker.method == 'user_selected' else ()
-        refs['I1'] = Evidence(envelope.input_id, envelope.entry_timing['received_at_ms']/1000, people)
+        refs['I1'] = Evidence(envelope.input_id, envelope.entry_timing['received_at_ms']/1000, people,text=envelope.text)
     observed = visual_ref(environment, process)
     if refs and observed:
         # Only identify someone as present for this exchange if the independent observation is recent.
@@ -459,10 +472,11 @@ def pending_question_material(material, update=None, *, guard=None):
 
 def output_properties(material, *, boundary=False):
     refs = material['本轮可引用材料']
-    if '环境场四部分' in material:
+    if '当前环境场' in material or '环境场四部分' in material:
         from jshi.situation.field import feedback_schema, visible_facts, QUESTIONS
-        return {} if boundary else {'反馈':feedback_schema(material['环境场四部分'][QUESTIONS],
-                            version=material.get('环境场版本'), evidence=refs, facts=visible_facts(material['环境场四部分']))}
+        field = material.get('当前环境场',material.get('环境场四部分',{}))
+        return {} if boundary else {'反馈':feedback_schema(field[QUESTIONS],
+                            version=material.get('环境场版本'), evidence=refs, facts=visible_facts(field), native='当前环境场' in material)}
     if not refs:
         return {}
     return {'situation_update':schema(refs,boundary=boundary, scopes=material.get('已有认识范围',{}),

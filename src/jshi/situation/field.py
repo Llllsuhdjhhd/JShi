@@ -11,13 +11,15 @@ FEEDBACK_NOTE = ('读取当前环境场。仅在解答已有疑问或发现矛�
 VERSIONED_FEEDBACK_NOTE = ('读取当前环境场。有反馈时给出所读场版本。回答引用问题代号、本轮新证据，写结论、记入栏目和进度。'
                            '部分解决时写仍待解。矛盾引用问题或事实代号及新证据，写对象、原说法和新线索。'
                            '保留自述、候选和推测的区别。核对过问题但暂无线索时可引用问题并将新证据留空。其余省略反馈。')
+NATIVE_FEEDBACK_NOTE = (VERSIONED_FEEDBACK_NOTE+'与现场有关的自述可用“现场陈述”，引用本轮原话。'
+                        '快思考发现矛盾时只提请，慢思考复核并说明理由。答复、陈述和复核分别给出。')
 LOOK_NOTE = '用「环境：」「人物：」「经过：」或「疑问：」标明本条材料的栏目。人脸候选和推测保留原意。'
 PREFIXES = dict(zip(('环境：','人物：','经过：','疑问：'), SECTIONS))
 
 
 def question_rows(material):
     material = material or {}
-    return material.get('环境场四部分', {}).get(QUESTIONS, material.get('相关疑问', {}))
+    return material.get('当前环境场', material.get('环境场四部分', {})).get(QUESTIONS, material.get('相关疑问', {}))
 
 
 def open_refs(context):
@@ -26,7 +28,7 @@ def open_refs(context):
     return tuple(code for code, item in context.items() if item.get('状态') not in closed)
 
 
-def feedback_schema(refs, *, version=None, evidence=(), facts=()):
+def feedback_schema(refs, *, version=None, evidence=(), facts=(), native=False, slow=False):
     text = {'type':'string','minLength':1,'maxLength':84}
     def item(kind, fields, optional=()):
         properties = {'类型':{'type':'string','enum':[kind]}, **fields}
@@ -40,14 +42,22 @@ def feedback_schema(refs, *, version=None, evidence=(), facts=()):
         return {'type':'object','properties':properties,'required':[k for k in properties if k not in optional],
                 'additionalProperties':False}
     conflict = {'对象':text,'原说法':text,'新线索':text}
+    if native and slow:
+        conflict.update({'复核结论':{'type':'string','enum':['成立','排除','仍待核实']},'复核理由':text})
     variants = [item('矛盾', conflict)] if version is None else []
     if version is not None and evidence:
         for key, targets in (('事实',facts),('问题',refs)):
             if targets:
                 variants.append(item('矛盾',{**conflict,key:{'type':'string','enum':list(targets)}}))
+    if native and evidence:
+        speech=[ref for ref in evidence if ref.startswith(('I','N'))]
+        if speech:
+            statement=item('现场陈述',{'摘录':text})
+            statement['properties']['新证据']['items']['enum']=speech
+            variants.append(statement)
     if refs:
         answer = {'问题':{'type':'string','enum':list(refs)},'内容':text,
-                  '记入':{'type':'string','enum':list(SECTIONS[:3])}}
+                  '记入':{'type':'string','enum':list(('所处环境','现场人物','关系','近期经过') if native else SECTIONS[:3])}}
         for progress in ('部分解决','已解决') if version is None or evidence else ():
             fields = {**answer,'进度':{'type':'string','enum':[progress]}}
             if progress == '部分解决':
@@ -88,6 +98,9 @@ def reading_facts(snap):
 
 def sections(snap, questions, *, limit, references=True):
     """Whole entries only. Preserve time and session when a previous observation is shown."""
+    if 'field_state' in snap:
+        from .field_journal import view
+        return view(snap['field_state'],limit)
     result = {section:{} for section in SECTIONS}
     def put(section, label, value):
         bucket = result[section]
@@ -211,7 +224,7 @@ def sections(snap, questions, *, limit, references=True):
 
 
 def visible_facts(view):
-    return tuple(label.split(' · ',1)[0] for section in SECTIONS[:3] for label in view.get(section, {})
+    return tuple(label.split(' · ',1)[0] for section in view for label in view.get(section, {})
                  if label.startswith('F') and label.partition(' · ')[0][1:].isdigit())
 
 
