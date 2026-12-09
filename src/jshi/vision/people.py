@@ -84,7 +84,7 @@ class PeopleWorker:
             assignment=tuple((track,tuple(body)) for track,body in bodies.items())
             settled=all(self.tracks[key].match.get('identity_status')=='confirmed'
                         and 0<=now-self.tracks[key].checked<.45 for key in bodies)
-            probe=assignment if bodies else None
+            probe=(sha256(item.image).digest(),assignment) if bodies else None
             if probe and (not settled or probe!=self.last_probe or overlap):
                 self.pending = (scope, self.generation, item, detections, raw_count)
                 if not self.running:
