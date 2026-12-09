@@ -118,6 +118,16 @@ def test_pending_same_original_late_arrival_feedback_and_restart(tmp_path):
             '场版本': initial['version'],
             '新证据': ['I1'],
         }
+        no_clue = {'类型': '暂无线索', '场版本': initial['version'], '问题': 'Q1', '新证据': []}
+        engine.feedback('stone', 'visit', '快思考', 'checked', snap, frozen, evidence, [no_clue])
+        with store._transaction() as db:
+            assert (
+                db.execute(
+                    "select count(*) from field_inputs where text='核对后暂无线索' and done=1"
+                ).fetchone()[0]
+                == 1
+            )
+        assert read()['version'] == later['version']
         engine.feedback('stone', 'visit', '快思考', 'turn', snap, frozen, evidence, [reply, conflict])
         wait_for(lambda: verdicts and finished())
         assert verdicts[0]['新证据原话'] == ['是北门']

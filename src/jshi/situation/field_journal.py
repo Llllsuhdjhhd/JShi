@@ -53,6 +53,8 @@ def initialize(db):
     columns = {r[1] for r in db.execute('pragma table_info(field_facts)')}
     if 'details' not in columns:
         db.execute("alter table field_facts add column details text not null default '{}'")
+    if 'question_state' not in columns:
+        db.execute("alter table field_facts add column question_state text not null default '待弄清'")
     if 'basis_type' not in columns:
         db.execute("alter table field_facts add column basis_type text not null default ''")
     db.execute('''create table if not exists field_portrait_jobs(subject text,person text,frame text,
@@ -183,7 +185,7 @@ def describe_fact(row):
         out['关联经过'] = row['events']
     if row['kind'] == '疑问':
         out['疑问'] = out.pop('内容')
-        out['状态'] = '待弄清'
+        out['状态'] = row.get('question_state', '待弄清')
     if row['gap']:
         out['缺口'] = row['gap']
     from datetime import datetime
@@ -236,7 +238,12 @@ def questions(state, previous, limit):
         'targets_by_ref': {},
         'ask_guard': (),
         'context': {
-            key: {'疑问': r['text'], '对象': r['owner'], '缺口': r['gap'], '状态': '待弄清'}
+            key: {
+                '疑问': r['text'],
+                '对象': r['owner'],
+                '缺口': r['gap'],
+                '状态': r.get('question_state', '待弄清'),
+            }
             for key, r in rows.items()
         },
     }
@@ -340,6 +347,20 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
             if item['类别'] == '经过':
                 event_ids.setdefault(key, []).append(ident)
             links.extend((ident, ref) for ref in item['关联经过'])
+            if item['类别'] == '疑问' and target:
+                progress = next(
+                    (
+                        f.get('kind')
+                        for f in question_sources
+                        if f.get('target') == ident and f.get('kind') == '部分解决'
+                    ),
+                    None,
+                )
+                if op == '已解决' or progress and updated:
+                    db.execute(
+                        'update field_facts set question_state=? where id=?',
+                        ('已解决' if op == '已解决' else progress, ident),
+                    )
             receipt[-1]['目标'] = ident
             db.executemany(
                 'insert or ignore into field_fact_evidence values(?,?)', [(ident, i) for i in basis]

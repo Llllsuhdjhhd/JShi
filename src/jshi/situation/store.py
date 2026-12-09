@@ -523,7 +523,7 @@ class SituationStore:
                 from .field_journal import uncovered
                 state = environment['field_state']
                 assessment = {**assessment, 'version':state['version']}
-                current_questions = [{'text':r['text'],'state':'待弄清'} for r in state['facts'].values() if r['kind']=='疑问']
+                current_questions = [{'text':r['text'],'state':r.get('question_state','待弄清')} for r in state['facts'].values() if r['kind']=='疑问']
                 for item in uncovered(state):
                     detail_fields.append({'name':item['来源']+' · '+item['采集'],'value':item['线索'],'group':item['状态']})
             records = {(r['source'],r['event'],r['section']):r for r in environment.get('environment_material',())}

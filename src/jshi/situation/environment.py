@@ -79,6 +79,8 @@ class FieldInbox:
             return
         meta = {k: v for k, v in material.items() if k not in (PLACE, PEOPLE, EVENTS)}
         meta.setdefault('evidence', [event])
+        if source in ('快看','慢看','固定场景','人物'):
+            meta.setdefault('sample_frame',event)
         key = meta.get('material_id', event)
         lane = meta.pop('lane', 'field')
         images = {}
@@ -135,6 +137,28 @@ class FieldInbox:
             except (TypeError, ValueError):
                 continue
             if row['类型'] == '暂无线索':
+                target = state.get('facts', {}).get(row['问题'])
+                if target:
+                    at = time()
+                    with self.store._transaction(write=True) as db:
+                        db.execute(
+                            """insert or ignore into field_inputs(subject,session,source,event,part,captured,
+                            received,text,meta,lane,urgent,done,receipt) values(?,?,?,?,?,?,?,?,?,'field',0,1,?)""",
+                            (
+                                subject,
+                                session,
+                                source,
+                                f'{event}:{index}',
+                                '疑问',
+                                at,
+                                at,
+                                '核对后暂无线索',
+                                journal.pack(
+                                    {'evidence': [], 'target': target['id'], 'read_version': version}
+                                ),
+                                journal.pack([{'操作': '暂无线索', '目标': target['id']}]),
+                            ),
+                        )
                 continue
             if row['类型'] == '现场陈述':
                 for code in row['新证据']:

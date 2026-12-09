@@ -129,7 +129,7 @@ class VisionService:
 
     def _field_material(self, subject, frame, captured, source, material, *, place=''):
         if self.on_field_material:
-            self.on_field_material(subject,frame,captured,source,{**material,'sample_frame':frame},place=place)
+            self.on_field_material(subject,frame,captured,source,material,place=place)
 
     def _track_review(self, subject, frame, review):
         sample = self.store.frame(frame, subject)
