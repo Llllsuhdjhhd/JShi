@@ -64,8 +64,7 @@ def test_pending_same_original_late_arrival_feedback_and_restart(tmp_path, monke
                 target = next(k for k, r in material['旧场'].items() if r['类别'] == '物品与状况')
                 out[key] = [update(key, op='修正', target=target, text='过去的观察')]
             elif source == '快思考':
-                ref = item['反馈']['对应项']
-                out[key] = [update(key, '疑问', '已解决', ref, '北门')]
+                out[key] = {'判断':'已答明','依据原话':'是北门','所指':'出口','仍缺什么':'','地点条目':'新'}
             else:
                 out[key] = [update(key, op='不写')]
         return out
@@ -90,7 +89,12 @@ def test_pending_same_original_late_arrival_feedback_and_restart(tmp_path, monke
         engine.submit('stone', 'visit', '快看', 'frame', t, {PLACE: '有衣架', 'evidence': ['frame']})
         assert started.wait(2)
         engine.submit('stone', 'visit', '慢看', 'frame', t, {EVENTS: '有人走到门边', 'evidence': ['frame']})
-        assert len(read()['pending']) == 2 and read()['version'] == 0
+        frozen_pending = read()
+        assert len(frozen_pending['pending']) == 2 and frozen_pending['version'] == 0
+        pending = journal.uncovered(frozen_pending, ['frame'])
+        assert [item['出处图号'] for item in pending] == [[1], [1]]
+        assert all(item['与本轮视觉依据共用原图'] for item in pending)
+        assert set(journal.pending_evidence(frozen_pending)) == {'D1', 'D2'}
         release.set()
         initial = wait_for(finished)
         engine.submit('stone', 'visit', '乱序', 'earlier', t - 20, {PLACE: '过去的观察', 'urgent': True})
@@ -133,6 +137,9 @@ def test_pending_same_original_late_arrival_feedback_and_restart(tmp_path, monke
         wait_for(lambda: verdicts and finished())
         assert verdicts[0]['新证据原话'] == ['是北门']
         assert not any(r['kind'] == '疑问' for r in read()['facts'].values())
+        place = next(r for r in read()['facts'].values() if r['kind'] == '地点识别')
+        assert (place['basis_type'], place['text'], place['proof'][0]['原句']) == ('自述','是北门','是北门')
+        assert journal.pending_evidence(frozen_pending)['D2'].related == ('frame',)
         engine.feedback('stone', 'visit', '快思考', 'turn', snap, frozen, evidence, [reply, conflict])
         assert not read()['pending']
         with store._transaction() as db:

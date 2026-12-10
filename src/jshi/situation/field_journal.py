@@ -61,6 +61,8 @@ def initialize(db):
         db.execute("alter table field_facts add column details text not null default '{}'")
     if 'question_state' not in columns:
         db.execute("alter table field_facts add column question_state text not null default '待弄清'")
+    if 'selected_quotes' not in columns:
+        db.execute("alter table field_facts add column selected_quotes text not null default '[]'")
     if 'basis_type' not in columns:
         db.execute("alter table field_facts add column basis_type text not null default ''")
     db.execute('''create table if not exists field_portrait_jobs(subject text,person text,frame text,
@@ -112,19 +114,26 @@ def aliases(rows):
 
 
 def snapshot(db, subject, session):
+    from datetime import datetime
     rows = aliases(facts(db, subject, session))
     proof_ids = {json.loads(r['sources'])[-1] for r in rows.values() if json.loads(r['sources'])}
     proof = {
         r['id']: r
         for r in db.execute(
-            'select id,source,text from field_inputs where subject=? and id in (select value from json_each(?))',
+            'select id,source,captured,text from field_inputs where subject=? and id in (select value from json_each(?))',
             (subject, pack(sorted(proof_ids))),
         )
     }
     for r in rows.values():
         refs = json.loads(r['sources'])
-        if refs and (source := proof.get(refs[-1])):
-            r['proof'] = {'来源': source['source'], '材料摘录': source['text'][:72]}
+        quotes = json.loads(r['selected_quotes'])
+        if quotes:
+            r['proof'] = [{'来源':q['来源'],'采集':datetime.fromtimestamp(q['采集']).strftime('%m-%d %H:%M:%S'),
+                           '原句':q['原句']} for q in sorted(quotes, key=lambda value:value['采集'], reverse=True)]
+        elif refs and (source := proof.get(refs[-1])):
+            r['proof'] = {'来源':source['source'],'采集':datetime.fromtimestamp(source['captured']).strftime('%m-%d %H:%M:%S')}
+            if len(source['text']) <= 72:
+                r['proof']['材料原文'] = source['text']
     by_id = {r['id']: code for code, r in rows.items()}
     for fact, event in db.execute(
         'select l.fact,l.event from field_event_links l join field_facts f on l.fact=f.id where f.subject=? and f.session=? and f.active=1',
@@ -133,11 +142,13 @@ def snapshot(db, subject, session):
         if fact in by_id and event in by_id:
             rows[by_id[fact]].setdefault('events', []).append(by_id[event])
     pending = db.execute(
-        """select source,part,captured,text,lane,meta from field_inputs
+        """select id,event,source,part,captured,text,lane,meta from field_inputs
                     where subject=? and session=? and done=0 order by urgent desc,id""",
         (subject, session),
     )
     unprocessed = []
+    bindings = {}
+    last_signature = None
     from . import field_tracks
 
     for row in pending:
@@ -154,8 +165,21 @@ def snapshot(db, subject, session):
         }
         if evidence.get('conflicts') and not (row['source']=='人物' and field_tracks.anonymous(evidence)):
             item['待核身份'] = evidence['conflicts']
+        frames = evidence.get('evidence') or [evidence.get('sample_frame') or row['event']]
+        if row['source'] in ('人物', '快看', '慢看', '固定场景') and row['captured'] > 0:
+            signature = {k:v for k,v in item.items() if k != '采集'}
+            if signature != last_signature:
+                code = f'D{len(bindings)+1}'
+                bindings[code] = {'event':row['event'], 'at':row['captured'], 'frames':[], 'text':text}
+            bound = bindings[code]
+            bound['at'] = max(bound['at'],row['captured'])
+            bound['frames'] = list(dict.fromkeys([*bound['frames'], *frames]))
+            item['引用'] = code
+            last_signature = signature
+        else:
+            last_signature = None
         unprocessed.append(item)
-    return {'version': version(db, subject), 'facts': rows, 'pending': unprocessed}
+    return {'version': version(db, subject), 'facts': rows, 'pending': unprocessed, 'pending_refs':bindings}
 
 
 def coverage(db, subject, session, refs):
@@ -220,21 +244,60 @@ def view(state, limit):
     ]
     # Make the facts and their uncertainty visible before spending the same
     # character budget on repeated excerpts of a shared source observation.
-    extras = ('细项', '首次实见', '末次实见', '最近依据')
-    for section, ref, fact in ordered:
+    extras = ('最近依据', '细项', '首次实见', '末次实见')
+    # Give each nonempty column its first fact. Reserve room for the selected
+    # clause on one event and one person before filling the rest of a dense view.
+    first_count = sum(bool(rows) for rows in grouped.values())
+    for index, (section, ref, fact) in enumerate(ordered):
         result[section][ref] = {k:v for k,v in fact.items() if k not in extras}
         if cost(result) > limit:
             del result[section][ref]
+        if index + 1 == first_count:
+            for category in ('近期经过', '现场人物'):
+                candidate = next(((code, record) for column, code, record in ordered
+                                  if column == category and code in result[column]
+                                  and isinstance(record.get('最近依据'), list) and record['最近依据']), None)
+                if candidate:
+                    code, record = candidate
+                    result[category][code]['最近依据'] = record['最近依据'][:1]
+                    if cost(result) > limit:
+                        del result[category][code]['最近依据']
+    # A movement or disputed identity needs its own selected clause even when many
+    # scene facts share one image. Give each visible fact one quote before adding more.
+    proof_order = sorted(ordered, key=lambda entry: (not bool(entry[2].get('缺口')), entry[0] != '近期经过'))
+    for section, ref, fact in proof_order:
+        proof = fact.get('最近依据')
+        if ref not in result[section] or not proof:
+            continue
+        if '最近依据' in result[section][ref]:
+            continue
+        value = proof[:1] if isinstance(proof, list) else proof
+        result[section][ref]['最近依据'] = value
+        if cost(result) > limit:
+            del result[section][ref]['最近依据']
     for key in extras:
         for section, ref, fact in ordered:
             if ref in result[section] and key in fact:
-                result[section][ref][key] = fact[key]
+                current = result[section][ref]
+                previous = current.get(key)
+                if previous == fact[key]:
+                    continue
+                current[key] = fact[key]
                 if cost(result) > limit:
-                    del result[section][ref][key]
+                    if previous is None:
+                        del current[key]
+                    else:
+                        current[key] = previous
     return result
 
 
-def uncovered(state):
+def pending_evidence(state):
+    from jshi.voice.situation import Evidence
+    return {code:Evidence(row['event'], row['at'], related=tuple(row['frames']), visual=True, text=row['text'])
+            for code,row in state.get('pending_refs', {}).items()}
+
+
+def uncovered(state, current_frames=()):
     from datetime import datetime
 
     result = []
@@ -248,6 +311,15 @@ def uncovered(state):
         else:
             result.append({**signature, '采集': stamp})
             latest = signature
+    # Frame numbers share one namespace for this reading, including overlapping track windows.
+    numbers = {}
+    for item in result:
+        bound = state.get('pending_refs', {}).get(item.get('引用'))
+        if bound:
+            ids = bound['frames']
+            item['出处图号'] = [numbers.setdefault(frame,len(numbers)+1) for frame in ids]
+            if current_frames and not set(current_frames).isdisjoint(ids):
+                item['与本轮视觉依据共用原图'] = True
     return result
 
 
@@ -286,6 +358,15 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
     for key, items in actions.items():
         origin = batch[key]
         receipt = []
+        # Two readers may answer one question in the same batch. Commit the
+        # location and question together only while that question is still open.
+        question_code = next((item['目标'] for item in items if item.get('答复进度')), None)
+        if question_code:
+            original = targets[question_code]
+            live = db.execute('select active,version from field_facts where id=?',(original['id'],)).fetchone()
+            if not live['active'] or live['version'] != original['version'] or origin['captured'] < original['captured']:
+                receipt.append({'操作':'补记当时','目标':original['id'],'依据':[origin['id']]})
+                items = []
         for item in items:
             op = item['操作']
             target = targets.get(item.get('目标'))
@@ -396,6 +477,12 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
                     'update field_facts set details=?,basis_type=? where id=?',
                     (pack(item['细项']), item['依据性质'], ident),
                 )
+            if item.get('选中原句') or not target or updated:
+                selected = item.get('选中原句', [])
+                if target and op in ('刷新','补充'):
+                    previous_quotes = json.loads(current['selected_quotes'])
+                    selected = [*previous_quotes, *(q for q in selected if q not in previous_quotes)]
+                db.execute('update field_facts set selected_quotes=? where id=?',(pack(selected[-8:]),ident))
             if item['类别'] == '经过':
                 event_ids.setdefault(key, []).append(ident)
             links.extend((ident, ref) for ref in item['关联经过'])
@@ -408,6 +495,7 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
                     ),
                     None,
                 )
+                progress = item.get('答复进度', progress)
                 if op == '已解决' or progress and updated:
                     db.execute(
                         'update field_facts set question_state=? where id=?',

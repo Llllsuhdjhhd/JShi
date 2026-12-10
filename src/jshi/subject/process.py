@@ -326,7 +326,8 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                     from jshi.skill.base import parse_json_object
                     body = json.dumps(material,ensure_ascii=False,separators=(',',':'))
                     request = ModelRequest(purpose='field_dispute_review',input_text=body,persona_user_text=body,
-                        system_extra=instruction,subject_state=SubjectState(subject,'',''),
+                        system_extra=instruction + '\n输出格式：' + json.dumps(response_schema['schema'],ensure_ascii=False,separators=(',',':')),
+                        subject_state=SubjectState(subject,'',''),
                         json_output=True,output_schema=response_schema['schema'])
                     return parse_json_object(cognition.generate(request).text)
                 vision.field_organizer = EnvironmentField(self.situation, vision.model.background_json, slow_review,
@@ -1292,6 +1293,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             evidence = [code for code,item in numbered_inputs(current) if item.get('input_id')]
             if (current.visual_snapshot or {}).get('id'):
                 evidence.append('V1')
+            evidence.extend(current.situation_snapshot.get('field_state', {}).get('pending_refs', {}))
             from jshi.situation.field import open_refs
             field_version = current.situation_snapshot.get('field_feedback_version')
             request = replace(request, situation_refs={'four_sections':open_refs(current.question_snapshot['context']), 'scopes':tuple(current.situation_snapshot.get('scope_refs',())),

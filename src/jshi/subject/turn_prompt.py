@@ -105,7 +105,10 @@ class TurnPromptMixin:
             turn = format_turn_input(label, current.input_text, stimulus=current.stimulus)
         if current.input_items and not live_zone:
             from jshi.core.main_input import render_inputs
-            normalized = render_inputs(current.input_items)
+            from .situation import numbered_inputs
+            refs = [code for code, item in numbered_inputs(current) if item.get('input_id')] if (
+                (current.situation_snapshot or {}).get('field_feedback_version') is not None) else ()
+            normalized = render_inputs(current.input_items, evidence_refs=refs)
             turn = normalized
         if include_turn:
             parts.append("【此时的输入】\n" + turn)

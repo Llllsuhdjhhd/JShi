@@ -89,7 +89,10 @@ def settle(ask, material, batch, targets):
             ref, quote = quotes[item['引文']]
             op, _, target = item['处置'].partition(' ')
             owner = targets[target]['owner'] if target else item['对象'].strip()
-            refs = list(dict.fromkeys([ref, *(quotes[q][0] for q in item.get('补充引文', []))]))
+            selected = [quotes[k] for k in dict.fromkeys([item['引文'], *item.get('补充引文', [])])]
+            refs = list(dict.fromkeys(k for k, _ in selected))
+            excerpts = [{'input':batch[k]['id'], '来源':batch[k]['source'], '采集':batch[k]['captured'], '原句':clause}
+                        for k,clause in selected]
             if kind == '人物现况' and not target and (not owner or owner not in quote or only_track_number(owner)):
                 # A selected quote can supply a missing label only for that same observation.
                 if (not only_track_number(owner) and quote.rstrip('。') == item['内容'].strip().rstrip('。')
@@ -98,13 +101,13 @@ def settle(ask, material, batch, targets):
                 else:
                     actions[ref].append({'操作':'待核','目标':'新','类别':'疑问','对象':owner or '画面人物',
                         '内容':'这条人物观察与所引原句是否指向同一人？','依据':refs,
-                        '依据性质':'待核','缺口':'需核对人物与出处。待核原观察：'+item['内容'],
+                        '选中原句':excerpts,'依据性质':'待核','缺口':'需核对人物与出处。待核原观察：'+item['内容'],
                         '细项':{},'实见人体':False,'关联经过':[]})
                     continue
             details = {k:v for k,v in item.items() if k in
                        ('身份','在场','首次所见或入场','位置','活动','去向及依据','一方','另一方','可观察的联系')}
             action = {'操作':op,'目标':target or '新','类别':kind,'对象':owner,'内容':item['内容'],
-                '依据':refs,'追加':op == '补充','依据性质':item['性质'],'缺口':item['缺口'],'细项':details,
+                '依据':refs,'选中原句':excerpts,'追加':op == '补充','依据性质':item['性质'],'缺口':item['缺口'],'细项':details,
                 '实见人体':details.get('在场') == '可见' and item['性质'] == '目击',
                 '关联经过':item.get('关联经过',[])}
             if kind == '人物现况' and op == '新增' and item['对象'].strip() and not only_track_number(item['对象']):
@@ -119,6 +122,7 @@ def settle(ask, material, batch, targets):
                         prior[field] = joined(prior[field], action[field])
                     for field, value in details.items():
                         prior['细项'][field] = joined(prior['细项'][field], value)
+                    prior['选中原句'].extend(row for row in excerpts if row not in prior['选中原句'])
                     prior['依据'] = list(dict.fromkeys([*prior['依据'], *refs]))
                     continue
             actions[ref].append(action)

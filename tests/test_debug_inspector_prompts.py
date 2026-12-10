@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 from jshi.situation import field_visual, field_protocol
-from jshi.situation.field import NATIVE_FEEDBACK_NOTE
+from jshi.situation.field import FAST_FIELD_NOTE, SLOW_FIELD_NOTE
 from jshi.vision.brief_model import FIELD_COMPARISON, FIVE_FRAME_TASK, OBSERVATION
 from jshi.vision.fixed_room import ROOM_REVIEW_TASK
 from jshi.vision.look_result import LOOK_FORMAT, look_schema
@@ -55,14 +55,16 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     assert ROOM_REVIEW_TASK in room['text']
     sequence = json.loads(schema['text'])['schema']['properties']['逐图']
     assert sequence['minItems'] == sequence['maxItems'] == 2
-    visual, general, tracks, first_view = rows['P10-29.0']['current']
+    visual, general, place, tracks, first_view = rows['P10-29.0']['current']
     assert field_visual.TASK in visual['parts'][0]['text']
     assert json.loads(visual['parts'][1]['text'])['json_schema']['name'] == 'environment_visual_facts'
     assert field_protocol.FIELD in general['parts'][0]['text']
     assert field_protocol.FIRST_VIEW in first_view['parts'][0]['text']
+    assert field_protocol.PLACE_ANSWER in place['parts'][0]['text']
+    assert field_protocol.SLOW in rows['P20-65.0']['current'][0]['parts'][0]['text']
     for code in ('P10-30.0', 'P20-10.0', 'P20-20.0', 'P20-50.0', 'P20-60.0'):
         current = rows[code]['current'][0]
-        assert NATIVE_FEEDBACK_NOTE in current['parts'][0]['text']
+        assert (FAST_FIELD_NOTE if code == 'P10-30.0' else SLOW_FIELD_NOTE) in current['parts'][0]['text']
         assert '待整理证据' in current['parts'][1]['text']
     (tmp_path / 'model_settings.local.json').write_text('{"jev_mode": "legacy"}')
     states = prompt_usage_states([tmp_path])

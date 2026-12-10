@@ -30,8 +30,8 @@ def instructions(material, *, boundary=False):
         if boundary:
             return '本轮只整理交往片场。'
         if '当前环境场' in material:
-            from jshi.situation.field import NATIVE_FEEDBACK_NOTE
-            return NATIVE_FEEDBACK_NOTE
+            from jshi.situation.field import FAST_FIELD_NOTE
+            return FAST_FIELD_NOTE
         version = material.get('环境场版本')
         return VERSIONED_FEEDBACK_NOTE if version is not None else FEEDBACK_NOTE
     if '本轮可引用材料' in material and not material['本轮可引用材料']:
@@ -123,7 +123,7 @@ class Reading:
             if 'field_state' in self.snap:
                 from jshi.situation.field_journal import uncovered
                 state = self.snap['field_state']
-                return {'当前环境场':view,'环境场版本':state['version'],'待整理证据':uncovered(state),
+                return {'当前环境场':view,'环境场版本':state['version'],'待整理证据':uncovered(state,getattr(self.refs.get('V1'),'related',())),
                         '本轮可引用材料':list(self.refs),
                         **({'历史经验':state['experience']} if state.get('experience') else {}),
                         **({'地点经验（历史参照）':list(self.place_experiences)} if self.place_experiences else {}),
@@ -306,6 +306,9 @@ def read(process, subject_id, session_id, refs, *, interaction_frame=None, visua
             represented = set(snap.get('environment_assessment',{}).get('evidence', ()))
             represented.update(value for row in refs.values() for value in row.related)
             snap['environment_live'] = organizer.live(subject_id, session=session_id, exclude=represented)
+        if 'field_state' in snap:
+            from jshi.situation.field_journal import pending_evidence
+            refs.update(pending_evidence(snap['field_state']))
         notes = []
         memory = getattr(process,'reflection_memory',None)
         if memory:

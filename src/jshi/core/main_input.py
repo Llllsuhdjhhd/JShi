@@ -9,7 +9,7 @@ def make_input(input_id, actor_id, display, text, *, source="text", level="不�
             "identity_evidence": evidence, "parts": tuple(parts), "direction": direction, "relevance": relevance}
 
 
-def render_inputs(items):
+def render_inputs(items, *, evidence_refs=()):
     rows = []
     media = {}
     for i, item in enumerate(items, 1):
@@ -19,6 +19,8 @@ def render_inputs(items):
         note = "来源：工具内部事件；不是人物发言" if item['source'] == 'tool' else f"来源：{source}；人物：{item['identity_level']}"
         if item['source'] == 'slow_revision':
             note = '来源：匠石按交付回执续办'
+        if 'N' + number in evidence_refs:
+            note += '；反馈引用：N' + number
         if item.get("identity_evidence"):
             note += "；依据：" + item["identity_evidence"]
         direction = {'yes': '入口初判对匠石说，须核对原话与接续',

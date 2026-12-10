@@ -126,7 +126,7 @@ def test_first_view_preserves_selected_observation_and_allows_unknown():
     from jshi.situation.environment import EnvironmentField
     from jshi.situation.field import PLACE
 
-    row = {'source': '慢看', 'part': PLACE, 'text': '前面是玻璃栏杆，远端有挂衣架。'}
+    row = {'id': 1, 'captured': 3, 'source': '慢看', 'part': PLACE, 'text': '前面是玻璃栏杆，远端有挂衣架。'}
     for choice in ['未知', '句2']:
 
         def choose(prompt, *, material, response_schema):
@@ -208,7 +208,7 @@ def test_same_person_named_twice_in_one_observation_keeps_both_activities():
     from jshi.situation.field_visual import settle
     from jshi.situation.field_protocol import KINDS
 
-    batch = {'E1': {'part':PEOPLE, 'text':'浅衣人走向门口。深衣人在店内。'}}
+    batch = {'E1': {'id':1,'captured':5,'source':'快看','part':PEOPLE, 'text':'浅衣人走向门口。深衣人在店内。'}}
     def observed(prompt, *, material, response_schema):
         result = {k:[] for k in KINDS}
         walk = {'处置':'新增','引文':'E1.1','对象':'浅衣人','内容':'浅衣人沿走廊行走。',
@@ -219,6 +219,7 @@ def test_same_person_named_twice_in_one_observation_keeps_both_activities():
                               {**walk,'对象':'店内其他人','内容':'另一人在衣架后方。'}]
         return result
     rows = settle(observed,{'新材料':{'E1':{}}},batch,{})['E1']
+    assert rows[1]['选中原句'] == [{'input':1,'来源':'快看','采集':5,'原句':'深衣人在店内'}]
     assert rows[-1]['类别'] == '疑问' and '另一人在衣架后方' in rows[-1]['缺口']
     assert [(r['对象'],r['内容']) for r in rows if r['类别']=='人物现况'] == [
         ('浅衣人','浅衣人沿走廊行走。浅衣人到了门旁。'),('深衣人','深衣人在店内。')]
@@ -235,3 +236,14 @@ def test_model_view_keeps_each_core_fact_before_repeating_source_excerpts():
     assert set(limited['所处环境']) == {'F1','F2'}
     assert limited['所处环境']['F2']['内容'] == '门内右侧有货架。'
     assert cost(limited) <= cost(full)-60
+
+
+def test_full_view_reserves_selected_motion_quote_among_competing_facts():
+    from jshi.situation.budget import cost
+    event = {'kind':'经过','owner':'浅衣人','text':'浅衣人走到门边','gap':'越界仍待核',
+             'proof':[{'来源':'快看','采集':'12-10 12:02:01','原句':'浅衣人走到玻璃门旁'}]}
+    room = {'kind':'布局与地标','owner':'楼梯','text':'扶梯在走廊左边','gap':''}
+    state = {'facts':{'F1':event, **{f'F{i}':room for i in range(2,40)}}}
+    result = field_journal.view(state, 720)
+    assert result['近期经过']['F1']['最近依据'] == event['proof']
+    assert result['所处环境'] and cost(result) <= 720

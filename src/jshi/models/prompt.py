@@ -304,6 +304,9 @@ def _build_user_body(request: ModelRequest) -> str:
     parts: list[str] = ([] if request.cognition_mode == "initiative" or internal_tool else [f"【说话人】{label}"])
     if speaker is not None and speaker.reason == "voice_scene":
         parts.append("这是现场观察，没有唯一说话人；按语音现场各段证据理解，不要求先确定一个对象，不把现场拟人。")
+    elif (speaker is not None and speaker.reason == "voice_unknown" and request.input_items
+          and all(item.get("source") == "text" for item in request.input_items)):
+        parts.append("文字输入，发言者身份未确认。")
     elif speaker is not None and speaker.reason == "voice_unknown":
         parts.append("声音姓名尚未明确，可按临时对象延续本会话交往；正常聊天不要求先报姓名，不重复追问。只使用有明确归属的经历。")
     elif speaker is not None and is_name_ambiguous(speaker.reason):
@@ -358,7 +361,7 @@ def _build_user_body(request: ModelRequest) -> str:
         parts.append(hot)
     if request.input_items:
         from jshi.core.main_input import render_inputs
-        turn = render_inputs(request.input_items)
+        turn = render_inputs(request.input_items, evidence_refs=(request.situation_refs or {}).get('feedback_evidence', ()))
     else:
         turn = format_turn_input(label, request.input_text, stimulus=getattr(request, "stimulus", STIMULUS_SPEECH))
     parts.append("【本轮】\n" + turn)

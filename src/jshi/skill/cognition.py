@@ -630,8 +630,8 @@ class CognitionSkill(Skill[ModelResponse]):
                 text = text.replace('、scene_updates；无认识更新时scene_updates填[]。','。').replace(',"scene_updates":[]','')
                 note = VERSIONED_FEEDBACK_NOTE if 'field_version' in request.situation_refs else FEEDBACK_NOTE
                 if request.situation_refs.get('native_field'):
-                    from jshi.situation.field import NATIVE_FEEDBACK_NOTE
-                    note=NATIVE_FEEDBACK_NOTE
+                    from jshi.situation.field import SLOW_FIELD_NOTE
+                    note=SLOW_FIELD_NOTE
                 return note+'\n'+delivery+'\n'+text
             text = (situation_instruction(request.situation_refs) + '\n' + delivery + '只更新认识时可安静；reason只说明缘由。'
                     + '\n\n' + QUESTION_INSTRUCTION + '\n\n' + text)

@@ -789,6 +789,16 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         native_material = entry_text(native_snapshot)
         if delivery.get('_situation_material'):
             native_material += '\n\n' + blocks([('环境场与本轮依据',delivery['_situation_material'])])
+        field_material = delivery.get('_situation_material') or {}
+        field = field_material.get('当前环境场', {})
+        if (field.get('未解疑问') or (field.get('现场人物') and
+                any(item.get('引用') for item in field_material.get('待整理证据', ())))):
+            reason = 'field_feedback_requires_chat'
+            stages.append({'stage': 'decision_fallback', 'mode': mode, 'status': 'fallback',
+                           'actual_mode': 'split', 'reason': reason})
+            if bridge:
+                bridge.report('split', reason)
+            return chat_entry()
         if handoff.get('在途慢思考') or handoff.get('仍需重新判断的原话'):
             reason = ('waiter_recheck_requires_chat' if '仍需重新判断的原话' in handoff
                       else 'work_disposition_requires_chat')

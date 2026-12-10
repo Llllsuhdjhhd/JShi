@@ -76,7 +76,7 @@ def test_measurement_cannot_create_a_second_person_from_a_visual_quote():
     from jshi.situation import field_visual
     from jshi.situation.field_protocol import KINDS
 
-    old = {'source':'快看','part':PEOPLE,'text':'一名浅衣人与深衣人交错。'}
+    old = {'id':2,'captured':5,'source':'快看','part':PEOPLE,'text':'一名浅衣人与深衣人交错。'}
     measured = {'source':'人物','part':PEOPLE,'text':'T1 由中间向右。'}
     batch = {'E1':measured,'E2':old}
     material = {'新材料':{'E1':{},'E2':{'旧轮待核':True}}}

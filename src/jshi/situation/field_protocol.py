@@ -57,7 +57,7 @@ def visual_clauses(text):
 
 SLOW = (
     '作为匠石的慢思考，复核快思考提请的一项现场矛盾。核对所指对象、原判断、当时依据、新证据和时段。'
-    '分别判断现有材料支持哪些部分，给出成立、排除或仍待核实及理由、影响范围。保留不确定性。只输出JSON。'
+    '结论针对所提的矛盾：新材料与同一对象同时段的旧说法确实冲突填成立；证据可相容或针对不同对象填排除；归属或时段不足填仍待核实。理由写清旧说法哪部分仍有效、哪部分受影响。只输出JSON。'
 )
 EXPERIENCE = (
     '回顾匠石已采纳的环境场版本。逐项对照已有经验，判断新增、补充、修正、撤回、沿用或跳过。'
@@ -161,6 +161,40 @@ def field_schema(inputs, targets):
         skipped = obj({'操作':choices(('不写',)), '依据':array(choices((key,)),1,1)})
         fields[key] = array({'anyOf':[*branches, skipped]},8,1)
     return contract('environment_field', fields)
+
+
+PLACE_ANSWER = (
+    '对于有专门答复格式的地点疑问，比较原问题和说话人的原话。若原话明确回答所问方位，'
+    '填已答明并选择原话；只补一部分就填部分答明和剩余缺口；所指不清或没有回答才填不足。'
+    '注明当事人所说的地点，按其所指匹配已有地点事实或填新。'
+)
+
+
+def place_answer_schema(feedback, targets):
+    return obj({'判断': choices(('已答明', '部分答明', '不足')),
+                '依据原话': choices(feedback['新证据原话']),
+                '所指': string(64), '仍缺什么': string(100),
+                '地点条目': choices(('新', *(k for k, r in targets.items() if r['kind'] == '地点识别')))})
+
+
+def place_answer_actions(ref, row, feedback, answer, targets):
+    if answer['判断'] == '不足':
+        return [{'操作': '不写', '依据': [ref]}]
+    target = feedback['对应项']
+    question = targets[target]
+    partial = answer['判断'] == '部分答明'
+    if partial and not answer['仍缺什么'].strip():
+        raise ValueError('已答明需要实际答复，部分答明需要保留缺口')
+    proof = [{'input': row['id'], '来源': '交谈原话', '采集': row['captured'], '原句': answer['依据原话']}]
+    common = {'依据': [ref], '依据性质': '自述', '选中原句': proof, '实见人体': False,
+              '细项': {}, '关联经过': []}
+    place = answer['地点条目']
+    return [{**common, '操作': '新增' if place == '新' else '补充', '追加': place != '新',
+             '类别': '地点识别', '目标': place, '对象': targets[place]['owner'] if place in targets else answer['所指'],
+             '内容': answer['依据原话'], '缺口': ''},
+            {**common, '操作': '补充' if partial else '已解决', '类别': '疑问', '目标': target,
+             '对象': question['owner'], '内容': question['text'], '缺口': answer['仍缺什么'] if partial else '',
+             '答复进度': '部分解决' if partial else '已解决'}]
 
 
 def slow_schema():

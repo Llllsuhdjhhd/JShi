@@ -203,13 +203,19 @@ def situation_material(process, current):
         if 'field_state' in snap:
             from jshi.situation.field_journal import uncovered
             state = snap['field_state']
-            text.append('【已收到的待整理证据】'+json.dumps(uncovered(state),ensure_ascii=False))
+            text.append('【已收到的待整理证据】'+json.dumps(uncovered(state,((current.visual_snapshot or {}).get('frame'),)),ensure_ascii=False))
             if state.get('experience'):
                 text.append('【人物与地点历史经验】'+json.dumps(state['experience'],ensure_ascii=False))
         if 'field_feedback_version' in snap:
             from jshi.situation.field import visible_facts
             snap['environment_fact_refs'] = visible_facts(view)
             text.append('环境场版本 ' + str(snap['field_feedback_version']))
+            # Some personas render the conversational turn themselves. Bind the displayed
+            # source order even when the generic numbered-input template isn't used.
+            binding = [f'{code}＝本轮第{i}条' for i,(code,item) in enumerate(numbered_inputs(current),1)
+                       if item.get('input_id')]
+            if binding:
+                text.append('原话引用 ' + '、'.join(binding))
     people, place = current_anchors(current)
     keys = [('place', place)] if place else []
     keys.extend(('person', p) for p in people)
@@ -339,6 +345,8 @@ def apply_main_updates(process, turn):
             visual = turn.current.visual_snapshot or {}
             if visual.get('id') and visual.get('captured') and visual.get('frame'):
                 refs['V1'] = Evidence(visual['id'],visual['captured'],related=(visual['frame'],),visual=True,text=visual.get('description',''))
+            from jshi.situation.field_journal import pending_evidence
+            refs.update(pending_evidence(snap.get('field_state', {})))
             organizer.feedback(turn.subject_id,snap['session_id'],'慢思考',turn.activity.id,snap,
                                turn.current.question_snapshot,refs,turn.response.field_feedback)
         else:

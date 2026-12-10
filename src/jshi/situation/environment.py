@@ -183,6 +183,7 @@ class FieldInbox:
                         'target': target['id'],
                         'text': target['text'],
                         'sources': json.loads(target['sources']),
+                        '原项引文': json.loads(target.get('selected_quotes') or '[]'),
                         '新证据原话': [r.text for r in cited if not r.visual and getattr(r, 'text', '')],
                         '新观察': [r.text for r in cited if r.visual and getattr(r, 'text', '')],
                         'version': version,
@@ -349,7 +350,9 @@ class EnvironmentField(FieldInbox):
             ).fetchall()
         material = {
             '原认识': f['text'],
-            '当时依据': [
+            '当时依据': [{'来源': q['来源'], '原句': q['原句'],
+                          '相对新证据秒': round(q['采集'] - row['captured'], 1)}
+                         for q in f.get('原项引文', [])] or [
                 {
                     '来源': r['source'],
                     '原描述': r['text'][:400],
@@ -365,7 +368,8 @@ class EnvironmentField(FieldInbox):
         result = checked(
             lambda *a, **k: self.slow_ask(row['subject'], *a, **k), SLOW, material, slow_schema()
         )
-        meta['feedback'] = {**f, 'kind': '矛盾复核', 'verdict': result['结论']}
+        meta['feedback'] = {**f, 'kind': '矛盾复核', 'verdict': result['结论'],
+                            'reason': result['理由'], 'scope': result['涉及对象与时段']}
         with self.store._transaction(write=True) as db:
             db.execute(
                 """insert or ignore into field_inputs(subject,session,source,event,part,captured,received,
@@ -523,6 +527,7 @@ class EnvironmentField(FieldInbox):
                     '新观察': f.get('新观察', []),
                     '复核结论': f.get('verdict', ''),
                     '复核理由': f.get('reason', ''),
+                    '争议范围': f.get('scope', ''),
                     '记入': f['section'],
                     '对应项': next((k for k, r in targets.items() if r['id'] == f['target']), '原项已撤回'),
                 }
@@ -543,7 +548,23 @@ class EnvironmentField(FieldInbox):
             from . import field_visual
             answer = field_visual.settle(self.ask, material, batch, targets)
         else:
-            answer = checked(self.ask, FIELD, material, field_schema(batch, targets))
+            from .field_protocol import PLACE_ANSWER, place_answer_schema, place_answer_actions
+
+            schema = field_schema(batch, targets)
+            place_answers = {}
+            for key, item in evidence.items():
+                feedback = item.get('反馈', {})
+                target = targets.get(feedback.get('对应项'))
+                if (feedback.get('类型') == '已解决' and feedback.get('记入') == PLACE
+                        and len(feedback.get('新证据原话', ())) == 1 and not feedback.get('新观察')
+                        and len(feedback['新证据原话'][0]) <= 260
+                        and target and target['kind'] == '疑问' and target['text'] == feedback['原认识']
+                        and target['version'] <= feedback['所读版本']):
+                    place_answers[key] = feedback
+                    schema['schema']['properties'][key] = place_answer_schema(feedback, targets)
+            answer = checked(self.ask, FIELD + (PLACE_ANSWER if place_answers else ''), material, schema)
+            for key, feedback in place_answers.items():
+                answer[key] = place_answer_actions(key, batch[key], feedback, answer[key], targets)
         if not any(COLUMN[r['kind']] == PLACE for r in facts) and not any(
             item['操作'] in ('新增', '待核') and COLUMN.get(item.get('类别')) == PLACE
             for items in answer.values() for item in items
@@ -581,7 +602,9 @@ class EnvironmentField(FieldInbox):
         changes = [item for item in answer[ref] if item['操作'] != '不写']
         changes.append({'操作': '新增', '目标': '新', '类别': '所在与所见', '对象': '镜头所见',
                         '内容': clause, '缺口': '', '依据性质': '目击', '实见人体': False,
-                        '依据': [ref], '细项': {}, '关联经过': []})
+                        '依据': [ref], '选中原句': [{'input': batch[ref]['id'], '来源': batch[ref]['source'],
+                                                  '采集': batch[ref]['captured'], '原句': clause}],
+                        '细项': {}, '关联经过': []})
         answer[ref] = changes
 
     def close(self):
