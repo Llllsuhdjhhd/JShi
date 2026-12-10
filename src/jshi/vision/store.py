@@ -101,6 +101,8 @@ class VisionStore:
                 create table if not exists current(subject text primary key, snapshot text not null);
                 create table if not exists completed_current(subject text primary key, snapshot text not null);
                 create table if not exists sample_current(subject text primary key, frame text not null);
+                create table if not exists slow_views(subject text not null, stream text not null, frame text not null,
+                    captured real not null, video blob, evict integer not null, primary key(subject, frame));
                 create table if not exists field_selections(frame text primary key, stream text not null,
                     captured real not null, seq integer not null, start_seq integer not null, members text not null);
                 create index if not exists selections_by_stream on field_selections(stream,captured,seq);
@@ -235,6 +237,7 @@ class VisionStore:
                 c.execute('insert or replace into live_capture values(?,?)', (subject, capture_id))
             else:
                 c.execute('delete from live_capture where subject=?', (subject,))
+            c.execute('delete from slow_views where subject=?', (subject,))
             c.execute('delete from current where subject=?', (subject,))
             c.execute('delete from completed_current where subject=?', (subject,))
             c.execute('delete from sample_current where subject=?', (subject,))
@@ -919,7 +922,7 @@ class VisionStore:
             raise KeyError("photo unavailable")
         return dict(row)
 
-    def publish(self, subject, frame, description, detections=(), reason="", model="", *, described_at=None, make_current=True, change_degree='unknown', change_reason='', field=None, reviewed_views=None):
+    def publish(self, subject, frame, description, detections=(), reason="", model="", *, described_at=None, make_current=True, change_degree='unknown', change_reason='', field=None, slow_window=None):
         if not description.strip():
             raise ValueError("empty environment description")
         if change_degree not in ('unknown', 'none', 'low', 'medium', 'high'):
@@ -982,7 +985,10 @@ class VisionStore:
                     c.execute('insert or replace into completed_current values(?,?)', (subject, completed_sid))
                     if reason not in ('observation_result','recall_image','main_image','sample','local_detection'):
                         from .field import update_selection
-                        update_selection(c, subject, description_frame, self.config, reviewed_views)
+                        update_selection(c, subject, description_frame, self.config)
+                        if slow_window is not None:
+                            from .slow_window import save_window
+                            save_window(c, subject, slow_window[0], slow_window[1], slow_window[2])
                         observed_places.remember(c, subject, completed_sid, self.config)
                         if change_degree != 'high' or (field or {}).get('place_relation') == 'same':
                             self._complete_pending_place(c, subject, completed_sid)
@@ -1428,7 +1434,7 @@ class VisionStore:
 
     def discard_frame(self, subject, frame):
         with self.db() as c:
-            c.execute("delete from frames where subject=? and id=? and id not in (select frame from snapshots union select frame from sample_current union select frame from archives union select frame from inflight union select frame from place_views)", (subject, frame))
+            c.execute("delete from frames where subject=? and id=? and id not in (select frame from snapshots union select frame from sample_current union select frame from archives union select frame from inflight union select frame from place_views union select frame from slow_views)", (subject, frame))
             c.execute("delete from assets where id not in (select asset from frames union select asset from visual_views)")
             c.execute('delete from envelopes where frame not in (select id from frames)')
             c.execute('delete from evidence where frame not in (select id from frames)')
@@ -1450,7 +1456,9 @@ class VisionStore:
             protected.update(r[0] for r in c.execute('''select description_frame from snapshots where id in
                 (select snapshot from current union select snapshot from bindings where retain_photo=1 union select snapshot from events where retain_photo=1)'''))
             protected.update(r[0] for r in c.execute('select frame from place_views union select frame from inflight'))
-            protected.update(r[0] for r in c.execute('select frame from sample_current'))
+            c.execute('''delete from slow_views where not exists (select 1 from sample_current u
+                join frames f on f.id=u.frame where u.subject=slow_views.subject and f.field_stream=slow_views.stream)''')
+            protected.update(r[0] for r in c.execute('select frame from sample_current union select frame from slow_views'))
             for row in c.execute("""select fs.members,
                     (select json_extract(s.field_record,'$.comparison_anchor') from snapshots s
                      where s.frame=fs.frame and s.frame=s.description_frame and s.field_record is not null

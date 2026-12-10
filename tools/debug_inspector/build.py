@@ -35,6 +35,7 @@ PURPOSES = {
     'voice_jev_reply': ('', '现场回应或原生短答'), 'voice_jev_prepare': ('P10-100.0', '原生处理需求'),
     'voice_jev_scene': ('P60-10.0', '交往片场'), 'subject_activity': ('', '主认知'),
     'write_zone': ('', '写场'), 'visual_current': ('P10-21.0', '当前图观察'),
+    'visual_observation': ('P10-20.0', '实时慢看'),
     'visual_relation': ('P10-24.0', '现场比较'), 'visual_fast': ('P10-22.0', '快看'),
     'visual_evidence': ('P10-23.0', '较早图独立补读'),
     'voice_jev_identity': ('P10-90.0', '人物核对'), 'voice_jev_work_review': ('P10-36.0', '续办交付核对'),

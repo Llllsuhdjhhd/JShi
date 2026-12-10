@@ -55,6 +55,42 @@ class VideoWindow:
     since: float
     clips: tuple[VideoClip, ...]
 
+    def uniform_history(self, seconds, count):
+        """Sample actual coverage by elapsed recorded time, reserving the anchor for the new photo."""
+        since = max(self.since, self.anchor - seconds)
+        ranges = []
+        for clip in self.clips:
+            left, right = max(since, clip.start), min(self.anchor, clip.end)
+            if left >= right:
+                continue
+            if ranges and left <= ranges[-1][1]:
+                ranges[-1] = (ranges[-1][0], max(right, ranges[-1][1]))
+            else:
+                ranges.append((left, right))
+        duration = sum(right - left for left, right in ranges)
+        if not duration:
+            return []
+        # With coverage up to the anchor there are count gaps before the last (live) photo.
+        gaps = count if ranges[-1][1] >= self.anchor else max(1, count - 1)
+        samples = {}
+        for i in range(count):
+            offset = duration * i / gaps
+            for left, right in ranges:
+                if offset <= right - left or right == ranges[-1][1]:
+                    target = min(left + offset, right)
+                    break
+                offset -= right - left
+            for clip in reversed(self.clips):
+                if clip.start <= target <= clip.end:
+                    try:
+                        at, data = clip.picture(target)
+                    except (ValueError, OSError, EOFError, ImportError, OverflowError):
+                        continue
+                    if since <= at < self.anchor:
+                        samples[at] = data
+                        break
+        return sorted(samples.items())
+
     def hint(self):
         ranges = []
         for clip in self.clips:

@@ -278,39 +278,20 @@ def current_requests(repo, code, text, overview, docs):
         return quick_view(overview)
     if code == 'P10-30.0':
         return rendered + fast_thinking(text, docs)
-    if code in ('P10-10.0', 'P10-20.0'):
+    if code == 'P10-10.0':
         area = section(text, rf'{re.escape(code)} · 最终完整请求')
         cases = [h[2] for h in headings(area) if h[2].startswith('情况')]
-        if code == 'P10-10.0':
-            return [choice(name, part('User · 文字，随后附一张 JPEG', first(fenced(area, re.escape(name)))))
-                    for name in cases]
-        ordinary, with_views = fenced(text, '传输格式按后端和旧图数量选择')[:2]
-        variants = []
-        for index, name in enumerate(cases):
-            task, *labels = fenced(area, re.escape(name))
-            parts = [part('User · 首个文字块', task)]
-            if index == 3:
-                labels.append('图片2：当前现场。')
-            for label in labels:
-                parts.append(part('User · 标签，随后附对应 JPEG', label))
-            parts.append(part('传输 Schema · 示例为两张旧场图' if index == 4 else '本机 MLX 传输 Schema',
-                              with_views if index == 4 else ordinary, optional=True))
-            variants.append(choice(name, *parts, condition=(
-                '按旧场页、较早图、当前图的顺序排列。' if index == 4 else
-                '较早图在前，当前图在后。' if index == 3 else
-                '当前图在前，较早图在后。' if index == 1 else '只附一张当前图。')))
-        return variants
-    if code in ('P10-21.0', 'P10-23.0', 'P10-24.0'):
-        marker = f'**{code.removesuffix(".0")}.2 user**'
-        body = blocks(text.split(marker, 1)[1])
-        if code == 'P10-23.0':
-            return [choice('独立读旧图', part('User · 文字，随后一张较早 JPEG', body[0]),
-                           part('传输 Schema', body[1], optional=True))]
-        media = 'User · 文字，随后一张当前 JPEG' if code == 'P10-21.0' else 'User · 仅文字'
-        labels = (('独立观察', '没有历史参照且接入环境场') if code == 'P10-21.0'
-                  else ('比较采样', '比较采样与环境场增量'))
-        return [choice(label, part(media, body[offset]), part('传输 Schema', body[offset+1], optional=True))
-                for label, offset in zip(labels, (0, 2))]
+        return [choice(name, part('User · 文字，随后附一张 JPEG', first(fenced(area, re.escape(name)))))
+                for name in cases]
+    if code in ('P10-15.0', 'P10-20.0'):
+        body = fenced(text, re.escape(code.removesuffix('.0')) + r'\.2 · user')
+        schema = first(fenced(text, '输出 Schema'))
+        if code == 'P10-15.0':
+            return [choice('手动比较', part('User · 指令', body[0]), part('本机输出 Schema', schema, optional=True),
+                           condition='手动指定两张照片。文字后依次附当前图、较早图。')]
+        return [choice('实时慢看', part('User · 指令', body[0]), part('User · 时段旁注与逐图材料', body[1]),
+                       part('满 12 张时的输出 Schema', schema, optional=True),
+                       condition='同一轮按采集时间看 1–12 张图。单图只记录当下，满组从最早四张中指定一张供下轮移出。')]
     if code in ('P10-25.0', 'P10-26.0'):
         content = blocks(overview)[1]
         label = 'User · 文字，随后依次附当前脸和参考脸 JPEG' if code == 'P10-25.0' else 'User · 文字与逐图附件'
@@ -410,11 +391,9 @@ def current_requests(repo, code, text, overview, docs):
 USAGE = {
     'P10-05.0': '火山转写前接入部署热词与语境，帮助识别“匠石”的写法。',
     'P10-10.0': '输入照片或主动询问画面时使用。按是否附有观察问题选择文字模板。',
-    'P10-20.0': '后台慢看整理空间、人物和变化，按历史图与文字是否可用选择本次取材。',
-    'P10-21.0': '共享本机端点的分段慢看先读当前采样，留下该帧独立观察。',
+    'P10-15.0': '手动指定当前图和较早图，比较两张已保存的照片。',
+    'P10-20.0': '实时慢看一轮读取 1–12 张带采集时刻的图，记录末图和整段变化。',
     'P10-22.0': '实时采样时快速留下现场文字，供快思考读取。通常用当前图，必要时附旧场或五帧材料。',
-    'P10-23.0': '分段慢看需要较早图的独立文字时，逐张补读可用采样。',
-    'P10-24.0': '分段慢看汇合当前图和旧图的独立观察，判断场景关系和变化。',
     'P10-25.0': '分数接近门槛或候选难分时，用本帧人脸与一张参考照做成对复核。',
     'P10-26.0': '读取档案时按拍摄顺序逐图描述，并给跨图认识保留来源。',
     'P10-27.0': '独立视觉材料触发现场审视时，决定安静、表达、示意或交主认知。',

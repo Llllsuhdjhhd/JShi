@@ -42,6 +42,8 @@ def look_decision(answer, summary):
     reference = answer.get('参照')
     target = getattr(summary,'targets',{}).get(reference) if type(reference) is int else None
     delta = delta.strip()[:64]
+    if delta.rstrip('。') == '无':
+        delta = ''
     decision = '新增' if delta else '刷新' if target else '无'
     return {'suggestion':decision,'look':{'section':section,'delta':delta,
             'target':target,'place_start':getattr(summary,'place_start',0),'visibility':visibility,

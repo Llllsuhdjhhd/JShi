@@ -9,7 +9,7 @@ from jshi.situation.organizer import FIELD_TASK, field_contract
 from jshi.vision.brief_model import FIVE_FRAME_TASK
 from jshi.vision.fixed_room import ROOM_REVIEW_TASK
 from jshi.vision.look_result import look_schema
-from jshi.vision.segmented import CURRENT_FIELD_TASK, RELATION_FIELD_TASK
+from jshi.vision.model import SLOW_TASK, observation_format, slow_observation_format
 
 INSPECTOR = Path(__file__).resolve().parents[1] / 'tools/debug_inspector'
 
@@ -32,8 +32,14 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     assert json.loads(five[1]['text']) == look_schema(5)
     for variant, image_count in zip(variants[1:4], [1, 2, 1]):
         assert json.loads(variant['parts'][1]['text']) == look_schema(image_count)
-    for code, task in [('P10-21.0', CURRENT_FIELD_TASK), ('P10-24.0', RELATION_FIELD_TASK)]:
-        assert task in rows[code]['current'][1]['parts'][0]['text']
+    assert not set(rows).intersection({'P10-21.0','P10-23.0','P10-24.0'})
+    slow, = rows['P10-20.0']['current']
+    assert SLOW_TASK in slow['parts'][0]['text']
+    assert '逐图' in slow['parts'][1]['text'] and '最早四张' in slow['condition']
+    assert json.loads(slow['parts'][2]['text']) == slow_observation_format(12)
+    manual, = rows['P10-15.0']['current']
+    assert '图片1是当前帧，图片2是较早帧' in manual['parts'][0]['text']
+    assert json.loads(manual['parts'][1]['text']) == observation_format()
     room, schema = rows['P10-28.0']['current'][0]['parts']
     assert ROOM_REVIEW_TASK in room['text']
     sequence = json.loads(schema['text'])['schema']['properties']['逐图']

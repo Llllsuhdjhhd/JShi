@@ -150,10 +150,10 @@ def test_vision_defaults_to_local_qwen_and_switches_strategy_with_route(tmp_path
         vision.close()
 
 
-def test_visual_field_pages_reach_selected_local_model_with_bounded_frame_numbers(tmp_path, monkeypatch):
+def test_slow_window_reaches_selected_local_model_with_bounded_frame_numbers(tmp_path, monkeypatch):
     from io import BytesIO
     from jshi.vision import VisionConfig, VisionService, VisionStore
-    from jshi.vision.model import observation_format
+    from jshi.vision.model import slow_observation_format
     from tests.test_vision import image
 
     cfg = VisionConfig()
@@ -163,29 +163,25 @@ def test_visual_field_pages_reach_selected_local_model_with_bounded_frame_number
     def read_request(request):
         requests.append(json.loads(request.data))
         answer = {'description':'杯子在右边', 'scene_relation':'same', 'change_degree':'medium',
-                  'change_reason':'桌面布局相同，杯子的位置发生变化。', 'keep_scene_views':[1,7]}
+                  'change_reason':'桌面布局相同，杯子的位置发生变化。', 'next_drop':2}
         return BytesIO(json.dumps({'choices':[{'message':{'content':json.dumps(answer)}}]}).encode())
     try:
         settings = ModelSettings(tmp_path, runtime, None)
         monkeypatch.setattr(settings.routes['vision'].chain[0], '_open', read_request)
         views = [{'frame':f'private-frame-{i}', 'captured':100+i, 'image':image('green'),
-                  'source':'phone-private-device-environment', 'description':f'第{i+1}次独立观察'} for i in range(7)]
-        result = vision.model.observe(image('blue'), previous_image=image('red'), chronological=True,
-                                      field_views=views, as_of=280)
-        assert result['keep_scene_views'] == [1,7]
+                  'source':'phone-private-device-environment', 'description':f'第{i+1}次独立观察'} for i in range(12)]
+        result = vision.model.observe_window(views)
+        assert result['next_drop'] == 2
         wire = requests[0]
-        assert wire['response_format'] == observation_format(7)
+        assert wire['response_format'] == slow_observation_format(12)
         content = wire['messages'][0]['content']
-        texts = [p['text'] for p in content if p['type']=='text']
-        assert '格1＝旧图1（180秒前）' in texts[1] and '格6＝旧图6（175秒前）' in texts[1]
-        assert '格1＝旧图7（174秒前）' in texts[2]
-        assert '本页6张，共7张' in texts[1] and '本页1张，共7张' in texts[2]
         from jshi.vision.contact_sheet import sample_time
-        for i, line in enumerate([*texts[1].splitlines()[1:], *texts[2].splitlines()[1:]]):
-            assert json.loads(line.split('） ', 1)[1]) == {
-                '采样时间':sample_time(100+i), '来源':'手机后置镜头', '本帧背景':f'第{i+1}次独立观察'}
-        assert texts[-2:] == ['对照图A：本次变化判断的起点。','当前图B：只描述这张图；对照A判断本次变化。']
-        assert len([p for p in content if p['type']=='image_url']) == 4
+        for i, part in enumerate(content[1::2]):
+            assert part['text'].startswith(f'图{i+1}')
+            facts = json.loads(part['text'].split('\n')[1])
+            assert facts['采样时间'] == sample_time(100+i)
+            assert facts['本帧已有描述'] == f'第{i+1}次独立观察'
+        assert sum(p['type']=='image_url' for p in content) == 12
         assert 'private-frame' not in str(content) and 'private-device' not in str(content)
     finally:
         vision.close()
@@ -604,7 +600,7 @@ def test_managed_local_model_change_reaches_saved_writers_vision_and_settings(tm
 def test_limited_local_thinking_is_saved_per_field_and_only_applies_to_its_task(tmp_path):
     from jshi.vision import VisionConfig, VisionService, VisionStore
     from jshi.vision.config import MLX_MODEL
-    from jshi.vision.model import observation_format
+    from jshi.vision.model import observation_format, slow_observation_format
 
     runtime = process(tmp_path)
     runtime.person_review_model = EchoModel()
@@ -620,7 +616,7 @@ def test_limited_local_thinking_is_saved_per_field_and_only_applies_to_its_task(
             settings.save({'name':'cognition', 'profile':profile})
         restored = ModelSettings(tmp_path, runtime, None)
         vision = restored.routes['vision'].chain[0]
-        schema = observation_format(2)
+        schema = slow_observation_format(12)
         for fmt in ('json_object', schema):
             payload = json.loads(vision._payload([], max_tokens=1200, response_format=fmt).data)
             assert payload['enable_thinking'] and payload['thinking_budget'] == 256

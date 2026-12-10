@@ -4,7 +4,7 @@ import pytest
 
 from jshi.models.routing import ProviderModel
 from jshi.vision.config import VisionConfig
-from jshi.vision.model import VisionModel, observation_format
+from jshi.vision.model import VisionModel, observation_format, slow_observation_format
 
 
 def observe(reply, data_dir, **materials):
@@ -15,12 +15,13 @@ def observe(reply, data_dir, **materials):
 
 
 def test_scene_schema_separates_continuity_from_within_scene_change():
-    schema = observation_format(2)['json_schema']['schema']
+    schema = observation_format()['json_schema']['schema']
     for fields in (list(schema['properties']), schema['required']):
         assert fields[:5] == ['description', 'spatial_observation', 'scene_relation', 'change_degree', 'change_reason']
     assert schema['properties']['scene_relation']['enum'] == ['same', 'new', 'uncertain']
     assert schema['properties']['change_degree']['enum'] == ['none', 'low', 'medium', 'unknown']
-    assert 'keep_scene_views' in schema['required']
+    assert 'next_drop' not in schema['required']
+    assert slow_observation_format(12)['json_schema']['schema']['properties']['next_drop']['maximum'] == 4
 
 
 @pytest.mark.parametrize('relation', ['new', 'uncertain'])

@@ -34,7 +34,7 @@ def _member_rows(c, subject, members):
         order by f.captured,f.rowid""", (subject,json.dumps(members))).fetchall()
 
 
-def _rank_views(c, subject, rows, config, preferred=()):
+def _rank_views(c, subject, rows, config):
     """Prefer independent evidence over repeated views of the same state."""
     if not rows:
         return []
@@ -53,9 +53,9 @@ def _rank_views(c, subject, rows, config, preferred=()):
                                (subject,frame)):
             cues[frame].add('place:'+place[0])
     while len(chosen) < config.field_capacity:
-        candidates = [r for r in rows if r not in chosen and (r['frame'] in preferred or all(
+        candidates = [r for r in rows if r not in chosen and all(
             r['description']!=k['description'] or cues[r['frame']]!=cues[k['frame']]
-            for k in chosen))]
+            for k in chosen)]
         if not candidates:
             break
         known_cues = set().union(*(cues[k['frame']] for k in chosen))
@@ -68,12 +68,12 @@ def _rank_views(c, subject, rows, config, preferred=()):
             freshness = 1 / (1 + (newest['captured']-r['captured']) / config.recent_scene_seconds)
             score = (len(cues[frame]-known_cues) + new_content +
                      0.7*(r['change_degree'] in ('medium','high')) + 0.15*freshness)
-            return frame in preferred, score, r['captured']
+            return score, r['captured']
         chosen.append(max(candidates,key=priority))
     return [r['frame'] for r in chosen]
 
 
-def update_selection(c, subject, frame, config, reviewed_views=None):
+def update_selection(c, subject, frame, config):
     """Save the evidence set for this observation; earlier calls keep their own boundary."""
     anchor = c.execute('select rowid as seq,* from frames where subject=? and id=?',(subject,frame)).fetchone()
     previous, start_seq, preceding = _selection(c,anchor,False)
@@ -118,11 +118,7 @@ def update_selection(c, subject, frame, config, reviewed_views=None):
     if current['change_degree']=='high':
         rows = rows[-1:]
         start_seq = anchor['seq']
-    kept = set()
-    if reviewed_views is not None:
-        examined, kept = reviewed_views
-        rows = [r for r in rows if r['frame'] not in examined or r['frame'] in kept]
-    chosen = _rank_views(c, subject, rows, config, kept)
+    chosen = _rank_views(c, subject, rows, config)
     c.execute('''insert or replace into field_selections
         (frame,stream,captured,seq,start_seq,members,place_start,witness_start) values(?,?,?,?,?,?,?,?)''',
         (frame,anchor['field_stream'],anchor['captured'],anchor['seq'],start_seq,json.dumps(chosen),place_start,witness_start))

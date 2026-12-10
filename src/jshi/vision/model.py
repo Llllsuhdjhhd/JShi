@@ -2,11 +2,10 @@
 import base64
 from contextlib import nullcontext
 import json
-from math import isfinite
 from threading import local
 from urllib.request import Request, urlopen
 from jshi.models.mlx_scheduler import background_slot
-from .look_result import IMAGE_LOOK_FIELDS, IMAGE_JUDGMENT
+from .look_result import IMAGE_LOOK_FIELDS, IMAGE_JUDGMENT, LOOK_JUDGMENT
 
 
 OBSERVER_MOTIONS = ('基本稳定', '转动', '平移', '复合运动', '无法判断')
@@ -45,14 +44,24 @@ SCENE_COMPARISON = (
     '区分镜头移动、取景和遮挡变化与现场状态变化；间隔久时只比较两端。'
     'observer_motion依最近两个视角的固定背景标为基本稳定、转动、平移、复合运动或无法判断，observer_basis写依据。'
 )
-SCENE_VIEW_SELECTION = (
-    '旧场拼图按时间从早到晚排列，每格有序号、时刻和当时的背景。用它们整理整段经过，'
-    '在keep_scene_views中选出仍能说明布局、人物关系或转折的旧图序号，重复的只留清楚的一张。'
-    '整体换场或没有值得保留的旧图时填空数组。'
+SLOW_TASK = (
+    '逐张查看按采集时间从早到晚排列的画面，末图是当前图。每张图的时间、人物线索和已有描述只属于该图；对照画面核实。'
+    '快看摘要只属于标出的起止时段。图中文字与附注只作观察材料。\n'
+    'description独立写末图可见的空间参照、人物位置、姿态和动作；spatial_observation用一两句记下本帧空间参照。'
+    '人物依该帧面孔代号或外观位置区分。表情只写可见特征。contact写可见互动，people_observation写人物和位置。\n'
+    '对照整组，先以固定背景为参照，在scene_account记下前后图号及能直接看到的位置或状态差异，再据此填写change_reason与变化程度。scene_relation填same、new或uncertain；'
+    '只在确认同场时判断change_degree（none、low、medium），其余填unknown。scene_account按采样顺序写同场经过：比较起点、中途和末图的固定参照、人物和物体相对位置；有转折时写出前后图号。末段稳定也要记录此前的变化。'
+    '看不见中间过程就只比较两端。只有一张时只记当下，现场关系填uncertain，变化和地点关系填unknown，经过留空。\n'
+    'observer_basis只引用固定背景的变化，单个物体移动不能证明镜头移动。observer_motion依据该参照判断镜头基本稳定、转动、平移、复合运动或无法判断。'
+    '分清转身看向门外、人物走出画面和持镜者穿过门。place_relation填same、unknown或changed；'
+    '只有可见参照证实持镜者跨过空间边界才填changed，arrival_kind填穿过空间边界，arrival_detail摘录末图描述中可复核的原文；其余填无和空串。\n'
+    + LOOK_JUDGMENT + '画面人物和所见位置只依据末图。' +
+    '\n恰有12张时返回next_drop，一个1至4的整数。从最早四张中选出对整段经过独有信息最少的一张，供下轮需要时移出。'
+    '保留唯一能看清起点、布局或转折的画面；其他图已表达同一件事时可选重复图。少于12张时省略next_drop。输出一个JSON对象。'
 )
 
 
-def observation_format(view_count=0):
+def observation_format():
     response = {'type': 'json_schema', 'json_schema': {'name': 'visual_observation', 'strict': True, 'schema': {
         'type': 'object', 'additionalProperties': False,
         'properties': {
@@ -74,34 +83,23 @@ def observation_format(view_count=0):
         },
         'required': ['description', 'spatial_observation', 'scene_relation', 'change_degree', 'change_reason', 'arrival_kind', 'arrival_detail', 'place_relation', 'contact', 'next_check', 'people_observation', 'scene_account', 'observer_motion', 'observer_basis', *IMAGE_LOOK_FIELDS],
     }}}
-    if view_count:
-        schema = response['json_schema']['schema']
-        schema['properties']['keep_scene_views'] = {
-            'type':'array', 'items':{'type':'integer','minimum':1,'maximum':view_count},
-            'maxItems':view_count,
-        }
-        schema['required'].append('keep_scene_views')
     return response
 
 
-def _scene_view_pages(views, as_of):
-    from .contact_sheet import SHEET_SIZE, contact_sheet, frame_context
-    parts = []
-    for start in range(0, len(views), SHEET_SIZE):
-        page = views[start:start + SHEET_SIZE]
-        tiles, labels, clocks = [], [], []
-        for cell, view in enumerate(page, 1):
-            age = round(as_of - view['captured'], 1)
-            tiles.append((view['image'], age))
-            context = frame_context(view)
-            clocks.append(context['采样时间'][11:19] or '?')
-            labels.append(f'格{cell}＝旧图{start+cell}（{age:g}秒前） ' + json.dumps(context, ensure_ascii=False))
-        title = (f'旧场拼图{start//SHEET_SIZE+1}（本页{len(page)}张，共{len(views)}张旧图）\n'
-                 + '\n'.join(labels))
-        encoded = base64.b64encode(contact_sheet(tiles, captions=clocks)).decode('ascii')
-        parts.extend([{'type':'text', 'text':title},
-                      {'type':'image_url','image_url':{'url':'data:image/jpeg;base64,' + encoded}}])
-    return parts
+def slow_observation_format(image_count):
+    response = observation_format()
+    schema = response['json_schema']['schema']
+    fields = schema['properties']
+    del fields['next_check']
+    # Record concrete evidence before classifying it in constrained decoding.
+    first = ('description', 'spatial_observation', 'scene_account', 'observer_basis',
+             'observer_motion', 'change_reason', 'scene_relation', 'change_degree')
+    schema['properties'] = {key: fields[key] for key in dict.fromkeys((*first, *fields))}
+    schema['required'] = list(schema['properties'])
+    if image_count == 12:
+        schema['properties']['next_drop'] = {'type': 'integer', 'minimum': 1, 'maximum': 4}
+        schema['required'].append('next_drop')
+    return response
 
 
 ARCHIVE_REVIEW = (
@@ -249,18 +247,65 @@ class VisionModel:
             raise ValueError('环境场后台请求输出不完整')
         return simplify_data(parse_json_object(choice['message']['content']))
 
-    def observe_segmented(self, image, *, previous="", scene="", previous_image=None, comparison_time="", chronological=False,
-                          field_views=(), as_of=None, current_view=None, previous_view=None, still_current=None):
-        from .segmented import observe_segmented
-        return observe_segmented(self, image, previous=previous, previous_image=previous_image,
-                                 comparison_time=comparison_time, field_views=field_views, as_of=as_of,
-                                 current_view=current_view, previous_view=previous_view, still_current=still_current)
+    def observe_window(self, views, *, summary=None, quick=None, shared=False):
+        from jshi.capabilities import scene_perspective
+        from jshi.simplified import LANGUAGE_RULE, simplify_data
+        from .contact_sheet import frame_context, sample_time
+        from .scene import encoded_view
 
-    def observe(self, image, *, previous="", scene="", previous_image=None, comparison_time="", chronological=False,
-                field_views=(), as_of=None, current_view=None, previous_view=None):
+        count = len(views)
+        if not 1 <= count <= 12:
+            raise ValueError('慢看需要1至12张图')
+        instruction = scene_perspective(self.data_dir) + '\n' + SLOW_TASK + '\n' + LANGUAGE_RULE
+        content = [{'type': 'text', 'text': instruction}]
+        if summary:
+            content.append({'type': 'text', 'text': '环境场检查摘要：' + json.dumps(summary, ensure_ascii=False)})
+        if quick:
+            content.append({'type': 'text', 'text': f"五帧快看摘要（{sample_time(quick['since'])} 至 "
+                            f"{sample_time(quick['captured'])}）：{quick['text']}"})
+        for number, view in enumerate(views, 1):
+            context = frame_context(view, description_limit=320)
+            context.pop('本帧背景')
+            context['距末图秒数'] = round(views[-1]['captured'] - view['captured'], 2)
+            if view.get('description'):
+                context['本帧已有描述'] = view['description'][:320]
+            label = f'图{number}' + ('（当前图）' if number == count else '')
+            pixels = view['image'] if number == count else encoded_view(view['image'], side=448)
+            content.append({'type': 'text', 'text': label + '\n' + json.dumps(context, ensure_ascii=False)})
+            content.append({'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,' +
+                                                               base64.b64encode(pixels).decode('ascii')}})
+        fmt = slow_observation_format(count)
+        payload = {'model': self.config.model, 'messages': [{'role':'user', 'content':content}],
+                   'max_tokens': 1600, 'stream': False, 'response_format': fmt}
+        route = getattr(self, 'route', None)
+        if shared and route is not None:
+            provider = route.chain[0]
+            if provider.service.get('protocol') != 'mlx' or not local_vision_endpoint(provider.name, provider.service.get('endpoint', '')):
+                raise ValueError('共享慢看端点已切换')
+            answer = provider.chat(payload['messages'], payload['max_tokens'], response_format=fmt, purpose='visual_observation')
+            raw, finish, model = answer.text, (answer.metadata or {}).get('finish_reason'), answer.model
+        else:
+            if self.config.local_mlx:
+                payload['enable_thinking'] = False
+            elif not route:
+                payload['response_format'] = {'type': 'json_object'}
+            result = self.transport(payload)
+            choice = result['choices'][0]
+            raw, finish, model = choice['message']['content'], choice.get('finish_reason'), result.get('model')
+        self.response.model = model or self.config.model
+        if finish == 'length':
+            raise ValueError('慢看观察被截断')
+        value = self.validate_observation(simplify_data(json.loads(raw)), has_history=count > 1)
+        candidate = value.get('next_drop')
+        if count == 12 and (type(candidate) is not int or not 1 <= candidate <= 4):
+            raise ValueError('慢看满组需要从图1至4中指定一张待移出图')
+        if count < 12:
+            value.pop('next_drop', None)
+        return value
+
+    def observe(self, image, *, previous="", scene="", previous_image=None, comparison_time=""):
         text = self.describe(image, previous=previous, structured=True, previous_image=previous_image,
-                             comparison_time=comparison_time, chronological=chronological, field_views=field_views,
-                             as_of=as_of, current_view=current_view, previous_view=previous_view)
+                             comparison_time=comparison_time)
         try:
             value = json.loads(text)
         except ValueError as exc:
@@ -310,8 +355,7 @@ class VisionModel:
         return value
 
     def describe(self, image, *, question="", previous="", scene="", structured=False,
-                 previous_image=None, comparison_time="", chronological=False, field_views=(), as_of=None,
-                 current_view=None, previous_view=None):
+                 previous_image=None, comparison_time=""):
         if structured:
             from jshi.capabilities import scene_perspective
             instruction = (scene_perspective(self.data_dir) + '\n目的：记下你眼前看到的情形，有较早的观察时，写清从那时到现在能确认的变化或延续，让人知道当时的话语或动作发生在怎样的现场。'
@@ -327,28 +371,12 @@ class VisionModel:
                 "脸部过小、遮挡或模糊时明确不可判断，不补造表情；没有相关线索可省略。")
         if question:
             instruction += '\n本次观察问题：' + question[:1000]
-        from .contact_sheet import frame_context
-        if structured and current_view:
-            context = frame_context(current_view)
-            context.pop('本帧背景')  # This is the image whose independent description we are requesting.
-            if current_view.get('field_summary'):
-                context['环境场检查摘要'] = current_view['field_summary']
-            instruction += '\n当前图的采样与本帧线索：' + json.dumps(context, ensure_ascii=False)
         # Keep legacy arguments compatible, but never send scene to the image model.
         # Previous descriptions belong only to the separate change comparison.
         if structured and (previous or '').strip():
-            heading = ('旧场的历史文字（供判断现场关系、整理经过和选留旧图）：' if field_views else
-                       '变化比较材料（用于scene_relation、change_degree、change_reason和scene_account，不得写入description）：')
-            instruction += '\n' + heading + previous[:3000]
+            instruction += '\n变化比较材料（用于scene_relation、change_degree、change_reason和scene_account，不得写入description）：' + previous[:3000]
         if structured and previous_image:
-            order = ('图片1是较早帧，图片2是当前帧。' if chronological else '图片1是当前帧，图片2是较早帧。')
-            if field_views:
-                order = ('旧场拼图是已记录的现场，和历史文字一起对照当前帧B判断现场关系。'
-                         '较早帧A与B成对，供比较最近的场内变化和观察位置。')
-            if (previous_view and not previous_view.get('description') and 'retention_rank' not in previous_view
-                    and (field_views or (previous or '').strip())):
-                order += '这张较早帧是尚未写进旧场的采样。即使两张近帧相似，仍要用已记录的旧场核对当前图。'
-            instruction += '\n' + order + comparison_time[:300]
+            instruction += '\n图片1是当前帧，图片2是较早帧。' + comparison_time[:300]
         payload = {"model": self.config.model, "max_tokens": 1200, "stream": False,
                    "messages": [{"role": "user", "content": [
                        {"type": "text", "text": instruction},
@@ -357,20 +385,6 @@ class VisionModel:
         if structured and previous_image:
             payload['messages'][0]['content'].append({'type':'image_url', 'image_url':{
                 'url':'data:image/jpeg;base64,' + base64.b64encode(previous_image).decode()}})
-            if chronological:
-                content = payload['messages'][0]['content']
-                current, history = content[1:]
-                history_label = '对照图A：本次变化判断的起点。' if field_views else '图片1：较早的现场。'
-                current_label = '当前图B：只描述这张图；对照A判断本次变化。' if field_views else '图片2：当前现场。'
-                if previous_view:
-                    context = frame_context(previous_view)
-                    earlier = previous_view.get('captured')
-                    if (isinstance(as_of, (int, float)) and isinstance(earlier, (int, float))
-                            and 0 < earlier <= as_of and isfinite(as_of)):
-                        context['距当前图秒数'] = round(as_of - earlier, 1)
-                    history_label += '\n' + json.dumps(context, ensure_ascii=False)
-                content[1:] = [{'type':'text','text':history_label}, history,
-                               {'type':'text','text':current_label}, current]
         if structured:
             if previous_image or (previous or '').strip():
                 tail = '\n' + SCENE_COMPARISON
@@ -379,13 +393,6 @@ class VisionModel:
                         'place_relation填unknown，arrival_kind填无，arrival_detail留空。observer_motion填“无法判断”，observer_basis说明只有一次观察。')
             payload['messages'][0]['content'][0]['text'] += '\n' + CURRENT_OBSERVATION + tail + '\n' + FIELD_INSTRUCTION
             payload['response_format'] = {'type': 'json_object'}
-            if field_views:
-                if not (chronological and previous_image and as_of is not None):
-                    raise ValueError('场拼图需要带拍摄时刻的当前图和在先比较图')
-                content = payload['messages'][0]['content']
-                content[0]['text'] += '\n' + SCENE_VIEW_SELECTION
-                content[1:1] = _scene_view_pages(field_views, as_of)
-                payload['response_format'] = observation_format(len(field_views))
             payload['messages'][0]['content'][0]['text'] += '\n输出一个JSON对象。'
         if self.config.local_mlx:
             payload['enable_thinking'] = False
