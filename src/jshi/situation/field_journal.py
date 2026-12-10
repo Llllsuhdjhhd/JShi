@@ -23,6 +23,9 @@ def initialize(db):
           receipt text, unique(subject,session,source,event,part));
         create index if not exists field_work on field_inputs(done,retry,urgent,id);
         create index if not exists field_visit on field_inputs(subject,session,done,id);
+        create table if not exists field_dispatches(id integer primary key, subject text not null,
+          session text not null, started real not null, reason text not null, trigger_input integer not null,
+          inputs text not null, finished real, error text);
         create table if not exists field_pixels(hash text primary key, data blob not null);
         create table if not exists field_frames(subject text, frame text, hash text not null, primary key(subject,frame));
         create table if not exists field_facts(

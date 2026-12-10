@@ -1,0 +1,120 @@
+"""Choose one evidence batch without changing receipts or removing pending material."""
+import json
+from collections import defaultdict
+
+from . import field_tracks
+
+WINDOW = 20.0
+ROUND_LIMIT = {'快看': 5, '慢看': 1}
+CARRY_LIMIT = 16
+
+
+def _family(row, meta):
+    if row['source'] in ROUND_LIMIT and 'observed_since' in meta:
+        return '观察'
+    if row['source'] == '人物' and field_tracks.anonymous(meta):
+        return '观察'
+    return '专项'
+
+
+def _reason(row):
+    meta = json.loads(row['meta'])
+    if meta.get('feedback'):
+        return '思考反馈'
+    if meta.get('trigger'):
+        return meta['trigger']
+    if row['source'] == '人物':
+        return '人物身份依据变化'
+    return '疑似冲突' if meta.get('look', {}).get('judgment') == '疑似冲突' else '上游紧急证据'
+
+
+def choose(db, now):
+    # Consider every ready scope before sleeping. An ordinary timer in one visit
+    # must not hide an urgent change or a retry in another.
+    pending = db.execute("""select * from field_inputs where lane='field' and done=0
+                          and retry<=? order by received,id""", (now,))
+    groups = defaultdict(list)
+    for record in pending:
+        row = dict(record)
+        meta = json.loads(row['meta'])
+        family = _family(row, meta)
+        isolation = (row['source'], row['event']) if row['isolated_retry'] else ()
+        groups[row['subject'], row['session'], meta.get('capture_id', ''), family, isolation].append(row)
+    options = []
+    for (subject, session, capture, family, _), rows in groups.items():
+        first = rows[0]
+        urgent = next((row for row in rows if row['urgent']), None)
+        retry = next((row for row in rows if row['attempts']), None)
+        if urgent or retry:
+            trigger = urgent or retry
+            deadline = trigger['retry'] if trigger['attempts'] else trigger['received']
+            reason = '重试' if trigger['attempts'] else _reason(trigger)
+        else:
+            visual = any(row['source'] in ROUND_LIMIT for row in rows)
+            initialized = db.execute("""select 1 from field_inputs where subject=? and session=?
+                and done=1 and lane='field' and (source in ('快看','慢看') or ?=0) limit 1""",
+                (subject, session, int(visual))).fetchone()
+            has_earlier = db.execute('select 1 from field_inputs where subject=? and session=? '
+                "and id<? and lane='field' limit 1", (subject,session,first['id'])).fetchone() if not visual else None
+            bootstrap = not initialized and (visual or family == '专项' and not has_earlier)
+            deadline = first['received'] + (0 if bootstrap else WINDOW)
+            reason = '首轮建立现场' if bootstrap else '普通材料等待20秒'
+            trigger = next((row for row in rows if row['source'] in ROUND_LIMIT), first) if bootstrap else first
+        options.append((0 if urgent else 1, deadline, first['id'], reason, family, rows, trigger))
+    due = [option for option in options if option[1] <= now]
+    if not due:
+        return None, min((o[1]-now for o in options), default=None)
+    _, _, _, reason, family, rows, trigger = min(due)
+    if family == '观察':
+        meta = json.loads(trigger['meta'])
+        keep = {}
+        for source, limit in ROUND_LIMIT.items():
+            events = db.execute('''select event from field_inputs where subject=? and session=?
+                and source=? and coalesce(json_extract(meta,'$.capture_id'),'')=?
+                group by event order by max(captured) desc,max(id) desc limit ?''',
+                (trigger['subject'], trigger['session'], source, meta.get('capture_id',''), limit))
+            keep[source] = {r['event'] for r in events}
+        rows = visual_window(rows, trigger, keep)
+    else:
+        # Keep a bounded semantic contract, always including the urgent item.
+        rows = list({r['id']:r for r in [trigger, *rows]}.values())[:8]
+    rows[0]['batch_reason'] = reason
+    rows[0]['trigger_id'] = trigger['id']
+    return ('field', rows[0]['subject'], rows), None
+
+
+def visual_window(rows, trigger, keep):
+    selected, carry, tracks = [], [], []
+    for row in rows:
+        source = row['source']
+        if source == '人物':
+            tracks.append(row)
+        elif row['event'] in keep[source]:
+            selected.append(row)
+        else:
+            # Keep the original description, capture time and references until the
+            # organizer gives this item a receipt, even after a newer round arrives.
+            row['carry'] = True
+            carry.append(row)
+    # Suppress only identical statements with identical provenance. Different
+    # pictures may establish continuity; similar phrasing alone proves nothing.
+    def same_evidence(row):
+        meta = json.loads(row['meta'])
+        return (row['source'], row['part'], row['captured'], row['text'],
+                tuple(sorted(meta['evidence'])), meta.get('原描述',''),
+                json.dumps(meta.get('look',{}),sort_keys=True), meta.get('room_anchor'),
+                meta.get('observed_since'))
+
+    covered = {same_evidence(row):row for row in selected}
+    remaining = []
+    for row in carry:
+        current = covered.get(same_evidence(row))
+        if current is not None and not row['urgent']:
+            current.setdefault('members',[current['id']]).append(row['id'])
+        else:
+            remaining.append(row)
+    carry = remaining
+    def order(r):
+        return (r['id'] != trigger['id'], r['received'], r['id'])
+    return sorted([*selected, *sorted(carry,key=order)[:CARRY_LIMIT],
+                   *sorted(tracks,key=order)[:24]], key=lambda r:(r['captured'],r['id']))

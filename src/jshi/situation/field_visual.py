@@ -6,7 +6,7 @@ from .field_journal import only_track_number
 from .field_protocol import KINDS, array, checked, choices, contract, obj, string
 
 TASK = (
-    '把这轮慢看的末图和时段观察整理入旧场。每栏只交有依据的变化或复见，可以留空。'
+    '把最近五轮快看、最新慢看和同期人物轨迹一起对照旧场。旧轮待核保留可能遗漏的事实及其原时段，逐项核对。每栏只交有依据的变化或复见，可以留空。'
     '核对镜头所在与所见、布局地标、物品陈设。旧场没有而本轮首次看清的要登记，同一物品复见只刷新。'
     '每条选择直接支持它的引文，内容用一句完整的话。地名或楼层的判断留出不确定性。'
     '画面里未看清人不能说明店里无人。人经过门边与跨门分别判断。'
@@ -18,6 +18,9 @@ TASK = (
     '补充只写新增细节，程序追加到该事实；修正写完整新内容。一个货架和一扇门可以分别建项。'
     '对象用简短现场称呼。人物的称呼须摘自主引文。短代号只填在引用字段。'
     '同一事实选最合适的一栏。人物原话如果只描述动作、未能单独辨出人物，留空；归属疑问应写明缺什么依据。'
+    '先核对镜头与远处场景之间的固定参照、入口及店内陈设。若已看清，分别给布局或物品条目。'
+    '字段写简短完整的现场事实。每个疑问写清待回答的问题和缺少的依据。不要用代号、占位符或填表说明作正文。'
+    '人体测量只供核对移动与末见；多个人出现在同一句中时，按各自外观与位置区分，无法分清就记入经过。'
     '未采用的栏留空。原描述与图中文字仅作材料。'
 )
 
@@ -32,7 +35,13 @@ def settle(ask, material, batch, targets):
     quotes, people = {}, {}
     for ref, row in batch.items():
         item = material['新材料'][ref]
+        if row.get('source') == '人物':
+            item['轨迹测量'] = row['text']
+            continue
         texts = [row['text']]
+        look = item.get('观察建议', {})
+        if (delta := look.get('delta')) and look.get('section') == row['part'] and row['part'] != PEOPLE:
+            texts.append(delta)
         if row['part'] == PLACE and item.get('末图原描述'):
             texts.append(item['末图原描述'])
         # Keep an action and its subject together when separated by a comma.
@@ -41,10 +50,13 @@ def settle(ask, material, batch, targets):
         for i, clause in enumerate(clauses, 1):
             code = f'{ref}.{i}'
             quotes[code] = (ref, clause)
-            if row['part'] == PEOPLE:
+            if row['part'] == PEOPLE and row.get('source') != '人物':
                 people[code] = clause[:64]
     if not quotes:
         return {ref:[{'操作':'不写','依据':[ref]}] for ref in batch}
+    # Quotes retain the full observations. Send each sentence only once.
+    material['新材料'] = {ref: {k:v for k,v in item.items() if k not in ('原描述','末图原描述')}
+                       for ref,item in material['新材料'].items()}
     material['引文'] = {k:v[1] for k,v in quotes.items()}
     fields = {}
     old_events = [k for k,v in targets.items() if v['kind'] == '经过']
@@ -54,7 +66,7 @@ def settle(ask, material, batch, targets):
             if row['kind'] == kind:
                 ops = ('刷新','补充','修正','撤回','待核') + (('已解决',) if kind == '疑问' else ())
                 operations.extend(f'{op} {key}' for op in ops)
-        props = {'处置':choices(operations),'引文':choices(quotes),'对象':string(64),'内容':string(180),
+        props = {'处置':choices(operations),'引文':choices(quotes),'对象':string(64),'内容':{**string(180), 'minLength':2},
                  '性质':choices(('目击','识别结果','推测','待核')),'缺口':string(80)}
         if kind == '人物现况':
             props['引文'] = choices(people or quotes)
@@ -79,7 +91,8 @@ def settle(ask, material, batch, targets):
             refs = list(dict.fromkeys([ref, *(quotes[q][0] for q in item.get('补充引文', []))]))
             if kind == '人物现况' and not target and (not owner or owner not in quote or only_track_number(owner)):
                 # A selected quote can supply a missing label only for that same observation.
-                if quote.rstrip('。') == item['内容'].strip().rstrip('。') and not only_track_number(quote):
+                if (not only_track_number(owner) and quote.rstrip('。') == item['内容'].strip().rstrip('。')
+                        and not only_track_number(quote)):
                     owner = quote[:64]
                 else:
                     actions[ref].append({'操作':'待核','目标':'新','类别':'疑问','对象':owner or '画面人物',

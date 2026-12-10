@@ -697,6 +697,8 @@ class VisionService:
                             look.update(place_start=recent['anchor_seq'],target=None)
                             material['suggestion'] = '新增' if look['delta'] else '无'
                         material[look['section']] = material.get(look['section']) or observed['description']
+                if field.get('place_relation') == 'changed':
+                    material.update(urgent=True, trigger='突然换场')
                 material['evidence'] = list(dict.fromkeys([frame, *(r['frame'] for r in field.get('scene_account_sources', ()))]))
                 material['evidence_by_part'] = {PLACE:[frame], PEOPLE:[frame], EVENTS:material['evidence']}
                 material['observed_since'] = pages[0]['captured'] if group else captured

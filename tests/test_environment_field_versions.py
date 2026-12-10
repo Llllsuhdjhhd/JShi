@@ -42,7 +42,8 @@ def update(key, kind='物品与状况', op='新增', target='新', text='入口�
     }
 
 
-def test_pending_same_original_late_arrival_feedback_and_restart(tmp_path):
+def test_pending_same_original_late_arrival_feedback_and_restart(tmp_path, monkeypatch):
+    monkeypatch.setattr("jshi.situation.field_batch.WINDOW", 0.05)
     store = SituationStore(tmp_path / 'isolated.db')
     started, release = Event(), Event()
     errors = []

@@ -5,54 +5,12 @@ from math import isfinite
 from threading import Condition, Thread
 from time import time
 
-from . import field_experience, field_journal as journal, field_tracks
+from . import field_batch, field_experience, field_journal as journal, field_tracks
 from .field import EVENTS, PEOPLE, PLACE, feedback_schema, open_refs
 from .field_protocol import (COLUMN, FIELD, FIRST_VIEW, SLOW, checked, choices, contract,
                              field_schema, slow_schema, visual_clauses)
 from jshi.models.schema_check import validate
 
-BATCH_SIZE = 8
-OBSERVATION_BATCH_SIZE = 3
-TRACK_BATCH_SIZE = 24
-BATCH_WINDOW = 0.7
-
-
-def group_tracks(rows):
-    """Batch equal consecutive tracker reports; the model still decides their disposition."""
-    grouped = []
-    last = None
-    for raw in rows:
-        row = dict(raw)
-        meta = json.loads(row['meta'])
-        signature = None
-        if row['source'] == '人物' and not row['urgent'] and meta.get('suggestion') == '刷新':
-            signature = (
-                row['part'],
-                meta.get('capture_id'),
-                row['text'],
-                [
-                    (
-                        p['track'],
-                        p['presence'],
-                        p['identity_status'],
-                        p['box'],
-                        p.get('object_id'),
-                        p.get('identity_evidence'),
-                    )
-                    for p in meta.get('tracks', [])
-                ],
-            )
-        if signature is not None and last == signature:
-            prior = grouped[-1]
-            row['members'] = prior.get('members', [prior['id']]) + [row['id']]
-            row['start'] = prior.get('start', prior['captured'])
-            grouped[-1] = row
-        elif len(grouped) < BATCH_SIZE:
-            grouped.append(row)
-        else:
-            break
-        last = signature
-    return grouped
 
 
 def field_port(process, snapshot):
@@ -98,6 +56,12 @@ class FieldInbox:
         urgent = bool(meta.get('feedback') or meta.get('urgent') or
                       meta.get('conflicts') and not (source == '人物' and field_tracks.anonymous(meta)))
         with self.store._transaction(write=True) as db:
+            if meta.get('trigger') and meta.get('sample_frame'):
+                already_urgent = db.execute("""select 1 from field_inputs where subject=? and session=?
+                    and urgent=1 and json_extract(meta,'$.trigger')=? and json_extract(meta,'$.sample_frame')=?
+                    and json_extract(meta,'$.capture_id') is ? limit 1""", (subject,session,meta['trigger'],
+                    meta['sample_frame'], meta.get('capture_id'))).fetchone()
+                urgent = urgent and not already_urgent
             journal.save_pixels(db, subject, images)
             for part, text in parts.items():
                 db.execute(
@@ -244,6 +208,7 @@ class EnvironmentField(FieldInbox):
         self.session_for_time, self.on_error = session_for_time, on_error
         self.closed = False
         self.threads = []
+        self.field_retry = 0
         self.review_retry = 0
         with store._transaction() as db:
             journal.initialize(db)
@@ -296,6 +261,8 @@ class EnvironmentField(FieldInbox):
                     self.condition.wait(timeout=delay)
                     continue
             kind, subject, rows = job
+            dispatch = None
+            error = None
             try:
                 if kind == 'experience':
                     field_experience.review(self.store, subject, self.ask)
@@ -304,10 +271,17 @@ class EnvironmentField(FieldInbox):
                 elif kind == 'slow':
                     self._review_dispute(rows[0])
                 else:
+                    head = rows[0]
+                    ids = [i for r in rows for i in r.get('members',[r['id']])]
+                    with self.store._transaction(write=True) as db:
+                        dispatch = db.execute('''insert into field_dispatches(subject,session,started,
+                            reason,trigger_input,inputs) values(?,?,?,?,?,?)''', (subject,head['session'],
+                            time(),head['batch_reason'],head['trigger_id'],journal.pack(ids))).lastrowid
                     sources = {ref for row in rows for ref in json.loads(row['meta']).get('evidence', ())}
                     with self.store.writers.writing(subject, '环境场整理', sources, rows[0]['text']):
                         self._settle(subject, rows)
             except Exception as exc:
+                error = str(exc)[:240]
                 if kind in ('experience', 'portrait'):
                     self.review_retry = time() + 30
                 else:
@@ -319,8 +293,17 @@ class EnvironmentField(FieldInbox):
                             (select value from json_each(?))""",
                             (str(exc)[:240], int(isinstance(exc, ValueError)), time(), journal.pack(ids)),
                         )
+                        from jshi.models.mlx_scheduler import LocalQueueBusy
+                        if kind == 'field' and isinstance(exc, LocalQueueBusy):
+                            self.field_retry = db.execute('select max(retry) from field_inputs where id '
+                                'in (select value from json_each(?))', (journal.pack(ids),)).fetchone()[0]
                 if self.on_error:
                     self.on_error(subject, exc)
+            finally:
+                if dispatch is not None:
+                    with self.store._transaction(write=True) as db:
+                        db.execute('update field_dispatches set finished=?,error=? where id=?',
+                                   (time(), error, dispatch))
             with self.condition:
                 self.condition.notify_all()
 
@@ -328,51 +311,18 @@ class EnvironmentField(FieldInbox):
         now = time()
         with self.store._transaction() as db:
             kind = 'field' if lane == 'field' else 'slow'
-            first = db.execute(
-                """select * from field_inputs where lane=? and done=0 and retry<=?
-                order by urgent desc,case when attempts=0 then received else retry end,id limit 1""",
-                (kind, now),
-            ).fetchone()
-            if first:
-                rows = db.execute(
-                    """select * from field_inputs where lane=? and subject=? and session=? and done=0
-                    and retry<=? order by urgent desc,case when attempts=0 then received else retry end,id limit ?""",
-                    (
-                        kind,
-                        first['subject'],
-                        first['session'],
-                        now,
-                        1 if kind == 'slow' or first['isolated_retry'] else BATCH_SIZE * 8,
-                    ),
-                ).fetchall()
-                if kind == 'field':
-                    # Anonymous boxes have a compact per-sample model contract. Keep
-                    # semantic observations on their own contract, including known faces.
-                    def measured(row):
-                        return row['source'] == '人物' and field_tracks.anonymous(json.loads(row['meta']))
-                    def visual_group(row):
-                        if row['source'] == '慢看' and 'observed_since' in json.loads(row['meta']):
-                            return ('慢看',row['event'])
-                        return ()
-                    group = visual_group(first)
-                    tracks_only = measured(first)
-                    rows = [row for row in rows if measured(row) == tracks_only and visual_group(row) == group and
-                            (row['id'] == first['id'] or not row['isolated_retry'])]
-                    limit = TRACK_BATCH_SIZE if tracks_only else OBSERVATION_BATCH_SIZE
-                    rows = rows[:limit] if tracks_only else group_tracks(rows)[:limit]
-                wait = first['received'] + BATCH_WINDOW - now
-                if (
-                    kind == 'field'
-                    and not first['urgent']
-                    and len(rows) < limit
-                    and wait > 0
-                    and db.execute(
-                        'select 1 from field_versions where subject=? and session=? limit 1',
-                        (first['subject'], first['session']),
-                    ).fetchone()
-                ):
-                    return None, wait
-                return (kind, first['subject'], [dict(r) for r in rows]), None
+            delay = None
+            if lane == 'field':
+                if now < self.field_retry:
+                    return None, self.field_retry - now
+                job, delay = field_batch.choose(db, now)
+                if job:
+                    return job, None
+            else:
+                row = db.execute("""select * from field_inputs where lane='slow' and done=0 and retry<=?
+                    order by urgent desc,received,id limit 1""", (now,)).fetchone()
+                if row:
+                    return ('slow', row['subject'], [dict(row)]), None
             if lane == 'review' and now >= self.review_retry:
                 portrait = db.execute(
                     'select * from field_portrait_jobs where done=0 order by captured limit 1'
@@ -382,11 +332,11 @@ class EnvironmentField(FieldInbox):
             if lane == 'review' and now >= self.review_retry and (row := field_experience.due(db, now)):
                 return ('experience', row['subject'], []), None
             retry = db.execute(
-                'select min(retry) from field_inputs where lane=? and done=0', (kind,)
+                'select min(retry) from field_inputs where lane=? and done=0 and retry>?', (kind, now)
             ).fetchone()[0]
         delays = [max(0.05, retry - now)] if retry else []
-        if lane == 'review':
-            delays.append(5)
+        if delay is not None:
+            delays.append(delay)
         return None, min([5, *delays])
 
     def _review_dispute(self, row):
@@ -437,7 +387,7 @@ class EnvironmentField(FieldInbox):
             )
 
     def _settle(self, subject, rows):
-        if rows[0]['source'] == '人物' and field_tracks.anonymous(json.loads(rows[0]['meta'])):
+        if all(r['source'] == '人物' and field_tracks.anonymous(json.loads(r['meta'])) for r in rows):
             return field_tracks.settle(self.store, subject, rows, self.ask)
         session = rows[0]['session']
         batch = {'E' + str(i): row for i, row in enumerate(rows, 1)}
@@ -447,7 +397,7 @@ class EnvironmentField(FieldInbox):
         verified = {}
         for key, row in batch.items():
             m = metas[key]
-            if row['source'] in ('慢看', '固定场景'):
+            if row['source'] in ('慢看', '固定场景') and not row.get('carry'):
                 identity = (row['event'], row['source'])
                 if identity not in verified:
                     verified[identity] = recognize(self.store, subject, row, m, self.ask) or {}
@@ -487,7 +437,7 @@ class EnvironmentField(FieldInbox):
         paths = {}
         for key, row in batch.items():
             m = metas[key]
-            if self.trajectory_reader and row['source'] in ('快看', '慢看'):
+            if self.trajectory_reader and row['source'] in ('快看', '慢看') and not row.get('carry'):
                 query = (m.get('sample_frame') or row['event'], m.get('observed_since'))
                 if query not in paths:
                     paths[query] = self.trajectory_reader(subject, *query)
@@ -514,6 +464,8 @@ class EnvironmentField(FieldInbox):
                 '相对本批末条秒': round(row['captured'] - latest, 1),
                 '共同出处': [pictures[r] for r in meta['evidence']],
             }
+            if row.get('carry'):
+                item['旧轮待核'] = True
             if path := meta.get('aligned_path'):
                 signature = (tuple(path['evidence']),path['text'])
                 first = path_refs.setdefault(signature,key)
@@ -525,7 +477,7 @@ class EnvironmentField(FieldInbox):
                 item['上次未采纳的原因'] = row['last_error']
             if look := meta.get('look'):
                 item['观察建议'] = {
-                    k: v for k, v in look.items() if k in ('delta', 'visibility', 'position', 'judgment')
+                    k: v for k, v in look.items() if k in ('delta', 'visibility', 'position', 'judgment', 'section')
                 }
                 target = look.get('target')
                 if target:
@@ -536,7 +488,7 @@ class EnvironmentField(FieldInbox):
                 item['已有房间关联'] = meta['room_anchor']
             if 'unit_basis' in meta:
                 item['地点复核'] = {'所在单位': meta.get('unit_name') or '待辨', '依据': meta['unit_basis']}
-            if meta.get('tracks'):
+            if meta.get('tracks') and not (meta.get('trajectory') and field_tracks.anonymous(meta)):
                 item['人体轨迹'] = [
                     {
                         '本次轨迹': p['track'],
@@ -572,7 +524,7 @@ class EnvironmentField(FieldInbox):
                     '记入': f['section'],
                     '对应项': next((k for k, r in targets.items() if r['id'] == f['target']), '原项已撤回'),
                 }
-            if len(row.get('members', [])) > 1:
+            if len(row.get('members', [])) > 1 and 'start' in row:
                 item['连续采样数'] = len(row['members'])
                 item['连续采样起点距批末秒'] = round(row['start'] - latest, 1)
             evidence[key] = item
@@ -583,7 +535,8 @@ class EnvironmentField(FieldInbox):
             material['历史经验'] = history
         if past:
             material['旧场参考（按原时段理解）'] = past
-        if all(row['source'] == '慢看' and 'observed_since' in metas[key]
+        if all((row['source'] in ('快看','慢看') and 'observed_since' in metas[key])
+               or (row['source'] == '人物' and field_tracks.anonymous(metas[key]))
                for key, row in batch.items()):
             from . import field_visual
             answer = field_visual.settle(self.ask, material, batch, targets)
