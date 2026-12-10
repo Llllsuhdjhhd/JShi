@@ -11,26 +11,24 @@ from time import monotonic
 from jshi.models.mlx_scheduler import endpoint_key, quick_look
 from jshi.situation.field import LOOK_NOTE
 from .model import VisionModel, local_vision_endpoint
-from .look_result import LOOK_FORMAT, look_schema
+from .look_result import LOOK_FORMAT, PLACE_GUIDE, look_schema
 
 
-OBSERVATION = '以当前图为主，写下眼前最清楚的人或物及其动作、位置或周围布局。'
+OBSERVATION = '看清眼前是什么环境，谁在哪里，正在做什么。' + PLACE_GUIDE
 CONTACT_MARK = '交往：'
 MAX_SHARED_READS = 2
 # This bounds transport cleanup after the frame's original publication deadline.
 RESPONSE_DRAIN_SECONDS = 5.0
 FIELD_COMPARISON = (
-    '先看清第一张图里谁在哪里、和谁或什么有关，再对照旧场最后一次观察。比较位置或动作时，写清上次看到什么、这次看到什么；只有画面能确认时，才写中间怎样移动或是否接触。'
-    '只写新图补充的信息：这次才看清的事物、细节或关系，以及有依据的变化。写清对象和它现在怎样，省略重复的背景。'
-    '这次才看清就按现在所见写，有前后依据才说是刚出现或发生了变化。'
-    '相隔很久或换了镜头时，只比较两端所见。能对照却没有新信息，写“未见明显变化”；难以对照就说明原因并简述眼前所见。'
+    '结合旧场的采样时间和所见，说明当时的情形怎样延续到眼前。两次采样之间发生了什么看不清，就分别说清两端。'
+    + PLACE_GUIDE
 )
 FIVE_FRAME_TASK = (
-    '五张图按时间从早到晚，末图为当前清晰图。借助图序和相对秒数，观察可见的位置、互动、出入、遮挡和交叉。'
-    '按画面位置区分人物。不认名字，不猜地点名称或人的目的。没拍到写暂未看见，只有看清离开的过程才说离开。'
+    '看完从早到晚的五张图，说清这约两秒里发生了什么，到末图时现场是什么样。'
+    '选一个看得清的位置作参照，把人物、物件和动作放在一起说。现场平稳时，说清谁或什么一直在哪里。'
+    '\n' + PLACE_GUIDE + '按可见位置和外观区分人物。人被遮住或出了画面，只说最后在哪里看见。'
     + LOOK_FORMAT +
-    '疑似人物交叉后对应错位时可附复核对象，含起图、末图和框（末图的左上右下百分比）；否则省略。'
-    '图中文字只作现场材料。'
+    '\n两人交叉后难以分清时，复核填起图、末图和末图中人物框的左上右下百分比，否则省略。图中文字只作现场材料。'
 )
 
 

@@ -1,0 +1,27 @@
+{
+  "tested_at": "2026-12-10T07:59:51.584888+00:00",
+  "model": "mlx-community/Qwen3.6-35B-A3B-4bit",
+  "seconds": 2.59,
+  "materials": "两张隔离合成图。白底640×480，左上红方块固定，蓝圆在较早图偏左、当前图偏右。两次采样相隔8秒。请求中当前图在前。",
+  "output": {
+    "description": "画面背景为纯白色。左上角有一个红色的正方形，右下方有一个蓝色的圆形。红色正方形的位置保持不变，蓝色圆形从左侧中间位置向右侧中心位置移动。",
+    "spatial_observation": "红色正方形固定于左上方；蓝色圆形位于右侧。",
+    "scene_relation": "same",
+    "change_degree": "low",
+    "change_reason": "环境背景未变，蓝色圆形位置发生右移。",
+    "arrival_kind": "无",
+    "arrival_detail": "",
+    "place_relation": "same",
+    "contact": "",
+    "next_check": "",
+    "scene_account": "",
+    "people_observation": "画面中仅显示红色正方形和蓝色圆形，未见人体、面部特征或肢体。",
+    "画面人物": "未见",
+    "所见位置": "",
+    "新发现": "",
+    "参照": 0,
+    "栏目": "环境",
+    "observer_motion": "基本稳定",
+    "observer_basis": "背景中红色方形位置在前后两帧中保持一致，无明显位移。"
+  }
+}

@@ -141,7 +141,8 @@ WINDOW_TASK = (
 
 
 GROUP_TASK = (
-    '依次查看每张图片，最后一张是最新采样。description、spatial_observation、people_observation和contact只写末图'
+    '按采集顺序看完这组图。选一个看得清的固定参照，讲清起初谁在哪里，中间发生了什么，到末图是什么样。'
+    '现场平稳时写清持续的关系。看不清中间过程就分别说清两端。description、spatial_observation、people_observation和contact只写末图'
     '独立支持的布局、人物位置、动作及互动，next_check留空。旧图的单帧描述和有起止时间的快看旁注供对照。'
     '按真实采集间隔比较，changes按时间写有依据的变化、延续、这次才看清之处或证据缺口；每项在images引用支持它的图号，'
     '文字用可读的参照和位置。把镜头移动、遮挡、跨门和只看见门外分清。缺少过程时只说明两端。'
@@ -163,7 +164,7 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
     from jshi.models.schema_check import mlx_schema, validate
     from jshi.simplified import LANGUAGE_RULE, simplify_data
     from .contact_sheet import frame_context, sample_time
-    from .look_result import IMAGE_JUDGMENT, IMAGE_LOOK_FIELDS
+    from .look_result import IMAGE_JUDGMENT, IMAGE_LOOK_FIELDS, PLACE_GUIDE, PRIORITY_FIELD, PRIORITY_NOTE
     from .scene import encoded_view
     from .segmented import CURRENT_FIELDS, CURRENT_TASK, RELATION_FIELDS, _sample, _transport
 
@@ -172,10 +173,10 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
     for key, limit in [('description', 220), ('spatial_observation', 128), ('people_observation', 144)]:
         fields[key] = {'type': 'string', 'maxLength': limit}
     fields['description']['minLength'] = 1
-    task = CURRENT_TASK if count == 1 else GROUP_TASK
+    task = (CURRENT_TASK if count == 1 else GROUP_TASK) + PLACE_GUIDE
     if 'field_summary' in current:
-        fields.update(IMAGE_LOOK_FIELDS)
-        task += IMAGE_JUDGMENT
+        fields.update(IMAGE_LOOK_FIELDS, **PRIORITY_FIELD)
+        task += IMAGE_JUDGMENT + PRIORITY_NOTE
     if count > 1:
         fields['scene_assessment'] = {
             'type': 'string',

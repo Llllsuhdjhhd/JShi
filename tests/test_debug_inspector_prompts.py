@@ -1,0 +1,100 @@
+"""Keep the offline inspector aligned with the runtime's visual request variants."""
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+from jshi.situation import field_visual, field_protocol
+from jshi.situation.field import NATIVE_FEEDBACK_NOTE
+from jshi.vision.brief_model import FIELD_COMPARISON, FIVE_FRAME_TASK, OBSERVATION
+from jshi.vision.fixed_room import ROOM_REVIEW_TASK
+from jshi.vision.look_result import LOOK_FORMAT, look_schema
+from jshi.vision.slow_views import GROUP_TASK, RETIRE_TASK, WINDOW_TASK
+
+INSPECTOR = Path(__file__).resolve().parents[1] / 'tools/debug_inspector'
+
+
+def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(INSPECTOR))
+    from build import collect_prompts, prompt_usage_states
+
+    rows = {row['code']: row for row in collect_prompts(0)[0]}
+    for code, row in rows.items():
+        if code.startswith(('P40-', 'P70-', 'P75-')) or code in ('P80-30.0', 'P80-40.0'):
+            continue
+        assert all(row['review'][key].strip() for key in ('purpose', 'basis', 'advice')), code
+        assert row['current'] or row['status'] == '已退役', code
+
+    variants = rows['P10-22.0']['current']
+    assert len(variants) == 7
+    five = variants[0]['parts']
+    assert FIVE_FRAME_TASK in five[0]['text']
+    assert json.loads(five[1]['text']) == look_schema(5)
+    for variant, image_count in zip(variants[1:4], [1, 2, 1]):
+        assert json.loads(variant['parts'][1]['text']) == look_schema(image_count)
+    for group in (variants[1:4], variants[4:]):
+        for variant, task in zip(group, (OBSERVATION, FIELD_COMPARISON, FIELD_COMPARISON)):
+            assert task in variant['parts'][0]['text']
+    assert all(LOOK_FORMAT in v['parts'][0]['text'] for v in variants[1:4])
+    assert {'P10-21.0', 'P10-23.0', 'P10-24.0'} <= rows.keys()
+    single, rolling, full = rows['P10-20.0']['current']
+    for variant, size in ((single, 1), (rolling, 3), (full, 12)):
+        prompt, contract = variant['parts']
+        assert prompt['text'].count('〔对应 JPEG〕') == size
+        fields = json.loads(contract['text'])['json_schema']['schema']['properties']
+        assert ('retire_image' in fields) == (size == 12)
+        if size > 1:
+            assert GROUP_TASK in prompt['text'] and WINDOW_TASK in prompt['text']
+    assert RETIRE_TASK in full['parts'][0]['text']
+    assert json.loads(full['parts'][1]['text'])['json_schema']['schema']['properties']['retire_image']['enum'] == [1,2,3,4]
+    manual, = rows['P10-15.0']['current']
+    assert '较早' in manual['parts'][0]['text']
+    assert json.loads(manual['parts'][1]['text']) == {'type':'json_object'}
+    room, schema = rows['P10-28.0']['current'][0]['parts']
+    assert ROOM_REVIEW_TASK in room['text']
+    sequence = json.loads(schema['text'])['schema']['properties']['逐图']
+    assert sequence['minItems'] == sequence['maxItems'] == 2
+    visual, general, tracks, first_view = rows['P10-29.0']['current']
+    assert field_visual.TASK in visual['parts'][0]['text']
+    assert json.loads(visual['parts'][1]['text'])['json_schema']['name'] == 'environment_visual_facts'
+    assert field_protocol.FIELD in general['parts'][0]['text']
+    assert field_protocol.FIRST_VIEW in first_view['parts'][0]['text']
+    for code in ('P10-30.0', 'P20-10.0', 'P20-20.0', 'P20-50.0', 'P20-60.0'):
+        current = rows[code]['current'][0]
+        assert NATIVE_FEEDBACK_NOTE in current['parts'][0]['text']
+        assert '待整理证据' in current['parts'][1]['text']
+    (tmp_path / 'model_settings.local.json').write_text('{"jev_mode": "legacy"}')
+    states = prompt_usage_states([tmp_path])
+    assert states['P10-70.0']['archived'] and not states['P10-75.0']['archived']
+
+
+def test_refresh_preserves_runtime_snapshot(tmp_path):
+    output = tmp_path / 'inspector'
+    command = [sys.executable, str(INSPECTOR / 'build.py'), '--refresh-prompts',
+               '--versions', '0', '--output', str(output)]
+    subprocess.run(command, check=True)
+    data = output / 'data'
+
+    def read(name):
+        script = (data / f'{name}.js').read_text()
+        return json.loads(script.split('=', 1)[1].rstrip().removesuffix(';'))
+
+    manifest = read('manifest')
+    captured = {'group': '提示词实录', 'id': 'existing', 'source': 'offline',
+                'purpose': 'introspection', 'system': '评价匠石这次看到的自省候选',
+                'user': 'already captured', 'date': None}
+    history = read('history') + [captured]
+    (data / 'history.js').write_text('window.inspectorData["history"]=' + json.dumps(history) + ';')
+    recordings = output / 'media' / 'isolation-fixture.wav'
+    recordings.write_bytes(b'already captured')
+    runtime = {name: (data / name).read_bytes() for name in ('scenes.js', 'timings.js', 'audio.js', 'database.js')}
+    subprocess.run(command, check=True)
+    assert recordings.read_bytes() == b'already captured'
+    for name, original in runtime.items():
+        assert (data / name).read_bytes() == original
+    entry = next(row for row in read('history') if row['id'] == 'existing')
+    assert entry['code'] == 'P80-50.0' and entry['user'] == captured['user']
+    assert read('manifest')['built'] == manifest['built']
+    assert read('manifest')['promptsBuilt']
+    assert any(row['code'] == 'P10-29.0' and row['review'] for row in read('prompts'))

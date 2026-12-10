@@ -2,6 +2,12 @@
 from jshi.skill.base import parse_json_object
 from jshi.situation.field import PLACE, PEOPLE, EVENTS
 
+PLACE_GUIDE = ('地点已确认且布局对得上时，用这个地名称呼现场。只有地点陈述时说明是谁这样说的；'
+               '还认不准，就用看得清的门、窗或陈列物说明位置。')
+PRIORITY_NOTE = ('突然换场、人物更替或疑似冲突时，可在“立即整理原因”写一句有前后依据的事实。'
+                 '普通变化、地点未知、身份未认清时留空。')
+PRIORITY_FIELD = {'立即整理原因': {'type':'string','maxLength':48}}
+
 LOOK_JUDGMENT = (
     '先独立观察当前取景。当前有可辨人体或局部才填画面人物可见，只有物件填未见，完全遮挡填看不清。所见位置写可见人体在画面的位置，多人分开写。'
     '逐项对照已知发现与旧场。新发现只写以前没有的物件、布局关系或实际变化，哪怕仍在原房间。'
@@ -48,15 +54,18 @@ def look_decision(answer, summary):
     decision = '新增' if delta else '刷新' if target else '无'
     judgment = answer.get('判断')
     trigger = judgment if judgment in ('突然换场','人物更替') else ''
-    return {'suggestion':decision,'urgent':bool(trigger or judgment=='疑似冲突'),
+    reason = answer.get('立即整理原因')
+    priority = bool(trigger or judgment == '疑似冲突')
+    reason = reason.strip()[:48] if priority and isinstance(reason, str) else ''
+    return {'suggestion':decision,'urgent':priority,
             **({'trigger':trigger} if trigger else {}),
-            'look':{'judgment':answer.get('判断',''),'section':section,'delta':delta,
+            'look':{**({'urgent_reason':reason} if reason else {}),'judgment':answer.get('判断',''),'section':section,'delta':delta,
             'target':target,'place_start':getattr(summary,'place_start',0),'visibility':visibility,
             'position':str(answer.get('所见位置') or '')[:40] if visibility=='可见' else ''}}
 
 
 LOOK_FORMAT = (
-    '按JSON字段作答。观察写所见和有依据的变化，45字以内。' + IMAGE_JUDGMENT +
+    '把看到的情形写在“观察”里，一两句话，最多80字。' + IMAGE_JUDGMENT + PRIORITY_NOTE +
     '依据为支持观察的图号数组。仅在看见明确交往动作时，交往填可见动作，否则填空字符串。'
     '只报告可见证据，不提出或维护环境场疑问。'
 )
@@ -65,7 +74,7 @@ LOOK_FORMAT = (
 def look_schema(image_count):
     index = {'type':'integer','minimum':1,'maximum':image_count}
     fields = {
-        '观察':{'type':'string','maxLength':45}, **IMAGE_LOOK_FIELDS,
+        '观察':{'type':'string','maxLength':80}, **IMAGE_LOOK_FIELDS, **PRIORITY_FIELD,
         '依据':{'type':'array','items':index,'maxItems':image_count}, '交往':{'type':'string','maxLength':45},
     }
     required = list(fields)
@@ -82,7 +91,7 @@ def parse_look(text, window, *, anchors=(), summary=None):
     observation = answer.get('观察')
     if not isinstance(observation, str) or not observation.strip():
         raise ValueError('快看缺少当前观察')
-    observation = observation.strip()[:45]
+    observation = observation.strip()[:80]
     section = SECTIONS_BY_LABEL.get(answer.get('栏目'))
     suggestion = answer.get('建议')
     indices = answer.get('依据')
@@ -101,6 +110,7 @@ def parse_look(text, window, *, anchors=(), summary=None):
     if isinstance(item, dict):
         first, last, box = item.get('起图'), item.get('末图'), item.get('框')
         if (type(first) is int and type(last) is int and 1 <= first < last <= len(window)
+                and (last != len(window) or answer.get('画面人物') != '未见')
                 and isinstance(box, list) and len(box) == 4
                 and all(type(v) is int and 0 <= v <= 100 for v in box)
                 and box[0] < box[2] and box[1] < box[3]):

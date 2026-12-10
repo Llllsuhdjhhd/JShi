@@ -479,6 +479,8 @@ class EnvironmentField(FieldInbox):
                 item['观察建议'] = {
                     k: v for k, v in look.items() if k in ('delta', 'visibility', 'position', 'judgment', 'section')
                 }
+                if reason := look.get('urgent_reason'):
+                    item['观察建议']['立即整理原因'] = reason
                 target = look.get('target')
                 if target:
                     item['参照'] = next(

@@ -160,7 +160,7 @@ def test_quick_note_is_given_once_and_the_latest_jpeg_keeps_its_size():
 
     def transport(payload):
         calls.append(payload)
-        return model_reply(payload, **{'画面人物':'可见','所见位置':'门边','新发现':'， ','参照':0,'栏目':'环境','判断':'首次观察'})
+        return model_reply(payload, **{'画面人物':'可见','所见位置':'门边','新发现':'， ','参照':0,'栏目':'环境','判断':'首次观察','立即整理原因':''})
 
     model = VisionModel(VisionConfig(), transport)
     result = model.observe_group(

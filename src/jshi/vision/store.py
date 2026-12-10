@@ -1054,6 +1054,18 @@ class VisionStore:
         from jshi.core.person_names import visual_labels
         return visual_labels(self.profiles,{}) if self.config.face_enabled else {}
 
+    def brief_place(self, subject, frame):
+        from .field import _member_rows
+        with self.db() as conn:
+            conn.execute('begin')
+            rows = _member_rows(conn, subject, [frame])
+            if rows:
+                place = place_experience(conn, subject, frame, json.loads(rows[0]['detections'] or '[]'))
+                if place['status'] in ('reported', 'consistent'):
+                    return {'地点':place['place'], '来源':'本帧地点陈述' if place['status']=='reported' else '现场布局支持',
+                            **({'依据':place['basis'][:100]} if place.get('basis') else {})}
+        return None
+
     def _brief_scope(self, subject, frame):
         # A confirmed scene break can arrive after the brief started. Its field
         # boundary is checked both before publication and on every JEV read.

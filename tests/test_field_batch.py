@@ -53,7 +53,9 @@ def test_round_limits_and_unresolved_facts_across_restart(inbox):
 @pytest.mark.parametrize('change', ['突然换场','人物更替'])
 def test_model_transition_wakes_pending_and_same_frame_only_rings_once(inbox,change):
     ordinary = {'栏目':'环境','参照':0,'新发现':'门旁有衣架','画面人物':'可见'}
-    decision = look_decision({**ordinary,'判断':change}, None)
+    reason = '当前图的固定参照或可区分人物与上一轮不同'
+    decision = look_decision({**ordinary,'判断':change,'立即整理原因':reason}, None)
+    assert decision['look']['urgent_reason'] == reason
     submit(inbox,'快看','first',100)
     with inbox.store._transaction(write=True) as db:
         db.execute('update field_inputs set done=1')
@@ -66,7 +68,8 @@ def test_model_transition_wakes_pending_and_same_frame_only_rings_once(inbox,cha
         assert rows[0]['batch_reason'] == change
         assert {r['event'] for r in rows} == {'normal','changed'}
         assert {r['source'] for r in rows if r['urgent']} == {'快看'}
-        assert not look_decision({**ordinary,'判断':'补看清'},None)['urgent']
+        regular = look_decision({**ordinary,'判断':'补看清','立即整理原因':reason}, None)
+        assert not regular['urgent'] and 'urgent_reason' not in regular['look']
 
 
 def test_measurement_cannot_create_a_second_person_from_a_visual_quote():
@@ -90,3 +93,14 @@ def test_measurement_cannot_create_a_second_person_from_a_visual_quote():
     actions = field_visual.settle(model,material,batch,{})
     assert actions['E2'][0]['类别'] == '疑问'
     assert actions['E1'][0]['操作'] == '不写'
+
+
+def test_eighty_character_observation_survives_the_handoff():
+    from jshi.vision.look_result import parse_look, look_schema
+
+    words = '沿玻璃护栏走到店门口。' * 7
+    answer = {'观察': words, '依据': [1], '判断': '补看清', '栏目': '环境',
+              '画面人物': '可见', '新发现': '门旁有衣架'}
+    observation, material, _, _ = parse_look(json.dumps(answer), [], anchors=[('frame-1',)])
+    assert 45 < len(words) <= look_schema(1)['json_schema']['schema']['properties']['观察']['maxLength']
+    assert observation == material['所处环境'] == words
