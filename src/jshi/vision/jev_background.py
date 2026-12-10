@@ -168,15 +168,16 @@ class BriefWorker:
         saved = self.store.save_jev_background(subject, frame, text,
                                        prepared.frames, prepared.since, scope['start_seq'], deadline,
                                        revision=scope['revision'], names=tuple((o, names.get(o)) for o in sorted(prepared.owners)),
-                                       kind=prepared.kind, history_frame=prepared.history_frame, timing=timing)
+                                       kind=prepared.kind, history_frame=prepared.history_frame, timing=timing,
+                                       witnesses=material.get('evidence', ()) if structured else prepared.frames)
         if saved and not self.closed:
             if review and self.on_track_review:
                 self.on_track_review(subject, frame, review)
             if self.on_material and prepared.kind != 'same' and (structured or text != '未见明显变化'):
                 if material is not None:
-                    self.on_material(subject,frame,scope['captured'],'快看',{**material,'capture_id':scope['capture_id']})
+                    self.on_material(subject,frame,scope['captured'],'快看',{**material,'capture_id':scope['capture_id'],'observed_since':prepared.since})
                 elif not structured:
-                    self.on_material(subject,frame,scope['captured'],'快看',{section:text})
+                    self.on_material(subject,frame,scope['captured'],'快看',{section:text,'observed_since':prepared.since,'capture_id':scope['capture_id'],'evidence':list(prepared.frames)})
         if not saved or self.closed or not self.on_contact:
             return
         if contact_text:

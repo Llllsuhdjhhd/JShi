@@ -176,7 +176,12 @@ def test_five_frame_service_marks_latest_detection_and_older_summary(tmp_path, m
         future = service.brief_worker.future
         release.set()
         future.result(timeout=2)
-        assert published == [('stone',anchor,start+2,'快看',{'现场人物与关系':'左侧的人抬头。'})]
+        assert len(published) == 1
+        assert published[0][:4] == ('stone',anchor,start+2,'快看')
+        material = published[0][4]
+        assert material['现场人物与关系'] == '左侧的人抬头。'
+        assert len(material['evidence']) == 5 and material['evidence'][-1] == anchor
+        assert material['observed_since'] == start
         material,_ = jev_field(service,'stone',newer)
         assert material['背景依据']['来源'] == '千问五帧综合'
         assert material['背景依据']['范围'] == '截至较早采样'

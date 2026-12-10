@@ -100,6 +100,8 @@ class VisionService:
         self.local_timing = {}
         self.completed_actions = set()
         self.person_state = {}
+        self.person_delivery_lock = Lock()
+        self.person_delivery = {}
 
     @property
     def local_model(self):
@@ -113,29 +115,47 @@ class VisionService:
         if self.on_field_material:
             self.on_field_material(subject,frame,captured,source,material,place=place)
 
+    def read_person_trajectory(self, subject, frame, since=None):
+        from .trajectory import read
+        return read(self.store, subject, frame, since) if self.people else None
+
     def _track_review(self, subject, frame, review):
         sample = self.store.frame(frame, subject)
         first, last, box = review
         self.people.review(subject, sample['source'], sample['capture_id'], first, last, box)
 
     def _people_material(self, item, snapshot, stage):
-        if not self.field_organizer:
-            return
+        with self.person_delivery_lock:
+            self._publish_people(item, snapshot, stage)
+
+    def _publish_people(self, item, snapshot, stage):
+        from . import trajectory
         from jshi.situation.field import PEOPLE
         persons = sorted(snapshot['result'], key=lambda p: (
             p['identity_status'] != 'conflict', p['presence'] != 'present', not p['object_id']))
         key = (item.subject, item.source, (item.clock or {}).get('capture_id', ''))
         from jshi.situation import field_tracks
         anonymous = field_tracks.anonymous({'tracks': persons})
-        signature = tuple((p['track'],p['presence'],p['identity_status'],p['object_id']) for p in persons)
+        run = snapshot.get('run') or key
+        delivery_scope = (*key, run)
         with self.lock:
             if self.closed or (previous := self.person_state.get(item.subject)) and previous[1] > item.captured:
                 return
-            same = previous and (previous[0],previous[2]) == (key,signature)
-            if same and anonymous and previous[3] == item.frame and previous[4] == persons:
-                return  # The asynchronous face check added no identity evidence to this same frame.
-            self.person_state[item.subject] = (key,item.captured,signature,item.frame,persons)
-        if not persons:
+            if previous and previous[0] == key and previous[3] == item.frame and previous[4] == persons:
+                return
+            self.person_state[item.subject] = (key,item.captured,run,item.frame,persons)
+        trajectory.record(self.store, item, snapshot.get('run') or item.frame, persons)
+        if not self.field_organizer:
+            return
+        last = self.person_delivery.get(item.subject)
+        identity = tuple((p['track'],p['identity_status'],p['object_id'],tuple(p.get('identity_evidence', ())))
+                         for p in persons if p['object_id'] or p.get('withheld_object_id') or p.get('identity_evidence'))
+        due = not last or last[0] != delivery_scope or item.captured >= last[1]+trajectory.DELIVERY_INTERVAL-1e-6
+        identity_changed = bool(identity or last and last[2]) and (not last or last[2]!=identity)
+        if not (due or identity_changed) or not persons and not identity_changed:
+            return
+        path = trajectory.read(self.store, item.subject, item.frame, last[1] if last and last[0]==delivery_scope else None)
+        if not path:
             return
         names = self.store.known_visual_names()
         conflicts = tuple(dict.fromkeys(key for person in persons if person['identity_status'] == 'conflict'
@@ -145,14 +165,14 @@ class VisionService:
                         f"最后所见距采样{item.captured-p['last_seen']:.1f}秒，"
                         f"位置{[round(v*100) for v in p['box']]}，"
                         f"身份{marks[p['identity_status']]} {names.get(p['object_id'],'')}".strip() for p in persons[:8])
-        if anonymous:
-            text = field_tracks.observation(persons)
+        text = path['text'] if anonymous else path['text'] + (' 身份线索：' + text if text else '')
         face_frame = snapshot.get('face_frame', '')
-        evidence = list(dict.fromkeys(ref for ref in (item.frame,face_frame) if ref))
+        evidence = list(dict.fromkeys(ref for ref in (item.frame,face_frame,*path['evidence']) if ref))
         self._field_material(item.subject,item.frame,item.captured,'人物',{PEOPLE:text,'evidence':evidence,'capture_id':key[2],
             'owners':{p['object_id']:names.get(p['object_id'],'已确认人物') for p in persons
                       if p['object_id'] and p['identity_status']=='confirmed' and p['presence']=='present'},
-            'tracks':persons,'suggestion':'刷新' if same else '新增', 'material_id':f'{item.frame}:{stage}:{face_frame}', 'conflicts':conflicts})
+            'tracks':persons,'trajectory':True,'urgent':bool(identity_changed),'suggestion':'更新轨迹', 'material_id':f'{item.frame}:{stage}:{face_frame}', 'conflicts':conflicts})
+        self.person_delivery[item.subject] = (delivery_scope,item.captured if due else last[1],identity)
 
     def _room_material(self, subject, frame, captured, review):
         from jshi.situation.field import PLACE
@@ -590,10 +610,8 @@ class VisionService:
             def still_current():
                 return not self.closed and (view['source'] == 'photo' or
                                             self.store.frame_is_live(subject, frame, view['capture_id']))
-            quick = None
-            brief = self.store.jev_background(subject, frame) if group else None
-            if brief and len(brief['frames']) > 1 and captured - slow_views.WINDOW <= brief['since'] <= brief['captured'] <= captured:
-                quick = {'起':sample_time(brief['since']), '止':sample_time(brief['captured']), '观察':brief['text']}
+            brief_scope = self.store._brief_scope(subject, frame) if group else None
+            quick = slow_views.window_notes(self.store, subject, frame, group.previous, scope=brief_scope) if brief_scope else []
             observed = self.model.observe_group(pages, current_view, quick=quick,
                                                 shared=segmented, still_current=still_current)
             if not still_current():
@@ -639,7 +657,9 @@ class VisionService:
                 field.update(observer_motion=motion, observer_basis=basis[:200])
             if compared and (relation == 'uncertain' or place_relation == 'unknown'):
                 field['comparison_anchor'] = compared
-            field.update(slow_views.change_record(observed.get('changes',()), pages, self.config.field_text_chars))
+            field.update(slow_views.change_record(observed.get('changes',()), pages, self.config.field_text_chars, quick))
+            if brief_scope:
+                field['notes_revision'] = brief_scope['revision']
             if view['source'] != 'photo':
                 scope = (subject, view['source'], view['capture_id'])
                 field['initiative'] = self.contacts.observe(scope, captured, interaction=contact,
@@ -678,6 +698,10 @@ class VisionService:
                             material['suggestion'] = '新增' if look['delta'] else '无'
                         material[look['section']] = material.get(look['section']) or observed['description']
                 material['evidence'] = list(dict.fromkeys([frame, *(r['frame'] for r in field.get('scene_account_sources', ()))]))
+                material['evidence_by_part'] = {PLACE:[frame], PEOPLE:[frame], EVENTS:material['evidence']}
+                material['observed_since'] = pages[0]['captured'] if group else captured
+                if field.get('scene_since') is not None:
+                    material['observed_since'] = min(material['observed_since'],field['scene_since'])
                 material['原描述'] = description
                 self._field_material(subject,frame,captured,'慢看',material,place=current_place_id(result))
             if self.faces.references is not None:

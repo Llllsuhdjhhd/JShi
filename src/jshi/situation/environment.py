@@ -84,6 +84,7 @@ class FieldInbox:
         meta.setdefault('evidence', [event])
         if source in ('快看','慢看','固定场景','人物'):
             meta.setdefault('sample_frame',event)
+        by_part = meta.pop('evidence_by_part', {})
         key = meta.get('material_id', event)
         lane = meta.pop('lane', 'field')
         images = {}
@@ -111,7 +112,7 @@ class FieldInbox:
                         at,
                         time(),
                         text,
-                        journal.pack(meta),
+                        journal.pack({**meta,'evidence':by_part[part]} if part in by_part else meta),
                         lane,
                         int(urgent),
                     ),
@@ -236,8 +237,9 @@ class FieldInbox:
 
 
 class EnvironmentField(FieldInbox):
-    def __init__(self, store, ask, slow_ask, *, original=None, session_for_time=None, on_error=None):
+    def __init__(self, store, ask, slow_ask, *, original=None, session_for_time=None, on_error=None, trajectory_reader=None):
         super().__init__(store, original=original)
+        self.trajectory_reader = trajectory_reader
         self.ask, self.slow_ask = ask, slow_ask
         self.session_for_time, self.on_error = session_for_time, on_error
         self.closed = False
@@ -348,8 +350,13 @@ class EnvironmentField(FieldInbox):
                     # semantic observations on their own contract, including known faces.
                     def measured(row):
                         return row['source'] == '人物' and field_tracks.anonymous(json.loads(row['meta']))
+                    def visual_group(row):
+                        if row['source'] == '慢看' and 'observed_since' in json.loads(row['meta']):
+                            return ('慢看',row['event'])
+                        return ()
+                    group = visual_group(first)
                     tracks_only = measured(first)
-                    rows = [row for row in rows if measured(row) == tracks_only and
+                    rows = [row for row in rows if measured(row) == tracks_only and visual_group(row) == group and
                             (row['id'] == first['id'] or not row['isolated_retry'])]
                     limit = TRACK_BATCH_SIZE if tracks_only else OBSERVATION_BATCH_SIZE
                     rows = rows[:limit] if tracks_only else group_tracks(rows)[:limit]
@@ -476,11 +483,28 @@ class EnvironmentField(FieldInbox):
                         if r['session_id'] == session and r.get('value')
                     }
                 )
+        # The organizer pulls trajectories as of the observation, even between scheduled updates.
+        paths = {}
+        for key, row in batch.items():
+            m = metas[key]
+            if self.trajectory_reader and row['source'] in ('快看', '慢看'):
+                query = (m.get('sample_frame') or row['event'], m.get('observed_since'))
+                if query not in paths:
+                    paths[query] = self.trajectory_reader(subject, *query)
+                if path := paths[query]:
+                    m['aligned_path'] = path
+        path_images = {}
+        for path in paths.values():
+            if path and self.original:
+                for ref in path['evidence']:
+                    if ref not in path_images and (image := self.original(subject, ref)):
+                        path_images[ref] = image
         pictures = {
             ref: '图' + str(i)
-            for i, ref in enumerate(dict.fromkeys(ref for m in metas.values() for ref in m['evidence']), 1)
+            for i, ref in enumerate(dict.fromkeys(ref for m in metas.values() for ref in (*m['evidence'], *m.get('aligned_path', {}).get('evidence', []))), 1)
         }
         evidence = {}
+        path_refs = {}
         for key, row in batch.items():
             meta = metas[key]
             item = {
@@ -490,6 +514,13 @@ class EnvironmentField(FieldInbox):
                 '相对本批末条秒': round(row['captured'] - latest, 1),
                 '共同出处': [pictures[r] for r in meta['evidence']],
             }
+            if path := meta.get('aligned_path'):
+                signature = (tuple(path['evidence']),path['text'])
+                first = path_refs.setdefault(signature,key)
+                item['同期人物轨迹'] = ({'轨迹':path['text'], '取样':[pictures[r] for r in path['evidence']]}
+                                    if first == key else '同'+first)
+            if row['source'] == '慢看' and row['part'] == PLACE and meta.get('原描述'):
+                item['末图原描述'] = meta['原描述']
             if row.get('last_error'):
                 item['上次未采纳的原因'] = row['last_error']
             if look := meta.get('look'):
@@ -552,7 +583,12 @@ class EnvironmentField(FieldInbox):
             material['历史经验'] = history
         if past:
             material['旧场参考（按原时段理解）'] = past
-        answer = checked(self.ask, FIELD, material, field_schema(batch, targets))
+        if all(row['source'] == '慢看' and 'observed_since' in metas[key]
+               for key, row in batch.items()):
+            from . import field_visual
+            answer = field_visual.settle(self.ask, material, batch, targets)
+        else:
+            answer = checked(self.ask, FIELD, material, field_schema(batch, targets))
         if not any(COLUMN[r['kind']] == PLACE for r in facts) and not any(
             item['操作'] in ('新增', '待核') and COLUMN.get(item.get('类别')) == PLACE
             for items in answer.values() for item in items
@@ -564,6 +600,7 @@ class EnvironmentField(FieldInbox):
                 'select count(*) from field_inputs where done=0 and id in (select value from json_each(?))',
                 (journal.pack([r['id'] for r in rows]),),
             ).fetchone()[0] == len(rows):
+                journal.save_pixels(db, subject, path_images)
                 for key, meta in metas.items():
                     db.execute(
                         'update field_inputs set meta=? where id=?', (journal.pack(meta), batch[key]['id'])

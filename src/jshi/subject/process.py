@@ -331,6 +331,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                     return parse_json_object(cognition.generate(request).text)
                 vision.field_organizer = EnvironmentField(self.situation, vision.model.background_json, slow_review,
                                                          original=vision.store.field_original, on_error=vision.store.error,
+                                                         trajectory_reader=getattr(vision, 'read_person_trajectory', None),
                                                          session_for_time=lambda at:self.visual_field_session(at))
                 if vision.brief_worker:
                     vision.brief_worker.field_summary = vision.field_organizer.summary

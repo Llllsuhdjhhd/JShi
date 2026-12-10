@@ -140,3 +140,98 @@ def test_first_view_preserves_selected_observation_and_allows_unknown():
         else:
             assert answer['E1'][0]['内容'] == '远端有挂衣架'
             assert answer['E1'][0]['依据'] == ['E1']
+
+
+def test_tracker_path_crosses_delivery_ticks_and_stops_at_requested_frame(tmp_path):
+    from types import SimpleNamespace
+    from time import time
+    from jshi.vision import VisionStore, VisionConfig
+    from jshi.vision.trajectory import read, record
+    from tests.test_vision import image
+
+    store = VisionStore(tmp_path/'vision',VisionConfig())
+    store.set_capture('stone','run')
+    start = time()-8
+    frames = []
+    for i, (left, top) in enumerate(((.1,.2),(.1,.6),(.5,.6),(.9,.6))):
+        frame = store.add_frame('stone',image(),start+i,'camera',capture_id='run')
+        frames.append(frame)
+        record(store, SimpleNamespace(subject='stone', frame=frame, captured=start+i), frames[0], [
+            {'track':1,'segment_start':start,'first_frame':frames[0],'first_position':[15,25],
+             'box':[left,top,left+.1,top+.1],'presence':'present','identity_status':'unknown'}])
+    before = read(store,'stone',frames[2],start+1)
+    assert '(15,25)→(15,65)→(55,65)' in before['text']
+    assert frames[3] not in before['evidence'] and frames[0] in before['evidence']
+    assert '(95,65)' in read(store,'stone',frames[3],start+2)['text']
+    assert read(store,'stone',frames[2],start+1) == before
+    store.set_capture('stone','next')
+    assert read(store,'stone',frames[2],start) is None
+
+
+def test_slow_settlement_pulls_the_window_and_keeps_visual_provenance(tmp_path):
+    from jshi.situation.environment import EnvironmentField
+    from jshi.situation.field import PLACE
+    from jshi.situation.field_protocol import KINDS
+
+    store = SituationStore(tmp_path/'subject.sqlite3')
+    pulls, seen = [], []
+
+    def trajectory(subject, frame, since):
+        pulls.append((subject,frame,since))
+        return {'text':'T1 中部到右侧，交叉后归属待核。','evidence':['first','last'],'captured':102}
+
+    def model(prompt, *, material, response_schema):
+        seen.append(material)
+        assert response_schema['name'] == 'environment_visual_facts'
+        assert material['新材料']['E1']['共同出处'] == ['图1']
+        assert material['新材料']['E1']['同期人物轨迹']['取样'] == ['图2','图1']
+        result = {kind:[] for kind in KINDS}
+        result['人物现况'] = []
+        result['布局与地标'] = [{'处置':'新增','引文':'E1.1','对象':'门与栏杆','内容':'门在栏杆后面。','性质':'目击','缺口':''}]
+        return result
+
+    worker = EnvironmentField(store,model,None,trajectory_reader=trajectory)
+    worker.close()
+    worker.submit('stone','visit','慢看','last',102,{
+        PLACE:'门在栏杆后面。',PEOPLE:'身份待核。','evidence':['last','first'],
+        'evidence_by_part':{PLACE:['last'],PEOPLE:['last']},'observed_since':100})
+    with store._transaction() as db:
+        rows = [dict(r) for r in db.execute('select * from field_inputs order by id')]
+    worker._settle('stone',rows)
+    assert len(seen) == 1 and pulls == [('stone','last',100)]
+    with store._transaction() as db:
+        assert db.execute("select text from field_facts where kind='布局与地标'").fetchone()[0] == '门在栏杆后面。'
+        assert db.execute('select sum(done) from field_inputs').fetchone()[0] == 2
+
+
+def test_same_person_named_twice_in_one_observation_keeps_both_activities():
+    from jshi.situation.field_visual import settle
+    from jshi.situation.field_protocol import KINDS
+
+    batch = {'E1': {'part':PEOPLE, 'text':'浅衣人走向门口。深衣人在店内。'}}
+    def observed(prompt, *, material, response_schema):
+        result = {k:[] for k in KINDS}
+        walk = {'处置':'新增','引文':'E1.1','对象':'浅衣人','内容':'浅衣人沿走廊行走。',
+                '性质':'目击','缺口':'','补充引文':[],'在场':'可见','身份':'未知',
+                '位置':'走廊','活动':'行走','首次所见或入场':'','去向及依据':''}
+        result['人物现况'] = [walk,{**walk,'内容':'浅衣人到了门旁。','活动':'到门旁'},
+                              {**walk,'引文':'E1.2','对象':'深衣人','内容':'深衣人在店内。'},
+                              {**walk,'对象':'店内其他人','内容':'另一人在衣架后方。'}]
+        return result
+    rows = settle(observed,{'新材料':{'E1':{}}},batch,{})['E1']
+    assert rows[-1]['类别'] == '疑问' and '另一人在衣架后方' in rows[-1]['缺口']
+    assert [(r['对象'],r['内容']) for r in rows if r['类别']=='人物现况'] == [
+        ('浅衣人','浅衣人沿走廊行走。浅衣人到了门旁。'),('深衣人','深衣人在店内。')]
+
+
+def test_model_view_keeps_each_core_fact_before_repeating_source_excerpts():
+    from jshi.situation.budget import cost
+    first = {'kind':'布局与地标','owner':'门','text':'门在栏杆后方。','gap':'',
+             'proof':{'来源':'慢看','材料摘录':'甲' * 70}}
+    second = {**first,'kind':'物品与状况','owner':'货架','text':'门内右侧有货架。'}
+    state = {'facts':{'F1':first,'F2':second}}
+    full = field_journal.view(state,2000)
+    limited = field_journal.view(state,cost(full)-60)
+    assert set(limited['所处环境']) == {'F1','F2'}
+    assert limited['所处环境']['F2']['内容'] == '门内右侧有货架。'
+    assert cost(limited) <= cost(full)-60

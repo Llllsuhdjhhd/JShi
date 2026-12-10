@@ -6,7 +6,8 @@ from . import field_journal as journal
 from .field_protocol import TRACK_KIND, choices, contract, checked
 
 TASK = (
-    '整理本批逐帧人体检测，与已有取样及本批前面各帧比较。每个E号选登记、复见或不写。'
+    '轨迹摘要中的起止、折点和末见均为画面测量，各段可重叠。同号中断后的身份需另核。'
+    '整理本批人体轨迹，与已有取样及本批较早的测量比较。每个E号选登记、复见或不写。'
     '首次可用取样、可见框明显移动、消失或重新出现、前后对应发生疑问，选登记。'
     '同一采集序列中仍看到相同状况可选复见。重复出处或没有可采纳的信息可选不写。'
     '框的变化只说明取景中测到了什么，不说明有几位不同的人，也不能确认进出房间。'
@@ -92,11 +93,12 @@ def settle(store, subject, rows, ask):
             '序列': stream,
             '出处': frames.setdefault(image, f'图{len(frames) + 1}'),
             '距本批末秒': round(row['captured'] - ordered[-1]['captured'], 2),
-            '取样': observation(m['tracks']),
-            '可见框依次对应的本序列轨迹': [
-                p['track'] for p in m['tracks'] if p['presence'] == 'present'
-            ],
+            '取样': row['text'] if m.get('trajectory') else observation(m['tracks']),
         }
+        if not m.get('trajectory'):
+            observations[ref]['可见框依次对应的本序列轨迹'] = [
+                p['track'] for p in m['tracks'] if p['presence'] == 'present'
+            ]
         if row.get('last_error'):
             observations[ref]['上次未采纳原因'] = row['last_error']
         fields[ref] = choices(

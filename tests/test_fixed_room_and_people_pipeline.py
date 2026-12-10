@@ -195,14 +195,14 @@ def test_late_face_dispute_reaches_field_when_tracking_pauses(tmp_path):
                 service.people.executor.submit(lambda: None).result(timeout=2)
             if index == 1:
                 assert blocked.wait(2)
-                face_frame = materials[-1][0]
-        last_track = materials[-1][0]
+                face_frame = service.people.last_item.frame
+        last_track = service.people.last_item.frame
         release.set()
         service.people.executor.submit(lambda: None).result(timeout=2)
         frame, at, material = materials[-1]
         assert frame == last_track and at == start+.4
         assert material['conflicts'] == ('T1',)
-        assert material['evidence'] == [last_track,face_frame]
+        assert material['evidence'][:2] == [last_track,face_frame]
     finally:
         release.set()
         service.close()

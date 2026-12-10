@@ -76,10 +76,10 @@ def test_rolling_selection_defers_removal_and_keeps_source_times(tmp_path, advan
         for i in range(12):
             observe(add(i))
             parts = packets[-1]['messages'][0]['content']
-            assert [p['text'].split(' ')[0] for p in parts[1::2]] == [
+            assert [p['text'].split(' ')[0] for p in [part for part in parts if part['type'] == 'text' and part['text'].startswith('图')]] == [
                 '图' + str(j + 1) + ('（最新）' if j == i else '') for j in range(i + 1)
             ]
-            assert len(parts[2::2]) == i + 1 and all(p['type'] == 'image_url' for p in parts[2::2])
+            assert sum(p['type'] == 'image_url' for p in parts) == i + 1
             fields = packets[-1]['response_format']['json_schema']['schema']['properties']
             assert ('retire_image' in fields) == (i == 11)
         saved = members()
@@ -96,7 +96,7 @@ def test_rolling_selection_defers_removal_and_keeps_source_times(tmp_path, advan
         expected = [v for i, v in enumerate(ids) if i != removed] if removed is not None else [newest]
         assert [f for f, _ in members()] == expected
         if removed is not None:
-            assert '已有单帧描述' in packets[-1]['messages'][0]['content'][1]['text']
+            assert any('已有单帧描述' in part.get('text','') for part in packets[-1]['messages'][0]['content'])
             assert snap['field']['scene_changes'][0]['sources'][0]['frame'] == expected[0]
             assert store.image(ids[removed], 'stone')
         assert observe(newest) is None
@@ -177,3 +177,29 @@ def test_quick_note_is_given_once_and_the_latest_jpeg_keeps_its_size():
     assert pictures[-1] == jpeg
     with Image.open(BytesIO(pictures[0])) as old:
         assert max(old.size) == 512
+
+
+def test_collect_all_quick_observations_as_of_frame_after_restart(tmp_path):
+    from time import monotonic
+    from jshi.vision.slow_views import change_record, window_notes
+
+    config = VisionConfig()
+    store = VisionStore(tmp_path / 'vision', config)
+    store.set_capture('stone', 'run')
+    start = time() - 140
+    frames = [store.add_frame('stone', image(), start+t, 'camera', capture_id='run')
+              for t in (0, 50, 60, 70, 125)]
+    for i in (0, 3, 1, 2, 4):  # Older completions still belong to the window.
+        frame = frames[i]
+        scope = store._brief_scope('stone', frame)
+        store.save_jev_background('stone',frame,f'观察{i}',[frame],scope['captured'],scope['start_seq'],
+                                  monotonic()+5,revision=scope['revision'])
+    store = VisionStore(store.root, config)
+    notes = window_notes(store,'stone',frames[3],'')
+    assert [n['text'] for n in notes] == ['观察1','观察2','观察3']
+    assert [n['text'] for n in window_notes(store,'stone',frames[4],'')] == ['观察1','观察2','观察3','观察4']
+    saved = change_record([{'images':[], 'notes':[1,3], 'observation':'门边两次可见人影。'}], [], 1, notes)
+    assert saved['scene_changes'][0]['since'] == start+50
+    assert not saved['scene_account_sources']
+    assert [s['frame'] for s in saved['scene_changes'][0]['sources']] == [frames[1],frames[3]]
+    assert not saved['scene_account']

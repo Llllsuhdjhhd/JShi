@@ -50,6 +50,12 @@ class VisionStore:
         with self.db() as c:
             c.execute('pragma auto_vacuum=full')
             c.executescript('''
+                create table if not exists person_path_samples(subject text, frame text primary key,
+                    run text, captured real, samples text);
+                create index if not exists person_paths_time on person_path_samples(subject, captured);
+                create table if not exists slow_quick_notes(subject text, stream text, frame text primary key,
+                    captured real, since real, revision text, names text, observation text, frames text);
+                create index if not exists slow_notes_time on slow_quick_notes(subject,stream,captured);
                 create table if not exists slow_views(subject text,scope text,frame text,captured real,
                     description text,image blob,retiring integer,primary key(subject,frame));
                 create table if not exists assets(id text primary key, data blob not null, size integer not null);
@@ -235,6 +241,8 @@ class VisionStore:
             c.execute('begin immediate')
             if not capture_id or not self._capture_matches(c, subject, capture_id):
                 c.execute('delete from slow_views where subject=?',(subject,))
+                c.execute('delete from slow_quick_notes where subject=?',(subject,))
+                c.execute('delete from person_path_samples where subject=?',(subject,))
             if capture_id:
                 c.execute('insert or replace into live_capture values(?,?)', (subject, capture_id))
             else:
@@ -1070,7 +1078,7 @@ class VisionStore:
                 raise
 
     def save_jev_background(self, subject, frame, text, frames, since, scene_start_seq, deadline, *,
-                            revision=None, names=(), kind='', history_frame=None, timing=None):
+                            revision=None, names=(), kind='', history_frame=None, timing=None, witnesses=None):
         """Keep a live result. An unspecified kind preserves older callers' unclassified text."""
         from time import monotonic
         scope = self._brief_scope(subject,frame)
@@ -1084,6 +1092,16 @@ class VisionStore:
         with self._status_lock:
             if monotonic() >= deadline:
                 return False
+            from .slow_views import WINDOW
+            with self.db() as db:
+                proof = frames if witnesses is None else witnesses
+                if proof:
+                    db.execute('insert or replace into slow_quick_notes values(?,?,?,?,?,?,?,?,?)',
+                           (subject, scope['field_stream'], frame, scope['captured'], since, json.dumps(scope['revision']),
+                            json.dumps(names), text, json.dumps(proof)))
+                db.execute('delete from slow_quick_notes where subject=? and captured < '
+                           '(select max(captured) from slow_quick_notes where subject=?) - ?',
+                           (subject,subject,WINDOW))
             results = self._briefs.setdefault(subject,deque(maxlen=self.config.field_capacity))
             prior = None
             for r in reversed(results):

@@ -93,6 +93,53 @@ def prepare_group(store, subject, view):
     return SlowGroup(scope, prior['frame'] if prior else '', members)
 
 
+def window_notes(store, subject, frame, previous, *, scope=None):
+    """Recover each quick observation once and carry grounded changes from the last slow round."""
+    scope = scope or store._brief_scope(subject, frame)
+    if not scope:
+        return []
+    at = scope['captured']
+    with store.db() as db:
+        rows = db.execute(
+            """select * from slow_quick_notes where subject=? and stream=? and revision=?
+               and captured between ? and ? order by captured,frame""",
+            (subject, scope['field_stream'], json.dumps(scope['revision']), at-WINDOW, at)).fetchall()
+        prior = db.execute(
+            """select s.field_record from snapshots s join frames f on f.id=s.frame
+               where s.subject=? and f.field_stream=? and s.frame=? and s.frame=s.description_frame
+               and s.field_record is not null and f.captured between ? and ?
+               order by s.completed desc limit 1""",
+            (subject,scope['field_stream'],previous,at-WINDOW,at)).fetchone() if previous else None
+        referenced = list(dict.fromkeys(f for row in rows for f in json.loads(row['frames'])))
+        times = dict(db.execute('select id,captured from frames where subject=? and id in '
+                                '(select value from json_each(?))', (subject,json.dumps(referenced))))
+    names = store.known_visual_names() if any(json.loads(r['names']) for r in rows) else {}
+    notes = []
+    for row in rows:
+        if any(names.get(k)!=v for k,v in json.loads(row['names'])):
+            continue
+        # Keep original bounds even if a five-frame observation straddles the window.
+        refs = json.loads(row['frames'])
+        notes.append({'kind':'快看','since':row['since'],'at':row['captured'],'text':row['observation'],
+                      'sources':[{'frame':ref, **({'captured':times[ref]} if ref in times else {})} for ref in refs]})
+    if prior:
+        record = json.loads(prior[0])
+        if record.get('notes_revision') == list(scope['revision']):
+            for change in record.get('scene_changes', ()):
+                if 'since' in change and at-WINDOW <= change['since'] <= change['at'] <= at:
+                    notes.append({'kind':'前轮慢看','text':change['observation'],'since':change['since'],
+                                  'at':change['at'],'sources':change['sources']})
+    return notes
+
+
+WINDOW_TASK = (
+    '本次时段材料按短号给出快看原观察和前轮慢看。按采集时刻接续人物、物品或地点之间可观察的关系与经过，'
+    '说明持续、变化、相互矛盾或归属待核。跨窗沿用仍有依据的事实；同一原图只算一次依据。'
+    '末图现况只由末图支持。changes中引用实际支持的图号或时段材料号notes。仅快看目击的事件可以只引材料号，'
+    '不要把未拍到该事件的入选图列为佐证。'
+)
+
+
 GROUP_TASK = (
     '依次查看每张图片，最后一张是最新采样。description、spatial_observation、people_observation和contact只写末图'
     '独立支持的布局、人物位置、动作及互动，next_check留空。旧图的单帧描述和有起止时间的快看旁注供对照。'
@@ -139,6 +186,8 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
         )
         fields['change_reason'] = {'type': 'string', 'minLength': 2, 'maxLength': 110}
         fields['reference_image'] = {'type': 'integer', 'enum': list(range(1, count))}
+    notes = quick if isinstance(quick, list) else []
+    if count > 1 or notes:
         detail = {
             'observation': {'type': 'string', 'minLength': 1, 'maxLength': 160},
             'images': {
@@ -160,6 +209,14 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
                 'additionalProperties': False,
             },
         }
+        if notes:
+            task += WINDOW_TASK
+            note_refs = {'type':'array','items':{'type':'integer','enum':list(range(1,len(notes)+1))},
+                         'minItems':1,'maxItems':min(8,len(notes)),'uniqueItems':True}
+            with_notes = {**detail, 'notes':note_refs, 'images':{**detail['images'],'minItems':0}}
+            plain = fields['changes']['items']
+            fields['changes']['items'] = {'anyOf':[plain,{'type':'object','properties':with_notes,
+                'required':list(with_notes),'additionalProperties':False}]}
     if count == CAPACITY:
         fields['retire_image'] = {'type': 'integer', 'enum': [1, 2, 3, 4]}
         task += RETIRE_TASK
@@ -181,7 +238,12 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
             schema, ensure_ascii=False, separators=(',', ':')
         )
     content = [{'type': 'text', 'text': instruction}]
-    if quick:
+    if notes:
+        anchor = views[-1]['captured']
+        context = {str(i):{'来源':n['kind'], '起秒':round(n['since']-anchor,1),'止秒':round(n['at']-anchor,1),
+                           '观察':n['text']} for i,n in enumerate(notes,1)}
+        content.append({'type':'text','text':'时段材料（相对末图秒） ' + json.dumps(context,ensure_ascii=False)})
+    elif quick:
         content.append({'type': 'text', 'text': '快看过程旁注 ' + json.dumps(quick, ensure_ascii=False)})
     for number, view in enumerate(views, 1):
         last = number == count
@@ -225,7 +287,7 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
         'model': model.config.model,
         'messages': [{'role': 'user', 'content': content}],
         'stream': False,
-        'max_tokens': 1800 if count > 1 else 480,
+        'max_tokens': 1800 if count > 1 or notes else 480,
         'response_format': fmt,
     }
     if model.config.local_mlx:
@@ -250,30 +312,36 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
     return model.validate_observation(answer, has_history=count > 1)
 
 
-def change_record(changes, views, budget):
+def change_record(changes, views, budget, notes=()):
     """Keep complete statements and bind their prompt-local image numbers to source frames."""
     from .contact_sheet import sample_time
 
-    statements, sources, details = [], {}, []
+    statements, sources, details, shown = [], {}, [], []
     for change in reversed(changes):
-        cited = sorted(change['images'])
-        first, last = views[cited[0] - 1], views[cited[-1] - 1]
-        clock = sample_time(first['captured'])
-        if cited[0] != cited[-1]:
-            clock += f"（至{last['captured'] - first['captured']:.2f}秒后）"
-        line = clock + ' ' + change['observation']
-        if len(line) > budget:
+        images = [views[i-1] for i in sorted(set(change['images']))]
+        cited = [notes[i-1] for i in change.get('notes', ())]
+        times = [img['captured'] for img in images] + [t for n in cited for t in (n['since'],n['at'])]
+        if not times:
             continue
-        statements.append(line)
-        budget -= len(line) + 1
-        for i in cited:
-            sources[i] = {'frame': views[i - 1]['frame'], 'captured': views[i - 1]['captured']}
-        details.append({'observation': change['observation'], 'sources': [sources[i] for i in cited]})
-    if not sources:
+        first, last = min(times), max(times)
+        clock = sample_time(first)
+        if first < last:
+            clock += f"（至{last-first:.2f}秒后）"
+        line = clock + ' ' + change['observation']
+        fits = len(line) <= budget
+        if fits:
+            statements.append(line)
+            budget -= len(line) + 1
+        proof = {img['frame']:{'frame':img['frame'],'captured':img['captured']} for img in images}
+        for note in cited:
+            for source in note['sources']:
+                proof.setdefault(source['frame'],source)
+        if fits:
+            sources.update(proof)
+            shown.append(first)
+        details.append({'observation':change['observation'],'since':first,'at':last,'sources':list(proof.values())})
+    if not details:
         return {}
-    return {
-        'scene_account': '；'.join(reversed(statements)),
-        'scene_since': sources[min(sources)]['captured'],
-        'scene_account_sources': [sources[i] for i in sorted(sources)],
-        'scene_changes': list(reversed(details)),
-    }
+    return {'scene_account':'；'.join(reversed(statements)), **({'scene_since':min(shown)} if shown else {}),
+            'scene_account_sources':sorted(sources.values(), key=lambda s:s.get('captured',0)),
+            'scene_changes':list(reversed(details))}

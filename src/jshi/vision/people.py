@@ -7,6 +7,7 @@ from itertools import combinations
 from threading import RLock
 from time import time
 
+from .trajectory import center
 from .evidence import EvidenceModules, VisualEvidence
 from .faces import _face_overlap, same_face_identity
 
@@ -20,6 +21,9 @@ def single_frame_tracks(tracks):
 class Track:
     box: list
     seen: float
+    segment_start: float = 0
+    first_position: tuple = ()
+    first_frame: str = ''
     match: dict = field(default_factory=dict)
     checked: float = 0
     disputed: float = 0
@@ -40,6 +44,7 @@ class PeopleWorker:
         self.lock = RLock()
         self.scope = None
         self.generation = 0
+        self.run = None
         self.at = 0
         self.completed = 0
         self.tracks = {}
@@ -62,12 +67,14 @@ class PeopleWorker:
                 return
             if scope != self.scope or now - self.at > 4.5:
                 self._reset()
+                self.run = item.frame
             self.scope, self.at = scope, now
             self.last_item = item
             self.completed = time()
             self.tracks = {key: row for key, row in self.tracks.items() if now - row.seen <= 30}
             overlap = {key for left, right in combinations(bodies, 2)
                        if _face_overlap(bodies[left], bodies[right]) >= .12 for key in (left, right)}
+            absent = {key for key,row in self.tracks.items() if not row.present}
             for key, row in self.tracks.items():
                 row.present = key in bodies
                 if key in overlap and key not in self.overlap:
@@ -75,7 +82,9 @@ class PeopleWorker:
                 if not row.present and not row.disputed and any(_face_overlap(row.box, box) >= .08 for box in bodies.values()):
                     self._dispute(row, now)
             for key, box in bodies.items():
-                row = self.tracks.setdefault(key, Track(box, now))
+                row = self.tracks.setdefault(key, Track(box, now, now, tuple(center(box)), item.frame))
+                if key in absent or row.disputed == now or key in self.overlap - overlap:
+                    row.segment_start, row.first_position, row.first_frame = now, tuple(center(box)), item.frame
                 row.box, row.seen, row.present = box, now, True
                 if key in self.overlap - overlap:
                     # Only a measurement after the bodies separate can resolve the dispute.
@@ -255,6 +264,8 @@ class PeopleWorker:
             # track whose latest box is newer. Keep both capture references.
             latest = self.last_item if stage == 'identity' else item
             snapshot = self.snapshot(*scope, latest.captured)
+            if snapshot:
+                snapshot['run'] = self.run
             if snapshot and stage == 'identity':
                 snapshot['face_frame'] = item.frame
         if snapshot:
@@ -294,7 +305,7 @@ class PeopleWorker:
 
     def _current(self):
         return asdict(VisualEvidence('people', '', self.at, 'completed', [
-                {'track': key, 'box': row.box, 'last_seen': row.seen,
+                {'track': key, 'box': row.box, 'last_seen': row.seen, 'segment_start':row.segment_start, 'first_position':row.first_position, 'first_frame':row.first_frame,
                  'presence': 'present' if row.present else 'not_seen',
                  'identity_at': row.checked or None, 'conflicted_at':row.disputed or None,
                  'withheld_object_id':row.disputed_owner,'disputed_frames':list(row.disputed_frames),

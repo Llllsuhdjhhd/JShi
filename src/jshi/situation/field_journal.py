@@ -140,7 +140,7 @@ def snapshot(db, subject, session):
     for row in pending:
         evidence = json.loads(row['meta'])
         text = row['text']
-        if row['source'] == '人物' and field_tracks.anonymous(evidence):
+        if row['source'] == '人物' and not evidence.get('trajectory') and field_tracks.anonymous(evidence):
             text = field_tracks.observation(evidence['tracks'])
         item = {
             '来源': row['source'],
@@ -209,13 +209,25 @@ def view(state, limit):
     grouped = {k: [] for k in COLUMNS}
     for ref, row in state['facts'].items():
         grouped[COLUMN[row['kind']]].append((ref, row))
-    for i in range(max(map(len, grouped.values()), default=0)):
-        for section, rows in grouped.items():
-            if i < len(rows):
-                key, row = rows[i]
-                result[section][key] = describe_fact(row)
+    ordered = [
+        (section, ref, describe_fact(row))
+        for index in range(max(map(len, grouped.values()), default=0))
+        for section, rows in grouped.items() if index < len(rows)
+        for ref, row in (rows[index],)
+    ]
+    # Make the facts and their uncertainty visible before spending the same
+    # character budget on repeated excerpts of a shared source observation.
+    extras = ('细项', '首次实见', '末次实见', '最近依据')
+    for section, ref, fact in ordered:
+        result[section][ref] = {k:v for k,v in fact.items() if k not in extras}
+        if cost(result) > limit:
+            del result[section][ref]
+    for key in extras:
+        for section, ref, fact in ordered:
+            if ref in result[section] and key in fact:
+                result[section][ref][key] = fact[key]
                 if cost(result) > limit:
-                    del result[section][key]
+                    del result[section][ref][key]
     return result
 
 
@@ -257,6 +269,10 @@ def questions(state, previous, limit):
     }
 
 
+def only_track_number(owner):
+    return re.fullmatch(r'(?:T\d+|轨迹\s*T?\d+)', owner.strip(), re.IGNORECASE) is not None
+
+
 def commit_field(db, subject, session, batch, targets, actions, base_version):
     if version(db, subject) != base_version:
         return False
@@ -286,9 +302,7 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
                 r['source'] == '人物' and json.loads(r['meta']).get('tracks') for r in cited
             ):
                 raise ValueError('人体检测只提供识别结果和可见性；确认离场须另引对应证据')
-            if item['类别'] == '人物现况' and op in ('新增', '补充', '修正', '待核') and re.fullmatch(
-                r'(?:T\d+|轨迹\s*T?\d+)', item['对象'].strip(), re.IGNORECASE
-            ):
+            if item['类别'] == '人物现况' and op in ('新增', '补充', '修正', '待核') and only_track_number(item['对象']):
                 raise ValueError('人物对象须有外观、位置或有据的称呼。只有轨迹代号时可不写。')
             if not target and item['类别'] == '人物现况' and all(r['source'] in ('快看', '慢看') for r in cited):
                 if item['细项'].get('在场') == '确认离场' and len(frame_refs(cited)) < 2:
@@ -328,6 +342,13 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
                 updated = op not in ('刷新', '撤回', '已解决')
                 measurement = op == '刷新' and current['kind'] == TRACK_KIND
                 text = item['内容'] if updated or measurement else current['text']
+                if op == '补充' and item.get('追加'):
+                    addition = text.strip()
+                    text = current['text']
+                    if addition and addition not in text:
+                        text = text.rstrip('。') + '。' + addition
+                        if len(text) > 260:
+                            raise ValueError('追加后的事实超过260字，请用修正提交保留已有要点的完整短句')
                 owner = item['对象'] if updated else current['owner']
                 gap = item['缺口'] if updated else current['gap']
                 merged = list(dict.fromkeys([*json.loads(current['sources']), *basis]))

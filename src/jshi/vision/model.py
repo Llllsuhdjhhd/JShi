@@ -237,7 +237,7 @@ class VisionModel:
                                                            base64.b64encode(image).decode('ascii')}}))
         # A field update can contain several full person records plus both
         # mandatory checks. Room comparisons only describe the sampled views.
-        field_update = (response_schema or {}).get('name') in ('environment_field','environment_experience')
+        field_update = (response_schema or {}).get('name') in ('environment_field','environment_visual_facts','environment_experience')
         payload = {'model':self.config.model, 'messages':[{'role':'user','content':content}],
                    'max_tokens':4096 if field_update else 1600, 'stream':False}
         if response_schema:

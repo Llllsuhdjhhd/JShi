@@ -1,0 +1,91 @@
+"""Read-only, capture-time views of the person tracker's measurements."""
+import json
+from collections import defaultdict
+
+from .slow_views import WINDOW
+
+DELIVERY_INTERVAL = 2.0
+
+
+def center(box):
+    return [round(50 * (box[0] + box[2])), round(50 * (box[1] + box[3]))]
+
+
+def record(store, item, run, people):
+    """Keep recent measurements in the vision store; publishing never consumes them."""
+    samples = [
+        [p['track'], p['segment_start'], p['first_position'], center(p['box']),
+         p['identity_status'], p['first_frame']]
+        for p in people if p['presence'] == 'present'
+    ]
+    with store.db() as db:
+        db.execute('insert or replace into person_path_samples values(?,?,?,?,?)',
+                   (item.subject, item.frame, run, item.captured, json.dumps(samples)))
+        db.execute('delete from person_path_samples where subject=? and captured<?',
+                   (item.subject, item.captured - WINDOW))
+
+
+def read(store, subject, frame, since=None):
+    """Return fragments for this observation, bounded above by its own frame."""
+    with store.db() as db:
+        db.execute('begin')
+        anchor = db.execute('select captured,field_stream from frames where subject=? and id=?',
+                            (subject, frame)).fetchone()
+        if not anchor:
+            return None
+        at = anchor['captured']
+        end = db.execute('''select p.run,p.captured from person_path_samples p
+                            join frames f on f.id=p.frame where p.subject=? and f.field_stream=?
+                            and p.captured<=? order by p.captured desc limit 1''',
+                         (subject, anchor['field_stream'], at)).fetchone()
+        if not end or at-end['captured'] > WINDOW:
+            return None
+        rows = db.execute('''select frame,captured,samples from person_path_samples
+                             where subject=? and run=? and captured between ? and ? order by captured''',
+                          (subject, end['run'], at-WINDOW, end['captured'])).fetchall()
+    if not rows:
+        return None
+    visible = set()
+    paths = defaultdict(list)
+    cutoff = max(at-WINDOW, since if since is not None else end['captured']-DELIVERY_INTERVAL)
+    for r in rows:
+        visible = set()
+        for track, start, origin, point, status, first_frame in json.loads(r['samples']):
+            key = (track, start)
+            visible.add(key)
+            paths[key].append((r['captured'], r['frame'], point, origin, status, first_frame))
+    descriptions, refs = [], []
+    for (track, start), points in paths.items():
+        last = points[-1]
+        if last[0] < cutoff and (track, start) not in visible:
+            continue
+        # Preserve the start and an intermediate turn furthest from the start/end line.
+        origin, finish = points[0][3], last[2]
+        def deviation(sample):
+            p = sample[2]
+            dx, dy = finish[0]-origin[0], finish[1]-origin[1]
+            ratio = max(0, min(1, ((p[0]-origin[0])*dx+(p[1]-origin[1])*dy) / max(1, dx*dx+dy*dy)))
+            return (p[0]-origin[0]-ratio*dx)**2 + (p[1]-origin[1]-ratio*dy)**2
+        turn = max(points, key=deviation)
+        route = [origin]
+        if deviation(turn) >= 25:
+            route.append(turn[2])
+            refs.append(turn[1])
+        if finish != route[-1]:
+            route.append(finish)
+        refs.extend((points[0][5], last[1]))
+        def region(point):
+            x, y = point
+            horizontal = '左侧' if x < 34 else '右侧' if x > 66 else '中部'
+            return horizontal + ('偏上' if y < 34 else '偏下' if y > 66 else '')
+        regions = [region(p) for p in route]
+        direction = '→'.join(v for i,v in enumerate(regions) if i == 0 or v != regions[i-1])
+        path = '→'.join(f'({x},{y})' for x,y in route)
+        state = '取样时可见' if (track,start) in visible else '末见后未跟到'
+        if last[4] == 'conflict':
+            state += '，前后归属待核'
+        descriptions.append(f'T{track} {start-at:+.1f}至{last[0]-at:+.1f}秒 {direction} {path} {state}')
+    refs.append(rows[-1]['frame'])
+    return {'text':'轨迹（相对观察末刻，画面中心百分比）：' + ('；'.join(descriptions) or '未检出可见人体') +
+                   f'。测量截至{end["captured"]-at:+.1f}秒。',
+            'evidence':list(dict.fromkeys(refs)), 'captured':end['captured']}
