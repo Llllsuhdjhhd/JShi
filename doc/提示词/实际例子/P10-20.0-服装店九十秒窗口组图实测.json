@@ -1,0 +1,684 @@
+{
+  "素材": {
+    "项目": "EC Funded CAVIAR project / IST 2001 37540",
+    "项目与原片": "https://groups.inf.ed.ac.uk/vision/DATASETS/CAVIAR/CAVIARDATA1/",
+    "片段": "EnterExitCrossingPaths2front，7.2 至 16.2 秒",
+    "SHA256": "0040be1d2e36f29b2c2286c0ed9d62d70d997a16f7edd39e12bd35b6804fe311"
+  },
+  "取样": "同一原片顺序解码。首轮存档为原片 7.20–16.20 秒（3 段），末图用原片第 405 帧。次轮末图为 16.40 秒（第 410 帧）。零起始编号，25 帧/秒。",
+  "验证范围": "隔离环境下调用正常慢看入口及本机 MLX。环境场提供实际空库摘要，逐轮截取提交入口材料。未运行环境场整理或快慢思考。视频片段用实际覆盖的 9 秒建组，完整 90 秒边界另由回归测试覆盖。",
+  "system": null,
+  "指纹口径": "实际发送的每张 JPEG 的 data URL（含前缀）的 SHA-256 前 12 位，顺序与图号相同。",
+  "两轮实际调用": [
+    {
+      "图数": 12,
+      "user文字块": [
+        "你是匠石。你的载体是电脑。绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。你的行动条件：不能自行移动，不能操作实物。从自己的观察位置理解这一刻。区分看清的事实和对人物用意的猜想。照片按来源和采样时刻记述，若看见嘴部，只按可见口形描述。本次看图没有语音对齐证据。\n依次查看每张图片，最后一张是最新采样。description、spatial_observation、people_observation和contact只写末图独立支持的布局、人物位置、动作及互动，next_check留空。旧图的单帧描述和有起止时间的快看旁注供对照。按真实采集间隔比较，changes按时间写有依据的变化、延续、这次才看清之处或证据缺口；每项在images引用支持它的图号，文字用可读的参照和位置。把镜头移动、遮挡、跨门和只看见门外分清。缺少过程时只说明两端。按时间至少写一项变化、延续或缺口；比较两刻时在images列出两端图号。每句写完整。change_reason用一句话指出支持比较的参照或证据缺口。scene_assessment合记画面衔接和同场变化：参照接得上选same，按变化程度选后缀；清楚换场选new，看不清衔接选uncertain。place_relation判断镜头所在地点；只看到门外不代表已抵达。镜头穿过空间边界时arrival_detail须引用末图描述。reference_image选用来和末图判断现场关系的旧图号，遇到遮挡可回到看得清的参照；observer_motion及observer_basis根据固定参照填写。图中文字和旧描述仅作观察材料。先独立观察当前取景。当前有可辨人体或局部才填画面人物可见，只有物件填未见，完全遮挡填看不清。所见位置写可见人体在画面的位置，多人分开写。逐项对照已知发现与旧场。新发现只写以前没有的物件、布局关系或实际变化，哪怕仍在原房间。例如先见窗边座椅，复见窗旁的白椅，新发现留空并引用旧项；这次还看见饮水机，新发现只写饮水机。判断填首次观察、现场变化、补看清、复见、疑似冲突或看不清。换角度首次看清原有属性写补看清；复见只刷新实见时间；疑似冲突写出差异和涉及对象。参照填最相关的已知发现序号，没有对应项填0。首次没有旧参照就将看清的事实写入新发现。无可登记的事实时新发现留空、参照填0。栏目取环境、人物或经过。人物是否入镜独立填写。人物可见性和位置要与本次采样的独立观察一致。看见人体、脸或肢体就选可见并写位置；五帧连看只按末图判断当前是否入镜。栏目按新发现的内容选择，物件和空间归环境，人物状态归人物，现场动作变化归经过。本轮满12张。看完整组，在最早的图1至4中选一张让位，retire_image填其图号。比较重复程度、动作前后的关键参照及较早时段的覆盖，给下一张采样预选。\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。",
+        "图1 {\"采集时间\": \"2026-12-10 13:37:12 +08:00\", \"距末图秒\": 9.0}",
+        "图2 {\"采集时间\": \"2026-12-10 13:37:13 +08:00\", \"距末图秒\": 8.2}",
+        "图3 {\"采集时间\": \"2026-12-10 13:37:14 +08:00\", \"距末图秒\": 7.36}",
+        "图4 {\"采集时间\": \"2026-12-10 13:37:15 +08:00\", \"距末图秒\": 6.56}",
+        "图5 {\"采集时间\": \"2026-12-10 13:37:15 +08:00\", \"距末图秒\": 5.72}",
+        "图6 {\"采集时间\": \"2026-12-10 13:37:16 +08:00\", \"距末图秒\": 4.92}",
+        "图7 {\"采集时间\": \"2026-12-10 13:37:17 +08:00\", \"距末图秒\": 4.08}",
+        "图8 {\"采集时间\": \"2026-12-10 13:37:18 +08:00\", \"距末图秒\": 3.28}",
+        "图9 {\"采集时间\": \"2026-12-10 13:37:19 +08:00\", \"距末图秒\": 2.44}",
+        "图10 {\"采集时间\": \"2026-12-10 13:37:20 +08:00\", \"距末图秒\": 1.64}",
+        "图11 {\"采集时间\": \"2026-12-10 13:37:20 +08:00\", \"距末图秒\": 0.8}",
+        "图12（最新） {\"来源\": \"摄像头\", \"采集时间\": \"2026-12-10 13:37:21 +08:00\", \"距末图秒\": 0.0}"
+      ],
+      "response_format": {
+        "type": "json_schema",
+        "json_schema": {
+          "name": "visual_slow_group",
+          "strict": true,
+          "schema": {
+            "type": "object",
+            "properties": {
+              "description": {
+                "type": "string",
+                "maxLength": 220,
+                "minLength": 1
+              },
+              "spatial_observation": {
+                "type": "string",
+                "maxLength": 128
+              },
+              "contact": {
+                "type": "string",
+                "maxLength": 32
+              },
+              "next_check": {
+                "type": "string",
+                "maxLength": 28
+              },
+              "people_observation": {
+                "type": "string",
+                "maxLength": 144
+              },
+              "画面人物": {
+                "type": "string",
+                "enum": [
+                  "可见",
+                  "未见",
+                  "看不清"
+                ]
+              },
+              "所见位置": {
+                "type": "string",
+                "maxLength": 40
+              },
+              "新发现": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "参照": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 8
+              },
+              "栏目": {
+                "type": "string",
+                "enum": [
+                  "环境",
+                  "人物",
+                  "经过"
+                ]
+              },
+              "判断": {
+                "type": "string",
+                "enum": [
+                  "首次观察",
+                  "现场变化",
+                  "补看清",
+                  "复见",
+                  "疑似冲突",
+                  "看不清"
+                ]
+              },
+              "scene_assessment": {
+                "type": "string",
+                "enum": [
+                  "same/none",
+                  "same/low",
+                  "same/medium",
+                  "same/unknown",
+                  "new",
+                  "uncertain"
+                ]
+              },
+              "place_relation": {
+                "type": "string",
+                "enum": [
+                  "same",
+                  "changed",
+                  "unknown"
+                ]
+              },
+              "change_reason": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 110
+              },
+              "observer_motion": {
+                "type": "string",
+                "enum": [
+                  "基本稳定",
+                  "转动",
+                  "平移",
+                  "复合运动",
+                  "无法判断"
+                ]
+              },
+              "observer_basis": {
+                "type": "string",
+                "maxLength": 36
+              },
+              "arrival_kind": {
+                "type": "string",
+                "enum": [
+                  "无",
+                  "穿过空间边界"
+                ]
+              },
+              "arrival_detail": {
+                "type": "string",
+                "maxLength": 36
+              },
+              "reference_image": {
+                "type": "integer",
+                "enum": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  8,
+                  9,
+                  10,
+                  11
+                ]
+              },
+              "changes": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 8,
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "observation": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 160
+                    },
+                    "images": {
+                      "type": "array",
+                      "items": {
+                        "type": "integer",
+                        "enum": [
+                          1,
+                          2,
+                          3,
+                          4,
+                          5,
+                          6,
+                          7,
+                          8,
+                          9,
+                          10,
+                          11,
+                          12
+                        ]
+                      },
+                      "minItems": 1,
+                      "maxItems": 12
+                    }
+                  },
+                  "required": [
+                    "observation",
+                    "images"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "retire_image": {
+                "type": "integer",
+                "enum": [
+                  1,
+                  2,
+                  3,
+                  4
+                ]
+              }
+            },
+            "required": [
+              "description",
+              "spatial_observation",
+              "contact",
+              "next_check",
+              "people_observation",
+              "画面人物",
+              "所见位置",
+              "新发现",
+              "参照",
+              "栏目",
+              "判断",
+              "scene_assessment",
+              "place_relation",
+              "change_reason",
+              "observer_motion",
+              "observer_basis",
+              "arrival_kind",
+              "arrival_detail",
+              "reference_image",
+              "changes",
+              "retire_image"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "图像指纹": [
+        "af3174660fe9",
+        "fec704882d78",
+        "8e37d610fc27",
+        "c7068afbf73e",
+        "d854ad48f871",
+        "4c39af8338bf",
+        "7a4522369460",
+        "98388e68916e",
+        "7dd72ca65f69",
+        "b1676558b829",
+        "56b184979de8",
+        "25667c4ed6e1"
+      ],
+      "模型": "mlx-community/Qwen3.6-35B-A3B-4bit",
+      "返回": "{\"description\": \"画面显示从高处俯视商场楼道的视角。正前方是一家服装店，玻璃橱窗和门通透。店内中央站立着一位身穿灰色上衣和深色长裤的人，正背对镜头方向。画面前景是带有金属栏杆的过道，一名身穿白色短袖上衣和深色裤子的人正从左侧入画，向右侧行走经过店铺门口。\", \"spatial_observation\": \"场景位于商场内部，镜头固定在较高位置俯视拍摄。上方为蓝色天花板，中间是带有金属栏杆的二层走廊，下方可见部分底层空间。正对镜头的是一家标有“promod”字样的店铺，店铺右侧挂有竖向招牌。店铺内部有衣物展示架和红色的促销立牌，写有“SALE 50%”字样。\", \"contact\": \"无直接互动。\", \"next_check\": \"\", \"people_observation\": \"画面中主要可见两人。其一为店内的观察者，身穿灰白色上衣和深色长裤，背对过道站立，位置在店铺内部中央偏右；其二为过道上的行人，身穿白色短袖上衣和深色长裤，正从画面左侧向右侧行走，经过店铺门口。\", \"画面人物\": \"可见\", \"所见位置\": \"店内人物位于画面中心背景；过道行人位于画面前景左侧向中部移动。\", \"新发现\": \"\", \"参照\": 0, \"栏目\": \"人物\", \"判断\": \"首次观察\", \"scene_assessment\": \"same/unknown\", \"place_relation\": \"unknown\", \"change_reason\": \"基于连续时间序列（图1至图12）的连续观察，确认了过道行人的移动轨迹和店内人员的相对静止状态。\", \"observer_motion\": \"无法判断\", \"observer_basis\": \"固定参照\", \"arrival_kind\": \"无\", \"arrival_detail\": \"\", \"reference_image\": 1, \"changes\": [{\"observation\": \"过道行人从左侧进入并向右移动\", \"images\": [2, 5, 11, 12]}, {\"observation\": \"店内人员保持站立姿态，未见大幅移动\", \"images\": [1, 5, 12]}], \"retire_image\": 1}",
+      "结束原因": "stop",
+      "慢看快照": {
+        "contact": "无直接互动。",
+        "scene_relation": "same",
+        "change_degree": "unknown",
+        "previous_frame": "video-c4cbc3bb432c47258c03ba63ca50ca2c-1",
+        "next_check": "",
+        "place_relation": "unknown",
+        "people_observation": "画面中主要可见两人。其一为店内的观察者，身穿灰白色上衣和深色长裤，背对过道站立，位置在店铺内部中央偏右；其二为过道上的行人，身穿白色短袖上衣和深色长裤，正从画面左侧向右侧行走，经过店铺门口。",
+        "spatial_observation": "场景位于商场内部，镜头固定在较高位置俯视拍摄。上方为蓝色天花板，中间是带有金属栏杆的二层走廊，下方可见部分底层空间。正对镜头的是一家标有“promod”字样的店铺，店铺右侧挂有竖向招牌。店铺内部有衣物展示架和红色的促销立牌，写有“SALE 50%”字样。",
+        "observer_motion": "无法判断",
+        "observer_basis": "固定参照",
+        "comparison_anchor": "video-c4cbc3bb432c47258c03ba63ca50ca2c-1",
+        "scene_account": "2026-12-10 13:37:13 +08:00（至8.20秒后） 过道行人从左侧进入并向右移动；2026-12-10 13:37:12 +08:00（至9.00秒后） 店内人员保持站立姿态，未见大幅移动",
+        "scene_since": 1796881032.673404,
+        "scene_account_sources": [
+          {
+            "frame": "video-c4cbc3bb432c47258c03ba63ca50ca2c-1",
+            "captured": 1796881032.673404
+          },
+          {
+            "frame": "video-c4cbc3bb432c47258c03ba63ca50ca2c-2",
+            "captured": 1796881033.473404
+          },
+          {
+            "frame": "video-c4cbc3bb432c47258c03ba63ca50ca2c-5",
+            "captured": 1796881035.953404
+          },
+          {
+            "frame": "video-c4cbc3bb432c47258c03ba63ca50ca2c-11",
+            "captured": 1796881040.873404
+          },
+          {
+            "frame": "c4cbc3bb432c47258c03ba63ca50ca2c",
+            "captured": 1796881041.673404
+          }
+        ],
+        "scene_changes": [
+          {
+            "observation": "过道行人从左侧进入并向右移动",
+            "sources": [
+              {
+                "frame": "video-c4cbc3bb432c47258c03ba63ca50ca2c-2",
+                "captured": 1796881033.473404
+              },
+              {
+                "frame": "video-c4cbc3bb432c47258c03ba63ca50ca2c-5",
+                "captured": 1796881035.953404
+              },
+              {
+                "frame": "video-c4cbc3bb432c47258c03ba63ca50ca2c-11",
+                "captured": 1796881040.873404
+              },
+              {
+                "frame": "c4cbc3bb432c47258c03ba63ca50ca2c",
+                "captured": 1796881041.673404
+              }
+            ]
+          },
+          {
+            "observation": "店内人员保持站立姿态，未见大幅移动",
+            "sources": [
+              {
+                "frame": "video-c4cbc3bb432c47258c03ba63ca50ca2c-1",
+                "captured": 1796881032.673404
+              },
+              {
+                "frame": "video-c4cbc3bb432c47258c03ba63ca50ca2c-5",
+                "captured": 1796881035.953404
+              },
+              {
+                "frame": "c4cbc3bb432c47258c03ba63ca50ca2c",
+                "captured": 1796881041.673404
+              }
+            ]
+          }
+        ],
+        "initiative": "无直接互动。"
+      },
+      "环境场入口材料": {
+        "所处环境": "场景位于商场内部，镜头固定在较高位置俯视拍摄。上方为蓝色天花板，中间是带有金属栏杆的二层走廊，下方可见部分底层空间。正对镜头的是一家标有“promod”字样的店铺，店铺右侧挂有竖向招牌。店铺内部有衣物展示架和红色的促销立牌，写有“SALE 50%”字样。",
+        "现场人物与关系": "画面中主要可见两人。其一为店内的观察者，身穿灰白色上衣和深色长裤，背对过道站立，位置在店铺内部中央偏右；其二为过道上的行人，身穿白色短袖上衣和深色长裤，正从画面左侧向右侧行走，经过店铺门口。",
+        "近期过程": "2026-12-10 13:37:13 +08:00（至8.20秒后） 过道行人从左侧进入并向右移动；2026-12-10 13:37:12 +08:00（至9.00秒后） 店内人员保持站立姿态，未见大幅移动",
+        "capture_id": "demo",
+        "suggestion": "无",
+        "urgent": false,
+        "look": {
+          "judgment": "首次观察",
+          "section": "现场人物与关系",
+          "delta": "",
+          "target": null,
+          "place_start": 0,
+          "visibility": "可见",
+          "position": "店内人物位于画面中心背景；过道行人位于画面前景左侧向中部移动。"
+        },
+        "evidence": [
+          "c4cbc3bb432c47258c03ba63ca50ca2c",
+          "video-c4cbc3bb432c47258c03ba63ca50ca2c-1",
+          "video-c4cbc3bb432c47258c03ba63ca50ca2c-2",
+          "video-c4cbc3bb432c47258c03ba63ca50ca2c-5",
+          "video-c4cbc3bb432c47258c03ba63ca50ca2c-11"
+        ],
+        "原描述": "画面显示从高处俯视商场楼道的视角。正前方是一家服装店，玻璃橱窗和门通透。店内中央站立着一位身穿灰色上衣和深色长裤的人，正背对镜头方向。画面前景是带有金属栏杆的过道，一名身穿白色短袖上衣和深色裤子的人正从左侧入画，向右侧行走经过店铺门口。"
+      },
+      "原片末帧秒": 16.2
+    },
+    {
+      "图数": 12,
+      "user文字块": [
+        "你是匠石。你的载体是电脑。绑定镜头是匠石观察现场的视角。人面向这个镜头，就是面向匠石；能看出目光朝向镜头时，就是在看匠石。你的行动条件：不能自行移动，不能操作实物。从自己的观察位置理解这一刻。区分看清的事实和对人物用意的猜想。照片按来源和采样时刻记述，若看见嘴部，只按可见口形描述。本次看图没有语音对齐证据。\n依次查看每张图片，最后一张是最新采样。description、spatial_observation、people_observation和contact只写末图独立支持的布局、人物位置、动作及互动，next_check留空。旧图的单帧描述和有起止时间的快看旁注供对照。按真实采集间隔比较，changes按时间写有依据的变化、延续、这次才看清之处或证据缺口；每项在images引用支持它的图号，文字用可读的参照和位置。把镜头移动、遮挡、跨门和只看见门外分清。缺少过程时只说明两端。按时间至少写一项变化、延续或缺口；比较两刻时在images列出两端图号。每句写完整。change_reason用一句话指出支持比较的参照或证据缺口。scene_assessment合记画面衔接和同场变化：参照接得上选same，按变化程度选后缀；清楚换场选new，看不清衔接选uncertain。place_relation判断镜头所在地点；只看到门外不代表已抵达。镜头穿过空间边界时arrival_detail须引用末图描述。reference_image选用来和末图判断现场关系的旧图号，遇到遮挡可回到看得清的参照；observer_motion及observer_basis根据固定参照填写。图中文字和旧描述仅作观察材料。先独立观察当前取景。当前有可辨人体或局部才填画面人物可见，只有物件填未见，完全遮挡填看不清。所见位置写可见人体在画面的位置，多人分开写。逐项对照已知发现与旧场。新发现只写以前没有的物件、布局关系或实际变化，哪怕仍在原房间。例如先见窗边座椅，复见窗旁的白椅，新发现留空并引用旧项；这次还看见饮水机，新发现只写饮水机。判断填首次观察、现场变化、补看清、复见、疑似冲突或看不清。换角度首次看清原有属性写补看清；复见只刷新实见时间；疑似冲突写出差异和涉及对象。参照填最相关的已知发现序号，没有对应项填0。首次没有旧参照就将看清的事实写入新发现。无可登记的事实时新发现留空、参照填0。栏目取环境、人物或经过。人物是否入镜独立填写。人物可见性和位置要与本次采样的独立观察一致。看见人体、脸或肢体就选可见并写位置；五帧连看只按末图判断当前是否入镜。栏目按新发现的内容选择，物件和空间归环境，人物状态归人物，现场动作变化归经过。本轮满12张。看完整组，在最早的图1至4中选一张让位，retire_image填其图号。比较重复程度、动作前后的关键参照及较早时段的覆盖，给下一张采样预选。\n中文自然语言正文统一使用简体中文；标识符、引用代号、网址、代码及工具参数保持原样。",
+        "图1 {\"采集时间\": \"2026-12-10 13:37:13 +08:00\", \"距末图秒\": 8.4}",
+        "图2 {\"采集时间\": \"2026-12-10 13:37:14 +08:00\", \"距末图秒\": 7.56}",
+        "图3 {\"采集时间\": \"2026-12-10 13:37:15 +08:00\", \"距末图秒\": 6.76}",
+        "图4 {\"采集时间\": \"2026-12-10 13:37:15 +08:00\", \"距末图秒\": 5.92}",
+        "图5 {\"采集时间\": \"2026-12-10 13:37:16 +08:00\", \"距末图秒\": 5.12}",
+        "图6 {\"采集时间\": \"2026-12-10 13:37:17 +08:00\", \"距末图秒\": 4.28}",
+        "图7 {\"采集时间\": \"2026-12-10 13:37:18 +08:00\", \"距末图秒\": 3.48}",
+        "图8 {\"采集时间\": \"2026-12-10 13:37:19 +08:00\", \"距末图秒\": 2.64}",
+        "图9 {\"采集时间\": \"2026-12-10 13:37:20 +08:00\", \"距末图秒\": 1.84}",
+        "图10 {\"采集时间\": \"2026-12-10 13:37:20 +08:00\", \"距末图秒\": 1.0}",
+        "图11 {\"采集时间\": \"2026-12-10 13:37:21 +08:00\", \"距末图秒\": 0.2, \"已有单帧描述\": \"画面显示从高处俯视商场楼道的视角。正前方是一家服装店，玻璃橱窗和门通透。店内中央站立着一位身穿灰色上衣和深色长裤的人，正背对镜头方向。画面前景是带有金属栏杆的过道，一名身穿白色短袖上衣和深色裤子的人正从左侧入画，向右侧行走经过店铺门口。\"}",
+        "图12（最新） {\"来源\": \"摄像头\", \"采集时间\": \"2026-12-10 13:37:21 +08:00\", \"距末图秒\": 0.0}"
+      ],
+      "response_format": {
+        "type": "json_schema",
+        "json_schema": {
+          "name": "visual_slow_group",
+          "strict": true,
+          "schema": {
+            "type": "object",
+            "properties": {
+              "description": {
+                "type": "string",
+                "maxLength": 220,
+                "minLength": 1
+              },
+              "spatial_observation": {
+                "type": "string",
+                "maxLength": 128
+              },
+              "contact": {
+                "type": "string",
+                "maxLength": 32
+              },
+              "next_check": {
+                "type": "string",
+                "maxLength": 28
+              },
+              "people_observation": {
+                "type": "string",
+                "maxLength": 144
+              },
+              "画面人物": {
+                "type": "string",
+                "enum": [
+                  "可见",
+                  "未见",
+                  "看不清"
+                ]
+              },
+              "所见位置": {
+                "type": "string",
+                "maxLength": 40
+              },
+              "新发现": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "参照": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 8
+              },
+              "栏目": {
+                "type": "string",
+                "enum": [
+                  "环境",
+                  "人物",
+                  "经过"
+                ]
+              },
+              "判断": {
+                "type": "string",
+                "enum": [
+                  "首次观察",
+                  "现场变化",
+                  "补看清",
+                  "复见",
+                  "疑似冲突",
+                  "看不清"
+                ]
+              },
+              "scene_assessment": {
+                "type": "string",
+                "enum": [
+                  "same/none",
+                  "same/low",
+                  "same/medium",
+                  "same/unknown",
+                  "new",
+                  "uncertain"
+                ]
+              },
+              "place_relation": {
+                "type": "string",
+                "enum": [
+                  "same",
+                  "changed",
+                  "unknown"
+                ]
+              },
+              "change_reason": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 110
+              },
+              "observer_motion": {
+                "type": "string",
+                "enum": [
+                  "基本稳定",
+                  "转动",
+                  "平移",
+                  "复合运动",
+                  "无法判断"
+                ]
+              },
+              "observer_basis": {
+                "type": "string",
+                "maxLength": 36
+              },
+              "arrival_kind": {
+                "type": "string",
+                "enum": [
+                  "无",
+                  "穿过空间边界"
+                ]
+              },
+              "arrival_detail": {
+                "type": "string",
+                "maxLength": 36
+              },
+              "reference_image": {
+                "type": "integer",
+                "enum": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  8,
+                  9,
+                  10,
+                  11
+                ]
+              },
+              "changes": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 8,
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "observation": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 160
+                    },
+                    "images": {
+                      "type": "array",
+                      "items": {
+                        "type": "integer",
+                        "enum": [
+                          1,
+                          2,
+                          3,
+                          4,
+                          5,
+                          6,
+                          7,
+                          8,
+                          9,
+                          10,
+                          11,
+                          12
+                        ]
+                      },
+                      "minItems": 1,
+                      "maxItems": 12
+                    }
+                  },
+                  "required": [
+                    "observation",
+                    "images"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "retire_image": {
+                "type": "integer",
+                "enum": [
+                  1,
+                  2,
+                  3,
+                  4
+                ]
+              }
+            },
+            "required": [
+              "description",
+              "spatial_observation",
+              "contact",
+              "next_check",
+              "people_observation",
+              "画面人物",
+              "所见位置",
+              "新发现",
+              "参照",
+              "栏目",
+              "判断",
+              "scene_assessment",
+              "place_relation",
+              "change_reason",
+              "observer_motion",
+              "observer_basis",
+              "arrival_kind",
+              "arrival_detail",
+              "reference_image",
+              "changes",
+              "retire_image"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "图像指纹": [
+        "fec704882d78",
+        "8e37d610fc27",
+        "c7068afbf73e",
+        "d854ad48f871",
+        "4c39af8338bf",
+        "7a4522369460",
+        "98388e68916e",
+        "7dd72ca65f69",
+        "b1676558b829",
+        "56b184979de8",
+        "25667c4ed6e1",
+        "ba80880c49d3"
+      ],
+      "模型": "mlx-community/Qwen3.6-35B-A3B-4bit",
+      "返回": "{\"description\": \"画面显示从高处俯视商场楼道的视角。正前方是一家服装店，玻璃橱窗和门通透。店内中央站立着一位身穿灰色上衣和深色长裤的人，正背对镜头方向。画面前景是带有金属栏杆的过道，一名身穿白色短袖上衣和深色裤子的人正从左侧入画，向右侧行走经过店铺门口。\", \"spatial_observation\": \"场景为商场高处的走廊区域，前景设有金属栏杆的护栏。正前方是一家名为'promod'的服装店，拥有大面积玻璃橱窗，店内可见红色的促销立牌和挂满衣物的货架。\", \"contact\": \"无接触。\", \"next_check\": \"\", \"people_observation\": \"前景过道中有一名行人正在从画面左侧向右侧快速行走，身穿浅色短袖上衣和深色长裤。店铺内部站着另一人，背对镜头方向，身穿灰色上衣。\", \"画面人物\": \"可见\", \"所见位置\": \"前景过道行人（左侧至中部）、店铺内部人员（右侧）\", \"新发现\": \"\", \"参照\": 0, \"栏目\": \"环境\", \"判断\": \"首次观察\", \"scene_assessment\": \"same/none\", \"place_relation\": \"unknown\", \"change_reason\": \"当前帧为序列起始帧，尚无过程数据可供变化判断。\", \"observer_motion\": \"无法判断\", \"observer_basis\": \"参照固定\", \"arrival_kind\": \"无\", \"arrival_detail\": \"\", \"reference_image\": 1, \"changes\": [{\"observation\": \"前景过道内，原在左侧的行人向画面中部移动，店内站立人员保持原姿态。\", \"images\": [1, 2]}], \"retire_image\": 1}",
+      "结束原因": "stop",
+      "慢看快照": {
+        "contact": "无接触。",
+        "scene_relation": "same",
+        "change_degree": "none",
+        "previous_frame": "video-c4cbc3bb432c47258c03ba63ca50ca2c-2",
+        "next_check": "",
+        "place_relation": "unknown",
+        "people_observation": "前景过道中有一名行人正在从画面左侧向右侧快速行走，身穿浅色短袖上衣和深色长裤。店铺内部站着另一人，背对镜头方向，身穿灰色上衣。",
+        "spatial_observation": "场景为商场高处的走廊区域，前景设有金属栏杆的护栏。正前方是一家名为'promod'的服装店，拥有大面积玻璃橱窗，店内可见红色的促销立牌和挂满衣物的货架。",
+        "observer_motion": "无法判断",
+        "observer_basis": "参照固定",
+        "comparison_anchor": "video-c4cbc3bb432c47258c03ba63ca50ca2c-2",
+        "scene_account": "2026-12-10 13:37:13 +08:00（至0.84秒后） 前景过道内，原在左侧的行人向画面中部移动，店内站立人员保持原姿态。",
+        "scene_since": 1796881033.473404,
+        "scene_account_sources": [
+          {
+            "frame": "video-c4cbc3bb432c47258c03ba63ca50ca2c-2",
+            "captured": 1796881033.473404
+          },
+          {
+            "frame": "video-c4cbc3bb432c47258c03ba63ca50ca2c-3",
+            "captured": 1796881034.313404
+          }
+        ],
+        "scene_changes": [
+          {
+            "observation": "前景过道内，原在左侧的行人向画面中部移动，店内站立人员保持原姿态。",
+            "sources": [
+              {
+                "frame": "video-c4cbc3bb432c47258c03ba63ca50ca2c-2",
+                "captured": 1796881033.473404
+              },
+              {
+                "frame": "video-c4cbc3bb432c47258c03ba63ca50ca2c-3",
+                "captured": 1796881034.313404
+              }
+            ]
+          }
+        ],
+        "initiative": "无接触。"
+      },
+      "环境场入口材料": {
+        "所处环境": "场景为商场高处的走廊区域，前景设有金属栏杆的护栏。正前方是一家名为'promod'的服装店，拥有大面积玻璃橱窗，店内可见红色的促销立牌和挂满衣物的货架。",
+        "现场人物与关系": "前景过道中有一名行人正在从画面左侧向右侧快速行走，身穿浅色短袖上衣和深色长裤。店铺内部站着另一人，背对镜头方向，身穿灰色上衣。",
+        "近期过程": "2026-12-10 13:37:13 +08:00（至0.84秒后） 前景过道内，原在左侧的行人向画面中部移动，店内站立人员保持原姿态。",
+        "capture_id": "demo",
+        "suggestion": "无",
+        "urgent": false,
+        "look": {
+          "judgment": "首次观察",
+          "section": "所处环境",
+          "delta": "",
+          "target": null,
+          "place_start": 0,
+          "visibility": "可见",
+          "position": "前景过道行人（左侧至中部）、店铺内部人员（右侧）"
+        },
+        "evidence": [
+          "14e35cf2a019416f97cc08046acbe675",
+          "video-c4cbc3bb432c47258c03ba63ca50ca2c-2",
+          "video-c4cbc3bb432c47258c03ba63ca50ca2c-3"
+        ],
+        "原描述": "画面显示从高处俯视商场楼道的视角。正前方是一家服装店，玻璃橱窗和门通透。店内中央站立着一位身穿灰色上衣和深色长裤的人，正背对镜头方向。画面前景是带有金属栏杆的过道，一名身穿白色短袖上衣和深色裤子的人正从左侧入画，向右侧行走经过店铺门口。"
+      },
+      "原片末帧秒": 16.4
+    }
+  ],
+  "复核": {
+    "第一轮预选": 1,
+    "第二轮执行": "上轮图1移出，原组其他 11 张按原顺序保留，在末位加入 16.40 秒原图。",
+    "语义边界": "这是模型的现场观察。在两轮中所选依据、所填判断和对人物特征的描述均保留原文。两轮读取的场摘要都为空，不能用来测量环境场最终采纳或刷新的数量。"
+  }
+}

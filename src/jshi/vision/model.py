@@ -249,6 +249,10 @@ class VisionModel:
             raise ValueError('环境场后台请求输出不完整')
         return simplify_data(parse_json_object(choice['message']['content']))
 
+    def observe_group(self, views, current, *, quick=None, shared=False, still_current=None):
+        from .slow_views import observe_group
+        return observe_group(self, views, current, quick=quick, shared=shared, still_current=still_current)
+
     def observe_segmented(self, image, *, previous="", scene="", previous_image=None, comparison_time="", chronological=False,
                           field_views=(), as_of=None, current_view=None, previous_view=None, still_current=None):
         from .segmented import observe_segmented

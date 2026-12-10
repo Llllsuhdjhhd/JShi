@@ -329,13 +329,13 @@ def test_open_observation_reaches_review_once_from_periodic_field(store, interac
     prior = store.add_frame('stone', image(), start, 'camera', capture_id='live')
     store.publish('stone', prior, '桌上叠着卡片。', model='test')
     model = VisionModel(store.config, transport=Mock())
-    model.observe = Mock(return_value={
+    model.observe_group = Mock(return_value={'reference_image':1,
         'description': '桌边的人摊开卡片。', 'scene_relation': 'same', 'change_degree': 'low',
         'change_reason': '桌面与之前相同，卡片已摊开。',
         'contact': interaction, 'contact_cue': category, 'next_check': question,
     })
     if category is None:
-        model.observe.return_value.pop('contact_cue')
+        model.observe_group.return_value.pop('contact_cue')
     service = VisionService(store, store.config, model)
     updates = []
     service.on_update = updates.append
@@ -344,7 +344,7 @@ def test_open_observation_reaches_review_once_from_periodic_field(store, interac
             frame = store.add_frame('stone', image(color), start + i, 'camera', capture_id='live')
             service._schedule_online('stone', frame, [], ('stone', 'camera'), 'periodic_refresh')
             service.model_executor.submit(lambda: None).result(timeout=3)
-        assert model.observe.call_count == 2
+        assert model.observe_group.call_count == 2
         if not expected:
             assert not updates
             return
@@ -354,7 +354,7 @@ def test_open_observation_reaches_review_once_from_periodic_field(store, interac
         repeated = store.prior_observation('stone', frame)
         assert not repeated['field']['initiative']
 
-        model.observe.return_value.update(contact='隔壁桌的人举起一块白板。', contact_cue='', next_check='')
+        model.observe_group.return_value.update(contact='隔壁桌的人举起一块白板。', contact_cue='', next_check='')
         new_frame = store.add_frame('stone', image('yellow'), start + 3, 'camera', capture_id='live')
         service._schedule_online('stone', new_frame, [], ('stone', 'camera'), 'periodic_refresh')
         service.model_executor.submit(lambda: None).result(timeout=3)
@@ -403,7 +403,7 @@ def test_quiet_repeated_background_reaches_the_field_writer_without_waking_speec
     capture = SimpleNamespace(accepting=True,capture_id='room')
     store.set_capture('stone',capture.capture_id)
     model = VisionModel(store.config,transport=Mock())
-    model.observe = Mock(return_value={
+    model.observe_group = Mock(return_value={'reference_image':1,
         'description':'门上方的拱窗与对面楼梯相连。','scene_relation':'same','change_degree':'low',
         'change_reason':'两次都看到拱窗对着楼梯。','contact':'无。','contact_cue':'','next_check':'无'})
     service = VisionService(store,store.config,model)

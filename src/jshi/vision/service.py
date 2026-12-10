@@ -33,25 +33,6 @@ class _Observation(NamedTuple):
     retrying: bool = False
 
 
-def _timed_account(samples, budget):
-    from .contact_sheet import sample_time
-
-    parts, sources = [], []
-    for sample in reversed(samples):
-        clock = sample_time(sample['captured'])
-        text = sample['text']
-        line = clock + ' ' + text
-        if parts and len(line) > budget:
-            break
-        if not parts and len(line) > budget:
-            line = line[:budget] if len(clock) + 1 < budget else text[:budget]
-        parts.append(line)
-        sources.append({'frame': sample['frame'], 'captured': sample['captured']})
-        budget -= len(line) + 1
-    return {'scene_account': '；'.join(reversed(parts)), 'scene_since': sources[-1]['captured'],
-            'scene_account_sources': sources[::-1]}
-
-
 class VisionService:
     """Record accepted samples immediately. Each worker coalesces its own inference queue."""
     def __init__(self, store, config, model=None, detector=None, modules=(), *, brief_model=None):
@@ -578,85 +559,51 @@ class VisionService:
                     self.local_timing[key] = (started, monotonic() - started)
 
     def _run_observation(self, subject, frame, detections, key, reason, *, segmented=False):
-        reviewed_views = None
+        from . import slow_views
+        from .contact_sheet import sample_time
+        group = None
         field = None
         if isinstance(self.model, VisionModel):
             view = self.store.frame(frame, subject)
             captured = view['captured']
             recent = self.store.recent_field(subject, anchor_frame=frame, include_anchor=False)
-            previous = recent['frames'][-1] if recent['frames'] else None
-            reference = recent.get('comparison_anchor')
-            comparison = recent['description']
-            if reference:
-                # The last sample was observed, but its link to the field is unresolved.
-                # Compare to the field that was in question, also on text-only routes.
-                comparison = (reference['description'] or '')[:self.config.field_text_chars]
-            elif previous and previous['next_check']:
-                question = ('\n上次待核对的问题（待观察）：' + previous['next_check'])[:self.config.field_text_chars // 3]
-                comparison = comparison[:self.config.field_text_chars - len(question)] + question
-            picture, timing = None, ''
-            earlier = None
-            field_views = []
-            compared = (reference or previous or {}).get('frame', '')
-            if self.local_model or segmented:
-                # An intervening sample may have pixels but no interpretation yet.
-                earlier = reference or (recent['pending'][-1] if recent['pending'] else previous)
-                if earlier:
-                    try:
-                        picture = self.store.image(earlier['frame'], subject)
-                    except KeyError:
-                        pass  # A rolling frame may have expired after the field read.
-                    else:
-                        compared = earlier['frame']
-                        timing = f"历史图在当前图前{round(captured-earlier['captured'])}秒。"
-                        candidates = [r for r in recent['frames'] if r['frame'] != compared
-                                      and (not reference or r['captured'] <= reference['captured'])]
-                        candidates.sort(key=lambda r:r['retention_rank'])
-                        for row in candidates[:max(0, self.config.field_capacity-2)]:
-                            if segmented and (row.get('observed_description') or row.get('description')):
-                                field_views.append(row)
-                                continue
-                            try:
-                                pixels = self.store.image(row['frame'], subject)
-                            except KeyError:
-                                continue
-                            field_views.append({**row,'image':pixels})
-                        field_views.sort(key=lambda r:r['captured'])
-            observe = self.model.observe_segmented if segmented else self.model.observe
-            current_view = recent['anchor_context']
+            if view['source'] == 'photo':
+                pages = [{'frame':frame, 'captured':captured, 'description':'', 'image':self.store.image(frame,subject)}]
+            else:
+                group = slow_views.prepare_group(self.store, subject, view)
+                if group is None:
+                    return None
+                pages = group.views
+            current_view = dict(recent['anchor_context'],frame=frame)
             if self.people:
-                current_view={**current_view,'aligned_tracks':single_frame_tracks(self.people.at_frame(subject,frame))}
+                for page in pages:
+                    if page['frame'].startswith('video-'):
+                        continue
+                    try:
+                        tracks = self.people.at_frame(subject, page['frame'])
+                    except KeyError:
+                        continue  # Saved group pixels can outlive the tracker sample.
+                    page['aligned_tracks'] = tracks if len(pages) > 1 else single_frame_tracks(tracks)
+                current_view['aligned_tracks'] = pages[-1].get('aligned_tracks', [])
             if self.field_organizer:
-                current_view = {**current_view,'field_summary':self.field_organizer.summary(subject,captured,view['capture_id'],recent.get('place_start',0))}
-            options = {}
-            if segmented:
-                current_view = {**current_view, 'frame': frame}
-                def still_current():
-                    return not self.closed and (view['source'] == 'photo' or
-                                                self.store.frame_is_live(subject, frame, view['capture_id']))
-                options['still_current'] = still_current
-            observed = observe(self.store.image(frame, subject), previous=comparison,
-                               previous_image=picture, comparison_time=timing, chronological=True,
-                               field_views=field_views, as_of=captured,
-                               current_view=current_view, previous_view=earlier if picture else None, **options)
-            if segmented and not still_current():
-                return None  # A finished segment group may belong to a lens that has since disconnected.
-            selected = observed.get('keep_scene_views')
-            if (field_views and isinstance(selected,list) and
-                    all(type(i) is int and 1<=i<=len(field_views) for i in selected)
-                    and len(selected)==len(set(selected))):
-                reviewed_views = ({r['frame'] for r in field_views}, {field_views[i-1]['frame'] for i in selected})
+                current_view['field_summary'] = self.field_organizer.summary(subject,captured,view['capture_id'],recent.get('place_start',0))
+            def still_current():
+                return not self.closed and (view['source'] == 'photo' or
+                                            self.store.frame_is_live(subject, frame, view['capture_id']))
+            quick = None
+            brief = self.store.jev_background(subject, frame) if group else None
+            if brief and len(brief['frames']) > 1 and captured - slow_views.WINDOW <= brief['since'] <= brief['captured'] <= captured:
+                quick = {'起':sample_time(brief['since']), '止':sample_time(brief['captured']), '观察':brief['text']}
+            observed = self.model.observe_group(pages, current_view, quick=quick,
+                                                shared=segmented, still_current=still_current)
+            if not still_current():
+                return None
+            if group and len(pages) == slow_views.CAPACITY:
+                group.retire = pages[observed['retire_image']-1]['frame']
+            compared = pages[observed['reference_image']-1]['frame'] if len(pages) > 1 else ''
             description = observed['description']
             relation = observed['scene_relation']
             change_reason = observed['change_reason']
-            if relation == 'new' and reviewed_views and reviewed_views[1]:
-                relation = 'uncertain'
-                change_reason = '整体换场判断与仍需保留的同场旧证据矛盾，待后续核对。模型原比较依据：' + change_reason
-            elif relation == 'new' and field_views and reviewed_views is None:
-                relation = 'uncertain'
-                change_reason = '旧场证据的选择无法核对，整体换场待确认。模型原比较依据：' + change_reason
-            if relation == 'uncertain':
-                reviewed_views = None
             within_scene = observed['change_degree'] if relation == 'same' else 'unknown'
             # Existing snapshot readers, change notifications and historical selections
             # use high for a confirmed cut. Keep both independent judgments in the field.
@@ -673,8 +620,7 @@ class VisionService:
                      'previous_frame':compared,
                      'next_check': '' if check.rstrip('。') == '无' else check}
             place_relation = observed.get('place_relation', 'same' if relation == 'same' else 'unknown')
-            if not compared or place_relation not in ('same', 'changed') or (
-                    place_relation == 'changed' and relation != observed['scene_relation']):
+            if not compared or place_relation not in ('same', 'changed'):
                 place_relation = 'unknown'
             if self.room_review and place_relation == 'changed' and observed.get('arrival_kind') != '穿过空间边界':
                 place_relation = 'unknown'
@@ -691,29 +637,9 @@ class VisionService:
             basis = observed.get('observer_basis')
             if motion in OBSERVER_MOTIONS and isinstance(basis, str):
                 field.update(observer_motion=motion, observer_basis=basis[:200])
-            account = observed.get('scene_account')
-            if (relation == 'uncertain' or place_relation == 'unknown') and compared:
-                # Even an optical cut can be a turn in the same room. Carry a
-                # recognizable pre-cut frame for the next independent comparison.
-                field['comparison_anchor'] = (reference or previous or earlier)['frame']
-            if compared and relation == 'same' and observed.get('account_samples'):
-                field.update(_timed_account(observed['account_samples'], self.config.field_text_chars))
-            elif compared and relation == 'same':
-                # Keep the true lower bound of the model's source material. Reuse
-                # never extends the account's time range into a newer window.
-                if reference:
-                    since = reference['captured']
-                elif comparison and previous:
-                    since = recent['text_start']
-                else:
-                    since = earlier['captured']
-                if picture:
-                    since = min(since, earlier['captured'])
-                if field_views:
-                    since = min(since, field_views[0]['captured'])
-                field['scene_since'] = since
-                if isinstance(account, str) and account.strip():
-                    field['scene_account'] = account.strip()[:self.config.field_text_chars]
+            if compared and (relation == 'uncertain' or place_relation == 'unknown'):
+                field['comparison_anchor'] = compared
+            field.update(slow_views.change_record(observed.get('changes',()), pages, self.config.field_text_chars))
             if view['source'] != 'photo':
                 scope = (subject, view['source'], view['capture_id'])
                 field['initiative'] = self.contacts.observe(scope, captured, interaction=contact,
@@ -726,7 +652,7 @@ class VisionService:
                              if row['module'] == 'local_detection' and row['status'] == 'completed'), {})
             detections = (measured.get('result') or {}).get('detections', [])
         result = self.store.publish(subject, frame, description, detections, reason, model,
-                                    change_degree=degree, change_reason=change_reason, field=field, reviewed_views=reviewed_views)
+                                    change_degree=degree, change_reason=change_reason, field=field, slow_group=group)
         if result is None and key[1] == 'photo':
             # A manual attachment still needs its own description after another
             # attachment or the camera becomes current. Never signal a live update.
@@ -740,6 +666,7 @@ class VisionService:
                 from .scene import current_place_id
                 if self.room_review:
                     self.room_review.submit(subject, result)
+                if self.room_review or self.field_organizer:
                     material.pop(QUESTIONS)
                     material['capture_id'] = view['capture_id']
                     from .look_result import look_decision
@@ -750,7 +677,7 @@ class VisionService:
                             look.update(place_start=recent['anchor_seq'],target=None)
                             material['suggestion'] = '新增' if look['delta'] else '无'
                         material[look['section']] = material.get(look['section']) or observed['description']
-                    material['evidence'] = [frame, *(r['frame'] for r in field.get('scene_account_sources', ()))]
+                material['evidence'] = list(dict.fromkeys([frame, *(r['frame'] for r in field.get('scene_account_sources', ()))]))
                 material['原描述'] = description
                 self._field_material(subject,frame,captured,'慢看',material,place=current_place_id(result))
             if self.faces.references is not None:

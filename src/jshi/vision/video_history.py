@@ -55,6 +55,40 @@ class VideoWindow:
     since: float
     clips: tuple[VideoClip, ...]
 
+    def uniform_history(self, capacity):
+        """Allocate slots along recorded time only. Reserve the last slot for the live JPEG."""
+        intervals = []
+        for clip in self.clips:
+            lo, hi = max(self.since, clip.start), min(self.anchor, clip.end)
+            if hi <= lo:
+                continue
+            if intervals and lo <= intervals[-1][1]:
+                intervals[-1] = (intervals[-1][0], max(intervals[-1][1], hi))
+            else:
+                intervals.append((lo, hi))
+        if not intervals:
+            return
+        duration = sum(hi-lo for lo, hi in intervals)
+        divisions = capacity-1 if intervals[-1][1] == self.anchor else capacity-2
+        seen = set()
+        for index in range(capacity-1):
+            offset = duration * index / divisions
+            for lo, hi in intervals:
+                if offset <= hi-lo or hi == intervals[-1][1]:
+                    target = min(hi, lo+offset)
+                    break
+                offset -= hi-lo
+            for clip in reversed(self.clips):
+                if clip.start <= target <= clip.end:
+                    try:
+                        stamp, image = clip.picture(target)
+                    except (ValueError, OSError, EOFError, ImportError, OverflowError):
+                        continue
+                    if self.since <= stamp < self.anchor and stamp not in seen:
+                        seen.add(stamp)
+                        yield stamp, image
+                    break
+
     def hint(self):
         ranges = []
         for clip in self.clips:
@@ -113,11 +147,15 @@ class RecentVideo:
     def __init__(self, config):
         self.capability = video_review_capability(config)
         self.clips = []
+        self.pruned_at = 0.0
         self.lock = Lock()
 
     def prune(self, now=None):
-        cutoff = (time() if now is None else now) - self.capability['window_seconds']
+        from .slow_views import WINDOW
+        now = time() if now is None else now
+        cutoff = now - max(WINDOW, self.capability['window_seconds'])
         with self.lock:
+            self.pruned_at = now
             self.clips = [c for c in self.clips if c.end >= cutoff]
 
     def clear(self, subject):
@@ -126,7 +164,8 @@ class RecentVideo:
 
     def add(self, clip):
         now = time()
-        window = self.capability['window_seconds']
+        from .slow_views import WINDOW
+        window = max(WINDOW, self.capability['window_seconds']) if self.capability['supported'] else 0
         if (not window or not now-window <= clip.end <= now+1 or not 0 < clip.end-clip.start <= 4
                 or not 0 < len(clip.data) <= 4*1024*1024):
             raise ValueError('视频片段过期或大小、时长无效')
@@ -140,9 +179,10 @@ class RecentVideo:
                 size -= len(clips.pop(0).data)
             self.clips = clips
 
-    def freeze(self, source, anchor):
+    def freeze(self, source, anchor, *, slow=False):
+        from .slow_views import WINDOW
         now = time()
-        since = max(now, anchor) - self.capability['window_seconds']
+        since = anchor-WINDOW if slow else max(now, anchor, self.pruned_at) - self.capability['window_seconds']
         with self.lock:
             clips = tuple(c for c in self.clips if c.source == source and c.start <= anchor and c.end >= since)
         if clips and since <= anchor <= now+1:

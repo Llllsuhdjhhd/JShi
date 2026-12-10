@@ -1432,10 +1432,8 @@ def test_only_shared_background_field_uses_segments(store, monkeypatch, shared):
     model = VisionModel(cfg, transport=Mock())
     reply = {'description':'红灯在门左边。', 'scene_relation':'uncertain',
              'change_degree':'unknown', 'change_reason':'当前为首次观察。'}
-    regular = Mock(return_value=reply)
-    segmented = Mock(return_value=reply)
-    monkeypatch.setattr(model, 'observe', regular)
-    monkeypatch.setattr(model, 'observe_segmented', segmented, raising=False)
+    group = Mock(return_value=reply)
+    monkeypatch.setattr(model, 'observe_group', group)
     service = VisionService(store, cfg, model=model, detector=Detector())
     service.brief_worker = SimpleNamespace(model=SimpleNamespace(shares_field_endpoint=shared),
                                            before_deep_observation=lambda shared: None, close=lambda: None)
@@ -1444,10 +1442,10 @@ def test_only_shared_background_field_uses_segments(store, monkeypatch, shared):
         service._schedule_online('stone', frame, [], ('stone', 'camera'), 'initial')
         service.model_executor.submit(lambda: None).result(timeout=3)
         assert store.latest_completed('stone')['frame'] == frame
-        assert segmented.call_count == int(shared)
-        assert regular.call_count == int(not shared)
+        assert group.call_count == 1
+        assert group.call_args.kwargs['shared'] == shared
         service._observe_and_publish('stone', frame, [], ('stone', 'camera'), 'initial')
-        assert regular.call_count == 1 + int(not shared)
+        assert group.call_count == 1
     finally:
         service.close()
 
@@ -1466,7 +1464,7 @@ def test_segment_that_finishes_after_capture_switch_cannot_wake_new_field(store,
         assert finish.wait(4)
         return {'description':'旧取景中的人正在挥手', 'scene_relation':'uncertain', 'change_degree':'unknown',
                 'change_reason':'首次观察', 'contact':'朝镜头挥手', 'contact_cue':'朝镜头挥手'}
-    monkeypatch.setattr(model, 'observe_segmented', held_group)
+    monkeypatch.setattr(model, 'observe_group', held_group)
     service = VisionService(store, cfg, model=model)
     service.brief_worker = SimpleNamespace(model=SimpleNamespace(shares_field_endpoint=True),
                                            before_deep_observation=lambda shared: None, close=lambda: None)
@@ -1500,27 +1498,21 @@ def test_segmented_account_dates_only_the_displayed_samples(store, monkeypatch, 
     def sample(offset, color):
         return store.add_frame('stone', image(color), start + offset, 'front', capture_id='camera-run')
     oldest = sample(0, 'blue')
-    store.publish('stone', oldest, '更早的货架', model='test')
     earlier = sample(4, 'red')
-    store.publish('stone', earlier, '门旁有桌子', model='test')
     now = sample(8, 'green')
     model = VisionModel(cfg, transport=lambda p: pytest.fail('unexpected model request'))
-    load_image = store.image
-    def load_required(frame, subject):
-        assert frame != oldest, 'already observed retained views do not need another JPEG read'
-        return load_image(frame, subject)
-    monkeypatch.setattr(store, 'image', load_required)
-    def observed(data, *, current_view, previous_view, **kwargs):
-        assert current_view['frame'] == now and previous_view['frame'] == earlier
-        assert kwargs['field_views'][0]['frame'] == oldest and 'image' not in kwargs['field_views'][0]
+    def observed(views, current, **kwargs):
+        assert all(v['image'] for v in views)
+        assert views[-1]['frame'] == current['frame']
         return {'description':'当前窗边有灯', 'scene_relation':'same', 'change_degree':'low',
-                'change_reason':'门框接得上', 'keep_scene_views':[],
-                'account_samples':[{'frame':earlier, 'captured':start+4, 'text':'门旁有桌子'},
-                                   {'frame':now, 'captured':start+8, 'text':'当前窗边有灯'}]}
-    monkeypatch.setattr(model, 'observe_segmented', observed)
+                'change_reason':'门框接得上', 'reference_image':1,
+                'changes':[{'images':[i+1], 'observation':note} for i,note in
+                           enumerate(['门旁有桌子','当前窗边有灯'], start=1)] if len(views)==3 else []}
+    monkeypatch.setattr(model, 'observe_group', observed)
     service = VisionService(store, cfg, model=model)
     try:
-        snapshot = service._observe_and_publish('stone', now, [], ('stone','front'), 'scene_change', segmented=True)
+        for frame in [oldest, earlier, now]:
+            snapshot = service._observe_and_publish('stone', frame, [], ('stone','front'), 'scene_change', segmented=True)
         field = snapshot['field']
         assert field['scene_account'].endswith('当前窗边有灯') and len(field['scene_account']) <= budget
         assert ('门旁有桌子' in field['scene_account']) == keep_previous

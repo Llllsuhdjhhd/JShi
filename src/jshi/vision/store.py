@@ -50,6 +50,8 @@ class VisionStore:
         with self.db() as c:
             c.execute('pragma auto_vacuum=full')
             c.executescript('''
+                create table if not exists slow_views(subject text,scope text,frame text,captured real,
+                    description text,image blob,retiring integer,primary key(subject,frame));
                 create table if not exists assets(id text primary key, data blob not null, size integer not null);
                 create table if not exists visual_views(subject text not null,frame text not null,
                     target text not null,region text not null,asset text not null,
@@ -231,6 +233,8 @@ class VisionStore:
         """Switch the live view atomically. Historical frames and bindings keep their IDs."""
         with self.db() as c:
             c.execute('begin immediate')
+            if not capture_id or not self._capture_matches(c, subject, capture_id):
+                c.execute('delete from slow_views where subject=?',(subject,))
             if capture_id:
                 c.execute('insert or replace into live_capture values(?,?)', (subject, capture_id))
             else:
@@ -242,13 +246,13 @@ class VisionStore:
             self._briefs.pop(subject,None)
         self.recent_video.clear(subject)
 
-    def video_window(self, subject, anchor):
+    def video_window(self, subject, anchor, *, slow=False):
         with self.db() as c:
             row = c.execute("""select f.capture_id,f.source,f.captured,json_extract(e.metadata,'$.video_run') as run
                 from frames f join live_capture l on l.subject=f.subject and l.capture_id=f.capture_id
                 join envelopes e on e.frame=f.id where f.subject=? and f.id=?""", (subject, anchor)).fetchone()
         if row and row['run']:
-            return self.recent_video.freeze((subject,row['capture_id'],row['source'],row['run']), row['captured'])
+            return self.recent_video.freeze((subject,row['capture_id'],row['source'],row['run']), row['captured'], slow=slow)
 
     @staticmethod
     def _capture_matches(c, subject, capture_id):
@@ -568,6 +572,8 @@ class VisionStore:
         with self.db() as db:
             row = db.execute('select a.data from frames f join assets a on a.id=f.source_asset where f.subject=? and f.id=?',
                              (subject,frame)).fetchone()
+            if row is None:
+                row = db.execute('select image from slow_views where subject=? and frame=?', (subject,frame)).fetchone()
         return bytes(row[0]) if row else None
 
     def image(self, frame, subject):
@@ -925,7 +931,7 @@ class VisionStore:
             raise KeyError("photo unavailable")
         return dict(row)
 
-    def publish(self, subject, frame, description, detections=(), reason="", model="", *, described_at=None, make_current=True, change_degree='unknown', change_reason='', field=None, reviewed_views=None):
+    def publish(self, subject, frame, description, detections=(), reason="", model="", *, described_at=None, make_current=True, change_degree='unknown', change_reason='', field=None, reviewed_views=None, slow_group=None):
         if not description.strip():
             raise ValueError("empty environment description")
         if change_degree not in ('unknown', 'none', 'low', 'medium', 'high'):
@@ -969,6 +975,8 @@ class VisionStore:
                     return None
             if model == 'local' and latest and reason != 'brief_contact':
                 description_frame = latest['description_frame']
+            if slow_group is not None and not slow_group.save(c, subject, description.strip()):
+                raise ValueError('慢看图组已由另一轮更新')
             c.execute("insert into snapshots(id,subject,frame,captured,completed,description,detections,reason,model,described_at,description_frame) values(?,?,?,?,?,?,?,?,?,?,?)",
                       (sid, subject, frame, f[0], time(), description.strip(), json.dumps(detections, ensure_ascii=False), reason, model,
                        described_at, description_frame))
