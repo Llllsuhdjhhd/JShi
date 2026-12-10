@@ -7,6 +7,7 @@ from typing import NamedTuple
 
 from jshi.models.mlx_scheduler import BackgroundSuperseded, LocalQueueBusy
 
+from .people import single_frame_tracks
 from .local import ChangeDetector, YoloDetector
 from .model import VisionModel
 from .sampling import CaptureClock, ENVIRONMENT_INTERVAL, PERSON_INTERVAL
@@ -143,12 +144,16 @@ class VisionService:
         persons = sorted(snapshot['result'], key=lambda p: (
             p['identity_status'] != 'conflict', p['presence'] != 'present', not p['object_id']))
         key = (item.subject, item.source, (item.clock or {}).get('capture_id', ''))
+        from jshi.situation import field_tracks
+        anonymous = field_tracks.anonymous({'tracks': persons})
         signature = tuple((p['track'],p['presence'],p['identity_status'],p['object_id']) for p in persons)
         with self.lock:
             if self.closed or (previous := self.person_state.get(item.subject)) and previous[1] > item.captured:
                 return
             same = previous and (previous[0],previous[2]) == (key,signature)
-            self.person_state[item.subject] = (key,item.captured,signature)
+            if same and anonymous and previous[3] == item.frame and previous[4] == persons:
+                return  # The asynchronous face check added no identity evidence to this same frame.
+            self.person_state[item.subject] = (key,item.captured,signature,item.frame,persons)
         if not persons:
             return
         names = self.store.known_visual_names()
@@ -159,6 +164,8 @@ class VisionService:
                         f"最后所见距采样{item.captured-p['last_seen']:.1f}秒，"
                         f"位置{[round(v*100) for v in p['box']]}，"
                         f"身份{marks[p['identity_status']]} {names.get(p['object_id'],'')}".strip() for p in persons[:8])
+        if anonymous:
+            text = field_tracks.observation(persons)
         face_frame = snapshot.get('face_frame', '')
         evidence = list(dict.fromkeys(ref for ref in (item.frame,face_frame) if ref))
         self._field_material(item.subject,item.frame,item.captured,'人物',{PEOPLE:text,'evidence':evidence,'capture_id':key[2],
@@ -618,7 +625,7 @@ class VisionService:
             observe = self.model.observe_segmented if segmented else self.model.observe
             current_view = recent['anchor_context']
             if self.people:
-                current_view={**current_view,'aligned_tracks':self.people.at_frame(subject,frame)}
+                current_view={**current_view,'aligned_tracks':single_frame_tracks(self.people.at_frame(subject,frame))}
             if self.field_organizer:
                 current_view = {**current_view,'field_summary':self.field_organizer.summary(subject,captured,view['capture_id'],recent.get('place_start',0))}
             options = {}

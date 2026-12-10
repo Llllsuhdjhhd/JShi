@@ -50,7 +50,7 @@ class VisionConfig:
     brief_enabled: bool = True
     brief_model: str = ""
     brief_endpoint: str = ""
-    brief_deadline_seconds: float = 1.5
+    brief_deadline_seconds: float = 3.0
     five_frame_deadline_seconds: float = 1.9
     brief_text_chars: int = 900
     max_image_bytes: int = 8 * 1024 * 1024

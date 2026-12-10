@@ -11,6 +11,11 @@ from .evidence import EvidenceModules, VisualEvidence
 from .faces import _face_overlap, same_face_identity
 
 
+def single_frame_tracks(tracks):
+    """A spatial aid for one image. Temporal track references stay with sequences."""
+    return [{key: value for key, value in track.items() if key != '轨迹'} for track in tracks]
+
+
 @dataclass
 class Track:
     box: list
@@ -67,7 +72,7 @@ class PeopleWorker:
                 row.present = key in bodies
                 if key in overlap and key not in self.overlap:
                     self._dispute(row, now)
-                if not row.present and any(_face_overlap(row.box, box) >= .08 for box in bodies.values()):
+                if not row.present and not row.disputed and any(_face_overlap(row.box, box) >= .08 for box in bodies.values()):
                     self._dispute(row, now)
             for key, box in bodies.items():
                 row = self.tracks.setdefault(key, Track(box, now))

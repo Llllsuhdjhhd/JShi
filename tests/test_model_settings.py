@@ -80,8 +80,10 @@ def test_mlx_cognition_transports_its_prompt_contract_for_stream_and_light_final
         wire = sent[-1]
         schema = wire['response_format']['json_schema']['schema']
         assert wire['stream'] is (not light)
-        assert schema == skill.output_schema(request)
-        assert json.dumps(schema, ensure_ascii=False, separators=(',', ':')) in wire['messages'][0]['content']
+        from jshi.models.schema_check import mlx_schema
+        host_schema = skill.output_schema(request)
+        assert schema == mlx_schema(host_schema)
+        assert json.dumps(host_schema, ensure_ascii=False, separators=(',', ':')) in wire['messages'][0]['content']
 
 
 def test_interaction_scene_model_is_switchable_without_changing_person_review(tmp_path):

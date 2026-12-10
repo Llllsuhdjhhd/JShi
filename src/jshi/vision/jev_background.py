@@ -5,6 +5,7 @@ import logging
 from threading import Condition
 from time import monotonic, time
 
+from .people import single_frame_tracks
 from .brief_model import BriefModel, CONTACT_MARK
 from .contact import ContactContinuity
 from .brief_sheet import SAME_VIEW, prepare_brief_inputs
@@ -31,8 +32,7 @@ class BriefWorker:
         self.five_frame_schedules = {}
 
     def _deadline(self, captured, *, window=False):
-        budget = self.config.five_frame_deadline_seconds if window else min(
-            self.config.brief_deadline_seconds, .75 * self.config.sample_seconds)
+        budget = self.config.five_frame_deadline_seconds if window else self.config.brief_deadline_seconds
         age = time() - captured
         return monotonic() + budget - age if 0 <= age < budget else None
 
@@ -136,7 +136,7 @@ class BriefWorker:
                         if window:
                             page.setdefault('facts',{})['同期人体轨迹']=tracks
                         else:
-                            prepared.context['同期人体轨迹']=tracks
+                            prepared.context['同期人体轨迹']=single_frame_tracks(tracks)
             if self.field_summary:
                 prepared.context['结构化观察'] = True
                 prepared.context['环境场检查摘要'] = self.field_summary(subject, scope['captured'],scope['capture_id'],scope['place_start'])

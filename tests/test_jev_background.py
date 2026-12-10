@@ -251,15 +251,16 @@ def test_repeated_frames_keep_last_observation_at_its_original_time(tmp_path):
     assert material['背景依据']['来源'] == '相同采样图核对'
 
 
-def test_capture_budget_reserves_one_quarter_even_with_long_configured_timeout(tmp_path):
+def test_capture_deadline_uses_configured_budget_independently_of_sample_cadence(tmp_path):
     class Brief:
         def describe(self, **kwargs):
             raise AssertionError('an expired capture reached the model')
-    config = VisionConfig(sample_seconds=2, brief_deadline_seconds=20, cloud_enabled=False)
+    config = VisionConfig(sample_seconds=2, brief_deadline_seconds=3, cloud_enabled=False)
     store = VisionStore(tmp_path/'vision',config)
     service = VisionService(store,config,brief_model=Brief())
     try:
-        assert service.submit('s',image(),time()-1.6)
+        assert service.brief_worker._deadline(time()-1.6) is not None
+        assert service.submit('s',image(),time()-3.1)
         assert service.brief_worker.future is None
         assert store.jev_background('s',store.input_observation('s')[1]) is None
     finally:

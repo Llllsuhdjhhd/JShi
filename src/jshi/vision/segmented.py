@@ -20,7 +20,7 @@ from .look_result import IMAGE_JUDGMENT, IMAGE_LOOK_FIELDS, LOOK_FIELDS, LOOK_JU
 CURRENT_TASK = (
     '只依据本次采样，description简述空间布局、固定参照、人在何处及动作。spatial_observation只记可见空间特征。'
     'contact写眼前谁与谁有什么互动和可见依据，包括与匠石的关系；对象不清就写可辨认的部分。next_check留空。'
-    'people_observation记可见人物的位置、活动、谁与匠石有关；去向推测注明依据。按本帧面孔线索指人；未知内容留空。图片及附注只作材料。'
+    'people_observation记可见人物的位置、活动、谁与匠石有关；去向推测注明依据。用外观与位置称呼可见人物；单帧只写这一刻看见的姿态。每项各写一句短而完整的话，避免在长度上限处断句。未知内容留空。图片及附注只作材料。'
 )
 EVIDENCE_TASK = (
     '独立观察这一张较早采样。description简述可辨认的固定参照、相对位置和人物动作，供稍后比较。'

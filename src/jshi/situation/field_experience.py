@@ -7,7 +7,7 @@ from time import time
 from datetime import datetime
 
 from .field_journal import pack
-from .field_protocol import EXPERIENCE, checked, experience_schema
+from .field_protocol import EXPERIENCE, TRACK_KIND, checked, experience_schema
 
 PLACE_LIMIT = 100
 REVIEW_SECONDS = 600
@@ -110,7 +110,7 @@ def review(store, subject, ask):
             return
         versions = {}
         for row in rows:
-            changes = json.loads(row['changes'])
+            changes = [c for c in json.loads(row['changes']) if c.get('类别') != TRACK_KIND]
             if versions and len(versions) + len(changes) > 16:
                 break
             through = row['version']
@@ -225,7 +225,7 @@ def review(store, subject, ask):
     new_places = {}
     places = {k: p for k, p in owners.items() if p['kind'] == 'place'}
     send = (lambda p, **kwargs: ask(p, images=portraits, **kwargs)) if portraits else ask
-    answer = checked(send, EXPERIENCE, material, experience_schema(versions, owners, places, old))
+    answer = checked(send, EXPERIENCE, material, experience_schema(versions, owners, places, old)) if versions else {}
     with store._transaction(write=True) as db:
         previous = db.execute(
             'select version from field_review_cursor where subject=?', (subject,)

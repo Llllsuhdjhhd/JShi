@@ -1,10 +1,11 @@
 """Durable evidence, versioned facts, and request-local views. All writes use the subject DB."""
 
 import json
+import re
 from hashlib import sha256
 from time import time
 
-from .field_protocol import COLUMN, COLUMNS
+from .field_protocol import COLUMN, COLUMNS, TRACK_KIND, frame_refs
 from .budget import cost
 
 
@@ -50,6 +51,8 @@ def initialize(db):
     initialize_places(db)
     if 'last_error' not in {r[1] for r in db.execute('pragma table_info(field_inputs)')}:
         db.execute("alter table field_inputs add column last_error text not null default ''")
+    if 'isolated_retry' not in {r[1] for r in db.execute('pragma table_info(field_inputs)')}:
+        db.execute('alter table field_inputs add column isolated_retry integer not null default 0')
     columns = {r[1] for r in db.execute('pragma table_info(field_facts)')}
     if 'details' not in columns:
         db.execute("alter table field_facts add column details text not null default '{}'")
@@ -132,16 +135,21 @@ def snapshot(db, subject, session):
         (subject, session),
     )
     unprocessed = []
+    from . import field_tracks
+
     for row in pending:
         evidence = json.loads(row['meta'])
+        text = row['text']
+        if row['source'] == '人物' and field_tracks.anonymous(evidence):
+            text = field_tracks.observation(evidence['tracks'])
         item = {
             '来源': row['source'],
             '涉及': row['part'],
             '采集': row['captured'],
-            '线索': row['text'],
+            '线索': text,
             '状态': '待慢思考复核' if row['lane'] == 'slow' else '待整理',
         }
-        if evidence.get('conflicts'):
+        if evidence.get('conflicts') and not (row['source']=='人物' and field_tracks.anonymous(evidence)):
             item['待核身份'] = evidence['conflicts']
         unprocessed.append(item)
     return {'version': version(db, subject), 'facts': rows, 'pending': unprocessed}
@@ -162,7 +170,7 @@ def coverage(db, subject, session, refs):
         if row['done']:
             receipt = json.loads(row['receipt'] or '[]')
             status = (
-                '、'.join(dict.fromkeys(r.get('操作', '已处理') for r in receipt))
+                '、'.join(dict.fromkeys(r.get('处置',r.get('操作', '已处理')) for r in receipt))
                 if isinstance(receipt, list)
                 else '已处理'
             )
@@ -261,7 +269,7 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
         receipt = []
         for item in items:
             op = item['操作']
-            target = targets.get(item['目标'])
+            target = targets.get(item.get('目标'))
             cited = [batch[c] for c in dict.fromkeys(item['依据'])]
             if key not in item['依据']:
                 raise ValueError('处置须引用本条材料')
@@ -270,6 +278,24 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
             receipt.append({'操作': op, '目标': target['id'] if target else None, '依据': basis})
             if op == '不写':
                 continue
+            if item['依据性质'] == '自述' and all(
+                r['source'] in ('人物', '快看', '慢看', '固定场景') for r in cited
+            ):
+                raise ValueError('自述须引用人物原话。画面和人体框只能提供观察、识别或推测依据。')
+            if item['细项'].get('在场') == '确认离场' and all(
+                r['source'] == '人物' and json.loads(r['meta']).get('tracks') for r in cited
+            ):
+                raise ValueError('人体检测只提供识别结果和可见性；确认离场须另引对应证据')
+            if item['类别'] == '人物现况' and op in ('新增', '补充', '修正', '待核') and re.fullmatch(
+                r'(?:T\d+|轨迹\s*T?\d+)', item['对象'].strip(), re.IGNORECASE
+            ):
+                raise ValueError('人物对象须有外观、位置或有据的称呼。只有轨迹代号时可不写。')
+            if not target and item['类别'] == '人物现况' and all(r['source'] in ('快看', '慢看') for r in cited):
+                if item['细项'].get('在场') == '确认离场' and len(frame_refs(cited)) < 2:
+                    raise ValueError('新出现的人物只有一帧视觉依据，无法确认其已经离场。')
+                phrase = item['对象'].strip()
+                if not phrase or not any(phrase in r['text'] for r in cited):
+                    raise ValueError('新人物的对象请摘录原描述中指向此人的连续短语，已有对应人物请指向旧项。')
             if op in ('修正', '补充', '刷新', '撤回', '已解决') and not target:
                 raise ValueError('变更缺少原条目')
             if op == '新增' and target or target and target['kind'] != item['类别']:
@@ -283,6 +309,7 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
             if target:
                 current = db.execute('select * from field_facts where id=?', (target['id'],)).fetchone()
                 if not current['active'] or stamp < current['captured']:
+                    receipt[-1]['处置'] = '补记当时'
                     changes.append(
                         {
                             '处置': '补记当时',
@@ -299,7 +326,8 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
             first_seen = min(r.get('start', r['captured']) for r in cited) if seen else None
             if target:
                 updated = op not in ('刷新', '撤回', '已解决')
-                text = item['内容'] if updated else current['text']
+                measurement = op == '刷新' and current['kind'] == TRACK_KIND
+                text = item['内容'] if updated or measurement else current['text']
                 owner = item['对象'] if updated else current['owner']
                 gap = item['缺口'] if updated else current['gap']
                 merged = list(dict.fromkeys([*json.loads(current['sources']), *basis]))
@@ -384,7 +412,7 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
                 }
             )
         db.executemany(
-            'update field_inputs set done=1,receipt=? where id=?',
+            "update field_inputs set done=1,receipt=?,last_error='',retry=0 where id=?",
             [(pack(receipt), i) for i in origin.get('members', [origin['id']])],
         )
     for ident, ref in links:

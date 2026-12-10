@@ -5,12 +5,15 @@ from math import isfinite
 from threading import Condition, Thread
 from time import time
 
-from . import field_experience, field_journal as journal
+from . import field_experience, field_journal as journal, field_tracks
 from .field import EVENTS, PEOPLE, PLACE, feedback_schema, open_refs
-from .field_protocol import FIELD, SLOW, checked, field_schema, slow_schema
+from .field_protocol import (COLUMN, FIELD, FIRST_VIEW, SLOW, checked, choices, contract,
+                             field_schema, slow_schema, visual_clauses)
 from jshi.models.schema_check import validate
 
 BATCH_SIZE = 8
+OBSERVATION_BATCH_SIZE = 3
+TRACK_BATCH_SIZE = 24
 BATCH_WINDOW = 0.7
 
 
@@ -91,7 +94,8 @@ class FieldInbox:
                 image = self.original(subject, ref)
                 if image:
                     images[ref] = image
-        urgent = bool(meta.get('conflicts') or meta.get('feedback') or meta.get('urgent'))
+        urgent = bool(meta.get('feedback') or meta.get('urgent') or
+                      meta.get('conflicts') and not (source == '人物' and field_tracks.anonymous(meta)))
         with self.store._transaction(write=True) as db:
             journal.save_pixels(db, subject, images)
             for part, text in parts.items():
@@ -308,10 +312,10 @@ class EnvironmentField(FieldInbox):
                     ids = [i for r in rows for i in r.get('members', [r['id']])]
                     with self.store._transaction(write=True) as db:
                         db.execute(
-                            """update field_inputs set attempts=attempts+1,last_error=?,
+                            """update field_inputs set attempts=attempts+1,last_error=?,isolated_retry=?,
                             retry=?+min(60,2*(attempts+1)) where done=0 and id in
                             (select value from json_each(?))""",
-                            (str(exc)[:240], time(), journal.pack(ids)),
+                            (str(exc)[:240], int(isinstance(exc, ValueError)), time(), journal.pack(ids)),
                         )
                 if self.on_error:
                     self.on_error(subject, exc)
@@ -324,28 +328,36 @@ class EnvironmentField(FieldInbox):
             kind = 'field' if lane == 'field' else 'slow'
             first = db.execute(
                 """select * from field_inputs where lane=? and done=0 and retry<=?
-                order by urgent desc,id limit 1""",
+                order by urgent desc,case when attempts=0 then received else retry end,id limit 1""",
                 (kind, now),
             ).fetchone()
             if first:
                 rows = db.execute(
                     """select * from field_inputs where lane=? and subject=? and session=? and done=0
-                    and retry<=? order by urgent desc,id limit ?""",
+                    and retry<=? order by urgent desc,case when attempts=0 then received else retry end,id limit ?""",
                     (
                         kind,
                         first['subject'],
                         first['session'],
                         now,
-                        1 if kind == 'slow' or first['attempts'] else BATCH_SIZE * 8,
+                        1 if kind == 'slow' or first['isolated_retry'] else BATCH_SIZE * 8,
                     ),
                 ).fetchall()
                 if kind == 'field':
-                    rows = group_tracks(rows)
+                    # Anonymous boxes have a compact per-sample model contract. Keep
+                    # semantic observations on their own contract, including known faces.
+                    def measured(row):
+                        return row['source'] == '人物' and field_tracks.anonymous(json.loads(row['meta']))
+                    tracks_only = measured(first)
+                    rows = [row for row in rows if measured(row) == tracks_only and
+                            (row['id'] == first['id'] or not row['isolated_retry'])]
+                    limit = TRACK_BATCH_SIZE if tracks_only else OBSERVATION_BATCH_SIZE
+                    rows = rows[:limit] if tracks_only else group_tracks(rows)[:limit]
                 wait = first['received'] + BATCH_WINDOW - now
                 if (
                     kind == 'field'
                     and not first['urgent']
-                    and len(rows) < BATCH_SIZE
+                    and len(rows) < limit
                     and wait > 0
                     and db.execute(
                         'select 1 from field_versions where subject=? and session=? limit 1',
@@ -418,6 +430,8 @@ class EnvironmentField(FieldInbox):
             )
 
     def _settle(self, subject, rows):
+        if rows[0]['source'] == '人物' and field_tracks.anonymous(json.loads(rows[0]['meta'])):
+            return field_tracks.settle(self.store, subject, rows, self.ask)
         session = rows[0]['session']
         batch = {'E' + str(i): row for i, row in enumerate(rows, 1)}
         metas = {k: json.loads(r['meta']) for k, r in batch.items()}
@@ -435,6 +449,8 @@ class EnvironmentField(FieldInbox):
         with self.store._transaction() as db:
             base = journal.version(db, subject)
             facts = journal.facts(db, subject, session)
+            tracker = next((r for r in facts if r['kind'] == field_tracks.TRACK_KIND), None)
+            facts = [r for r in facts if r['kind'] != field_tracks.TRACK_KIND]
             important = {m['feedback']['target'] for m in metas.values() if m.get('feedback')}
             targets = journal.aliases(
                 [r for r in facts if r['id'] in important]
@@ -530,11 +546,19 @@ class EnvironmentField(FieldInbox):
                 item['连续采样起点距批末秒'] = round(row['start'] - latest, 1)
             evidence[key] = item
         material = {'旧场': {k: journal.describe_fact(r) for k, r in targets.items()}, '新材料': evidence}
+        if tracker and tracker['captured'] <= latest:
+            material['最近人体取样'] = {'内容': tracker['text'], '距本批末秒':round(latest-tracker['captured'],1)}
         if history:
             material['历史经验'] = history
         if past:
             material['旧场参考（按原时段理解）'] = past
         answer = checked(self.ask, FIELD, material, field_schema(batch, targets))
+        if not any(COLUMN[r['kind']] == PLACE for r in facts) and not any(
+            item['操作'] in ('新增', '待核') and COLUMN.get(item.get('类别')) == PLACE
+            for items in answer.values() for item in items
+        ):
+            self._first_view(batch, answer)
+
         with self.store._transaction(write=True) as db:
             if db.execute(
                 'select count(*) from field_inputs where done=0 and id in (select value from json_each(?))',
@@ -545,6 +569,28 @@ class EnvironmentField(FieldInbox):
                         'update field_inputs set meta=? where id=?', (journal.pack(meta), batch[key]['id'])
                     )
                 journal.commit_field(db, subject, session, batch, targets, answer, base)
+
+    def _first_view(self, batch, answer):
+        excerpts = {}
+        for ref, row in batch.items():
+            if row['source'] in ('快看', '慢看') and row['part'] == PLACE:
+                for clause in visual_clauses(row['text']):
+                    excerpts[f'句{len(excerpts) + 1}'] = (ref, clause)
+        if not excerpts:
+            return
+        selected = checked(
+            self.ask, FIRST_VIEW, {code: clause for code, (_, clause) in excerpts.items()},
+            contract('environment_first_view', {'所见依据': choices((*excerpts, '未知'))}),
+        )['所见依据']
+        if selected == '未知':
+            return
+        ref, clause = excerpts[selected]
+        # Preserve the observer's actual words. The model chose this basis for the first view.
+        changes = [item for item in answer[ref] if item['操作'] != '不写']
+        changes.append({'操作': '新增', '目标': '新', '类别': '所在与所见', '对象': '镜头所见',
+                        '内容': clause, '缺口': '', '依据性质': '目击', '实见人体': False,
+                        '依据': [ref], '细项': {}, '关联经过': []})
+        answer[ref] = changes
 
     def close(self):
         with self.condition:

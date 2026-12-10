@@ -602,7 +602,8 @@ class TurnPromptMixin:
             items = tuple(make_input(u.input_id, u.speaker.object_id,
                 (dict(object_codes or {}).get(u.speaker.object_id, "") + "（" + u.speaker.label + "）") if object_codes else u.speaker.label, u.text,
                 source=("视觉观察" if u.speaker.method == "visual_scene" else
-                        "text" if u.speaker.method == "user_selected" or "文字输入" in u.identity_note else "audio"),
+                        "text" if (envelope.source in ("web_text","text","cli") or u.speaker.method == "user_selected"
+                                   or "文字输入" in u.identity_note) else "audio"),
                 **_input_identity(u.speaker, u.overlap, annotations.get(u.input_id, {}).get("speaker_level")),
                 parts=parts, number=annotations.get(u.input_id, {}).get('n', ''),
                 direction='yes' if u.speaker.method == 'user_selected' else annotations.get(u.input_id, {}).get('direction', ''),

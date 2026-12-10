@@ -313,11 +313,8 @@ class ProviderModel:
     def _generation_options(self, request):
         schema = getattr(request, 'output_schema', None)
         if self.service['protocol'] == 'mlx' and schema:
-            if request.purpose == 'voice_jev_scene' and 'discard_history' in schema.get('properties', {}):
-                # MLX rejects uniqueItems; the scene writer checks uniqueness before committing.
-                from copy import deepcopy
-                schema = deepcopy(schema)
-                schema['properties']['discard_history'].pop('uniqueItems', None)
+            from .schema_check import mlx_schema
+            schema = mlx_schema(schema)
             return {'response_format': {'type': 'json_schema', 'json_schema': {
                 'name': request.purpose, 'strict': True, 'schema': schema}}}
         if deepseek_json_output(request, self.name) and self.service['protocol'] != 'gemini':
