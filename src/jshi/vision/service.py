@@ -592,6 +592,10 @@ class VisionService:
                 contact = ''
             field = {'contact': contact, 'scene_relation': relation, 'change_degree': within_scene,
                      'previous_frame': compared, 'next_check': ''}
+            from .look_result import look_decision
+            decision = look_decision(observed, summary)
+            if urgent := decision.get('look', {}).get('urgent_reason'):
+                field['urgent_reason'] = urgent
             place_relation = observed.get('place_relation', 'same' if relation == 'same' else 'unknown')
             if len(views) == 1 or place_relation not in ('same', 'changed') or (
                     place_relation == 'changed' and relation != observed['scene_relation']):
@@ -616,7 +620,7 @@ class VisionService:
                 # Even an optical cut can be a turn in the same room. Carry a
                 # recognizable pre-cut frame for the next independent comparison.
                 field['comparison_anchor'] = compared
-            if len(views) > 1 and relation == 'same' and isinstance(account, str) and account.strip():
+            if isinstance(account, str) and account.strip():
                 field['scene_since'] = views[0]['captured']
                 field['scene_account'] = account.strip()[:self.config.field_text_chars]
                 field['scene_account_sources'] = [{'frame': r['frame'], 'captured': r['captured']}
@@ -649,10 +653,11 @@ class VisionService:
                     self.room_review.submit(subject, result)
                     material.pop(QUESTIONS)
                     material['capture_id'] = view['capture_id']
-                    from .look_result import look_decision
-                    material.update(look_decision(observed,summary))
+                    material.update(decision)
                     material.setdefault('suggestion',observed.get('field_suggestion','无'))
                     if look := material.get('look'):
+                        if field.get('scene_account'):
+                            look['since'] = field['scene_since']
                         if field.get('place_relation')=='changed':
                             look.update(place_start=recent['anchor_seq'],target=None)
                             material['suggestion'] = '新增' if look['delta'] else '无'

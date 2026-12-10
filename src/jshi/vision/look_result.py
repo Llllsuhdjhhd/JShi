@@ -33,6 +33,16 @@ class LookSummary(dict):
             self['已知发现'] = {i:row['text'] for i,row in enumerate(facts,1)}
 
 
+PLACE_GUIDE = '地点已经确认、眼前的布局也对得上时，用这个地名称呼现场。地点还认不准，就用门、桌、窗等看得清的参照说清位置。'
+FIELD_GUIDE = (
+    '给环境场的记录：画面人物按末图填可见、未见或看不清。看见人就写所见位置。把这次才知道的一件事填进新发现，栏目选环境、人物或经过。'
+    '已有发现能说明同一件事，就留空并填它的参照序号；没有对应项填0。'
+    '如果现在就需要重整对现场的认识，在“立即整理原因”里写出触发它的事实，例如有人刚进门加入交谈。'
+    '平常观察、已经处理过的事都留空。'
+)
+PRIORITY_FIELD = {'立即整理原因': {'type':'string','maxLength':48}}
+
+
 def look_decision(answer, summary):
     section = SECTIONS_BY_LABEL.get(answer.get('栏目'))
     delta = answer.get('新发现')
@@ -42,25 +52,27 @@ def look_decision(answer, summary):
     reference = answer.get('参照')
     target = getattr(summary,'targets',{}).get(reference) if type(reference) is int else None
     delta = delta.strip()[:64]
-    if delta.rstrip('。') == '无':
+    if delta.rstrip('。') in ('无', *SECTIONS_BY_LABEL):
         delta = ''
     decision = '新增' if delta else '刷新' if target else '无'
+    reason = answer.get('立即整理原因')
+    reason = reason.strip()[:48] if isinstance(reason,str) else ''
     return {'suggestion':decision,'look':{'section':section,'delta':delta,
+            **({'urgent_reason':reason} if reason and reason.rstrip('。') != '无' else {}),
             'target':target,'place_start':getattr(summary,'place_start',0),'visibility':visibility,
             'position':str(answer.get('所见位置') or '')[:40] if visibility=='可见' else ''}}
 
 
 LOOK_FORMAT = (
-    '按JSON字段作答。观察写所见和有依据的变化，45字以内。' + IMAGE_JUDGMENT +
-    '依据为支持观察的图号数组。仅在看见明确交往动作时，交往填可见动作，否则填空字符串。'
-    '只报告可见证据，不提出或维护环境场疑问。'
+    '\n把看到的情形写在“观察”里，一两句话，最多80字。依据填支持这段话的图号。交往填看清的互动动作，没有就留空。'
+    '\n' + FIELD_GUIDE
 )
 
 
 def look_schema(image_count):
     index = {'type':'integer','minimum':1,'maximum':image_count}
     fields = {
-        '观察':{'type':'string','maxLength':45}, **IMAGE_LOOK_FIELDS,
+        '观察':{'type':'string','maxLength':80}, **IMAGE_LOOK_FIELDS, **PRIORITY_FIELD,
         '依据':{'type':'array','items':index,'maxItems':image_count}, '交往':{'type':'string','maxLength':45},
     }
     required = list(fields)
@@ -77,7 +89,7 @@ def parse_look(text, window, *, anchors=(), summary=None):
     observation = answer.get('观察')
     if not isinstance(observation, str) or not observation.strip():
         raise ValueError('快看缺少当前观察')
-    observation = observation.strip()[:45]
+    observation = observation.strip()[:80]
     section = SECTIONS_BY_LABEL.get(answer.get('栏目'))
     suggestion = answer.get('建议')
     indices = answer.get('依据')
@@ -96,6 +108,7 @@ def parse_look(text, window, *, anchors=(), summary=None):
     if isinstance(item, dict):
         first, last, box = item.get('起图'), item.get('末图'), item.get('框')
         if (type(first) is int and type(last) is int and 1 <= first < last <= len(window)
+                and (last != len(window) or answer.get('画面人物') != '未见')
                 and isinstance(box, list) and len(box) == 4
                 and all(type(v) is int and 0 <= v <= 100 for v in box)
                 and box[0] < box[2] and box[1] < box[3]):

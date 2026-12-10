@@ -142,12 +142,12 @@ def documented_pair(text, code, label='当前请求', occurrence=0):
 def quick_view(text):
     # Both the text-only path and the structured path have current callers.
     single = blocks(text.split('**当前 P10-22.0 请求模板。**', 1)[1].split('**旧版', 1)[0])
-    structured = blocks(text.split('新版公开实录待补', 1)[0])
+    structured = blocks(text.split('**五帧实际例子。**', 1)[0])
     five, five_schema, current_task, compare_task, single_schema, double_schema = structured
     plain_task, plain_compare, image, old_image, old_text, ending = single
     variants = [choice('五帧连续观察', part('User · 五组文字与 JPEG', five),
                        part('传输 Schema', five_schema, optional=True),
-                       condition='五帧按采样时刻排序，末图决定当前人物可见性。')]
+                       condition='约两秒内的五张图按时间排列，讲清这段经过和眼前的情形。')]
     for label, initial, comparison in (('结构化', current_task, compare_task), ('纯文字', plain_task, plain_compare)):
         for name, pieces in (('只有当前图', (initial, image)),
                              ('附旧场图', (comparison, image, old_image, ending)),
@@ -392,8 +392,8 @@ USAGE = {
     'P10-05.0': '火山转写前接入部署热词与语境，帮助识别“匠石”的写法。',
     'P10-10.0': '输入照片或主动询问画面时使用。按是否附有观察问题选择文字模板。',
     'P10-15.0': '手动指定当前图和较早图，比较两张已保存的照片。',
-    'P10-20.0': '实时慢看一轮读取 1–12 张带采集时刻的图，记录末图和整段变化。',
-    'P10-22.0': '实时采样时快速留下现场文字，供快思考读取。通常用当前图，必要时附旧场或五帧材料。',
+    'P10-20.0': '看最近 90 秒内实际采到的图片，讲清现场经过，给末图另存一条图注。',
+    'P10-22.0': '五帧快看讲清约两秒内的现场和眼前状态，常规快看按本轮实际取到的材料观察。',
     'P10-25.0': '分数接近门槛或候选难分时，用本帧人脸与一张参考照做成对复核。',
     'P10-26.0': '读取档案时按拍摄顺序逐图描述，并给跨图认识保留来源。',
     'P10-27.0': '独立视觉材料触发现场审视时，决定安静、表达、示意或交主认知。',

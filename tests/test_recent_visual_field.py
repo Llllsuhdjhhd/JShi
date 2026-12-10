@@ -225,6 +225,7 @@ def test_new_frame_labels_are_attached_before_the_first_description(tmp_path):
     store.add_evidence('stone',first,[{'module':'face','status':'completed','frame':first,'observed_at':at,
         'result':{'faces':[{'object_id':'long-owner-key','basis':'本帧匹配'}]}}])
     store.record_place('stone',first,'书房','位置','当前在书房','statement')
+    assert store.brief_place('stone',first) == {'地点':'书房','来源':'本帧地点陈述'}
     scene = store.recent_field('stone', label={'long-owner-key':'lux'}.get)
     assert not scene['description'] and not scene['frames']
     new = scene['pending'][0]
@@ -234,6 +235,9 @@ def test_new_frame_labels_are_attached_before_the_first_description(tmp_path):
     scene = store.recent_field('stone', label={'long-owner-key':'lux'}.get)
     assert 'lux' in scene['description'] and '书房' in scene['description']
     assert 'long-owner-key' not in scene['description']
+    store.set_capture('stone','new-phone')
+    unknown = store.add_frame('stone',image('blue'),at+1,'camera',capture_id='new-phone')
+    assert store.brief_place('stone',unknown) is None
 
 
 def test_scene_account_does_not_outlive_its_sources_or_feed_itself(tmp_path):
@@ -294,7 +298,7 @@ def test_uncertain_scene_rechecks_established_field_across_cleanup(tmp_path, loc
         requests.append(parts)
         response = {'description':'雾中只看得到一条线。', 'scene_relation':relation,
                     'change_degree':'unknown', 'change_reason':'前后环境暂时无法辨清。',
-                    'scene_account':'未经证实的连续经过。'}
+                    'scene_account':'早先能看见座椅，眼前雾中只剩一条线，中间经过看不清。'}
         if relation == 'new':
             response.update(description='镜头穿过出口门槛来到街上，公交车停在街边。', change_reason='镜头越过看台出口到达街道。',
                             place_relation='changed', arrival_kind='穿过空间边界', arrival_detail='穿过出口门槛',
@@ -308,7 +312,7 @@ def test_uncertain_scene_rechecks_established_field_across_cleanup(tmp_path, loc
         result = service._observe_and_publish('stone', obscured, [], ('stone','cam'), 'scene_change')
         assert result['field']['comparison_anchor'] == baseline
         assert result['description'] == '雾中只看得到一条线。'
-        assert 'scene_account' not in result['field']
+        assert result['field']['scene_account'] == '早先能看见座椅，眼前雾中只剩一条线，中间经过看不清。'
         scene = store.recent_field('stone')
         assert scene['scene_start_seq'] == 0 and '与原场关系待核对' in scene['description']
         from jshi.vision.contact_sheet import frame_context

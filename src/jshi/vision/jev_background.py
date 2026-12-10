@@ -131,7 +131,12 @@ class BriefWorker:
             if self.field_summary:
                 prepared.context['结构化观察'] = True
                 prepared.context['环境场检查摘要'] = self.field_summary(subject, scope['captured'],scope['capture_id'],scope['place_start'])
-            text = self.model.describe(context=prepared.context, images=prepared.images, timeout=remaining)
+            if isinstance(self.model, BriefModel):
+                place = self.store.brief_place(subject, frame)
+                if place:
+                    facts = prepared.images[-1]['facts'] if window else prepared.context
+                    facts['本次地点线索'] = place
+            text = self.model.describe(context=prepared.context, images=prepared.images, timeout=deadline-monotonic())
         if self.closed or monotonic() >= deadline or not isinstance(text, str) or not text.strip():
             return
         timing = {key:prepared.context[key] for key in ('当前采样','距上次采样','旧场截止','距旧场截止','取景','观察间断')
@@ -145,6 +150,8 @@ class BriefWorker:
             anchors = tuple(group for group in ((frame,), tuple(prepared.frames[:-1])) if group) if not window else ()
             text, material, contact_text, review = parse_look(text, window, anchors=anchors,
                                                              summary=prepared.context.get('环境场检查摘要'))
+            if material.get('look'):
+                material['look']['since'] = prepared.since
         else:
             contact = text.strip().startswith(CONTACT_MARK)
             text = text.strip().removeprefix(CONTACT_MARK).removeprefix('观察：').strip()[:self.config.brief_text_chars]

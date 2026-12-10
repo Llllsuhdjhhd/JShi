@@ -133,3 +133,16 @@ def test_partial_video_honors_holes_and_actual_decode_times():
     assert rows[0] == (20,b'a') and rows[-1] == (82,b'b')
     assert all(20 <= at <= 22 or 80 <= at <= 82 for at, _ in rows)
     assert len(rows) == len(dict(rows)) < 11
+
+
+def test_window_keeps_crossing_in_account_and_current_caption_independent():
+    value = {'description':'眼前是走廊，右边是窗。','scene_account':'最后两图中镜头越过门槛，末图右边是窗。',
+             'scene_relation':'new','change_degree':'unknown','place_relation':'changed',
+             'arrival_kind':'穿过空间边界','arrival_detail':'镜头越过门槛','observer_motion':'平移',
+             'observer_basis':'最近两图中镜头越过门槛，门框从前方到了侧后方。'}
+    result = VisionModel.validate_observation(value, has_history=True, window=True)
+    assert result['place_relation'] == 'changed'
+    assert result['change_reason'] == result['observer_basis']
+    assert '越过' not in result['description']
+    old_crossing = {**value,'observer_basis':'最近两图窗框位置保持不变。'}
+    assert VisionModel.validate_observation(old_crossing, has_history=True, window=True)['place_relation'] == 'unknown'

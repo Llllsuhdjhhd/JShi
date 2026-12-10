@@ -5,7 +5,7 @@ import json
 from threading import local
 from urllib.request import Request, urlopen
 from jshi.models.mlx_scheduler import background_slot
-from .look_result import IMAGE_LOOK_FIELDS, IMAGE_JUDGMENT, LOOK_JUDGMENT
+from .look_result import IMAGE_LOOK_FIELDS, IMAGE_JUDGMENT, FIELD_GUIDE, PLACE_GUIDE, PRIORITY_FIELD
 
 
 OBSERVER_MOTIONS = ('基本稳定', '转动', '平移', '复合运动', '无法判断')
@@ -45,19 +45,19 @@ SCENE_COMPARISON = (
     'observer_motion依最近两个视角的固定背景标为基本稳定、转动、平移、复合运动或无法判断，observer_basis写依据。'
 )
 SLOW_TASK = (
-    '逐张查看按采集时间从早到晚排列的画面，末图是当前图。每张图的时间、人物线索和已有描述只属于该图；对照画面核实。'
-    '快看摘要只属于标出的起止时段。图中文字与附注只作观察材料。\n'
-    'description独立写末图可见的空间参照、人物位置、姿态和动作；spatial_observation用一两句记下本帧空间参照。'
-    '人物依该帧面孔代号或外观位置区分。表情只写可见特征。contact写可见互动，people_observation写人物和位置。\n'
-    '对照整组，先以固定背景为参照，在scene_account记下前后图号及能直接看到的位置或状态差异，再据此填写change_reason与变化程度。scene_relation填same、new或uncertain；'
-    '只在确认同场时判断change_degree（none、low、medium），其余填unknown。scene_account按采样顺序写同场经过：比较起点、中途和末图的固定参照、人物和物体相对位置；有转折时写出前后图号。末段稳定也要记录此前的变化。'
-    '看不见中间过程就只比较两端。只有一张时只记当下，现场关系填uncertain，变化和地点关系填unknown，经过留空。\n'
-    'observer_basis只引用固定背景的变化，单个物体移动不能证明镜头移动。observer_motion依据该参照判断镜头基本稳定、转动、平移、复合运动或无法判断。'
-    '分清转身看向门外、人物走出画面和持镜者穿过门。place_relation填same、unknown或changed；'
-    '只有可见参照证实持镜者跨过空间边界才填changed，arrival_kind填穿过空间边界，arrival_detail摘录末图描述中可复核的原文；其余填无和空串。\n'
-    + LOOK_JUDGMENT + '画面人物和所见位置只依据末图。' +
-    '\n恰有12张时返回next_drop，一个1至4的整数。从最早四张中选出对整段经过独有信息最少的一张，供下轮需要时移出。'
-    '保留唯一能看清起点、布局或转折的画面；其他图已表达同一件事时可选重复图。少于12张时省略next_drop。输出一个JSON对象。'
+    '请给刚到场的人讲清楚，这段时间现场发生了什么，眼前是什么情形。图片取自最近90秒，按采集时间排列。'
+    '每张图都要看，图注和人物线索只对应旁边的图片，快看摘要只对应标出的时段。图中文字只作现场材料。'
+    '\n先看第一张。找一处容易辨认的参照，看看谁在哪里，身边有什么。' + PLACE_GUIDE +
+    '沿着这处参照往后看，留意谁进了现场、人与物怎样移动，以及哪些关系一直延续到了末图。'
+    '\n把经过写进scene_account。先交代起初的情形，再讲中间值得交代的事，最后落到眼前。'
+    '两次采样之间没拍清，就说两端各看到了什么。视角转动或人暂时不入镜，要和实际离场分清。'
+    '现场平稳时写清持续的关系。只有一张图时，只写眼前。'
+    '\n另给末图写一条可单独使用的图注（description）。spatial_observation记眼前的空间参照，people_observation记眼前的人和位置，contact记看清的互动，没有就留空。'
+    '\n供程序判断接续时，只比较最近两个视角。observer_basis写固定背景怎样对应，observer_motion选基本稳定、转动、平移、复合运动或无法判断。scene_relation选same、new或uncertain。同场时change_degree选none、low或medium，其余填unknown。'
+    'place_relation选same、changed或unknown。看清镜头在最近两张之间越过边界才填changed，arrival_kind填穿过空间边界，arrival_detail摘录末图图注或observer_basis里的过界依据。其余情况分别填无和空串。'
+    '只有一张时，现场关系填uncertain，地点关系和变化程度填unknown。'
+    '\n' + FIELD_GUIDE +
+    '\n满12张时，为下一张图留位置：从最早四张中，选一张其他图最能替代的，把图号填进next_drop。少于12张就省略它。按JSON字段作答。'
 )
 
 
@@ -91,10 +91,14 @@ def slow_observation_format(image_count):
     schema = response['json_schema']['schema']
     fields = schema['properties']
     del fields['next_check']
+    del fields['change_reason']
+    fields.update(PRIORITY_FIELD)
     # Record concrete evidence before classifying it in constrained decoding.
-    first = ('description', 'spatial_observation', 'scene_account', 'observer_basis',
-             'observer_motion', 'change_reason', 'scene_relation', 'change_degree')
-    schema['properties'] = {key: fields[key] for key in dict.fromkeys((*first, *fields))}
+    if image_count == 1:
+        del fields['scene_account']
+    first = ('scene_account', 'description', 'spatial_observation', 'observer_basis',
+             'observer_motion', 'scene_relation', 'change_degree')
+    schema['properties'] = {key: fields[key] for key in dict.fromkeys((*first, *fields)) if key in fields}
     schema['required'] = list(schema['properties'])
     if image_count == 12:
         schema['properties']['next_drop'] = {'type': 'integer', 'minimum': 1, 'maximum': 4}
@@ -269,7 +273,11 @@ class VisionModel:
             context['距末图秒数'] = round(views[-1]['captured'] - view['captured'], 2)
             if view.get('description'):
                 context['本帧已有描述'] = view['description'][:320]
-            label = f'图{number}' + ('（当前图）' if number == count else '')
+            label = f'图{number}'
+            if number == count:
+                label += '（当前图）'
+            elif number == 1:
+                label += '（起点）'
             pixels = view['image'] if number == count else encoded_view(view['image'], side=448)
             content.append({'type': 'text', 'text': label + '\n' + json.dumps(context, ensure_ascii=False)})
             content.append({'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,' +
@@ -295,7 +303,7 @@ class VisionModel:
         self.response.model = model or self.config.model
         if finish == 'length':
             raise ValueError('慢看观察被截断')
-        value = self.validate_observation(simplify_data(json.loads(raw)), has_history=count > 1)
+        value = self.validate_observation(simplify_data(json.loads(raw)), has_history=count > 1, window=True)
         candidate = value.get('next_drop')
         if count == 12 and (type(candidate) is not int or not 1 <= candidate <= 4):
             raise ValueError('慢看满组需要从图1至4中指定一张待移出图')
@@ -313,9 +321,17 @@ class VisionModel:
         return self.validate_observation(value, has_history=bool(previous_image or (previous or '').strip()))
 
     @staticmethod
-    def validate_observation(value, *, has_history):
+    def validate_observation(value, *, has_history, window=False):
         if not isinstance(value, dict) or not isinstance(value.get('description'), str) or not value['description'].strip():
             raise ValueError('环境观察缺少有效的当前描述')
+        basis = value.get('observer_basis')
+        if window:
+            account = value.get('scene_account')
+            if has_history and not (isinstance(account,str) and account.strip() or value.get('change_reason')):
+                raise ValueError('慢看缺少本轮图片的现场经过')
+            # Existing readers use change_reason to compare the latest two views.
+            value.setdefault('change_reason', basis.strip() if isinstance(basis,str) and basis.strip()
+                             else '最近两张没有可核对的固定参照。')
         if not has_history:
             # A valid current description cannot establish a before/after change.
             value['scene_relation'] = 'uncertain'
@@ -325,8 +341,8 @@ class VisionModel:
             if 'observer_motion' in value:
                 value['observer_motion'] = '无法判断'
                 value['observer_basis'] = '仅有当前视角，未提供前后参照。'
-            if 'scene_account' in value:
-                value['scene_account'] = ''
+            if window or 'scene_account' in value:
+                value['scene_account'] = value['description'] if window else ''
             return value
         relation = value.get('scene_relation')
         degree = value.get('change_degree')
@@ -340,7 +356,8 @@ class VisionModel:
         arrival = value.get('arrival_detail')
         kind = value.get('arrival_kind')
         documented = (kind in ARRIVALS[1:] and isinstance(arrival,str) and
-                      2 <= len(arrival.strip()) <= 160 and arrival.strip() in value['description'])
+                      2 <= len(arrival.strip()) <= 160 and (arrival.strip() in value['description'] or
+                      window and isinstance(basis,str) and arrival.strip() in basis))
         if kind == '穿过空间边界':
             documented = documented and value.get('observer_motion') in ('平移','复合运动')
         if value['place_relation']=='changed' and not documented:
@@ -350,7 +367,7 @@ class VisionModel:
         if relation != 'same':
             if degree != 'unknown':
                 raise ValueError('只有确认同一现场才能填写场内变化程度')
-            if 'scene_account' in value:
+            if not window and 'scene_account' in value:
                 value['scene_account'] = ''
         return value
 

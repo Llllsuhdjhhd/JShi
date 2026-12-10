@@ -327,6 +327,11 @@ def recent_field(store, subject, *, anchor_frame=None, label=None, include_ancho
             record = json.loads(last['field_record'] or '{}')
             since = record.get('scene_since')
             covered = since in source_times and since <= last['captured']
+            if record.get('scene_account_sources') and isinstance(since, (int,float)):
+                from .slow_window import WINDOW_SECONDS
+                # Archived video samples have a capture time but no standalone frame row.
+                covered = (since <= last['captured'] and anchor['captured'] - since <= WINDOW_SECONDS
+                           and any(r['frame'] == last['frame'] for r in record['scene_account_sources']))
             if covered and record.get('scene_account'):
                 first_age = round(anchor['captured']-since, 1)
                 last_age = round(anchor['captured']-last['captured'], 1)
@@ -368,6 +373,8 @@ def recent_field(store, subject, *, anchor_frame=None, label=None, include_ancho
             if include_anchor and tags:
                 heading += '（' + '；'.join(tags) + '）'
             reason = row['change_reason'] if row['change_degree'] in ('medium', 'high', 'low') else ''
+            if reason == record.get('scene_account'):
+                reason = ''
             reason = _clip(reason, share // 3)
             tail = '；变化：' + reason if reason else ''
             heading = _clip(heading, max(12,share // 3)) + '：'

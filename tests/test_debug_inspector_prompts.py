@@ -6,9 +6,9 @@ import subprocess
 import sys
 
 from jshi.situation.organizer import FIELD_TASK, field_contract
-from jshi.vision.brief_model import FIVE_FRAME_TASK
+from jshi.vision.brief_model import FIELD_COMPARISON, FIVE_FRAME_TASK, OBSERVATION
 from jshi.vision.fixed_room import ROOM_REVIEW_TASK
-from jshi.vision.look_result import look_schema
+from jshi.vision.look_result import LOOK_FORMAT, look_schema
 from jshi.vision.model import SLOW_TASK, observation_format, slow_observation_format
 
 INSPECTOR = Path(__file__).resolve().parents[1] / 'tools/debug_inspector'
@@ -32,6 +32,10 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     assert json.loads(five[1]['text']) == look_schema(5)
     for variant, image_count in zip(variants[1:4], [1, 2, 1]):
         assert json.loads(variant['parts'][1]['text']) == look_schema(image_count)
+    for group in (variants[1:4], variants[4:]):
+        for variant, task in zip(group, (OBSERVATION, FIELD_COMPARISON, FIELD_COMPARISON)):
+            assert task in variant['parts'][0]['text']
+    assert all(LOOK_FORMAT in v['parts'][0]['text'] for v in variants[1:4])
     assert not set(rows).intersection({'P10-21.0','P10-23.0','P10-24.0'})
     slow, = rows['P10-20.0']['current']
     assert SLOW_TASK in slow['parts'][0]['text']

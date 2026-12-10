@@ -631,7 +631,7 @@ def test_spatial_observation_reads_current_camera_evidence_and_separates_identit
         assert not spatial_observation({**older,**overridden})
     text = '近处是折线形的混凝土顶面。'
     model = VisionModel(store.config)
-    model.observe = lambda *a,**kw: {'description':'视野集中在交谈者身上。','spatial_observation':text,
+    model.observe_window = lambda *a,**kw: {'description':'视野集中在交谈者身上。','spatial_observation':text,
         'scene_relation':'same','change_degree':'low','change_reason':'顶面与上次相符。'}
     service = VisionService(store,store.config,model)
     try:

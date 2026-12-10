@@ -14,23 +14,24 @@ from .questions import LABELS, CLOSED
 FIELD_TASK = (
     '整理一份持续更新的环境场。只据给出的独立材料和旧场，不用此前的判断证明自己。'
     '输出检查、现场人物、概况、栏目和疑问。新材料的栏目是观察者的投稿位置，按实际内容整理。'
-    '按本次证据填写检查，状态取已确认、待确认、不适用。'
+    '\n\n按本次证据填写检查，状态取已确认、待确认、不适用。'
     '地点不清就待确认。有发话、接话等交谈证据但认不出对象就待确认。仅面朝镜头、注视或站在附近只说明在场；没有交谈证据时交谈对象填不适用。待确认的缺口直接问想弄清的事，如“镜头所在的是哪个房间？”。'
     '地点检查到具体房间。仅有家具和室内布局可以描述环境，具体房间仍待确认。房间回认或明确的地点陈述可支持确认。复核已确认所在房间且没有独立反证时沿用。'
     '每项检查的依据性质取直接依据、沿用、证据不足或反证。沿用指保持上次同项检查的状态。刚收到的房间复核能解开地点疑问时是直接依据。固定结构不符或实际跨门可作地点反证。普通观察没提房名、杯子移动都只能沿用原确认。'
-    '分别记画面所见，不要求机位坐标。换人物不代表换地点。人不入镜可能仍在现场。'
+    '\n\n分别记画面所见，不要求机位坐标。换人物不代表换地点。人不入镜可能仍在现场。'
     '现场人物数组按对象记录，字段为对象、在场（现在在场、只听见、暂未看见、确认离场）、最后所见、'
     '身份、候选、过去关系、交往（正在交谈、可能互动、在场未互动）、观察、推测、依据。'
     '画面人物为可见时，必须为本次看见的人返回“现在在场”的行，引用该次材料并写所见位置。对应得上才沿用此前对象，对应不清可记未辨认的人。后来未入镜的人标暂未看见，只有独立离场证据才标确认离场。仅有外观时身份填未知、候选留空。可能去向及理由放推测，未知留空。'
-    '概况供人直接阅读。所处环境写能接续的布局和地点认识；现场人物与关系写本轮关系，具体人员已列人物表；近期过程只写影响现场的变化。'
+    '\n\n概况供人直接阅读。所处环境写能接续的布局和地点认识；现场人物与关系写本轮关系，具体人员已列人物表；近期过程只写影响现场的变化。'
     '环境栏只写空间和固定布局，人脸细节归人物栏。近期过程写现场发生的具体动作或转变；重新认出物品、增加材料、修订判断都不是现场事件，无事件留空。'
     '对照上版概况，把本轮同栏新增事实融入完整短段。仍在同一空间时，较早看清的布局即使暂时移出镜头也要保留。首次有依据就形成概况。每个变动栏目给一项，含栏目、内容、依据。'
     '同栏只有刷新或复述就省略该栏概况。此前内容已失效时内容留空。没有可写的关系或经过时省略该项，不填“无”。E、F、Q代号只能用于关联字段，人物用轨迹或可区分的现场描述。上次会话和较早采集的材料只在当前证据支持时接续。正文不列时间戳、来源和采样清单。'
-    '快慢看已给出视觉增量时，按视觉模型的新发现更新概况，刷新沿用旧认识，人物可见性单独更新。这些材料由程序按原判登记，栏目数组省略相应项。'
+    '\n\n快慢看的观察写的是一段时间里发生的事。顺着采样时间读到末图，人物是否在场以末图为准。'
+    '有现场事件时，可以用这段观察更新近期过程。新发现由程序登记一次，栏目数组省略相应项。立即整理原因供你定位需要核对的事，依据仍取自观察。'
     '其他材料另输出栏目数组，每项含栏目、内容、归入、依据，栏目取所处环境、现场人物与关系、近期过程。'
     '用归入表示是否有新发现。旧事实能涵盖本次观察就选它的F代号，刷新有效时间。有独立的新事实就选“新增”，内容只写原先尚不知道的部分。'
     '例如旧事实F1为“窗旁有椅子”，又见“座椅靠着窗户”，应刷新F1，概况留空。随后首次看到门外有坡道才新增“门外有坡道”，环境概况同时保留椅子和坡道。两次都没有现场事件，近期过程不填。'
-    '地点、交谈对象的疑问由对应检查登记一次。不适用时不提出该项疑问。其他疑问具体到所指的人或事。疑问数组每项含对象、问题、已有依据、缺口、优先级、处理、依据。处理取保留、部分解答、关闭或新建；'
+    '\n\n地点、交谈对象的疑问由对应检查登记一次。不适用时不提出该项疑问。其他疑问具体到所指的人或事。疑问数组每项含对象、问题、已有依据、缺口、优先级、处理、依据。处理取保留、部分解答、关闭或新建；'
     '思考反馈按所读版本、所指疑问或事实及新证据核实，部分解答写已知和仍待解；矛盾保留双方依据。'
     '旧问题带其问题代号，有新证据时补充或关闭。保留未被回答的旧问题，不用漏字段关闭。'
     '依据均为本轮新材料代号数组。同一画面的两份报告不构成两份独立证据。距末条秒数为正表示比这批材料更新，按对象和采集时点判断。只输出JSON对象。'
@@ -114,6 +115,7 @@ class FieldOrganizer:
         self.summaries = {}
         self.look_facts = {}
         self.session_for_time = session_for_time
+        self.urgent = {}
         self.pending = {}
         self.refreshes = {}
         self.fact_targets = {}
@@ -154,7 +156,9 @@ class FieldOrganizer:
                     self.latest[key] = row
             if len(self.latest) > 64:
                 self.latest = {k:v for k,v in self.latest.items() if time()-v.at <= 30}
-            if suggestion == '刷新' or look and not look['delta']:
+            if look and look.get('urgent_reason'):
+                self.urgent.setdefault(subject, []).append(row)
+            elif suggestion == '刷新' or look and not look['delta']:
                 key = (subject, session, source, row.capture, tuple(text), look and look['target'], look and look['visibility'])
                 if key not in self.refreshes or at >= self.refreshes[key].at:
                     self.refreshes[key] = row
@@ -250,13 +254,14 @@ class FieldOrganizer:
     def _drain(self):
         while True:
             with self.lock:
-                if self.closed or not (self.pending or self.refreshes):
+                if self.closed or not (self.urgent or self.pending or self.refreshes):
                     self.running = False
                     return
                 targets = []
-                if self.pending:
-                    subject = next(iter(self.pending))
-                    waiting = self.pending[subject]
+                queue = self.urgent or self.pending
+                if queue:
+                    subject = next(iter(queue))
+                    waiting = queue[subject]
                     batch = []
                     for row in waiting[:8]:
                         if row.session != waiting[0].session:
@@ -264,14 +269,15 @@ class FieldOrganizer:
                         batch.append(row)
                     del waiting[:len(batch)]
                     if not waiting:
-                        del self.pending[subject]
+                        del queue[subject]
                 else:
                     row = self.refreshes.pop(next(iter(self.refreshes)))
                     subject, batch = row.subject, [row]
                     targets = [self.fact_targets.get((subject,row.session,row.source,section)) for section in row.text]
             try:
-                if len(batch)==1 and batch[0].look and not batch[0].look['delta'] and self.store.refresh_look(batch[0]):
-                    continue
+                if len(batch)==1 and batch[0].look and not batch[0].look['delta'] and not batch[0].look.get('urgent_reason'):
+                    if self.store.refresh_look(batch[0]):
+                        continue
                 if not batch[0].look and targets and all(targets):
                     self.store.refresh_field_facts(subject, targets, row.at)
                 else:
@@ -281,7 +287,8 @@ class FieldOrganizer:
                 # newer observations to join the same short request on retry.
                 with self.lock:
                     if not self.closed:
-                        self.pending.setdefault(subject, [])[:0] = batch
+                        queue = self.urgent if batch[0].look and batch[0].look.get('urgent_reason') else self.pending
+                        queue.setdefault(subject, [])[:0] = batch
             except Exception as exc:
                 if self.on_error:
                     self.on_error(subject, exc)
@@ -359,6 +366,10 @@ class FieldOrganizer:
             if row.look:
                 material['新材料'][code]['视觉增量'] = {'判定':row.suggestion,'新发现':row.look['delta'],
                     '画面人物':row.look['visibility'],'所见位置':row.look['position']}
+                if 'since' in row.look:
+                    material['新材料'][code]['观察时长秒'] = round(row.at-row.look['since'], 2)
+                if row.look.get('urgent_reason'):
+                    material['新材料'][code]['立即整理原因'] = row.look['urgent_reason']
             if row.feedback:
                 f = row.feedback
                 target = next((q for q,uid in frozen['refs'].items() if uid==f.get('question_id')), None)
@@ -406,11 +417,15 @@ class FieldOrganizer:
             cited = [new[code] for code in overview['依据']]
             latest = max(cited,key=lambda r:r.at)
             text = overview['内容'].strip()
-            if all(r.look for r in cited) and not any(r.look['section']==section and r.look['delta'] for r in cited):
+            event_in_window = section == SECTIONS[2] and any(
+                r.look and r.look.get('since',r.at) < r.at and (r.look['delta'] or r.look.get('urgent_reason'))
+                for r in cited)
+            if all(r.look for r in cited) and not event_in_window and not any(
+                    r.look['section']==section and r.look['delta'] for r in cited):
                 continue
             new_fact = any(update['栏目']==section and update['处理']=='新增'
                            and set(overview['依据']).intersection(update['依据']) for update in updates)
-            if text and (_REQUEST_REFERENCE.search(text) or section==SECTIONS[2] and not new_fact):
+            if text and (_REQUEST_REFERENCE.search(text) or section==SECTIONS[2] and not (new_fact or event_in_window)):
                 continue
             if section not in summaries or latest.at >= summaries[section]['at']:
                 prior_basis = summaries.get(section,{}).get('basis',[])
@@ -575,6 +590,8 @@ class FieldOrganizer:
         with self.lock:
             self.closed = True
             self.pending.clear()
+            self.urgent.clear()
+            self.refreshes.clear()
         self.executor.shutdown(wait=True, cancel_futures=True)
 
 

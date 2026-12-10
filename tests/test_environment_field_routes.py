@@ -292,3 +292,44 @@ def test_visual_models_own_deltas_and_share_scoped_refresh_targets(tmp_path):
         assert not worker.summary('stone',stamp-2,'cam',8).targets
     finally:
         worker.close()
+
+
+def test_new_arrival_reaches_organizer_ahead_of_routine_work_without_a_new_fact(tmp_path):
+    from jshi.situation.organizer import FieldOrganizer
+    from jshi.vision.look_result import look_decision
+
+    db = tmp_path / 'field.sqlite'
+    store = SituationStore(db)
+    calls, errors = [], []
+    account = '起先只有一人在桌边，后来另一人走到桌旁，两人现在面对面。'
+    reason = '第二人走进了房间。'
+
+    def organize(task, *, material, response_schema):
+        row = material['新材料']['E1']
+        calls.append(row)
+        return {'检查':{'地点':{'状态':'待确认','依据性质':'证据不足','依据':['E1'],'缺口':'这里是哪里？'},
+                      '交谈对象':{'状态':'不适用','依据性质':'直接依据','依据':['E1'],'缺口':''}},
+                '现场人物':[], '栏目':[], '疑问':[],
+                '概况':[{'栏目':EVENTS,'内容':account,'依据':['E1']}] if row.get('立即整理原因') else []}
+
+    worker = FieldOrganizer(store, QuestionLedger(db), organize, on_error=lambda subject,exc: errors.append(exc))
+    gate = Event()
+    worker.executor.submit(gate.wait,5)
+    at = time()
+    try:
+        worker.submit('other','visit','固定场景','ordinary',at,{PLACE:'窗边有一把椅子。'})
+        decision = look_decision({'栏目':'人物','新发现':'','参照':0,'画面人物':'可见','所见位置':'桌旁',
+                                  '立即整理原因':reason},None)
+        decision['look']['since'] = at-2
+        worker.submit('stone','visit','快看','arrival',at,{PEOPLE:account, **decision})
+        gate.set()
+        worker.executor.submit(lambda:None).result(timeout=5)
+        assert not errors
+        assert [row['来源'] for row in calls] == ['快看','固定场景']
+        assert calls[0]['立即整理原因'] == reason and calls[0]['观察时长秒'] == 2
+        snap = store.current('stone','visit')
+        assert snap['environment_assessment']['概况'][EVENTS]['text'] == account
+        assert not snap.get('environment_material')
+    finally:
+        gate.set()
+        worker.close()
