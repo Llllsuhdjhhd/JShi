@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from copy import copy
+from copy import copy, deepcopy
 import json
 import re
 import unicodedata
@@ -389,6 +389,10 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             if not r.get('overlap') and r.get('source') != 'visual_environment' and r.get('person_scope') != 'unaligned_cloud_span' else r for r in batch]
     thin, payload, _, source_ids = gate._build_material(batch, context, delivery)
     snapshot = build_snapshot(payload, batch, delivery, source_ids=source_ids)
+    field_reading = delivery.get('_situation_material')
+    if mode == 'split' and field_reading and '当前环境场' in field_reading:
+        field_reading = deepcopy(field_reading)
+        snapshot['split_field'] = field_reading
     if mode == 'split' and getattr(gate, 'capability_process', None) is not None:
         from .jev_material import apply_split_image_policy
         apply_split_image_policy(snapshot, gate.capability_process)
@@ -666,7 +670,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             if ('反馈' in output['properties'] and isinstance(data.get('question_update'),dict)
                     and data['question_update'].get('action')=='ask'):
                 from jshi.situation.questions import question_schema
-                material = delivery.get('_situation_material') or {}
+                material = field_reading or {}
                 displayed = material.get('当前环境场',material.get('环境场四部分',{})).get('未解疑问',{})
                 legacy = question_schema(displayed,materials=material.get('本轮可引用材料',()))
                 validation_schema = {**validation_schema,'properties':{**validation_schema['properties'],'question_update':legacy}}
@@ -744,14 +748,14 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             output['properties'][field]['anyOf'].append(text_schema(160))
         if combined:
             output['required'] = [*schema['required'], field]
-        extension = delivery.get('_situation_material')
+        extension = field_reading
         def with_situation(stage, system, user):
             if 'face_name_answer' in output['properties']['items']['items']['properties']:
                 system += '\n\n' + FACE_BINDING_TASK
             if extension:
                 from .situation import instructions, output_properties
                 output['properties'].update(output_properties(extension))
-                # Only the chat entry sees this reading. V1 identifies the current
+                # Only the entry selects decision references. V1 identifies the current
                 # observation; V0 independently acknowledges a pending visual cue.
                 citations = output['properties']['decision_refs']
                 allowed = set(citations['items']['enum']) | set(extension['本轮可引用材料'])
@@ -937,7 +941,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         accepted = replace(accepted, field_feedback=tuple(entry.pop('反馈', ())), situation_update=entry.pop('situation_update', None),
                            question_update=entry.pop('question_update',None))
         from .situation import pending_question_material
-        snapshot['open_questions'] = pending_question_material(delivery.get('_situation_material'), accepted.question_update,
+        snapshot['open_questions'] = pending_question_material(field_reading, accepted.question_update,
                                                               guard=getattr(gate, '_situation_guard', None))
         # Carry the program's acoustic confirmation to preparation and main,
         # rather than leaving a contradictory model identity in shared material.

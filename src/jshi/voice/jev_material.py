@@ -382,8 +382,13 @@ def split_handoff_text(snapshot, entry, *, floor_available=False):
                        and not any(row.get('overlap') for row in snapshot['lines'])
                        and (floor_available or state.get('state') not in {'thinking', 'playing', 'queued', 'paused'}))
     waiting = snapshot['waiting'] if may_acknowledge else {}
+    # Use the first step's working view. Output permissions and feedback evidence
+    # codes belong to the first decision, not the handoff.
+    reading = {key: value for key, value in snapshot.get('split_field', {}).items()
+               if key != '本轮可引用材料'}
     return blocks([('本次处理原话', lines), ('第一步已采纳的结论', conclusion),
                    ('环境场的待解疑问', snapshot.get('open_questions')),
+                   ('第一步冻结的环境场依据', reading),
                    ('本批引用的旁证', supporting), ('本轮信封现场材料', field),
                    ('交往片场', snapshot['scene']), ('第一步引用的现场记录', events),
                    ('表达状态与时间依据', timing), ('有效观察', snapshot['environment']),

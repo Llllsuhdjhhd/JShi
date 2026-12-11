@@ -19,7 +19,7 @@ import subprocess
 import tempfile
 import wave
 
-from prompt_catalog import current_requests, native_entry, prompt_usage
+from prompt_catalog import current_requests, native_entry, prompt_usage, section
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -285,6 +285,11 @@ def collect_prompts(versions, roots=()):
         result = record(path, code, name, GROUPS.get(code[:3], '其他'), code=code,
                         format=('已收录正文' if current else '仅登记组成') if code not in retired else '',
                         overview=(review['purpose'] if review else prompt_usage(code)), current=current, text=content, **usage)
+        guide = section(content, '分步模式的材料与读法')
+        if guide:
+            for variant in current:
+                if code != 'P10-30.0' or variant['label'] in ('环境场与待整理证据 · 常规入口','模式一 · 常规分步'):
+                    variant['materialGuide'] = guide.strip()
         if review:
             result['review'] = review
         if code == 'P10-80.0' and (legacy := native_entry(content, 2)):

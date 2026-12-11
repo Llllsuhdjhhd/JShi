@@ -900,15 +900,25 @@ def test_null_or_omitted_reply_details_transfer_without_speaking(first_front):
 def test_handoff_is_main_only_and_uses_the_first_steps_snapshot(mode):
     delivery = {'state': 'playing', 'jev_scene': '交接前的交往片场',
                 'waiting': {'allowed': True, 'levels': {'L1': {'expected_seconds': 6, 'max_chars': 7}}}}
+    original_field = {'当前环境场': {'所处环境': {}, '现场人物': {}, '关系': {}, '近期经过': {}, '未解疑问': {}},
+                      '环境场版本': 7, '待整理证据': [{'引用': 'D1', '线索': '交叉后只看见人在门旁'}],
+                      '近半小时变化': {'变化': [{'内容': '此前从货架走向门口'}]}, '本轮可引用材料': ['I1']}
+    delivery['_situation_material'] = deepcopy(original_field)
     receipts = []
 
     def apply_control(result):
+        reading = delivery['_situation_material']
+        reading['环境场版本'] = 8
+        reading['待整理证据'][0]['线索'] = '两步之间才到的观察'
         receipts.append((result.control, result.process_refs, result.silent_operation))
         delivery['jev_scene'] = '模型请求之间才形成的新片场'
         return 5
 
     def handoff(request):
         assert receipts == [('stop', ('I1',), True)]
+        section = request.input_text.split('【第一步冻结的环境场依据】\n')[1].split('\n\n', 1)[0]
+        assert json.loads(section) == {k: v for k, v in original_field.items() if k != '本轮可引用材料'}
+        assert '两步之间才到的观察' not in request.input_text
         assert '交接前的交往片场' in request.input_text and '请求之间才形成' not in request.input_text
         assert not request.input_parts
         schema = json.loads(request.system_extra.split('\nJSON Schema：')[1])
@@ -923,6 +933,8 @@ def test_handoff_is_main_only_and_uses_the_first_steps_snapshot(mode):
     assert result.control_applied and result.applied_epoch == 5 and result.silent_operation
     assert result.route == 'main' and result.main_prompt_hint['level'] == 1
     assert not result.direct_reply and not result.waiting_reply
+    first = model.requests[0].input_text.split('【环境场与本轮依据】\n')[1].split('\n\n', 1)[0]
+    assert json.loads(first) == original_field
 
 
 @pytest.mark.parametrize('expired', [False, True])

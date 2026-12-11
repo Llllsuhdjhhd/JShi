@@ -26,6 +26,19 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
         assert all(row['review'][key].strip() for key in ('purpose', 'basis', 'advice')), code
         assert row['current'] or row['status'] == '已退役', code
 
+    for variant in rows['P10-30.0']['current']:
+        if variant['label'] in ('环境场与待整理证据 · 常规入口', '模式一 · 常规分步'):
+            assert '交往片场尚未整理的事件' in variant['materialGuide']
+            assert 'P60-10.0' in variant['materialGuide']
+            assert '按本轮原话核对环境场、信封和交往片场' in variant['parts'][0]['text']
+        else:
+            assert 'materialGuide' not in variant
+    assert '第一步冻结的环境场依据' in rows['P10-35.0']['current'][0]['parts'][1]['text']
+    writer = rows['P60-10.0']['current'][0]
+    assert '实际交付记录' in writer['materialGuide']
+    assert '本轮只整理交往片场。' in writer['parts'][0]['text']
+    assert '当前环境场' in writer['parts'][1]['text']
+
     variants = rows['P10-22.0']['current']
     assert len(variants) == 7
     five = variants[0]['parts']

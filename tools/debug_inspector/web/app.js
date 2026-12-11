@@ -228,7 +228,8 @@ function inline(parent, text) {
         const filename = target.split("/").pop().replace(/\.(?:json|md)(?:#.*)?$/, "");
         parent.append(link(title, hash("history", "", filename)));
       } else if (code && !whole.startsWith("!")) {
-        parent.append(link(title, hash("prompts", "", code)));
+        const targetRow = isPromptView(view) && rows.find(row => row.code === code);
+        parent.append(link(title, targetRow ? hash(view, targetRow.id) : hash("prompts", "", code)));
       } else {
         const span = element("span", "", title);
         span.title = target;
@@ -359,6 +360,9 @@ function renderCurrentPrompt(row, panel) {
       option.setAttribute("aria-pressed", String(index === selectedMode));
     }
     body.replaceChildren();
+    if (variant.materialGuide) {
+      body.append(element("h3", "section-title", "分步模式的材料与读法"), markdown(variant.materialGuide));
+    }
     if (variant.condition) body.append(element("p", "prompt-condition", variant.condition));
     let mainCount = 0;
     let hasOptional = false;
