@@ -15,7 +15,7 @@ def record(store, item, run, people):
     """Keep recent measurements in the vision store; publishing never consumes them."""
     samples = [
         [p['track'], p['segment_start'], p['first_position'], center(p['box']),
-         p['identity_status'], p['first_frame']]
+         p['identity_status'], p['first_frame'], p.get('object_id') if p['identity_status']=='confirmed' else None]
         for p in people if p['presence'] == 'present'
     ]
     with store.db() as db:
@@ -50,11 +50,13 @@ def read(store, subject, frame, since=None):
     cutoff = max(at-WINDOW, since if since is not None else end['captured']-DELIVERY_INTERVAL)
     for r in rows:
         visible = set()
-        for track, start, origin, point, status, first_frame in json.loads(r['samples']):
+        for sample in json.loads(r['samples']):
+            track, start, origin, point, status, first_frame = sample[:6]
+            owner = sample[6] if len(sample) > 6 else None
             key = (track, start)
             visible.add(key)
-            paths[key].append((r['captured'], r['frame'], point, origin, status, first_frame))
-    descriptions, refs = [], []
+            paths[key].append((r['captured'], r['frame'], point, origin, status, first_frame, owner))
+    descriptions, refs, segments = [], [], []
     for (track, start), points in paths.items():
         last = points[-1]
         if last[0] < cutoff and (track, start) not in visible:
@@ -74,6 +76,18 @@ def read(store, subject, frame, since=None):
         if finish != route[-1]:
             route.append(finish)
         refs.extend((points[0][5], last[1]))
+        # Only bind the interval actually covered by this observation; a long-lived
+        # track's original starting point remains available in the descriptive path.
+        covered = [p for p in points if cutoff <= p[0] <= at]
+        if covered:
+            middle = max(covered, key=deviation)
+            samples = [covered[0], middle, covered[-1]] if deviation(middle) >= 25 else [covered[0], covered[-1]]
+            owners = {p[6] for p in covered if p[6]}
+            segments.append({'run':end['run'], 'track':track, 'start':start, 'from':covered[0][0],
+                             'to':covered[-1][0], 'points':[p[2] for p in samples],
+                             'frames':list(dict.fromkeys(p[1] for p in samples)),
+                             'confirmed_owner':next(iter(owners)) if len(owners)==1 else None,
+                             'conflict':len(owners)>1 or any(p[4]=='conflict' for p in covered)})
         def region(point):
             x, y = point
             horizontal = '左侧' if x < 34 else '右侧' if x > 66 else '中部'
@@ -88,4 +102,4 @@ def read(store, subject, frame, since=None):
     refs.append(rows[-1]['frame'])
     return {'text':'轨迹（相对观察末刻，画面中心百分比）：' + ('；'.join(descriptions) or '未检出可见人体') +
                    f'。测量截至{end["captured"]-at:+.1f}秒。',
-            'evidence':list(dict.fromkeys(refs)), 'captured':end['captured']}
+            'evidence':list(dict.fromkeys(refs)), 'captured':end['captured'], 'segments':segments}

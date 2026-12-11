@@ -204,6 +204,8 @@ def situation_material(process, current):
             from jshi.situation.field_journal import uncovered
             state = snap['field_state']
             text.append('【已收到的待整理证据】'+json.dumps(uncovered(state,((current.visual_snapshot or {}).get('frame'),)),ensure_ascii=False))
+            if state.get('period', {}).get('变化'):
+                text.append('【近半小时变化】'+json.dumps(state['period'],ensure_ascii=False,separators=(',',':')))
             if state.get('experience'):
                 text.append('【人物与地点历史经验】'+json.dumps(state['experience'],ensure_ascii=False))
         if 'field_feedback_version' in snap:

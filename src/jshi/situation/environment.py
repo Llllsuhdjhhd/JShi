@@ -397,6 +397,7 @@ class EnvironmentField(FieldInbox):
         batch = {'E' + str(i): row for i, row in enumerate(rows, 1)}
         metas = {k: json.loads(r['meta']) for k, r in batch.items()}
         from .place_recall import recognize
+        from . import field_continuity as continuity
 
         verified = {}
         for key, row in batch.items():
@@ -417,6 +418,8 @@ class EnvironmentField(FieldInbox):
                 [r for r in facts if r['id'] in important]
                 + [r for r in facts if r['id'] not in important][:80]
             )
+            journal.attach_events(db, subject, session, targets)
+            period, predecessors = continuity.recent(db, subject, session, latest, targets)
             history = field_experience.recall(db, subject, field_experience.anchors(metas.values()))
             past = {}
             if not facts:
@@ -441,7 +444,7 @@ class EnvironmentField(FieldInbox):
         paths = {}
         for key, row in batch.items():
             m = metas[key]
-            if self.trajectory_reader and row['source'] in ('快看', '慢看') and not row.get('carry'):
+            if self.trajectory_reader and row['source'] in ('快看', '慢看'):
                 query = (m.get('sample_frame') or row['event'], m.get('observed_since'))
                 if query not in paths:
                     paths[query] = self.trajectory_reader(subject, *query)
@@ -453,6 +456,23 @@ class EnvironmentField(FieldInbox):
                 for ref in path['evidence']:
                     if ref not in path_images and (image := self.original(subject, ref)):
                         path_images[ref] = image
+        aligned = {k:m['aligned_path'] for k,m in metas.items() if m.get('aligned_path')}
+        # The person lane keeps a copy of delivered intervals even if the camera
+        # history expires before this visual batch can run.
+        missing = {k for k,r in batch.items() if r['source'] in ('快看','慢看')
+                   and not aligned.get(k, {}).get('segments') and metas[k].get('capture_id')}
+        if missing:
+            earliest = min(metas[k].get('observed_since',batch[k]['captured']) for k in missing)
+            with self.store._transaction() as db:
+                saved = [json.loads(r[0]) for r in db.execute(
+                    "select meta from field_inputs where subject=? and session=? and source='人物' and captured between ? and ?",
+                    (subject,session,earliest,latest+2))]
+            for k in missing:
+                end = batch[k]['captured']
+                lower = metas[k].get('observed_since',end)
+                aligned[k] = {'segments':[part for m in saved if m.get('capture_id') == metas[k]['capture_id']
+                                          for part in m.get('segments', ()) if lower <= part['from'] <= part['to'] <= end]}
+        segments, by_input = continuity.candidates(aligned)
         pictures = {
             ref: '图' + str(i)
             for i, ref in enumerate(dict.fromkeys(ref for m in metas.values() for ref in (*m['evidence'], *m.get('aligned_path', {}).get('evidence', []))), 1)
@@ -468,6 +488,8 @@ class EnvironmentField(FieldInbox):
                 '相对本批末条秒': round(row['captured'] - latest, 1),
                 '共同出处': [pictures[r] for r in meta['evidence']],
             }
+            if key in by_input:
+                item['同期可选轨迹段'] = by_input[key]
             if row.get('carry'):
                 item['旧轮待核'] = True
             if path := meta.get('aligned_path'):
@@ -536,6 +558,9 @@ class EnvironmentField(FieldInbox):
                 item['连续采样起点距批末秒'] = round(row['start'] - latest, 1)
             evidence[key] = item
         material = {'旧场': {k: journal.describe_fact(r) for k, r in targets.items()}, '新材料': evidence}
+        material['近半小时变化'] = period
+        if segments:
+            material['轨迹段'] = continuity.show_segments(segments, latest)
         if tracker and tracker['captured'] <= latest:
             material['最近人体取样'] = {'内容': tracker['text'], '距本批末秒':round(latest-tracker['captured'],1)}
         if history:
@@ -546,11 +571,11 @@ class EnvironmentField(FieldInbox):
                or (row['source'] == '人物' and field_tracks.anonymous(metas[key]))
                for key, row in batch.items()):
             from . import field_visual
-            answer = field_visual.settle(self.ask, material, batch, targets)
+            answer = field_visual.settle(self.ask, material, batch, targets, segments=segments, predecessors=predecessors)
         else:
             from .field_protocol import PLACE_ANSWER, place_answer_schema, place_answer_actions
 
-            schema = field_schema(batch, targets)
+            schema = field_schema(batch, targets, predecessors)
             place_answers = {}
             for key, item in evidence.items():
                 feedback = item.get('反馈', {})
@@ -565,6 +590,11 @@ class EnvironmentField(FieldInbox):
             answer = checked(self.ask, FIELD + (PLACE_ANSWER if place_answers else ''), material, schema)
             for key, feedback in place_answers.items():
                 answer[key] = place_answer_actions(key, batch[key], feedback, answer[key], targets)
+            for items in answer.values():
+                for item in items:
+                    prior = predecessors.get(item.pop('接续前段', None))
+                    if prior and prior['at'] <= max(batch[k]['captured'] for k in item['依据']):
+                        item['前段'] = prior['id']
         if not any(COLUMN[r['kind']] == PLACE for r in facts) and not any(
             item['操作'] in ('新增', '待核') and COLUMN.get(item.get('类别')) == PLACE
             for items in answer.values() for item in items

@@ -55,9 +55,12 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     assert ROOM_REVIEW_TASK in room['text']
     sequence = json.loads(schema['text'])['schema']['properties']['逐图']
     assert sequence['minItems'] == sequence['maxItems'] == 2
-    visual, general, place, tracks, first_view = rows['P10-29.0']['current']
+    visual, history, repair, refresh, general, place, tracks, first_view = rows['P10-29.0']['current']
     assert field_visual.TASK in visual['parts'][0]['text']
     assert json.loads(visual['parts'][1]['text'])['json_schema']['name'] == 'environment_visual_facts'
+    assert '接续前段' in history['parts'][1]['text']
+    assert field_visual.REFRESH_TASK in refresh['parts'][0]['text']
+    assert field_visual.LABEL_TASK in repair['parts'][0]['text']
     assert field_protocol.FIELD in general['parts'][0]['text']
     assert field_protocol.FIRST_VIEW in first_view['parts'][0]['text']
     assert field_protocol.PLACE_ANSWER in place['parts'][0]['text']

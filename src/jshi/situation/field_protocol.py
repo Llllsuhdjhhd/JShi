@@ -31,6 +31,7 @@ FIELD = (
     '现场人物一人一条。纯快慢看材料新建人物时，从给出的原文短句中选一处直接描述此人的依据作为对象；多人只记经过或关系。保留身份来历、首次或最后实见、可见或离场、位置、活动。'
     '分别记录观察、自述、候选和有依据的推测。人不入镜只说明暂未看见，确认离场要有经过现场边界的连续依据。轨迹号限本采集序列；交叉或遮挡后编号可能转到另一人身上。框和编号不足以确认离场、身份或人数。人物对象用可见外观和位置称呼。只有框或编号时沿用人体取样，关系未辨时可记疑问。'
     '人物按身份、在场、位置、活动填写。去向只写有依据的一种或几种，未提供本人原话就省去自述，未知可留空。关系填双方和可观察的联系。'
+    '沿采集时间对照近半小时变化，明确这次续上了哪一段、哪里发生了变化、哪处仍难接续。有接续前段字段时选直接相关的H号，新段或依据不足选无。'
     '关联经过可用旧经过F代号或本批形成该经过的E号，以便从人物、物品或关系引用同一出处。'
     '关系写清两端及来历；同一经过只登记一次。新发现与换角度才看清均可补充认识，只有实际动作才记经过。'
     '输入方的增量是建议。逐项判断新增、补充、修正、刷新、撤回、待核、已解决或不写。'
@@ -101,7 +102,7 @@ def frame_refs(rows):
     return {ref for row in rows for ref in json.loads(row['meta']).get('evidence', [row['event']])}
 
 
-def field_schema(inputs, targets):
+def field_schema(inputs, targets, predecessors=()):
     basis = ['目击', '识别结果', '推测', '历史经验', '待核']
     if not all(row['source'] in ('快看', '慢看', '人物', '固定场景') for row in inputs.values()):
         basis.append('自述')
@@ -129,6 +130,7 @@ def field_schema(inputs, targets):
     def variant(kinds, refs, operations, detail):
         return obj({'目标':choices(refs), '操作':choices(operations), '类别':choices(kinds),
                     **{k:v for k,v in change['properties'].items() if k not in ('操作','目标','类别')},
+                    **({'接续前段':choices(('无',*predecessors))} if predecessors else {}),
                     '细项':obj(detail), '关联经过':array(choices((*inputs,*event_refs)),4)})
 
     visual_only = all(row['source'] in ('快看', '慢看') for row in inputs.values())

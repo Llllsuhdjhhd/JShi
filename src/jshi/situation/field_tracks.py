@@ -67,6 +67,8 @@ def settle(store, subject, rows, ask):
     with store._transaction() as db:
         previous = _latest(db, subject, session)
         base = journal.version(db, subject)
+        from .field_continuity import recent
+        period, _ = recent(db,subject,session,ordered[-1]['captured'])
         last_capture = ''
         if previous:
             origin = db.execute(
@@ -115,7 +117,7 @@ def settle(store, subject, rows, ask):
         }
         if previous
         else None,
-        '本批取样': observations,
+        '本批取样': observations, '近半小时变化':period,
     }
     result = checked(
         ask, TASK, material, contract('environment_track_observations', fields)

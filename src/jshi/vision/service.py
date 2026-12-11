@@ -171,7 +171,7 @@ class VisionService:
         self._field_material(item.subject,item.frame,item.captured,'人物',{PEOPLE:text,'evidence':evidence,'capture_id':key[2],
             'owners':{p['object_id']:names.get(p['object_id'],'已确认人物') for p in persons
                       if p['object_id'] and p['identity_status']=='confirmed' and p['presence']=='present'},
-            'tracks':persons,'trajectory':True,'urgent':bool(identity_changed),'suggestion':'更新轨迹', 'material_id':f'{item.frame}:{stage}:{face_frame}', 'conflicts':conflicts})
+            'segments':path['segments'], 'tracks':persons,'trajectory':True,'urgent':bool(identity_changed),'suggestion':'更新轨迹', 'material_id':f'{item.frame}:{stage}:{face_frame}', 'conflicts':conflicts})
         self.person_delivery[item.subject] = (delivery_scope,item.captured if due else last[1],identity)
 
     def _room_material(self, subject, frame, captured, review):

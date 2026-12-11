@@ -7,6 +7,7 @@ from time import time
 
 from .field_protocol import COLUMN, COLUMNS, TRACK_KIND, frame_refs
 from .budget import cost
+from . import field_continuity as continuity
 
 
 def pack(value):
@@ -57,6 +58,9 @@ def initialize(db):
     if 'isolated_retry' not in {r[1] for r in db.execute('pragma table_info(field_inputs)')}:
         db.execute('alter table field_inputs add column isolated_retry integer not null default 0')
     columns = {r[1] for r in db.execute('pragma table_info(field_facts)')}
+    continuity.initialize(db)
+    if 'track_binding' not in columns:
+        db.execute("alter table field_facts add column track_binding text not null default 'null'")
     if 'details' not in columns:
         db.execute("alter table field_facts add column details text not null default '{}'")
     if 'question_state' not in columns:
@@ -113,6 +117,20 @@ def aliases(rows):
     return result
 
 
+def attach_events(db, subject, session, rows):
+    by_id = {r['id']: code for code, r in rows.items()}
+    for fact, event in db.execute(
+        'select l.fact,l.event from field_event_links l join field_facts f on l.fact=f.id where f.subject=? and f.session=? and f.active=1',
+        (subject, session),
+    ):
+        if fact in by_id and event in by_id:
+            rows[by_id[fact]].setdefault('events', []).append(by_id[event])
+            person = rows[by_id[fact]]
+            if person['kind']=='人物现况':
+                binding = json.loads(person.get('track_binding') or 'null') or {}
+                rows[by_id[event]].setdefault('participants', {})[by_id[fact]] = binding.get('state','未知')
+
+
 def snapshot(db, subject, session):
     from datetime import datetime
     rows = aliases(facts(db, subject, session))
@@ -134,13 +152,7 @@ def snapshot(db, subject, session):
             r['proof'] = {'来源':source['source'],'采集':datetime.fromtimestamp(source['captured']).strftime('%m-%d %H:%M:%S')}
             if len(source['text']) <= 72:
                 r['proof']['材料原文'] = source['text']
-    by_id = {r['id']: code for code, r in rows.items()}
-    for fact, event in db.execute(
-        'select l.fact,l.event from field_event_links l join field_facts f on l.fact=f.id where f.subject=? and f.session=? and f.active=1',
-        (subject, session),
-    ):
-        if fact in by_id and event in by_id:
-            rows[by_id[fact]].setdefault('events', []).append(by_id[event])
+    attach_events(db, subject, session, rows)
     pending = db.execute(
         """select id,event,source,part,captured,text,lane,meta from field_inputs
                     where subject=? and session=? and done=0 order by urgent desc,id""",
@@ -179,7 +191,8 @@ def snapshot(db, subject, session):
         else:
             last_signature = None
         unprocessed.append(item)
-    return {'version': version(db, subject), 'facts': rows, 'pending': unprocessed, 'pending_refs':bindings}
+    period, _ = continuity.recent(db, subject, session, time(), rows)
+    return {'period':period, 'version': version(db, subject), 'facts': rows, 'pending': unprocessed, 'pending_refs':bindings}
 
 
 def coverage(db, subject, session, refs):
@@ -216,6 +229,12 @@ def describe_fact(row):
         out['最近依据'] = row['proof']
     if detail := json.loads(row.get('details', '{}')):
         out['细项'] = detail
+    if binding := json.loads(row.get('track_binding') or 'null'):
+        out['轨迹对应'] = continuity.describe_binding(binding)
+    if row.get('participants'):
+        out['参与人物'] = row['participants']
+        if '待核' in row['participants'].values():
+            out['归属缺口'] = continuity.PERSON_GAP
     if row.get('events'):
         out['关联经过'] = row['events']
     if row['kind'] == '疑问':
@@ -392,7 +411,8 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
                 if item['细项'].get('在场') == '确认离场' and len(frame_refs(cited)) < 2:
                     raise ValueError('新出现的人物只有一帧视觉依据，无法确认其已经离场。')
                 phrase = item['对象'].strip()
-                if not phrase or not any(phrase in r['text'] for r in cited):
+                if (not item.get('视觉人物依据') and
+                        (not phrase or not any(phrase in r['text'] for r in cited))):
                     raise ValueError('新人物的对象请摘录原描述中指向此人的连续短语，已有对应人物请指向旧项。')
             if op in ('修正', '补充', '刷新', '撤回', '已解决') and not target:
                 raise ValueError('变更缺少原条目')
@@ -416,7 +436,7 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
                             '事实': target['id'],
                             '内容': item['内容'],
                             '依据': basis,
-                            '时刻': stamp,
+                            '时刻': stamp, '前段': item.get('前段'), '轨迹对应': item.get('轨迹对应'),
                         }
                     )
                     continue
@@ -483,6 +503,10 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
                     previous_quotes = json.loads(current['selected_quotes'])
                     selected = [*previous_quotes, *(q for q in selected if q not in previous_quotes)]
                 db.execute('update field_facts set selected_quotes=? where id=?',(pack(selected[-8:]),ident))
+            if binding := item.get('轨迹对应'):
+                db.execute('update field_facts set track_binding=? where id=?', (pack(binding),ident))
+            if slot := item.get('本批经过'):
+                event_ids.setdefault(slot, []).append(ident)
             if item['类别'] == '经过':
                 event_ids.setdefault(key, []).append(ident)
             links.extend((ident, ref) for ref in item['关联经过'])
@@ -521,6 +545,7 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
                     '依据': basis,
                     '时刻': stamp,
                     '快照': saved,
+                    '前段': item.get('前段'), '轨迹对应': item.get('轨迹对应'),
                 }
             )
         db.executemany(
@@ -528,11 +553,18 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
             [(pack(receipt), i) for i in origin.get('members', [origin['id']])],
         )
     for ident, ref in links:
-        related = event_ids.get(ref, []) if ref in batch else [targets[ref]['id']]
+        related = [targets[ref]['id']] if ref in targets else event_ids.get(ref, [])
         for event in related:
             if event != ident:
                 db.execute('insert or ignore into field_event_links values(?,?)', (ident, event))
     if changes:
+        for change in changes:
+            if change['类别']=='经过' and db.execute(
+                "select 1 from field_event_links l join field_facts p on p.id=l.fact where l.event=? "
+                "and p.kind='人物现况' and json_extract(p.track_binding,'$.state')='待核' limit 1", (change['事实'],)
+            ).fetchone():
+                change['参与者待核'] = True
+        continuity.save(db, subject, session, number, changes)
         db.execute(
             'insert into field_versions values(?,?,?,?,?,?)',
             (

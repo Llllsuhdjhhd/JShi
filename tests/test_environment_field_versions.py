@@ -67,6 +67,9 @@ def test_pending_same_original_late_arrival_feedback_and_restart(tmp_path, monke
                 out[key] = {'判断':'已答明','依据原话':'是北门','所指':'出口','仍缺什么':'','地点条目':'新'}
             else:
                 out[key] = [update(key, op='不写')]
+            if material['近半小时变化']['变化'] and isinstance(out[key], list):
+                for action in out[key]:
+                    action['接续前段'] = '无'
         return out
 
     def slow(subject, prompt, *, material, response_schema):

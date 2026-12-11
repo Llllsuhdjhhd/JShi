@@ -85,7 +85,7 @@ def test_measurement_cannot_create_a_second_person_from_a_visual_quote():
         assert material['新材料']['E1']['轨迹测量'] == measured['text']
         assert material['引文'] == {'E2.1':'一名浅衣人与深衣人交错'}
         answer = {kind:[] for kind in KINDS}
-        answer['人物现况'] = [{'处置':'新增','引文':'E2.1','对象':'T1','内容':old['text'],
+        answer['人物现况'] = [{'指人原词':'','关联经过':[],'处置':'新增','引文':'E2.1','对象':'T1','内容':old['text'],
             '性质':'目击','缺口':'','补充引文':[],'在场':'可见','身份':'未知','位置':'门边',
             '活动':'交错','首次所见或入场':'','去向及依据':''}]
         return answer

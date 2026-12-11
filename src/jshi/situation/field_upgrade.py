@@ -144,6 +144,8 @@ def import_existing(db):
                     'insert into field_fact_history values(?,?,?,?,?,?)',
                     (subject, session, change['事实'], number, change['时刻'], pack(change['快照'])),
                 )
+            from .field_continuity import save
+            save(db, subject, session, number, changes)
             db.execute(
                 'insert into field_versions values(?,?,?,?,?,?)',
                 (subject, number, session, time(), pack(changes), pack([c['依据'][0] for c in changes])),
