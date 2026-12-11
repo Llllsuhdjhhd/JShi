@@ -282,14 +282,21 @@ def collect_prompts(versions, roots=()):
         review = reviews.pop(code, None)
         if review is None and not code.startswith(('P40-', 'P70-', 'P75-')) and code not in ('P80-30.0', 'P80-40.0'):
             raise ValueError(f'{code} 缺少逐项评审，请同步 doc/提示词/逐项评审.md')
+        other_modes = []
+        if code == 'P10-30.0' and current:
+            first_step, *other_modes = current
+            current = [first_step]
         result = record(path, code, name, GROUPS.get(code[:3], '其他'), code=code,
                         format=('已收录正文' if current else '仅登记组成') if code not in retired else '',
                         overview=(review['purpose'] if review else prompt_usage(code)), current=current, text=content, **usage)
+        if other_modes:
+            result['otherModes'] = other_modes
+        if code in ('P10-80.0', 'P10-100.0'):
+            result['otherModeOnly'] = True
         guide = section(content, '分步模式的材料与读法')
         if guide:
             for variant in current:
-                if code != 'P10-30.0' or variant['label'] in ('环境场与待整理证据 · 常规入口','模式一 · 常规分步'):
-                    variant['materialGuide'] = guide.strip()
+                variant['materialGuide'] = guide.strip()
         if review:
             result['review'] = review
         if code == 'P10-80.0' and (legacy := native_entry(content, 2)):
@@ -720,7 +727,7 @@ def write_data(target, name, value):
 def snapshot_counts(sets):
     counts = {name: len(rows) for name, rows in sets.items()}
     counts['prompt-archive'] = sum(row.get('archived', False) for row in sets['prompts'])
-    counts['prompts'] -= counts['prompt-archive']
+    counts['prompts'] = sum(not row.get('archived') and not row.get('otherModeOnly') for row in sets['prompts'])
     return counts
 
 

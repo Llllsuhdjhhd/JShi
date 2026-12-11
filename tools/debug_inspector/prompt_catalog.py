@@ -166,20 +166,24 @@ def fast_thinking(text, docs):
     additions = [part(label, body, optional=True) for label, body in zip(
         ('有在途事项 · System', '有待判断的播放 · System', '有写场记录 · System',
          '收到仍需判断的原话 · System'), appendix[:4])]
-    handoff = documented_pair(docs['P10-35.0'], 'P10-35.0')
+    split_system, split_material = fenced(text, '组包模板 · 环境场与待整理证据 · 常规入口')
+    merged_system, merged_material = fenced(text, '组包模板 · 环境场与待整理证据 · 合并入口')
     prep = native_prepare(docs['P10-100.0'])
     return [
-        choice('模式一 · 常规分步',
-               part('第一步 · System', first(system)), part('第一步 · User', last(split_user)), face,
+        choice('分步模式 · 第一步判断',
+               part('第一步 · System', split_system), part('第一步 · User', split_material),
+               part('按需组包 · System 基础模板', first(system), optional=True),
+               part('按需组包 · User 可用材料', last(split_user), optional=True), face,
                part('单句点名快答 · System 替换段', last(system) if len(system) > 1 else '', optional=True),
                *additions,
-               *(part('第二步 · ' + block['label'], block['text'], optional=True) for block in handoff['parts']),
-               condition='默认模式。先判断本批原话，仍需补齐交接条件时再发第二步。'),
-        choice('模式二 · 合并',
+               condition='以下为第一步带环境场时的完整请求模板。'),
+        choice('合并模式',
                part('System', first(fenced(text, r'P10-30\.1\.1 · .*'))),
                part('User', combined_user), face, *additions,
+               part('带环境场的完整组包 · System', merged_system, optional=True),
+               part('带环境场的完整组包 · User', merged_material, optional=True),
                condition='一次聊天请求完成入口判断与回应准备，使用 preparation 字段。'),
-        choice('模式三 · 原生决策', *native_entry(docs['P10-80.0']), *prep,
+        choice('原生决策模式', *native_entry(docs['P10-80.0']), *prep,
                part('原生入口未通过 · 兼容 System',
                     first(fenced(text, r'P10-30\.1\.2 · .*')), optional=True),
                part('原生入口未通过 · 兼容 User', combined_user, optional=True),
@@ -274,16 +278,16 @@ def current_requests(repo, code, text, overview, docs):
     if code == 'P80-70.0':
         return [choice('增量回顾', part('User · 任务', first(blocks(overview))),
                        condition='定时或达到版本批量后，按游标回顾新增材料。')]
+    if code == 'P10-30.0':
+        return fast_thinking(text, docs)
     rendered = []
     for heading in headings(text):
         if heading[2].startswith('组包模板 · '):
             system, user = fenced(text, re.escape(heading[2]))
             rendered.append(pair(heading[2].removeprefix('组包模板 · '), system, user,
                                  condition='按标示配置离线展开，变量来自本次取材；模型实录见相关实录。'))
-    if rendered and code not in ('P10-27.0', 'P10-30.0', 'P60-10.0'):
+    if rendered and code not in ('P10-27.0', 'P60-10.0'):
         return rendered
-    if code == 'P10-30.0':
-        return rendered + fast_thinking(text, docs)
     if code == 'P10-10.0':
         area = section(text, rf'{re.escape(code)} · 最终完整请求')
         cases = [h[2] for h in headings(area) if h[2].startswith('情况')]
@@ -399,7 +403,7 @@ USAGE = {
     'P10-25.0': '分数接近门槛或候选难分时，用本帧人脸与一张参考照做成对复核。',
     'P10-26.0': '读取档案时按拍摄顺序逐图描述，并给跨图认识保留来源。',
     'P10-27.0': '独立视觉材料触发现场审视时，决定安静、表达、示意或交主认知。',
-    'P10-30.0': '语音或键入进入快思考时，判断人物、交往方向、内容完整度和表达控制。按本次配置选择三种模式。',
+    'P10-30.0': '语音或键入进入快思考时，判断人物、交往方向、内容完整度和表达控制。分步先判断本句，交接条件尚需补齐时进入第二步。',
     'P10-35.0': '常规分步的第一步已选定原话、仍缺交接条件时使用。',
     'P10-36.0': '核对部分交付后的续修候选，或在旧答播完后逐句结算挂靠原话。',
     'P10-40.0': '早期快思考的回应准备请求。保存在版本和相关实录中。',

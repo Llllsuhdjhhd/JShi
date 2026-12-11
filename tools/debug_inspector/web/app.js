@@ -337,8 +337,9 @@ function markdown(raw, outline = false) {
   return wrapper;
 }
 
-function renderCurrentPrompt(row, panel) {
-  const variants = row.current || [];
+function renderCurrentPrompt(row, panel, otherModes = false) {
+  const variants = (otherModes ? row.otherModes : row.current) || [];
+  const selectionKey = otherModes ? row.id + "/other-modes" : row.id;
   if (!variants.length) {
     panel.append(notice(row.status === "已退役" ? "此请求已退役，原文收在「版本与修订」。"
       : row.overview || "本条只登记了用途与请求组成，当前正文待核对。"));
@@ -353,7 +354,7 @@ function renderCurrentPrompt(row, panel) {
   const countingRule = element("span");
   stats.append(total, countingRule);
   const body = element("div", "prompt-current");
-  let selectedMode = promptSelections.get(row.id) || 0;
+  let selectedMode = promptSelections.get(selectionKey) || 0;
   function showMode() {
     const variant = variants[selectedMode];
     for (const [index, option] of [...options.children].entries()) {
@@ -388,11 +389,13 @@ function renderCurrentPrompt(row, panel) {
     for (const [index, variant] of variants.entries()) {
       options.append(button(variant.label, () => {
         selectedMode = index;
-        promptSelections.set(row.id, index);
+        promptSelections.set(selectionKey, index);
         showMode();
       }));
     }
     panel.append(options);
+  } else if (row.otherModes?.length) {
+    panel.append(element("h3", "section-title", variants[0].label));
   }
   showMode();
   panel.append(stats, body);
@@ -438,7 +441,7 @@ function promptContent(row, kind, panel) {
       }
     }).catch(() => gitVersions.replaceChildren(notice("无法读取 Git 版本文件。")));
   } else {
-    renderCurrentPrompt(row, panel);
+    renderCurrentPrompt(row, panel, kind === "other-modes");
   }
 }
 
@@ -637,6 +640,7 @@ function tabOptions(row) {
     const options = [["overview", "用途与位置"], ["versions", "版本与修订"]];
     if (row.review) options.splice(1, 0, ["review", "评审意见"]);
     if (row.archived && !row.current?.length) return options.reverse();
+    if (row.otherModes?.length) options.push(["other-modes", "其他模式"]);
     return [["document", row.archived ? "留档提示词" : "当前提示词"], ...options];
   }
   if (view === "history") return [["document", "请求与响应"], ["raw", "原始记录"]];
@@ -784,7 +788,7 @@ function prepareFilters() {
 function searchText(row) {
   if (!termCache.has(row)) {
     const content = [row.title, row.code, row.model, row.purpose, row.source, row.table, row.group,
-      row.basis, ...(row.refs || []), row.current?.length ? pretty(row.current) : row.text, row.overview, row.usageNote,
+      row.basis, ...(row.refs || []), row.current?.length ? pretty(row.current) : row.text, pretty(row.otherModes), row.overview, row.usageNote,
       row.status, row.review?.basis, row.review?.advice, row.system, row.user,
       pretty(row.data), pretty(row.response)].filter(Boolean).join(" ").toLowerCase();
     termCache.set(row, content);
@@ -852,6 +856,7 @@ function choose({preferred = "", newPage = false, resetScroll = true} = {}) {
   const from = $("from").value;
   const to = $("to").value;
   filtered = rows.filter(row => {
+    if (row.otherModeOnly && !terms.length && row.id !== preferred) return false;
     if (category.value && row.group !== category.value) return false;
     if (sourceSelect.value && row.source !== sourceSelect.value) return false;
     const day = row.date?.slice(0, 10) || row.day;
