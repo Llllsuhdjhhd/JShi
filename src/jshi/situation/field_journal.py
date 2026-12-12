@@ -191,8 +191,10 @@ def snapshot(db, subject, session):
         else:
             last_signature = None
         unprocessed.append(item)
-    period, _ = continuity.recent(db, subject, session, time(), rows)
-    return {'period':period, 'version': version(db, subject), 'facts': rows, 'pending': unprocessed, 'pending_refs':bindings}
+    now = time()
+    period, _ = continuity.recent(db, subject, session, now, rows)
+    return {'period':period, 'version': version(db, subject), 'facts': rows,
+            'pending': unprocessed, 'pending_refs':bindings, 'captured_at': now}
 
 
 def coverage(db, subject, session, refs):
@@ -346,19 +348,23 @@ def pending_evidence(state):
             for code,row in state.get('pending_refs', {}).items()}
 
 
-def uncovered(state, current_frames=(), *, max_items=8, max_chars=1200):
+def uncovered(state, current_frames=(), *, max_items=8, max_chars=1200, max_age_s=180.0, now=None):
     from datetime import datetime
 
     result = []
+    item_times = []
     latest = None
     for row in state['pending']:
         signature = {k: v for k, v in row.items() if k != '采集'}
-        stamp = datetime.fromtimestamp(row['采集']).strftime('%m-%d %H:%M:%S')
+        raw_ts = float(row.get('采集') or 0)
+        stamp = datetime.fromtimestamp(raw_ts).strftime('%m-%d %H:%M:%S')
         if signature == latest:
             result[-1]['重复采样数'] = result[-1].get('重复采样数', 1) + 1
             result[-1]['末次采集'] = stamp
+            item_times[-1] = max(item_times[-1], raw_ts)
         else:
             result.append({**signature, '采集': stamp})
+            item_times.append(raw_ts)
             latest = signature
     # Frame numbers share one namespace for this reading, including overlapping track windows.
     numbers = {}
@@ -371,21 +377,47 @@ def uncovered(state, current_frames=(), *, max_items=8, max_chars=1200):
                 item['与本轮视觉依据共用原图'] = True
     if not result:
         return result
-    # Bound backlog so queued pending evidence can never bloat fast/slow prompts.
-    total_chars = len(pack(result))
-    if len(result) > max_items or total_chars > max_chars:
+    # 1) Freshness constraint (TTL): drop stale pending visual observations older than max_age_s,
+    #    while always preserving items sharing current_frames or pending slow-review disputes.
+    if max_age_s is not None:
+        latest_ts = max(item_times, default=0.0)
+        if now is not None:
+            ref_ts = float(now)
+        elif (state.get('captured_at') is not None and latest_ts >= 1_000_000_000
+              and 0 <= float(state['captured_at']) - latest_ts < 86400 * 30):
+            ref_ts = max(float(state['captured_at']), latest_ts)
+        else:
+            ref_ts = latest_ts
+        fresh_pairs = [
+            (item, ts) for item, ts in zip(result, item_times)
+            if (ref_ts - ts) <= max_age_s
+            or item.get('与本轮视觉依据共用原图')
+            or item.get('状态') == '待慢思考复核'
+        ]
+        result = [item for item, _ in fresh_pairs]
+        if not result:
+            return []
+    # 2) Character & item count budget: keep high-priority and newest entries within max_chars.
+    if len(result) > max_items or len(pack(result)) > max_chars:
         chosen_idx = []
         used = 0
-        # Walk newest-first, prioritizing items sharing current_frames and latest entries.
         order = sorted(
             range(len(result)),
-            key=lambda i: (1 if result[i].get('与本轮视觉依据共用原图') else 0, i),
+            key=lambda i: (
+                2 if result[i].get('状态') == '待慢思考复核' else 1 if result[i].get('与本轮视觉依据共用原图') else 0,
+                i,
+            ),
             reverse=True,
         )
         for idx in order:
             if len(chosen_idx) >= max_items:
                 break
-            size = len(pack(result[idx]))
+            entry = result[idx]
+            size = len(pack(entry))
+            if size > max_chars and isinstance(entry.get('线索'), str) and len(entry['线索']) > 120:
+                entry = {**entry, '线索': entry['线索'][:120] + '…'}
+                result[idx] = entry
+                size = len(pack(entry))
             if chosen_idx and used + size > max_chars:
                 continue
             chosen_idx.append(idx)

@@ -468,13 +468,26 @@ def test_recall_layers_person_experience_and_place_vector_is_lighting_invariant(
 
 
 def test_uncovered_caps_pending_backlog_and_prioritizes_current_frames():
-    pending = [{'引用': f'D{i}', '来源': '快看', '类别': '经过', '内容': f'第{i}条较长的视觉观察描述' * 3, '采集': 1700000000 + i}
+    base = 1797000000
+    pending = [{'引用': f'D{i}', '来源': '快看', '类别': '经过', '线索': f'第{i}条较长的视觉观察描述' * 3, '采集': base + i}
                for i in range(1, 51)]
-    refs = {f'D{i}': {'event': f'e{i}', 'at': 1700000000 + i, 'frames': [f'f{i}'], 'text': f't{i}'}
+    # Add an old stale entry (> 180s ago) and an old dispute that must still survive TTL.
+    pending.insert(0, {'引用': 'D_old', '来源': '快看', '类别': '经过', '线索': '五分钟前的过期观察', '采集': base - 300, '状态': '待整理'})
+    pending.insert(1, {'引用': 'D_dispute', '来源': '快思考', '类别': '人物现况', '线索': '待复核矛盾', '采集': base - 300, '状态': '待慢思考复核'})
+    refs = {f'D{i}': {'event': f'e{i}', 'at': base + i, 'frames': [f'f{i}'], 'text': f't{i}'}
             for i in range(1, 51)}
-    state = {'pending': pending, 'pending_refs': refs}
+    refs['D_old'] = {'event': 'e_old', 'at': base - 300, 'frames': ['f_old'], 'text': 'old'}
+    state = {'pending': pending, 'pending_refs': refs, 'captured_at': base + 55}
     capped = journal.uncovered(state, current_frames=('f2',))
     assert len(capped) <= 8
     assert len(journal.pack(capped)) <= 1200
+    assert not any(item['引用'] == 'D_old' for item in capped)  # expired by 180s TTL
+    assert any(item['引用'] == 'D_dispute' for item in capped)  # pending dispute preserved
     assert any(item['引用'] == 'D2' and item.get('与本轮视觉依据共用原图') for item in capped)
     assert capped[-1]['引用'] == 'D50'
+
+    # If all non-dispute items are older than 180s relative to captured_at, return empty list.
+    stale_only = {'pending': [{'引用': 'D_old', '来源': '快看', '类别': '经过', '线索': '过期观察', '采集': base - 300, '状态': '待整理'}],
+                  'pending_refs': {'D_old': {'event': 'e_old', 'at': base - 300, 'frames': ['f_old'], 'text': 'old'}},
+                  'captured_at': base}
+    assert journal.uncovered(stale_only) == []
