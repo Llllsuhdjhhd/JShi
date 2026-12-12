@@ -121,12 +121,14 @@ class Reading:
             if self.organizer:
                 self.snap['environment_fact_refs'] = visible_facts(view)
             if 'field_state' in self.snap:
+                from jshi.situation.field_experience import filter_experience
                 from jshi.situation.field_journal import uncovered
                 state = self.snap['field_state']
+                field_exp = filter_experience(state.get('experience'), layer='field')
                 return {'当前环境场':view,'环境场版本':state['version'],'待整理证据':uncovered(state,getattr(self.refs.get('V1'),'related',())),
                         '本轮可引用材料':list(self.refs),
                         **({'近半小时变化':state['period']} if state.get('period',{}).get('变化') else {}),
-                        **({'历史经验':state['experience']} if state.get('experience') else {}),
+                        **({'历史经验':field_exp} if field_exp else {}),
                         **({'地点经验（历史参照）':list(self.place_experiences)} if self.place_experiences else {}),
                         **({'相关人物的以往经验':list(self.person_experiences)} if self.person_experiences else {})}
             return {'环境场四部分':view,'本轮可引用材料':list(self.refs),

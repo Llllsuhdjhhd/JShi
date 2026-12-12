@@ -182,14 +182,14 @@ def test_entry_normalization_settles_only_unambiguous_conflicts():
     assert exact_identity_duplicates(differing) == (differing, False)
 
 
-def test_voice_conclusion_keeps_threshold_for_comparison():
+def test_voice_conclusion_keeps_score_and_gap_without_raw_thresholds():
     voice = {'pick': 'lux', 'strength': 'clear', 'basis': '本句声纹比较；相似度不是概率',
              'score': .46086, 'gap': .1234, 'threshold': .33, 'margin': .08, 'debug': 'x'}
     payload = {'input': {'lines': [{'i': 1, 'evidence_ref': 'I1', 'voice': voice}]}}
     snapshot = build_snapshot(payload, [{'n': 1, 'candidates': []}], {})
     row = next(e for e in snapshot['evidence'] if e.get('ref') == 'I1')
     assert row['voice'] == {'pick': 'lux', 'strength': 'clear', 'basis': '本句声纹比较；相似度不是概率',
-                            'score': .461, 'gap': .123, 'threshold': .33, 'margin': .08}
+                            'score': .461, 'gap': .123}
 
 
 def test_history_is_queued_in_order_and_visible_to_readers(tmp_path):

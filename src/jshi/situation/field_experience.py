@@ -60,6 +60,20 @@ def anchors(materials):
     return result
 
 
+def filter_experience(records, *, layer='field'):
+    """Filter recalled experience records for a target layer without mutating stored snapshots."""
+    if layer != 'field' or not records:
+        return list(records or ())
+    filtered = []
+    for item in records:
+        if item.get('档案类型') == '人物':
+            entries = [e for e in item.get('经验条目', ()) if e.get('类别') in FIELD_PERSON_CATEGORIES]
+            filtered.append({**item, '经验条目': entries})
+        else:
+            filtered.append(item)
+    return filtered
+
+
 def recall(db, subject, identities, *, layer='all'):
     """Load place/person experience. layer='field' keeps full place hierarchy + visible person cues only."""
     result = []

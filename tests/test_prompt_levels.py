@@ -21,7 +21,7 @@ def test_defaults_preserve_full_prompt_and_levels_remove_functions():
     # Shared continuity and mixed-speaker rules also apply to the short profile.
     from jshi.style.prompt_levels import FIRST_MEETING_NOTE
     # The optional understanding-update contract also applies to the short profile.
-    assert 2000 <= len(texts[2]) - len(FIRST_MEETING_NOTE) <= 3850
+    assert 2000 <= len(texts[2]) - len(FIRST_MEETING_NOTE) <= 3750
     assert all(FIRST_MEETING_NOTE in text for text in texts)
     assert len(texts[0]) > len(texts[1]) > len(texts[2])
     assert '【任务2 · 工具】' in texts[0]

@@ -190,7 +190,7 @@ def test_slow_observer_starts_with_the_latest_image_without_a_recording(tmp_path
     requests = []
     def transport(payload):
         requests.append(payload)
-        return model_reply(payload, description='手掌转动', contact='右侧的人朝镜头挥动手掌。')
+        return model_reply(payload, 眼前环境='桌面清晰', 眼前人物='右侧的人手掌转动', 末图人物可见='可见')
     service = VisionService(store, config, VisionModel(config, transport))
     try:
         at = time()-6
@@ -203,7 +203,7 @@ def test_slow_observer_starts_with_the_latest_image_without_a_recording(tmp_path
         assert pixels == [store.image(now,'stone')]
         assert '图1（最新）' in parts[-2]['text']
         assert not scene['field']['previous_frame']
-        assert scene['field']['initiative'] == scene['field']['contact'] == '右侧的人朝镜头挥动手掌。'
+        assert scene['field']['contact'] == ''
         assert 'retire_image' not in requests[0]['response_format']['json_schema']['schema']['properties']
     finally:
         service.close()
@@ -272,10 +272,9 @@ def test_uncertain_scene_rechecks_selected_images_after_cleanup(tmp_path, local)
     def transport(payload):
         requests.append(payload['messages'][0]['content'])
         words = ['旧场全景，有一排红色座椅。', '雾中只看见一条线。', '镜头穿过出口门槛来到街上。']
-        args = {'description':words[len(requests)-1]}
+        args = {'眼前环境': words[len(requests)-1]}
         if len(requests) == 3:
-            args.update(scene_assessment='new', place_relation='changed', arrival_kind='穿过空间边界',
-                        arrival_detail='穿过出口门槛', observer_motion='平移')
+            args.update(现场衔接='疑似换场', 跨门抵达='穿过出口门槛')
         return model_reply(payload, **args)
 
     service = VisionService(store,config,VisionModel(config,transport))

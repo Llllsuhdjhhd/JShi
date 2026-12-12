@@ -303,7 +303,7 @@ def entry_text(snapshot):
                    ('当前输入', snapshot['lines']), ('现场认识更新·有范围的解释', updates),
                    ('本轮信封现场材料', snapshot.get('environment_scene')), ('有效观察', snapshot['environment']),
                    ('视觉观察与新采样', snapshot.get('visual_field')), ('交往片场', snapshot['scene']),
-                   ('交往片场尚未整理的事件', events), ('本批材料用法', scene_cautions(snapshot['lines'], snapshot['environment'])),
+                   ('近期原话与事件', events), ('本批材料用法', scene_cautions(snapshot['lines'], snapshot['environment'])),
                    ('相识情况', acquaintance), ('如何使用已有称呼', KNOWN_PERSON_TASK if has_names else None),
                    ('人物证据', snapshot['evidence']),
                    ('媒体关联', snapshot['media']),

@@ -29,9 +29,9 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     fast = rows['P10-30.0']
     first, = fast['current']
     assert first['label'] == '分步模式 · 第一步判断'
-    assert '交往片场尚未整理的事件' in first['materialGuide']
+    assert '近期原话与事件' in first['materialGuide']
     assert all(code in first['materialGuide'] for code in ('P10-35.0', 'P60-10.0'))
-    assert '按本轮原话核对环境场、信封和交往片场' in first['parts'][0]['text']
+    assert '按本轮原话核对环境场、信封和近期原话' in first['parts'][0]['text']
     assert [part['label'] for part in first['parts'] if not part['optional']] == ['第一步 · System', '第一步 · User']
     combined, native = fast['otherModes']
     assert combined['label'] == '合并模式' and any(FAST_FIELD_NOTE in part['text'] for part in combined['parts'])

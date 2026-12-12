@@ -449,6 +449,7 @@ def test_recall_layers_person_experience_and_place_vector_is_lighting_invariant(
         full_view = experience.recall(db, 's', [('person', 'u1')], layer='all')
     assert [e['类别'] for e in field_view[0]['经验条目']] == ['身份与肖像']
     assert {e['类别'] for e in full_view[0]['经验条目']} == {'身份与肖像', '交往经验'}
+    assert [e['类别'] for e in experience.filter_experience(full_view, layer='field')[0]['经验条目']] == ['身份与肖像']
 
     # Uniform brightness shift (day vs. night) on a patterned room should yield identical normalized vectors.
     def patterned(offset):

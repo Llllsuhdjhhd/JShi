@@ -219,7 +219,7 @@ def test_real_jev_material_deduplicates_source_mirrors_without_merging_repetitio
     gate.decide_batch('stone', [{'n': 1, 'who': 'unknown', 'text': '你还在吗？', 'at': now}],
                       context, {'now': now, 'conversation': conversation})
     user = model.request.input_text
-    raw = re.search(r'【交往片场尚未整理的事件】\n(.*?)(?=\n\n【|$)', user, re.S)[1]
+    raw = re.search(r'【近期原话与事件】\n(.*?)(?=\n\n【|$)', user, re.S)[1]
     events = json.loads(raw)
     assert len(events) == expected
     assert 'original-input-' not in user and 'different-input-' not in user and 'input_id' not in user

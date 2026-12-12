@@ -354,6 +354,7 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
             place_relation=place_rel,
             arrival_kind='穿过空间边界' if crossed else '无',
             arrival_detail=crossed,
+            **({'observer_motion': '平移'} if crossed else {}),
             change_reason=link + (f'：{crossed}' if crossed else ''),
             reference_image=min(cited_old) if cited_old else 1,
             现场衔接=link,

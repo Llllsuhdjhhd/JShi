@@ -99,8 +99,8 @@ def recognize(store, subject, row, meta, ask):
             visual_d = dist(values, cand_vec) if len(cand_vec) == len(values) else 2.0
             cand_tokens = _text_tokens(f"{candidate['name']} {candidate['description']}")
             overlap = (len(cur_tokens & cand_tokens) / max(1, len(cur_tokens | cand_tokens))) if (cur_tokens and cand_tokens) else 0.0
-            name_bonus = 0.35 if (known_place and candidate['name'] and known_place in candidate['name']) else 0.0
-            return visual_d - 0.3 * overlap - name_bonus
+            name_bonus = 0.12 if (known_place and candidate['name'] and known_place in candidate['name']) else 0.0
+            return visual_d - 0.2 * overlap - name_bonus
 
         ranked = sorted(candidates, key=score)
         chosen = {}

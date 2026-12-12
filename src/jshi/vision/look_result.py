@@ -97,7 +97,7 @@ QUICK_LOOK_FORMAT = (
 def quick_look_schema(image_count=5):
     index = {'type':'integer','minimum':1,'maximum':image_count}
     fields = {
-        '观察':{'type':'string','maxLength':40},
+        '观察':{'type':'string','maxLength':60},
         '末图人物':{'type':'string','enum':list(VISIBILITY)},
         '变动级别':{'type':'string','enum':list(QUICK_LEVELS)},
         '对匠石示意':{'type':'string','maxLength':45},
@@ -128,6 +128,7 @@ def parse_look(text, window, *, anchors=(), summary=None):
     observation = observation.strip()[:80]
     groups = anchors or [(sample.frame,) for sample in window]
     if '末图人物' in answer and '变动级别' in answer:
+        observation = observation[:60]
         visibility = answer.get('末图人物')
         level = answer.get('变动级别')
         indices = answer.get('依据图号')
