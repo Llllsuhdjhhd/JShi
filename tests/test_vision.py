@@ -1529,7 +1529,7 @@ def test_shared_primary_with_cloud_fallback_preserves_event_across_busy_windows(
     from jshi.models.mlx_scheduler import LocalQueueBusy
     from jshi.vision.brief_model import BriefModel
     from jshi.vision.config import MLX_ENDPOINT, MLX_MODEL
-    from tests.test_segmented_vision import CURRENT
+    current_reply = {'眼前环境': '桌上的灯。', '眼前人物': '', '末图人物可见': '未见'}
 
     cfg = replace(store.config, endpoint=MLX_ENDPOINT, model=MLX_MODEL)
     local = SimpleNamespace(service={'protocol':'mlx', 'endpoint':MLX_ENDPOINT}, name=MLX_MODEL)
@@ -1542,7 +1542,7 @@ def test_shared_primary_with_cloud_fallback_preserves_event_across_busy_windows(
                 assert release.wait(4)
             raise LocalQueueBusy(2000)
         sent.append(purpose)
-        return SimpleNamespace(text=json.dumps(CURRENT), model=MLX_MODEL, metadata={})
+        return SimpleNamespace(text=json.dumps(current_reply, ensure_ascii=False), model=MLX_MODEL, metadata={})
     local.chat = chat
     cloud = SimpleNamespace(service={'protocol':'chat'}, chat=Mock(side_effect=AssertionError('cloud fallback')))
     model = VisionModel(cfg, transport=Mock(side_effect=AssertionError('unsegmented request')))
@@ -1575,7 +1575,8 @@ def test_switch_during_mlx_admission_skips_old_segments_and_queued_events(store)
     from unittest.mock import Mock
     from jshi.models.mlx_scheduler import background_slot, quick_look
     from jshi.vision.config import MLX_ENDPOINT, MLX_MODEL
-    from tests.test_segmented_vision import CURRENT, reply
+    from tests.test_segmented_vision import reply
+    current_reply = {'眼前环境': '桌上的灯。', '眼前人物': '', '末图人物可见': '未见'}
 
     cfg = replace(store.config, endpoint=MLX_ENDPOINT, model=MLX_MODEL)
     admission, done = Event(), Event()
@@ -1584,7 +1585,7 @@ def test_switch_during_mlx_admission_skips_old_segments_and_queued_events(store)
         admission.set()
         with background_slot(MLX_ENDPOINT):
             sent.append(payload['response_format']['json_schema']['name'])
-            return reply(CURRENT)
+            return reply(current_reply)
     model = VisionModel(cfg, transport=transport)
     service = VisionService(store, cfg, model=model)
     waits = Mock()
@@ -1614,14 +1615,15 @@ def test_switch_during_mlx_admission_skips_old_segments_and_queued_events(store)
 
 def test_switch_after_current_segment_does_not_send_historical_comparison(store):
     from types import SimpleNamespace
-    from tests.test_segmented_vision import CURRENT, reply
+    from tests.test_segmented_vision import reply
     from jshi.vision.config import MLX_ENDPOINT, MLX_MODEL
+    current_reply = {'眼前环境': '桌上的灯。', '眼前人物': '', '末图人物可见': '未见'}
 
     calls = []
     def transport(payload):
         calls.append(payload['response_format']['json_schema']['name'])
         store.set_capture('stone', 'another')
-        return reply(CURRENT)
+        return reply(current_reply)
     cfg = replace(store.config, endpoint=MLX_ENDPOINT, model=MLX_MODEL)
     service = VisionService(store, cfg, model=VisionModel(cfg, transport=transport))
     service.brief_worker = SimpleNamespace(model=SimpleNamespace(shares_field_endpoint=True),
@@ -1684,11 +1686,12 @@ def test_busy_field_requeue_keeps_order_and_accepts_replacements(store, monkeypa
 
 def test_manual_attachments_survive_live_source_switch_without_waking_camera(store):
     from threading import Event
-    from tests.test_segmented_vision import CURRENT, reply
+    from tests.test_segmented_vision import reply
     from jshi.vision.config import MLX_ENDPOINT, MLX_MODEL
+    current_reply = {'眼前环境': '桌上的灯。', '眼前人物': '', '末图人物可见': '未见'}
 
     cfg = replace(store.config, endpoint=MLX_ENDPOINT, model=MLX_MODEL)
-    model = VisionModel(cfg, transport=lambda payload: reply(CURRENT))
+    model = VisionModel(cfg, transport=lambda payload: reply(current_reply))
     service = VisionService(store, cfg, model=model)
     release, done, updates = Event(), Event(), []
     service.on_update = lambda result: (updates.append(result['frame']), done.set())
@@ -1708,7 +1711,7 @@ def test_manual_attachments_survive_live_source_switch_without_waking_camera(sto
         release.set()
         assert done.wait(3)
         assert updates == [current]
-        assert all(store.prior_observation('stone', frame, independent=True)['description'] == CURRENT['description']
+        assert all(store.prior_observation('stone', frame, independent=True)['description'] == current_reply['眼前环境']
                    for frame in photos)
     finally:
         release.set()

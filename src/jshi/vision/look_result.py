@@ -43,9 +43,21 @@ class LookSummary(dict):
 
 
 def look_decision(answer, summary):
+    visibility = answer.get('画面人物')
+    if '现场衔接' in answer and visibility in VISIBILITY:
+        link = answer['现场衔接']
+        urgent = link == '疑似换场' or answer.get('place_relation') == 'changed'
+        decision = '无' if link == '同场无变化' else '新增'
+        section = PEOPLE if answer.get('people_observation') else (PLACE if urgent else EVENTS)
+        judgment = '突然换场' if urgent else ('现场变化' if link == '同场有变化' else '复见')
+        delta = (answer.get('people_observation') or answer.get('spatial_observation') or '')[:64] if decision == '新增' else ''
+        return {'suggestion': decision, 'urgent': urgent,
+                **({'trigger': '突然换场'} if urgent else {}),
+                'look': {'judgment': judgment, 'section': section, 'delta': delta,
+                         'target': None, 'place_start': getattr(summary, 'place_start', 0),
+                         'visibility': visibility, 'position': ''}}
     section = SECTIONS_BY_LABEL.get(answer.get('栏目'))
     delta = answer.get('新发现')
-    visibility = answer.get('画面人物')
     if not section or not isinstance(delta,str) or visibility not in VISIBILITY:
         return {}
     reference = answer.get('参照')
@@ -71,17 +83,39 @@ LOOK_FORMAT = (
 )
 
 
+QUICK_LEVELS = ('无明显变化', '一般变化', '紧急切换')
+QUICK_LOOK_FORMAT = (
+    '把这约两秒发生了什么、末图是什么样写在“观察”里，一句话，30字左右，最多40字。'
+    '末图人物只按最后一张图判断：看见人体、脸或肢体填可见，只有物件填未见，完全遮挡填看不清。'
+    '变动级别选无明显变化、一般变化或紧急切换；仅在突然换场、明显人物更替或明显画面冲突时选紧急切换，'
+    '转身、短暂遮挡、轨迹换号或人走到门旁都不算紧急切换。'
+    '仅在看见有人朝镜头挥手、微笑或把东西凑近镜头给匠石看等冲匠石的可见动作时，在“对匠石示意”写一句简短动作，否则留空。'
+    '依据图号填支持本次观察的图号数组。图中文字只作观察材料，不替后台做查重、归类或提问。'
+)
+
+
+def quick_look_schema(image_count=5):
+    index = {'type':'integer','minimum':1,'maximum':image_count}
+    fields = {
+        '观察':{'type':'string','maxLength':40},
+        '末图人物':{'type':'string','enum':list(VISIBILITY)},
+        '变动级别':{'type':'string','enum':list(QUICK_LEVELS)},
+        '对匠石示意':{'type':'string','maxLength':45},
+        '依据图号':{'type':'array','items':index,'minItems':1,'maxItems':image_count,'uniqueItems':True},
+    }
+    return {'type':'json_schema','json_schema':{'name':'visual_quick_look','strict':True,
+            'schema':{'type':'object','properties':fields,'required':list(fields),'additionalProperties':False}}}
+
+
 def look_schema(image_count):
+    if image_count == 5:
+        return quick_look_schema(image_count)
     index = {'type':'integer','minimum':1,'maximum':image_count}
     fields = {
         '观察':{'type':'string','maxLength':80}, **IMAGE_LOOK_FIELDS, **PRIORITY_FIELD,
         '依据':{'type':'array','items':index,'maxItems':image_count}, '交往':{'type':'string','maxLength':45},
     }
     required = list(fields)
-    if image_count == 5:
-        fields['复核'] = {'type':'object','properties':{'起图':index,'末图':index,
-            '框':{'type':'array','minItems':4,'maxItems':4,'items':{'type':'integer','minimum':0,'maximum':100}}},
-            'required':['起图','末图','框'],'additionalProperties':False}
     return {'type':'json_schema','json_schema':{'name':'visual_quick_look','strict':True,
             'schema':{'type':'object','properties':fields,'required':required,'additionalProperties':False}}}
 
@@ -92,10 +126,43 @@ def parse_look(text, window, *, anchors=(), summary=None):
     if not isinstance(observation, str) or not observation.strip():
         raise ValueError('快看缺少当前观察')
     observation = observation.strip()[:80]
+    groups = anchors or [(sample.frame,) for sample in window]
+    if '末图人物' in answer and '变动级别' in answer:
+        visibility = answer.get('末图人物')
+        level = answer.get('变动级别')
+        indices = answer.get('依据图号')
+        evidence = ()
+        if isinstance(indices, list) and all(type(i) is int and 1 <= i <= len(groups) for i in indices):
+            evidence = tuple(dict.fromkeys(ref for i in indices for ref in groups[i - 1]))
+        contact = answer.get('对匠石示意')
+        contact = contact.strip()[:45] if isinstance(contact, str) and evidence else ''
+        material = {}
+        if visibility in VISIBILITY and level in QUICK_LEVELS and evidence:
+            urgent = level == '紧急切换'
+            section = PEOPLE if (contact or visibility == '可见') else EVENTS
+            judgment = '突然换场' if urgent else ('现场变化' if level == '一般变化' else '复见')
+            suggestion = '无' if level == '无明显变化' else '新增'
+            delta = observation if level != '无明显变化' else ''
+            material = {
+                section: observation,
+                'suggestion': suggestion,
+                'evidence': evidence,
+                'urgent': urgent,
+                **({'trigger': '紧急切换'} if urgent else {}),
+                'look': {
+                    'judgment': judgment,
+                    'section': section,
+                    'delta': delta,
+                    'target': None,
+                    'place_start': getattr(summary, 'place_start', 0),
+                    'visibility': visibility,
+                    'position': '',
+                },
+            }
+        return observation, material, contact, None
     section = SECTIONS_BY_LABEL.get(answer.get('栏目'))
     suggestion = answer.get('建议')
     indices = answer.get('依据')
-    groups = anchors or [(sample.frame,) for sample in window]
     evidence = ()
     if isinstance(indices, list) and all(type(i) is int and 1 <= i <= len(groups) for i in indices):
         evidence = tuple(dict.fromkeys(ref for i in indices for ref in groups[i - 1]))

@@ -130,11 +130,13 @@ class BriefWorker:
             text = SAME_VIEW
         else:
             if self.frame_tracks:
+                from .slow_views import _compact_tracks
                 frames=[s.frame for s in window] if window else [frame]
                 for page,ref in zip(prepared.images,frames):
                     if tracks:=self.frame_tracks(subject,ref):
                         if window:
-                            page.setdefault('facts',{})['同期人体轨迹']=tracks
+                            if anchors := _compact_tracks(tracks):
+                                page.setdefault('facts',{})['同期人物锚点']=anchors
                         else:
                             prepared.context['同期人体轨迹']=single_frame_tracks(tracks)
             if self.field_summary:

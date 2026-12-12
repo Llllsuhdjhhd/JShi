@@ -250,8 +250,38 @@ def describe_fact(row):
     return out
 
 
+def clarity_header(state):
+    """One-line situational clarity header so fast/slow thinking knows its grounding confidence."""
+    facts_rows = list((state.get('facts') or {}).values())
+    if not facts_rows:
+        return ''
+    places = [r for r in facts_rows if r.get('kind') == '地点识别']
+    if places and any(r.get('basis') != '待核' and not r.get('gap') for r in places):
+        place_text = '已确认（' + next(r['owner'] for r in places if r.get('basis') != '待核' and not r.get('gap')) + '）'
+    elif places or any(r.get('kind') in ('所在与所见', '布局与地标') for r in facts_rows):
+        place_text = '待确认'
+    else:
+        place_text = '未知'
+    people = [r for r in facts_rows if r.get('kind') == '人物现况']
+    if people:
+        known = [r['owner'] for r in people if r.get('basis') != '待核' and not r.get('gap')]
+        unknown_count = len(people) - len(known)
+        parts = []
+        if known:
+            parts.append('、'.join(known[:3]))
+        if unknown_count:
+            parts.append(f'{unknown_count}人待核')
+        people_text = '，'.join(parts)
+    else:
+        people_text = '暂无在场记录'
+    questions = [r for r in facts_rows if r.get('kind') == '疑问']
+    q_text = f'{len(questions)}条' if questions else '无'
+    return f'地点：{place_text}；人物：{people_text}；未解疑问：{q_text}'
+
+
 def view(state, limit):
-    result = {k: {} for k in COLUMNS}
+    header = clarity_header(state)
+    result = ({'现场清晰度': header} if header else {}) | {k: {} for k in COLUMNS}
     grouped = {k: [] for k in COLUMNS}
     for ref, row in state['facts'].items():
         grouped[COLUMN[row['kind']]].append((ref, row))

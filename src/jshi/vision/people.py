@@ -291,10 +291,18 @@ class PeopleWorker:
         at=view['captured']
         snap=self.snapshot(subject,view['source'],view['capture_id'],at,read_frame=frame)
         if snap:
+            labels={'conflict':'待复核','confirmed':'已确认','candidate':'候选',
+                    'familiar':'匿名熟悉','unknown':'未知'}
+            names=self.store.known_visual_names() if any(
+                p.get('object_id') and p.get('identity_status') in ('confirmed','candidate') for p in snap['result']) else {}
+            def attribution(person):
+                status=person['identity_status']
+                label=labels[status]
+                name=names.get(person.get('object_id','')) if status in ('confirmed','candidate') else ''
+                return f'{label}:{name}' if name else label
             return [{'轨迹':'T'+str(p['track']),'框':[round(v*100) for v in p['box']],
                      '可见':p['presence']=='present','距实见秒':round(at-p['last_seen'],1),
-                     '归属':{'conflict':'待复核','confirmed':'已确认','candidate':'候选',
-                           'familiar':'匿名熟悉','unknown':'未知'}[p['identity_status']]}
+                     '归属':attribution(p)}
                     for p in snap['result']]
         # Delayed observers can still look up the detector result on their exact source frame.
         for row in self.store.evidence(frame,subject):

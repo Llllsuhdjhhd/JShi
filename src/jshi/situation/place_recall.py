@@ -2,7 +2,8 @@
 
 from io import BytesIO
 import json
-from math import dist
+from math import dist, sqrt
+import re
 from .field_protocol import choices, contract, string, checked
 
 TASK = (
@@ -17,13 +18,32 @@ def initialize(db):
         vector text not null,description text not null,primary key(profile,frame))''')
 
 
+def _normalize(values):
+    """Mean-center and L2-normalize a feature vector so day/night brightness shifts don't distort distance."""
+    if not values:
+        return []
+    mean = sum(values) / len(values)
+    centered = [v - mean for v in values]
+    norm = sqrt(sum(v * v for v in centered))
+    if norm < 1e-6:
+        return [0.0 for _ in values]
+    return [v / norm for v in centered]
+
+
+def _text_tokens(text):
+    clean = re.sub(r'[\s，,。；;！？!?：:（）()\[\]“”"\'、\-]+', '', str(text or ''))
+    if len(clean) < 2:
+        return {clean} if clean else set()
+    return {clean[i:i + 2] for i in range(len(clean) - 1)}
+
+
 def vector(data):
     from PIL import Image, ImageOps, UnidentifiedImageError
 
     try:
         with Image.open(BytesIO(data)) as picture:
             thumb = ImageOps.exif_transpose(picture).convert('RGB').resize((4, 4))
-            return [n / 255 for n in thumb.tobytes()]
+            return _normalize([n / 255 for n in thumb.tobytes()])
     except (ValueError, OSError, UnidentifiedImageError):
         return []
 
@@ -70,7 +90,19 @@ def recognize(store, subject, row, meta, ask):
         pixels = image(db, subject, frame)
         if not pixels or not (values := vector(pixels)):
             return None
-        ranked = sorted(candidates, key=lambda c: dist(values, json.loads(c['vector'])))
+        cur_desc = meta.get('原描述') or row['text']
+        cur_tokens = _text_tokens(cur_desc)
+        known_place = str(meta.get('place_name') or '').strip()
+
+        def score(candidate):
+            cand_vec = _normalize(json.loads(candidate['vector']))
+            visual_d = dist(values, cand_vec) if len(cand_vec) == len(values) else 2.0
+            cand_tokens = _text_tokens(f"{candidate['name']} {candidate['description']}")
+            overlap = (len(cur_tokens & cand_tokens) / max(1, len(cur_tokens | cand_tokens))) if (cur_tokens and cand_tokens) else 0.0
+            name_bonus = 0.35 if (known_place and candidate['name'] and known_place in candidate['name']) else 0.0
+            return visual_d - 0.3 * overlap - name_bonus
+
+        ranked = sorted(candidates, key=score)
         chosen = {}
         for candidate in ranked:
             ident = candidate['profile']

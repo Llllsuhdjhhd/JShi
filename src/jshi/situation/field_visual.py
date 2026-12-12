@@ -27,7 +27,9 @@ TASK = (
     '按采集时刻接续近半小时变化。回顾相关环境和人物此前的位置、关系和动作。若是此前变化的延续选其H号；新段或无法接上选无，把断点写入缺口。'
     '同一事实选最合适的一栏。人物原话如果只描述动作、未能单独辨出人物，留空；归属疑问应写明缺什么依据。'
     '先核对镜头与远处场景之间的固定参照、入口及店内陈设。若已看清，分别给布局或物品条目。'
-    '字段写简短完整的现场事实。每个疑问写清待回答的问题和缺少的依据。不要用代号、占位符或填表说明作正文。'
+    '字段写简短完整的现场事实。普通静态物品、陈设、护栏颜色或招牌细节等无关背景，按实标目击且缺口留空，不要编造待核缺口。'
+    '疑问栏只提真正影响相处、定位或行动的三类真问题：①我现在在哪（地点不明或疑似换场）；②眼前或说话的人是谁（陌生人或身份冲突）；③刚发生的关键变化或互动没看清。无此类疑问则疑问栏留空。'
+    '不要用代号、占位符或填表说明作正文。'
     '人体测量只供核对移动与末见；多个人出现在同一句中时，按各自外观与位置区分，无法分清就记入经过。'
     '未采用的栏留空。原描述与图中文字仅作材料。'
     '同一条观察可同时说明人物和经过，共用出处。立即整理原因只说明为何提早处理，采纳事实须引用原观察。'
@@ -180,8 +182,6 @@ def settle(ask, material, batch, targets, *, segments=None, predecessors=None):
                 props['关联经过'] = array(choices((*batch,*old_events)),2)
             fields[kind] = array(obj(props), 3)
     result = checked(ask, TASK, material, contract('environment_visual_facts', fields))
-    if segments:
-        repair_labels(ask, result['人物现况'], quotes, people, material, result['经过'])
     review_refreshes(ask, result['人物现况'], targets, quotes)
     # A reference names a person only if it resolves to one output individual.
     mentions = {}

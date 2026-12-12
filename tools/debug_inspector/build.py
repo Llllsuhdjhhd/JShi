@@ -206,13 +206,25 @@ def prompt_usage_states(roots):
         return {'status': status, 'usageNote': note, 'archived': archived}
 
     states = {
+        'P10-21.0': state('已冻结', '旧分段视觉观察分支，当前已冻结，日常实时慢看统一走 P10-20.0。', archived=True),
+        'P10-23.0': state('已冻结', '旧分段视觉较早图补读分支，当前已冻结，日常实时慢看统一走 P10-20.0。', archived=True),
+        'P10-24.0': state('已冻结', '旧分段视觉现场比较分支，当前已冻结，日常实时慢看统一走 P10-20.0。', archived=True),
         'P10-27.0': state('视觉触发', '收到需要单独审视的视觉线索时可调用，普通语音和文字走快思考。'),
         'P10-40.0': state('已退役', '旧版回应准备已由 P10-30.0 快思考和按需的 P10-35.0 快思考交接接替。', archived=True),
         'P10-80.0': state('可选决策模式', '模型设置切到原生决策时按条件调用。当前入口使用原生 v3。'),
         'P10-90.0': state('旧协议', '仅旧 entry-v2 桥接会另发这次人物核对，正式入口使用原生 v3，人物判断并入入口。', archived=True),
         'P10-70.0': state('单条兼容接口', '宿主遇到只实现 decide 的判断器时使用单条入口；内置判断器提供批量接口。', archived=True),
         'P10-95.0': state('旧实现', '独立复核器仍可单独构造。当前后台任务构造 JEVSceneWriter，使用交往片场请求。', archived=True),
+        'P20-10.0': state('已冻结', '木头独立人格主认知已冻结暂不开发，主力保留斯密斯（P20-20.0）；底层原始材料记录照常运行。', archived=True),
+        'P20-50.0': state('已冻结', '苏西坡人格主认知已冻结暂不开发，主力保留斯密斯（P20-20.0）。', archived=True),
+        'P20-60.0': state('已冻结', '阿丘人格主认知已冻结暂不开发，主力保留斯密斯（P20-20.0）。', archived=True),
+        'P50-20.0': state('已冻结', '苏西坡初始化片场已冻结暂不开发，主力保留斯密斯（P50-10.0）。', archived=True),
+        'P50-40.0': state('已冻结', '木头写场已冻结暂不开发，主力保留斯密斯写场（P50-50.0）。', archived=True),
+        'P50-60.0': state('已冻结', '苏西坡写场已冻结暂不开发，主力保留斯密斯写场（P50-50.0）。', archived=True),
+        'P50-70.0': state('已冻结', '阿丘写场已冻结暂不开发，主力保留斯密斯写场（P50-50.0）。', archived=True),
+        'P60-10.0': state('已冻结', '独立交往片场写场已冻结暂不开发，交往信息统一收口到环境场。', archived=True),
         'P80-20.0': state('显式注入的兼容端口', '仅选用 PlaceholderReflection 的调用方使用。默认是进程内自省。', archived=True),
+        'P80-60.0': state('已冻结', '旧环境场按范围回顾双轨已冻结，环境场经验统一走 P80-70.0 版本增量回顾。', archived=True),
         'P10-100.0': state('可选决策模式', '原生入口选出待处理原话后按需调用。'),
         'P70-05.0': state('外部记忆按需使用', '外部记忆配置启用相应角色流程时调用，也作为事件摘要与角色整理的解析兜底。'),
         'P75-40.0': state('默认关闭', '匠石的外部记忆由带对象的记忆入口写入。本提示词只用于外部引擎开启装饰的普通事件分支。', archived=True),
@@ -283,12 +295,29 @@ def collect_prompts(versions, roots=()):
         if review is None and not code.startswith(('P40-', 'P70-', 'P75-')) and code not in ('P80-30.0', 'P80-40.0'):
             raise ValueError(f'{code} 缺少逐项评审，请同步 doc/提示词/逐项评审.md')
         other_modes = []
-        if code == 'P10-30.0' and current:
+        if code in ('P10-30.0', 'P10-22.0') and current:
             first_step, *other_modes = current
             current = [first_step]
+        elif code == 'P10-29.0' and current:
+            frozen_29 = {'仅有匿名轨迹', '核对人物原词和出处'}
+            other_modes = [v for v in current if v['label'] in frozen_29]
+            current = [v for v in current if v['label'] not in frozen_29]
+        elif code == 'P20-20.0' and current:
+            other_modes = [v for v in current if '准备后收尾' in v['label']]
+            current = [v for v in current if '准备后收尾' not in v['label']]
+        elif code == 'P50-10.0' and current:
+            other_modes = [v for v in current if v['label'].startswith('阿丘')]
+            current = [v for v in current if not v['label'].startswith('阿丘')]
+        elif code == 'P90-20.0' and current:
+            frozen_labels = {'木头主认知', '苏西坡主认知', '阿丘主认知', '快思考合并模式', '木头写场', '交往片场写场', '苏西坡写场', '阿丘写场'}
+            other_modes = [v for v in current if v['label'] in frozen_labels]
+            current = [v for v in current if v['label'] not in frozen_labels]
+        updated_match = re.search(r'(?:最近更新时间：|本项更新于\s*)(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})', content)
+        updated_at = updated_match[1] if updated_match else ''
         result = record(path, code, name, GROUPS.get(code[:3], '其他'), code=code,
                         format=('已收录正文' if current else '仅登记组成') if code not in retired else '',
-                        overview=(review['purpose'] if review else prompt_usage(code)), current=current, text=content, **usage)
+                        overview=(review['purpose'] if review else prompt_usage(code)), current=current, text=content,
+                        **({'updatedAt': updated_at} if updated_at else {}), **usage)
         if other_modes:
             result['otherModes'] = other_modes
         if code in ('P10-80.0', 'P10-100.0'):
@@ -310,6 +339,10 @@ def collect_prompts(versions, roots=()):
             if revision_key not in revisions:
                 revisions[revision_key] = revision_rows(path.relative_to(REPO), code, versions,
                     index_section=doc is None, anchor=anchor, is_current=content)
+            if not result.get('updatedAt') and revisions[revision_key]:
+                latest_date = revisions[revision_key][0].get('date')
+                if latest_date:
+                    result['updatedAt'] = latest_date[:16].replace('T', ' ')
     if reviews:
         raise ValueError(f'评审编号未登记到目录：{", ".join(reviews)}')
     return results, revisions

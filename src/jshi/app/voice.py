@@ -248,7 +248,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         saved = self.jev_scene_store.snapshot()
         self.code_owner.update(saved["codes"])
         self.code_labels.update(saved["labels"])
-        review_model = scene_model_for(process, self.jev)
+        enable_jev_scene = os.getenv('JSHI_ENABLE_JEV_SCENE', '').strip() == '1' or not getattr(getattr(process, 'vision', None), 'field_organizer', None)
+        review_model = scene_model_for(process, self.jev) if enable_jev_scene else None
         self.person_reviewer = JEVSceneWriter(review_model, process=process) if review_model is not None else None
         self.person_review_queue = asyncio.Queue(maxsize=1)
         self._last_main_scene_trigger = monotonic()

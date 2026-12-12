@@ -16,10 +16,10 @@ def block(text, name):
 
 
 def test_split_business_text_matches_approved_revisions():
-    assert len(SPLIT_ENTRY_INSTRUCTION) == 4484
-    assert sha256(SPLIT_ENTRY_INSTRUCTION.encode()).hexdigest() == '8f78b9cafa325c2843b7c539bd84a621497f82d66fc6d06e54aa47f03e9fa1a5'
-    assert len(SPLIT_HANDOFF_INSTRUCTION) == 1114
-    assert sha256(SPLIT_HANDOFF_INSTRUCTION.encode()).hexdigest() == '1bebe91090c29101ebf52c59c0fef91669d7731879ede655988d2f9118f1e8a6'
+    assert len(SPLIT_ENTRY_INSTRUCTION) == 4945
+    assert sha256(SPLIT_ENTRY_INSTRUCTION.encode()).hexdigest() == '508c27aeafbfb74639078ec1ac4752c52f1c48aaac9897e544e46c1ac184df86'
+    assert len(SPLIT_HANDOFF_INSTRUCTION) == 1173
+    assert sha256(SPLIT_HANDOFF_INSTRUCTION.encode()).hexdigest() == '129a9859f66adcd59848721c93b201c72fc44a5a8f179d131cd8e1d584b0cebc'
 
 
 def test_handoff_scopes_inputs_and_uses_the_same_frozen_frames_and_budget():

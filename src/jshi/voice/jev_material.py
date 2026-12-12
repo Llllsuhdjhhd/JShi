@@ -71,8 +71,8 @@ def build_snapshot(payload, batch, delivery, *, source_ids=None):
         for c in candidates:
             if c.get('source') == 'scene':
                 shared.setdefault(c.get('who', c.get('p')), support_evidence(c))
-        brief = {k: voice[k] for k in ('pick', 'strength', 'basis', 'measurement') if k in voice}
-        brief.update({k: round(voice[k], 3) for k in ('score', 'threshold', 'gap', 'margin')
+        brief = {k: voice[k] for k in ('pick', 'strength', 'basis') if k in voice}
+        brief.update({k: round(voice[k], 3) for k in ('score', 'gap')
                       if type(voice.get(k)) in (int, float) and math.isfinite(voice[k])})
         if observation := (original.get('voice_evidence') or {}).get('frame_observation'):
             brief['frame_observation'] = observation
@@ -132,8 +132,8 @@ def build_snapshot(payload, batch, delivery, *, source_ids=None):
             unidentified.add(key)
         cost = len(json_text(row))
         correction = row.get('kind') == 'understanding_update'
-        # Keep room for the human exchange as well as accumulated corrections.
-        if size + cost > 8000 or correction and correction_size + cost > 2000:
+        # Keep room for recent human exchange while bounding prompt token growth.
+        if size + cost > 2400 or correction and correction_size + cost > 800:
             deferred += 1
             continue
         size += cost

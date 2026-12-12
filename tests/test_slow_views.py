@@ -12,26 +12,18 @@ from tests.test_vision import image
 def model_reply(payload, **changes):
     fields = payload['response_format']['json_schema']['schema']['properties']
     response = {
-        'description': '窗在门左边。',
-        'spatial_observation': '门窗相邻。',
-        'contact': '',
-        'next_check': '',
-        'people_observation': '',
+        '眼前环境': '窗在门左边。',
+        '眼前人物': '',
+        '末图人物可见': '未见',
     }
-    if 'reference_image' in fields:
+    if '现场衔接' in fields:
         response.update(
-            scene_assessment='uncertain',
-            place_relation='unknown',
-            change_reason='只能看到部分旧参照。',
-            observer_motion='无法判断',
-            observer_basis='门窗局部遮挡。',
-            arrival_kind='无',
-            arrival_detail='',
-            reference_image=1,
-            changes=[{'images': [1, 2], 'observation': '可见部分窗框。'}],
+            现场衔接='看不清',
+            跨门抵达='',
+            过程变化=[{'images': [1, 2], 'observation': '可见部分窗框。'}],
         )
-    if 'retire_image' in fields:
-        response['retire_image'] = 2
+    if '淘汰旧图' in fields:
+        response['淘汰旧图'] = 2
     response.update(changes)
     return {'choices': [{'message': {'content': json.dumps(response, ensure_ascii=False)}}]}
 
@@ -46,7 +38,7 @@ def test_rolling_selection_defers_removal_and_keeps_source_times(tmp_path, advan
 
     def transport(payload):
         packets.append(payload)
-        return model_reply(payload, **({'retire_image': 5} if invalid else {}))
+        return model_reply(payload, **({'淘汰旧图': 5} if invalid else {}))
 
     service = VisionService(store, config, VisionModel(config, transport))
     if service.room_review:
@@ -81,7 +73,7 @@ def test_rolling_selection_defers_removal_and_keeps_source_times(tmp_path, advan
             ]
             assert sum(p['type'] == 'image_url' for p in parts) == i + 1
             fields = packets[-1]['response_format']['json_schema']['schema']['properties']
-            assert ('retire_image' in fields) == (i == 11)
+            assert ('淘汰旧图' in fields) == (i == 11)
         saved = members()
         assert [f for f, r in saved if r] == [ids[1]]
         store = service.store = VisionStore(store.root, config)
@@ -160,7 +152,7 @@ def test_quick_note_is_given_once_and_the_latest_jpeg_keeps_its_size():
 
     def transport(payload):
         calls.append(payload)
-        return model_reply(payload, **{'画面人物':'可见','所见位置':'门边','新发现':'， ','参照':0,'栏目':'环境','判断':'首次观察','立即整理原因':''})
+        return model_reply(payload, 眼前人物='门边站着一人。', 末图人物可见='可见', 现场衔接='同场有变化')
 
     model = VisionModel(VisionConfig(), transport)
     result = model.observe_group(
@@ -168,7 +160,8 @@ def test_quick_note_is_given_once_and_the_latest_jpeg_keeps_its_size():
         {'source': 'camera', 'captured': at, 'field_summary': {}},
         quick={'起': '10:02:00', '止': '10:02:02', '观察': '人举起手。'},
     )
-    assert result['新发现'] == ''
+    assert result['画面人物'] == '可见' and result['scene_relation'] == 'same'
+    assert '门边站着一人。' in result['people_observation']
     parts = calls[0]['messages'][0]['content']
     words = [p['text'] for p in parts if p['type'] == 'text']
     assert sum('人举起手。' in s for s in words) == 1 and '10:02:00' in words[1] and '10:02:02' in words[1]
@@ -203,3 +196,17 @@ def test_collect_all_quick_observations_as_of_frame_after_restart(tmp_path):
     assert not saved['scene_account_sources']
     assert [s['frame'] for s in saved['scene_changes'][0]['sources']] == [frames[1],frames[3]]
     assert not saved['scene_account']
+
+
+def test_slow_views_receives_graded_person_anchors_with_confirmed_names_only():
+    from jshi.vision.slow_views import _compact_tracks
+
+    anchors = _compact_tracks([
+        {'轨迹': 'T1', '框': [10, 10, 30, 80], '可见': True, '归属': '已确认:lux'},
+        {'轨迹': 'T2', '框': [70, 10, 90, 80], '可见': True, '归属': '待复核'},
+        {'轨迹': 'T3', '框': [40, 10, 60, 80], '可见': False, '归属': '已确认:隐藏人'},
+    ])
+    assert anchors == [
+        {'方位': '左侧', '身份': '已确认:lux', '轨迹': 'T1'},
+        {'方位': '右侧', '身份': '待复核', '轨迹': 'T2'},
+    ]

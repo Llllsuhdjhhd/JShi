@@ -423,3 +423,44 @@ def test_place_capacity_hierarchy_and_same_names_are_separate(tmp_path):
         assert {p['relation'] for p in shops} == {'扶梯左侧', '扶梯右侧'}
         assert len({p['parent'] for p in shops}) == 1
         assert experience.recall(db, 's', [('place', shops[0]['anchor'])])[0]['上级'] == '店0'
+
+
+def test_recall_layers_person_experience_and_place_vector_is_lighting_invariant(tmp_path):
+    from io import BytesIO
+    from PIL import Image
+    from jshi.situation import place_recall
+
+    store = SituationStore(tmp_path / 'layer.db')
+    with store._transaction() as db:
+        journal.initialize(db)
+    with store._transaction(write=True) as db:
+        pid = db.execute(
+            "insert into field_profiles(subject,kind,anchor,name) values('s','person','u1','小王')"
+        ).lastrowid
+        db.execute(
+            "insert into field_experiences(profile,category,content,basis) values(?,'身份与肖像','戴黑框眼镜','[]')",
+            (pid,),
+        )
+        db.execute(
+            "insert into field_experiences(profile,category,content,basis) values(?,'交往经验','喜欢聊历史','[]')",
+            (pid,),
+        )
+        field_view = experience.recall(db, 's', [('person', 'u1')], layer='field')
+        full_view = experience.recall(db, 's', [('person', 'u1')], layer='all')
+    assert [e['类别'] for e in field_view[0]['经验条目']] == ['身份与肖像']
+    assert {e['类别'] for e in full_view[0]['经验条目']} == {'身份与肖像', '交往经验'}
+
+    # Uniform brightness shift (day vs. night) on a patterned room should yield identical normalized vectors.
+    def patterned(offset):
+        img = Image.new('RGB', (16, 16))
+        for y in range(16):
+            for x in range(16):
+                base = (40 if x < 8 else 120) + offset
+                img.putpixel((x, y), (base, base + 10, base + 20))
+        buf = BytesIO()
+        img.save(buf, format='PNG')
+        return buf.getvalue()
+
+    v_dark = place_recall.vector(patterned(0))
+    v_bright = place_recall.vector(patterned(80))
+    assert len(v_dark) == 48 and all(abs(a - b) < 1e-3 for a, b in zip(v_dark, v_bright))

@@ -103,3 +103,24 @@ def read(store, subject, frame, since=None):
     return {'text':'轨迹（相对观察末刻，画面中心百分比）：' + ('；'.join(descriptions) or '未检出可见人体') +
                    f'。测量截至{end["captured"]-at:+.1f}秒。',
             'evidence':list(dict.fromkeys(refs)), 'captured':end['captured'], 'segments':segments}
+
+
+def compact_summary(store, subject, frame, since=None):
+    """Concise human-readable trajectory & crossing summary for multimodal observers."""
+    data = read(store, subject, frame, since=since)
+    if not data or not data.get('segments'):
+        return ''
+    names = store.known_visual_names()
+    at = data['captured']
+    def side(point):
+        x = point[0]
+        return '左侧' if x < 34 else '右侧' if x > 66 else '中部'
+    lines = []
+    for seg in data['segments'][:6]:
+        dirs = [side(p) for p in seg['points']]
+        move = '→'.join(v for i, v in enumerate(dirs) if i == 0 or v != dirs[i - 1])
+        owner = names.get(seg['confirmed_owner'], '') if seg.get('confirmed_owner') else ''
+        who = f"已确认:{owner}" if owner else ('发生交叉待核' if seg.get('conflict') else '身份未知')
+        note = '，发生交叉归属待核' if seg.get('conflict') and owner else ''
+        lines.append(f"T{seg['track']}({seg['from']-at:+.1f}至{seg['to']-at:+.1f}秒 {move} {who}{note})")
+    return '；'.join(lines)

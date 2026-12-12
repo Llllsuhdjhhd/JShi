@@ -201,7 +201,7 @@ def format_turn_input(label: str, text: str, *, stimulus: str = STIMULUS_SPEECH)
     """【本轮】/【此时的输入】正文。闲时直写时间流过，不写成「名字：原话」。"""
     name = (label or "").strip() or "对方"
     if stimulus == STIMULUS_IDLE:
-        return "自主审视，没有对方新发言；实际来源与间隔以本轮唤起材料为准。"
+        return "自主审视，没有对方新发言；实际来源与间隔以本轮唤起材料为准。可结合【当前环境场】顶部的“现场清晰度”与未解疑问，判断是否需要自然主动打招呼、了解眼前处境，或保持安静观察。"
     return f"{name}：{text}"
 
 

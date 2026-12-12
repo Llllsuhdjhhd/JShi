@@ -420,7 +420,7 @@ class EnvironmentField(FieldInbox):
             )
             journal.attach_events(db, subject, session, targets)
             period, predecessors = continuity.recent(db, subject, session, latest, targets)
-            history = field_experience.recall(db, subject, field_experience.anchors(metas.values()))
+            history = field_experience.recall(db, subject, field_experience.anchors(metas.values()), layer='field')
             past = {}
             if not facts:
                 prior = db.execute(

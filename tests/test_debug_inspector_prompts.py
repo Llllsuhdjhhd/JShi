@@ -44,27 +44,29 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     assert '当前环境场' in writer['parts'][1]['text']
 
     variants = rows['P10-22.0']['current']
-    assert len(variants) == 7
+    assert len(variants) == 1
     five = variants[0]['parts']
     assert FIVE_FRAME_TASK in five[0]['text']
     assert json.loads(five[1]['text']) == look_schema(5)
-    for variant, image_count in zip(variants[1:4], [1, 2, 1]):
+    legacy_quick = rows['P10-22.0']['otherModes']
+    assert len(legacy_quick) == 6
+    for variant, image_count in zip(legacy_quick[:3], [1, 2, 1]):
         assert json.loads(variant['parts'][1]['text']) == look_schema(image_count)
-    for group in (variants[1:4], variants[4:]):
+    for group in (legacy_quick[:3], legacy_quick[3:]):
         for variant, task in zip(group, (OBSERVATION, FIELD_COMPARISON, FIELD_COMPARISON)):
             assert task in variant['parts'][0]['text']
-    assert all(LOOK_FORMAT in v['parts'][0]['text'] for v in variants[1:4])
+    assert all(LOOK_FORMAT in v['parts'][0]['text'] for v in legacy_quick[:3])
     assert {'P10-21.0', 'P10-23.0', 'P10-24.0'} <= rows.keys()
     single, rolling, full = rows['P10-20.0']['current']
     for variant, size in ((single, 1), (rolling, 3), (full, 12)):
         prompt, contract = variant['parts']
         assert prompt['text'].count('〔对应 JPEG〕') == size
         fields = json.loads(contract['text'])['json_schema']['schema']['properties']
-        assert ('retire_image' in fields) == (size == 12)
+        assert ('淘汰旧图' in fields) == (size == 12)
         if size > 1:
             assert GROUP_TASK in prompt['text'] and WINDOW_TASK in prompt['text']
     assert RETIRE_TASK in full['parts'][0]['text']
-    assert json.loads(full['parts'][1]['text'])['json_schema']['schema']['properties']['retire_image']['enum'] == [1,2,3,4]
+    assert json.loads(full['parts'][1]['text'])['json_schema']['schema']['properties']['淘汰旧图']['enum'] == [1,2,3,4]
     manual, = rows['P10-15.0']['current']
     assert '较早' in manual['parts'][0]['text']
     assert json.loads(manual['parts'][1]['text']) == {'type':'json_object'}
@@ -72,7 +74,8 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     assert ROOM_REVIEW_TASK in room['text']
     sequence = json.loads(schema['text'])['schema']['properties']['逐图']
     assert sequence['minItems'] == sequence['maxItems'] == 2
-    visual, history, repair, refresh, general, place, tracks, first_view = rows['P10-29.0']['current']
+    visual, history, refresh, general, place, first_view = rows['P10-29.0']['current']
+    repair, tracks = rows['P10-29.0']['otherModes']
     assert field_visual.TASK in visual['parts'][0]['text']
     assert json.loads(visual['parts'][1]['text'])['json_schema']['name'] == 'environment_visual_facts'
     assert '接续前段' in history['parts'][1]['text']

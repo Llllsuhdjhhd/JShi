@@ -96,6 +96,33 @@ def visual_window(rows, trigger, keep):
             # organizer gives this item a receipt, even after a newer round arrives.
             row['carry'] = True
             carry.append(row)
+    # Drop quick looks already covered by the latest slow look in this batch,
+    # and collapse consecutive no-change quick looks after the slow look to the latest one.
+    slow_rows = [row for row in selected if row['source'] == '慢看']
+    if slow_rows:
+        latest_slow = max(slow_rows, key=lambda r: (r['captured'], r['id']))
+        slow_cutoff = latest_slow['captured']
+        kept_selected = []
+        for row in selected:
+            if row['source'] == '快看' and row['captured'] <= slow_cutoff and not row['urgent']:
+                latest_slow.setdefault('members', [latest_slow['id']]).append(row['id'])
+            else:
+                kept_selected.append(row)
+        selected = kept_selected
+    latest_quiet = {}
+    collapsed = []
+    for row in sorted(selected, key=lambda r: (r['captured'], r['id']), reverse=True):
+        if row['source'] == '快看' and not row['urgent']:
+            meta = json.loads(row['meta'])
+            if meta.get('suggestion') == '无':
+                slot = row['part']
+                if slot in latest_quiet:
+                    latest_quiet[slot].setdefault('members', [latest_quiet[slot]['id']]).append(row['id'])
+                    continue
+                latest_quiet[slot] = row
+        collapsed.append(row)
+    selected = list(reversed(collapsed))
+
     # Suppress only identical statements with identical provenance. Different
     # pictures may establish continuity; similar phrasing alone proves nothing.
     def same_evidence(row):

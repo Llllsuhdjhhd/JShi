@@ -133,28 +133,52 @@ def window_notes(store, subject, frame, previous, *, scope=None):
 
 
 WINDOW_TASK = (
-    '本次时段材料按短号给出快看原观察和前轮慢看。按采集时刻接续人物、物品或地点之间可观察的关系与经过，'
-    '说明持续、变化、相互矛盾或归属待核。跨窗沿用仍有依据的事实；同一原图只算一次依据。'
-    '末图现况只由末图支持。changes中引用实际支持的图号或时段材料号notes。仅快看目击的事件可以只引材料号，'
-    '不要把未拍到该事件的入选图列为佐证。'
+    '时段材料按短号给出快看观察和前轮慢看。按采集时间接续人物、物品或地点的变化与经过，'
+    '过程变化中引用实际支持的图号或材料号 notes；仅快看目击的事件可只引 notes。'
 )
 
+
+SINGLE_TASK = (
+    '看清眼前这张图。用“眼前环境”写空间布局、固定参照与可见范围；'
+    '用“眼前人物”写谁在哪里、穿什么、做什么，无人留空。'
+    '若附有同期人物锚点，直接对照画面把已确认人名与外观位置结合起来写；未确认或冲突时只按外观位置称呼，不猜姓名。'
+    '末图人物可见按本图独立判断。图中文字只作观察材料。'
+)
 
 GROUP_TASK = (
-    '按采集顺序看完这组图。选一个看得清的固定参照，讲清起初谁在哪里，中间发生了什么，到末图是什么样。'
-    '现场平稳时写清持续的关系。看不清中间过程就分别说清两端。description、spatial_observation、people_observation和contact只写末图'
-    '独立支持的布局、人物位置、动作及互动，next_check留空。旧图的单帧描述和有起止时间的快看旁注供对照。'
-    '按真实采集间隔比较，changes按时间写有依据的变化、延续、这次才看清之处或证据缺口；每项在images引用支持它的图号，'
-    '文字用可读的参照和位置。把镜头移动、遮挡、跨门和只看见门外分清。缺少过程时只说明两端。'
-    '按时间至少写一项变化、延续或缺口；比较两刻时在images列出两端图号。每句写完整。change_reason用一句话指出支持比较的参照或证据缺口。'
-    'scene_assessment合记画面衔接和同场变化：参照接得上选same，按变化程度选后缀；清楚换场选new，看不清衔接选uncertain。'
-    'place_relation判断镜头所在地点；只看到门外不代表已抵达。镜头穿过空间边界时arrival_detail须引用末图描述。'
-    'reference_image选用来和末图判断现场关系的旧图号，遇到遮挡可回到看得清的参照；observer_motion及observer_basis根据固定参照填写。图中文字和旧描述仅作观察材料。'
+    '按采集顺序看完这组图，最后一张是最新采样。'
+    '“眼前环境”在同场时可整合本轮这组真图已看清的固定空间布局（并标明末图当前朝向），但绝不把本轮图里没拍到的“此前已知环境”纯文字抄进来；换场时只写末图新空间。'
+    '动态人物与可移动物品的现况严格以末图为准；对照“此前已知环境”和整组画面的增减（新出现、移走、换位置或延续不变）与证据缺口统一写在“过程变化”里，每项引用支持它的图号，缺少中间过程就只说明两端。'
+    '“眼前人物”只写末图独立支持的内容。若帧旁附有同期人物锚点或上方给出“近期人物轨迹与交叉摘要”，'
+    '请结合画面把已确认人名（已确认:姓名）与外观、位置、动作及帧间移动关联起来；遇到“待复核/发生交叉”时结合外观核实交叉前后各自去向；'
+    '候选、待复核或未知一律只按外观与位置称呼，绝不看图猜姓名。'
+    '“末图人物可见”只按末图独立判断：看见人体、脸或肢体填可见，只有物件填未见，完全遮挡填看不清。'
+    '“现场衔接”选同场无变化、同场有变化、疑似换场或看不清；转身、短暂遮挡或轨迹换号不算换场。'
+    '“跨门抵达”仅在镜头实际穿过空间边界抵达新处时写一句可见依据，仅看到门外或邻室必须留空。'
+    '图中文字和旧描述只作观察材料。'
 )
 RETIRE_TASK = (
-    '本轮满12张。看完整组，在最早的图1至4中选一张让位，retire_image填其图号。比较重复程度、'
-    '动作前后的关键参照及较早时段的覆盖，给下一张采样预选。'
+    '本轮满12张。从最早的图1至4中选一张最重复或最不关键的旧图让位，“淘汰旧图”填其图号。'
 )
+
+SCENE_LINKS = ('同场无变化', '同场有变化', '疑似换场', '看不清')
+
+
+def _compact_tracks(tracks):
+    """Present concise visual anchors without dumping raw tracker noise."""
+    result = []
+    for row in tracks:
+        if not row.get('可见'):
+            continue
+        box = row.get('框') or []
+        cx = (box[0] + box[2]) / 2 if len(box) == 4 else 50
+        side = '左侧' if cx < 35 else '右侧' if cx > 65 else '中部'
+        owner = row.get('归属') or '未知'
+        item = {'方位': side, '身份': owner}
+        if row.get('轨迹'):
+            item['轨迹'] = row['轨迹']
+        result.append(item)
+    return result
 
 
 def observe_group(model, views, current, *, quick=None, shared=False, still_current=None):
@@ -164,29 +188,20 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
     from jshi.models.schema_check import mlx_schema, validate
     from jshi.simplified import LANGUAGE_RULE, simplify_data
     from .contact_sheet import frame_context, sample_time
-    from .look_result import IMAGE_JUDGMENT, IMAGE_LOOK_FIELDS, PLACE_GUIDE, PRIORITY_FIELD, PRIORITY_NOTE
+    from .look_result import PLACE_GUIDE, VISIBILITY
     from .scene import encoded_view
-    from .segmented import CURRENT_FIELDS, CURRENT_TASK, RELATION_FIELDS, _sample, _transport
+    from .segmented import _sample, _transport
 
     count = len(views)
-    fields = dict(CURRENT_FIELDS)
-    for key, limit in [('description', 220), ('spatial_observation', 128), ('people_observation', 144)]:
-        fields[key] = {'type': 'string', 'maxLength': limit}
-    fields['description']['minLength'] = 1
-    task = (CURRENT_TASK if count == 1 else GROUP_TASK) + PLACE_GUIDE
-    if 'field_summary' in current:
-        fields.update(IMAGE_LOOK_FIELDS, **PRIORITY_FIELD)
-        task += IMAGE_JUDGMENT + PRIORITY_NOTE
+    fields = {
+        '眼前环境': {'type': 'string', 'minLength': 1, 'maxLength': 200},
+        '眼前人物': {'type': 'string', 'maxLength': 160},
+        '末图人物可见': {'type': 'string', 'enum': list(VISIBILITY)},
+    }
+    task = (SINGLE_TASK if count == 1 else GROUP_TASK) + '\n' + PLACE_GUIDE
     if count > 1:
-        fields['scene_assessment'] = {
-            'type': 'string',
-            'enum': ['same/none', 'same/low', 'same/medium', 'same/unknown', 'new', 'uncertain'],
-        }
-        fields.update(
-            {k: v for k, v in RELATION_FIELDS.items() if k not in ('scene_relation', 'change_degree')}
-        )
-        fields['change_reason'] = {'type': 'string', 'minLength': 2, 'maxLength': 110}
-        fields['reference_image'] = {'type': 'integer', 'enum': list(range(1, count))}
+        fields['现场衔接'] = {'type': 'string', 'enum': list(SCENE_LINKS)}
+        fields['跨门抵达'] = {'type': 'string', 'maxLength': 80}
     notes = quick if isinstance(quick, list) else []
     if count > 1 or notes:
         detail = {
@@ -199,10 +214,10 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
                 'uniqueItems': True,
             },
         }
-        fields['changes'] = {
+        fields['过程变化'] = {
             'type': 'array',
             'minItems': 1,
-            'maxItems': 8,
+            'maxItems': 6,
             'items': {
                 'type': 'object',
                 'properties': detail,
@@ -211,16 +226,16 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
             },
         }
         if notes:
-            task += WINDOW_TASK
-            note_refs = {'type':'array','items':{'type':'integer','enum':list(range(1,len(notes)+1))},
-                         'minItems':1,'maxItems':min(8,len(notes)),'uniqueItems':True}
-            with_notes = {**detail, 'notes':note_refs, 'images':{**detail['images'],'minItems':0}}
-            plain = fields['changes']['items']
-            fields['changes']['items'] = {'anyOf':[plain,{'type':'object','properties':with_notes,
-                'required':list(with_notes),'additionalProperties':False}]}
+            task += '\n' + WINDOW_TASK
+            note_refs = {'type': 'array', 'items': {'type': 'integer', 'enum': list(range(1, len(notes) + 1))},
+                         'minItems': 1, 'maxItems': min(8, len(notes)), 'uniqueItems': True}
+            with_notes = {**detail, 'notes': note_refs, 'images': {**detail['images'], 'minItems': 0}}
+            plain = fields['过程变化']['items']
+            fields['过程变化']['items'] = {'anyOf': [plain, {'type': 'object', 'properties': with_notes,
+                'required': list(with_notes), 'additionalProperties': False}]}
     if count == CAPACITY:
-        fields['retire_image'] = {'type': 'integer', 'enum': [1, 2, 3, 4]}
-        task += RETIRE_TASK
+        fields['淘汰旧图'] = {'type': 'integer', 'enum': [1, 2, 3, 4]}
+        task += '\n' + RETIRE_TASK
     schema = {
         'type': 'object',
         'properties': fields,
@@ -228,7 +243,6 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
         'additionalProperties': False,
     }
     instruction = scene_perspective(model.data_dir) + '\n' + task + '\n' + LANGUAGE_RULE
-    # Providers on a mixed/cloud route may expose JSON mode without a schema.
     route = getattr(model, 'route', None)
     if not shared and (
         not model.config.local_mlx
@@ -239,19 +253,23 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
             schema, ensure_ascii=False, separators=(',', ':')
         )
     content = [{'type': 'text', 'text': instruction}]
+    if prior_env := (current.get('prior_environment') or '').strip():
+        content.append({'type': 'text', 'text': '此前已知环境 ' + prior_env[:120]})
+    if traj := (current.get('trajectory_summary') or '').strip():
+        content.append({'type': 'text', 'text': '近期人物轨迹与交叉摘要 ' + traj[:320]})
     if notes:
         anchor = views[-1]['captured']
-        context = {str(i):{'来源':n['kind'], '起秒':round(n['since']-anchor,1),'止秒':round(n['at']-anchor,1),
-                           '观察':n['text']} for i,n in enumerate(notes,1)}
-        content.append({'type':'text','text':'时段材料（相对末图秒） ' + json.dumps(context,ensure_ascii=False)})
+        context = {str(i): {'来源': n['kind'], '起秒': round(n['since'] - anchor, 1), '止秒': round(n['at'] - anchor, 1),
+                            '观察': n['text']} for i, n in enumerate(notes, 1)}
+        content.append({'type': 'text', 'text': '时段材料（相对末图秒） ' + json.dumps(context, ensure_ascii=False)})
     elif quick:
         content.append({'type': 'text', 'text': '快看过程旁注 ' + json.dumps(quick, ensure_ascii=False)})
     for number, view in enumerate(views, 1):
         last = number == count
-        label = _sample(current, with_summary=True) if last else {}
+        label = _sample(current, with_summary=False) if last else {}
         if last:
             context = frame_context(current)
-            for key in ('本地检测线索', '地点'):
+            for key in ('地点',):
                 if key in context:
                     label[key] = context[key]
         label.update(
@@ -260,7 +278,9 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
         )
         label.pop('采样时间', None)
         if view.get('aligned_tracks'):
-            label['同期人体轨迹'] = view['aligned_tracks']
+            anchors = _compact_tracks(view['aligned_tracks'])
+            if anchors:
+                label['同期人物锚点'] = anchors
         if view['description']:
             label['已有单帧描述'] = view['description']
         pixels = view['image'] if last else encoded_view(view['image'], side=512)
@@ -288,7 +308,7 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
         'model': model.config.model,
         'messages': [{'role': 'user', 'content': content}],
         'stream': False,
-        'max_tokens': 1800 if count > 1 or notes else 480,
+        'max_tokens': 900 if count > 1 or notes else 320,
         'response_format': fmt,
     }
     if model.config.local_mlx:
@@ -302,14 +322,47 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
     choice = result['choices'][0]
     if choice.get('finish_reason') == 'length':
         raise ValueError('慢看整组输出被截断')
-    answer = simplify_data(json.loads(choice['message']['content']))
-    validate(answer, schema)
-    discovery = answer.get('新发现')
-    if discovery and not any(character.isalnum() for character in discovery):
-        answer['新发现'] = ''
+    raw = simplify_data(json.loads(choice['message']['content']))
+    validate(raw, schema)
+    env_text = raw['眼前环境'].strip()
+    people_text = raw['眼前人物'].strip()
+    visibility = raw['末图人物可见']
+    description = f'{env_text} {people_text}'.strip() if people_text else env_text
+    answer = {
+        'description': description[:240],
+        'spatial_observation': env_text[:160],
+        'people_observation': people_text,
+        'contact': '',
+        'next_check': '',
+        '画面人物': visibility,
+    }
     if count > 1:
-        relation, _, degree = answer.pop('scene_assessment').partition('/')
-        answer.update(scene_relation=relation, change_degree=degree or 'unknown')
+        link = raw['现场衔接']
+        crossed = raw['跨门抵达'].strip()
+        relation, degree, place_rel = {
+            '同场无变化': ('same', 'none', 'same'),
+            '同场有变化': ('same', 'medium', 'same'),
+            '疑似换场': ('new', 'unknown', 'changed' if crossed else 'unknown'),
+            '看不清': ('uncertain', 'unknown', 'unknown'),
+        }[link]
+        if crossed:
+            place_rel = 'changed'
+        cited_old = [i for item in raw['过程变化'] for i in item.get('images', ()) if 1 <= i < count]
+        answer.update(
+            scene_relation=relation,
+            change_degree=degree,
+            place_relation=place_rel,
+            arrival_kind='穿过空间边界' if crossed else '无',
+            arrival_detail=crossed,
+            change_reason=link + (f'：{crossed}' if crossed else ''),
+            reference_image=min(cited_old) if cited_old else 1,
+            现场衔接=link,
+            changes=raw['过程变化'],
+        )
+    elif '过程变化' in raw:
+        answer['changes'] = raw['过程变化']
+    if '淘汰旧图' in raw:
+        answer['retire_image'] = raw['淘汰旧图']
     return model.validate_observation(answer, has_history=count > 1)
 
 

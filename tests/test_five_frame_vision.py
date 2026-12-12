@@ -153,12 +153,12 @@ def test_five_frame_service_marks_latest_detection_and_older_summary(tmp_path, m
         assert len(pages) == 5
         assert [p['facts']['距末帧秒数'] for p in pages] == [-2,-1.5,-1,-.5,0]
         assert face_started.wait(1)
-        assert all(set(p['facts']) <= {'距末帧秒数','同期人体轨迹'} for p in pages)
-        assert any(p['facts'].get('同期人体轨迹') for p in pages)
+        assert all(set(p['facts']) <= {'距末帧秒数','同期人物锚点'} for p in pages)
+        assert any(p['facts'].get('同期人物锚点') for p in pages)
         for page in pages:
-            for track in page['facts'].get('同期人体轨迹',[]):
-                assert track['轨迹'].startswith('T') and len(track['框'])==4
-                assert track.get('距实见秒',0)>=0 and 'object_id' not in track
+            for anchor_item in page['facts'].get('同期人物锚点',[]):
+                assert anchor_item['轨迹'].startswith('T') and anchor_item['方位'] in ('左侧','中部','右侧')
+                assert 'object_id' not in anchor_item
         from jshi.vision.brief_model import BriefModel
         writer = BriefModel(config)
         emitted = []
@@ -192,3 +192,25 @@ def test_five_frame_service_marks_latest_detection_and_older_summary(tmp_path, m
         release.set()
         face_release.set()
         service.close()
+
+
+def test_five_frame_compact_five_field_contract_parses_cleanly():
+    from jshi.vision.look_result import look_schema, parse_look
+
+    schema = look_schema(5)['json_schema']['schema']
+    assert set(schema['properties']) == {'观察', '末图人物', '变动级别', '对匠石示意', '依据图号'}
+    window = tuple(sample(i) for i in range(5))
+    raw = json.dumps({
+        '观察': '左侧的人走近镜头并挥手。',
+        '末图人物': '可见',
+        '变动级别': '紧急切换',
+        '对匠石示意': '朝镜头挥手',
+        '依据图号': [3, 5],
+    }, ensure_ascii=False)
+    text, material, contact, review = parse_look(raw, window)
+    assert text == '左侧的人走近镜头并挥手。'
+    assert contact == '朝镜头挥手'
+    assert review is None
+    assert material['urgent'] is True
+    assert material['evidence'] == ('2', '4')
+    assert material['look']['visibility'] == '可见'

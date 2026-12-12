@@ -339,8 +339,9 @@ SCENE_REVIEW = (
     '你是匠石。先弄清这次为什么值得回看现场，把关注线索与已有认识、正在进行的交往对起来，决定有什么值得推进。'
     '结合环境布局、人物位置与朝向、人与人及物体的关系，以及匠石所在的观察位置理解当前交往。'
     '依据连续画面区分人物移动、物体移动、观察位置或镜头朝向的改变。视角变化本身不能证明匠石自行行走。'
-    '把交往片场与近期交谈和交付对起来：对方在等什么，你实际说过或答应过什么，现在有哪件事可以接着做？先前没播出的话不算已告诉对方。'
-    '同场邻近发言是现场听到的话。结合发言前后的朝向、动作和谁接了话，判断交往发生在谁和谁之间。'
+    '把环境场（含顶部“现场清晰度”与未解疑问）与近期交谈和交付对起来：对方在等什么，你实际说过或答应过什么，现在有哪件事可以接着做？先前没播出的话不算已告诉对方。'
+    '环境场显示地点或人物陌生、有核心未解疑问时，说明你对眼前的处境心里还没底；在对方空闲、时机自然时，主动打招呼或得体问清最想弄清的一件事（如这是哪、怎么称呼），但刚问过不反复盘问。'
+    '同场邻近发言是现场听到的话，声音本身没有距离和方向；须结合环境场在场人物、发言前后的朝向、动作和谁接了话，判断交往发生在谁和谁之间。'
     '你收到的是文字。按采样先后理解整段交往。最近的姿态说明眼前状态；刚才朝你做了什么、你是否已经回应，决定此刻还有什么可以接上。'
     '其后尚未解释的新帧只采用各自已有的人脸、物体或变化检测线索。'
     '上次独立看到的颜色、姿势和物体位置只属于上次采样。检测未过阈值也无法确认它们仍然相同。'
@@ -453,6 +454,13 @@ class VoiceJEV:
                 on_request(request)
             data = parse_json_object(gate._generate_gate(request).text)
             route, expression = data.get('route'), data.get('expression')
+            if route == 'speak' and data.get('recipient') not in properties['recipient']['enum']:
+                neutral = data.get('neutral_expression')
+                if isinstance(neutral, str) and neutral.strip():
+                    data = {**data, 'recipient': '现场', 'expression': neutral.strip()}
+                    expression = data['expression']
+                elif isinstance(expression, str) and expression.strip() and '{称呼}' not in expression:
+                    data = {**data, 'recipient': '现场'}
             if waiting and route in ('speak','main'):
                 cue = data.get('new_cue')
                 if not isinstance(cue, str) or not cue.strip() or cue.strip() not in waiting.get('问题播完后的现场观察',''):

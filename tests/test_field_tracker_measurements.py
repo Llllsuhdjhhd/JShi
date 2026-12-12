@@ -41,12 +41,8 @@ def test_tracker_frames_keep_measured_boxes_and_late_receipts(tmp_path):
                 dict(r) for r in db.execute('select * from field_inputs where done=0')
             ]
 
-        def choose(prompt, *, material, response_schema):
-            if capture == 'new':
-                assert (
-                    '复见' not in response_schema['schema']['properties']['E1']['enum']
-                )
-            return {'E1': action}
+        def choose(*args, **kwargs):
+            raise AssertionError('匿名轨迹结算不应调用模型')
 
         field_tracks.settle(store, 's', rows, choose)
 
@@ -56,7 +52,7 @@ def test_tracker_frames_keep_measured_boxes_and_late_receipts(tmp_path):
     with store._transaction() as db:
         fact = dict(db.execute('select * from field_facts').fetchone())
         assert fact['kind'] == TRACK_KIND and fact['captured'] == 12
-        assert '[21,30,60,80]' in fact['text']
+        assert fact['text'] == '画面检出1个可见人体（中部1）。'
         row = db.execute(
             'select receipt from field_inputs where captured=11'
         ).fetchone()
@@ -64,7 +60,7 @@ def test_tracker_frames_keep_measured_boxes_and_late_receipts(tmp_path):
     frame(13, '登记', capture='new', hidden=True)
     with store._transaction() as db:
         fact = db.execute('select * from field_facts').fetchone()
-        assert fact['text'] == '本次取样未检出可见人体框。'
+        assert fact['text'] == '本次取样未检出可见人体。'
         assert db.execute('select count(*) from field_facts').fetchone()[0] == 1
         assert (
             db.execute('select count(*) from field_inputs where done=0').fetchone()[0]

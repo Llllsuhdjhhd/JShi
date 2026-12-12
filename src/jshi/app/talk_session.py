@@ -671,7 +671,7 @@ class TalkSession:
                     carriers=self.carriers,
                     on_reply=_early,
                     stimulus=stimulus,
-                    wake_context=(f"定时审视；距上次会话活动约{int(time.monotonic()-self.idle_trial.last)}秒。当前在场情况未由计时器确认。" if stimulus == STIMULUS_IDLE else ""),
+                    wake_context=(f"定时审视；距上次会话活动约{int(time.monotonic()-self.idle_trial.last)}秒。当前在场情况未由计时器确认，请以【当前环境场】顶部的现场清晰度、在场人物和未解疑问为准。" if stimulus == STIMULUS_IDLE else ""),
                     defer_write=getattr(self.process, "write_zone", None) is not None,
                 )
                 if getattr(self.process, "write_zone", None) is not None:

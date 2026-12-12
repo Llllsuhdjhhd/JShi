@@ -37,19 +37,25 @@ def anonymous(meta):
     )
 
 
-def observation(tracks):
-    visible = [p for p in tracks if p['presence'] == 'present']
-    boxes = [
-        '[' + ','.join(str(round(v * 100)) for v in p['box']) + ']' for p in visible
-    ]
-    text = (
-        ('画面检出人体框，位置百分比' + '、'.join(boxes))
-        if boxes
-        else '本次取样未检出可见人体框'
-    )
-    if any(p['identity_status'] == 'conflict' for p in visible):
-        text += '；可见人体与先前轨迹的对应待核'
+def compact_observation(tracks):
+    visible = [p for p in tracks if p.get('presence') == 'present']
+    if not visible:
+        return '本次取样未检出可见人体。'
+    counts = {'左侧': 0, '中部': 0, '右侧': 0}
+    for p in visible:
+        box = p.get('box') or []
+        cx = (box[0] + box[2]) / 2 if len(box) == 4 else 0.5
+        side = '左侧' if cx < 0.35 else '右侧' if cx > 0.65 else '中部'
+        counts[side] += 1
+    parts = [f'{side}{n}' for side, n in counts.items() if n]
+    text = f'画面检出{len(visible)}个可见人体（' + '、'.join(parts) + '）'
+    if any(p.get('identity_status') == 'conflict' for p in visible):
+        text += '；存在轨迹交叉待核'
     return text + '。'
+
+
+def observation(tracks):
+    return compact_observation(tracks)
 
 
 def _latest(db, subject, session):
@@ -61,14 +67,13 @@ def _latest(db, subject, session):
     return dict(row) if row else None
 
 
-def settle(store, subject, rows, ask):
+def settle(store, subject, rows, ask=None):
+    """Settle anonymous tracker measurements deterministically without an LLM call."""
     ordered = sorted(rows, key=lambda r: (r['captured'], r['id']))
     session = ordered[0]['session']
     with store._transaction() as db:
         previous = _latest(db, subject, session)
         base = journal.version(db, subject)
-        from .field_continuity import recent
-        period, _ = recent(db,subject,session,ordered[-1]['captured'])
         last_capture = ''
         if previous:
             origin = db.execute(
@@ -78,50 +83,6 @@ def settle(store, subject, rows, ask):
             if origin:
                 last_capture = json.loads(origin['meta']).get('capture_id', '')
     batch = {f'E{i}': r for i, r in enumerate(ordered, 1)}
-    captures, frames, observations, fields = {}, {}, {}, {}
-    if last_capture:
-        captures[last_capture] = '镜头1'
-    prior_streams = {last_capture} if last_capture else set()
-    for ref, row in batch.items():
-        m = json.loads(row['meta'])
-        capture = m.get('capture_id', '')
-        stream = (
-            captures.setdefault(capture, f'镜头{len(captures) + 1}')
-            if capture
-            else '序列未知'
-        )
-        image = m.get('sample_frame') or row['event']
-        observations[ref] = {
-            '序列': stream,
-            '出处': frames.setdefault(image, f'图{len(frames) + 1}'),
-            '距本批末秒': round(row['captured'] - ordered[-1]['captured'], 2),
-            '取样': row['text'] if m.get('trajectory') else observation(m['tracks']),
-        }
-        if not m.get('trajectory'):
-            observations[ref]['可见框依次对应的本序列轨迹'] = [
-                p['track'] for p in m['tracks'] if p['presence'] == 'present'
-            ]
-        if row.get('last_error'):
-            observations[ref]['上次未采纳原因'] = row['last_error']
-        fields[ref] = choices(
-            ('登记', '复见', '不写')
-            if capture and capture in prior_streams
-            else ('登记', '不写')
-        )
-        prior_streams.add(capture)
-    material = {
-        '已有取样': {
-            '内容': previous['text'],
-            '序列': captures.get(last_capture, '序列未知'),
-            '距批末秒': round(previous['captured'] - ordered[-1]['captured'], 2),
-        }
-        if previous
-        else None,
-        '本批取样': observations, '近半小时变化':period,
-    }
-    result = checked(
-        ask, TASK, material, contract('environment_track_observations', fields)
-    )
     with store._transaction(write=True) as db:
         ids = [i for row in ordered for i in row.get('members', [row['id']])]
         if journal.version(db, subject) != base or db.execute(
@@ -130,24 +91,21 @@ def settle(store, subject, rows, ask):
         ).fetchone()[0] != len(ids):
             return
         for ref, row in batch.items():
-            action = result[ref]
+            m = json.loads(row['meta'])
+            current_capture = m.get('capture_id', '')
+            summary = compact_observation(m['tracks']) if m.get('tracks') else row['text']
             targets = {'F1': previous} if previous else {}
-            current_capture = json.loads(row['meta']).get('capture_id', '')
-            if action == '复见' and (
-                not previous or not current_capture or current_capture != last_capture
-            ):
-                raise ValueError('复见须有同一采集序列内已采纳的取样；首次请登记或不写')
-            op = {
-                '登记': '修正' if previous else '新增',
-                '复见': '刷新',
-                '不写': '不写',
-            }[action]
+            same_stream = bool(previous and current_capture and current_capture == last_capture)
+            if same_stream and summary == previous['text']:
+                op = '刷新'
+            else:
+                op = '修正' if previous else '新增'
             change = {
                 '操作': op,
                 '目标': 'F1' if previous else '新',
                 '类别': TRACK_KIND,
                 '对象': '最近人体取样',
-                '内容': observations[ref]['取样'],
+                '内容': summary,
                 '缺口': '',
                 '依据性质': '识别结果',
                 '实见人体': False,
@@ -164,7 +122,7 @@ def settle(store, subject, rows, ask):
                 {ref: [change]},
                 journal.version(db, subject),
             )
-            if action == '不写' or previous and row['captured'] < previous['captured']:
+            if previous and row['captured'] < previous['captured']:
                 continue
             previous = _latest(db, subject, session)
             last_capture = current_capture

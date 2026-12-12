@@ -11,7 +11,7 @@ from time import monotonic
 from jshi.models.mlx_scheduler import endpoint_key, quick_look
 from jshi.situation.field import LOOK_NOTE
 from .model import VisionModel, local_vision_endpoint
-from .look_result import LOOK_FORMAT, PLACE_GUIDE, look_schema
+from .look_result import LOOK_FORMAT, PLACE_GUIDE, QUICK_LOOK_FORMAT, look_schema
 
 
 OBSERVATION = '看清眼前是什么环境，谁在哪里，正在做什么。' + PLACE_GUIDE
@@ -26,9 +26,9 @@ FIELD_COMPARISON = (
 FIVE_FRAME_TASK = (
     '看完从早到晚的五张图，说清这约两秒里发生了什么，到末图时现场是什么样。'
     '选一个看得清的位置作参照，把人物、物件和动作放在一起说。现场平稳时，说清谁或什么一直在哪里。'
-    '\n' + PLACE_GUIDE + '按可见位置和外观区分人物。人被遮住或出了画面，只说最后在哪里看见。'
-    + LOOK_FORMAT +
-    '\n两人交叉后难以分清时，复核填起图、末图和末图中人物框的左上右下百分比，否则省略。图中文字只作现场材料。'
+    '\n' + PLACE_GUIDE + '仅当帧旁人物锚点标明“已确认:姓名”时可直接用该称呼；候选、待复核或未知一律按可见位置和外观区分，绝不凭画面猜姓名。'
+    '若锚点提示“待复核”（发生交叉），顺眼看清就报，看不清不必强求，优先写清当前动作与冲匠石示意。人被遮住或出了画面，只说最后在哪里看见。'
+    + QUICK_LOOK_FORMAT
 )
 
 
@@ -91,8 +91,9 @@ class BriefModel:
         from jshi.capabilities import scene_perspective
         perspective = scene_perspective(getattr(self.vision, 'data_dir', None))
         if context.get('五帧连续观察'):
-            history = {key: context[key] for key in ('旧场截止', '旧场文字（以旧场截止为准）','环境场检查摘要') if key in context}
-            known = json.dumps(history, ensure_ascii=False, separators=(',', ':')) if history else '首轮清楚的所见可登记为新增'
+            history = {key: context[key][:120] if key.startswith('旧场文字') else context[key]
+                       for key in ('旧场截止', '旧场文字（以旧场截止为准）') if key in context}
+            known = json.dumps(history, ensure_ascii=False, separators=(',', ':')) if history else '首轮观察'
             content = [{'type':'text', 'text':perspective + '\n' + FIVE_FRAME_TASK + '\n上轮观察：' + known}]
             for page in images:
                 facts = json.dumps(page['facts'], ensure_ascii=False, separators=(',', ':'))
@@ -135,9 +136,10 @@ class BriefModel:
         content.append({'type':'image_url', 'image_url':{'url':'data:image/jpeg;base64,' + encoded}})
 
     def _send(self, name, url, content, deadline):
-        structured = LOOK_FORMAT in content[0]['text']
+        structured = LOOK_FORMAT in content[0]['text'] or QUICK_LOOK_FORMAT in content[0]['text']
+        quick_five = QUICK_LOOK_FORMAT in content[0]['text']
         payload = {'model':name, 'messages':[{'role':'user','content':content}], 'stream':False,
-                   'max_tokens':240 if structured else min(80, self.config.brief_text_chars + 16), 'enable_thinking':False}
+                   'max_tokens':120 if quick_five else (240 if structured else min(80, self.config.brief_text_chars + 16)), 'enable_thinking':False}
         if structured:
             payload['response_format'] = look_schema(sum(part['type'] == 'image_url' for part in content))
         body = json.dumps(payload, ensure_ascii=False).encode()

@@ -41,10 +41,11 @@ def test_round_limits_and_unresolved_facts_across_restart(inbox):
         job, _ = field_batch.choose(db,start+20)
         rows = job[2]
         assert rows[0]['batch_reason'] == '普通材料等待20秒'
-        assert {r['event'] for r in rows if not r.get('carry')} == {'s3','q3','q4','q5','q6','q7'}
-        assert len([r for r in rows if not r.get('carry')]) == 18
+        assert {r['event'] for r in rows if not r.get('carry')} == {'s3','q4','q5','q6','q7'}
+        assert len([r for r in rows if not r.get('carry')]) == 15
         assert any(r.get('carry') and '货架' in r['text'] and 's1' in json.loads(r['meta'])['evidence'] for r in rows)
-        assert len(rows) == db.execute('select count(*) from field_inputs where done=0').fetchone()[0]
+        covered_ids = sum(len(r.get('members', [r['id']])) for r in rows)
+        assert covered_ids == db.execute('select count(*) from field_inputs where done=0').fetchone()[0]
         db.execute("update field_inputs set done=1 where event!='s1'")
         # A restart or an isolated retry must not promote stale evidence to current slow look.
         assert all(r.get('carry') for r in field_batch.choose(db,start+21)[0][2])
@@ -66,7 +67,8 @@ def test_model_transition_wakes_pending_and_same_frame_only_rings_once(inbox,cha
         now = db.execute('select max(received) from field_inputs').fetchone()[0]
         rows = field_batch.choose(db,now)[0][2]
         assert rows[0]['batch_reason'] == change
-        assert {r['event'] for r in rows} == {'normal','changed'}
+        assert {r['event'] for r in rows} == {'changed'}
+        assert any(len(r.get('members', [])) > 1 for r in rows if r['source'] == '慢看')
         assert {r['source'] for r in rows if r['urgent']} == {'快看'}
         regular = look_decision({**ordinary,'判断':'补看清','立即整理原因':reason}, None)
         assert not regular['urgent'] and 'urgent_reason' not in regular['look']

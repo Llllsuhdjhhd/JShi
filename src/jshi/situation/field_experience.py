@@ -12,6 +12,7 @@ from .field_protocol import EXPERIENCE, TRACK_KIND, checked, experience_schema
 PLACE_LIMIT = 100
 REVIEW_SECONDS = 600
 REVIEW_VERSIONS = 10
+FIELD_PERSON_CATEGORIES = frozenset({'身份与肖像', '活动与习惯', '概况'})
 
 
 def due(db, now):
@@ -59,7 +60,8 @@ def anchors(materials):
     return result
 
 
-def recall(db, subject, identities):
+def recall(db, subject, identities, *, layer='all'):
+    """Load place/person experience. layer='field' keeps full place hierarchy + visible person cues only."""
     result = []
     visited = set()
     for kind, anchor in identities:
@@ -70,6 +72,8 @@ def recall(db, subject, identities):
         while row and row['id'] not in visited:
             visited.add(row['id'])
             entries = profile_entries(db, row['id'])
+            if layer == 'field' and row['kind'] == 'person':
+                entries = [e for e in entries if e.get('category') in FIELD_PERSON_CATEGORIES]
             parent = (
                 db.execute(
                     'select name from field_profiles where subject=? and id=?', (subject, row['parent'])

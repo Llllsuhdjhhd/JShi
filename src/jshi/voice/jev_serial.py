@@ -517,13 +517,28 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             validation_schema = output
             if stage in {'voice_jev', 'voice_jev_entry'}:
                 if isinstance(data, dict):
-                    if (data.get('participation') == 'idle' and data.get('control') == 'keep'
+                    part_val = data.get('participation')
+                    if (isinstance(part_val, str) and part_val in {'continue', 'withdraw', 'uncertain'}
+                            and isinstance(data.get('decision_reason'), str) and data['decision_reason'].strip()):
+                        data = {**data, 'participation': {'verdict': part_val, 'basis': data['decision_reason'][:160]}}
+                        record['normalization'] = 'participation_shorthand'
+                    elif (part_val == 'idle' and data.get('control') == 'keep'
                             and delivery.get('state') in {'completed', 'idle'}
                             and isinstance(data.get('decision_reason'), str) and data['decision_reason'].strip()):
-                        # No old expression exists to authorize. Preserve the model's
-                        # own reason and still validate the entire decision below.
                         data = {**data, 'participation': {'verdict':'idle', 'basis':data['decision_reason']}}
                         record['normalization'] = 'idle_participation_shorthand'
+                    # Soft-fallback: on a normal prepare turn that already cites valid evidence,
+                    # strip stray out-of-range non-visual refs (e.g. extra C*/I* index) instead of dropping the turn.
+                    refs_spec = (output.get('properties') or {}).get('decision_refs', {}).get('items', {})
+                    allowed_refs = set(refs_spec.get('enum') or ())
+                    raw_refs = data.get('decision_refs')
+                    if (allowed_refs and isinstance(raw_refs, list)
+                            and data.get('route') == 'prepare' and data.get('control') != 'stop'):
+                        invalid_refs = [r for r in raw_refs if not (isinstance(r, str) and r in allowed_refs)]
+                        valid_refs = list(dict.fromkeys(r for r in raw_refs if isinstance(r, str) and r in allowed_refs))
+                        if invalid_refs and valid_refs and not any(isinstance(r, str) and r.startswith('V') for r in invalid_refs):
+                            data = {**data, 'decision_refs': valid_refs[:6]}
+                            record['normalization'] = 'filtered_invalid_decision_refs'
                     # These input/report annotations have no authority to update work or the scene.
                     ignored = [k for k in ('work_updates_note', '写场交接记录') if k in data
                                and k not in output['properties'] and (k == '写场交接记录' or data[k] is None)]

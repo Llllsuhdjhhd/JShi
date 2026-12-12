@@ -377,7 +377,7 @@ function renderCurrentPrompt(row, panel, otherModes = false) {
         body.append(codeBox(label, text, count));
       }
     }
-    total.textContent = "正文合计 " + countText(mainCount);
+    total.textContent = "正文合计 " + countText(mainCount) + (row.updatedAt ? " · 最后更改 " + row.updatedAt : "");
     countingRule.textContent = "含标点和占位符，空白不计" + (hasOptional ? "，折叠段分别计数" : "");
     if (variant.links.length) {
       const related = element("div", "related");
@@ -958,7 +958,9 @@ document.addEventListener("click", event => {
 });
 $("help").addEventListener("click", showSnapshot);
 $("snapshot").addEventListener("click", showSnapshot);
-$("snapshot-date").textContent = manifest.built ? dateText(manifest.built, true) + " 更新" : "快照时间未知";
+$("snapshot-date").textContent = manifest.promptsBuilt && manifest.promptsBuilt !== manifest.built
+  ? "提示词 " + dateText(manifest.promptsBuilt, true) + " 更新"
+  : (manifest.built ? dateText(manifest.built, true) + " 更新" : "快照时间未知");
 
 let searchTimer;
 search.addEventListener("input", () => {

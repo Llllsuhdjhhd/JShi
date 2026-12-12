@@ -63,6 +63,26 @@ class VisualArrival:
         self.space_review = SpaceReview()
         self.space_dwell = getattr(getattr(visual,'config',None),'main_scene_seconds',30)
         self.review_interval = getattr(getattr(visual,'config',None),'recent_scene_seconds',90)
+        self._last_field_question_wake = ('', 0.0)
+
+    def _field_question_cue(self, session_id):
+        organizer = getattr(self.visual, 'field_organizer', None)
+        if organizer is None or not session_id:
+            return ''
+        from jshi.situation.field_journal import facts as field_facts
+        with organizer.store._transaction() as db:
+            rows = field_facts(db, self.subject_id, session_id)
+        questions = [r['text'].strip() for r in rows if r.get('kind') == '疑问' and r.get('text', '').strip()]
+        has_person = any(r.get('kind') == '人物现况' for r in rows)
+        if not questions or not has_person:
+            return ''
+        top_q = questions[0]
+        last_q, last_at = self._last_field_question_wake
+        now = monotonic()
+        if top_q == last_q and now - last_at < self.review_interval:
+            return ''
+        self._last_field_question_wake = (top_q, now)
+        return f'环境场出现新的核心未解疑问（{top_q[:40]}），结合现场清晰度和在场人物判断现在是否适合自然打招呼或问清。'
 
     def _new_review_sample(self, snapshot):
         from jshi.vision.jev_field import current_sample_material, has_current_observation, jev_field
@@ -212,6 +232,8 @@ class VisualArrival:
                     cue = '结合新观察再看看上次的疑问'
                 conversation = self.conversation()
 
+        if live_observation and not cue and not space_cue and conversation and not getattr(conversation.wakeups, 'pending_contact', lambda: False)():
+            cue = await asyncio.to_thread(self._field_question_cue, getattr(conversation, 'session_id', ''))
         cue = cue or space_cue
         if cue and session and session is self.captures.active and session.accepting:
             if scope is None:

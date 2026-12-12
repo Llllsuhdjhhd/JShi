@@ -605,6 +605,14 @@ class VisionService:
                         continue  # Saved group pixels can outlive the tracker sample.
                     page['aligned_tracks'] = tracks if len(pages) > 1 else single_frame_tracks(tracks)
                 current_view['aligned_tracks'] = pages[-1].get('aligned_tracks', [])
+                from . import trajectory
+                since = pages[0]['captured'] if len(pages) > 1 else None
+                if summary := trajectory.compact_summary(self.store, subject, frame, since=since):
+                    current_view['trajectory_summary'] = summary
+            prior_env = ((recent.get('previous') or {}).get('field') or {}).get('spatial_observation') or (
+                (recent.get('previous') or {}).get('description') or '')
+            if prior_env:
+                current_view['prior_environment'] = prior_env[:120]
             if self.field_organizer:
                 current_view['field_summary'] = self.field_organizer.summary(subject,captured,view['capture_id'],recent.get('place_start',0))
             def still_current():
