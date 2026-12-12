@@ -465,3 +465,16 @@ def test_recall_layers_person_experience_and_place_vector_is_lighting_invariant(
     v_dark = place_recall.vector(patterned(0))
     v_bright = place_recall.vector(patterned(80))
     assert len(v_dark) == 48 and all(abs(a - b) < 1e-3 for a, b in zip(v_dark, v_bright))
+
+
+def test_uncovered_caps_pending_backlog_and_prioritizes_current_frames():
+    pending = [{'引用': f'D{i}', '来源': '快看', '类别': '经过', '内容': f'第{i}条较长的视觉观察描述' * 3, '采集': 1700000000 + i}
+               for i in range(1, 51)]
+    refs = {f'D{i}': {'event': f'e{i}', 'at': 1700000000 + i, 'frames': [f'f{i}'], 'text': f't{i}'}
+            for i in range(1, 51)}
+    state = {'pending': pending, 'pending_refs': refs}
+    capped = journal.uncovered(state, current_frames=('f2',))
+    assert len(capped) <= 8
+    assert len(journal.pack(capped)) <= 1200
+    assert any(item['引用'] == 'D2' and item.get('与本轮视觉依据共用原图') for item in capped)
+    assert capped[-1]['引用'] == 'D50'

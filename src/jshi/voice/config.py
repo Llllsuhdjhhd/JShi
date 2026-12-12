@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from jshi.core.params import VOICE_INPUT_PAUSE_MS, VISUAL_TURN_IDLE_SECONDS
 from .backends import ASR_BACKENDS
 
-ASR_HOTWORDS = ('陆广', '陆兴', '秦奋', '广', '广广', 'JEV', '匠石', '匠匠', '声纹', '未来城', '匠')
+ASR_HOTWORDS = ('陆广', '陆兴', '秦奋', '广', '广广', 'Lux', 'JEV', '匠石', '匠匠', '声纹', '未来城', '匠')
 ASR_CONTEXT = '语音助手的名字是匠石，工匠的匠，石头的石。现场也有人与人交谈，不是每句话都在呼唤助手。'
 
 

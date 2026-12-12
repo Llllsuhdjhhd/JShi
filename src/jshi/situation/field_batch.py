@@ -135,6 +135,9 @@ def visual_window(rows, trigger, keep):
     covered = {same_evidence(row):row for row in selected}
     remaining = []
     for row in carry:
+        if slow_rows and row['source'] == '快看' and row['captured'] <= slow_cutoff and not row['urgent']:
+            latest_slow.setdefault('members', [latest_slow['id']]).append(row['id'])
+            continue
         current = covered.get(same_evidence(row))
         if current is not None and not row['urgent']:
             current.setdefault('members',[current['id']]).append(row['id'])

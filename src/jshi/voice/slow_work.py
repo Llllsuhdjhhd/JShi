@@ -430,6 +430,13 @@ class SlowWork:
                     and work.disposition != 'revise' and not work.coverage and linked):
                 self._revise_for_recipients(work)
                 work.resume_after_review = True
+            elif (work.failed and work.calculation_done and work.output_done and not work.delivered
+                    and work.disposition != 'revise' and not work.coverage
+                    and (action == 'keep' or (action == 'hold' and linked))):
+                # A failed turn has no running calculation left; keeping or linking
+                # new user utterances to it would deadlock the session forever.
+                self._revise_for_recipients(work)
+                work.resume_after_review = True
             self._finish_if_ready(work)
             applied.append(work)
         if coverage and claim_id:
@@ -565,7 +572,8 @@ class SlowWork:
             return
         if work.waiters or ((work.remaining or work.failed or work.disposition == 'hold') and not work.delivered):
             work.disposition = 'hold'
-            work.phase = '结果未交付，仍待处理'
+            work.phase = ('上次计算失败，已停止运行（须改用 revise 重办或 end 结束，不可继续 keep 干等）'
+                          if (work.failed and not work.delivered) else '结果未交付，仍待处理')
             return work
         work.closed = True
 

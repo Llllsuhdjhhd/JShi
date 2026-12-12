@@ -377,6 +377,8 @@ function renderSituation(data){
   const groups=new Map();
   if(data.sections){
     for(const [section,items] of Object.entries(data.sections)){
+      if(typeof items==='string'){groups.set(section,[['',items]]);continue;}
+      if(!items||typeof items!=='object'){continue;}
       const rows=Object.entries(items).flatMap(([name,value])=>{
         if(value && typeof value==='object' && !Array.isArray(value)){
           const describe=v=>Array.isArray(v)?v.map(describe).join('、'):

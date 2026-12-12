@@ -234,7 +234,7 @@ def sections(snap, questions, *, limit, references=True):
 
 
 def visible_facts(view):
-    return tuple(label.split(' · ',1)[0] for section in view for label in view.get(section, {})
+    return tuple(label.split(' · ',1)[0] for section in view if isinstance(view.get(section), dict) for label in view[section]
                  if label.startswith('F') and label.partition(' · ')[0][1:].isdigit())
 
 

@@ -346,7 +346,7 @@ def pending_evidence(state):
             for code,row in state.get('pending_refs', {}).items()}
 
 
-def uncovered(state, current_frames=()):
+def uncovered(state, current_frames=(), *, max_items=8, max_chars=1200):
     from datetime import datetime
 
     result = []
@@ -369,6 +369,28 @@ def uncovered(state, current_frames=()):
             item['出处图号'] = [numbers.setdefault(frame,len(numbers)+1) for frame in ids]
             if current_frames and not set(current_frames).isdisjoint(ids):
                 item['与本轮视觉依据共用原图'] = True
+    if not result:
+        return result
+    # Bound backlog so queued pending evidence can never bloat fast/slow prompts.
+    total_chars = len(pack(result))
+    if len(result) > max_items or total_chars > max_chars:
+        chosen_idx = []
+        used = 0
+        # Walk newest-first, prioritizing items sharing current_frames and latest entries.
+        order = sorted(
+            range(len(result)),
+            key=lambda i: (1 if result[i].get('与本轮视觉依据共用原图') else 0, i),
+            reverse=True,
+        )
+        for idx in order:
+            if len(chosen_idx) >= max_items:
+                break
+            size = len(pack(result[idx]))
+            if chosen_idx and used + size > max_chars:
+                continue
+            chosen_idx.append(idx)
+            used += size
+        result = [result[i] for i in sorted(chosen_idx)]
     return result
 
 

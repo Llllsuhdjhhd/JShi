@@ -106,3 +106,20 @@ def test_eighty_character_observation_survives_the_handoff():
     observation, material, _, _ = parse_look(json.dumps(answer), [], anchors=[('frame-1',)])
     assert 45 < len(words) <= look_schema(1)['json_schema']['schema']['properties']['观察']['maxLength']
     assert observation == material['所处环境'] == words
+
+
+def test_carried_quick_looks_covered_by_slow_look_are_absorbed(inbox):
+    submit(inbox, '快看', 'first', 100)
+    with inbox.store._transaction(write=True) as db:
+        db.execute('update field_inputs set done=1')
+    for t in range(1, 15):
+        submit(inbox, '快看', f'q{t}', 100 + t)
+    submit(inbox, '慢看', 's15', 120)
+    with inbox.store._transaction(write=True) as db:
+        db.execute('update field_inputs set received=200+id*0.01 where done=0')
+        start = db.execute('select min(received) from field_inputs where done=0').fetchone()[0]
+        rows = field_batch.choose(db, start + 25)[0][2]
+        # All 14 earlier quick looks (both selected and carried) must be absorbed into slow look s15.
+        assert {r['event'] for r in rows} == {'s15'}
+        assert sum(len(r.get('members', [r['id']])) for r in rows) == db.execute(
+            'select count(*) from field_inputs where done=0').fetchone()[0]

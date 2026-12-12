@@ -142,11 +142,23 @@ def test_failed_original_remains_owned_even_before_any_followup():
     registry, work = start_work()
     assert registry.finish(work.key, failed=True) is work
     assert work.disposition == 'hold' and not work.closed
+    assert '上次计算失败' in work.phase
     material = registry.begin_review(['retry'])
     assert material['W1']['问题和条件'] == work.question
     registry.settle(['retry'], {'W1':'revise'})
     revised = registry.open((0, 2), question('再查查', 'retry', 'W1'))
     assert revised and registry.permits(revised.key)
+
+
+def test_keeping_or_linking_a_failed_work_promotes_to_revise_instead_of_deadlocking():
+    registry, work = start_work()
+    assert registry.finish(work.key, failed=True) is work
+    registry.begin_review(['stuck'])
+    # Even if fast thinking mistakenly keeps/links a new utterance to the dead failed work,
+    # slow_work must promote it to revise + resume_after_review instead of deadlocking forever.
+    registry.settle(['stuck'], {'W1': 'keep'}, links={'stuck': 'W1'}, inputs={'stuck': ('lux', '你是不是卡住了？')})
+    assert work.disposition == 'revise'
+    assert work.resume_after_review is True
 
 
 def test_started_segment_with_no_completed_prefix_preserves_uncertainty():

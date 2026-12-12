@@ -8,8 +8,8 @@ from urllib.parse import urlsplit
 from weakref import WeakValueDictionary
 
 
-# An unstarted writer can yield after one default camera sampling interval.
-BACKGROUND_QUEUE_LIMIT_S = 2.0
+# Allow background writers (slow look / field organizer) to wait past a quick look or peer slow look.
+BACKGROUND_QUEUE_LIMIT_S = 12.0
 
 
 class LocalQueueBusy(RuntimeError):
