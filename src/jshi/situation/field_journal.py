@@ -150,7 +150,7 @@ def snapshot(db, subject, session):
                            '原句':q['原句']} for q in sorted(quotes, key=lambda value:value['采集'], reverse=True)]
         elif refs and (source := proof.get(refs[-1])):
             r['proof'] = {'来源':source['source'],'采集':datetime.fromtimestamp(source['captured']).strftime('%m-%d %H:%M:%S')}
-            if len(source['text']) <= 72:
+            if len(source['text']) <= 72 and source['text'].strip() != (r.get('text') or '').strip():
                 r['proof']['材料原文'] = source['text']
     attach_events(db, subject, session, rows)
     pending = db.execute(

@@ -148,8 +148,9 @@ class VisionService:
         if not self.field_organizer:
             return
         last = self.person_delivery.get(item.subject)
-        identity = tuple((p['track'],p['identity_status'],p['object_id'],tuple(p.get('identity_evidence', ())))
-                         for p in persons if p['object_id'] or p.get('withheld_object_id') or p.get('identity_evidence'))
+        identity = tuple((p['track'],p['identity_status'],p['object_id'],p.get('withheld_object_id',''))
+                         for p in persons if p['identity_status'] in ('confirmed','candidate','conflict')
+                         or p['object_id'] or p.get('withheld_object_id'))
         due = not last or last[0] != delivery_scope or item.captured >= last[1]+trajectory.DELIVERY_INTERVAL-1e-6
         identity_changed = bool(identity or last and last[2]) and (not last or last[2]!=identity)
         if not (due or identity_changed) or not persons and not identity_changed:

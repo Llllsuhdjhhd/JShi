@@ -330,13 +330,52 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                         subject_state=SubjectState(subject,'',''),
                         json_output=True,output_schema=response_schema['schema'])
                     return parse_json_object(cognition.generate(request).text)
+                def _compact_schema_text(schema):
+                    """Deduplicate repeated E1..En anyOf branches so cloud prompts stay ~1-3k tokens instead of 50k."""
+                    raw = json.dumps(schema, ensure_ascii=False, separators=(',', ':'))
+                    if len(raw) <= 3500:
+                        return raw
+                    props = schema.get('properties') or {}
+                    keys = list(props)
+                    if not keys:
+                        return raw[:3500]
+                    # Check if top-level keys share identical array-of-anyOf action structure (field_schema).
+                    sample = props[keys[0]]
+                    branches = ((sample.get('items') or {}).get('anyOf') if isinstance(sample, dict) else None)
+                    if not isinstance(branches, list) or len(branches) < 2:
+                        return raw
+                    # Summarize branches once instead of repeating N times across E1..En.
+                    compact_branches = []
+                    for b in branches:
+                        bp = b.get('properties') or {}
+                        if set(bp) == {'操作', '依据'}:
+                            compact_branches.append({'不写简写': {'操作': '不写', '依据': ['本条E号']}})
+                            continue
+                        row = {}
+                        for k, spec in bp.items():
+                            if 'enum' in spec:
+                                row[k] = spec['enum']
+                            elif spec.get('type') == 'object' and 'properties' in spec:
+                                row[k] = {sk: (sv['enum'] if 'enum' in sv else sv.get('type', 'string'))
+                                          for sk, sv in spec['properties'].items()}
+                            elif spec.get('type') == 'array':
+                                row[k] = {'array_of': (spec.get('items') or {}).get('enum') or 'string'}
+                            else:
+                                row[k] = spec.get('type', 'string')
+                        compact_branches.append(row)
+                    summary = {
+                        '顶层必填键(每个键对应1-8条动作数组)': keys,
+                        '动作对象允许分支(所有顶层键共用；不写时只填操作和本条E号)': compact_branches,
+                    }
+                    return json.dumps(summary, ensure_ascii=False, separators=(',', ':'))
+
                 def field_ask(instruction, *, material, response_schema, images=()):
                     # Pure-text field organization (P10-29.0) runs on the configured online model
                     # with thinking disabled (effort='off') to free the local MLX GPU for vision;
-                    # image-bearing calls (place_recall / portrait review) and online failures
-                    # automatically fall back to vision.model.background_json.
+                    # image-bearing calls (place_recall / portrait review) and provider/network
+                    # failures automatically fall back to vision.model.background_json.
                     if not images and hasattr(cognition, '_skill'):
-                        from jshi.models.routing import ProviderModel, RoutedModel
+                        from jshi.models.routing import ProviderFailure, ProviderModel, RoutedModel
                         routed = getattr(cognition._skill, '_model', None)
                         chain = routed._snapshot() if isinstance(routed, RoutedModel) else ()
                         online = [m for m in chain if isinstance(m, ProviderModel)
@@ -351,24 +390,33 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                             body = json.dumps(material, ensure_ascii=False, separators=(',', ':'))
                             schema = response_schema['schema']
                             sys_text = (instruction + '\n' + LANGUAGE_RULE
-                                        + '\n只输出符合以下 JSON Schema 的单个 JSON 对象，不要输出任何额外解释：\n'
-                                        + json.dumps(schema, ensure_ascii=False, separators=(',', ':')))
+                                        + '\n只输出符合以下 JSON 结构约束的单个 JSON 对象，不要输出任何额外解释：\n'
+                                        + _compact_schema_text(schema))
                             req = ModelRequest(purpose='field_organizer', input_text=body, persona_user_text=body,
                                                system_extra=sys_text, subject_state=SubjectState('', '', ''),
                                                json_output=True, output_schema=schema)
+                            last_validation_error = None
                             for base_model in online:
                                 proto = (base_model.service or {}).get('protocol')
                                 fast_effort = (('low' if base_model.name == 'gemini-3.8-flash' else 'minimal')
                                                if proto == 'gemini' and base_model.name.startswith('gemini-3') else 'off')
                                 worker = ProviderModel(base_model.service, base_model.name, fast_effort,
-                                                       max_tokens=1600, timeout=min(base_model.timeout, 25.0),
+                                                       max_tokens=3000, timeout=min(base_model.timeout, 30.0),
                                                        route='field_organizer')
                                 try:
-                                    parsed = simplify_data(parse_json_object(worker.generate(req).text))
+                                    raw_text = worker.generate(req).text
+                                except (ProviderFailure, OSError, TimeoutError, RuntimeError):
+                                    continue
+                                try:
+                                    parsed = simplify_data(parse_json_object(raw_text))
                                     validate(parsed, schema)
                                     return parsed
-                                except Exception:
-                                    continue
+                                except ValueError as exc:
+                                    last_validation_error = exc
+                                    # Validation failure on online model must not slam local MLX GPU.
+                                    raise
+                            if last_validation_error is not None:
+                                raise last_validation_error
                     return vision.model.background_json(instruction, material=material,
                                                         response_schema=response_schema, images=images)
 

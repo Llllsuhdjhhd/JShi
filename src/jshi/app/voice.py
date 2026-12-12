@@ -4488,11 +4488,22 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         return web.FileResponse(Path(__file__).with_name("voice_ui.html"), headers={"Cache-Control": "no-cache"})
 
     async def current_situation(request):
-        session_id = active_conversation.session_id if active_conversation else 'web-text'
         conversation = active_conversation
         organizer = getattr(getattr(process,'vision',None),'field_organizer',None)
-        snapshot = await asyncio.to_thread(process.situation.display, subject_id, session_id,
-                                           questions=process.situation_questions, organizer=organizer)
+        def load_display():
+            sid = conversation.session_id if conversation else ''
+            if not sid and organizer is not None:
+                with process.situation._transaction() as db:
+                    row = db.execute(
+                        "select session from field_versions where subject=? and session!='' "
+                        "order by created desc, version desc limit 1",
+                        (subject_id,),
+                    ).fetchone()
+                    if row:
+                        sid = row[0]
+            return process.situation.display(subject_id, sid or 'web-text',
+                                             questions=process.situation_questions, organizer=organizer)
+        snapshot = await asyncio.to_thread(load_display)
         if conversation is not None and conversation is active_conversation:
             snapshot['handoff'] = conversation.field_handoff()
             snapshot['slow_work'] = {work.ref: work.card() for work in conversation.slow_work.current.values()
