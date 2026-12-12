@@ -164,11 +164,16 @@ def test_five_frame_service_marks_latest_detection_and_older_summary(tmp_path, m
         emitted = []
         monkeypatch.setattr(writer, '_send', lambda name, url, blocks, deadline: emitted.extend(blocks))
         writer._describe('qwen',None,model.material['context'],pages,0)
+        # 5 frames are now compressed & stitched into 1 single collage image (~1× frame budget).
+        image_parts = [p for p in emitted if p['type'] == 'image_url']
+        assert len(image_parts) == 1
+        meta_block = emitted[1]['text']
         for i, page in enumerate(pages, 1):
-            label, jpeg = emitted[2*i-1:2*i+1]
-            assert label['text'].startswith(f'图{i}（')
-            assert json.loads(label['text'].split(' ',1)[1]) == page['facts']
-            assert base64.b64decode(jpeg['image_url']['url'].split(',',1)[1]) == page['image']
+            assert f'图{i}（' in meta_block
+            assert json.dumps(page['facts'], ensure_ascii=False, separators=(',', ':')) in meta_block
+        collage_bytes = base64.b64decode(image_parts[0]['image_url']['url'].split(',', 1)[1])
+        with Image.open(BytesIO(collage_bytes)) as col:
+            assert col.width <= 644 and col.height > 0
         writer.close()
         full = Image.open(BytesIO(pages[-1]['image'])).size
         assert Image.open(BytesIO(pages[0]['image'])).size == tuple(n//2 for n in full)

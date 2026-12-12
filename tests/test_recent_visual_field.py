@@ -298,9 +298,9 @@ def test_uncertain_scene_rechecks_selected_images_after_cleanup(tmp_path, local)
         assert len(requests)==3
         for n,parts in enumerate(requests,1):
             images = [b64decode(p['image_url']['url'].split(',')[1]) for p in parts if p['type']=='image_url']
-            assert len(images)==n and images[0]==pixels
-        labels = [p['text'] for p in requests[-1] if p.get('text','').startswith('图')]
-        assert '一排红色座椅' in labels[0] and '雾中' in labels[1]
+            assert len(images) == (1 if n == 1 else 2)
+        all_last = '\n'.join(p['text'] for p in requests[-1] if p.get('type') == 'text')
+        assert '一排红色座椅' in all_last and '雾中' in all_last
         assert 'comparison_anchor' not in street['field']
     finally:
         service.close()

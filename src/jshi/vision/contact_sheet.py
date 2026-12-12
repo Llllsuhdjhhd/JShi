@@ -99,3 +99,78 @@ def contact_sheet(tiles, *, side=TILE_SIDE, captions=None, overview=False):
     with BytesIO() as output:
         canvas.save(output, 'JPEG', quality=82)
         return output.getvalue()
+
+
+def five_frame_collage(pages, *, latest_side=640):
+    """Pack 5 chronological frames into 1 image (~1× original frame budget):
+    top half = latest frame (50% area), bottom half = 2×2 grid of earlier 4 frames (12.5% each)."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    if len(pages) != 5:
+        raise ValueError('五帧拼图需要恰好 5 张图片')
+    font = ImageFont.load_default()
+    header = 18
+    gutter = 4
+    with Image.open(BytesIO(pages[-1]['image'])) as raw_last:
+        last_img = raw_last.convert('RGB')
+        last_img.thumbnail((latest_side, latest_side), Image.Resampling.LANCZOS)
+    w5, h5 = max(2, last_img.width), max(2, last_img.height)
+    tw, th = max(1, (w5 - gutter) // 2), max(1, h5 // 2)
+    earlier = []
+    for idx, page in enumerate(pages[:-1], 1):
+        with Image.open(BytesIO(page['image'])) as pic:
+            tile = pic.convert('RGB').resize((tw, th), Image.Resampling.LANCZOS)
+        delta = (page.get('facts') or {}).get('距末帧秒数', '')
+        caption = f'{idx} {delta}s' if delta != '' else f'{idx}'
+        earlier.append((tile, caption))
+
+    top_h = header + h5
+    cell_h = header + th
+    total_w = max(w5, tw * 2 + gutter)
+    total_h = top_h + gutter + cell_h * 2 + gutter
+    canvas = Image.new('RGB', (total_w, total_h), 'white')
+    draw = ImageDraw.Draw(canvas)
+    draw.text((4, 2), '5 (current)', fill='black', font=font)
+    canvas.paste(last_img, ((total_w - w5) // 2, header))
+    for i, (tile, caption) in enumerate(earlier):
+        col, row = i % 2, i // 2
+        x = col * (tw + gutter)
+        y = top_h + gutter + row * (cell_h + gutter)
+        draw.text((x + 4, y + 2), caption, fill='black', font=font)
+        canvas.paste(tile, (x, y + header))
+    with BytesIO() as output:
+        canvas.save(output, 'JPEG', quality=82)
+        return output.getvalue()
+
+
+def slow_history_collage(views, anchor_captured):
+    """Pack 1..12 earlier slow-look frames into 1 labeled grid (~1× standard image budget)."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    if not views:
+        return None
+    count = len(views)
+    side = 280 if count <= 4 else (240 if count <= 9 else 210)
+    font = ImageFont.load_default()
+    header, gutter = 18, 4
+    tiles = []
+    for idx, view in enumerate(views, 1):
+        age = max(0.0, round(anchor_captured - view['captured'], 1))
+        with Image.open(BytesIO(view['image'])) as pic:
+            tile = pic.convert('RGB')
+            tile.thumbnail((side, side), Image.Resampling.LANCZOS)
+        tiles.append((tile, f'{idx} -{age:g}s'))
+    cols = min(2 if count <= 4 else (3 if count <= 9 else 4), count)
+    rows = (count + cols - 1) // cols
+    cell_w = max(t.width for t, _ in tiles)
+    cell_h = max(t.height for t, _ in tiles)
+    canvas = Image.new('RGB', (cols * (cell_w + gutter), rows * (cell_h + header + gutter)), 'white')
+    draw = ImageDraw.Draw(canvas)
+    for i, (tile, caption) in enumerate(tiles):
+        left = (i % cols) * (cell_w + gutter)
+        top = (i // cols) * (cell_h + header + gutter)
+        draw.text((left + 2, top + 2), caption, fill='black', font=font)
+        canvas.paste(tile, (left + (cell_w - tile.width) // 2, top + header + (cell_h - tile.height) // 2))
+    with BytesIO() as output:
+        canvas.save(output, 'JPEG', quality=82)
+        return output.getvalue()

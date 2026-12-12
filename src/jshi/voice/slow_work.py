@@ -93,6 +93,7 @@ class SlowAnswer:
     after_delivery_remaining: str = ''
     needs_coverage_review: bool = False
     coverage: QuickCoverage | None = None
+    candidate_reply: str = ''
 
     @property
     def corrections(self):
@@ -148,6 +149,8 @@ class SlowAnswer:
         row = {'版本':self.version, '为谁处理':self.recipient,
                '问题和条件':self.question if full else _preview(self.question, 400),
                '进度':self.phase, '上次处置':self.last_decision}
+        if self.candidate_reply and not self.delivered:
+            row['待播候选答语'] = self.candidate_reply if full else _preview(self.candidate_reply, 120)
         if self.history.original_recipient and self.history.original_recipient != self.recipient:
             row['原委托人'] = self.history.original_recipient
         if self.field_version is not None:
@@ -586,6 +589,7 @@ class SlowWork:
         work.output_done |= output
         work.failed |= failed
         if delivered:
+            work.candidate_reply = ''
             if work.disposition == 'revise' or receipt_key is not None and work.last_receipt_key == receipt_key:
                 return
             self._revoke_coverage(work)

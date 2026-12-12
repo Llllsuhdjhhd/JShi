@@ -104,7 +104,8 @@ class ReflectionExecutor:
         if not introspection_enabled() or busy():
             return False
         scene = getattr(self.process, 'situation', None)
-        confirmation = scene.pending_place_confirmation(subject_id, now=now) if scene else None
+        has_field_organizer = bool(getattr(getattr(self.process, 'vision', None), 'field_organizer', None))
+        confirmation = (None if has_field_organizer else scene.pending_place_confirmation(subject_id, now=now)) if scene else None
         if not force and not confirmation and now < self._retry_after.get(subject_id, 0):
             return False
         pending = self.store.pending(subject_id)
@@ -142,8 +143,8 @@ class ReflectionExecutor:
             review_turn = last != 'situation' or not (generic or task or maintenance)
             resuming_recall = task and task['stage'] != 'evaluate'
             explicit_review = generic and generic['mode'] == 'situation'
-            if review_turn and not resuming_recall and not explicit_review and (
-                    review_task := situation_review.pending_process(self, subject_id)):
+            if (not has_field_organizer and review_turn and not resuming_recall and not explicit_review and (
+                    review_task := situation_review.pending_process(self, subject_id))):
                 self.checkpoint()
                 self.store.legacy_work_turn(subject_id, record='situation')
                 self.store.ran(subject_id, now)

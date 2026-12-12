@@ -91,13 +91,17 @@ class BriefModel:
         from jshi.capabilities import scene_perspective
         perspective = scene_perspective(getattr(self.vision, 'data_dir', None))
         if context.get('五帧连续观察'):
+            from .contact_sheet import five_frame_collage
             history = {key: context[key][:120] if key.startswith('旧场文字') else context[key]
                        for key in ('旧场截止', '旧场文字（以旧场截止为准）') if key in context}
             known = json.dumps(history, ensure_ascii=False, separators=(',', ':')) if history else '首轮观察'
-            content = [{'type':'text', 'text':perspective + '\n' + FIVE_FRAME_TASK + '\n上轮观察：' + known}]
-            for page in images:
-                facts = json.dumps(page['facts'], ensure_ascii=False, separators=(',', ':'))
-                self._add_image(content, page, page['label'] + ' ' + facts)
+            layout = '五帧已合成为1张拼图：上半大图为图5（当前清晰图），下半四宫格从左上到右下依次为图1至图4（较早缩图）。'
+            content = [{'type':'text', 'text':perspective + '\n' + FIVE_FRAME_TASK + '\n' + layout + '\n上轮观察：' + known}]
+            meta_lines = [page['label'] + ' ' + json.dumps(page['facts'], ensure_ascii=False, separators=(',', ':'))
+                          for page in images]
+            content.append({'type':'text', 'text':'各帧信息：\n' + '\n'.join(meta_lines)})
+            collage = five_frame_collage(images)
+            self._add_image(content, {'image': collage}, '五帧合图（上：图5当前；下：图1-4）')
             return self._send(name, url, content, deadline)
         observation = FIELD_COMPARISON if '旧场截止' in context else OBSERVATION
         task = ('第一张是当前图。找出此刻最影响理解现场的可见事实。'
@@ -141,7 +145,8 @@ class BriefModel:
         payload = {'model':name, 'messages':[{'role':'user','content':content}], 'stream':False,
                    'max_tokens':180 if quick_five else (240 if structured else min(80, self.config.brief_text_chars + 16)), 'enable_thinking':False}
         if structured:
-            payload['response_format'] = look_schema(sum(part['type'] == 'image_url' for part in content))
+            image_count = 5 if quick_five else sum(part['type'] == 'image_url' for part in content)
+            payload['response_format'] = look_schema(image_count)
         body = json.dumps(payload, ensure_ascii=False).encode()
         if self.shares_field_endpoint:
             raw = self._shared_request(url, body, deadline)

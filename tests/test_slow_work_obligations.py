@@ -161,6 +161,14 @@ def test_keeping_or_linking_a_failed_work_promotes_to_revise_instead_of_deadlock
     assert work.resume_after_review is True
 
 
+def test_held_candidate_reply_is_visible_on_work_card_until_delivered():
+    registry, work = start_work()
+    work.candidate_reply = '我记下了，你叫达克斯。'
+    assert work.card()['待播候选答语'] == '我记下了，你叫达克斯。'
+    registry.finish(work.key, delivered=True)
+    assert '待播候选答语' not in work.card()
+
+
 def test_started_segment_with_no_completed_prefix_preserves_uncertainty():
     registry, work = start_work()
     offer(registry)

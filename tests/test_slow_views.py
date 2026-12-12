@@ -68,10 +68,12 @@ def test_rolling_selection_defers_removal_and_keeps_source_times(tmp_path, advan
         for i in range(12):
             observe(add(i))
             parts = packets[-1]['messages'][0]['content']
-            assert [p['text'].split(' ')[0] for p in [part for part in parts if part['type'] == 'text' and part['text'].startswith('图')]] == [
-                '图' + str(j + 1) + ('（最新）' if j == i else '') for j in range(i + 1)
-            ]
-            assert sum(p['type'] == 'image_url' for p in parts) == i + 1
+            all_text = '\n'.join(p['text'] for p in parts if p['type'] == 'text')
+            for j in range(i + 1):
+                tag = '图' + str(j + 1) + ('（最新）' if j == i else '') + ' '
+                assert tag in all_text
+            # 1 image for single frame; 2 images (1 history collage + 1 latest frame) for 2..12 frames.
+            assert sum(p['type'] == 'image_url' for p in parts) == (1 if i == 0 else 2)
             fields = packets[-1]['response_format']['json_schema']['schema']['properties']
             assert ('淘汰旧图' in fields) == (i == 11)
         saved = members()
@@ -167,9 +169,11 @@ def test_quick_note_is_given_once_and_the_latest_jpeg_keeps_its_size():
     assert sum('人举起手。' in s for s in words) == 1 and '10:02:00' in words[1] and '10:02:02' in words[1]
     assert '左侧玻璃门。' in words[2] and '左侧玻璃门。' not in words[-1]
     pictures = [b64decode(p['image_url']['url'].split(',')[1]) for p in parts if p['type'] == 'image_url']
-    assert pictures[-1] == jpeg
+    assert len(pictures) == 2
+    with Image.open(BytesIO(pictures[-1])) as latest_img:
+        assert max(latest_img.size) == 640
     with Image.open(BytesIO(pictures[0])) as old:
-        assert max(old.size) == 512
+        assert max(old.size) <= 320
 
 
 def test_collect_all_quick_observations_as_of_frame_after_restart(tmp_path):

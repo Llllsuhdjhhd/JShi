@@ -330,7 +330,49 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                         subject_state=SubjectState(subject,'',''),
                         json_output=True,output_schema=response_schema['schema'])
                     return parse_json_object(cognition.generate(request).text)
-                vision.field_organizer = EnvironmentField(self.situation, vision.model.background_json, slow_review,
+                def field_ask(instruction, *, material, response_schema, images=()):
+                    # Pure-text field organization (P10-29.0) runs on the configured online model
+                    # with thinking disabled (effort='off') to free the local MLX GPU for vision;
+                    # image-bearing calls (place_recall / portrait review) and online failures
+                    # automatically fall back to vision.model.background_json.
+                    if not images and hasattr(cognition, '_skill'):
+                        from jshi.models.routing import ProviderModel, RoutedModel
+                        routed = getattr(cognition._skill, '_model', None)
+                        chain = routed._snapshot() if isinstance(routed, RoutedModel) else ()
+                        online = [m for m in chain if isinstance(m, ProviderModel)
+                                  and (m.service or {}).get('protocol') != 'mlx']
+                        if online:
+                            import json
+                            from jshi.core.contracts import SubjectState
+                            from jshi.models import ModelRequest
+                            from jshi.simplified import LANGUAGE_RULE, simplify_data
+                            from jshi.skill.base import parse_json_object
+                            from jshi.models.schema_check import validate
+                            body = json.dumps(material, ensure_ascii=False, separators=(',', ':'))
+                            schema = response_schema['schema']
+                            sys_text = (instruction + '\n' + LANGUAGE_RULE
+                                        + '\n只输出符合以下 JSON Schema 的单个 JSON 对象，不要输出任何额外解释：\n'
+                                        + json.dumps(schema, ensure_ascii=False, separators=(',', ':')))
+                            req = ModelRequest(purpose='field_organizer', input_text=body, persona_user_text=body,
+                                               system_extra=sys_text, subject_state=SubjectState('', '', ''),
+                                               json_output=True, output_schema=schema)
+                            for base_model in online:
+                                proto = (base_model.service or {}).get('protocol')
+                                fast_effort = (('low' if base_model.name == 'gemini-3.8-flash' else 'minimal')
+                                               if proto == 'gemini' and base_model.name.startswith('gemini-3') else 'off')
+                                worker = ProviderModel(base_model.service, base_model.name, fast_effort,
+                                                       max_tokens=1600, timeout=min(base_model.timeout, 25.0),
+                                                       route='field_organizer')
+                                try:
+                                    parsed = simplify_data(parse_json_object(worker.generate(req).text))
+                                    validate(parsed, schema)
+                                    return parsed
+                                except Exception:
+                                    continue
+                    return vision.model.background_json(instruction, material=material,
+                                                        response_schema=response_schema, images=images)
+
+                vision.field_organizer = EnvironmentField(self.situation, field_ask, slow_review,
                                                          original=vision.store.field_original, on_error=vision.store.error,
                                                          trajectory_reader=getattr(vision, 'read_person_trajectory', None),
                                                          session_for_time=lambda at:self.visual_field_session(at))

@@ -264,6 +264,10 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
         content.append({'type': 'text', 'text': '时段材料（相对末图秒） ' + json.dumps(context, ensure_ascii=False)})
     elif quick:
         content.append({'type': 'text', 'text': '快看过程旁注 ' + json.dumps(quick, ensure_ascii=False)})
+    from .contact_sheet import slow_history_collage
+
+    older_labels = []
+    latest_label = ''
     for number, view in enumerate(views, 1):
         last = number == count
         label = _sample(current, with_summary=False) if last else {}
@@ -283,22 +287,24 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
                 label['同期人物锚点'] = anchors
         if view['description']:
             label['已有单帧描述'] = view['description']
-        pixels = view['image'] if last else encoded_view(view['image'], side=512)
-        content.append(
-            {
-                'type': 'text',
-                'text': f'图{number}'
-                + ('（最新）' if last else '')
-                + ' '
-                + json.dumps(label, ensure_ascii=False),
-            }
-        )
-        content.append(
-            {
-                'type': 'image_url',
-                'image_url': {'url': 'data:image/jpeg;base64,' + base64.b64encode(pixels).decode()},
-            }
-        )
+        line = f'图{number}' + ('（最新）' if last else '') + ' ' + json.dumps(label, ensure_ascii=False)
+        if last:
+            latest_label = line
+        else:
+            older_labels.append(line)
+    if count > 1:
+        content.append({'type': 'text', 'text': f'历史拼图（按格号依次对应图1至图{count - 1}，输出引用仍用原图号）：\n' + '\n'.join(older_labels)})
+        history_jpeg = slow_history_collage(views[:-1], views[-1]['captured'])
+        content.append({
+            'type': 'image_url',
+            'image_url': {'url': 'data:image/jpeg;base64,' + base64.b64encode(history_jpeg).decode()},
+        })
+    latest_pixels = encoded_view(views[-1]['image'], side=640)
+    content.append({'type': 'text', 'text': latest_label})
+    content.append({
+        'type': 'image_url',
+        'image_url': {'url': 'data:image/jpeg;base64,' + base64.b64encode(latest_pixels).decode()},
+    })
     name = 'visual_current' if count == 1 else 'visual_slow_group'
     fmt = {
         'type': 'json_schema',

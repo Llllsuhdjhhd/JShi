@@ -239,6 +239,16 @@ class VoiceTurnMixin:
         if work and not work.closed and work.disposition not in ('revise', 'end'):
             self.slow_candidates[key, kind] = (callback, args)
             work.phase = '结果待交付'
+            # Expose the queued verbal text on the work card so fast thinking can judge
+            # whether an older held reply contradicts newer user corrections or replies.
+            if args and isinstance(args[-1], (list, tuple)):
+                spoken = ' '.join(
+                    str(getattr(item, 'text', '') or '').strip()
+                    for item in args[-1]
+                    if getattr(item, 'channel', '') == 'verbal' and getattr(item, 'text', '')
+                ).strip()
+                if spoken:
+                    work.candidate_reply = spoken[:160]
             self.answer_status[key] = 'held'
 
     async def _present_slow_plan(self, turn, actions, items):
