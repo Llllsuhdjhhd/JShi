@@ -185,16 +185,21 @@ def _distinct(db, rows, *, limit=3, references=False):
 
 
 def room_at(db, subject, frame):
-    row = db.execute("""select e.data from frames anchor join frames f on f.field_stream=anchor.field_stream
-        join evidence e on e.frame=f.id and e.module='fixed_room'
-        where anchor.subject=? and anchor.id=? and f.subject=anchor.subject and f.captured<=anchor.captured
+    if not db.execute("select 1 from evidence where module='fixed_room' limit 1").fetchone():
+        return None
+    anchor = db.execute("select field_stream, captured from frames where subject=? and id=?", (subject, frame)).fetchone()
+    if not anchor:
+        return None
+    stream, anchor_captured = anchor[0], anchor[1]
+    row = db.execute("""select e.data from evidence e join frames f on f.id=e.frame
+        where e.module='fixed_room' and f.subject=? and f.field_stream=? and f.captured<=?
         and not exists(select 1 from active_place_facts p join frames named on named.id=p.frame
             where p.subject=f.subject and named.field_stream=f.field_stream
-            and named.captured>f.captured and named.captured<=anchor.captured)
-        and not exists(select 1 from snapshots s join frames newer on newer.id=s.frame
-            where newer.field_stream=f.field_stream and newer.captured>f.captured and newer.captured<=anchor.captured
+            and named.captured>f.captured and named.captured<=?)
+        and not exists(select 1 from snapshots s join frames newer on s.subject=f.subject and newer.id=s.frame
+            where newer.field_stream=f.field_stream and newer.captured>f.captured and newer.captured<=?
             and json_extract(s.field_record,'$.place_relation') in ('unknown','changed'))
-        order by f.captured desc limit 1""", (subject, frame)).fetchone()
+        order by f.captured desc limit 1""", (subject, stream, anchor_captured, anchor_captured, anchor_captured)).fetchone()
     return json.loads(row[0])['result'] if row else None
 
 

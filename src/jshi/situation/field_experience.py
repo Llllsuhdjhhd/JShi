@@ -12,6 +12,8 @@ from .field_protocol import EXPERIENCE, TRACK_KIND, checked, experience_schema
 PLACE_LIMIT = 100
 REVIEW_SECONDS = 600
 REVIEW_VERSIONS = 10
+REVIEW_BATCH_LIMIT = 12
+PER_VERSION_LIMIT = 5
 FIELD_PERSON_CATEGORIES = frozenset({'身份与肖像', '活动与习惯', '概况'})
 GENERIC_PLACE_NAMES = frozenset({
     '白墙室内空间', '白墙室内', '室内空间', '室内房间', '室内近景', '室内场所',
@@ -136,7 +138,9 @@ def recall(db, subject, identities, *, layer='all'):
     return result
 
 
-def review(store, subject, ask):
+def review(store, subject, ask, *, max_items=None):
+    batch_limit = max_items if max_items is not None else REVIEW_BATCH_LIMIT
+    per_version_limit = min(PER_VERSION_LIMIT, batch_limit)
     with store._transaction() as db:
         cursor = db.execute('select version from field_review_cursor where subject=?', (subject,)).fetchone()
         base = cursor[0] if cursor else 0
@@ -157,12 +161,12 @@ def review(store, subject, ask):
             dedup = {}
             for c in raw_changes:
                 dedup[(c.get('类别', ''), c.get('对象', ''))] = c
-            changes = list(dedup.values())[-5:]
-            if versions and len(versions) + len(changes) > 12:
+            changes = list(dedup.values())[-per_version_limit:]
+            if versions and len(versions) + len(changes) > batch_limit:
                 break
             through = row['version']
             for change in changes:
-                if len(versions) >= 12:
+                if len(versions) >= batch_limit:
                     break
                 versions['V' + str(len(versions) + 1)] = change
         if not versions:
@@ -441,12 +445,12 @@ def review(store, subject, ask):
             else:
                 prior = old.get(a['目标'])
                 if not prior or prior[0] != selected:
-                    raise ValueError('旧条目与档案不符')
+                    continue
                 current = db.execute(
                     'select * from field_experiences where id=? and active=1', (prior[1]['id'],)
                 ).fetchone()
                 if current is None:
-                    raise ValueError('经验目标已经撤回')
+                    continue
                 basis = list(dict.fromkeys(json.loads(current['basis']) + cited))
                 db.execute(
                     'update field_experiences set content=?,basis=?,active=? where id=?',

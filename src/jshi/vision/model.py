@@ -5,7 +5,7 @@ import json
 from math import isfinite
 from threading import local
 from urllib.request import Request, urlopen
-from jshi.models.mlx_scheduler import background_slot
+from jshi.models.mlx_scheduler import LocalQueueBusy, background_slot, preempted as is_preempted
 from .look_result import IMAGE_LOOK_FIELDS, IMAGE_JUDGMENT
 
 
@@ -134,18 +134,46 @@ class VisionModel:
     def _send(self, payload):
         if not self.config.local_mlx and not self.config.api_key:
             raise ValueError("请配置 JSHI_VISION_API_KEY 或 JSHI_API_DEEPSEEK_API_KEY")
+        send_payload = dict(payload)
+        priority = send_payload.pop('_mlx_priority', 10)
+        preemptible = bool(send_payload.pop('_mlx_preemptible', False))
         endpoint = self.config.endpoint.rstrip('/')
         if not endpoint.endswith('/chat/completions'):
             endpoint += '/chat/completions'
         headers = {"Content-Type": "application/json"}
-        if self.config.local_mlx and payload.get('response_format', {}).get('type') == 'json_object':
-            payload = {**payload, 'response_format': observation_format()}
+        if self.config.local_mlx and send_payload.get('response_format', {}).get('type') == 'json_object':
+            send_payload = {**send_payload, 'response_format': observation_format()}
         if not self.config.local_mlx:
             headers["Authorization"] = "Bearer " + self.config.api_key
-        request = Request(endpoint, data=json.dumps(payload).encode(), headers=headers)
-        slot = background_slot(endpoint, timeout=self.config.timeout_seconds) if self.config.local_mlx else nullcontext()
+        request = Request(endpoint, data=json.dumps(send_payload).encode(), headers=headers)
+        slot = background_slot(endpoint, timeout=self.config.timeout_seconds, priority=priority) if self.config.local_mlx else nullcontext()
         with slot, urlopen(request, timeout=self.config.timeout_seconds) as response:
+            if preemptible and send_payload.get('stream'):
+                return self._collect_preemptible_stream(response, endpoint, priority)
             return json.load(response)
+
+    @staticmethod
+    def _collect_preemptible_stream(response, endpoint, priority):
+        parts, finish = [], None
+        for raw_line in response:
+            if is_preempted(endpoint, my_priority=priority):
+                raise LocalQueueBusy(0.0)
+            line = raw_line.decode('utf-8', errors='replace').strip()
+            if not line.startswith('data:'):
+                continue
+            body = line[5:].strip()
+            if body == '[DONE]':
+                break
+            event = json.loads(body)
+            if event.get('error'):
+                raise RuntimeError(f'本机视觉流返回错误: {event["error"]}')
+            choice = (event.get('choices') or [{}])[0]
+            delta = choice.get('delta') or choice.get('message') or {}
+            if chunk := delta.get('content'):
+                parts.append(chunk)
+            if reason := choice.get('finish_reason'):
+                finish = reason
+        return {'choices': [{'message': {'content': ''.join(parts)}, 'finish_reason': finish or 'stop'}]}
 
     def local_vision_route(self):
         """Snapshot only the selected local vision endpoint, never a fallback."""
@@ -237,9 +265,15 @@ class VisionModel:
                                                            base64.b64encode(image).decode('ascii')}}))
         # A field update can contain several full person records plus both
         # mandatory checks. Room comparisons only describe the sampled views.
-        field_update = (response_schema or {}).get('name') in ('environment_field','environment_visual_facts','environment_experience')
-        payload = {'model':self.config.model, 'messages':[{'role':'user','content':content}],
-                   'max_tokens':4096 if field_update else 1600, 'stream':False}
+        schema_name = (response_schema or {}).get('name')
+        field_update = schema_name in ('environment_field', 'environment_visual_facts', 'environment_experience')
+        max_tokens = (1400 if (schema_name == 'environment_experience' and self.config.local_mlx)
+                      else (4096 if field_update else 1600))
+        payload = {'model': self.config.model, 'messages': [{'role': 'user', 'content': content}],
+                   'max_tokens': max_tokens, 'stream': bool(schema_name == 'environment_experience' and self.config.local_mlx)}
+        if schema_name == 'environment_experience' and self.config.local_mlx:
+            payload['_mlx_priority'] = 20
+            payload['_mlx_preemptible'] = True
         if response_schema:
             payload['response_format'] = {'type':'json_schema','json_schema':response_schema}
         if self.config.local_mlx:

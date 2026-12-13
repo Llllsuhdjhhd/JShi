@@ -286,6 +286,7 @@ def entry_tasks(tasks):
 
 
 def entry_text(snapshot, *, has_environment_field=False):
+    from jshi.core.environment_scene import dedup_envelope_scene
     from jshi.core.scene_context import KNOWN_PERSON_TASK, has_name_material, scene_cautions
     updates = [r for r in snapshot['events'] if r.get('kind') == 'understanding_update']
     events = [r for r in snapshot['events'] if r.get('kind') != 'understanding_update']
@@ -316,11 +317,40 @@ def entry_text(snapshot, *, has_environment_field=False):
                 mod = {**mod, 'result': {k: v for k, v in mod['result'].items() if k != 'views'}}
             slim_analysis.append(mod)
         env_view = {**env_view, 'analysis': slim_analysis}
+    raw_scene = snapshot.get('scene')
+    if isinstance(raw_scene, str):
+        scene_texts = (raw_scene,) if raw_scene.strip() else ()
+    elif isinstance(raw_scene, (list, tuple)):
+        scene_texts = tuple(
+            item if isinstance(item, str) else (item.get('text') or item.get('原话') or '')
+            for item in raw_scene
+            if isinstance(item, (str, dict))
+        )
+    else:
+        scene_texts = ()
+    env_scene = dedup_envelope_scene(
+        snapshot.get('environment_scene'),
+        has_environment_field=has_environment_field,
+        scene_texts=scene_texts,
+    )
+    visual_view = snapshot.get('visual_field')
+    if has_environment_field and isinstance(visual_view, dict):
+        vf = visual_view
+        slim_vf = {
+            k: vf[k]
+            for k in ('最新采样时间', '最新采样距今秒数', '最新本地检测', '最新人物轨迹', '待判断的视觉线索', '本轮可供主认知核对的采样')
+            if k in vf
+        }
+        if (vf.get('背景依据') or {}).get('范围') == '包含本次最新采样':
+            for k in ('本帧所见', '相较旧场的新观察', '相同采样图核对', '快看结果', '背景依据'):
+                if k in vf:
+                    slim_vf[k] = vf[k]
+        visual_view = slim_vf or None
     return blocks([('当前表达状态', activity), ('当前状态', state_view),
                    ('当前输入', snapshot['lines']), ('现场认识更新·有范围的解释', updates),
-                   ('本轮信封现场材料', snapshot.get('environment_scene')),
+                   ('本轮信封现场材料', env_scene or None),
                    ('有效观察', None if has_environment_field else env_view),
-                   ('视觉观察与新采样', snapshot.get('visual_field')), ('交往片场', snapshot['scene']),
+                   ('视觉观察与新采样', visual_view), ('交往片场', snapshot['scene']),
                    ('近期原话与事件', events), ('本批材料用法', scene_cautions(snapshot['lines'], snapshot['environment'])),
                    ('相识情况', acquaintance), ('如何使用已有称呼', KNOWN_PERSON_TASK if has_names else None),
                    ('人物证据', snapshot['evidence']),

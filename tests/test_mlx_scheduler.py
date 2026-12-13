@@ -272,3 +272,107 @@ def test_continuous_quick_looks_cannot_hold_field_worker_indefinitely():
                 worker.close()
     finally:
         worker.close()
+
+
+def test_background_slot_prioritizes_higher_priority_over_experience_and_strips_send_marker(monkeypatch):
+    url = 'http://127.0.0.1:24689/v1'
+    state = mlx_scheduler._endpoint(url)
+    holder_started, two_queued, release_holder = Event(), Event(), Event()
+    order = []
+
+    wait = state.condition.wait
+
+    def inspect_wait(timeout=None):
+        if len(state.background) == 3:
+            two_queued.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(state.condition, 'wait', inspect_wait)
+
+    def run_task(label, priority):
+        with mlx_scheduler.background_slot(url, timeout=5, priority=priority):
+            order.append(label)
+            if label == 'holder':
+                holder_started.set()
+                assert release_holder.wait(3)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_holder = pool.submit(run_task, 'holder', 10)
+        assert holder_started.wait(2)
+        f_exp = pool.submit(run_task, 'experience', 20)
+        f_vis = pool.submit(run_task, 'slow_group', 0)
+        assert two_queued.wait(2)
+        release_holder.set()
+        for f in (f_holder, f_exp, f_vis):
+            f.result(timeout=3)
+    assert order == ['holder', 'slow_group', 'experience']
+
+    # Verify VisionModel caps local_mlx environment_experience max_tokens and strips _mlx_priority
+    model = VisionModel(VisionConfig(endpoint=url))
+    sent_payloads = []
+    seen_priorities = []
+
+    def fake_urlopen(req, timeout=None):
+        sent_payloads.append(json.loads(req.data.decode('utf-8')))
+        sse = (
+            'data: {"choices":[{"delta":{"content":"{\\"ok\\":true}"},"finish_reason":null}]}\n\n'
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+            'data: [DONE]\n\n'
+        ).encode('utf-8')
+        return io.BytesIO(sse)
+
+    real_slot = mlx_scheduler.background_slot
+
+    def spy_slot(ep, *, timeout=12.0, priority=10):
+        seen_priorities.append(priority)
+        return real_slot(ep, timeout=timeout, priority=priority)
+
+    monkeypatch.setattr('jshi.vision.model.urlopen', fake_urlopen)
+    monkeypatch.setattr('jshi.vision.model.background_slot', spy_slot)
+    out = model.background_json('test', material={'a': 1}, response_schema={'name': 'environment_experience', 'type': 'object'})
+    assert out == {'ok': True}
+    assert seen_priorities == [20]
+    assert sent_payloads[0]['max_tokens'] == 1400
+    assert sent_payloads[0]['stream'] is True
+    assert '_mlx_priority' not in sent_payloads[0]
+    assert '_mlx_preemptible' not in sent_payloads[0]
+
+
+def test_background_experience_stream_preempts_on_quick_look(monkeypatch):
+    url = 'http://127.0.0.1:24690/v1'
+    model = VisionModel(VisionConfig(endpoint=url))
+
+    class PreemptingStream:
+        def __init__(self):
+            self.ctx = None
+            self.calls = 0
+            self.closed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.closed = True
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self.calls += 1
+            if self.calls == 1:
+                return b'data: {"choices":[{"delta":{"content":"{\\"V1\\":["},"finish_reason":null}]}\n\n'
+            if self.calls == 2:
+                self.ctx = mlx_scheduler.quick_look(url)
+                self.ctx.__enter__()
+                return b'data: {"choices":[{"delta":{"content":"123"},"finish_reason":null}]}\n\n'
+            raise AssertionError('stream should have aborted before third chunk')
+
+    stream_obj = PreemptingStream()
+    monkeypatch.setattr('jshi.vision.model.urlopen', lambda req, timeout=None: stream_obj)
+    try:
+        with pytest.raises(mlx_scheduler.LocalQueueBusy):
+            model.background_json('test', material={'a': 1}, response_schema={'name': 'environment_experience', 'type': 'object'})
+        assert stream_obj.closed is True
+    finally:
+        if stream_obj.ctx is not None:
+            stream_obj.ctx.__exit__(None, None, None)

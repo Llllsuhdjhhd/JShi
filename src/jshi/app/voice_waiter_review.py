@@ -1,7 +1,9 @@
 """Return an unanswered follow-up to the ordinary fast judge after real delivery."""
 import asyncio
 import logging
-from time import monotonic
+from time import monotonic, time
+
+STALE_WAITER_SECONDS = 15.0
 
 
 class WaiterReviewMixin:
@@ -33,6 +35,17 @@ class WaiterReviewMixin:
                 return
             rows = [r for r in pending.values() if r.status == 'ready' and r.work is first.work
                     and r.receipts == first.receipts][:6]
+            now_ms = time() * 1000.0
+            fresh_rows = []
+            for row in rows:
+                received_ms = getattr(getattr(row, 'utterance', None), 'received_at_ms', None)
+                if received_ms and received_ms >= 1_000_000_000_000 and (now_ms - received_ms) > STALE_WAITER_SECONDS * 1000.0:
+                    pending.pop(row.iid, None)
+                    continue
+                fresh_rows.append(row)
+            rows = fresh_rows
+            if not rows:
+                continue
             for row in rows:
                 row.status = 'reviewing'
             delivered = [{'text':text, 'recipients':list(names)} for text, names in first.receipts]

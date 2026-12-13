@@ -317,7 +317,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         if vision is not None and hasattr(vision,'on_field_material'):
             from jshi.situation.field import record_observation
             self.visual_field_session = lambda at: self._media_context
-            if getattr(vision, 'room_review', None):
+            if getattr(vision, 'room_review', None) or (getattr(getattr(vision, 'config', None), 'cloud_enabled', False) and hasattr(getattr(vision, 'model', None), 'background_json')):
                 from jshi.situation.environment import EnvironmentField
                 def slow_review(subject, instruction, *, material, response_schema):
                     import json
@@ -500,6 +500,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                     return vision.model.background_json(instruction, material=material,
                                                         response_schema=response_schema, images=images)
 
+                field_ask._local_mlx = bool(getattr(getattr(vision.model, 'config', None), 'local_mlx', False))
                 vision.field_organizer = EnvironmentField(self.situation, field_ask, slow_review,
                                                          original=vision.store.field_original, on_error=vision.store.error,
                                                          trajectory_reader=getattr(vision, 'read_person_trajectory', None),
@@ -1541,7 +1542,8 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             request = replace(request, situation_refs={'four_sections':open_refs(current.question_snapshot['context']), 'scopes':tuple(current.situation_snapshot.get('scope_refs',())),
                 'reviews':tuple(current.situation_snapshot.get('review_refs',())),
                 **({'field_version':field_version,'native_field':'field_state' in current.situation_snapshot, 'feedback_evidence':tuple(dict.fromkeys(evidence)),
-                    'field_facts':current.situation_snapshot.get('environment_fact_refs',())} if field_version is not None else {}),
+                    'field_facts':current.situation_snapshot.get('environment_fact_refs',()),
+                    'field_watches':tuple((current.situation_snapshot.get('field_state') or {}).get('watches', ()))} if field_version is not None else {}),
                 'evidence':tuple(dict.fromkeys((*evidence,*reference_map)))})
         if current.recall_batch is not None:
             visible_ids = set(reference_map.values())

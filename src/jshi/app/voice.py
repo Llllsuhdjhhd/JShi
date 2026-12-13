@@ -3687,6 +3687,25 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     except Exception:
                         pass
             await self._start_plan((ResponseItem('verbal', text, (object_id,)),), object_id, epoch, activity_id)
+            organizer = getattr(getattr(self.process, 'vision', None), 'field_organizer', None)
+            if organizer is not None and text:
+                try:
+                    user_text = self.batch_text(current) if current else envelope.text
+                    speaker_label = current[-1].speaker.label if current else envelope.speaker.label
+                    speaker_id = object_id or (current[-1].speaker.object_id if current else envelope.speaker.object_id)
+                    await asyncio.to_thread(
+                        organizer.record_dialogue_turn,
+                        self.subject_id,
+                        envelope.session_id,
+                        activity_id,
+                        time(),
+                        speaker_label=speaker_label,
+                        speaker_id=speaker_id,
+                        user_text=user_text,
+                        reply_text=text,
+                    )
+                except Exception:
+                    logging.getLogger(__name__).warning('Failed to record direct reply into field organizer', exc_info=True)
         await self.emit('jev_reply', text=text if channel == 'verbal' else '', route='self_reply',
                         input_ids=[u.input_id for u in current if u.input_id], main_called=False, memory_written=False)
 

@@ -425,3 +425,14 @@ def test_camera_matches_confirmed_people_before_unconfirmed_faces(tmp_path, conf
             assert db.execute('select count(*) from samples').fetchone()[0]==len(templates)
     finally:
         service.close()
+
+
+def test_fixed_room_review_disabled_by_default(tmp_path):
+    cfg = VisionConfig(cloud_enabled=True)
+    assert cfg.fixed_room_review is False
+    store = VisionStore(tmp_path / 'vision', cfg)
+    service = VisionService(store, cfg)
+    try:
+        assert service.room_review is None
+    finally:
+        service.close()

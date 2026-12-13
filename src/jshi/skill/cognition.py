@@ -348,6 +348,7 @@ def _to_model_response(data: Mapping[str, Any], model: str) -> ModelResponse:
         memory_ratings=_parse_memory_ratings(data),
         scene_updates=data.get('scene_updates', ()),
         field_feedback=data.get('反馈',()),
+        watch_updates=tuple(data.get('留心') or ()) if isinstance(data.get('留心'), (list, tuple)) else (),
         question_update=data.get('question_update'),
         tool_intent=_parse_tool_intent(data),
         tool_consumed=_parse_tool_consumed(data),
@@ -489,6 +490,7 @@ def _persona_to_model_response(
         ),
         scene_updates=data.get('scene_updates', ()),
         field_feedback=data.get('反馈',()),
+        watch_updates=tuple(data.get('留心') or ()) if isinstance(data.get('留心'), (list, tuple)) else (),
         question_update=data.get('question_update'),
         tool_intent=_parse_tool_intent(data),
         tool_consumed=_parse_tool_consumed(data),
@@ -603,10 +605,15 @@ class CognitionSkill(Skill[ModelResponse]):
         base = schema['anyOf'][0] if request.light_finalize else schema
         if 'four_sections' in request.situation_refs:
             from jshi.situation.field import feedback_schema
+            from jshi.situation.field_watches import watch_action_schema
             props = {k:v for k,v in base['properties'].items() if k not in ('scene_updates','question_update')}
-            base = {**base,'properties':{**props,'反馈':feedback_schema(request.situation_refs['four_sections'],
+            fb = feedback_schema(request.situation_refs['four_sections'],
                     version=request.situation_refs.get('field_version'), evidence=request.situation_refs.get('feedback_evidence',()),
-                    facts=request.situation_refs.get('field_facts',()), native=request.situation_refs.get('native_field',False),slow=True)},
+                    facts=request.situation_refs.get('field_facts',()), native=request.situation_refs.get('native_field',False),slow=True)
+            extra_props = {'反馈': fb}
+            if request.situation_refs.get('native_field'):
+                extra_props['留心'] = watch_action_schema(request.situation_refs.get('field_watches', ()))
+            base = {**base,'properties':{**props, **extra_props},
                     'required':[k for k in base.get('required',()) if k in props]}
             return {**schema,'anyOf':[base,*schema['anyOf'][1:]]} if request.light_finalize else base
         base = {**base, 'properties': {**base['properties'], 'scene_updates':scoped_scene_schema(request.situation_refs),
@@ -631,7 +638,8 @@ class CognitionSkill(Skill[ModelResponse]):
                 note = VERSIONED_FEEDBACK_NOTE if 'field_version' in request.situation_refs else FEEDBACK_NOTE
                 if request.situation_refs.get('native_field'):
                     from jshi.situation.field import SLOW_FIELD_NOTE
-                    note=SLOW_FIELD_NOTE
+                    from jshi.situation.field_watches import WATCH_ACTION_NOTE
+                    note=SLOW_FIELD_NOTE + '\n' + WATCH_ACTION_NOTE
                 return note+'\n'+delivery+'\n'+text
             text = (situation_instruction(request.situation_refs) + '\n' + delivery + '只更新认识时可安静；reason只说明缘由。'
                     + '\n\n' + QUESTION_INSTRUCTION + '\n\n' + text)

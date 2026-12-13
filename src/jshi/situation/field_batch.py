@@ -1,12 +1,24 @@
 """Choose one evidence batch without changing receipts or removing pending material."""
 import json
+import sqlite3
 from collections import defaultdict
 
 from . import field_tracks
 
-WINDOW = 4.0
+WINDOW = 10.0
+WATCH_WINDOW = 2.0
 ROUND_LIMIT = {'快看': 5, '慢看': 1}
 CARRY_LIMIT = 16
+
+
+def _has_open_watch(db, subject, session, now):
+    try:
+        return bool(db.execute(
+            "select 1 from field_watches where subject=? and session=? and status='留心中' and expires_at>? limit 1",
+            (subject, session, float(now)),
+        ).fetchone())
+    except sqlite3.OperationalError:
+        return False
 
 
 def _family(row, meta):
@@ -61,8 +73,11 @@ def choose(db, now):
             has_earlier = db.execute('select 1 from field_inputs where subject=? and session=? '
                 "and id<? and lane='field' limit 1", (subject,session,first['id'])).fetchone() if not visual else None
             bootstrap = not initialized and (visual or family == '专项' and not has_earlier)
-            deadline = first['received'] + (0 if bootstrap else WINDOW)
-            reason = '首轮建立现场' if bootstrap else f'普通材料等待{int(WINDOW)}秒'
+            effective_window = WATCH_WINDOW if (not bootstrap and _has_open_watch(db, subject, session, now)) else WINDOW
+            deadline = first['received'] + (0 if bootstrap else effective_window)
+            reason = ('首轮建立现场' if bootstrap else
+                      (f'留心快速合批（{int(WATCH_WINDOW)}秒）' if effective_window == WATCH_WINDOW
+                       else f'普通材料等待{int(WINDOW)}秒'))
             trigger = next((row for row in rows if row['source'] in ROUND_LIMIT), first) if bootstrap else first
         is_latest_sess = 0 if (latest_session.get(subject) or (None, ''))[1] == session else 1
         options.append((is_latest_sess, 0 if urgent else 1, deadline, first['id'], reason, family, rows, trigger))

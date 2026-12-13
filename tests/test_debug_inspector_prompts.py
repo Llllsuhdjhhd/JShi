@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from jshi.situation import field_visual, field_protocol
+from jshi.situation import field_visual, field_protocol, field_watches
 from jshi.situation.field import FAST_FIELD_NOTE, SLOW_FIELD_NOTE
 from jshi.vision.brief_model import FIELD_COMPARISON, FIVE_FRAME_TASK, OBSERVATION
 from jshi.vision.fixed_room import ROOM_REVIEW_TASK
@@ -74,8 +74,9 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     assert ROOM_REVIEW_TASK in room['text']
     sequence = json.loads(schema['text'])['schema']['properties']['逐图']
     assert sequence['minItems'] == sequence['maxItems'] == 2
-    visual, history, refresh, general, place, first_view = rows['P10-29.0']['current']
+    visual, history, refresh, general, place, first_view, watch_eval = rows['P10-29.0']['current']
     repair, tracks = rows['P10-29.0']['otherModes']
+    assert field_watches.WATCH_EVAL_INSTRUCTION in watch_eval['parts'][0]['text']
     assert field_visual.TASK in visual['parts'][0]['text']
     assert json.loads(visual['parts'][1]['text'])['json_schema']['name'] == 'environment_visual_facts'
     assert '接续前段' in history['parts'][1]['text']

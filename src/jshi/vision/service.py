@@ -58,7 +58,7 @@ class VisionService:
         self.people = None
         self.room_review = None
         self.field_organizer = None
-        if config.cloud_enabled and hasattr(self.model, 'background_json'):
+        if config.cloud_enabled and getattr(config, 'fixed_room_review', False) and hasattr(self.model, 'background_json'):
             from .fixed_room import FixedRoomReview
             self.room_review = FixedRoomReview(store, self.model.background_json, self._room_material)
         if config.five_frame or config.detector=='yolo':
@@ -102,6 +102,8 @@ class VisionService:
         self.person_state = {}
         self.person_delivery_lock = Lock()
         self.person_delivery = {}
+        self._last_visual_change = {}
+        self._last_idle_brief = {}
 
     @property
     def local_model(self):
@@ -247,8 +249,9 @@ class VisionService:
         if not self.on_update:
             return
         from .contact import recent_presence
+        interval = max(PERSON_INTERVAL if self.people else self.config.sample_seconds, 2.5)
         with self.store.db() as conn:
-            change = recent_presence(conn, subject, frame, PERSON_INTERVAL if self.people else self.config.sample_seconds)
+            change = recent_presence(conn, subject, frame, interval)
         if change and change.frame == frame:
             self._brief_contact(subject, frame, change.text, presence=change)
 
@@ -322,12 +325,26 @@ class VisionService:
                         self.local_timing.pop((subject,source), None)
                         self.last_online.pop((subject,source), None)
                     environment_clock.accept(scope, captured)
-                if self.brief_worker and (not self.config.face_enabled or independent):
-                    self.brief_worker.submit(subject,frame,captured,evidence=() if independent else None)
                 semantic = bool(self.modules.modules or self.config.detector == 'yolo'
                                 or hasattr(self.detector, 'raw_classes'))
                 witness, local_change, pixel_change = (self._submitted_view_change(subject, source, capture_id, view, semantic)
                                                        if environment_due else (False, False, None))
+                now_mono = monotonic()
+                measured_stationary = (independent and view is not None and environment_due
+                                       and not (witness or pixel_change or local_change))
+                if not measured_stationary:
+                    self._last_visual_change[subject] = now_mono
+                    brief_allowed = True
+                else:
+                    last_change = self._last_visual_change.setdefault(subject, now_mono)
+                    if now_mono - last_change >= 30.0:
+                        brief_allowed = now_mono - self._last_idle_brief.get(subject, 0.0) >= 15.0
+                    else:
+                        brief_allowed = True
+                if brief_allowed and self.brief_worker and (not self.config.face_enabled or independent):
+                    if measured_stationary and now_mono - self._last_visual_change.get(subject, now_mono) >= 30.0:
+                        self._last_idle_brief[subject] = now_mono
+                    self.brief_worker.submit(subject, frame, captured, evidence=() if independent else None)
                 item = _Sample(subject, normalized, captured, source, clock, witness, pixel_change, frame)
                 if person_due and (self.people or not self.config.face_enabled):
                     group = (subject, source, frame if source == 'photo' else capture_id)

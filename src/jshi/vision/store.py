@@ -125,6 +125,7 @@ class VisionStore:
                 create table if not exists envelopes(frame text primary key, metadata text not null);
                 create index if not exists snapshot_by_frame on snapshots(subject,frame,completed desc);
                 create index if not exists frames_subject_time on frames(subject,captured);
+                create index if not exists idx_evidence_module_frame on evidence(module,frame);
             ''')
             c.execute('begin immediate')
             selection_columns = {r[1] for r in c.execute('pragma table_info(field_selections)')}
@@ -226,6 +227,7 @@ class VisionStore:
                     partition by subject,run order by captured,seq) as stream from runs)
                   update frames set field_stream=(select stream from streams where streams.id=frames.id)""")
             c.execute('create index if not exists frames_field_time on frames(field_stream,captured)')
+            c.execute('create index if not exists idx_frames_stream_captured on frames(field_stream,captured)')
             if 'sample_ready' not in {r[1] for r in c.execute('pragma table_info(frames)')}:
                 c.execute('alter table frames add column sample_ready integer not null default 1')
             if 'users' not in {r[1] for r in c.execute('pragma table_info(inflight)')}:

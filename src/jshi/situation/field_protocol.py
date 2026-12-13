@@ -317,6 +317,13 @@ def coerce_to_schema(data, schema, *, schema_name=''):
         return data
     props = schema.get('properties', {})
     if schema_name == 'environment_visual_facts':
+        _enum_fallbacks = (
+            ('接续前段', ('无',)),
+            ('对应轨迹段', ('未定',)),
+            ('对应状态', ('待核',)),
+            ('性质', ('待核', '目击')),
+            ('在场', ('未知',)),
+        )
         out = {}
         for kind, pschema in props.items():
             raw_list = data.get(kind)
@@ -327,11 +334,19 @@ def coerce_to_schema(data, schema, *, schema_name=''):
             elif not isinstance(raw_list, list):
                 raw_list = []
             item_schema = pschema.get('items', {})
+            item_props = item_schema.get('properties', {})
             clean = []
             for entry in raw_list:
                 if not isinstance(entry, dict) or entry.get('操作') == '不写':
                     continue
-                clean.append(_coerce_object(entry, item_schema))
+                coerced = _coerce_object(entry, item_schema)
+                for field_key, candidates in _enum_fallbacks:
+                    allowed = (item_props.get(field_key) or {}).get('enum')
+                    if allowed and coerced.get(field_key) not in allowed:
+                        fallback_val = next((cand for cand in candidates if cand in allowed), None)
+                        if fallback_val is not None:
+                            coerced[field_key] = fallback_val
+                clean.append(coerced)
             out[kind] = clean[:pschema.get('maxItems', len(clean))]
         return out
     if schema_name == 'environment_field':

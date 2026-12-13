@@ -171,3 +171,51 @@ def test_pre_rename_envelope_preserves_observations_and_source_record():
     assert envelope.environment_scene['视觉观察与新采样'] == expected
     assert subject_scene(original)['视觉观察文字'] == expected
     assert original == {'版本': 4, '视觉场与新图': {'已整理的环境': '窗边有两人', '最新采样时间': '2026-12-01 09:00'}}
+
+
+def test_dedup_envelope_scene_drops_redundant_history_but_preserves_updates_and_additions():
+    from jshi.core.environment_scene import dedup_envelope_scene
+    from jshi.voice.jev_material import entry_text
+
+    scene = {
+        '版本': 3,
+        '此前现场发言': [
+            {'条目': '言1', '原话摘录': '你好呀', '归属更新': {'人物': 'lux', '来源': '分数确认'}},
+            {'条目': '言2', '原话摘录': '我叫小林', '归属更新': {'人物': '小林', '来源': '人工标注'}},
+        ],
+        '本批输入及新到的材料': [{'条目': '言3', '本批序号': 1}],
+    }
+    deduped = dedup_envelope_scene(scene, has_environment_field=True)
+    assert len(deduped['此前现场发言']) == 1
+    assert deduped['此前现场发言'][0]['条目'] == '言2'
+    assert deduped['本批输入及新到的材料'] == [{'条目': '言3', '本批序号': 1}]
+
+    history_only = {'版本': 1, '此前现场发言': [{'条目': '言1', '原话摘录': '你好呀'}]}
+    assert dedup_envelope_scene(history_only, has_environment_field=True) == {}
+    assert dedup_envelope_scene(history_only, has_environment_field=False, scene_texts=('你：你好呀',)) == {}
+    assert dedup_envelope_scene(history_only, has_environment_field=False, scene_texts=('无关对话',)) == history_only
+
+    snapshot = {
+        'lines': [{'i': 1, 'evidence_ref': 'I1', 'text': '喂'}],
+        'scene': '你：你好呀',
+        'state': {'state': 'idle', 'names': ['匠石']},
+        'events': [],
+        'environment': {},
+        'environment_scene': history_only,
+        'visual_field': {
+            '最新采样时间': '2026-12-13 20:00:31 +08:00',
+            '最新人物轨迹': [{'轨迹': 'T1', '在场': '现在在场'}],
+            '较早采样的快看结果': '旧快看描述',
+            '慢看结果': '148秒前长慢看全文不应该再重复贴入快思考',
+            '场内代表图': [{'图': '场图1'}],
+        },
+        'acquaintance': {},
+        'evidence': [],
+        'media': [],
+        'task_context': [],
+        'scope': {},
+    }
+    rendered = entry_text(snapshot, has_environment_field=True)
+    assert '本轮信封现场材料' not in rendered
+    assert '最新采样时间' in rendered and '最新人物轨迹' in rendered
+    assert '慢看结果' not in rendered and '较早采样的快看结果' not in rendered and '场内代表图' not in rendered

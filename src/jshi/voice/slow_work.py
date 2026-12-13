@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from time import monotonic
+
+STALE_HOLD_SECONDS = 25.0
 
 
 def _preview(text, limit, *, tail=False):
@@ -77,6 +80,8 @@ class SlowAnswer:
     last_review: int = 0
     pending: dict = field(default_factory=dict)
     closed: bool = False
+    created_at: float = field(default_factory=monotonic)
+    held_since: float | None = None
     calculation_done: bool = False
     output_done: bool = False
     delivered: bool = False
@@ -229,6 +234,7 @@ class SlowWork:
         return None
 
     def open(self, key, envelope):
+        self.expire_stale_holds()
         call = envelope.jev_calls[-1] if envelope.jev_calls else {}
         target = call.get('work_target')
         source_ids = tuple(u.input_id for u in envelope.current_utterances) or (envelope.input_id,)
@@ -411,6 +417,7 @@ class SlowWork:
                 work.phase = '新版待重新核对' if work.revision_paused else '已登记修订，等待新版'
             if work.disposition != 'revise' or action in ('revise', 'end'):
                 work.disposition = action
+                work.held_since = (work.held_since or monotonic()) if action == 'hold' else None
             if action == 'revise':
                 self._revoke_coverage(work)
                 work.revision_reason = work.reason
@@ -491,6 +498,7 @@ class SlowWork:
         work.remaining = '向仍在等答的人交代原问题的结果，已有交付按受话人保留。'
         work.revision_paused = work.disposition == 'hold'
         work.disposition = work.last_decision = 'revise'
+        work.held_since = None
         work.revision_reason = work.reason = work.remaining
         work.revised_by = tuple(work.waiters)
         work.phase = '部分受话人已得到答复，等待续办'
@@ -512,6 +520,7 @@ class SlowWork:
         if remaining:
             work.delivered = False
             work.disposition = work.last_decision = 'hold'
+            work.held_since = work.held_since or monotonic()
             work.reason = work.remaining = remaining
             work.hold_reasons[frozenset(work.source_ids)] = remaining
             work.phase = '当前答复已交付，余项等待新材料'
@@ -521,6 +530,7 @@ class SlowWork:
                 # The replacement still missed all its intended listeners. A fresh
                 # semantic decision is needed before speaking again.
                 work.disposition = 'hold'
+                work.held_since = work.held_since or monotonic()
                 work.phase = '仍未答到等候者，待重新核对'
                 return work
             return self._revise_for_recipients(work)
@@ -553,6 +563,7 @@ class SlowWork:
             work.needs_coverage_review = True
             work.revision_paused = work.disposition == 'hold' and work.last_review > claim.review
             work.disposition = work.last_decision = 'revise'
+            work.held_since = None
             work.revised_by = claim.sources
             work.revision_reason = work.reason = work.remaining
             work.revision_review = claim.review
@@ -569,12 +580,25 @@ class SlowWork:
         return (not work.closed and not work.pending and work.coverage is None
                 and work.disposition == 'keep')
 
+    def expire_stale_holds(self, *, max_hold_s=STALE_HOLD_SECONDS, now=None):
+        """Close aged held items so stale slow_work cannot block later independent replies."""
+        now = monotonic() if now is None else now
+        expired = []
+        for work in list(self.current.values()):
+            if (not work.closed and work.disposition == 'hold' and not work.pending
+                    and (now - (work.held_since or work.created_at)) >= max_hold_s):
+                work.closed = True
+                work.phase = '旧暂放事项已过期自动关闭'
+                expired.append(work)
+        return expired
+
     def _finish_if_ready(self, work):
         if (work.closed or work.pending or work.coverage or work.disposition == 'revise'
                 or not work.calculation_done or not work.output_done):
             return
         if work.waiters or ((work.remaining or work.failed or work.disposition == 'hold') and not work.delivered):
             work.disposition = 'hold'
+            work.held_since = work.held_since or monotonic()
             work.phase = ('上次计算失败，已停止运行（须改用 revise 重办或 end 结束，不可继续 keep 干等）'
                           if (work.failed and not work.delivered) else '结果未交付，仍待处理')
             return work

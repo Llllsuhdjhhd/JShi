@@ -1,5 +1,4 @@
 """Admission to one local MLX server, shared by vision and scene writers."""
-from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import Condition, Lock
@@ -42,7 +41,8 @@ class _Endpoint:
         self.condition = Condition()
         self.quick_looks = 0
         self.preparing = {}
-        self.background = deque()
+        self.background = []
+        self._seq = 0
 
 
 _endpoints = WeakValueDictionary()
@@ -87,38 +87,54 @@ def quick_look(endpoint, *, until=None):
 
 
 @contextmanager
-def background_slot(endpoint, *, timeout=BACKGROUND_QUEUE_LIMIT_S):
-    """Serve writers in arrival order and give pending quick looks first use of the server."""
+def background_slot(endpoint, *, timeout=BACKGROUND_QUEUE_LIMIT_S, priority=10):
+    """Serve writers by priority (lower first, FIFO tie-break) while quick looks preempt."""
     state = _endpoint(endpoint)
     ticket = object()
     started = monotonic()
     deadline = started + min(timeout, BACKGROUND_QUEUE_LIMIT_S)
     with state.condition:
-        state.background.append(ticket)
+        state._seq += 1
+        entry = [1, priority, state._seq, ticket]
+        state.background.append(entry)
+        state.background.sort(key=lambda item: (item[0], item[1], item[2]))
     try:
         check = _still_current.get()
         while True:
             with state.condition:
                 now = monotonic()
                 preparing_until = max(state.preparing.values(), default=0)
-                if state.background[0] is not ticket or state.quick_looks or preparing_until > now:
+                if state.background[0][3] is not ticket or state.quick_looks or preparing_until > now:
                     if now >= deadline:
                         raise LocalQueueBusy(round((now - started) * 1000, 3))
                     # Wake on a face preparation's original deadline even if its worker is still busy.
                     wake = min(preparing_until, deadline) if preparing_until > now else deadline
                     state.condition.wait(wake - now)
                     continue
-            if check is None:
-                break
+                if check is None:
+                    entry[0] = 0
+                    break
             # Checking the camera may need a database read. Let new quick looks
             # register during the read, then honor them before issuing the POST.
             if not check():
                 raise BackgroundSuperseded()
             with state.condition:
-                if not state.quick_looks and max(state.preparing.values(), default=0) <= monotonic():
+                if (state.background[0][3] is ticket and not state.quick_looks
+                        and max(state.preparing.values(), default=0) <= monotonic()):
+                    entry[0] = 0
                     break
         yield round((monotonic() - started) * 1000, 3)
     finally:
         with state.condition:
-            state.background.remove(ticket)
+            state.background = [item for item in state.background if item[3] is not ticket]
             state.condition.notify_all()
+
+
+def preempted(endpoint, *, my_priority=20):
+    """Return True when a live quick look or higher-priority background task needs this endpoint."""
+    state = _endpoint(endpoint)
+    with state.condition:
+        now = monotonic()
+        if state.quick_looks > 0 or max(state.preparing.values(), default=0) > now:
+            return True
+        return any(item[0] == 1 and item[1] < my_priority for item in state.background)

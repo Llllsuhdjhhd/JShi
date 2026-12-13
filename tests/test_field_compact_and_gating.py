@@ -459,6 +459,11 @@ def test_field_experience_review_caps_oversized_import_version(tmp_path):
     assert seen_counts == [5]
     with store._transaction() as db:
         assert db.execute("select version from field_review_cursor where subject='stone'").fetchone()[0] == 2
+    with store._transaction(write=True) as db:
+        db.execute("insert into field_versions values(?,?,?,?,?,?)", ('stone', 3, 's1', now + 1, json.dumps(big_changes, ensure_ascii=False), '[1]'))
+    seen_counts.clear()
+    fe.review(store, 'stone', fake_ask, max_items=4)
+    assert seen_counts == [4]
 
 
 def test_vision_prompts_avoid_gesture_example_lists():
@@ -1154,6 +1159,176 @@ def test_split_entry_prompt_default_silence_and_examples():
     assert '例1（旁人互说，静默）' in prompt
     assert '自信自然接话' not in prompt
     assert '真实的处境挂念' not in prompt
+
+
+def test_field_inbox_record_dialogue_turn_writes_statement_with_speaker(tmp_path):
+    from jshi.situation.environment import FieldInbox
+
+    store = SituationStore(tmp_path / 'dialogue.db')
+    with store._transaction(write=True) as db:
+        journal.initialize(db)
+    inbox = FieldInbox(store)
+    now = time()
+    inbox.record_dialogue_turn(
+        'stone',
+        's1',
+        'act-1',
+        now,
+        speaker_label='lux',
+        speaker_id='lux',
+        user_text='我先走开一下，回来你跟我打个招呼',
+        reply_text='好，你回来我先招呼你。',
+    )
+    with store._transaction() as db:
+        rows = db.execute("select source, event, part, text, meta from field_inputs where session='s1'").fetchall()
+    assert len(rows) == 1
+    assert rows[0]['source'] == '交谈陈述'
+    assert rows[0]['event'] == 'turn:act-1'
+    assert 'lux说：我先走开一下' in rows[0]['text']
+    assert '匠石回复：好，你回来我先招呼你' in rows[0]['text']
+    meta = json.loads(rows[0]['meta'])
+    assert meta['owners'] == {'lux': '本句已确认发言人'}
+
+
+def test_field_journal_auto_closes_identity_question_once_person_confirmed(tmp_path):
+    store = SituationStore(tmp_path / 'qclose.db')
+    now = 1_700_000_000.0
+    with store._transaction(write=True) as db:
+        journal.initialize(db)
+        for i, src, text in ((1, '慢看', '右侧成年男性'), (2, '快看', 'lux正对镜头')):
+            db.execute(
+                'insert into field_inputs(id,subject,session,source,event,part,captured,received,text,meta,lane,urgent,done) '
+                "values(?,?,?,?,?,?,?,?,?,?, 'field',0,0)",
+                (i, 'stone', 's1', src, f'ev{i}', '现场人物与关系', now + i, now + i, text, '{}'),
+            )
+        b1 = {'E1': {'id': 1, 'source': '慢看', 'captured': now, 'text': '右侧成年男性', 'meta': '{}', 'members': [1]}}
+        a1 = {'E1': [
+            {
+                '操作': '新增', '目标': '新', '类别': '人物现况', '对象': '成年男性',
+                '内容': '右侧一名熟悉但未认准的男性。', '缺口': '身份待确认。',
+                '依据性质': '目击', '实见人体': True, '依据': ['E1'], '关联经过': [],
+                '细项': {'身份': '待确认', '在场': '可见', '首次所见或入场': '', '位置': '右侧', '活动': '站立', '去向及依据': ''},
+            },
+            {
+                '操作': '新增', '目标': '新', '类别': '疑问', '对象': '灰绿色外套男子',
+                '内容': '材料显示我对他熟悉但还没认准，一时想不起该怎么称呼？', '缺口': '身份未确认',
+                '依据性质': '待核', '实见人体': False, '依据': ['E1'], '关联经过': [], '细项': {},
+            },
+        ]}
+        assert journal.commit_field(db, 'stone', 's1', b1, {}, a1, 0)
+        assert len([r for r in journal.facts(db, 'stone', 's1') if r['kind'] == '疑问']) == 1
+
+        person_row = [r for r in journal.facts(db, 'stone', 's1') if r['kind'] == '人物现况'][0]
+        b2 = {'E2': {'id': 2, 'source': '快看', 'captured': now + 10, 'text': 'lux正对镜头', 'meta': '{}', 'members': [2]}}
+        a2 = {'E2': [{
+            '操作': '修正', '目标': f"F{person_row['id']}", '类别': '人物现况', '对象': 'lux',
+            '内容': '右侧男性身份确认为 lux。', '缺口': '',
+            '依据性质': '目击', '实见人体': True, '依据': ['E2'], '关联经过': [],
+            '细项': {'身份': 'lux', '在场': '可见', '首次所见或入场': '', '位置': '右侧', '活动': '正对镜头', '去向及依据': ''},
+        }]}
+        assert journal.commit_field(db, 'stone', 's1', b2, {f"F{person_row['id']}": person_row}, a2, 1)
+        assert [r for r in journal.facts(db, 'stone', 's1') if r['kind'] == '疑问'] == []
+
+
+def test_field_experience_skips_mismatched_old_target_without_failing_batch(tmp_path):
+    from jshi.situation import field_experience as fe
+
+    store = SituationStore(tmp_path / 'exp_skip.db')
+    now = time()
+    with store._transaction(write=True) as db:
+        journal.initialize(db)
+        pid1 = db.execute(
+            "insert into field_profiles(subject,kind,anchor,name,category) values('stone','place','p1','书房','房间')"
+        ).lastrowid
+        pid2 = db.execute(
+            "insert into field_profiles(subject,kind,anchor,name,category) values('stone','place','p2','客厅','房间')"
+        ).lastrowid
+        db.execute(
+            "insert into field_experiences(profile,category,content,basis,active) values(?,'概况','书桌靠白墙','[1]',1)",
+            (pid1,),
+        )
+        db.execute(
+            "insert into field_experiences(profile,category,content,basis,active) values(?,'概况','茶几靠沙发','[1]',1)",
+            (pid2,),
+        )
+        db.execute(
+            'insert into field_inputs(id,subject,session,source,event,part,captured,received,text,meta,lane,urgent,done) '
+            'values(1,?,?,?,?,?,?,?,?,?,?,0,1)',
+            ('stone', 's1', '慢看', 'ev1', '所处环境', now, now, '书房右上方有红色吊灯', '{"place":"p1","place_name":"书房"}', 'field'),
+        )
+        db.execute(
+            'insert into field_inputs(id,subject,session,source,event,part,captured,received,text,meta,lane,urgent,done) '
+            'values(2,?,?,?,?,?,?,?,?,?,?,0,1)',
+            ('stone', 's1', '慢看', 'ev2', '所处环境', now + 1, now + 1, '客厅茶几靠沙发', '{"place":"p2","place_name":"客厅"}', 'field'),
+        )
+        changes = [
+            {'处置': '新增', '类别': '所在与所见', '对象': '书房', '内容': '右上方悬红色吊灯', '依据': [1]},
+            {'处置': '补充', '类别': '所在与所见', '对象': '客厅', '内容': '茶几位置明确', '依据': [2]},
+        ]
+        db.execute('insert into field_versions values(?,?,?,?,?,?)', ('stone', 2, 's1', now, json.dumps(changes, ensure_ascii=False), '[1,2]'))
+
+    def fake_ask(prompt, *, material, response_schema):
+        keys = list(material['待回顾'].keys())
+        existing = material.get('已有条目') or {}
+        p2_entry = next(k for k, v in existing.items() if '客厅' in v['内容'] or v['档案'] == 'L2')
+        p1_code = next(k for k, v in material['档案'].items() if v['称呼'] == '书房')
+        return {
+            keys[0]: [
+                {'操作': '修正', '档案': p1_code, '称呼': '书房', '地点类型': '房间', '上级': '无', '位置关系': '',
+                 '替换地点': '无', '肖像所见': [], '目标': p2_entry, '类别': '概况', '内容': '错误目标应跳过', '依据': [keys[0]]},
+                {'操作': '新增', '档案': p1_code, '称呼': '书房', '地点类型': '房间', '上级': '无', '位置关系': '',
+                 '替换地点': '无', '肖像所见': [], '目标': '新', '类别': '地点识别特征', '内容': '右上方悬红色吊灯', '依据': [keys[0]]},
+            ],
+            keys[1]: [
+                {'操作': '跳过', '档案': '无', '称呼': '', '地点类型': '', '上级': '无', '位置关系': '',
+                 '替换地点': '无', '肖像所见': [], '目标': '新', '类别': '概况', '内容': '', '依据': [keys[1]]},
+            ],
+        }
+
+    fe.review(store, 'stone', fake_ask)
+    with store._transaction() as db:
+        rows = [r['content'] for r in db.execute('select content from field_experiences where active=1').fetchall()]
+    assert '书桌靠白墙' in rows
+    assert '茶几靠沙发' in rows
+    assert '右上方悬红色吊灯' in rows
+
+
+def test_environment_field_next_defers_experience_while_active(tmp_path):
+    from jshi.situation.environment import EXPERIENCE_IDLE_SECONDS, EnvironmentField
+
+    store = SituationStore(tmp_path / 'defer_exp.db')
+    now = 1_700_000_000.0
+    with store._transaction(write=True) as db:
+        journal.initialize(db)
+        # Seed >= 10 versions so field_experience.due(db, now) triggers
+        for v in range(1, 11):
+            db.execute('insert into field_versions values(?,?,?,?,?,?)', ('stone', v, 's1', now - 100 + v, '[]', '[]'))
+        # Seed a recent active dialogue input within EXPERIENCE_IDLE_SECONDS
+        db.execute(
+            'insert into field_inputs(id,subject,session,source,event,part,captured,received,text,meta,lane,urgent,done) '
+            'values(1,?,?,?,?,?,?,?,?,?,?,0,1)',
+            ('stone', 's1', '交谈陈述', 'ev1', '近期经过', now - 5, now - 5, 'lux说：你好', '{}', 'field'),
+        )
+
+    ef = EnvironmentField.__new__(EnvironmentField)
+    ef.store = store
+    ef.review_retry = 0
+
+    job, delay = ef._next('review')
+    # When tested with real wall-clock inside _next (now=time()), let's seed a real current timestamp!
+    now_real = time()
+    with store._transaction(write=True) as db:
+        db.execute("update field_inputs set received=? where id=1", (now_real - 2,))
+    job, delay = ef._next('review')
+    assert job is None
+    assert delay is not None and 0 < delay <= 5.0
+
+    # Once active input ages past EXPERIENCE_IDLE_SECONDS, experience review becomes eligible
+    with store._transaction(write=True) as db:
+        db.execute("update field_inputs set received=? where id=1", (now_real - EXPERIENCE_IDLE_SECONDS - 5,))
+    job, delay = ef._next('review')
+    assert job == ('experience', 'stone', [])
+    assert delay is None
 
 
 

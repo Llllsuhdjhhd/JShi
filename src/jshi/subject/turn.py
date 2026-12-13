@@ -431,13 +431,14 @@ class SubjectTurnMixin:
             scene_note = ''
             if envelope.environment_scene:
                 from json import dumps
-                from jshi.core.environment_scene import subject_quick_look_scope, subject_scene
+                from jshi.core.environment_scene import dedup_envelope_scene, subject_quick_look_scope, subject_scene
                 scene = subject_scene(envelope.environment_scene)
                 if scope := subject_quick_look_scope(scene.get('视觉观察文字') or {}):
                     turn.current = replace(turn.current, visual_material_note='，'.join(
                         filter(None, (turn.current.visual_material_note, scope))))
                 if getattr(getattr(self, 'vision', None), 'field_organizer', None) is not None:
                     scene.pop('视觉观察文字', None)
+                    scene = dedup_envelope_scene(scene, has_environment_field=True)
                 if scene:
                     scene_note = '【输入当时的信封现场材料】\n' + dumps(
                         scene, ensure_ascii=False, separators=(',', ':'))

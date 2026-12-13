@@ -216,3 +216,36 @@ def subject_quick_look_scope(field):
     if any(field.get(key) for key in BRIEF_HEADINGS.values()) or (unlabelled and scope == '包含本次最新采样'):
         return '信封中的快看涵盖本次最新采样'
     return ''
+
+
+def dedup_envelope_scene(scene, *, has_environment_field=False, scene_texts=()):
+    """Drop envelope history entries already carried by the EnvironmentField or scene text."""
+    if not isinstance(scene, dict) or not scene:
+        return {}
+    out = dict(scene)
+    if HISTORY in out and (has_environment_field or scene_texts):
+        normalized_texts = [
+            ' '.join(str(t).split())
+            for t in scene_texts
+            if isinstance(t, str) and t.strip()
+        ]
+        kept = []
+        for row in out[HISTORY]:
+            if not isinstance(row, dict):
+                continue
+            attr_update = row.get('归属更新')
+            is_manual_update = isinstance(attr_update, dict) and attr_update.get('来源') == '人工标注'
+            if is_manual_update or '复核建议' in row:
+                kept.append(row)
+                continue
+            if not has_environment_field:
+                quote = ' '.join(str(row.get('原话摘录') or '').split())
+                if quote and not any(quote in t for t in normalized_texts):
+                    kept.append(row)
+        if kept:
+            out[HISTORY] = kept
+        else:
+            out.pop(HISTORY, None)
+    if set(out.keys()) <= {'版本'}:
+        return {}
+    return out

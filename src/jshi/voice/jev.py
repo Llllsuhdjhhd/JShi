@@ -182,6 +182,7 @@ class BatchDecision:
     question_update: dict | None = None
     situation_update: dict | None = None
     field_feedback: tuple = ()
+    watch_updates: tuple = ()
     silent_operation: bool = False
     work_updates: dict[str, str] = field(default_factory=dict)
     work_target: str = ''
@@ -289,7 +290,24 @@ def _addressed_scene_speech(data, material):
     names.discard('')
     names.discard(None)
 
-    def render(value, name='', *, mentions=True):
+    def _aliases_for(person_name):
+        if not person_name:
+            return set()
+        owned = {person_name}
+        for rec_name, record in records.items():
+            cands = {
+                rec_name,
+                record.get('confirmed_name_spelling'),
+                record.get('reported_name'),
+                *(record.get('possible_reported_names') or ()),
+            }
+            cands.discard('')
+            cands.discard(None)
+            if person_name in cands:
+                owned.update(cands)
+        return {alias.lower() for alias in owned if alias}
+
+    def render(value, name='', *, mentions=True, allowed_self=()):
         if not isinstance(value, str) or not 0 < len(value.strip()) <= 160:
             return ''
         # A quoted third person's name can be discussed without addressing that person.
@@ -320,6 +338,8 @@ def _addressed_scene_speech(data, material):
             if '{' in chunk or '}' in chunk:
                 return ''
             for literal in names:
+                if name and literal.lower() in allowed_self:
+                    continue
                 pattern = re.escape(literal)
                 if literal.isascii():
                     pattern = r'(?<![a-zA-Z0-9_])' + pattern + r'(?![a-zA-Z0-9_])'
@@ -329,7 +349,14 @@ def _addressed_scene_speech(data, material):
         return spoken if len(spoken) <= 160 else ''
 
     if recipient == '现场' or named:
-        spoken = render(data['expression'], named)
+        confirmed_only = (recipient != '核对')
+        if not named and recipient == '现场' and len({v for k, v in targets.items() if k != '核对' and v}) == 1:
+            sole = next(v for k, v in targets.items() if k != '核对' and v)
+            self_aliases = _aliases_for(sole)
+            spoken = render(data['expression'], sole, allowed_self=self_aliases if confirmed_only else ())
+        else:
+            self_aliases = _aliases_for(named) if (named and confirmed_only) else ()
+            spoken = render(data['expression'], named, allowed_self=self_aliases)
         if spoken and (recipient != '核对' or asks_identity(spoken, named)):
             return spoken, True
     return render(data.get('neutral_expression'), mentions=False), False
@@ -341,6 +368,7 @@ SCENE_REVIEW = (
     '依据连续画面区分人物移动、物体移动、观察位置或镜头朝向的改变。视角变化本身不能证明匠石自行行走。'
     '把环境场顶部的“现场清晰度”“未解疑问”及近期交谈和交付对起来：对方在等什么，你实际说过或答应过什么，现在有哪件事可以接着做？先前没播出的话不算已告诉对方。'
     '收到【环境场待回应处境问题】或【未解疑问】时，把它当成你此刻心里真实挂念、不弄清或回应就会没底的处境问题：就像人一样，还不清楚自己在哪、不认识眼前正在看自己或说话的人、或察觉对方刚有待接的互动与进出变化时，应在对方空闲、时机自然时选 speak/act/main 主动打招呼、回应或顺口问清；刚问过、时机未到或别人在互聊时选 quiet 安静等待。'
+    '收到【留心事项条件已成熟】或“当前留心事项”里出现“待兑现”事项时，说明之前留意的后续条件已经齐备，优先结合眼前人物与交谈节奏自然兑现（选 speak/act/main）；仅在眼下明显不便打断时选 quiet。'
     '环境场维护近半小时背景、人物身份与前文约定，整理通常滞后5至15秒属正常；收到【即时视觉处境问题】或处理瞬时进出、互动反应时，以“本帧所见”和“待整理证据”中的最新采样为准，不因旧环境场尚未刷新而保守选 quiet。'
     '同场邻近发言是现场听到的话，声音本身没有距离和方向；须结合环境场在场人物、发言前后的朝向、动作和谁接了话，判断交往发生在谁和谁之间。'
     '你收到的是文字。按采样先后理解整段交往。最近的姿态说明眼前状态；刚才朝你做了什么、你是否已经回应，决定此刻还有什么可以接上。'
@@ -454,6 +482,8 @@ class VoiceJEV:
             if on_request:
                 on_request(request)
             data = parse_json_object(gate._generate_gate(request).text)
+            from .situation import optional_updates
+            optional_updates(data, properties)
             route, expression = data.get('route'), data.get('expression')
             if route == 'speak' and data.get('recipient') not in properties['recipient']['enum']:
                 neutral = data.get('neutral_expression')
@@ -466,7 +496,7 @@ class VoiceJEV:
                 cue = data.get('new_cue')
                 if not isinstance(cue, str) or not cue.strip() or cue.strip() not in waiting.get('问题播完后的现场观察',''):
                     return fallback
-            if route in ('quiet', 'main') and expression is None:
+            if route in ('quiet', 'main'):
                 expression = ''
             if not isinstance(route,str) or route not in properties['route']['enum'] or not isinstance(expression,str):
                 import logging
@@ -500,7 +530,7 @@ class VoiceJEV:
                 retain = getattr(self, '_review_situation', None)
                 if retain:
                     if '反馈' in properties:
-                        retain((None,None,data.get('反馈',[])))
+                        retain((None,None,data.get('反馈',[]),data.get('留心',[])))
                     else:
                         retain((data.get('situation_update'),data.get('question_update')))
             if route == 'quiet' and expression == '':

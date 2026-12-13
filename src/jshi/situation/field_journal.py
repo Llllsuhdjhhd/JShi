@@ -59,6 +59,8 @@ def initialize(db):
         db.execute('alter table field_inputs add column isolated_retry integer not null default 0')
     columns = {r[1] for r in db.execute('pragma table_info(field_facts)')}
     continuity.initialize(db)
+    from . import field_watches
+    field_watches.initialize(db)
     if 'track_binding' not in columns:
         db.execute("alter table field_facts add column track_binding text not null default 'null'")
     if 'details' not in columns:
@@ -212,6 +214,9 @@ def snapshot(db, subject, session):
             last_signature = None
         unprocessed.append(item)
     now = time()
+    from . import field_watches
+    active_watches = field_watches.list_active(db, subject, session, now=now)
+    watches_view = field_watches.format_for_prompt(active_watches, now=now)
     if len(bindings) > 8:
         # Bound pending_refs so downstream feedback/decision schemas never explode on backlog.
         slow_codes = {item['引用'] for item in unprocessed if item.get('状态') == '待慢思考复核' and item.get('引用')}
@@ -235,7 +240,8 @@ def snapshot(db, subject, session):
     period, _ = continuity.recent(db, subject, session, now, rows)
     as_of = max((float(r.get('captured') or 0.0) for r in rows.values()), default=0.0)
     return {'period':period, 'version': version(db, subject), 'facts': rows,
-            'pending': unprocessed, 'pending_refs':bindings, 'captured_at': now, 'as_of': as_of}
+            'pending': unprocessed, 'pending_refs':bindings, 'captured_at': now, 'as_of': as_of,
+            'watches': watches_view}
 
 
 def coverage(db, subject, session, refs):
@@ -314,7 +320,10 @@ def describe_fact(row):
 def clarity_header(state):
     """One-line situational clarity header so fast/slow thinking knows its grounding confidence."""
     facts_rows = list((state.get('facts') or {}).values())
+    watches = state.get('watches') or {}
     if not facts_rows:
+        if watches:
+            return f'地点：未知；人物：暂无在场记录；未解疑问：无；留心：{len(watches)}项'
         return ''
     places = [r for r in facts_rows if r.get('kind') == '地点识别']
     if places and any(r.get('basis') != '待核' and not r.get('gap') for r in places):
@@ -337,20 +346,36 @@ def clarity_header(state):
         people_text = '暂无在场记录'
     questions = [r for r in facts_rows if r.get('kind') == '疑问']
     q_text = f'{len(questions)}条' if questions else '无'
-    return f'地点：{place_text}；人物：{people_text}；未解疑问：{q_text}'
+    watch_suffix = f'；留心：{len(watches)}项' if watches else ''
+    return f'地点：{place_text}；人物：{people_text}；未解疑问：{q_text}{watch_suffix}'
 
 
-def view(state, limit):
+def view(state, limit, *, max_events=None):
     header = clarity_header(state)
+    watches = state.get('watches') or {}
     grouped = {k: [] for k in COLUMNS}
     for ref, row in state['facts'].items():
         grouped[COLUMN[row['kind']]].append((ref, row))
+    if max_events is not None and len(grouped['近期经过']) > max_events:
+        keep_ids = {
+            row['id']
+            for _, row in sorted(
+                grouped['近期经过'],
+                key=lambda item: (item[1].get('captured') or 0, item[1].get('id') or 0),
+                reverse=True,
+            )[:max_events]
+        }
+        grouped['近期经过'] = [(ref, row) for ref, row in grouped['近期经过'] if row['id'] in keep_ids]
     column_order = (
         ('未解疑问', '所处环境', '现场人物', '关系', '近期经过')
         if grouped['未解疑问']
         else COLUMNS
     )
-    result = ({'现场清晰度': header} if header else {}) | {k: {} for k in column_order}
+    result = (
+        ({'现场清晰度': header} if header else {})
+        | ({'当前留心事项': watches} if watches else {})
+        | {k: {} for k in column_order}
+    )
     ordered = [
         (section, ref, describe_fact(row))
         for index in range(max(map(len, grouped.values()), default=0))
@@ -1003,6 +1028,35 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
                 ]
                 if stale_ids:
                     db.executemany('update field_facts set active=0, version=? where id=?', stale_ids)
+            confirmed_names = [
+                ident_name
+                for r in active_person_rows
+                if (ident_name := str(json.loads(r['details'] or '{}').get('身份') or '').strip())
+                and ident_name not in {'未知', '待核', '待确认', '陌生人', '未确认'}
+                and not _is_unknown_identity(ident_name)
+            ]
+            has_unconfirmed_person = any(
+                not str(json.loads(r['details'] or '{}').get('身份') or '').strip()
+                or _is_unknown_identity(str(json.loads(r['details'] or '{}').get('身份') or '').strip())
+                for r in active_person_rows
+            )
+            if confirmed_names and not has_unconfirmed_person:
+                identity_q_markers = ('还没认准', '怎么称呼', '未认准', '未确认身份', '他是谁', '她是谁', '叫什么')
+                open_qs = db.execute(
+                    "select id,owner,text from field_facts where subject=? and session=? and kind='疑问' and active=1",
+                    (subject, session),
+                ).fetchall()
+                resolved_qs = [
+                    (number, q['id'])
+                    for q in open_qs
+                    if any(marker in (q['text'] or '') for marker in identity_q_markers)
+                    and not any(place_word in (q['owner'] or '') for place_word in ('地点', '所在场所', '房间', '场所'))
+                ]
+                if resolved_qs:
+                    db.executemany(
+                        "update field_facts set active=0, question_state='已解决', version=? where id=?",
+                        resolved_qs,
+                    )
         for change in changes:
             if change['类别']=='经过' and db.execute(
                 "select 1 from field_event_links l join field_facts p on p.id=l.fact where l.event=? "

@@ -899,7 +899,7 @@ class VoiceJudgmentMixin:
             activity_id=attempt.prompt_activity_id, elapsed_ms=record['ms'],
             stale_causes=attempt.stale_causes, timed_out=record['timed_out'],
             failure_kind=record['failure_kind'])
-        if judgment.situation and (result.field_feedback or result.situation_update or result.question_update):
+        if judgment.situation and (result.field_feedback or getattr(result, 'watch_updates', ()) or result.situation_update or result.question_update):
             from jshi.voice.situation import apply_entry, audio_owners
             def write_situation():
                 owners = audio_owners(judgment.batch,self.code_owner,self.process.profiles,result.items)

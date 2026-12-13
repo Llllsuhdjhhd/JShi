@@ -67,6 +67,7 @@ class VisionConfig:
     face_min_size: int = 64
     portrait_similarity_limit: float = .95
     cloud_enabled: bool = True
+    fixed_room_review: bool = False
 
     def __post_init__(self):
         if self.processing_mode not in {'standard', 'five_frame'}:

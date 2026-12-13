@@ -97,3 +97,35 @@ def test_presence_comparisons_stop_at_missing_evidence_gaps_and_source_switches(
     assert not observe(18,1,1)
     assert not observe(19,0)
     assert not observe(20,1,1)  # One missing sample is not an absence.
+
+
+def test_five_frame_presence_update_tolerates_two_second_camera_frames(tmp_path):
+    cfg = VisionConfig(cloud_enabled=False, detector='yolo', brief_enabled=False)
+    store = VisionStore(tmp_path / 'vision', cfg)
+    store.set_capture('stone', 'visit')
+    service = VisionService(store, cfg, detector=SimpleNamespace(detect=lambda _: ([], False)))
+    assert service.people is not None
+    events = []
+    service.on_update = events.append
+    base = time() - 30
+    try:
+        def feed(offset, bodies, faces):
+            at = base + offset
+            frame = store.add_frame('stone', image(), at, 'browser', capture_id='visit')
+            store.add_evidence('stone', frame, [
+                {'module': 'local_detection', 'frame': frame, 'status': 'completed',
+                 'observed_at': at, 'result': {'raw_person_count': bodies}},
+                {'module': 'face', 'frame': frame, 'status': 'completed',
+                 'observed_at': at, 'result': {'faces': ([{'box': [.2, .2, .4, .5]}] * faces)}},
+            ])
+            service._presence_update('stone', frame)
+
+        feed(0, 1, 1)
+        feed(2, 0, 0)
+        feed(4, 0, 0)   # 2 consecutive absent frames at 2.0s spacing -> not_detected
+        feed(6, 1, 1)   # Re-enters frame 2.0s later -> detected!
+        feed(8, 1, 1)
+        assert any((e.get('field') or {}).get('presence_change') == 'not_detected' for e in events)
+        assert any((e.get('field') or {}).get('presence_change') == 'detected' for e in events)
+    finally:
+        service.close()

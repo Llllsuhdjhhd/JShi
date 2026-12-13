@@ -343,6 +343,7 @@ class VoiceTurnMixin:
             self._schedule_waiter_reviews()
             return None
         work.disposition = 'hold'
+        work.held_since = work.held_since or monotonic()
         work.reason = (decision or {}).get('reason') or '未取得有效的余项核对，等待新材料'
         self._hold_slow_delivery(work.key, 'plan', self._present_slow_plan, turn, actions, items)
         work.phase = '续办候选暂放，等待新材料核对'
@@ -442,6 +443,7 @@ class VoiceTurnMixin:
                     'played': played, 'partial': partial, 'revisions': [w.ref for w in remaining]})
 
     async def flush_slow_work(self):
+        self.slow_work.expire_stale_holds()
         self._resume_waiting_revisions()
         owner = asyncio.current_task()
         for claim, deciding in tuple(self.unbound_expressions.items()):
@@ -628,4 +630,21 @@ class VoiceTurnMixin:
             plan_ready(response.response_plan)
         if not result.response_plan.verbal_text():
             self.tool_notice_deliveries.pop(turn.turn_key, None)
+        if verbal := result.response_plan.verbal_text():
+            organizer = getattr(getattr(self.process, 'vision', None), 'field_organizer', None)
+            if organizer is not None:
+                try:
+                    await asyncio.to_thread(
+                        organizer.record_dialogue_turn,
+                        self.subject_id,
+                        turn.envelope.session_id,
+                        result.activity.id,
+                        time(),
+                        speaker_label=turn.envelope.speaker.label,
+                        speaker_id=turn.envelope.speaker.object_id,
+                        user_text=turn.envelope.text,
+                        reply_text=verbal,
+                    )
+                except Exception:
+                    logging.getLogger(__name__).warning('Failed to record dialogue turn into field organizer', exc_info=True)
         return result.response_plan

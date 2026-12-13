@@ -268,7 +268,9 @@ class ProviderModel:
         # Vision subrequests identify their phase in the call log. All still
         # contend for the same local endpoint as the original field writer.
         if self.service['protocol'] == 'mlx' and (self.route == 'vision' or (purpose or self.route) in MLX_FIELD_ROUTES):
-            return background_slot(self.service['endpoint'], timeout=self.timeout)
+            key = purpose or self.route
+            priority = 0 if key in {'visual_slow_group', 'fixed_room'} else (20 if key == 'environment_experience' else 10)
+            return background_slot(self.service['endpoint'], timeout=self.timeout, priority=priority)
         return nullcontext()
 
     @staticmethod

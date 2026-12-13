@@ -31,7 +31,8 @@ def instructions(material, *, boundary=False):
             return '本轮只整理交往片场。'
         if '当前环境场' in material:
             from jshi.situation.field import FAST_FIELD_NOTE
-            return FAST_FIELD_NOTE
+            from jshi.situation.field_watches import WATCH_ACTION_NOTE
+            return FAST_FIELD_NOTE + '\n' + WATCH_ACTION_NOTE
         version = material.get('环境场版本')
         return VERSIONED_FEEDBACK_NOTE if version is not None else FEEDBACK_NOTE
     if '本轮可引用材料' in material and not material['本轮可引用材料']:
@@ -117,20 +118,43 @@ class Reading:
         fields = thinking_fields(self.snap, scene_text=scene_text, inputs=inputs)
         if four_sections:
             from jshi.situation.field import sections, visible_facts
-            view = sections({**self.snap,'context':fields},question_context(self.questions,labels_by_id or {}),limit=self.snap['view_limit'])
-            if self.organizer:
-                self.snap['environment_fact_refs'] = visible_facts(view)
             if 'field_state' in self.snap:
                 from jshi.situation.field_experience import filter_experience
-                from jshi.situation.field_journal import uncovered
+                from jshi.situation.field_journal import uncovered, view as field_view
                 state = self.snap['field_state']
+                fast_view = field_view(state, min(self.snap['view_limit'], 2000), max_events=4)
+                if self.organizer:
+                    self.snap['environment_fact_refs'] = visible_facts(fast_view)
                 field_exp = filter_experience(state.get('experience'), layer='field')
-                return {'当前环境场':view,'环境场版本':state['version'],'待整理证据':uncovered(state,getattr(self.refs.get('V1'),'related',())),
+                initialized = bool(state.get('version', 0))
+                raw_period = state.get('period') or {}
+                raw_changes = raw_period.get('变化') or {}
+                if raw_changes:
+                    recent_items = list(raw_changes.items())[-4:]
+                    compact_changes = {
+                        k: ({**v, '变化': (v['变化'][:80] + '…') if len(str(v.get('变化') or '')) > 80 else v['变化']}
+                            if isinstance(v, dict) else v)
+                        for k, v in recent_items
+                    }
+                    compact_period = {
+                        **raw_period,
+                        '变化': compact_changes,
+                        '另存变化数': int(raw_period.get('另存变化数') or 0) + max(0, len(raw_changes) - len(recent_items)),
+                    }
+                else:
+                    compact_period = None
+                return {'当前环境场':fast_view,'环境场版本':state['version'],
+                        '待整理证据':uncovered(state,getattr(self.refs.get('V1'),'related',()),
+                                              max_items=5 if initialized else 8,
+                                              max_chars=800 if initialized else 1200),
                         '本轮可引用材料':list(self.refs),
-                        **({'近半小时变化':state['period']} if state.get('period',{}).get('变化') else {}),
+                        **({'近半小时变化':compact_period} if compact_period else {}),
                         **({'历史经验':field_exp} if field_exp else {}),
                         **({'地点经验（历史参照）':list(self.place_experiences)} if self.place_experiences else {}),
                         **({'相关人物的以往经验':list(self.person_experiences)} if self.person_experiences else {})}
+            view = sections({**self.snap,'context':fields},question_context(self.questions,labels_by_id or {}),limit=self.snap['view_limit'])
+            if self.organizer:
+                self.snap['environment_fact_refs'] = visible_facts(view)
             return {'环境场四部分':view,'本轮可引用材料':list(self.refs),
                     **({'环境场版本':self.snap.get('environment_assessment',{}).get('version',0)} if self.organizer else {}),
                     **({'地点经验（历史参照）':list(self.place_experiences)} if self.place_experiences else {}),
@@ -150,6 +174,11 @@ class Reading:
                 return
             register(self.store,self.ledger,self.subject_id,self.snap,self.questions,feedback,source=source,event=event,
                      at=max((r.at for r in self.refs.values()), default=time()),evidence=[r.material_id for r in self.refs.values()])
+
+    def register_watches(self, actions, origin):
+        if self.organizer and actions:
+            return self.organizer.apply_watches(self.subject_id, self.session_id, actions, origin=origin)
+        return False
 
     def question_guard(self, labels_by_id=None):
         return {**self.questions, 'source_targets':{ref:e.people for ref,e in self.refs.items()},
@@ -437,6 +466,8 @@ def read_entry(process, subject, envelope, utterances, environment, owners=None)
 def apply_entry(reading, result, activity, *, stale=False, owners=None):
     if reading and not stale and result.judged and not result.model_error and not result.routing_error and result.field_feedback:
         reading.register_feedback(result.field_feedback,'快思考',activity)
+    if reading and not stale and result.judged and not result.model_error and not result.routing_error and getattr(result, 'watch_updates', ()):
+        reading.register_watches(result.watch_updates, '快思考')
     if (reading and not stale and result.judged and not result.model_error and not result.routing_error
             and (result.situation_update or result.question_update)):
         if owners:
@@ -481,9 +512,15 @@ def output_properties(material, *, boundary=False):
     refs = material['本轮可引用材料']
     if '当前环境场' in material or '环境场四部分' in material:
         from jshi.situation.field import feedback_schema, visible_facts, QUESTIONS
+        from jshi.situation.field_watches import watch_action_schema
         field = material.get('当前环境场',material.get('环境场四部分',{}))
-        return {} if boundary else {'反馈':feedback_schema(field[QUESTIONS],
+        if boundary:
+            return {}
+        props = {'反馈':feedback_schema(field[QUESTIONS],
                             version=material.get('环境场版本'), evidence=refs, facts=visible_facts(field), native='当前环境场' in material)}
+        if '当前环境场' in material:
+            props['留心'] = watch_action_schema(tuple((field.get('当前留心事项') or {}).keys()))
+        return props
     if not refs:
         return {}
     return {'situation_update':schema(refs,boundary=boundary, scopes=material.get('已有认识范围',{}),
@@ -494,9 +531,23 @@ def output_properties(material, *, boundary=False):
 def optional_updates(data, properties):
     """Keep a valid response or scene when an independent optional annotation is invalid."""
     from .jev_serial import validate
-    for name in ('situation_update','question_update','反馈'):
+    for name in ('situation_update','question_update','反馈','留心'):
         if isinstance(data,dict) and name in data and name in properties:
             value = data[name]
+            if name == '留心' and isinstance(value, list) and isinstance(properties[name].get('items'), dict):
+                row_schema = properties[name]['items']
+                max_items = properties[name].get('maxItems', len(value))
+                rows = []
+                for row in value[:max_items]:
+                    if not isinstance(row, dict):
+                        continue
+                    try:
+                        validate(row, row_schema)
+                    except ValueError:
+                        continue
+                    rows.append(row)
+                data[name] = rows
+                continue
             if name=='situation_update' and isinstance(value,dict) and isinstance(value.get('changes'),list):
                 # One malformed/unknown scope cannot invalidate an unrelated grounded field.
                 rows = []

@@ -329,11 +329,37 @@ def enduring_text(text, turn):
 
 
 def apply_main_updates(process, turn):
+    from jshi.situation.environment import field_port
+    snap = getattr(turn.current, 'situation_snapshot', None)
+    organizer = field_port(process, snap) if snap else None
+    if organizer and snap and snap.get('session_id'):
+        if turn.response.watch_updates:
+            organizer.apply_watches(
+                turn.subject_id,
+                snap['session_id'],
+                turn.response.watch_updates,
+                origin='主认知',
+            )
+        wake_text = getattr(getattr(turn, 'envelope', None), 'wake_context', '') or ''
+        from jshi.situation.field_watches import extract_watch_id, parse_watch_id
+        watch_id = extract_watch_id(wake_text)
+        if watch_id is not None and turn.response.text.strip():
+            touched_ids = {
+                parse_watch_id(item.get('编号'))
+                for item in (turn.response.watch_updates or ())
+                if isinstance(item, dict)
+            }
+            if watch_id not in touched_ids:
+                organizer.resolve_watch(
+                    turn.subject_id,
+                    snap['session_id'],
+                    watch_id,
+                    note=turn.response.text.strip()[:80],
+                )
     if turn.response.field_feedback:
         from jshi.situation.field import register
         snap = turn.current.situation_snapshot
-        from jshi.situation.environment import field_port
-        organizer = field_port(process,snap)
+        organizer = organizer or field_port(process,snap)
         if organizer and 'field_feedback_version' in snap:
             from jshi.voice.situation import Evidence
             clocks = {u.input_id:(u.recorded_end_at_ms or u.recorded_start_at_ms or u.received_at_ms or 0)/1000

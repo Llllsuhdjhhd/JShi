@@ -14,6 +14,7 @@ class WakeSignal:
     scene_scope: tuple = ()
     review_anchor: str = ""
     presence_change: bool = False
+    urgent: bool = False
 
 class WakeQueue:
     def __init__(self, *, clock=monotonic, seconds=None, notify=None):
@@ -45,7 +46,7 @@ class WakeQueue:
             self.pending.pop('visual_contact')
 
     def offer(self, source, key, description, *, fingerprint=None, snapshot="", ttl=0., scene_scope=(), review_anchor="",
-              presence_change=False):
+              presence_change=False, urgent=False):
         # Evidence itself stays in shared scene; this is only a wakeup marker.
         now = self.clock()
         if fingerprint is not None:
@@ -64,7 +65,7 @@ class WakeQueue:
             if previous and previous.expires > now and previous.scene_scope == scene_scope and previous.description == description:
                 first_snapshot = previous.first_snapshot
         self.pending[source] = WakeSignal(source, key, description, snapshot, now+ttl if ttl else 0.,
-                                          first_snapshot, scene_scope, review_anchor, presence_change)
+                                          first_snapshot, scene_scope, review_anchor, presence_change, urgent)
         if source != 'timer':
             self.quiet_rounds = 0
             self.pending.pop("timer", None)
@@ -81,7 +82,7 @@ class WakeQueue:
             contact = None
         # A measured change in who is visible may invalidate active work even
         # if another social cue was reviewed only moments ago.
-        if contact and (now >= self.next_contact_allowed or only_contact and contact.presence_change):
+        if contact and (now >= self.next_contact_allowed or contact.urgent or only_contact and contact.presence_change):
             self.pending.pop('visual_contact')
             self.pending.pop('perception', None)
             self.next_contact_allowed = now + 12

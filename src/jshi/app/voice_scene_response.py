@@ -149,7 +149,10 @@ class VoiceSceneResponseMixin:
                 material['地点经验']['空间熟悉感'] = place['familiarity']
 
         if frame != observation['frame']:
-            earlier = {key:material.pop(key) for key in ('观察到的互动','待视觉核对','关注线索','地点经验')
+            move_keys = ('观察到的互动', '待视觉核对', '地点经验')
+            if not str(material.get('关注线索') or '').startswith('【留心事项条件已成熟】'):
+                move_keys = (*move_keys, '关注线索')
+            earlier = {key:material.pop(key) for key in move_keys
                        if key in material}
             if earlier:
                 if sampled_at:
@@ -300,10 +303,12 @@ class VoiceSceneResponseMixin:
                 await self.flush_slow_work()
 
     async def _review_new_scene(self, envelope, epoch, cards, settle, during_work):
+        from jshi.situation.field_watches import extract_watch_id
         from jshi.vision.jev_field import has_current_observation
         from jshi.voice.jev import JEV_GATE_BUDGET_S
         deadline = monotonic() + min(getattr(self.jev, 'budget_s', JEV_GATE_BUDGET_S), JEV_GATE_BUDGET_S)
         delayed_anchor = envelope.visual_field_anchor
+        watch_id = extract_watch_id(getattr(envelope, 'wake_context', '') or '')
         while True:
             vision = getattr(self.process, 'vision', None)
             if not vision:
@@ -320,7 +325,7 @@ class VoiceSceneResponseMixin:
                         timeout=SCENE_PREPARE_TIMEOUT_S,
                     )
                 else:
-                    if not await asyncio.wait_for(
+                    if watch_id is None and not await asyncio.wait_for(
                         asyncio.to_thread(vision.store.contact_is_live, self.subject_id, envelope.visual_snapshot_id),
                         timeout=SCENE_PREPARE_TIMEOUT_S,
                     ):
@@ -331,7 +336,7 @@ class VoiceSceneResponseMixin:
                     )
                 if not observation:
                     return True, None, envelope
-                if (observation.get('field') or {}).get('presence_change') == 'not_detected' and not cards:
+                if watch_id is None and (observation.get('field') or {}).get('presence_change') == 'not_detected' and not cards:
                     return True, ResponsePlan('wait'), envelope
                 read_at = time()
                 material, image_parts, anchor, scene_key, pending, sample = await asyncio.wait_for(
@@ -403,7 +408,11 @@ class VoiceSceneResponseMixin:
                                                on_request=record_request, **options) if review else None
             model_ms = round((monotonic() - started) * 1000)
             reviewed_frame = anchor if has_current_observation(material.get('视觉观察与新采样')) else observation['frame']
-            valid = await self._visual_review_live(vision, envelope.visual_snapshot_id, delayed_anchor, reviewed_frame)
+            valid = (
+                True
+                if (watch_id is not None and not delayed_anchor)
+                else await self._visual_review_live(vision, envelope.visual_snapshot_id, delayed_anchor, reviewed_frame)
+            )
             if not valid:
                 return True, None, envelope
             current_revision = await asyncio.to_thread(vision.store.annotation_revision, self.subject_id)
@@ -448,6 +457,8 @@ class VoiceSceneResponseMixin:
             if reading and changes:
                 if len(changes[-1])>2 and changes[-1][2]:
                     await asyncio.to_thread(reading.register_feedback, changes[-1][2], '快思考', 'jev-'+envelope.input_id)
+                if len(changes[-1])>3 and changes[-1][3]:
+                    await asyncio.to_thread(reading.register_watches, changes[-1][3], '视觉快思考')
                 await asyncio.to_thread(reading.apply, 'quick_visual', changes[-1][0], question=changes[-1][1],
                                         spoken=plan.verbal_text() if plan else '', activity='jev-'+envelope.input_id)
             if plan is not None:
@@ -479,6 +490,19 @@ class VoiceSceneResponseMixin:
                         call['visual_delivery_check'] = proof
                     await self._direct_reply(item.text, envelope.speaker.object_id, epoch, envelope, (), call,
                                              channel=item.channel)
+                    if watch_id is not None and envelope.session_id:
+                        organizer = getattr(vision, 'field_organizer', None)
+                        if organizer is not None and hasattr(organizer, 'resolve_watch'):
+                            try:
+                                await asyncio.to_thread(
+                                    organizer.resolve_watch,
+                                    self.subject_id,
+                                    envelope.session_id,
+                                    watch_id,
+                                    note=(item.text or '').strip()[:80],
+                                )
+                            except Exception:
+                                logging.getLogger(__name__).warning('Failed to resolve watch W%s', watch_id, exc_info=True)
                 if not target:
                     return True, plan, envelope
             if links and not target:

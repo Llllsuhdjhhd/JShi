@@ -955,7 +955,10 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         native_choices_only = used_decision and getattr(delivery.get('_decision_entry'), 'protocol', '') == 'native-v3'
         accepted = gate._from_current(entry['items'], batch, '', model_explained=not native_choices_only,
                                       why_limit=160 if mode == 'split' else 120)
-        accepted = replace(accepted, field_feedback=tuple(entry.pop('反馈', ())), situation_update=entry.pop('situation_update', None),
+        raw_watches = entry.pop('留心', ())
+        accepted = replace(accepted, field_feedback=tuple(entry.pop('反馈', ())),
+                           watch_updates=tuple(raw_watches) if isinstance(raw_watches, (list, tuple)) else (),
+                           situation_update=entry.pop('situation_update', None),
                            question_update=entry.pop('question_update',None))
         from .situation import pending_question_material
         snapshot['open_questions'] = pending_question_material(field_reading, accepted.question_update,

@@ -102,3 +102,31 @@ def test_judge_envelope_prepare_step_timeout_degrades_cleanly(monkeypatch):
     asyncio.run(VoiceConversation._judge_envelope(host, judgment))
     assert any(kind == 'jev_envelope_timeout' and payload['step'] == 'pack_input' for kind, payload in host.logged)
     assert 'envelope' in judgment.delivery
+
+
+def test_slow_work_expire_stale_holds_closes_old_held_work():
+    from time import monotonic
+    from types import SimpleNamespace
+    from jshi.voice.slow_work import SlowWork
+
+    ledger = SlowWork()
+    now = monotonic()
+    env1 = SimpleNamespace(
+        input_id='in-old', current_utterances=(), text='你在干嘛？', wake_context='',
+        source='voice', jev_calls=(), speaker=SimpleNamespace(label='lux', object_id='lux'),
+    )
+    env2 = SimpleNamespace(
+        input_id='in-fresh', current_utterances=(), text='另外一人进来打招呼', wake_context='',
+        source='voice', jev_calls=(), speaker=SimpleNamespace(label='lux', object_id='lux'),
+    )
+    w_old = ledger.open((0, 1), env1)
+    w_fresh = ledger.open((0, 2), env2)
+    w_old.disposition = 'hold'
+    w_old.held_since = now - 30.0
+    w_fresh.disposition = 'hold'
+    w_fresh.held_since = now - 5.0
+
+    expired = ledger.expire_stale_holds(max_hold_s=25.0, now=now)
+    assert expired == [w_old]
+    assert w_old.closed is True
+    assert w_fresh.closed is False
