@@ -3659,9 +3659,33 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         else:
             if (current and getattr(envelope, 'source', '') in ('microphone','voice')
                     and not (envelope.overlap or any(u.overlap for u in current))):
+                snap_id = call.get('visual_snapshot_id', envelope.visual_snapshot_id)
                 await self._prepare_spoken_face_question(text, activity_id, epoch,
-                    call.get('visual_snapshot_id', envelope.visual_snapshot_id),
-                    call.get('visual_field_anchor', envelope.visual_field_anchor))
+                    snap_id, call.get('visual_field_anchor', envelope.visual_field_anchor))
+                vision = getattr(self.process, 'vision', None)
+                binder = getattr(self.process, 'maybe_auto_bind_face', None)
+                if vision is not None and callable(binder):
+                    try:
+                        def _try_bind_direct():
+                            store = getattr(vision, 'store', None)
+                            if store is None:
+                                return False
+                            snap = None
+                            if snap_id and callable(getattr(store, 'snapshot', None)):
+                                try:
+                                    snap = store.snapshot(snap_id, self.subject_id)
+                                except KeyError:
+                                    snap = None
+                            if snap is None and callable(getattr(store, 'latest_sample', None)):
+                                snap = store.latest_sample(self.subject_id, read_only=True)
+                            if snap is None and callable(getattr(store, 'latest', None)):
+                                snap = store.latest(self.subject_id)
+                            if not isinstance(snap, dict):
+                                return False
+                            return binder(self.subject_id, snap, envelope, reply_text=text, utterances=current)
+                        await asyncio.to_thread(_try_bind_direct)
+                    except Exception:
+                        pass
             await self._start_plan((ResponseItem('verbal', text, (object_id,)),), object_id, epoch, activity_id)
         await self.emit('jev_reply', text=text if channel == 'verbal' else '', route='self_reply',
                         input_ids=[u.input_id for u in current if u.input_id], main_called=False, memory_written=False)
@@ -4493,14 +4517,17 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         def load_display():
             sid = conversation.session_id if conversation else ''
             if not sid and organizer is not None:
-                with process.situation._transaction() as db:
-                    row = db.execute(
-                        "select session from field_versions where subject=? and session!='' "
-                        "order by created desc, version desc limit 1",
-                        (subject_id,),
-                    ).fetchone()
-                    if row:
-                        sid = row[0]
+                try:
+                    with process.situation._transaction() as db:
+                        row = db.execute(
+                            "select session from field_versions where subject=? and session!='' "
+                            "order by created desc, version desc limit 1",
+                            (subject_id,),
+                        ).fetchone()
+                        if row:
+                            sid = row[0]
+                except Exception:
+                    pass
             return process.situation.display(subject_id, sid or 'web-text',
                                              questions=process.situation_questions, organizer=organizer)
         snapshot = await asyncio.to_thread(load_display)
@@ -5845,6 +5872,8 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         arrival = VisualArrival(process, subject_id, visual, captures, text_wakes=text_page.wakes,
                                 conversation=lambda: active_conversation, busy=lambda: registry_busy,
                                 offer_scene_observation=offer_scene_observation)
+        if getattr(visual, 'field_organizer', None) is not None:
+            visual.field_organizer.on_commit = arrival.on_field_committed
         submit_frame = install_vision(app, process, subject_id, arrival.deliver, captures=captures,
                                      record_presence=arrival.record_presence)
     if phone_listener is not None:

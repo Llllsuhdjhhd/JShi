@@ -433,11 +433,14 @@ class SubjectTurnMixin:
                 from json import dumps
                 from jshi.core.environment_scene import subject_quick_look_scope, subject_scene
                 scene = subject_scene(envelope.environment_scene)
-                scene_note = '【输入当时的信封现场材料】\n' + dumps(
-                    scene, ensure_ascii=False, separators=(',', ':'))
                 if scope := subject_quick_look_scope(scene.get('视觉观察文字') or {}):
                     turn.current = replace(turn.current, visual_material_note='，'.join(
                         filter(None, (turn.current.visual_material_note, scope))))
+                if getattr(getattr(self, 'vision', None), 'field_organizer', None) is not None:
+                    scene.pop('视觉观察文字', None)
+                if scene:
+                    scene_note = '【输入当时的信封现场材料】\n' + dumps(
+                        scene, ensure_ascii=False, separators=(',', ':'))
             turn.current = replace(turn.current, audio_delivery=envelope.voice_delivery or any(p.kind == "audio" for p in envelope.parts), source_session_id=envelope.session_id, input_review_text='',
                               transport_context='\n'.join(filter(None, (turn.current.transport_context, envelope.delivery_context, entry_context, scene_note))),
                               interaction_scene=envelope.interaction_scene,

@@ -49,6 +49,12 @@ def handoff_material(source):
     field = source.get('field_handoff')
     if isinstance(field, dict):
         writing = {key: value for key, value in field.items() if key != '仍需重新判断的原话'}
+        if isinstance(writing.get('writers'), list):
+            writing['writers'] = [
+                {**w, '材料摘要': (w['材料摘要'][:60] if isinstance(w.get('材料摘要'), str) else w.get('材料摘要'))}
+                if isinstance(w, dict) and '材料摘要' in w else w
+                for w in writing['writers']
+            ]
         if writing:
             handoff['写场交接记录'] = writing
         if field.get('仍需重新判断的原话'):

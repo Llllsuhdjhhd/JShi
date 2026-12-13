@@ -105,6 +105,29 @@ def _only_separators(text):
     return all(ch.isspace() or unicodedata.category(ch).startswith('P') for ch in text)
 
 
+def _non_punct_len(text):
+    return sum(1 for ch in (text or '') if not ch.isspace() and not unicodedata.category(ch).startswith('P'))
+
+
+def _all_tiny_unaligned_single_voice(groups, segments, row):
+    """True when one non-overlap local voice exists and every unaligned chunk is a short edge/tail fragment."""
+    matched_indices = [g[0] for g in groups if g[0] is not None]
+    if not matched_indices:
+        return False
+    # Adjacent words in any None group must stay close to the utterance timeline (<= 650ms step gaps)
+    # and each unaligned chunk must be brief (<= 350ms).
+    for g_idx, (choice, ws, _, _) in enumerate(groups):
+        if choice is not None:
+            continue
+        if sum(max(0, w.end_ms - w.start_ms) for w in ws) > 350:
+            return False
+        left_end = groups[g_idx - 1][1][-1].end_ms if g_idx > 0 else ws[0].start_ms
+        right_start = groups[g_idx + 1][1][0].start_ms if g_idx + 1 < len(groups) else ws[-1].end_ms
+        if max(0, ws[0].start_ms - left_end) > 650 or max(0, right_start - ws[-1].end_ms) > 650:
+            return False
+    return True
+
+
 def align_words(row, segments):
     segments = tuple(segments)
     if not segments:
@@ -174,6 +197,18 @@ def align_words(row, segments):
                         identity_uncertain=True, identity_tentative=False,
                         overlap=any(s.overlap for s in segments),
                         identity_note=json.dumps(note, ensure_ascii=False)),)
+    # Also keep one non-overlap utterance intact when the provider gave no speaker ID and the only
+    # unaligned gaps are tiny (<=350ms) VAD-edge/tail fragments near one clean local voice.
+    if (not row.overlap and not any(s.overlap for s in segments)
+            and len(local_voices) == 1 and len(groups) >= 2 and any(g[0] is None for g in groups)
+            and _all_tiny_unaligned_single_voice(groups, segments, row)):
+        word_total = sum(max(0, w.end_ms - w.start_ms) for _, ws, _, _ in groups for w in ws)
+        matched_dur = sum(max(0, w.end_ms - w.start_ms) for g in groups if g[0] is not None for w in g[1])
+        main_seg = segments[next(g[0] for g in groups if g[0] is not None)]
+        if matched_dur >= .65 * max(1, word_total):
+            return (_attributed(row, main_seg),)
+        return (unknown(row, '单一声音段仅覆盖部分字词，尾部/边缘短字未完整对齐，保留整句不拆分',
+                        grouping_basis='single_partial_segment'),)
     result = []
     for choice, words, texts, boundary in groups:
         text = ''.join(texts)
@@ -185,16 +220,41 @@ def align_words(row, segments):
     for part in result:
         previous = joined[-1] if joined else None
         key = part.speaker_cluster_id or part.track_id
-        if (previous and key and key == (previous.speaker_cluster_id or previous.track_id)
-                and not key.startswith(('unidentified-', 'overlap-'))
-                and not part.overlap and not previous.overlap
-                and 0 <= part.start_ms-previous.end_ms <= 1500):
+        prev_key = (previous.speaker_cluster_id or previous.track_id) if previous else ''
+        both_non_overlap = previous and not part.overlap and not previous.overlap
+        same_track_join = (
+            both_non_overlap and key and key == prev_key
+            and not key.startswith(('unidentified-', 'overlap-'))
+            and 0 <= part.start_ms - previous.end_ms <= 1500
+        )
+        # Never split adjacent tiny non-overlap unattributed fragments (e.g. "你" 79ms + "认识。" 81ms).
+        tiny_prev = bool(previous and (previous.end_ms - previous.start_ms <= 250 or _non_punct_len(previous.text) <= 2))
+        tiny_part = (part.end_ms - part.start_ms <= 250 or _non_punct_len(part.text) <= 2)
+        different_clusters = (
+            bool(previous and previous.speaker_cluster_id and part.speaker_cluster_id
+                 and previous.speaker_cluster_id != part.speaker_cluster_id)
+        )
+        tiny_unattributed_join = (
+            both_non_overlap
+            and not previous.voiceprint_id and not part.voiceprint_id
+            and not different_clusters
+            and (previous.track_id.startswith('unidentified-') or part.track_id.startswith('unidentified-'))
+            and (tiny_prev or tiny_part)
+            and 0 <= part.start_ms - previous.end_ms <= 500
+        )
+        if same_track_join:
             identity_same = previous.voiceprint_id == part.voiceprint_id
             joined[-1] = replace(previous, text=previous.text+part.text,
                 end_ms=part.end_ms, words=previous.words+part.words,
                 voiceprint_id=previous.voiceprint_id if identity_same else '',
                 confidence=previous.confidence if identity_same else None,
                 identity_uncertain=previous.identity_uncertain or part.identity_uncertain or not identity_same)
+        elif tiny_unattributed_join:
+            joined[-1] = replace(previous, text=previous.text+part.text,
+                end_ms=part.end_ms, words=previous.words+part.words,
+                track_id=part.track_id if previous.track_id.startswith('unidentified-') else previous.track_id,
+                speaker_cluster_id=previous.speaker_cluster_id or part.speaker_cluster_id,
+                voiceprint_id='', confidence=None, identity_uncertain=True)
         else:
             joined.append(part)
     return tuple(joined)

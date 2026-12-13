@@ -82,6 +82,14 @@ def initialize(db):
     db.execute(
         'create table if not exists field_event_links(fact integer,event integer,primary key(fact,event))'
     )
+    # Deactivate legacy polluted place profiles (generic room wording or person descriptions saved as place).
+    polluted = [
+        r['id']
+        for r in db.execute("select id, name, category from field_profiles where active=1 and kind='place'")
+        if (r['category'] or '').strip() in ('人物', '人') or _is_generic_place(r['name'])
+    ]
+    if polluted:
+        db.executemany("update field_profiles set active=0 where id=?", [(pid,) for pid in polluted])
 
 
 def save_pixels(db, subject, frames):
@@ -146,8 +154,20 @@ def snapshot(db, subject, session):
         refs = json.loads(r['sources'])
         quotes = json.loads(r['selected_quotes'])
         if quotes:
-            r['proof'] = [{'来源':q['来源'],'采集':datetime.fromtimestamp(q['采集']).strftime('%m-%d %H:%M:%S'),
-                           '原句':q['原句']} for q in sorted(quotes, key=lambda value:value['采集'], reverse=True)]
+            deduped = []
+            seen_q = set()
+            for q in sorted(quotes, key=lambda value: value['采集'], reverse=True):
+                raw_q = (q.get('原句') or '').strip()
+                norm_q = raw_q.rstrip('。')
+                if not norm_q or norm_q in seen_q:
+                    continue
+                seen_q.add(norm_q)
+                deduped.append({'来源': q['来源'], '采集': datetime.fromtimestamp(q['采集']).strftime('%m-%d %H:%M:%S'),
+                                '原句': raw_q})
+                if len(deduped) >= 2:
+                    break
+            if deduped:
+                r['proof'] = deduped
         elif refs and (source := proof.get(refs[-1])):
             r['proof'] = {'来源':source['source'],'采集':datetime.fromtimestamp(source['captured']).strftime('%m-%d %H:%M:%S')}
             if len(source['text']) <= 72 and source['text'].strip() != (r.get('text') or '').strip():
@@ -192,9 +212,30 @@ def snapshot(db, subject, session):
             last_signature = None
         unprocessed.append(item)
     now = time()
+    if len(bindings) > 8:
+        # Bound pending_refs so downstream feedback/decision schemas never explode on backlog.
+        slow_codes = {item['引用'] for item in unprocessed if item.get('状态') == '待慢思考复核' and item.get('引用')}
+        latest_at = max((b['at'] for b in bindings.values()), default=0.0)
+        ref_now = max(now, latest_at) if latest_at >= 1_000_000_000 and 0 <= now - latest_at < 86400 * 30 else latest_at
+        ordered_codes = sorted(
+            bindings,
+            key=lambda c: (1 if c in slow_codes else 0, bindings[c]['at']),
+            reverse=True,
+        )
+        kept = set()
+        for code in ordered_codes:
+            if len(kept) >= 8:
+                break
+            if code in slow_codes or (ref_now - bindings[code]['at']) <= 180.0:
+                kept.add(code)
+        if not kept:
+            kept.update(ordered_codes[:8])
+        bindings = {code: bindings[code] for code in bindings if code in kept}
+        unprocessed = [item for item in unprocessed if not item.get('引用') or item['引用'] in kept]
     period, _ = continuity.recent(db, subject, session, now, rows)
+    as_of = max((float(r.get('captured') or 0.0) for r in rows.values()), default=0.0)
     return {'period':period, 'version': version(db, subject), 'facts': rows,
-            'pending': unprocessed, 'pending_refs':bindings, 'captured_at': now}
+            'pending': unprocessed, 'pending_refs':bindings, 'captured_at': now, 'as_of': as_of}
 
 
 def coverage(db, subject, session, refs):
@@ -228,7 +269,18 @@ def describe_fact(row):
     if row.get('basis_type'):
         out['依据性质'] = row['basis_type']
     if row.get('proof'):
-        out['最近依据'] = row['proof']
+        proof_val = row['proof']
+        if isinstance(proof_val, list):
+            fact_text = (row.get('text') or '').strip().rstrip('。')
+            compact_proof = []
+            for item in proof_val:
+                if isinstance(item, dict) and (item.get('原句') or '').strip().rstrip('。') == fact_text:
+                    compact_proof.append({k: v for k, v in item.items() if k != '原句'})
+                else:
+                    compact_proof.append(item)
+            out['最近依据'] = compact_proof
+        else:
+            out['最近依据'] = proof_val
     if detail := json.loads(row.get('details', '{}')):
         out['细项'] = detail
     if binding := json.loads(row.get('track_binding') or 'null'):
@@ -249,6 +301,13 @@ def describe_fact(row):
     for key, label in (('captured', '依据时刻'), ('first_seen', '首次实见'), ('last_seen', '末次实见')):
         if row.get(key):
             out[label] = datetime.fromtimestamp(row[key]).strftime('%Y-%m-%d %H:%M:%S')
+    if row['kind'] == '疑问':
+        q_out = {'疑问': out.pop('疑问'), '对象': out.pop('对象'), '状态': out.pop('状态')}
+        for k in ('缺口', '依据性质', '依据时刻'):
+            if k in out:
+                q_out[k] = out.pop(k)
+        q_out.update(out)
+        return q_out
     return out
 
 
@@ -283,14 +342,20 @@ def clarity_header(state):
 
 def view(state, limit):
     header = clarity_header(state)
-    result = ({'现场清晰度': header} if header else {}) | {k: {} for k in COLUMNS}
     grouped = {k: [] for k in COLUMNS}
     for ref, row in state['facts'].items():
         grouped[COLUMN[row['kind']]].append((ref, row))
+    column_order = (
+        ('未解疑问', '所处环境', '现场人物', '关系', '近期经过')
+        if grouped['未解疑问']
+        else COLUMNS
+    )
+    result = ({'现场清晰度': header} if header else {}) | {k: {} for k in column_order}
     ordered = [
         (section, ref, describe_fact(row))
         for index in range(max(map(len, grouped.values()), default=0))
-        for section, rows in grouped.items() if index < len(rows)
+        for section in column_order
+        for rows in (grouped[section],) if index < len(rows)
         for ref, row in (rows[index],)
     ]
     # Make the facts and their uncertainty visible before spending the same
@@ -395,8 +460,52 @@ def uncovered(state, current_frames=(), *, max_items=8, max_chars=1200, max_age_
             or item.get('状态') == '待慢思考复核'
         ]
         result = [item for item, _ in fresh_pairs]
+        item_times = [ts for _, ts in fresh_pairs]
         if not result:
             return []
+    # 1.5) Visual recency collapse: fast/slow thinking only reads visuals NEWER than T_field (as_of):
+    #      latest 1 slow look + latest 1 quick look AFTER that slow look + latest 1 person track.
+    #      Always preserve slow-review disputes and items sharing current_frames.
+    field_as_of = float(state.get('as_of') or 0.0)
+    visual_sources = ('快看', '慢看', '人物', '固定场景')
+    eligible_indices = []
+    for i, (item, ts) in enumerate(zip(result, item_times)):
+        protected = item.get('状态') == '待慢思考复核' or item.get('与本轮视觉依据共用原图')
+        src = item.get('来源')
+        if not protected and src in visual_sources and field_as_of > 0 and ts <= field_as_of:
+            continue
+        eligible_indices.append(i)
+    latest_slow_ts = max(
+        (item_times[i] for i in eligible_indices if result[i].get('来源') == '慢看'),
+        default=None,
+    )
+    latest_track_idx = max(
+        (i for i in eligible_indices if result[i].get('来源') == '人物'),
+        default=None,
+    )
+    post_slow_quick = [
+        i for i in eligible_indices
+        if result[i].get('来源') == '快看'
+        and (latest_slow_ts is None or item_times[i] >= latest_slow_ts)
+    ]
+    keep_quick_idx = set(post_slow_quick[-1:])
+    collapsed = []
+    for i in eligible_indices:
+        item = result[i]
+        ts = item_times[i]
+        protected = item.get('状态') == '待慢思考复核' or item.get('与本轮视觉依据共用原图')
+        if not protected:
+            src = item.get('来源')
+            if src == '慢看' and latest_slow_ts is not None and ts < latest_slow_ts:
+                continue
+            if src == '快看' and i not in keep_quick_idx:
+                continue
+            if src == '人物' and latest_track_idx is not None and i != latest_track_idx:
+                continue
+        collapsed.append(item)
+    result = collapsed
+    if not result:
+        return []
     # 2) Character & item count budget: keep high-priority and newest entries within max_chars.
     if len(result) > max_items or len(pack(result)) > max_chars:
         chosen_idx = []
@@ -445,6 +554,181 @@ def questions(state, previous, limit):
             for key, r in rows.items()
         },
     }
+
+
+_GENERIC_PLACE_RE = re.compile(
+    r'^(?:.*(?:男性|女性|男子|女子|人物|近景|的室内|白墙室内(?:空间)?|室内空间|室内房间|室内场所|未知房间|未命名地点|所在位置待确认)|(?:带|有).{1,16}室内)$'
+)
+_GENERIC_PLACES = frozenset({
+    '白墙室内空间', '白墙室内', '室内空间', '室内房间', '室内近景', '室内场所',
+    '深色短发成年男性', '匿名熟悉男性', '短发男性', '男性', '女性', '人物',
+})
+
+
+def _is_generic_place(name):
+    cleaned = (name or '').strip()
+    return not cleaned or cleaned in _GENERIC_PLACES or bool(_GENERIC_PLACE_RE.match(cleaned))
+
+
+_UNKNOWN_ID_TOKENS = (
+    '未知', '待核', '待确认', '陌生', '未认准', '存疑', '冲突',
+    '不确定', '未定', '访客', '成年', '男性', '女性', '男子',
+    '女子', '人物', '男士', '女士', '熟悉',
+)
+_CHILD_TOKENS = ('男孩', '女孩', '男童', '女童', '小孩', '儿童', '幼童', '少年', '少女', '宝宝', '孩子')
+_FEMALE_ADULT_TOKENS = ('女性', '女子', '女士', '女人', '妈妈', '母亲', '阿姨', '大姐', '姑娘')
+_MALE_ADULT_TOKENS = ('男性', '男子', '男士', '男人', '胡茬', '小胡', '胡须', '爸爸', '父亲', '大叔', '小伙')
+_IDENTITY_QUESTION_TOKENS = ('称呼', '姓名', '怎么叫', '同一人', '是谁', '名字', '认准')
+_ASCII_NAME_RE = re.compile(r'(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_-]{1,23}(?![A-Za-z0-9_])')
+_ZH_NAME_RE = re.compile(r'(?:倾向|疑似|自报(?:名为)?|名为|确认(?:为|是)?|即)([\u4e00-\u9fff]{2,4})')
+_JARGON_NOISE_RE = re.compile(
+    r'(?:(?:画面)?[^\s，。；、]*位置框\s*\[[^\]]*\](?:的)?|距末见\s*[0-9.]+\s*秒(?:左右)?(?:，|。|；)?|(?:轨迹\s*)?T\d+(?:、T\d+)*(?:\s*与|\s*和|\s*人物)?)'
+)
+
+
+def _is_unknown_identity(text):
+    cleaned = (text or '').strip()
+    return not cleaned or any(tok in cleaned for tok in _UNKNOWN_ID_TOKENS)
+
+
+def _coarse_person_group(owner='', text='', details=None):
+    merged = ' '.join((owner or '', text or '', (details or {}).get('身份', '') if isinstance(details, dict) else ''))
+    if any(tok in merged for tok in _CHILD_TOKENS):
+        return 'child'
+    female = any(tok in merged for tok in _FEMALE_ADULT_TOKENS) or bool(re.search(r'(?<!男)女(?![男])', merged))
+    male = any(tok in merged for tok in _MALE_ADULT_TOKENS) or bool(re.search(r'(?<!女)男(?![女])', merged))
+    if female and not male:
+        return 'female_adult'
+    if male and not female:
+        return 'male_adult'
+    return ''
+
+
+def _identity_cues(details=None, track_binding=None, text='', owner=''):
+    cues = set()
+    seg = (track_binding or {}).get('segment') or {}
+    if isinstance(seg, dict) and seg.get('confirmed_owner'):
+        cues.add(str(seg['confirmed_owner']).strip().lower())
+    id_text = (details or {}).get('身份', '') if isinstance(details, dict) else ''
+    scan = ' '.join((id_text, owner or '', text or ''))
+    for tok in _ASCII_NAME_RE.findall(scan):
+        low = tok.lower()
+        if low not in {'unknown', 'none', 'null'} and not re.fullmatch(r'[tfmqes]\d+', low):
+            cues.add(low)
+    for m in _ZH_NAME_RE.finditer(id_text):
+        cand = m.group(1)
+        if cand and not _is_unknown_identity(cand) and not any(tok in cand for tok in ('不知', '尚未', '未确认', '怎样', '怎么', '熟悉')):
+            cues.add(cand)
+    return cues
+
+
+def _sanitize_question_text(text):
+    cleaned = (text or '').strip()
+    if not cleaned or ('位置框' not in cleaned and '距末见' not in cleaned and not re.search(r'T\d+', cleaned)):
+        return cleaned
+    stripped = _JARGON_NOISE_RE.sub('', cleaned)
+    stripped = re.sub(r'[，,]{2,}', '，', stripped)
+    stripped = re.sub(r'[、]{2,}', '、', stripped)
+    stripped = re.sub(r'^[，,、；;。\s]+', '', stripped)
+    stripped = re.sub(r'^(?:人物(?:与)?|该)\s*[，,]*\s*', '', stripped).strip()
+    return stripped or cleaned
+
+
+def _find_matching_person(db, subject, session, item, cited):
+    track_binding = item.get('轨迹对应') or {}
+    track_conflict = bool((track_binding.get('segment') or {}).get('conflict'))
+    multi_cue = any(
+        tok in (item.get('内容') or '') or tok in (item.get('对象') or '')
+        or any(tok in (r.get('text') or '') for r in cited)
+        for tok in ('两人', '二人', '多人', '另一人', '第二人', '两位', '几人', '几个人', '另一个')
+    )
+    track_counts = [
+        len([t for t in json.loads(r.get('meta') or '{}').get('tracks', []) if t.get('presence') == 'present'])
+        for r in cited
+        if json.loads(r.get('meta') or '{}').get('tracks')
+    ]
+    if multi_cue or (track_counts and max(track_counts) >= 2):
+        return None
+    owner = item['对象'].strip()
+    new_details = item.get('细项') or {}
+    new_id = (new_details.get('身份') or '').strip()
+    new_group = _coarse_person_group(owner, item.get('内容', ''), new_details)
+    new_cues = _identity_cues(new_details, track_binding, item.get('内容', ''), owner)
+    active_people = db.execute(
+        "select * from field_facts where subject=? and session=? and kind='人物现况' and active=1 "
+        "order by captured desc, id desc",
+        (subject, session),
+    ).fetchall()
+    compatible = []
+    for old_person in active_people:
+        old_details = json.loads(old_person['details'] or '{}')
+        old_id = (old_details.get('身份') or '').strip()
+        if not _is_unknown_identity(old_id) and not _is_unknown_identity(new_id) and old_id != new_id:
+            continue
+        old_group = _coarse_person_group(old_person['owner'], old_person['text'], old_details)
+        if old_group and new_group and old_group != new_group:
+            continue
+        old_tb = json.loads(old_person['track_binding'] or 'null') or {}
+        old_cues = _identity_cues(old_details, old_tb, old_person['text'], old_person['owner'])
+        compatible.append((old_person, old_details, old_group, old_cues & new_cues))
+    if not compatible:
+        return None
+    # Preserve anonymous crossing split when track_conflict=True (e.g. unknown tracks across windows).
+    # Allow merging when a concrete candidate/confirmed identity cue bridges the cards.
+    if track_conflict:
+        cue_matches = [row for row, _, _, shared in compatible if shared]
+        for row in cue_matches:
+            if row['owner'] == owner:
+                return row
+        visible_cue = [row for row, det, _, shared in compatible if shared and det.get('在场', '可见') == '可见']
+        return visible_cue[0] if len(visible_cue) == 1 else (cue_matches[0] if len(cue_matches) == 1 else None)
+    for row, _, _, _ in compatible:
+        if row['owner'] == owner:
+            return row
+    cue_matches = [row for row, det, _, shared in compatible if shared and det.get('在场', '可见') == '可见']
+    if len(cue_matches) == 1:
+        return cue_matches[0]
+    if (len(active_people) == 1 and len(compatible) == 1
+            and compatible[0][1].get('在场', '可见') == '可见'
+            and new_details.get('在场', '可见') == '可见'):
+        return compatible[0][0]
+    if new_group and new_details.get('在场', '可见') == '可见':
+        group_matches = [
+            row for row, det, grp, _ in compatible
+            if grp == new_group and det.get('在场', '可见') == '可见'
+        ]
+        if len(group_matches) == 1:
+            return group_matches[0]
+    return None
+
+
+def _find_matching_question(db, subject, session, item):
+    owner = item['对象'].strip()
+    q_text = item['内容'].strip()
+    active_questions = db.execute(
+        "select * from field_facts where subject=? and session=? and kind='疑问' and active=1 "
+        "order by captured desc, id desc",
+        (subject, session),
+    ).fetchall()
+    for row in active_questions:
+        if owner and row['owner'] == owner:
+            return row
+    is_id_q = any(tok in q_text for tok in _IDENTITY_QUESTION_TOKENS)
+    if not is_id_q:
+        return None
+    new_cues = _identity_cues({}, None, q_text, owner)
+    new_group = _coarse_person_group(owner, q_text)
+    for row in active_questions:
+        old_text = row['text'] or ''
+        if not any(tok in old_text for tok in _IDENTITY_QUESTION_TOKENS):
+            continue
+        old_group = _coarse_person_group(row['owner'], old_text)
+        if old_group and new_group and old_group != new_group:
+            continue
+        old_cues = _identity_cues({}, None, old_text, row['owner'])
+        if (old_cues & new_cues) or (old_group and old_group == new_group):
+            return row
+    return None
 
 
 def only_track_number(owner):
@@ -508,6 +792,57 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
                 raise ValueError('答复只能处置对应疑问')
             if op == '已解决' and item['类别'] != '疑问':
                 raise ValueError('已解决须引用原疑问')
+            # Program-level single-sheet dedup:
+            # 1) Keep ONE active current environment card (所在与所见) per session.
+            # 2) Keep ONE card per visible person when single-person continuity applies.
+            # 3) Sanitize internal jargon from 疑问 and fold duplicate identity questions.
+            if item['类别'] == '疑问':
+                sanitized_q = _sanitize_question_text(item.get('内容', ''))
+                if sanitized_q != item.get('内容', ''):
+                    item = {**item, '内容': sanitized_q}
+            if target is None and op in ('新增', '待核'):
+                existing = None
+                kind = item['类别']
+                unnamed_place = (
+                    kind == '地点识别'
+                    and (
+                        _is_generic_place(item.get('对象', ''))
+                        or (
+                            item.get('依据性质') != '自述'
+                            and any(tok in (item.get('缺口') or '') for tok in ('未提供', '待确认', '无法确认', '未知', '无具体地名'))
+                        )
+                    )
+                )
+                if kind in ('所在与所见', '布局与地标', '物品与状况') or unnamed_place:
+                    existing = db.execute(
+                        "select * from field_facts where subject=? and session=? and kind='所在与所见' and active=1 "
+                        "order by captured desc, id desc limit 1",
+                        (subject, session),
+                    ).fetchone()
+                elif kind == '人物现况' and item['对象'].strip():
+                    existing = _find_matching_person(db, subject, session, item, cited)
+                elif kind == '疑问' and not answers:
+                    existing = _find_matching_question(db, subject, session, item)
+                if existing is not None:
+                    target = dict(existing)
+                    new_text = item['内容'].strip()
+                    old_text = (existing['text'] or '').strip()
+                    if kind in ('布局与地标', '物品与状况') or unnamed_place:
+                        # Fold extra room detail into the single 所在与所见 card without overwriting the main room text.
+                        if unnamed_place and len(old_text) >= 40:
+                            item = {**item, '类别': existing['kind'], '对象': existing['owner'], '内容': old_text}
+                            op = '刷新'
+                        elif new_text and new_text not in old_text:
+                            combined = old_text.rstrip('。') + '。' + new_text
+                            item = {**item, '类别': existing['kind'], '对象': existing['owner'], '内容': combined[:260]}
+                            op = '修正'
+                        else:
+                            item = {**item, '类别': existing['kind'], '对象': existing['owner'], '内容': old_text}
+                            op = '刷新'
+                    else:
+                        op = '修正' if new_text and new_text != old_text else '刷新'
+                    receipt[-1]['操作'] = op
+                    receipt[-1]['目标'] = target['id']
             if target:
                 current = db.execute('select * from field_facts where id=?', (target['id'],)).fetchone()
                 if not current['active'] or stamp < current['captured']:
@@ -585,8 +920,13 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
                 selected = item.get('选中原句', [])
                 if target and op in ('刷新','补充'):
                     previous_quotes = json.loads(current['selected_quotes'])
-                    selected = [*previous_quotes, *(q for q in selected if q not in previous_quotes)]
-                db.execute('update field_facts set selected_quotes=? where id=?',(pack(selected[-8:]),ident))
+                    by_clause = {}
+                    for q in [*previous_quotes, *selected]:
+                        clause_key = (q.get('原句') or '').strip().rstrip('。')
+                        if clause_key:
+                            by_clause[clause_key] = q
+                    selected = list(by_clause.values())
+                db.execute('update field_facts set selected_quotes=? where id=?',(pack(selected[-4:]),ident))
             if binding := item.get('轨迹对应'):
                 db.execute('update field_facts set track_binding=? where id=?', (pack(binding),ident))
             if slot := item.get('本批经过'):
@@ -642,6 +982,27 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
             if event != ident:
                 db.execute('insert or ignore into field_event_links values(?,?)', (ident, event))
     if changes:
+        # Once any structured 人物现况 exists in this session, auto-retire standalone raw tracker placeholder cards.
+        active_person_rows = db.execute(
+            "select id,details,last_seen from field_facts where subject=? and session=? and kind='人物现况' and active=1",
+            (subject, session),
+        ).fetchall()
+        if active_person_rows:
+            db.execute(
+                "update field_facts set active=0, version=? where subject=? and session=? and kind=? and active=1",
+                (number, subject, session, TRACK_KIND),
+            )
+            latest_stamp = max(c['时刻'] for c in changes)
+            if any(json.loads(r['details'] or '{}').get('在场') == '可见' for r in active_person_rows):
+                stale_ids = [
+                    (number, r['id'])
+                    for r in active_person_rows
+                    if r['last_seen'] is not None
+                    and latest_stamp - r['last_seen'] > 30
+                    and json.loads(r['details'] or '{}').get('在场') in ('暂不可见', '确认离场')
+                ]
+                if stale_ids:
+                    db.executemany('update field_facts set active=0, version=? where id=?', stale_ids)
         for change in changes:
             if change['类别']=='经过' and db.execute(
                 "select 1 from field_event_links l join field_facts p on p.id=l.fact where l.event=? "

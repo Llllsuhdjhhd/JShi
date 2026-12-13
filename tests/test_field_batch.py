@@ -37,10 +37,10 @@ def test_round_limits_and_unresolved_facts_across_restart(inbox):
     with inbox.store._transaction(write=True) as db:
         db.execute('update field_inputs set received=200+id*0.01 where done=0')
         start = db.execute('select min(received) from field_inputs where done=0').fetchone()[0]
-        assert field_batch.choose(db,start+19)[0] is None
-        job, _ = field_batch.choose(db,start+20)
+        assert field_batch.choose(db,start+3)[0] is None
+        job, _ = field_batch.choose(db,start+4)
         rows = job[2]
-        assert rows[0]['batch_reason'] == '普通材料等待20秒'
+        assert rows[0]['batch_reason'] == '普通材料等待4秒'
         assert {r['event'] for r in rows if not r.get('carry')} == {'s3','q4','q5','q6','q7'}
         assert len([r for r in rows if not r.get('carry')]) == 15
         assert any(r.get('carry') and '货架' in r['text'] and 's1' in json.loads(r['meta'])['evidence'] for r in rows)
@@ -48,7 +48,7 @@ def test_round_limits_and_unresolved_facts_across_restart(inbox):
         assert covered_ids == db.execute('select count(*) from field_inputs where done=0').fetchone()[0]
         db.execute("update field_inputs set done=1 where event!='s1'")
         # A restart or an isolated retry must not promote stale evidence to current slow look.
-        assert all(r.get('carry') for r in field_batch.choose(db,start+21)[0][2])
+        assert all(r.get('carry') for r in field_batch.choose(db,start+5)[0][2])
 
 
 @pytest.mark.parametrize('change', ['突然换场','人物更替'])

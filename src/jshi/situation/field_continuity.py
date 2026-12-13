@@ -3,7 +3,7 @@ from datetime import datetime
 import json
 
 WINDOW = 30 * 60
-LIMIT = 48
+LIMIT = 8
 PERSON_GAP = '此处所见动作与所指人物的归属待核。回答某个特定的人是否完成此动作时，两者须分别说明。'
 
 

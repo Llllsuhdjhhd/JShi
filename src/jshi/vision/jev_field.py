@@ -128,7 +128,8 @@ def jev_field(vision, subject, anchor, *, label=None, include_familiarity=True):
         heading = BRIEF_HEADINGS.get(brief['kind'], '快看结果') if current else '较早采样的快看结果'
         material[heading] = brief['text'][:vision.config.brief_text_chars]
         if brief['kind'] in ('change', 'same'):
-            if field['description']:
+            slow_fresh = not boundary or (cutoff - boundary['captured']) <= 180.0
+            if field['description'] and slow_fresh:
                 material['慢看结果'] = field['description'][:vision.config.field_text_chars]
             if prior := brief.get('prior'):
                 material['此前的视觉观察'] = {'采样时间':sample_time(prior['captured']), '描述':prior['text']}

@@ -331,43 +331,74 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                         json_output=True,output_schema=response_schema['schema'])
                     return parse_json_object(cognition.generate(request).text)
                 def _compact_schema_text(schema):
-                    """Deduplicate repeated E1..En anyOf branches so cloud prompts stay ~1-3k tokens instead of 50k."""
+                    """Losslessly deduplicate repeated E1..En anyOf branches via $defs so cloud prompts stay ~2-4k tokens."""
                     raw = json.dumps(schema, ensure_ascii=False, separators=(',', ':'))
                     if len(raw) <= 3500:
                         return raw
                     props = schema.get('properties') or {}
                     keys = list(props)
                     if not keys:
-                        return raw[:3500]
-                    # Check if top-level keys share identical array-of-anyOf action structure (field_schema).
+                        return raw
                     sample = props[keys[0]]
                     branches = ((sample.get('items') or {}).get('anyOf') if isinstance(sample, dict) else None)
                     if not isinstance(branches, list) or len(branches) < 2:
                         return raw
-                    # Summarize branches once instead of repeating N times across E1..En.
-                    compact_branches = []
-                    for b in branches:
-                        bp = b.get('properties') or {}
-                        if set(bp) == {'操作', '依据'}:
-                            compact_branches.append({'不写简写': {'操作': '不写', '依据': ['本条E号']}})
-                            continue
-                        row = {}
-                        for k, spec in bp.items():
-                            if 'enum' in spec:
-                                row[k] = spec['enum']
-                            elif spec.get('type') == 'object' and 'properties' in spec:
-                                row[k] = {sk: (sv['enum'] if 'enum' in sv else sv.get('type', 'string'))
-                                          for sk, sv in spec['properties'].items()}
-                            elif spec.get('type') == 'array':
-                                row[k] = {'array_of': (spec.get('items') or {}).get('enum') or 'string'}
-                            else:
-                                row[k] = spec.get('type', 'string')
-                        compact_branches.append(row)
-                    summary = {
-                        '顶层必填键(每个键对应1-8条动作数组)': keys,
-                        '动作对象允许分支(所有顶层键共用；不写时只填操作和本条E号)': compact_branches,
+                    # Factor when all keys share identical anyOf branches (experience_schema) or
+                    # identical branches[:-1] with a per-key skip branch (field_schema).
+                    all_identical = all(
+                        isinstance(props[k], dict)
+                        and isinstance((props[k].get('items') or {}).get('anyOf'), list)
+                        and props[k]['items']['anyOf'] == branches
+                        for k in keys[1:]
+                    )
+                    shared = branches if all_identical else branches[:-1]
+                    if not all_identical and not all(
+                        isinstance(props[k], dict)
+                        and isinstance((props[k].get('items') or {}).get('anyOf'), list)
+                        and props[k]['items']['anyOf'][:-1] == shared
+                        for k in keys[1:]
+                    ):
+                        return raw
+                    defs = {}
+                    # Factor repeated large field specs across branches losslessly.
+                    factored_shared = []
+                    for branch in shared:
+                        bp = dict(branch.get('properties') or {})
+                        for fname, def_name in (
+                            ('依据', 'evidence'), ('关联经过', 'event_refs'), ('接续前段', 'predecessors'),
+                            ('档案', 'owners'), ('上级', 'parents'), ('替换地点', 'places'),
+                            ('目标', 'targets'), ('类别', 'kinds'),
+                        ):
+                            if fname in bp:
+                                spec = bp[fname]
+                                if def_name not in defs:
+                                    defs[def_name] = spec
+                                if defs[def_name] == spec:
+                                    bp[fname] = {'$ref': f'#/$defs/{def_name}'}
+                        factored_shared.append({**branch, 'properties': bp})
+                    defs['action'] = {'anyOf': factored_shared}
+                    compact_props = {}
+                    for k in keys:
+                        spec = props[k]
+                        if all_identical:
+                            item_spec = {'$ref': '#/$defs/action'}
+                        else:
+                            skip_branch = spec['items']['anyOf'][-1]
+                            item_spec = {'anyOf': [{'$ref': '#/$defs/action'}, skip_branch]}
+                        compact_props[k] = {
+                            'type': 'array',
+                            'minItems': spec.get('minItems', 1),
+                            'maxItems': spec.get('maxItems', 8),
+                            'items': item_spec,
+                        }
+                    compact = {
+                        'type': 'object',
+                        '$defs': defs,
+                        'properties': compact_props,
+                        'required': schema.get('required', keys),
+                        'additionalProperties': False,
                     }
-                    return json.dumps(summary, ensure_ascii=False, separators=(',', ':'))
+                    return json.dumps(compact, ensure_ascii=False, separators=(',', ':'))
 
                 def field_ask(instruction, *, material, response_schema, images=()):
                     # Pure-text field organization (P10-29.0) runs on the configured online model
@@ -387,11 +418,28 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                             from jshi.simplified import LANGUAGE_RULE, simplify_data
                             from jshi.skill.base import parse_json_object
                             from jshi.models.schema_check import validate
+                            from jshi.situation.field_protocol import coerce_to_schema
                             body = json.dumps(material, ensure_ascii=False, separators=(',', ':'))
                             schema = response_schema['schema']
-                            sys_text = (instruction + '\n' + LANGUAGE_RULE
-                                        + '\n只输出符合以下 JSON 结构约束的单个 JSON 对象，不要输出任何额外解释：\n'
-                                        + _compact_schema_text(schema))
+                            schema_name = response_schema.get('name', '')
+                            if schema_name == 'environment_visual_facts':
+                                schema_guide = (
+                                    '顶层必须包含全部栏目键，无新增或无变化的栏目必须填 []（空数组），严禁填“不写”对象；'
+                                    '每条元素必须按Schema填齐全部required字段（可留空的字段填""或[]，勿填null）且不增多余字段：\n'
+                                )
+                            elif schema_name == 'environment_field':
+                                schema_guide = (
+                                    '每个顶层键(required)都必须输出非空数组(1-8条)；不写该条时输出[{"操作":"不写","依据":["本条键名"]}]；'
+                                    '写入动作必须填齐该分支required全部字段且不增多余字段，非人物现况/关系类别的细项必须为{}：\n'
+                                )
+                            else:
+                                schema_guide = '严格按以下 JSON Schema 填齐全部 required 字段且不增多余字段，数组无内容时填 []：\n'
+                            sys_text = (
+                                instruction + '\n' + LANGUAGE_RULE
+                                + '\n只输出符合以下 JSON Schema 的单个 JSON 对象，不要输出任何额外解释。'
+                                + schema_guide
+                                + _compact_schema_text(schema)
+                            )
                             req = ModelRequest(purpose='field_organizer', input_text=body, persona_user_text=body,
                                                system_extra=sys_text, subject_state=SubjectState('', '', ''),
                                                json_output=True, output_schema=schema)
@@ -403,18 +451,50 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                                 worker = ProviderModel(base_model.service, base_model.name, fast_effort,
                                                        max_tokens=3000, timeout=min(base_model.timeout, 30.0),
                                                        route='field_organizer')
-                                try:
-                                    raw_text = worker.generate(req).text
-                                except (ProviderFailure, OSError, TimeoutError, RuntimeError):
-                                    continue
-                                try:
-                                    parsed = simplify_data(parse_json_object(raw_text))
-                                    validate(parsed, schema)
-                                    return parsed
-                                except ValueError as exc:
-                                    last_validation_error = exc
-                                    # Validation failure on online model must not slam local MLX GPU.
-                                    raise
+                                cur_req = req
+                                for attempt in range(2):
+                                    try:
+                                        raw_text = worker.generate(cur_req).text
+                                    except (ProviderFailure, OSError, TimeoutError, RuntimeError):
+                                        last_validation_error = None
+                                        break
+                                    try:
+                                        parsed = coerce_to_schema(
+                                            simplify_data(parse_json_object(raw_text)),
+                                            schema, schema_name=schema_name,
+                                        )
+                                        validate(parsed, schema)
+                                        return parsed
+                                    except ValueError as exc:
+                                        last_validation_error = exc
+                                        if attempt == 0:
+                                            if schema_name == 'environment_visual_facts':
+                                                hint = (
+                                                    f'\n\n【上一次输出未通过严格Schema校验：{exc}】'
+                                                    f'请严格核对：1)顶层必须包含全部键{list((schema.get("properties") or {}).keys())}，无内容填[]（不要填不写对象）；'
+                                                    '2)每条必须填齐required全部字段且不要多余字段，缺口/位置/活动无内容填""，关联经过无内容填[]。请直接重新输出合法JSON。'
+                                                )
+                                            elif schema_name == 'environment_field':
+                                                hint = (
+                                                    f'\n\n【上一次输出未通过严格Schema校验：{exc}】'
+                                                    f'请严格核对：1)顶层必须包含全部键{list((schema.get("properties") or {}).keys())}且每键为1-8条数组；'
+                                                    '2)不写只填{"操作":"不写","依据":["该E号"]}；'
+                                                    '3)操作=新增时目标只能为"新"，操作=补充/修正/刷新/撤回/已解决时目标只能为对应类别的已有F/Q代号；'
+                                                    '4)必须填齐分支所有required字段且无多余字段。请直接重新输出合法JSON。'
+                                                )
+                                            else:
+                                                hint = (
+                                                    f'\n\n【上一次输出未通过严格Schema校验：{exc}】'
+                                                    '请严格按JSON Schema核对全部required键、数组类型和枚举值，直接重新输出合法JSON。'
+                                                )
+                                            cur_req = ModelRequest(
+                                                purpose='field_organizer', input_text=body, persona_user_text=body,
+                                                system_extra=sys_text + hint, subject_state=SubjectState('', '', ''),
+                                                json_output=True, output_schema=schema,
+                                            )
+                                            continue
+                                        # Validation failure on online model must not slam local MLX GPU.
+                                        raise
                             if last_validation_error is not None:
                                 raise last_validation_error
                     return vision.model.background_json(instruction, material=material,
@@ -952,6 +1032,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
     def _apply_visual_associations(self, subject_id, current, response, *, allowed=True, envelope=None):
         visible = []
         recorded_place = False
+        associated_face = False
         for item in response.response_plan.items:
             if item.channel == 'embodied' and item.text.strip().partition(' ')[0] in ('细看视觉焦点', '细看前帧焦点', '细看前图'):
                 continue  # Inspection was handled before the final external response.
@@ -1013,11 +1094,17 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             try:
                 self.vision.associate_face(subject_id, current.visual_snapshot['frame'], match[1], object_id,
                                            reason=match[3][:160])
+                associated_face = True
                 self.repository.add_history(HistoryRecord(subject_id=subject_id, kind=HistoryKind.SUBJECT,
                     event_type='visual_identity_association', content={'frame':current.visual_snapshot['frame'],
                         'face':match[1], 'object_id':object_id, 'basis':match[3][:160]}))
             except (ValueError, KeyError) as exc:
                 self.vision.store.error(subject_id, str(exc))
+        if not associated_face and allowed and current.visual_snapshot:
+            reply_text = ''.join(i.text for i in response.response_plan.items if i.channel == 'verbal')
+            associated_face = self.maybe_auto_bind_face(
+                subject_id, current.visual_snapshot, envelope, reply_text=reply_text,
+            )
         if (not recorded_place and allowed and envelope and envelope.source == 'microphone' and current.visual_snapshot
                 and callable(complete := getattr(self.vision, 'complete_spoken_place', None))):
             from jshi.voice.dialogue import dialogue_state
@@ -1026,6 +1113,71 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             from .situation import link_spoken_place
             link_spoken_place(self, subject_id, current, envelope)
         return replace(response,response_plan=replace(response.response_plan,items=tuple(visible)))
+
+    def maybe_auto_bind_face(self, subject_id, snapshot, envelope, *, reply_text='', utterances=None):
+        """Bind a lone unbound face when one contemporaneous non-overlapping speaker is confirmed."""
+        if (not self.vision or not snapshot or not envelope
+                or not getattr(getattr(self.vision, 'config', None), 'face_enabled', False)
+                or not getattr(getattr(self.vision, 'config', None), 'portrait_enabled', False)
+                or getattr(envelope, 'source', None) not in ('microphone', 'voice')):
+            return False
+        from jshi.vision.evidence import contemporaneous_faces
+        analysis = snapshot.get('analysis') or ()
+        face_rows = [
+            f for mod in analysis
+            if mod.get('module') == 'face'
+            for f in ((mod.get('result') or {}).get('faces') or ())
+            if isinstance(f, dict) and f.get('face')
+        ]
+        single_body = all(
+            ((mod.get('result') or {}).get('raw_person_count') or 0) <= 1
+            for mod in analysis
+            if mod.get('module') == 'local_detection'
+        )
+        if len(face_rows) != 1 or face_rows[0].get('object_id') or not single_body:
+            return False
+        rows = tuple(utterances if utterances is not None else (getattr(envelope, 'current_utterances', ()) or ()))
+        confirmed_u = [
+            u for u in rows
+            if getattr(u, 'speaker', None) is not None
+            and not getattr(u, 'overlap', False)
+            and getattr(u.speaker, 'status', '') in ('recognized', 'introduced')
+            and getattr(u.speaker, 'method', '') not in ('unassigned_audio', 'voice_scene', 'context_attribution')
+            and getattr(u.speaker, 'object_id', '')
+            and self.profiles.get(u.speaker.object_id) is not None
+            and contemporaneous_faces(snapshot, u)
+        ]
+        if len(confirmed_u) != 1 or len(rows) != 1:
+            return False
+        u = confirmed_u[0]
+        oid = u.speaker.object_id
+        profile = self.profiles.get(oid)
+        names = {getattr(u.speaker, 'label', ''), getattr(profile, 'label', ''), *(getattr(profile, 'aliases', ()) or ())} - {''}
+        cue_words = ('认得', '我是', '叫我', '没认错', '对上了', '记住我')
+        voice_confirmed = getattr(u.speaker, 'status', '') == 'recognized'
+        dialogue_confirmed = (
+            any(w in (u.text or '') or w in reply_text for w in cue_words)
+            and any(name in reply_text for name in names)
+            and '认错' not in reply_text.replace('没认错', '')
+            and '不是' not in reply_text
+        )
+        if not (voice_confirmed or dialogue_confirmed):
+            return False
+        try:
+            self.vision.associate_face(
+                subject_id, snapshot['frame'], face_rows[0]['face'], oid,
+                basis='dialogue_confirmation', reason='单人正面在场且经声纹与对话确认身份',
+            )
+            self.repository.add_history(HistoryRecord(
+                subject_id=subject_id, kind=HistoryKind.SUBJECT,
+                event_type='visual_identity_association',
+                content={'frame': snapshot['frame'], 'face': face_rows[0]['face'],
+                         'object_id': oid, 'basis': 'dialogue_confirmation'},
+            ))
+            return True
+        except (ValueError, KeyError) as exc:
+            self.vision.store.error(subject_id, str(exc))
+            return False
 
     def _material_chars(self, current: AssembledCurrentState) -> int:
         """木头攒下的素材字数：账本原文(活跃区) + 回忆 + 价值。"""

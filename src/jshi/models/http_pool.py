@@ -185,9 +185,9 @@ def _urlopen_local(request: Request, timeout: float = 60):
                 raise TransportTimeout(str(exc), {'error_phase':phase, 'reused':reused, 'connect_ms':connect_ms,
                     'failed_stage_ms':round((monotonic() - phase_started) * 1000, 1),
                     'idle_s':round(idle_s, 1) if idle_s is not None else None, 'stale_retry':stale}) from exc
-            # An idle kept-alive connection may have been closed by the server or a
-            # gateway (reset, TLS EOF); retry once on a fresh one.
-            if reused and attempt == 0:
+            # An idle kept-alive connection or transient gateway drop before response
+            # headers (RemoteDisconnected, reset, TLS EOF); retry once on a fresh socket.
+            if (reused or isinstance(exc, http.client.RemoteDisconnected)) and attempt == 0:
                 stale = True
                 continue
             raise URLError(exc) from None

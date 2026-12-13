@@ -148,11 +148,30 @@ class VisionService:
         if not self.field_organizer:
             return
         last = self.person_delivery.get(item.subject)
+        # Only treat identity transitions involving a real named person (confirmed/candidate/object_id)
+        # as urgent; unbound anonymous faces flickering familiar<->conflict stay on regular cadence.
+        named_identity = tuple((p['track'],p['identity_status'],p['object_id'],p.get('withheld_object_id',''))
+                               for p in persons if p['object_id'] or p.get('withheld_object_id'))
         identity = tuple((p['track'],p['identity_status'],p['object_id'],p.get('withheld_object_id',''))
-                         for p in persons if p['identity_status'] in ('confirmed','candidate','conflict')
+                         for p in persons if p['identity_status'] in ('confirmed','candidate')
                          or p['object_id'] or p.get('withheld_object_id'))
-        due = not last or last[0] != delivery_scope or item.captured >= last[1]+trajectory.DELIVERY_INTERVAL-1e-6
+        track_sig = tuple(
+            (
+                p['track'],
+                p['presence'],
+                p['identity_status'],
+                p['object_id'],
+                round((p['box'][0] + p['box'][2]) * 5),
+                round((p['box'][1] + p['box'][3]) * 5),
+            )
+            for p in persons[:8]
+        )
+        last_sig = last[3] if last and len(last) > 3 else None
+        stationary = bool(last and last[0] == delivery_scope and last_sig == track_sig)
+        interval = 30.0 if stationary else trajectory.DELIVERY_INTERVAL
+        due = not last or last[0] != delivery_scope or item.captured >= last[1] + interval - 1e-6
         identity_changed = bool(identity or last and last[2]) and (not last or last[2]!=identity)
+        urgent_identity = bool(named_identity or last and last[2]) and identity_changed
         if not (due or identity_changed) or not persons and not identity_changed:
             return
         path = trajectory.read(self.store, item.subject, item.frame, last[1] if last and last[0]==delivery_scope else None)
@@ -172,8 +191,8 @@ class VisionService:
         self._field_material(item.subject,item.frame,item.captured,'人物',{PEOPLE:text,'evidence':evidence,'capture_id':key[2],
             'owners':{p['object_id']:names.get(p['object_id'],'已确认人物') for p in persons
                       if p['object_id'] and p['identity_status']=='confirmed' and p['presence']=='present'},
-            'segments':path['segments'], 'tracks':persons,'trajectory':True,'urgent':bool(identity_changed),'suggestion':'更新轨迹', 'material_id':f'{item.frame}:{stage}:{face_frame}', 'conflicts':conflicts})
-        self.person_delivery[item.subject] = (delivery_scope,item.captured if due else last[1],identity)
+            'segments':path['segments'], 'tracks':persons,'trajectory':True,'urgent':bool(urgent_identity),'suggestion':'更新轨迹', 'material_id':f'{item.frame}:{stage}:{face_frame}', 'conflicts':conflicts})
+        self.person_delivery[item.subject] = (delivery_scope,item.captured if due else last[1],identity,track_sig)
 
     def _room_material(self, subject, frame, captured, review):
         from jshi.situation.field import PLACE
@@ -195,6 +214,32 @@ class VisionService:
                          presence_since=presence.since, initiative=text if presence.present else '')
         event = self.store.publish(subject,frame,text,reason='brief_contact',model='local',
                                    make_current=False,field=field)
+        if self.field_organizer and (presence or text):
+            from time import time as _now
+            from jshi.situation.field import EVENTS, PEOPLE
+            try:
+                capture_id = (self.store.frame(frame, subject) or {}).get('capture_id', '')
+            except KeyError:
+                capture_id = ''
+            if presence:
+                self._field_material(
+                    subject, frame, presence.captured, '人物',
+                    {
+                        PEOPLE: text, 'evidence': [frame], 'urgent': True,
+                        'trigger': '人物重新入镜' if presence.present else '人物离开画面',
+                        **({'capture_id': capture_id} if capture_id else {}),
+                    },
+                )
+            elif text:
+                captured = event['captured'] if event else _now()
+                self._field_material(
+                    subject, frame, captured, '快看',
+                    {
+                        EVENTS: text, 'evidence': [frame], 'urgent': True,
+                        'trigger': '对匠石示意',
+                        **({'capture_id': capture_id} if capture_id else {}),
+                    },
+                )
         if event and self.on_update:
             self.on_update(event)
 
@@ -714,7 +759,25 @@ class VisionService:
                 if field.get('scene_since') is not None:
                     material['observed_since'] = min(material['observed_since'],field['scene_since'])
                 material['原描述'] = description
-                self._field_material(subject,frame,captured,'慢看',material,place=current_place_id(result))
+                has_field = bool(getattr(current_view.get('field_summary'), 'facts', None))
+                stale_refresh = bool(
+                    has_field
+                    and self.field_organizer
+                    and callable(getattr(self.field_organizer, 'stale_for_refresh', None))
+                    and self.field_organizer.stale_for_refresh(subject, captured)
+                )
+                slow_no_change = (
+                    has_field
+                    and not stale_refresh
+                    and field.get('scene_relation') == 'same'
+                    and field.get('change_degree') == 'none'
+                    and field.get('place_relation') != 'changed'
+                    and not field.get('scene_changes')
+                    and not field.get('contact')
+                    and not material.get('urgent')
+                )
+                if not slow_no_change:
+                    self._field_material(subject,frame,captured,'慢看',material,place=current_place_id(result))
             if self.faces.references is not None:
                 self.faces.references.note_frame(subject, frame, description)
                 from jshi.recognition.photos import PersonPhotos

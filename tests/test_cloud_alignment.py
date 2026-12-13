@@ -173,3 +173,41 @@ def test_single_source_gaps_allow_scene_comparison_only_without_overlap():
     assert attribution_scope(replace(partial, overlap=True)) == 'unaligned_cloud_span'
     mixed, = align_words(original, [segment(0, 500, 'a'), segment(700, 1700, 'b')])
     assert attribution_scope(mixed) == 'unaligned_cloud_span'
+
+
+def test_recorded_115509_tiny_tail_vocative_keeps_full_sentence():
+    # Recorded Volcengine streaming case: "你认识我吗？哈喽，匠石。" has no provider track
+    # and trailing 80ms chars ("匠", "石") fall just after the single non-overlap voice segment.
+    source = Transcript(
+        '你认识我吗？哈喽，匠石。', '', 141912, 149572, True,
+        words=(
+            TimedWord('你', 146500, 146600),
+            TimedWord('认识', 146600, 146912),
+            TimedWord('我', 146912, 146992),
+            TimedWord('吗', 146992, 147072),
+            TimedWord('哈', 147712, 147792),
+            TimedWord('喽', 147872, 148032),
+            TimedWord('匠', 148512, 148592),
+            TimedWord('石', 148812, 148892),
+        ),
+    )
+    parts = align_words(source, [segment(146369, 148450, 'lux')])
+    assert len(parts) == 1
+    assert parts[0].text == '你认识我吗？哈喽，匠石。'
+    assert parts[0].voiceprint_id == 'voice-lux'
+
+
+def test_recorded_115441_tiny_adjacent_unattributed_tail_merges():
+    # Recorded TV narration + 79ms "你" + 81ms "认识。" unattributed trailing fragments.
+    tv = replace(segment(108352, 121472, 'tv'), voiceprint_id='tv-fp')
+    tail_b = replace(segment(122050, 122200, 'seg-tail'), voiceprint_id='', confidence=None, speaker_cluster_id='')
+    source = Transcript(
+        '让他把自己你认识。', '', 120992, 122181, True,
+        words=(
+            TimedWord('让他把自己', 120992, 121472),
+            TimedWord('你', 121792, 121871),
+            TimedWord('认识', 122091, 122172),
+        ),
+    )
+    parts = align_words(source, [tv, tail_b])
+    assert [p.text for p in parts] == ['让他把自己', '你认识。']

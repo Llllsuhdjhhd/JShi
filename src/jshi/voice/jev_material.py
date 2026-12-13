@@ -285,7 +285,7 @@ def entry_tasks(tasks):
             for row in tasks]
 
 
-def entry_text(snapshot):
+def entry_text(snapshot, *, has_environment_field=False):
     from jshi.core.scene_context import KNOWN_PERSON_TASK, has_name_material, scene_cautions
     updates = [r for r in snapshot['events'] if r.get('kind') == 'understanding_update']
     events = [r for r in snapshot['events'] if r.get('kind') != 'understanding_update']
@@ -299,9 +299,27 @@ def entry_text(snapshot):
                     snapshot['state'].get('state'), '当前生成或播放状态未提供，不猜测正在说话。')
     acquaintance = snapshot.get('acquaintance', {})
     has_names = any(has_name_material(state) for state in acquaintance.values())
-    return blocks([('当前表达状态', activity), ('当前状态', snapshot['state']),
+    state_view = dict(snapshot['state'])
+    if isinstance(state_view.get('spoken'), str):
+        spoken_lines = [line for line in state_view['spoken'].splitlines() if line.strip()]
+        if len(spoken_lines) > 4:
+            state_view['spoken'] = '\n'.join(spoken_lines[-4:])
+    env_view = snapshot['environment']
+    if isinstance(env_view, dict) and isinstance(env_view.get('analysis'), list):
+        slim_analysis = []
+        for mod in env_view['analysis']:
+            if not isinstance(mod, dict):
+                continue
+            if mod.get('module') == 'local_detection':
+                continue
+            if mod.get('module') == 'fixed_room' and isinstance(mod.get('result'), dict) and 'views' in mod['result']:
+                mod = {**mod, 'result': {k: v for k, v in mod['result'].items() if k != 'views'}}
+            slim_analysis.append(mod)
+        env_view = {**env_view, 'analysis': slim_analysis}
+    return blocks([('当前表达状态', activity), ('当前状态', state_view),
                    ('当前输入', snapshot['lines']), ('现场认识更新·有范围的解释', updates),
-                   ('本轮信封现场材料', snapshot.get('environment_scene')), ('有效观察', snapshot['environment']),
+                   ('本轮信封现场材料', snapshot.get('environment_scene')),
+                   ('有效观察', None if has_environment_field else env_view),
                    ('视觉观察与新采样', snapshot.get('visual_field')), ('交往片场', snapshot['scene']),
                    ('近期原话与事件', events), ('本批材料用法', scene_cautions(snapshot['lines'], snapshot['environment'])),
                    ('相识情况', acquaintance), ('如何使用已有称呼', KNOWN_PERSON_TASK if has_names else None),
@@ -333,10 +351,10 @@ def apply_split_image_policy(snapshot, process):
         availability['image_available'] = False
 
 
-def split_entry_text(snapshot):
+def split_entry_text(snapshot, *, has_environment_field=False):
     permissions = {'short_chat': snapshot['short_chat'], 'waiting': _waiting_budget(snapshot['waiting']),
                    **snapshot['availability']}
-    return entry_text(snapshot) + '\n\n' + blocks([('回应许可与材料可用性', permissions)])
+    return entry_text(snapshot, has_environment_field=has_environment_field) + '\n\n' + blocks([('回应许可与材料可用性', permissions)])
 
 
 def split_handoff_text(snapshot, entry, *, floor_available=False):
@@ -391,7 +409,8 @@ def split_handoff_text(snapshot, entry, *, floor_available=False):
                    ('第一步冻结的环境场依据', reading),
                    ('本批引用的旁证', supporting), ('本轮信封现场材料', field),
                    ('交往片场', snapshot['scene']), ('第一步引用的现场记录', events),
-                   ('表达状态与时间依据', timing), ('有效观察', snapshot['environment']),
+                   ('表达状态与时间依据', timing),
+                   ('有效观察', None if reading else snapshot['environment']),
                    ('视觉观察与新采样', snapshot.get('visual_field')),
                    ('第一步引用的任务', tasks), ('任务材料范围', TASK_MATERIAL_SCOPE if tasks else None),
                    ('交接许可与材料可用性', {'waiting': _waiting_budget(waiting), **snapshot['availability']})])

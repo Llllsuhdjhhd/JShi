@@ -188,6 +188,14 @@
   #situation-status{margin:3px 0 0;color:#788497;font-size:12px}
   #situation-more{margin-top:16px;border-top:1px solid #e1e6ee}
   #situation-more summary{cursor:pointer;padding:9px 0;color:#53647b}
+  #situation-panel .fact-proof{margin-top:4px;font-size:12px;color:#6c7b90}
+  #situation-panel .fact-proof summary{cursor:pointer;color:#5c7498;font-size:11px}
+  #situation-panel .fact-proof div{margin-top:4px;padding:6px 8px;background:#f5f7fb;border-radius:6px;line-height:1.55}
+  .quick-face-bind{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 12px;margin:0 0 10px;background:#f3f7ff;border:1px solid #d9e5fb;border-radius:11px;font-size:12px;color:#355078}
+  .quick-face-bind[hidden]{display:none}
+  .quick-face-bind select{width:auto;min-width:110px;max-width:180px;padding:4px 8px;font-size:12px;background:#fff}
+  .quick-face-bind button{margin:0;padding:5px 11px;font-size:12px;background:#3275f5;color:#fff}
+  .quick-face-bind .tip{margin:0;font-size:11px}
   #vision-dock .media-copy{overflow-y:auto}#vision-dock .media-description{min-height:2em}
   .media-field{flex:none;margin-top:8px;padding-top:7px;border-top:1px solid #dfe5ee;color:#46566d}
   .media-field[open]{max-height:65%;overflow:auto}
@@ -237,6 +245,7 @@
   <div class="field-workspace"><div class="workspace" id="workspace"><section class="conversation" id="conversation" aria-label="对话">
   <section id="avatar-stage" hidden class="avatar-stage" aria-label="匠石的屏幕形象"><div id="avatar-view"></div><span id="avatar-status" role="status">正在载入形象…</span></section>
   <div id="vision-dock" hidden aria-label="实时画面"></div>
+  <div id="quick-face-bind" hidden class="quick-face-bind" aria-label="快速绑定当前人脸"><span id="quick-face-info"></span><select id="quick-face-person" aria-label="选择绑定人物"><option value="">选择人物</option></select><button id="quick-face-apply" type="button">绑定当前人脸</button><span id="quick-face-status" class="tip" role="status"></span></div>
   <div class="flow-status" aria-live="polite"><span id="flow-input"></span><span id="flow-main"></span><span id="flow-write"></span></div>
   <div class="message-region"><div class="message-scroll" id="message-scroll" tabindex="0" aria-label="聊天记录"><div id="live"></div><section id="log" aria-live="polite"><div class="empty" id="empty"><strong>在这里，和匠石聊聊</strong><span>开启语音，或在下方切换文字输入</span></div></section><p id="rename-ask" hidden></p></div><button id="jump-latest" type="button" aria-label="回到最新消息" title="回到最新消息" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M5 13l7 7 7-7"/></svg></button></div>
   <div class="input-dock"><div class="input-modes" aria-label="输入方式"><button id="mode-voice" hidden aria-pressed="false">语音</button><button id="mode-text" aria-pressed="false">文字</button><button id="mode-vision" aria-pressed="false" hidden>视觉</button></div>
@@ -339,6 +348,13 @@
       </details>
       <label for="experience-person">查看人物</label><select id="experience-person"></select>
       <div id="experience-personal"></div>
+      <details id="face-bind-panel" open><summary>绑定当前画面人脸</summary>
+        <p id="face-bind-info" class="tip">正在检查最近识别到的人脸…</p>
+        <label for="face-bind-person">绑定到人物</label><select id="face-bind-person"><option value="">请选择人物</option></select>
+        <button id="face-bind-refresh" type="button" class="secondary">刷新画面人脸</button>
+        <button id="face-bind-apply" type="button" disabled>绑定当前人脸</button>
+        <p id="face-bind-status" class="tip" role="status"></p>
+      </details>
       <button id="experience-refresh" class="secondary" type="button">刷新经验</button>
       <p id="experience-status" role="status"></p>
     </section>
@@ -361,9 +377,17 @@ function displaySituationGroups(container,groups){
   for(const [title,items] of groups){
     const heading=document.createElement('h3'),list=document.createElement('dl');
     heading.textContent=title;sections.push(heading,list);
-    for(const [name,value] of items){
+    for(const [name,value,proof] of items){
       const label=document.createElement('dt'),text=document.createElement('dd');
-      label.textContent=name;text.textContent=value;list.appendChild(label);list.appendChild(text);
+      label.textContent=name;text.textContent=value;
+      if(proof){
+        const details=document.createElement('details'),sum=document.createElement('summary'),body=document.createElement('div');
+        details.className='fact-proof';
+        sum.textContent=Array.isArray(proof)?`最近依据（${proof.length}）`:'最近依据';
+        body.textContent=Array.isArray(proof)?proof.join('\n'):proof;
+        details.append(sum,body);text.appendChild(details);
+      }
+      list.append(label);list.appendChild(text);
     }
   }
   container.replaceChildren(...sections);
@@ -383,7 +407,9 @@ function renderSituation(data){
         if(value && typeof value==='object' && !Array.isArray(value)){
           const describe=v=>Array.isArray(v)?v.map(describe).join('、'):
             v && typeof v==='object'?Object.entries(v).filter(([,text])=>text).map(([k,text])=>k+'：'+describe(text)).join('，'):String(v);
-          return [[name,describe(value)]];
+          const {['最近依据']:proofItems,...rest}=value;
+          const proof=Array.isArray(proofItems)?proofItems.map(describe).filter(Boolean):(proofItems?describe(proofItems):'');
+          return [[name,describe(rest),proof]];
         }
         if(name!=='人物表'||!Array.isArray(value))return [[name,value]];
         return value.map(person=>[person['对象'],Object.entries(person)
@@ -521,8 +547,107 @@ async function refreshExperiences(message='', selectedPlace=''){
       target==='new'||named.some(p=>p.id===target)?target:named.some(p=>p.id===data.place)?data.place:'','请选择地点');
     experienceText('experience-environment',data.environment,data.place_review,'尚无这处环境的描述。',data.place_sources);
     experienceText('experience-personal',data.personal,data.person_review,data.person?'尚无这个人物的经验。':'请选择要查看的人物。',data.person_sources);
+    const prevBind=$('face-bind-person').value;
+    experienceOptions('face-bind-person',data.people,prevBind||data.person||'','请选择人物');
     $('experience-status').textContent=message;placeInput();
+    await refreshFaceBind();
   }catch{if(request===experienceRequest)$('experience-status').textContent='读取失败，请刷新重试。';}
+}
+let faceBindCurrent=null,faceBindSaving=false;
+function updateFaceBindButton(){
+  $('face-bind-apply').disabled=faceBindSaving||!faceBindCurrent||!$('face-bind-person').value;
+}
+async function refreshFaceBind(note=''){
+  try{
+    const res=await fetch('/api/vision/association-frames',{cache:'no-store'});
+    if(!res.ok)throw Error();
+    const data=await res.json();
+    const faces=Array.isArray(data.faces)?data.faces:[];
+    faceBindCurrent=faces[0]||null;
+    if(!faceBindCurrent){
+      $('face-bind-info').textContent='暂未采到可绑定的人脸截图（请打开摄像头面向镜头后再刷新）。';
+    }else{
+      const when=faceBindCurrent.captured?new Date(faceBindCurrent.captured*1000).toLocaleTimeString('zh-CN',{hour12:false}):'';
+      const owner=faceBindCurrent.object_id?(experienceData?.people?.find(p=>p.id===faceBindCurrent.object_id)?.name||faceBindCurrent.object_id):'尚未绑定人物';
+      $('face-bind-info').textContent=`最近人脸：${faceBindCurrent.face}（${when}）· 当前归属：${owner}`;
+    }
+    if(note)$('face-bind-status').textContent=note;
+  }catch{
+    faceBindCurrent=null;
+    $('face-bind-info').textContent='读取最近人脸失败。';
+  }
+  updateFaceBindButton();
+}
+$('face-bind-person').onchange=updateFaceBindButton;
+$('face-bind-refresh').onclick=()=>refreshFaceBind();
+$('face-bind-apply').onclick=async()=>{
+  if(faceBindSaving||!faceBindCurrent||!$('face-bind-person').value)return;
+  faceBindSaving=true;updateFaceBindButton();
+  $('face-bind-status').textContent='正在绑定人脸…';
+  try{
+    const res=await fetch('/api/vision/associate-face',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({frame:faceBindCurrent.frame,face:faceBindCurrent.face,object_id:$('face-bind-person').value})});
+    if(!res.ok)throw Error(await res.text());
+    await refreshFaceBind('已绑定当前画面人脸，后续对话与视觉档案将直接识别该人物。');
+    await refreshExperiences('人脸已绑定。');
+  }catch(e){$('face-bind-status').textContent=e.message||'绑定失败，请重试。';}
+  finally{faceBindSaving=false;updateFaceBindButton();}
+};
+let quickFaceCurrent=null,quickFaceSaving=false,quickFaceLastPoll=0;
+function syncQuickFacePeople(){
+  const sel=$('quick-face-person'),people=experienceData?.people||[];
+  const prev=sel.value;
+  experienceOptions('quick-face-person',people,prev||experienceData?.person||'','选择人物');
+  $('quick-face-apply').disabled=quickFaceSaving||!quickFaceCurrent||!sel.value;
+}
+async function refreshQuickFaceBind(force=false){
+  const dock=$('vision-dock'),strip=$('quick-face-bind');
+  if(!dock||dock.hidden){if(strip)strip.hidden=true;return;}
+  const now=Date.now();
+  if(!force&&now-quickFaceLastPoll<4500)return;
+  quickFaceLastPoll=now;
+  try{
+    const reqs=[fetch('/api/vision/association-frames',{cache:'no-store'})];
+    if(!experienceData?.people?.length)reqs.push(fetch('/api/experiences',{cache:'no-store'}));
+    const [res,expRes]=await Promise.all(reqs);
+    if(expRes&&expRes.ok)experienceData=await expRes.json();
+    if(!res.ok)throw Error();
+    const data=await res.json();
+    const faces=Array.isArray(data.faces)?data.faces:[];
+    const unbound=faces.find(f=>!f.object_id)||null;
+    quickFaceCurrent=unbound;
+    if(!unbound){
+      if(!$('quick-face-status').textContent)strip.hidden=true;
+      return;
+    }
+    const when=unbound.captured?new Date(unbound.captured*1000).toLocaleTimeString('zh-CN',{hour12:false}):'';
+    $('quick-face-info').textContent=`画面中检测到未认出人脸（${unbound.face}${when?' · '+when:''}）：`;
+    $('quick-face-status').textContent='';
+    syncQuickFacePeople();
+    strip.hidden=false;
+  }catch{}
+}
+$('quick-face-person').onchange=syncQuickFacePeople;
+$('quick-face-apply').onclick=async()=>{
+  const sel=$('quick-face-person');
+  if(quickFaceSaving||!quickFaceCurrent||!sel.value)return;
+  quickFaceSaving=true;syncQuickFacePeople();
+  $('quick-face-status').textContent='绑定中…';
+  try{
+    const res=await fetch('/api/vision/associate-face',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({frame:quickFaceCurrent.frame,face:quickFaceCurrent.face,object_id:sel.value})});
+    if(!res.ok)throw Error(await res.text());
+    quickFaceCurrent=null;
+    $('quick-face-status').textContent='已绑定，后续将直接认出该人物。';
+    setTimeout(()=>{if(!quickFaceCurrent&&!$('vision-dock').hidden)$('quick-face-bind').hidden=true;},3500);
+    if(!$('experience-view').hidden)await refreshExperiences('人脸已绑定。');
+  }catch(e){$('quick-face-status').textContent=e.message||'绑定失败';}
+  finally{quickFaceSaving=false;syncQuickFacePeople();}
+};
+if($('vision-dock')){
+  new MutationObserver(()=>{if($('vision-dock').hidden)$('quick-face-bind').hidden=true;else refreshQuickFaceBind(false);})
+    .observe($('vision-dock'),{attributes:true,childList:true,subtree:false});
+  setInterval(()=>{if(!$('vision-dock').hidden&&!document.hidden)refreshQuickFaceBind(false);},5000);
 }
 $('experience-level').onchange=$('experience-place').onchange=$('experience-person').onchange=$('experience-refresh').onclick=()=>refreshExperiences();
 $('experience-set-place').onchange=$('experience-name').oninput=placeInput;

@@ -10,6 +10,8 @@ from time import monotonic, time
 from jshi.capabilities import available_screen_actions, face_observation
 from jshi.models import ResponsePlan
 
+SCENE_PREPARE_TIMEOUT_S = 5.0
+
 
 class VoiceSceneResponseMixin:
     async def _visual_review_live(self, vision, snapshot, delayed_anchor, reviewed_frame):
@@ -306,43 +308,65 @@ class VoiceSceneResponseMixin:
             vision = getattr(self.process, 'vision', None)
             if not vision:
                 return True, None, envelope
-            revision = await asyncio.to_thread(vision.store.annotation_revision, self.subject_id)
-            if delayed_anchor:
-                observation = await asyncio.to_thread(vision.store.delayed_review_sample,
-                    self.subject_id, envelope.visual_snapshot_id, delayed_anchor)
-            else:
-                if not await asyncio.to_thread(vision.store.contact_is_live, self.subject_id, envelope.visual_snapshot_id):
+            try:
+                revision = await asyncio.wait_for(
+                    asyncio.to_thread(vision.store.annotation_revision, self.subject_id),
+                    timeout=SCENE_PREPARE_TIMEOUT_S,
+                )
+                if delayed_anchor:
+                    observation = await asyncio.wait_for(
+                        asyncio.to_thread(vision.store.delayed_review_sample,
+                                          self.subject_id, envelope.visual_snapshot_id, delayed_anchor),
+                        timeout=SCENE_PREPARE_TIMEOUT_S,
+                    )
+                else:
+                    if not await asyncio.wait_for(
+                        asyncio.to_thread(vision.store.contact_is_live, self.subject_id, envelope.visual_snapshot_id),
+                        timeout=SCENE_PREPARE_TIMEOUT_S,
+                    ):
+                        return True, None, envelope
+                    observation = await asyncio.wait_for(
+                        asyncio.to_thread(vision.store.snapshot, envelope.visual_snapshot_id, self.subject_id),
+                        timeout=SCENE_PREPARE_TIMEOUT_S,
+                    )
+                if not observation:
                     return True, None, envelope
-                observation = await asyncio.to_thread(vision.store.snapshot, envelope.visual_snapshot_id, self.subject_id)
-            if not observation:
+                if (observation.get('field') or {}).get('presence_change') == 'not_detected' and not cards:
+                    return True, ResponsePlan('wait'), envelope
+                read_at = time()
+                material, image_parts, anchor, scene_key, pending, sample = await asyncio.wait_for(
+                    self._scene_material(envelope, vision, observation),
+                    timeout=SCENE_PREPARE_TIMEOUT_S,
+                )
+                if delayed_anchor:
+                    from jshi.vision.jev_field import current_sample_material
+                    current_field = current_sample_material(material.get('视觉观察与新采样') or {})
+                    if not has_current_observation(current_field):
+                        return True, None, envelope
+                    material['视觉观察与新采样'] = current_field
+                    if observation.get('prior_contact'):
+                        material['刚才发生的互动'] = observation['prior_contact']
+                envelope = self.environment_scene.freeze(replace(envelope, visual_field_anchor=sample['frame'], environment_scene={}),
+                                                         material.get('视觉观察与新采样'))
+                material['本轮信封现场材料'] = envelope.environment_inputs()
+                if cards:
+                    material['slow_work'] = cards
+                    playback = self.delivery.snapshot()
+                    if playback.get('reply_id') and playback.get('state') in {'playing', 'paused', 'queued'}:
+                        material['playback_state'] = playback['state']
+                from copy import copy
+                from jshi.voice.jev import VoiceJEV
+                from jshi.voice.situation import read, visual_ref
+                reading = None
+                if getattr(self.process, 'situation', None):
+                    reading = await asyncio.wait_for(
+                        asyncio.to_thread(lambda: read(self.process, self.subject_id, envelope.session_id,
+                            visual_ref(sample, self.process, direct_faces=True), interaction_frame=sample['frame'], visual_initiative=True)),
+                        timeout=SCENE_PREPARE_TIMEOUT_S,
+                    )
+            except asyncio.TimeoutError:
+                self.record('scene_review_prepare_timeout', {'envelope_id': envelope.input_id})
                 return True, None, envelope
-            if (observation.get('field') or {}).get('presence_change') == 'not_detected' and not cards:
-                return True, ResponsePlan('wait'), envelope
-            read_at = time()
-            material, image_parts, anchor, scene_key, pending, sample = await self._scene_material(envelope, vision, observation)
-            if delayed_anchor:
-                from jshi.vision.jev_field import current_sample_material
-                current_field = current_sample_material(material.get('视觉观察与新采样') or {})
-                if not has_current_observation(current_field):
-                    return True, None, envelope
-                material['视觉观察与新采样'] = current_field
-                if observation.get('prior_contact'):
-                    material['刚才发生的互动'] = observation['prior_contact']
-            envelope = self.environment_scene.freeze(replace(envelope, visual_field_anchor=sample['frame'], environment_scene={}),
-                                                     material.get('视觉观察与新采样'))
-            material['本轮信封现场材料'] = envelope.environment_inputs()
-            if cards:
-                material['slow_work'] = cards
-                playback = self.delivery.snapshot()
-                if playback.get('reply_id') and playback.get('state') in {'playing', 'paused', 'queued'}:
-                    material['playback_state'] = playback['state']
-            from copy import copy
-            from jshi.voice.jev import VoiceJEV
-            from jshi.voice.situation import read, visual_ref
-            reading = None
-            if getattr(self.process, 'situation', None):
-                reading = await asyncio.to_thread(lambda: read(self.process, self.subject_id, envelope.session_id,
-                    visual_ref(sample, self.process, direct_faces=True), interaction_frame=sample['frame'], visual_initiative=True))
             handoff = self.field_handoff(reading=reading)
             if handoff:
                 material['field_handoff'] = handoff

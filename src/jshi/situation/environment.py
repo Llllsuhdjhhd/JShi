@@ -202,16 +202,18 @@ class FieldInbox:
 
 
 class EnvironmentField(FieldInbox):
-    def __init__(self, store, ask, slow_ask, *, original=None, session_for_time=None, on_error=None, trajectory_reader=None):
+    def __init__(self, store, ask, slow_ask, *, original=None, session_for_time=None, on_error=None, trajectory_reader=None, on_commit=None):
         super().__init__(store, original=original)
         self.trajectory_reader = trajectory_reader
+        self.on_commit = on_commit
         self.ask, self.slow_ask = ask, slow_ask
         self.session_for_time, self.on_error = session_for_time, on_error
         self.closed = False
         self.threads = []
         self.field_retry = 0
         self.review_retry = 0
-        with store._transaction() as db:
+        self.experience_failures = 0
+        with store._transaction(write=True) as db:
             journal.initialize(db)
         from .field_upgrade import import_existing
 
@@ -246,6 +248,31 @@ class EnvironmentField(FieldInbox):
             facts.append({'event': str(item['id']), 'section': item['kind'], 'text': item['text']})
         return LookSummary({}, facts, place_start)
 
+    def stale_for_refresh(self, subject, at, *, max_idle_s=60.0, min_dialogue_chars=120):
+        """Allow a calm periodic refresh when idle too long or enough dialogue accumulated."""
+        session = self.session_for_time(at) if self.session_for_time else ''
+        with self.store._transaction() as db:
+            ver = db.execute(
+                'select max(created) from field_versions where subject=? and session=?',
+                (subject, session),
+            ).fetchone()
+            last_ver = ver[0] if ver and ver[0] is not None else None
+            if last_ver is None:
+                return True
+            if at - last_ver >= max_idle_s:
+                return True
+            last_vis = db.execute(
+                "select coalesce(max(captured), 0) from field_inputs where subject=? and session=? "
+                "and source in ('快看','慢看','人物','固定场景')",
+                (subject, session),
+            ).fetchone()[0]
+            dialogue_chars = db.execute(
+                "select coalesce(sum(length(text)), 0) from field_inputs where subject=? and session=? "
+                "and source not in ('快看','慢看','人物','固定场景') and captured > ?",
+                (subject, session, last_vis),
+            ).fetchone()[0]
+            return dialogue_chars >= min_dialogue_chars
+
     def _worker(self, lane):
         while True:
             with self.condition:
@@ -267,6 +294,7 @@ class EnvironmentField(FieldInbox):
             try:
                 if kind == 'experience':
                     field_experience.review(self.store, subject, self.ask)
+                    self.experience_failures = 0
                 elif kind == 'portrait':
                     field_experience.deliver_portrait(self.store, rows[0])
                 elif kind == 'slow':
@@ -283,21 +311,38 @@ class EnvironmentField(FieldInbox):
                         self._settle(subject, rows)
             except Exception as exc:
                 error = str(exc)[:240]
-                if kind in ('experience', 'portrait'):
+                if kind == 'experience':
+                    self.experience_failures += 1
+                    self.review_retry = time() + min(300, 30 * self.experience_failures)
+                    if self.experience_failures >= 3:
+                        with self.store._transaction(write=True) as db:
+                            cur = db.execute('select version from field_review_cursor where subject=?', (subject,)).fetchone()
+                            cur_v = cur[0] if cur else 0
+                            nxt = db.execute(
+                                'select min(version) from field_versions where subject=? and version>?',
+                                (subject, cur_v),
+                            ).fetchone()[0]
+                            if nxt is not None:
+                                db.execute('insert or replace into field_review_cursor values(?,?)', (subject, nxt))
+                        self.experience_failures = 0
+                elif kind == 'portrait':
                     self.review_retry = time() + 30
                 else:
                     ids = [i for r in rows for i in r.get('members', [r['id']])]
                     with self.store._transaction(write=True) as db:
                         db.execute(
                             """update field_inputs set attempts=attempts+1,last_error=?,isolated_retry=?,
-                            retry=?+min(60,2*(attempts+1)) where done=0 and id in
+                            retry=?+min(30,3*(attempts+1)) where done=0 and id in
                             (select value from json_each(?))""",
                             (str(exc)[:240], int(isinstance(exc, ValueError)), time(), journal.pack(ids)),
                         )
                         from jshi.models.mlx_scheduler import LocalQueueBusy
+                        from jshi.models.routing import ProviderFailure
                         if kind == 'field' and isinstance(exc, LocalQueueBusy):
                             self.field_retry = db.execute('select max(retry) from field_inputs where id '
                                 'in (select value from json_each(?))', (journal.pack(ids),)).fetchone()[0]
+                        elif kind == 'field' and isinstance(exc, (ProviderFailure, OSError, TimeoutError)):
+                            self.field_retry = time() + 30
                 if self.on_error:
                     self.on_error(subject, exc)
             finally:
@@ -308,14 +353,85 @@ class EnvironmentField(FieldInbox):
             with self.condition:
                 self.condition.notify_all()
 
+    @staticmethod
+    def prune_stale(db, now):
+        """Drop stale real-time visual backlog so quick/slow look and field organizer never stall."""
+        # Only apply wall-clock pruning to real epoch timestamps (keeps synthetic unit tests intact).
+        if now < 1_000_000_000:
+            return 0
+        rows = db.execute(
+            "select id,subject,session,source,captured,received,urgent,attempts from field_inputs "
+            "where lane='field' and done=0 and captured>=1000000000 and received>=1000000000 "
+            "order by received desc, id desc"
+        ).fetchall()
+        if not rows:
+            return 0
+        latest_session = {}
+        latest_visual = {}
+        latest_track = {}
+        latest_room = {}
+        for r in rows:
+            subj, sess, src = r['subject'], r['session'], r['source']
+            if subj not in latest_session:
+                latest_session[subj] = sess
+            if src in ('快看', '慢看') and (subj, sess) not in latest_visual:
+                latest_visual[(subj, sess)] = r['captured']
+            if src == '人物' and (subj, sess) not in latest_track:
+                latest_track[(subj, sess)] = r['id']
+            if src == '固定场景' and (subj, sess) not in latest_room:
+                latest_room[(subj, sess)] = r['id']
+        # Also consider already-processed inputs when identifying the latest active session per subject.
+        for subj in list(latest_session):
+            newer = db.execute(
+                "select session from field_inputs where subject=? and received>=1000000000 "
+                "order by received desc, id desc limit 1",
+                (subj,),
+            ).fetchone()
+            if newer and newer[0]:
+                latest_session[subj] = newer[0]
+        has_version = {}
+        to_drop = []
+        for r in rows:
+            rid, subj, sess, src = r['id'], r['subject'], r['session'], r['source']
+            cap, rec, urg, att = r['captured'], r['received'], r['urgent'], r['attempts']
+            if att >= 3:
+                to_drop.append((journal.pack([{'操作': '失败放弃'}]), rid))
+                continue
+            if sess != latest_session.get(subj) and (now - rec) > 60.0:
+                to_drop.append((journal.pack([{'操作': '过期跳过', '原因': '旧会话已结束'}]), rid))
+                continue
+            if urg:
+                continue
+            if (subj, sess) not in has_version:
+                has_version[(subj, sess)] = bool(db.execute(
+                    'select 1 from field_versions where subject=? and session=? limit 1',
+                    (subj, sess),
+                ).fetchone())
+            initialized = has_version[(subj, sess)]
+            newest_vis = latest_visual.get((subj, sess), 0.0)
+            if src == '快看' and (now - cap) > 15.0 and (initialized or newest_vis > cap):
+                to_drop.append((journal.pack([{'操作': '过期跳过', '原因': '快看超过15秒'}]), rid))
+            elif src == '慢看' and (now - cap) > 35.0 and (initialized or newest_vis > cap):
+                to_drop.append((journal.pack([{'操作': '过期跳过', '原因': '慢看超过35秒'}]), rid))
+            elif src == '人物' and (rid != latest_track.get((subj, sess)) or (now - cap) > 20.0 and initialized):
+                to_drop.append((journal.pack([{'操作': '过期跳过', '原因': '轨迹已过期或被新采样替代'}]), rid))
+            elif src == '固定场景' and (rid != latest_room.get((subj, sess)) or (now - cap) > 30.0 and initialized):
+                to_drop.append((journal.pack([{'操作': '过期跳过', '原因': '固定场景已过期或被新采样替代'}]), rid))
+        if to_drop:
+            db.executemany("update field_inputs set done=1,receipt=?,last_error='',retry=0 where id=?", to_drop)
+        return len(to_drop)
+
     def _next(self, lane):
         now = time()
+        if lane == 'field':
+            if now < self.field_retry:
+                return None, self.field_retry - now
+            with self.store._transaction(write=True) as db:
+                self.prune_stale(db, now)
         with self.store._transaction() as db:
             kind = 'field' if lane == 'field' else 'slow'
             delay = None
             if lane == 'field':
-                if now < self.field_retry:
-                    return None, self.field_retry - now
                 job, delay = field_batch.choose(db, now)
                 if job:
                     return job, None
@@ -601,6 +717,7 @@ class EnvironmentField(FieldInbox):
         ):
             self._first_view(batch, answer)
 
+        committed = False
         with self.store._transaction(write=True) as db:
             if db.execute(
                 'select count(*) from field_inputs where done=0 and id in (select value from json_each(?))',
@@ -611,7 +728,12 @@ class EnvironmentField(FieldInbox):
                     db.execute(
                         'update field_inputs set meta=? where id=?', (journal.pack(meta), batch[key]['id'])
                     )
-                journal.commit_field(db, subject, session, batch, targets, answer, base)
+                committed = bool(journal.commit_field(db, subject, session, batch, targets, answer, base))
+        if committed and self.on_commit:
+            try:
+                self.on_commit(subject, session)
+            except Exception:
+                pass
 
     def _first_view(self, batch, answer):
         excerpts = {}

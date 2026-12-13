@@ -506,7 +506,7 @@ class SceneWritingMixin:
         from jshi.capabilities import bind
         request = bind(ModelRequest(
             purpose="write_zone",
-            transport_context=current.transport_context,
+            transport_context="" if persona_pack_id == "smith" else current.transport_context,
             input_text=current.input_text,
             subject_state=current.subject_state,
             speaker=model_speaker,

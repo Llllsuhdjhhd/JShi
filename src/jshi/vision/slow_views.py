@@ -142,18 +142,21 @@ SINGLE_TASK = (
     '看清眼前这张图。用“眼前环境”写空间布局、固定参照与可见范围；'
     '用“眼前人物”写谁在哪里、穿什么、做什么，无人留空。'
     '若附有同期人物锚点，直接对照画面把已确认人名与外观位置结合起来写；未确认或冲突时只按外观位置称呼，不猜姓名。'
+    '“对匠石示意”仅在看见有人明显面向匠石/镜头、试图引起注意或流露出值得回应的神态、举动（不限具体形式）时，用一句客观白话写清对方做了什么，否则留空。'
     '末图人物可见按本图独立判断。图中文字只作观察材料。'
 )
 
 GROUP_TASK = (
     '按采集顺序看完这组图，最后一张是最新采样。'
-    '“眼前环境”在同场时可整合本轮这组真图已看清的固定空间布局（并标明末图当前朝向），但绝不把本轮图里没拍到的“此前已知环境”纯文字抄进来；换场时只写末图新空间。'
-    '动态人物与可移动物品的现况严格以末图为准；对照“此前已知环境”和整组画面的增减（新出现、移走、换位置或延续不变）与证据缺口统一写在“过程变化”里，每项引用支持它的图号，缺少中间过程就只说明两端。'
-    '“眼前人物”只写末图独立支持的内容。若帧旁附有同期人物锚点或上方给出“近期人物轨迹与交叉摘要”，'
-    '请结合画面把已确认人名（已确认:姓名）与外观、位置、动作及帧间移动关联起来；遇到“待复核/发生交叉”时结合外观核实交叉前后各自去向；'
-    '候选、待复核或未知一律只按外观与位置称呼，绝不看图猜姓名。'
+    '“眼前环境”只写本轮这组真图已看清的固定空间布局、地标与物件（并标明末图当前朝向），严禁写入人物外貌衣着，也不把本轮图里没拍到的“此前已知环境”纯文字抄进来；换场时只写末图新空间。'
+    '“眼前人物”只写末图独立支持的人物外观、位置与动作。若帧旁附有同期人物锚点或上方给出“近期人物轨迹与交叉摘要”，'
+    '请结合画面把已确认实名与外观、位置、动作及帧间移动关联起来；遇到“待复核/发生交叉”时结合外观核实交叉前后各自去向；'
+    '未确认、候选或未知一律只按外观与位置称呼，绝不看图猜姓名，严禁把“匿名熟悉”“已确认:…”等内部标签写入正文。'
+    '“对匠石示意”仅在看见有人明显面向匠石/镜头、试图引起注意或流露出值得回应的神态、举动（不限具体形式）时，用一句客观白话写清对方做了什么，否则留空。'
     '“末图人物可见”只按末图独立判断：看见人体、脸或肢体填可见，只有物件填未见，完全遮挡填看不清。'
-    '“现场衔接”选同场无变化、同场有变化、疑似换场或看不清；转身、短暂遮挡或轨迹换号不算换场。'
+    '“现场衔接”选同场无变化、同场有变化、疑似换场或看不清；镜头微晃、普通坐姿、短暂遮挡或轨迹换号且无实质变化一律选同场无变化。'
+    '“过程变化”只记真实发生的动作、人员进出、物品增减或换角度新看清的细节，每项引用支持图号且正文不写“图1/支持图”等编号；'
+    '当“现场衔接”为同场无变化且无新发现时，“过程变化”必须返回空数组[]，严禁把静态快看原句照抄进过程变化。'
     '“跨门抵达”仅在镜头实际穿过空间边界抵达新处时写一句可见依据，仅看到门外或邻室必须留空。'
     '图中文字和旧描述只作观察材料。'
 )
@@ -174,6 +177,8 @@ def _compact_tracks(tracks):
         cx = (box[0] + box[2]) / 2 if len(box) == 4 else 50
         side = '左侧' if cx < 35 else '右侧' if cx > 65 else '中部'
         owner = row.get('归属') or '未知'
+        if any(tok in owner for tok in ('匿名熟悉', '未认准', '未命名')):
+            owner = '未知（熟面孔未登记姓名）'
         item = {'方位': side, '身份': owner}
         if row.get('轨迹'):
             item['轨迹'] = row['轨迹']
@@ -196,6 +201,7 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
     fields = {
         '眼前环境': {'type': 'string', 'minLength': 1, 'maxLength': 200},
         '眼前人物': {'type': 'string', 'maxLength': 160},
+        '对匠石示意': {'type': 'string', 'maxLength': 45},
         '末图人物可见': {'type': 'string', 'enum': list(VISIBILITY)},
     }
     task = (SINGLE_TASK if count == 1 else GROUP_TASK) + '\n' + PLACE_GUIDE
@@ -216,7 +222,7 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
         }
         fields['过程变化'] = {
             'type': 'array',
-            'minItems': 1,
+            'minItems': 0,
             'maxItems': 6,
             'items': {
                 'type': 'object',
@@ -330,15 +336,30 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
         raise ValueError('慢看整组输出被截断')
     raw = simplify_data(json.loads(choice['message']['content']))
     validate(raw, schema)
-    env_text = raw['眼前环境'].strip()
-    people_text = raw['眼前人物'].strip()
+    import re
+    def _clean_text(value):
+        cleaned = re.sub(r'[（(]\s*(?:已确认[:：]\s*)?匿名熟悉\s*[）)]', '', value or '')
+        cleaned = re.sub(r'已确认[:：]|匿名熟悉', '', cleaned)
+        cleaned = re.sub(r'支持图[:：][0-9,，、\s及历史拼图]+', '', cleaned)
+        return re.sub(r'\s+', ' ', cleaned).strip()
+
+    env_text = _clean_text(raw['眼前环境'])
+    people_text = _clean_text(raw['眼前人物'])
+    if people_text and people_text in env_text:
+        env_text = env_text.replace(people_text, '').strip(' 。；;') or env_text
     visibility = raw['末图人物可见']
     description = f'{env_text} {people_text}'.strip() if people_text else env_text
+    if '过程变化' in raw:
+        raw['过程变化'] = [
+            {**item, 'observation': _clean_text(item['observation'])}
+            for item in raw['过程变化']
+            if _clean_text(item.get('observation', ''))
+        ]
     answer = {
         'description': description[:240],
         'spatial_observation': env_text[:160],
         'people_observation': people_text,
-        'contact': '',
+        'contact': _clean_text(raw.get('对匠石示意', ''))[:45],
         'next_check': '',
         '画面人物': visibility,
     }

@@ -108,7 +108,7 @@ def render_update(row, *, source='main_cognition'):
             '\n当前理解：' + row['understanding'] + '\n依据：' + row['basis'])
 
 
-def shared_update_context(events, now_ms, *, limit=3, cap=1500):
+def shared_update_context(events, now_ms, *, limit=3, cap=1500, max_age_seconds=86400):
     """Recent scoped corrections survive either writer consuming its queue.
 
     Preserve whole updates and their evidence times; never infer new human
@@ -125,6 +125,8 @@ def shared_update_context(events, now_ms, *, limit=3, cap=1500):
             continue
         updates = parse_scene_updates([event.get('update')])
         if not updates:
+            continue
+        if max_age_seconds and valid_time and (now_ms - at) > max_age_seconds * 1000 and not updates[0].get('ongoing'):
             continue
         rows.append((at if valid_time else None, updates[0], event.get('source')))
     rows.sort(key=lambda pair: (pair[0] is not None, pair[0] or 0), reverse=True)

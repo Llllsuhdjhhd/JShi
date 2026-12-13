@@ -41,6 +41,37 @@ class ProviderTimeout(ProviderFailure):
         RuntimeError.__init__(self, f'{context}：{self.reason}')
 
 
+_DYNAMIC_SCHEMA_RE = re.compile(r'(?:^|\n)(?:请严格按下面的 JSON Schema 输出：[^\n]*\n)?JSON Schema：[^\n]*')
+_DYNAMIC_TIME_RE = re.compile(r'(?:^|\n)【当前时间】[^\n]*')
+
+
+def _relocate_dynamic_tail(system_text: str, user_content):
+    """Move per-turn timestamps and dynamic schemas to user tail so online system prefix stays cacheable."""
+    moved = []
+
+    def _collect(match):
+        chunk = match.group(0).strip()
+        if chunk:
+            moved.append(chunk)
+        return ''
+
+    cleaned = _DYNAMIC_TIME_RE.sub(_collect, system_text)
+    cleaned = _DYNAMIC_SCHEMA_RE.sub(_collect, cleaned)
+    if not moved:
+        return system_text, user_content
+    cleaned = re.sub(r'\n{3,}', '\n\n', cleaned).strip()
+    times = [m for m in moved if m.startswith('【当前时间】')]
+    schemas = [m for m in moved if not m.startswith('【当前时间】')]
+    tail = '\n\n'.join([*times, *schemas])
+    if isinstance(user_content, str):
+        updated_user = f'{user_content}\n\n{tail}' if user_content else tail
+    elif isinstance(user_content, list):
+        updated_user = [*user_content, {'type': 'text', 'text': tail}]
+    else:
+        updated_user = user_content
+    return cleaned, updated_user
+
+
 class ProviderModel:
     # Short-route socket inactivity limit. Main cognition and background routes
     # pass their own limits; this is not an end-to-end latency guarantee.
@@ -307,8 +338,11 @@ class ProviderModel:
             'finish_reason': finish, 'response_format': response_format})
 
     def _messages(self, request):
+        system = build_system(request)
         content = model_user_content(request, build_user(request))
-        return [{'role':'system','content':build_system(request)}, {'role':'user','content':content}]
+        if (self.service or {}).get('protocol') != 'mlx':
+            system, content = _relocate_dynamic_tail(system, content)
+        return [{'role': 'system', 'content': system}, {'role': 'user', 'content': content}]
 
     def _generation_options(self, request):
         schema = getattr(request, 'output_schema', None)

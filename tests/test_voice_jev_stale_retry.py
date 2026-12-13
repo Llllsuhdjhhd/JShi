@@ -53,3 +53,52 @@ def test_foreign_stop_during_retry_does_not_inherit_new_epoch():
                     {'route': 'background'}])
     _, record, _ = judge(host)
     assert record['applied_epoch'] == 3 and record['applied_epoch'] != host.epoch
+
+
+def test_judge_envelope_prepare_step_timeout_degrades_cleanly(monkeypatch):
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import jshi.app.voice_judge as vj
+    from jshi.app.voice_judge import JudgeMaterial
+
+    monkeypatch.setattr(vj, 'PREPARE_STEP_TIMEOUT_S', 0.05)
+
+    def slow_pack(*args, **kwargs):
+        time.sleep(0.25)
+        raise AssertionError('should have timed out')
+
+    monkeypatch.setattr(vj, 'pack_input', slow_pack)
+    monkeypatch.setattr(vj, 'packet', lambda env, *a, **kw: {'input_id': env.input_id})
+
+    class FakeEnvScene:
+        def freeze(self, env, visual_field, **kw):
+            return env
+
+    utt = SimpleNamespace(
+        input_id='in1', text='你好匠石', start_ms=0, end_ms=500,
+        recorded_start_at_ms=1000, recorded_end_at_ms=1500, received_at_ms=1600,
+        speaker=SimpleNamespace(track_id='lux', object_id='lux', status='recognized', method='voiceprint_match', label='lux'),
+    )
+    host = SimpleNamespace(
+        session_id='s1', subject_id='stone', code_owner={}, process=SimpleNamespace(profiles=SimpleNamespace(list=lambda: ()), vision=Mock()),
+        wakeups=SimpleNamespace(pending_contact=lambda: None),
+        environment_scene=FakeEnvScene(),
+        interaction_feedback=SimpleNamespace(snapshot=lambda **kw: {'questions': []}),
+        voice_timings={}, reply_epochs={},
+        sound_code=lambda u: '', assign_code=lambda oid, lbl: 'P1', code_labels={},
+        batch_text=lambda utts: '你好匠石',
+        logged=[],
+        record=lambda kind, payload: host.logged.append((kind, payload)),
+    )
+    host._run_prepare_step = VoiceConversation._run_prepare_step.__get__(host)
+    host.process.vision.store = SimpleNamespace(
+        annotation_revision=lambda s: 1,
+        speech_face_samples=lambda *a, **kw: (),
+    )
+    judgment = JudgeMaterial((utt,), utt.speaker, False, None, 0.0, 0.0)
+    judgment.delivery = {}
+    judgment.snapshot = {}
+    asyncio.run(VoiceConversation._judge_envelope(host, judgment))
+    assert any(kind == 'jev_envelope_timeout' and payload['step'] == 'pack_input' for kind, payload in host.logged)
+    assert 'envelope' in judgment.delivery

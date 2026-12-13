@@ -258,7 +258,8 @@ def test_frame_handoff_through_voice_capture_and_text_page(process, store, monke
 @pytest.mark.parametrize(('field', 'reason', 'degree', 'expected'), [
     ({'initiative':'招呼'}, 'initial', 'high', '招呼'),
     ({'contact':'无明确招呼'}, 'initial', 'high', '首次观察当前现场'),
-    ({'contact':'无明确招呼'}, 'refresh', 'medium', '现场出现变化'),
+    ({'contact':'无明确招呼'}, 'refresh', 'high', '现场出现变化'),
+    ({'contact':'无明确招呼'}, 'refresh', 'medium', ''),
     ({'contact':'无明确招呼'}, 'refresh', 'low', ''),
     ({}, 'initial', 'high', ''),
 ])
@@ -529,3 +530,66 @@ def test_text_owner_saves_live_observation_without_another_perception_after_expi
     assert bool(wakes.pending_contact()) == (age < 12)
     now[0] += 13
     assert not wakes.claim(allow_timer=False)
+
+
+def test_field_question_not_burned_when_skipped_or_blocked(tmp_path, monkeypatch):
+    from jshi.situation.store import SituationStore
+    from jshi.situation import field_journal as journal
+    from jshi.subject.wakeups import WakeQueue
+
+    now = [200.0]
+    monkeypatch.setattr('jshi.app.visual_arrival.time', lambda: now[0])
+    sit = SituationStore(tmp_path / 'q_wake.db')
+    with sit._transaction(write=True) as db:
+        journal.initialize(db)
+        db.execute(
+            'insert into field_inputs(id,subject,session,source,event,part,captured,received,text,meta,lane,urgent,done) '
+            "values(1,'stone','sess-q','慢看','ev1','现场人物与关系',?,?,?,'{}','field',0,0)",
+            (now[0], now[0], '右侧男性正对镜头。'),
+        )
+        b1 = {'E1': {'id': 1, 'source': '慢看', 'captured': now[0], 'text': '右侧男性正对镜头。', 'meta': '{}', 'members': [1]}}
+        a1 = {'E1': [
+            {
+                '操作': '新增', '目标': '新', '类别': '人物现况', '对象': '右侧男性',
+                '内容': '右侧男性正对镜头。', '缺口': '称呼待定。', '依据性质': '目击',
+                '实见人体': True, '依据': ['E1'], '关联经过': [],
+                '细项': {'身份': '未知男性', '在场': '可见', '首次所见或入场': '', '位置': '右侧', '活动': '看着镜头', '去向及依据': ''},
+            },
+            {
+                '操作': '新增', '目标': '新', '类别': '疑问', '对象': '右侧男性',
+                '内容': '眼前看着我的男士我还没认出怎么称呼，要不要问一句？',
+                '缺口': '称呼未明。', '依据性质': '待核', '实见人体': False, '依据': ['E1'], '关联经过': [], '细项': {},
+            },
+        ]}
+        assert journal.commit_field(db, 'stone', 'sess-q', b1, {}, a1, 0)
+
+    wakes = WakeQueue(clock=lambda: now[0])
+    # Pre-seed an active pending_contact so the first commit notification is blocked by pending_contact()
+    wakes.offer('visual_contact', 'existing', '先前的视觉线索', fingerprint='fp-old', snapshot='snap-old', ttl=10.0)
+    conversation = SimpleNamespace(
+        session_id='sess-q', wakeups=wakes, pending_visual_question=None,
+        interaction_feedback=None, scene=None, session_started_at_ms=0,
+    )
+    visual = SimpleNamespace(
+        store=Mock(**{'_brief_scope.return_value': {'field_stream': 'cam', 'start_seq': 1}}),
+        field_organizer=SimpleNamespace(store=sit),
+    )
+    session = SimpleNamespace(accepting=True, capture_id='cam')
+    arrival = VisualArrival(
+        Mock(), 'stone', visual, SimpleNamespace(active=session),
+        conversation=lambda: conversation, busy=lambda: False, text_wakes=wakes,
+    )
+    arrival._last_live = ({'id': 'snap1', 'frame': 'f1', 'captured': now[0]}, {'field_stream': 'cam', 'start_seq': 1}, 'in1')
+
+    # Blocked by pending_contact -> question must NOT be marked seen
+    arrival._offer_field_question_from_latest('sess-q')
+    assert arrival._woken_field_questions[1] == {}
+
+    # Claim/expire the blocking contact and retry -> now it is offered and marked seen
+    wakes.claim(allow_timer=False)
+    wakes.cover_contact(SimpleNamespace(snapshot='snap-old'))
+    arrival._offer_field_question_from_latest('sess-q')
+    sig = wakes.pending_contact()
+    assert sig is not None and '眼前看着我的男士' in sig.description
+    assert len(arrival._woken_field_questions[1]) == 1
+

@@ -16,6 +16,8 @@ from jshi.voice.timing import input_stage, stage, report_safely
 from jshi.fast.material import shared_material
 from jshi.fast.record import judgment_record
 
+PREPARE_STEP_TIMEOUT_S = 4.0
+
 
 @dataclass
 class JudgeMaterial:
@@ -68,10 +70,11 @@ class VoiceJudgmentMixin:
         pending = self.process.pending_scene.snapshot(self.subject_id)
         if pending:
             material['慢思考片场尚待整理事件数'] = len(pending)
-        with self.jev_scene_store.lock:
-            pending_fast = len(self.jev_scene_store.state['events'])
-        if pending_fast:
-            material['快思考片场尚待整理事件数'] = pending_fast
+        if getattr(self, 'jev_scene_writer', None) is not None:
+            with self.jev_scene_store.lock:
+                pending_fast = len(self.jev_scene_store.state['events'])
+            if pending_fast:
+                material['快思考片场尚待整理事件数'] = pending_fast
         return material
 
     async def apply_reviewed_playback(self, reply_id, choice):
@@ -272,7 +275,14 @@ class VoiceJudgmentMixin:
                 owners = audio_owners(judgment.batch,self.code_owner,self.process.profiles)
                 return read_entry(self.process,self.subject_id,judgment.envelope,judgment.utterances,
                                   judgment.delivery['envelope'].get('environment'),owners)
-            judgment.situation = await asyncio.to_thread(read_situation)
+            try:
+                with stage(self.record, 'jev_envelope_read_situation', input_ids=[u.input_id for u in utterances]):
+                    judgment.situation = await asyncio.wait_for(
+                        asyncio.to_thread(read_situation), timeout=PREPARE_STEP_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                self.record('jev_envelope_timeout', {'step': 'read_situation', 'timeout_s': PREPARE_STEP_TIMEOUT_S,
+                                                     'input_ids': [u.input_id for u in utterances]})
+                judgment.situation = None
             if judgment.situation:
                 judgment.delivery['_situation_material'] = judgment.situation.material(four_sections=True,
                     scene_text=judgment.delivery.get('jev_scene',''),
@@ -411,6 +421,15 @@ class VoiceJudgmentMixin:
         if judgment.delivery['short_chat']['allowed']:
             judgment.delivery['short_chat']['person_code'] = self.assign_code(judgment.speaker.object_id, judgment.speaker.label)
 
+    async def _run_prepare_step(self, step: str, input_ids: list, fn, *args, default=None, fallback=None, **kwargs):
+        try:
+            with stage(self.record, f'jev_envelope_{step}', input_ids=input_ids):
+                return await asyncio.wait_for(asyncio.to_thread(fn, *args, **kwargs), timeout=PREPARE_STEP_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            self.record('jev_envelope_timeout', {
+                'step': step, 'timeout_s': PREPARE_STEP_TIMEOUT_S, 'input_ids': input_ids})
+            return fallback() if callable(fallback) else default
+
     async def _judge_envelope(self, judgment: JudgeMaterial):
         from jshi.core.person_names import known_names
         if judgment.envelope is None:
@@ -418,24 +437,36 @@ class VoiceJudgmentMixin:
                 self.session_id, judgment.utterances, judgment.speaker, self.batch_text(judgment.utterances))
         judgment.visual = getattr(self.process, 'vision', None)
         input_prepare_started = monotonic()
+        input_ids = [u.input_id for u in judgment.utterances]
         judgment.read_labels = getattr(getattr(judgment.visual, 'store', None), 'annotation_revision', None)
-        judgment.revision = await asyncio.to_thread(judgment.read_labels, self.subject_id) if judgment.read_labels else None
+        judgment.revision = (
+            await self._run_prepare_step('read_labels', input_ids, judgment.read_labels, self.subject_id)
+            if judgment.read_labels else None
+        )
 
         contact = self.wakeups.pending_contact() if judgment.envelope.source == 'voice' else None
-        judgment.envelope = await asyncio.to_thread(pack_input, judgment.envelope, judgment.visual, self.subject_id,
-                                                     contact_snapshots=(contact.first_snapshot, contact.snapshot) if contact else ())
+        judgment.envelope = await self._run_prepare_step(
+            'pack_input', input_ids, pack_input, judgment.envelope, judgment.visual, self.subject_id,
+            contact_snapshots=(contact.first_snapshot, contact.snapshot) if contact else (),
+            default=judgment.envelope,
+        )
         judgment.candidates_by_sample = []
         if judgment.visual and getattr(getattr(judgment.visual,'config',None), 'face_enabled', False):
-            samples = await asyncio.to_thread(judgment.visual.store.speech_face_samples, self.subject_id,
-                                             judgment.envelope.visual_snapshot_id, judgment.envelope.visual_field_anchor,
-                                             include_observation=True, include_frame=True)
+            samples = await self._run_prepare_step(
+                'speech_face_samples', input_ids, judgment.visual.store.speech_face_samples, self.subject_id,
+                judgment.envelope.visual_snapshot_id, judgment.envelope.visual_field_anchor,
+                include_observation=True, include_frame=True, default=(),
+            )
             for at, people, lone_face, observation, frame in samples:
                 judgment.candidates_by_sample.append((at, self._visible_candidates(people), lone_face, observation, frame))
         def prepare_packet():
             from jshi.core.person_names import visual_labels
             labels = visual_labels(self.process.profiles, self.code_owner) if judgment.visual else {}
             return packet(judgment.envelope, judgment.visual, self.subject_id, label=labels.get)
-        judgment.delivery['envelope'] = await asyncio.to_thread(prepare_packet)
+        judgment.delivery['envelope'] = await self._run_prepare_step(
+            'prepare_packet', input_ids, prepare_packet,
+            fallback=lambda: packet(judgment.envelope, None, self.subject_id),
+        )
         environment = judgment.delivery['envelope'].get('environment')
         if (contact and environment and self.wakeups.pending_contact() is contact
                 and environment['id'] in (contact.first_snapshot, contact.snapshot)

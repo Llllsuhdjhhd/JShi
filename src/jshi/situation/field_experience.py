@@ -13,6 +13,26 @@ PLACE_LIMIT = 100
 REVIEW_SECONDS = 600
 REVIEW_VERSIONS = 10
 FIELD_PERSON_CATEGORIES = frozenset({'身份与肖像', '活动与习惯', '概况'})
+GENERIC_PLACE_NAMES = frozenset({
+    '白墙室内空间', '白墙室内', '室内空间', '室内房间', '室内近景', '室内场所',
+    '深色短发成年男性', '匿名熟悉男性', '短发男性', '男性', '女性', '人物',
+})
+import re as _re
+_GENERIC_PLACE_RE = _re.compile(
+    r'^(?:.*(?:男性|女性|男子|女子|人物|近景|的室内|白墙室内(?:空间)?|室内空间|室内房间|室内场所|未知房间|未命名地点|所在位置待确认)|(?:带|有).{1,16}室内)$'
+)
+
+
+def is_generic_or_person_place(name, category=''):
+    cleaned = (name or '').strip()
+    cat = (category or '').strip()
+    if cat in ('人物', '人'):
+        return True
+    if not cleaned:
+        return True
+    if cleaned in GENERIC_PLACE_NAMES or _GENERIC_PLACE_RE.match(cleaned):
+        return True
+    return False
 
 
 def due(db, now):
@@ -127,13 +147,28 @@ def review(store, subject, ask):
         if not rows:
             return
         versions = {}
+        through = base
         for row in rows:
-            changes = [c for c in json.loads(row['changes']) if c.get('类别') != TRACK_KIND]
-            if versions and len(versions) + len(changes) > 16:
+            raw_changes = [
+                c for c in json.loads(row['changes'])
+                if c.get('类别') != TRACK_KIND and c.get('处置') not in ('刷新', '补记当时', '不写')
+            ]
+            # Deduplicate repeated edits to the same (kind, owner) within one version and cap oversized imports.
+            dedup = {}
+            for c in raw_changes:
+                dedup[(c.get('类别', ''), c.get('对象', ''))] = c
+            changes = list(dedup.values())[-5:]
+            if versions and len(versions) + len(changes) > 12:
                 break
             through = row['version']
             for change in changes:
+                if len(versions) >= 12:
+                    break
                 versions['V' + str(len(versions) + 1)] = change
+        if not versions:
+            with store._transaction(write=True) as wdb:
+                wdb.execute('insert or replace into field_review_cursor values(?,?)', (subject, through))
+            return
         ids = {n for c in versions.values() for n in c['依据']}
         sources = {
             r['id']: dict(r)
@@ -196,7 +231,7 @@ def review(store, subject, ask):
                 k: {
                     '来源': r['source'],
                     '采集月份': datetime.fromtimestamp(r['captured']).strftime('%Y-%m'),
-                    '内容': (meta[r['id']].get('原描述') or r['text'])[:400],
+                    '内容': (meta[r['id']].get('原描述') or r['text'])[:200],
                     '已关联档案': [owner_ref(*a) for a in anchors([meta[r['id']]])],
                 }
                 for k, r in evidence.items()
@@ -311,6 +346,8 @@ def review(store, subject, ask):
             if selected.startswith('新地点'):
                 if not a['称呼'] or a['操作'] != '新增':
                     raise ValueError('新增地点缺少称呼或事实')
+                if is_generic_or_person_place(a['称呼'], a.get('地点类型', '')):
+                    continue
                 p = new_places.setdefault(
                     selected,
                     {'id': None, 'kind': 'place', 'anchor': 'unit-' + uuid4().hex, 'name': a['称呼']},
@@ -389,10 +426,18 @@ def review(store, subject, ask):
             if a['操作'] == '新增':
                 if a['目标'] != '新' or not a['内容']:
                     raise ValueError('新增经验缺少事实')
-                db.execute(
-                    'insert into field_experiences(profile,category,content,basis) values(?,?,?,?)',
-                    (p['id'], a['类别'], a['内容'], pack(cited)),
-                )
+                duplicate = db.execute(
+                    'select id,basis from field_experiences where profile=? and category=? and content=? and active=1 limit 1',
+                    (p['id'], a['类别'], a['内容']),
+                ).fetchone()
+                if duplicate is not None:
+                    basis = list(dict.fromkeys(json.loads(duplicate['basis']) + cited))
+                    db.execute('update field_experiences set basis=? where id=?', (pack(basis), duplicate['id']))
+                else:
+                    db.execute(
+                        'insert into field_experiences(profile,category,content,basis) values(?,?,?,?)',
+                        (p['id'], a['类别'], a['内容'], pack(cited)),
+                    )
             else:
                 prior = old.get(a['目标'])
                 if not prior or prior[0] != selected:

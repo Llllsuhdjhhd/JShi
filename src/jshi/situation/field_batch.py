@@ -4,7 +4,7 @@ from collections import defaultdict
 
 from . import field_tracks
 
-WINDOW = 20.0
+WINDOW = 4.0
 ROUND_LIMIT = {'快看': 5, '慢看': 1}
 CARRY_LIMIT = 16
 
@@ -34,12 +34,16 @@ def choose(db, now):
     pending = db.execute("""select * from field_inputs where lane='field' and done=0
                           and retry<=? order by received,id""", (now,))
     groups = defaultdict(list)
+    latest_session = {}
     for record in pending:
         row = dict(record)
         meta = json.loads(row['meta'])
         family = _family(row, meta)
         isolation = (row['source'], row['event']) if row['isolated_retry'] else ()
         groups[row['subject'], row['session'], meta.get('capture_id', ''), family, isolation].append(row)
+        prev = latest_session.get(row['subject'])
+        if prev is None or (row['received'], row['id']) > prev[0]:
+            latest_session[row['subject']] = ((row['received'], row['id']), row['session'])
     options = []
     for (subject, session, capture, family, _), rows in groups.items():
         first = rows[0]
@@ -58,13 +62,14 @@ def choose(db, now):
                 "and id<? and lane='field' limit 1", (subject,session,first['id'])).fetchone() if not visual else None
             bootstrap = not initialized and (visual or family == '专项' and not has_earlier)
             deadline = first['received'] + (0 if bootstrap else WINDOW)
-            reason = '首轮建立现场' if bootstrap else '普通材料等待20秒'
+            reason = '首轮建立现场' if bootstrap else f'普通材料等待{int(WINDOW)}秒'
             trigger = next((row for row in rows if row['source'] in ROUND_LIMIT), first) if bootstrap else first
-        options.append((0 if urgent else 1, deadline, first['id'], reason, family, rows, trigger))
-    due = [option for option in options if option[1] <= now]
+        is_latest_sess = 0 if (latest_session.get(subject) or (None, ''))[1] == session else 1
+        options.append((is_latest_sess, 0 if urgent else 1, deadline, first['id'], reason, family, rows, trigger))
+    due = [option for option in options if option[2] <= now]
     if not due:
-        return None, min((o[1]-now for o in options), default=None)
-    _, _, _, reason, family, rows, trigger = min(due)
+        return None, min((o[2]-now for o in options), default=None)
+    _, _, _, _, reason, family, rows, trigger = min(due)
     if family == '观察':
         meta = json.loads(trigger['meta'])
         keep = {}

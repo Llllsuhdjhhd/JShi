@@ -78,11 +78,60 @@ def _first_json_object(text: str) -> str:
     return text[start:]
 
 
+def _repair_json_syntax(text: str) -> str:
+    """Losslessly fix trailing commas and missing closing brackets outside strings."""
+    start = text.find("{")
+    if start < 0:
+        return text
+    src = text[start:]
+    chars: list[str] = []
+    stack: list[str] = []
+    in_string = False
+    escaped = False
+    closing = {"{": "}", "[": "]"}
+    for ch in src:
+        if in_string:
+            chars.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            chars.append(ch)
+        elif ch in closing:
+            stack.append(closing[ch])
+            chars.append(ch)
+        elif ch in ("}", "]"):
+            j = len(chars) - 1
+            while j >= 0 and chars[j].isspace():
+                j -= 1
+            if j >= 0 and chars[j] == ",":
+                del chars[j]
+            if stack and stack[-1] == ch:
+                stack.pop()
+            chars.append(ch)
+        else:
+            chars.append(ch)
+    if stack:
+        j = len(chars) - 1
+        while j >= 0 and chars[j].isspace():
+            j -= 1
+        if j >= 0 and chars[j] == ",":
+            del chars[j]
+        chars.extend(reversed(stack))
+    return "".join(chars)
+
+
 def parse_json_object(text: str) -> Mapping[str, Any]:
     """把模型返回文本解析为 JSON 对象；容忍 Markdown 围栏与前后缀，失败抛 ``SkillError``。"""
     raw = (text or "").strip()
     stripped = _strip_markdown_fences(raw)
-    for candidate in (raw, stripped, _first_json_object(stripped)):
+    first_obj = _first_json_object(stripped)
+    for idx, candidate in enumerate((raw, stripped, first_obj, _repair_json_syntax(first_obj))):
         candidate = (candidate or "").strip()
         if not candidate:
             continue
@@ -90,7 +139,7 @@ def parse_json_object(text: str) -> Mapping[str, Any]:
             data = json.loads(candidate)
         except (ValueError, json.JSONDecodeError):
             continue
-        if isinstance(data, dict):
+        if isinstance(data, dict) and (data or idx < 3):
             from jshi.simplified import simplify_data
             return simplify_data(data)
     raise SkillError(f"non-JSON skill output: {raw[:120]!r}")

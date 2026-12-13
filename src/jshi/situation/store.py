@@ -244,10 +244,17 @@ class SituationStore:
                 commit;
             """)
             review.initialize(c)
+        try:
+            with closing(sqlite3.connect(self.path, timeout=30)) as c:
+                c.execute('pragma journal_mode=wal')
+                c.execute('pragma synchronous=normal')
+        except sqlite3.Error:
+            pass
 
     def _connect(self):
         c = sqlite3.connect(self.path, timeout=30, isolation_level=None)
         c.row_factory = sqlite3.Row
+        c.execute('pragma busy_timeout=30000')
         return c
 
     @contextmanager
@@ -526,15 +533,16 @@ class SituationStore:
                 current_questions = [{'text':r['text'],'state':r.get('question_state','待弄清')} for r in state['facts'].values() if r['kind']=='疑问']
                 for item in uncovered(state):
                     detail_fields.append({'name':item['来源']+' · '+item['采集'],'value':item['线索'],'group':item['状态']})
-            records = {(r['source'],r['event'],r['section']):r for r in environment.get('environment_material',())}
-            for section,summary in assessment.get('概况',{}).items():
-                for r in summary.get('basis',()):
-                    records.setdefault((r['source'],r['event'],section),{**r,'section':section})
-            for row in sorted(records.values(),key=lambda row:row['at'],reverse=True):
-                stamp = datetime.fromtimestamp(row['at']).strftime('%m-%d %H:%M:%S')
-                scope = '本次会话' if row['session']==session_id else '此前会话'
-                detail_fields.append({'name':f"{stamp} {row['source']} · {row['section']}",'value':row['text'],
-                                      'group':scope+'的采集与整理依据','evidence':row.get('evidence',[row['event']])})
+            else:
+                records = {(r['source'],r['event'],r['section']):r for r in environment.get('environment_material',())}
+                for section,summary in assessment.get('概况',{}).items():
+                    for r in summary.get('basis',()):
+                        records.setdefault((r['source'],r['event'],section),{**r,'section':section})
+                for row in sorted(records.values(),key=lambda row:row['at'],reverse=True):
+                    stamp = datetime.fromtimestamp(row['at']).strftime('%m-%d %H:%M:%S')
+                    scope = '本次会话' if row['session']==session_id else '此前会话'
+                    detail_fields.append({'name':f"{stamp} {row['source']} · {row['section']}",'value':row['text'],
+                                          'group':scope+'的采集与整理依据','evidence':row.get('evidence',[row['event']])})
             return {'revision': head['revision'],'field_version':assessment.get('version',0),
                     'sections':view,'detail_fields':detail_fields,
                     'questions': current_questions,

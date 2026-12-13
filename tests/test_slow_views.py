@@ -14,6 +14,7 @@ def model_reply(payload, **changes):
     response = {
         '眼前环境': '窗在门左边。',
         '眼前人物': '',
+        '对匠石示意': '',
         '末图人物可见': '未见',
     }
     if '现场衔接' in fields:

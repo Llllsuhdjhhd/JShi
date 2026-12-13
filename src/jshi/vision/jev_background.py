@@ -30,6 +30,7 @@ class BriefWorker:
         self.frame_tracks = None
         self.contacts = ContactContinuity()
         self.five_frame_schedules = {}
+        self._last_submitted_text = {}
 
     def _deadline(self, captured, *, window=False):
         budget = self.config.five_frame_deadline_seconds if window else self.config.brief_deadline_seconds
@@ -181,9 +182,30 @@ class BriefWorker:
             if review and self.on_track_review:
                 self.on_track_review(subject, frame, review)
             if self.on_material and prepared.kind != 'same' and (structured or text != '未见明显变化'):
-                if material is not None:
+                summary = prepared.context.get('环境场检查摘要')
+                has_field = bool(getattr(summary, 'facts', None))
+                no_change = (
+                    isinstance(material, dict)
+                    and material.get('suggestion') == '无'
+                    and not material.get('urgent')
+                    and not contact_text
+                    and has_field
+                )
+                last_sent = self._last_submitted_text.get(subject)
+                same_text = bool(
+                    last_sent
+                    and last_sent[0] == text
+                    and abs(scope['captured'] - last_sent[1]) <= 30.0
+                    and not (isinstance(material, dict) and material.get('urgent'))
+                    and not contact_text
+                )
+                if no_change or same_text:
+                    pass
+                elif material is not None:
+                    self._last_submitted_text[subject] = (text, scope['captured'])
                     self.on_material(subject,frame,scope['captured'],'快看',{**material,'capture_id':scope['capture_id'],'observed_since':prepared.since})
                 elif not structured:
+                    self._last_submitted_text[subject] = (text, scope['captured'])
                     self.on_material(subject,frame,scope['captured'],'快看',{section:text,'observed_since':prepared.since,'capture_id':scope['capture_id'],'evidence':list(prepared.frames)})
         if not saved or self.closed or not self.on_contact:
             return

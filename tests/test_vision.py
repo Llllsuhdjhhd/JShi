@@ -1529,7 +1529,7 @@ def test_shared_primary_with_cloud_fallback_preserves_event_across_busy_windows(
     from jshi.models.mlx_scheduler import LocalQueueBusy
     from jshi.vision.brief_model import BriefModel
     from jshi.vision.config import MLX_ENDPOINT, MLX_MODEL
-    current_reply = {'眼前环境': '桌上的灯。', '眼前人物': '', '末图人物可见': '未见'}
+    current_reply = {'眼前环境': '桌上的灯。', '眼前人物': '', '对匠石示意': '', '末图人物可见': '未见'}
 
     cfg = replace(store.config, endpoint=MLX_ENDPOINT, model=MLX_MODEL)
     local = SimpleNamespace(service={'protocol':'mlx', 'endpoint':MLX_ENDPOINT}, name=MLX_MODEL)
@@ -1576,7 +1576,7 @@ def test_switch_during_mlx_admission_skips_old_segments_and_queued_events(store)
     from jshi.models.mlx_scheduler import background_slot, quick_look
     from jshi.vision.config import MLX_ENDPOINT, MLX_MODEL
     from tests.test_segmented_vision import reply
-    current_reply = {'眼前环境': '桌上的灯。', '眼前人物': '', '末图人物可见': '未见'}
+    current_reply = {'眼前环境': '桌上的灯。', '眼前人物': '', '对匠石示意': '', '末图人物可见': '未见'}
 
     cfg = replace(store.config, endpoint=MLX_ENDPOINT, model=MLX_MODEL)
     admission, done = Event(), Event()
@@ -1617,7 +1617,7 @@ def test_switch_after_current_segment_does_not_send_historical_comparison(store)
     from types import SimpleNamespace
     from tests.test_segmented_vision import reply
     from jshi.vision.config import MLX_ENDPOINT, MLX_MODEL
-    current_reply = {'眼前环境': '桌上的灯。', '眼前人物': '', '末图人物可见': '未见'}
+    current_reply = {'眼前环境': '桌上的灯。', '眼前人物': '', '对匠石示意': '', '末图人物可见': '未见'}
 
     calls = []
     def transport(payload):
@@ -1688,7 +1688,7 @@ def test_manual_attachments_survive_live_source_switch_without_waking_camera(sto
     from threading import Event
     from tests.test_segmented_vision import reply
     from jshi.vision.config import MLX_ENDPOINT, MLX_MODEL
-    current_reply = {'眼前环境': '桌上的灯。', '眼前人物': '', '末图人物可见': '未见'}
+    current_reply = {'眼前环境': '桌上的灯。', '眼前人物': '', '对匠石示意': '', '末图人物可见': '未见'}
 
     cfg = replace(store.config, endpoint=MLX_ENDPOINT, model=MLX_MODEL)
     model = VisionModel(cfg, transport=lambda payload: reply(current_reply))

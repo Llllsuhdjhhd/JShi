@@ -234,6 +234,12 @@ class VisionStore:
                 c.execute('alter table frames add column environment_sample integer not null default 1')
             if 'person_sample' not in {r[1] for r in c.execute('pragma table_info(frames)')}:
                 c.execute('alter table frames add column person_sample integer not null default 1')
+        try:
+            with closing(sqlite3.connect(self.path, timeout=10)) as c:
+                c.execute('pragma journal_mode=wal')
+                c.execute('pragma synchronous=normal')
+        except sqlite3.Error:
+            pass
 
     def set_capture(self, subject, capture_id):
         """Switch the live view atomically. Historical frames and bindings keep their IDs."""
@@ -496,6 +502,8 @@ class VisionStore:
     def db(self):
         with closing(sqlite3.connect(self.path, timeout=10)) as c, c:
             c.row_factory = sqlite3.Row
+            c.execute('pragma busy_timeout=10000')
+            c.execute('pragma synchronous=normal')
             yield c
 
     def prepare_image(self, data, *, with_preview=False):
@@ -1578,6 +1586,8 @@ class VisionStore:
         codes = {oid:code for code,oid in object_codes}
         analysis = []
         for row in s.get('analysis', ()):
+            if row.get('module') == 'local_detection' and s.get('detections'):
+                continue
             value = {k:row[k] for k in ('module', 'observed_at', 'status', 'result') if k in row}
             if isinstance(value.get('observed_at'), (int,float)):
                 value['observed_at'] = round(value['observed_at']) if value['observed_at'] > 0 else None
@@ -1586,6 +1596,8 @@ class VisionStore:
                     {**{k:v for k,v in face.items() if k != 'object_id'},
                      **({'person':codes[face['object_id']]} if face.get('object_id') in codes else {})}
                     for face in value['result']['faces']]}
+            if value.get('module') == 'fixed_room' and isinstance(value.get('result'), dict) and 'views' in value['result']:
+                value['result'] = {k: v for k, v in value['result'].items() if k != 'views'}
             analysis.append(value)
         field = s.get('field') or {}
         record = ''

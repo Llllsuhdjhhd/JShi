@@ -781,11 +781,13 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             if handoff:
                 user += '\n\n' + blocks(handoff.items())
             return call(stage, system, user, output)
+        has_env_field = bool(extension and extension.get('当前环境场'))
         if mode == 'split':
             from .jev_material import split_entry_text
-            return with_situation('voice_jev_entry', split_instruction(compact=compact_reply), split_entry_text(snapshot))
+            return with_situation('voice_jev_entry', split_instruction(compact=compact_reply),
+                                  split_entry_text(snapshot, has_environment_field=has_env_field))
         from .jev_prompts import SPLIT_FRONT_INSTRUCTION
-        user = entry_text(snapshot) + '\n\n' + blocks([('回应许可与材料可用性', {
+        user = entry_text(snapshot, has_environment_field=has_env_field) + '\n\n' + blocks([('回应许可与材料可用性', {
             'short_chat': snapshot['short_chat'], 'waiting': snapshot['waiting'], **snapshot['availability']})])
         return with_situation('voice_jev' if combined else 'voice_jev_entry',
                     combined_instruction() if combined else ENTRY_INSTRUCTION + '\n\n' + SPLIT_FRONT_INSTRUCTION, user)

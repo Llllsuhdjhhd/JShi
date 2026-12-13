@@ -1,5 +1,6 @@
 """Time-bounded visual attention within one capture."""
 from itertools import groupby
+import json
 from typing import NamedTuple
 
 from jshi.core.media import VISUAL_CONTACT_SECONDS
@@ -61,13 +62,36 @@ def visual_cue(environment):
         return cue
     if field and environment.get('reason') == 'initial':
         return '首次观察当前现场'
-    if field and environment.get('change_degree') in ('medium', 'high'):
+    if field and environment.get('change_degree') == 'high':
         return '现场出现变化'
     return ''
 
 
 def contact_context(cue):
-    return '现场观察线索：' + cue + '。结合此前互动、当前人物与环境，自行判断此刻是否参与以及如何表达。'
+    raw = (cue or '').strip()
+    if '检测到人' in raw or '入镜' in raw:
+        trigger = '人物重新入镜'
+        question = '刚有人重新回到镜头前，结合旧环境场与之前聊过的话，现在该如何自然打招呼或接上？'
+    elif '首次' in raw:
+        trigger = '首次照面'
+        question = '刚看清眼前现场，结合画面里是否有人在场，现在是否适合自然打招呼？'
+    elif '现场出现变化' in raw:
+        trigger = '现场明显变化'
+        question = '眼前画面刚发生明显变化，现在是否需要自然反应或确认一下？'
+    else:
+        trigger = '面向匠石互动'
+        question = '对方刚才明显面向我做出了互动举动，我现在该如何得体回应？'
+    payload = {
+        '触发': trigger,
+        '眼前刚发生': raw,
+        '当前处境问题': question,
+    }
+    return (
+        '【即时视觉处境问题】'
+        + json.dumps(payload, ensure_ascii=False)
+        + '\n环境场可能滞后5至15秒，瞬时反应请以本帧所见与待整理证据为准；'
+          '结合此前交往判断此刻是否适合自然打招呼或回应，时机不合适选 quiet。'
+    )
 
 
 class ContactContinuity:
