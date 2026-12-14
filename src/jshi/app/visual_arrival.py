@@ -98,6 +98,38 @@ class VisualArrival:
                 return True
         return False
 
+    def _face_identity_state(self, environment):
+        """Current frame's face identity: confirmed name, unknown, or still unstable."""
+        from jshi.vision.evidence import frame_faces
+        faces = frame_faces(
+            environment.get('analysis', ()), environment.get('frame', ''),
+            environment.get('captured'),
+        )
+        if not faces:
+            return 'unknown', ''
+        if any(
+            face.get('ambiguous') or face.get('track_disagreement')
+            or face.get('basis') == '人体轨迹延续'
+            for face in faces
+        ):
+            return 'unstable', ''
+        named = [
+            face for face in faces
+            if face.get('face') and face.get('object_id') and not face.get('ambiguous')
+        ]
+        if len(faces) != 1 or len(named) != 1:
+            return 'unknown', ''
+        profiles = getattr(self.process, 'profiles', None)
+        profile = None
+        if profiles is not None and callable(getattr(profiles, 'get', None)):
+            try:
+                profile = profiles.get(named[0]['object_id'])
+            except Exception:
+                profile = None
+        label = profile.get('label') if isinstance(profile, dict) else getattr(profile, 'label', '')
+        label = label.strip() if isinstance(label, str) else ''
+        return ('confirmed', label) if label else ('unknown', '')
+
     def _initial_greeting_cue(self, conversation, environment):
         session_id = getattr(conversation, 'session_id', '')
         if not isinstance(session_id, str) or not session_id:
@@ -132,18 +164,36 @@ class VisualArrival:
             return ('', '')
         if captured - first_at < 3.0:
             return ('', '')
+        identity_state, label = self._face_identity_state(environment)
+        if identity_state == 'unstable' and captured - first_at < 6.0:
+            return ('', '')
         greeted.add(session_id)
         seen_text = (environment.get('description') or '').strip() or '镜头前已有可见人物在场'
-        payload = {
-            '触发': '初次照面·尚未打招呼',
-            '眼前刚发生': seen_text[:80],
-            '当前处境问题': '眼前已经有人在场，而这轮我们还没打过招呼；结合画面与已有认识，现在是否适合自然 say hello？',
-        }
+        if identity_state == 'confirmed':
+            problem = f'眼前已经有人在场，已认出是{label}；结合画面与已有认识，现在是否适合自然打个招呼？'
+            payload = {
+                '触发': '初次照面·尚未打招呼',
+                '眼前刚发生': seen_text[:80],
+                '身份状态': '已确认',
+                '人物': label,
+                '当前处境问题': problem,
+            }
+            notice = ''
+        else:
+            problem = '眼前已经有人在场，而这轮我们还没打过招呼；眼前人的身份尚未确认，现在是否适合自然打个普通招呼？'
+            payload = {
+                '触发': '初次照面·尚未打招呼',
+                '眼前刚发生': seen_text[:80],
+                '身份状态': '未确认',
+                '当前处境问题': problem,
+            }
+            notice = '当前身份尚未确认，只作普通问候；不要问以前是否见过，也不要猜姓名或称呼。'
         cue_text = (
             '【即时视觉处境问题】'
             + json.dumps(payload, ensure_ascii=False)
             + '\n环境场可能滞后5至15秒，瞬时反应请以本帧所见与待整理证据为准；'
               '时机自然就简短打招呼，不合适选 quiet。'
+            + ('\n' + notice if notice else '')
         )
         return (cue_text, f'initial_greet:{session_id}')
 

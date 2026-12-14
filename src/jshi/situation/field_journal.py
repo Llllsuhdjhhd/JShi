@@ -317,6 +317,46 @@ def describe_fact(row):
     return out
 
 
+def _saved_visual_identity(row):
+    """Program-owned visual identity stored on a person fact, if confirmed."""
+    raw = row.get('details') if isinstance(row, dict) else None
+    if isinstance(raw, str):
+        try:
+            details = json.loads(raw or '{}')
+        except (TypeError, ValueError):
+            details = {}
+    else:
+        details = raw if isinstance(raw, dict) else {}
+    visual = details.get('视觉身份')
+    if not isinstance(visual, dict) or visual.get('状态') != '已确认':
+        return ''
+    return str(visual.get('称呼') or '').strip()
+
+
+def _visual_identity(binding, labels=None, previous=None, previous_owner=None):
+    """Derive the current visible identity from the program-owned track segment.
+
+    Speaker attribution and cross-segment continuity are deliberately separate
+    from this verdict: a voiceprint candidate for another person (or a gap about
+    which utterance belongs to whom) must not turn a confirmed visible person
+    into an unknown one.
+    """
+    if not isinstance(binding, dict) or binding.get('alternatives'):
+        return previous if isinstance(previous, dict) and previous.get('称呼') else None
+    segment = binding.get('segment') or {}
+    owner = binding.get('visual_owner')
+    if not owner and binding.get('state') == '本段对应' and not binding.get('alternatives'):
+        owner = segment.get('confirmed_owner')
+    if not owner:
+        return None
+    label = str((labels or {}).get(owner) or '').strip()
+    if not label and isinstance(previous, dict) and (not previous_owner or previous_owner == owner):
+        label = str(previous.get('称呼') or '').strip()
+    if not label:
+        return None
+    return {'称呼': label, '状态': '已确认'}
+
+
 def clarity_header(state):
     """One-line situational clarity header so fast/slow thinking knows its grounding confidence."""
     facts_rows = list((state.get('facts') or {}).values())
@@ -334,8 +374,15 @@ def clarity_header(state):
         place_text = '未知'
     people = [r for r in facts_rows if r.get('kind') == '人物现况']
     if people:
-        known = [r['owner'] for r in people if r.get('basis') != '待核' and not r.get('gap')]
-        unknown_count = len(people) - len(known)
+        known, unknown_count = [], 0
+        for row in people:
+            label = _saved_visual_identity(row)
+            if label:
+                known.append(label)
+            elif row.get('basis') != '待核' and not row.get('gap'):
+                known.append(row['owner'])
+            else:
+                unknown_count += 1
         parts = []
         if known:
             parts.append('、'.join(known[:3]))
@@ -600,6 +647,7 @@ _UNKNOWN_ID_TOKENS = (
     '不确定', '未定', '访客', '成年', '男性', '女性', '男子',
     '女子', '人物', '男士', '女士', '熟悉',
 )
+_SPEAKER_ATTRIBUTION_TOKENS = ('说话人', '同一性', '谁说的', '声音归属', '声纹')
 _CHILD_TOKENS = ('男孩', '女孩', '男童', '女童', '小孩', '儿童', '幼童', '少年', '少女', '宝宝', '孩子')
 _FEMALE_ADULT_TOKENS = ('女性', '女子', '女士', '女人', '妈妈', '母亲', '阿姨', '大姐', '姑娘')
 _MALE_ADULT_TOKENS = ('男性', '男子', '男士', '男人', '胡茬', '小胡', '胡须', '爸爸', '父亲', '大叔', '小伙')
@@ -635,7 +683,9 @@ def _identity_cues(details=None, track_binding=None, text='', owner=''):
     if isinstance(seg, dict) and seg.get('confirmed_owner'):
         cues.add(str(seg['confirmed_owner']).strip().lower())
     id_text = (details or {}).get('身份', '') if isinstance(details, dict) else ''
-    scan = ' '.join((id_text, owner or '', text or ''))
+    visual = (details or {}).get('视觉身份') if isinstance(details, dict) else None
+    visual_name = visual.get('称呼', '') if isinstance(visual, dict) else ''
+    scan = ' '.join((id_text, str(visual_name or ''), owner or '', text or ''))
     for tok in _ASCII_NAME_RE.findall(scan):
         low = tok.lower()
         if low not in {'unknown', 'none', 'null'} and not re.fullmatch(r'[tfmqes]\d+', low):
@@ -760,7 +810,7 @@ def only_track_number(owner):
     return re.fullmatch(r'(?:T\d+|轨迹\s*T?\d+)', owner.strip(), re.IGNORECASE) is not None
 
 
-def commit_field(db, subject, session, batch, targets, actions, base_version):
+def commit_field(db, subject, session, batch, targets, actions, base_version, *, labels=None):
     if version(db, subject) != base_version:
         return False
     number = base_version + 1
@@ -884,6 +934,21 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
                         }
                     )
                     continue
+            prior_visual = None
+            prior_owner = ''
+            if target:
+                try:
+                    prior_visual = json.loads(current['details'] or '{}').get('视觉身份')
+                except (TypeError, ValueError):
+                    prior_visual = None
+                try:
+                    prior_binding = json.loads(current['track_binding'] or 'null')
+                except (TypeError, ValueError):
+                    prior_binding = None
+                if isinstance(prior_binding, dict):
+                    prior_owner = prior_binding.get('visual_owner') or ''
+                    if not prior_owner and prior_binding.get('state') == '本段对应':
+                        prior_owner = (prior_binding.get('segment') or {}).get('confirmed_owner') or ''
             seen = stamp if item['实见人体'] and item['类别'] == '人物现况' else None
             first_seen = min(r.get('start', r['captured']) for r in cited) if seen else None
             if target:
@@ -954,6 +1019,38 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
                 db.execute('update field_facts set selected_quotes=? where id=?',(pack(selected[-4:]),ident))
             if binding := item.get('轨迹对应'):
                 db.execute('update field_facts set track_binding=? where id=?', (pack(binding),ident))
+            if item['类别'] == '人物现况':
+                stored = db.execute(
+                    'select details,track_binding from field_facts where id=?', (ident,)
+                ).fetchone()
+                try:
+                    visual_details = json.loads(stored['details'] or '{}')
+                except (TypeError, ValueError):
+                    visual_details = {}
+                try:
+                    effective_binding = json.loads(stored['track_binding'] or 'null')
+                except (TypeError, ValueError):
+                    effective_binding = None
+                visual = _visual_identity(
+                    effective_binding, labels,
+                    visual_details.get('视觉身份') or prior_visual, prior_owner,
+                )
+                visual_changed = False
+                if visual:
+                    if visual_details.get('视觉身份') != visual:
+                        visual_details['视觉身份'] = visual
+                        visual_changed = True
+                    if visual_details.get('身份') != visual['称呼']:
+                        visual_details['身份'] = visual['称呼']
+                        visual_changed = True
+                elif item.get('轨迹对应') is not None and '视觉身份' in visual_details:
+                    visual_details.pop('视觉身份', None)
+                    visual_changed = True
+                if visual_changed:
+                    db.execute(
+                        'update field_facts set details=? where id=?',
+                        (pack(visual_details), ident),
+                    )
             if slot := item.get('本批经过'):
                 event_ids.setdefault(slot, []).append(ident)
             if item['类别'] == '经过':
@@ -1043,7 +1140,7 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
             if confirmed_names and not has_unconfirmed_person:
                 identity_q_markers = ('还没认准', '怎么称呼', '未认准', '未确认身份', '他是谁', '她是谁', '叫什么')
                 open_qs = db.execute(
-                    "select id,owner,text from field_facts where subject=? and session=? and kind='疑问' and active=1",
+                    "select id,owner,text,gap from field_facts where subject=? and session=? and kind='疑问' and active=1",
                     (subject, session),
                 ).fetchall()
                 resolved_qs = [
@@ -1051,6 +1148,10 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
                     for q in open_qs
                     if any(marker in (q['text'] or '') for marker in identity_q_markers)
                     and not any(place_word in (q['owner'] or '') for place_word in ('地点', '所在场所', '房间', '场所'))
+                    and not any(
+                        token in (q['text'] or '') or token in (q['gap'] or '')
+                        for token in _SPEAKER_ATTRIBUTION_TOKENS
+                    )
                 ]
                 if resolved_qs:
                     db.executemany(

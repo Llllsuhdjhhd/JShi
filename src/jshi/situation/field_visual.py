@@ -23,7 +23,7 @@ TASK = (
     '把人对应到引文同期的一个轨迹段，说明哪处位置、移动方向或外观支持对应；缺少依据选未定。'
     '只在所引采集时段内对应。交叉、重检或换镜头后归属接不上，标待核，保留各段可见的动作。'
     '每条经过当场选择参与者的那一句人物引文；可选多位。跨过边界、在门边停下分别判断。站在边上旁观的人不用选。'
-    '同一人物栏只写一个人。几个人的合称只写关系、经过或疑问。不同引文用词可以不同，须能指出是同一段动作。'
+    '同一人物栏只写一个人。几个人的合称只写关系、经过或疑问。人物现况的「身份」只写画面中这个人的身份；声纹属于谁、画外另一人的发言归属不确定，只记在对应经过或疑问里。程序已按轨迹段确认的容貌身份优先，不能因为同场另一人的声纹候选把画面人物改写成待核，也不能把别人的话写进此人的自述。不同引文用词可以不同，须能指出是同一段动作。'
     '人物栏的关联经过只选已建立的旧经过。本段的对应强度只回答这一时段能否对上，未知姓名无需降低本段对应的强度。'
     '按采集时刻接续近半小时变化。回顾相关环境和人物此前的位置、关系和动作。若是此前变化的延续选其H号；新段或无法接上选无，把断点写入缺口。'
     '同一事实选最合适的一栏。人物原话如果只描述动作、未能单独辨出人物，留空；归属疑问应写明缺什么依据。'
@@ -299,6 +299,10 @@ def settle(ask, material, batch, targets, *, segments=None, predecessors=None):
                     owner = item['对象'].strip()
                 if code in disputed:
                     binding['reason'] = joined(reason, '同一时段同一轨迹被指给两个不同人物。')
+                if segment and code not in disputed and segment.get('confirmed_owner'):
+                    # Keep the current visual identity independent of the
+                    # speaker/continuity verdict stored in binding['state'].
+                    binding['visual_owner'] = segment['confirmed_owner']
                 if binding['state'] == '待核' and (segment or previous and previous['kind']=='人物现况'):
                     previous = None
                     item['缺口'] = joined(item['缺口'], '前后是否同一人仍待核。')

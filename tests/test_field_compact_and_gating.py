@@ -724,7 +724,10 @@ def test_contact_context_and_event_driven_initial_greeting(tmp_path, monkeypatch
             'id': f'v-{frame_id}', 'frame': frame_id, 'captured': at, 'described_at': at,
             'description_frame': frame_id, 'description': '室内人物看着镜头。',
             'model': 'local', 'reason': 'quick',
-            'analysis': [{'module': 'face', 'result': {'faces': [{'face': 'F1', 'object_id': ''}]}}],
+            'analysis': [{
+                'module': 'face', 'status': 'completed', 'frame': frame_id, 'observed_at': at,
+                'result': {'faces': [{'face': 'F1', 'object_id': ''}]},
+            }],
         }
         asyncio.run(arrival.deliver(env, {'observation_only': True}))
         return wakes.pending.get('visual_contact')
@@ -733,9 +736,68 @@ def test_contact_context_and_event_driven_initial_greeting(tmp_path, monkeypatch
     contact = send_frame('g2', 2003.5)       # >= 3s dwell fires event-driven initial say hello
     assert contact is not None
     assert '初次照面·尚未打招呼' in contact.description
+    payload = json.loads(
+        contact.description.split('【即时视觉处境问题】', 1)[1].split('\n', 1)[0]
+    )
+    assert payload['身份状态'] == '未确认'
+    assert '不要问以前是否见过' in contact.description
     assert wakes.cover_contact(contact)
     now[0] = 2020.0
     assert send_frame('g3', 2019.0) is None  # fires at most once per session
+
+
+def test_event_driven_initial_greeting_waits_for_ambiguous_face_then_uses_confirmed_name(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from jshi.app.visual_arrival import VisualArrival
+    from jshi.subject.wakeups import WakeQueue
+
+    now = [3000.0]
+    monkeypatch.setattr('jshi.app.visual_arrival.time', lambda: now[0])
+    wakes = WakeQueue(clock=lambda: now[0])
+    sit_store = SituationStore(tmp_path / 'greet-ambiguous.db')
+    with sit_store._transaction(write=True) as db:
+        journal.initialize(db)
+    conversation = SimpleNamespace(
+        session_id='s-greet-ambiguous', session_started_at_ms=0,
+        pending_visual_question=None, wakeups=wakes, scene=(), enqueue_turn=Mock(),
+    )
+    vis_store = SimpleNamespace(
+        frame_is_live=lambda *a: True,
+        _brief_scope=lambda subject, frame: {'field_stream': 'cam', 'start_seq': 'g'},
+    )
+    visual = SimpleNamespace(store=vis_store, field_organizer=SimpleNamespace(store=sit_store))
+    captures = SimpleNamespace(active=SimpleNamespace(capture_id='cap1', accepting=True))
+    process = Mock()
+    process.profiles = {'OBJ-lux': SimpleNamespace(label='lux')}
+    arrival = VisualArrival(process, 'stone', visual, captures,
+                            conversation=lambda: conversation, busy=lambda: False, text_wakes=wakes)
+
+    def send_frame(frame_id, at, faces):
+        now[0] = at + 0.5
+        env = {
+            'id': f'v-{frame_id}', 'frame': frame_id, 'captured': at, 'described_at': at,
+            'description_frame': frame_id, 'description': '室内人物看着镜头。',
+            'model': 'local', 'reason': 'quick',
+            'analysis': [{
+                'module': 'face', 'status': 'completed', 'frame': frame_id, 'observed_at': at,
+                'result': {'faces': faces},
+            }],
+        }
+        asyncio.run(arrival.deliver(env, {'observation_only': True}))
+        return wakes.pending.get('visual_contact')
+
+    ambiguous = [{'face': 'F1', 'object_id': 'OBJ-lux', 'ambiguous': True}]
+    assert send_frame('a1', 3000.0, ambiguous) is None
+    assert send_frame('a2', 3004.0, ambiguous) is None  # wait while face identity is unresolved
+    contact = send_frame('a3', 3007.0, [{'face': 'F1', 'object_id': 'OBJ-lux'}])
+    assert contact is not None
+    payload = json.loads(
+        contact.description.split('【即时视觉处境问题】', 1)[1].split('\n', 1)[0]
+    )
+    assert payload['身份状态'] == '已确认'
+    assert payload['人物'] == 'lux'
 
 
 def test_voice_confirmed_speaker_auto_binds_single_contemporaneous_face():
@@ -1230,6 +1292,88 @@ def test_field_journal_auto_closes_identity_question_once_person_confirmed(tmp_p
         assert [r for r in journal.facts(db, 'stone', 's1') if r['kind'] == '疑问'] == []
 
 
+def test_visual_identity_is_program_owned_and_not_downgraded_by_speaker_gap(tmp_path):
+    store = SituationStore(tmp_path / 'visual-identity.db')
+    now = 1_700_000_000.0
+    with store._transaction(write=True) as db:
+        journal.initialize(db)
+        for i, src, text in ((1, '慢看', '身穿灰色羽绒服的男性正对镜头。'),
+                             (2, '快看', '眼前的人仍正对镜头。')):
+            db.execute(
+                'insert into field_inputs(id,subject,session,source,event,part,captured,received,text,meta,lane,urgent,done) '
+                "values(?,?,?,?,?,?,?,?,?,?, 'field',0,0)",
+                (i, 'stone', 's1', src, f'ev{i}', '现场人物与关系', now + i, now + i, text, '{}'),
+            )
+        person = {
+            '操作': '新增', '目标': '新', '类别': '人物现况',
+            '对象': '身穿灰色羽绒服的男性',
+            '内容': '身穿灰色羽绒服的男性正对镜头。',
+            '缺口': '画面人物与说话人的归属待核。',
+            '依据性质': '目击', '实见人体': True, '依据': ['E1'], '关联经过': [],
+            '细项': {
+                '身份': '待核', '在场': '可见', '首次所见或入场': '',
+                '位置': '中部', '活动': '正对镜头', '去向及依据': '仍可见',
+            },
+            '轨迹对应': {
+                'state': '待核', 'reason': '这一步只确认画面，不确认说话人',
+                'visual_owner': 'OBJ-lux',
+                'segment': {
+                    'run': 'r', 'track': 1, 'start': now, 'from': now, 'to': now,
+                    'conflict': True, 'confirmed_owner': 'OBJ-lux',
+                },
+            },
+        }
+        question = lambda text, gap: {
+            '操作': '新增', '目标': '新', '类别': '疑问', '对象': '眼前这位',
+            '内容': text, '缺口': gap, '依据性质': '待核', '实见人体': False,
+            '依据': ['E1'], '关联经过': [], '细项': {},
+        }
+        b1 = {'E1': {'id': 1, 'source': '慢看', 'captured': now, 'text': '身穿灰色羽绒服的男性正对镜头。',
+                     'meta': '{}', 'members': [1]}}
+        a1 = {'E1': [
+            person,
+            question('眼前这位该怎么称呼？', '称呼未确认。'),
+            question('眼前这位说话人该怎么称呼？', '旧声纹候选luguang未解除；画面人物与说话人的同一性待核。'),
+        ]}
+        assert journal.commit_field(
+            db, 'stone', 's1', b1, {}, a1, 0, labels={'OBJ-lux': 'lux'}
+        )
+        rows = journal.facts(db, 'stone', 's1')
+        person_row = next(r for r in rows if r['kind'] == '人物现况')
+        details = json.loads(person_row['details'])
+        assert details['视觉身份'] == {'称呼': 'lux', '状态': '已确认'}
+        assert details['身份'] == 'lux'
+        assert '画面人物与说话人的归属待核' in person_row['gap']
+        header = journal.view(journal.snapshot(db, 'stone', 's1'), 4000)['现场清晰度']
+        assert '人物：lux' in header and '1人待核' not in header
+        # A speaker-attribution question is not settled by confirming the visible
+        # face; only the question about the person's own name may be closed.
+        questions = [r for r in rows if r['kind'] == '疑问']
+        assert len(questions) == 1 and '说话人' in questions[0]['text']
+
+        targets = journal.aliases(rows)
+        target = next(k for k, r in targets.items() if r['id'] == person_row['id'])
+        b2 = {'E2': {'id': 2, 'source': '快看', 'captured': now + 10,
+                     'text': '眼前的人仍正对镜头。', 'meta': '{}', 'members': [2]}}
+        a2 = {'E2': [{
+            '操作': '补充', '目标': target, '类别': '人物现况',
+            '对象': '身穿灰色羽绒服的男性', '内容': '眼前的人仍正对镜头。',
+            '缺口': '旧声纹候选luguang未解除；画面人物与说话人的同一性待核。',
+            '依据性质': '目击', '实见人体': True, '依据': ['E2'], '关联经过': [],
+            '细项': {
+                '身份': 'lux（人物与说话人待核）', '在场': '可见', '首次所见或入场': '',
+                '位置': '中部', '活动': '正对镜头', '去向及依据': '仍可见',
+            },
+        }]}
+        assert journal.commit_field(db, 'stone', 's1', b2, targets, a2, 1, labels={})
+        person_after = next(r for r in journal.facts(db, 'stone', 's1') if r['kind'] == '人物现况')
+        details_after = json.loads(person_after['details'])
+        assert details_after['视觉身份'] == {'称呼': 'lux', '状态': '已确认'}
+        assert details_after['身份'] == 'lux'
+        header_after = journal.view(journal.snapshot(db, 'stone', 's1'), 4000)['现场清晰度']
+        assert '人物：lux' in header_after and '1人待核' not in header_after
+
+
 def test_field_experience_skips_mismatched_old_target_without_failing_batch(tmp_path):
     from jshi.situation import field_experience as fe
 
@@ -1329,8 +1473,6 @@ def test_environment_field_next_defers_experience_while_active(tmp_path):
     job, delay = ef._next('review')
     assert job == ('experience', 'stone', [])
     assert delay is None
-
-
 
 
 

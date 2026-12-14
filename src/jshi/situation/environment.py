@@ -847,6 +847,13 @@ class EnvironmentField(FieldInbox):
             self._first_view(batch, answer)
 
         committed = False
+        labels = {
+            owner: name.strip()
+            for meta in metas.values()
+            for owner, name in (meta.get('owners') or {}).items()
+            if owner and isinstance(name, str) and name.strip()
+            and name.strip() not in ('本句已确认发言人', '已确认人物')
+        }
         with self.store._transaction(write=True) as db:
             if db.execute(
                 'select count(*) from field_inputs where done=0 and id in (select value from json_each(?))',
@@ -857,7 +864,9 @@ class EnvironmentField(FieldInbox):
                     db.execute(
                         'update field_inputs set meta=? where id=?', (journal.pack(meta), batch[key]['id'])
                     )
-                committed = bool(journal.commit_field(db, subject, session, batch, targets, answer, base))
+                committed = bool(journal.commit_field(
+                    db, subject, session, batch, targets, answer, base, labels=labels
+                ))
         _, watch_ready = self._evaluate_watches(subject, session, batch, metas, latest)
         if (committed or watch_ready) and self.on_commit:
             try:
