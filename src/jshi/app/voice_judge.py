@@ -154,6 +154,8 @@ class VoiceJudgmentMixin:
                 if claim:
                     record['expression_claim'] = claim
                 playback = record.get('work_playback') or ('stop' if control == 'stop' else '')
+                if playback == 'pause' and control == 'redirect' and (record.get('route') == 'self_reply' or record.get('direct_reply')):
+                    playback = 'stop'
                 await self.apply_reviewed_playback(record.get('reviewed_reply_id'), playback)
             stopped = False
         elif stopped:

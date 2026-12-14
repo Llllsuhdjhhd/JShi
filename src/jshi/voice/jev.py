@@ -382,6 +382,7 @@ SCENE_REVIEW = (
     '仍有疑问时，先看这次多知道什么会让你更好地理解眼前的人或事。时机合适就直接问最想弄清的一件，给对方回答的机会。能靠继续观察弄清、刚问过或眼下有人在谈正事时，在pending保留具体疑问。'
     '对方已经解释的事从pending清掉，接着他给出的理解相处。人物和地点的登记由主认知在收到那句回答时核对；本轮以实际登记结果为准。'
     '如果眼前的人在和另一个人相互回应，这段交往已经有人接住，选quiet，让他们继续。'
+    '在途慢思考正在回答对方的口头提问时，不要抢先替主认知作答或猜测“说不准/不知道”；除非眼前出现需要当场招呼的新视觉变化（如新来人、挥手或成熟留心），否则选quiet并沿用原事项，等主认知回答。'
     '轮到你时，回应对方眼下表达的意思。一句话能问清或说清选speak，适合用本次可用屏幕动作表达选act，需要更多材料或实际办理选main。'
     '只输出JSON对象。先在encounter中用一句话写清本次关注的事与眼前情况怎样相接。涉及交谈时交代谁在向谁表达，声音归属未知就保留未知，再据此选route。'
     '交往双方已彼此接上且你在旁观时，route填quiet，expression留空。route选quiet、speak、act、main；expression在speak时填你要说的原话（最多160字），'
@@ -533,6 +534,13 @@ class VoiceJEV:
                         retain((None,None,data.get('反馈',[]),data.get('留心',[])))
                     else:
                         retain((data.get('situation_update'),data.get('question_update')))
+            elif not grounded and '在途慢思考' in handoff and isinstance(data.get('work_updates'), dict):
+                updates, target, playback, links, coverage = read_work(
+                    {**data, 'work_coverage': {}}, handoff, can_target=False, input_refs=('V1',), speaking=False)
+                if on_assignment:
+                    on_assignment(links, coverage)
+                if on_work:
+                    on_work(updates, target, playback)
             if route == 'quiet' and expression == '':
                 return ResponsePlan('wait', reason=encounter, unsaid=pending)
             if route == 'speak' and isinstance(expression, str) and 0 < len(expression.strip()) <= 160:

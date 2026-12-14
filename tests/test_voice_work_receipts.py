@@ -99,3 +99,55 @@ def test_incoming_followup_and_older_answer_share_one_delivery_owner(process, ou
             await c.close()
 
     asyncio.run(run())
+
+
+def test_redirect_self_reply_upgrades_pause_to_stop_and_delivery_keeps_first_stop_reason(process):
+    from jshi.voice.delivery import DeliveryTracker
+    tracker = DeliveryTracker()
+    d = tracker.begin('旧位置回答。', 'lux')
+    tracker.generated(d.reply_id)
+    tracker.acknowledge(d.reply_id, 0, 'started')
+    tracker.stop('slow_work_end')
+    assert tracker.snapshot()['reason'] == 'slow_work_end'
+    # Subsequent connection-closed stop must NOT overwrite the real reason:
+    tracker.stop('connection closed')
+    assert tracker.snapshot()['reason'] == 'slow_work_end'
+
+    async def run():
+        messages = []
+
+        async def send(message):
+            messages.append(message)
+
+        def judge(request):
+            reply = entry(
+                'prepare', 'redirect',
+                work_updates={'W1': 'end'}, work_target='',
+                work_playback='pause',
+                work_coverage={'W1': {'scope': 'none'}},
+                front=preparation(route='self_reply', reply='我在，记得你。', level=3),
+            )
+            schema = json.loads(request.system_extra.split('JSON Schema：')[-1])['properties']['items']['items']['properties']
+            reply['items'][0]['person'] = next(person for person in schema['person']['enum'] if person != 'unknown')
+            return reply
+
+        gate = VoiceJEV(Model([judge]), mode='split', fallback_models=[])
+        c = VoiceConversation(process, 'stone', FakeCloud(), send, jev=gate)
+        try:
+            c.turn_sequence = 1
+            key = (c.epoch, 1)
+            c.slow_work.open(key, question('现在在哪里？', 'old'))
+            await c._start_plan((ResponseItem('verbal', '这里是你家，在杭州。'),), 'OBJ-lux', c.epoch, key)
+            old_rid = c.delivery.current.reply_id
+            c.delivery.acknowledge(old_rid, 0, 'started')
+            await c.typed('hello，你认得我不？', 'lux-id')
+            await asyncio.wait_for(c.input_idle.wait(), 3)
+            if c.tts_task:
+                await asyncio.wait_for(asyncio.shield(c.tts_task), 3)
+            spoken = [m['text'] for m in messages if m.get('type') == 'reply']
+            assert '我在，记得你。' in spoken
+            assert not c.pending_plans
+        finally:
+            await c.close()
+
+    asyncio.run(run())

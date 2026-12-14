@@ -99,6 +99,7 @@ class SlowAnswer:
     needs_coverage_review: bool = False
     coverage: QuickCoverage | None = None
     candidate_reply: str = ''
+    origin_source: str = ''
 
     @property
     def corrections(self):
@@ -267,7 +268,10 @@ class SlowWork:
             ref, version = 'W' + str(self.sequence), 1
         # The JEV read receipt is a real entry version, even if the slow model later reads a newer field.
         field_version = call.get('situation_read_version')
-        work = SlowAnswer(ref, version, key, question, recipient, owner, source_ids, field_version)
+        work = SlowAnswer(
+            ref, version, key, question, recipient, owner, source_ids, field_version,
+            origin_source=previous.origin_source if previous else str(getattr(envelope, 'source', '') or ''),
+        )
         if previous:
             work.history = previous.history
             work.played = previous.played

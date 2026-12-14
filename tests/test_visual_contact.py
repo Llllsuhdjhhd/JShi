@@ -1130,3 +1130,159 @@ def test_slow_description_wakes_voice_poll_on_verified_new_sample(process, tmp_p
         finally:
             await conversation.close()
     asyncio.run(run())
+
+
+def test_aborted_stale_visual_review_does_not_hold_voice_slow_work_or_requeue(process, tmp_path):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from jshi.core.envelope import InputEnvelope, InputPart, SpeakerEvidence
+    from jshi.models import ModelResponse, ResponseItem
+    from tests.test_vision import image
+
+    store = VisionStore(tmp_path / 'vision', VisionConfig())
+    store.set_capture('stone', 'phone')
+    process.vision = SimpleNamespace(store=store, config=store.config)
+
+    async def run():
+        gate = VoiceJEV(SimpleNamespace(generate=lambda req: ModelResponse(text='{"route":"quiet","expression":""}', model='t')),
+                        fallback_models=[])
+        c = VoiceConversation(process, 'stone', FakeCloud(), AsyncMock(), jev=gate)
+        try:
+            env = InputEnvelope(
+                session_id=c.session_id,
+                input_id='voice-u1',
+                source='microphone',
+                parts=(InputPart('text', '那你认得我吗？'),),
+                speaker=SpeakerEvidence('t1', 'OBJ-lux', 'lux', status='recognized', method='voiceprint_match'),
+                voice_delivery=True,
+            )
+            key = (c.epoch, 1)
+            work = c.slow_work.open(key, env)
+            assert work.origin_source == 'microphone'
+            frame_old = store.add_frame('stone', image(), time(), 'front', capture_id='phone')
+            obs_old = store.publish('stone', frame_old, '同一人正对镜头。', reason='brief_contact',
+                                    field={'contact': '同一人正对镜头。'}, model='local', make_current=False)
+            store.set_capture('stone', 'other-camera')
+            c.wakeups.offer('visual_contact', 'contact', '刚才有人面向镜头。', snapshot=obs_old['id'], ttl=30.0)
+            batch = c.wakeups.claim(only_contact=True)
+            assert batch
+            await c._review_contact_during_work(batch)
+            # 1) Active voice work is NOT poisoned into hold, and has no pending review left:
+            assert work.disposition == 'keep' and not work.pending
+            assert c._slow_delivery_allowed(key)
+            # 2) Stale snapshot was marked stale so wakeups did NOT re-queue it for a 12s retry loop:
+            assert 'visual_contact' not in c.wakeups.pending
+            # 3) Held slow_candidates flushes and delivers as soon as pending review clears:
+            env2 = replace(env, input_id='voice-u2')
+            c.slow_work.begin_review(('rev-block',))
+            await c._start_main_verbal(SimpleNamespace(turn_key=key, epoch=c.epoch, envelope=env2),
+                                       (ResponseItem('verbal', '认得，你是lux。'),))
+            assert (key, 'verbal') in c.slow_candidates
+            await c.settle_slow_work(('rev-block',), {}, clear_missing=True)
+            assert (key, 'verbal') not in c.slow_candidates
+            assert c.delivery.current is not None
+        finally:
+            await c.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['voice_non_departure', 'voice_departure', 'initiative_non_departure'])
+def test_inconclusive_visual_review_spares_voice_work_unless_departure(process, tmp_path, case):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from jshi.core.envelope import InputEnvelope, InputPart, SpeakerEvidence
+    from jshi.core.envelope_sources import initiative_envelope
+    from jshi.models import ModelResponse
+    from tests.test_vision import image
+
+    store = VisionStore(tmp_path / 'vision', VisionConfig())
+    store.set_capture('stone', 'phone')
+    process.vision = SimpleNamespace(store=store, config=store.config)
+
+    class InvalidGate:
+        def generate(self, request):
+            return ModelResponse(text='{"route":"quiet","expression":""}', model='test')
+
+    async def run():
+        c = VoiceConversation(process, 'stone', FakeCloud(), AsyncMock(), jev=VoiceJEV(InvalidGate(), fallback_models=[]))
+        try:
+            if case == 'initiative_non_departure':
+                env = initiative_envelope(c.session_id, 'stone', contact=None, wake_context='门前有人。',
+                                          delivery_context='', voice_delivery=True)
+            else:
+                env = InputEnvelope(
+                    session_id=c.session_id,
+                    input_id='voice-1',
+                    source='microphone',
+                    parts=(InputPart('text', '你认得我吗？'),),
+                    speaker=SpeakerEvidence('t1', 'OBJ-lux', 'lux', status='recognized', method='voiceprint_match'),
+                    voice_delivery=True,
+                )
+            key = (c.epoch, 1)
+            work = c.slow_work.open(key, env)
+            frame = store.add_frame('stone', image(), time(), 'front', capture_id='phone')
+            field = ({'presence_change': 'not_detected', 'contact': '未检测到人，已离场。'}
+                     if case == 'voice_departure' else {'contact': '画面未变。'})
+            obs = store.publish('stone', frame, field['contact'], reason='brief_contact', field=field, model='local', make_current=False)
+            c.wakeups.offer('visual_contact', 'c1', field['contact'], snapshot=obs['id'], ttl=30.0)
+            batch = c.wakeups.claim(only_contact=True)
+            await c._review_contact_during_work(batch)
+            expected = 'keep' if case == 'voice_non_departure' else 'hold'
+            assert work.disposition == expected and not work.pending
+        finally:
+            await c.close()
+
+    asyncio.run(run())
+
+
+def test_routine_visual_speak_without_cue_does_not_preempt_kept_voice_work(process, tmp_path):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from jshi.core.envelope import InputEnvelope, InputPart, SpeakerEvidence
+    from jshi.models import ModelResponse
+    from tests.test_vision import image
+
+    store = VisionStore(tmp_path / 'vision', VisionConfig())
+    store.set_capture('stone', 'phone')
+    process.vision = SimpleNamespace(store=store, config=store.config)
+
+    class PreemptingGate:
+        def generate(self, request):
+            return ModelResponse(text=json.dumps({
+                'route': 'speak',
+                'recipient': '现场',
+                'expression': '具体是谁把我建起来的，我自己也说不准。',
+                'work_updates': {'W1': 'keep'},
+                'work_target': '',
+                'work_coverage': {'W1': {'scope': 'none'}},
+            }, ensure_ascii=False), model='test')
+
+    async def run():
+        send = AsyncMock()
+        c = VoiceConversation(process, 'stone', FakeCloud(), send, jev=VoiceJEV(PreemptingGate(), fallback_models=[]))
+        c._direct_reply = AsyncMock(wraps=c._direct_reply)
+        try:
+            env = InputEnvelope(
+                session_id=c.session_id,
+                input_id='voice-who',
+                source='microphone',
+                parts=(InputPart('text', '你是谁帮你创建出来的？'),),
+                speaker=SpeakerEvidence('t1', 'OBJ-lux', 'lux', status='recognized', method='voiceprint_match'),
+                voice_delivery=True,
+            )
+            work = c.slow_work.open((c.epoch, 1), env)
+            frame = store.add_frame('stone', image(), time(), 'front', capture_id='phone')
+            obs = store.publish('stone', frame, '同一男子仍在画面前说话。', reason='brief_contact',
+                                field={'contact': '同一男子仍在画面前说话。'}, model='local', make_current=False)
+            c.wakeups.offer('visual_contact', 'c2', '同一男子仍在画面前。', snapshot=obs['id'], ttl=30.0)
+            batch = c.wakeups.claim(only_contact=True)
+            await c._review_contact_during_work(batch)
+            assert work.disposition == 'keep' and not work.pending
+            assert c._direct_reply.await_count == 0
+        finally:
+            await c.close()
+
+    asyncio.run(run())

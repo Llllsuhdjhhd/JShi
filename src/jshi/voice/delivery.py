@@ -112,7 +112,7 @@ class DeliveryTracker:
         with self.lock:
             if not self.current:
                 return ""
-            if self.current.state != "completed":
+            if self.current.state not in {"completed", "stopped", "failed"}:
                 self.current.state = "stopped"
                 self.current.reason = reason
             return self.current.reply_id

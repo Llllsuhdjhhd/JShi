@@ -378,6 +378,7 @@ class VoiceTurnMixin:
                 if self.tts_task and not self.tts_task.done():
                     self.tts_task.cancel()
                 await self.emit('stop', reply_id=current.reply_id, reason_id='slow_work_' + work.disposition)
+                self.record('voice_delivery', self.delivery.snapshot())
             self.answer_status[work.key] = work.disposition
             if (work.resume_after_review or fresh and work_target is not None and work.ref != work_target
                     and updates.get(work.ref) == 'revise'):
@@ -474,6 +475,8 @@ class VoiceTurnMixin:
             if self._slow_delivery_allowed(slot[0]) and slot in self.slow_candidates:
                 callback, args = self.slow_candidates.pop(slot)
                 await callback(*args)
+        if self.pending_plans and self.delivery.snapshot().get('state') in {None, 'completed', 'failed', 'stopped'}:
+            await self._next_plan()
 
     async def _start_main_verbal(self, turn, items):
         if not self._slow_delivery_allowed(turn.turn_key):

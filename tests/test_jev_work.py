@@ -409,3 +409,23 @@ def test_held_card_cannot_take_or_discharge_an_independent_question(link, covera
         assert result.stage_records[0]['normalization'] == 'held_links_returned_to_current_input'
     else:
         assert result.stage_records[0].get('work_error')
+
+
+def test_visual_review_ungrounded_speak_still_delivers_valid_work_updates():
+    answer = {
+        'route': 'speak',
+        'recipient': '核对',  # valid enum in 受话对象依据, but statement does not ask identity -> not grounded
+        'expression': '你好呀，我是匠石。',
+        'work_updates': {'W1': 'keep', 'W2': 'hold'},
+        'work_target': '',
+        'work_playback': 'stop',
+    }
+    gate = VoiceJEV(Model([answer]), fallback_models=[])
+    seen = []
+    plan = gate.visual_response(
+        'stone',
+        {**DELIVERY, 'playback_state': 'paused', '受话对象依据': {'F1': 'lux', '核对': 'P2'}},
+        on_work=lambda *args: seen.append(args),
+    )
+    assert plan.mode == 'wait' and not plan.items
+    assert seen == [(answer['work_updates'], '', 'stop')]
