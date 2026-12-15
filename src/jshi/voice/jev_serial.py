@@ -286,6 +286,11 @@ def entry_route_conflicts(data, schema):
     if data.get('properties') == {} and type(data.get('additionalProperties')) is bool:
         data = {k: v for k, v in data.items() if k not in {'properties', 'additionalProperties'}}
         notes.append('empty_schema_echo')
+    declared = schema.get('properties', {})
+    extras = {k: v for k, v in data.items() if k not in declared}
+    if extras and all(v in (None, '', [], {}) for v in extras.values()):
+        data = {k: v for k, v in data.items() if k in declared}
+        notes.append('empty_unknown_fields')
     if data.get('interaction') == 'none':
         if data.get('route') == 'wait':
             data = {**data, 'route': 'background'}

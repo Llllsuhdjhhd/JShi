@@ -3,6 +3,8 @@ import http.client
 import json
 from time import time
 
+import pytest
+
 from jshi.models import http_pool
 from jshi.situation import field_journal as journal
 from jshi.situation.field_protocol import TRACK_KIND
@@ -746,7 +748,13 @@ def test_contact_context_and_event_driven_initial_greeting(tmp_path, monkeypatch
     assert send_frame('g3', 2019.0) is None  # fires at most once per session
 
 
-def test_event_driven_initial_greeting_waits_for_ambiguous_face_then_uses_confirmed_name(tmp_path, monkeypatch):
+@pytest.mark.parametrize('faces, status, name', [
+    ([{'face': 'F1', 'object_id': 'OBJ-lux', 'ambiguous': True}], '未确认', ''),
+    ([{'face': 'F1', 'object_id': 'OBJ-lux'}], '已确认', 'lux'),
+])
+def test_event_driven_initial_greeting_identifies_face_without_extra_wait(
+    tmp_path, monkeypatch, faces, status, name
+):
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import Mock
@@ -788,16 +796,14 @@ def test_event_driven_initial_greeting_waits_for_ambiguous_face_then_uses_confir
         asyncio.run(arrival.deliver(env, {'observation_only': True}))
         return wakes.pending.get('visual_contact')
 
-    ambiguous = [{'face': 'F1', 'object_id': 'OBJ-lux', 'ambiguous': True}]
-    assert send_frame('a1', 3000.0, ambiguous) is None
-    assert send_frame('a2', 3004.0, ambiguous) is None  # wait while face identity is unresolved
-    contact = send_frame('a3', 3007.0, [{'face': 'F1', 'object_id': 'OBJ-lux'}])
+    assert send_frame('a1', 3000.0, faces) is None
+    contact = send_frame('a2', 3003.5, faces)
     assert contact is not None
     payload = json.loads(
         contact.description.split('【即时视觉处境问题】', 1)[1].split('\n', 1)[0]
     )
-    assert payload['身份状态'] == '已确认'
-    assert payload['人物'] == 'lux'
+    assert payload['身份状态'] == status
+    assert payload.get('人物', '') == name
 
 
 def test_voice_confirmed_speaker_auto_binds_single_contemporaneous_face():
@@ -1473,7 +1479,6 @@ def test_environment_field_next_defers_experience_while_active(tmp_path):
     job, delay = ef._next('review')
     assert job == ('experience', 'stone', [])
     assert delay is None
-
 
 
 

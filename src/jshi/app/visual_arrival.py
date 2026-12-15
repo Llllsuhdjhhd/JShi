@@ -165,8 +165,6 @@ class VisualArrival:
         if captured - first_at < 3.0:
             return ('', '')
         identity_state, label = self._face_identity_state(environment)
-        if identity_state == 'unstable' and captured - first_at < 6.0:
-            return ('', '')
         greeted.add(session_id)
         seen_text = (environment.get('description') or '').strip() or '镜头前已有可见人物在场'
         if identity_state == 'confirmed':
