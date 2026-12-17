@@ -286,7 +286,8 @@ class VoiceSceneResponseMixin:
         ids = (envelope.input_id,)
         cards = self.slow_work.begin_review(ids)
         ticket = self.slow_work.ticket(ids)
-        if during_work and not cards:
+        return_wake = '人物重新入镜' in str(getattr(envelope, 'wake_context', '') or '') or '重新回到镜头' in str(getattr(envelope, 'wake_context', '') or '')
+        if during_work and not cards and not return_wake:
             return True, ResponsePlan('wait'), envelope
         settled = False
         review_state = {'aborted': False, 'stale': False}
@@ -494,8 +495,8 @@ class VoiceSceneResponseMixin:
                 wake_text = str(getattr(envelope, 'wake_context', '') or '')
                 has_visual_cue = bool(
                     (obs_field.get('initiative') or '').strip()
-                    or obs_field.get('presence_change') in ('appeared', 'returned', 'entered')
-                    or any(k in wake_text for k in ('挥手', '招手', '进门', '进入', '进来', '新来', '留心'))
+                    or obs_field.get('presence_change') in ('appeared', 'returned', 'entered', 'detected')
+                    or any(k in wake_text for k in ('挥手', '招手', '进门', '进入', '进来', '新来', '留心', '重新入镜'))
                 )
                 has_kept_voice_work = any(
                     updates.get(ref) == 'keep'
@@ -578,6 +579,15 @@ class VoiceSceneResponseMixin:
                                 logging.getLogger(__name__).warning('Failed to resolve watch W%s', watch_id, exc_info=True)
                 if not target:
                     return True, plan, envelope
+            if during_work and return_wake and not (plan and plan.verbal_text()):
+                if plan is None:
+                    self.record('visual_jev', {
+                        'snapshot': envelope.visual_snapshot_id,
+                        'mode': 'quiet',
+                        'encounter': '人物重新入镜，快思考没有开口',
+                        'expression': '',
+                    })
+                return True, ResponsePlan('wait'), envelope
             if links and not target:
                 return True, ResponsePlan('wait'), envelope
             # Main cognition continues the same encounter, even if nobody spoke

@@ -464,16 +464,28 @@ class VisualArrival:
             self._loop = asyncio.get_running_loop()
         except RuntimeError:
             pass
-        self.pending = environment, bool(decision and decision.get('observation_only'))
+        observation_only = bool(decision and decision.get('observation_only'))
         # Persist independent views before a busy conversational turn coalesces notifications.
         if not (decision or {}).get('observation_recorded') and (args := self._observation_args(environment)):
             await asyncio.to_thread(self._record_space, *args)
-        while self.busy() or (self.captures.active and self.conversation() is None):
-            await asyncio.sleep(.1)
-        pending, self.pending = self.pending, None
-        if pending is None:
-            return
-        environment, observation_only = pending
+        # A person coming back is a local measurement. Waiting here used to hold the
+        # greeting until the main turn finished, so the fast path keeps its own copy.
+        # Only that case reads the conversation early; other deliveries keep the
+        # original number of lookups.
+        returning = False
+        if (environment.get('field') or {}).get('presence_change') == 'detected':
+            conversation_now = self.conversation()
+            returning = bool(getattr(conversation_now, 'wakeups', None) or self.text_wakes)
+        if returning:
+            held = environment, observation_only
+        else:
+            self.pending = environment, observation_only
+            while self.busy() or (self.captures.active and self.conversation() is None):
+                await asyncio.sleep(.1)
+            held, self.pending = self.pending, None
+            if held is None:
+                return
+        environment, observation_only = held
         session = self.captures.active
         if environment.get('reason') != 'recall_image':
             if session is None or not session.accepting:
@@ -489,6 +501,12 @@ class VisualArrival:
         cue = visual_cue(environment) if live_observation else ''
         scope = None
         conversation = self.conversation()
+        if returning and conversation is not None and callable(getattr(conversation, 'record', None)):
+            conversation.record('person_return_cue', {
+                'frame': environment.get('frame'),
+                'captured': environment.get('captured'),
+                'busy': bool(self.busy()),
+            })
         # Loss of a visible person can invalidate an answer being prepared.
         # The original measurement has already entered the recognition field.
         if (environment.get('field') or {}).get('presence_change') == 'not_detected':
@@ -500,6 +518,9 @@ class VisualArrival:
         independent = (live_observation and environment.get('field') and environment.get('description')
                        and environment.get('model') not in (None, '', 'local')
                        and environment.get('description_frame',environment['frame']) == environment['frame'])
+        if (returning and not independent and live_observation and environment.get('description')
+                and self.offer_scene_observation and conversation is not None):
+            self.offer_scene_observation(environment, conversation, observation.input_id)
         space_wakes = getattr(conversation, 'wakeups', None)
         if independent and (self.offer_scene_observation or space_wakes is not None):
             scope = await asyncio.to_thread(self.store._brief_scope,self.subject_id,environment['frame'])
@@ -587,7 +608,7 @@ class VisualArrival:
             if ttl > 0:
                 wakes = conversation.wakeups if conversation else self.text_wakes
                 transition = {'presence_change': True} if (environment.get('field') or {}).get('presence_change') else {}
-                watch_urgent = {'urgent': True} if (ready_watch is not None and cue == context) else {}
+                watch_urgent = {'urgent': True} if returning or (ready_watch is not None and cue == context) else {}
                 wakes.offer('visual_contact', envelope.input_id, context,
                             fingerprint=field_q_fp or environment['frame'], snapshot=environment['id'], ttl=ttl,
                             **transition, **watch_urgent,

@@ -96,11 +96,12 @@ def voice_interaction_has_basis(snapshot, *, text_only=False, observed=()):
 
 
 def preparation_schema(*, embedded=False):
+    # route then reply, so a stream can speak once the sentence closes and keep writing the rest.
     schema = object_schema({'route': {'enum': ['self_reply', 'main']},
+                            'reply': text_schema(160), 'waiting_reply': text_schema(16),
                             'level': {'type': 'integer', 'enum': [1, 2, 3]},
                             'recall_memory': {'type': 'boolean'}, 'recall_query': text_schema(40),
                             'main_image': {'enum': ['omit', 'include']},
-                            'reply': text_schema(160), 'waiting_reply': text_schema(16),
                             'reason': text_schema(100, minimum=0 if embedded else 1)})
     if embedded:
         # The entry already requires decision_reason. Older replies may also carry this note.
@@ -362,12 +363,13 @@ def combined_instruction():
 
 
 def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
-                  on_request=None, on_entry=None, is_current=None):
+                  on_request=None, on_entry=None, is_current=None, on_spoken=None):
     from .jev import BatchDecision
     cooldown_owner = getattr(gate, '_cooldown_owner', gate)
     if gate.mode == 'decision':
         gate = copy(gate)
     stages, raw = [], ''
+    gate._on_spoken = on_spoken
     current = is_current or (lambda: True)
     accepted = None
     entry = None
@@ -760,14 +762,14 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
 
     def chat_entry(*, combined=False):
         field = 'preparation' if combined else 'front'
-        output = {**schema, 'properties': {**schema['properties'],
-                  field: {'anyOf': [preparation_schema(embedded=True), {'type': 'null'}]}}}
+        speech = {'anyOf': [preparation_schema(embedded=True), {'type': 'null'}]}
+        output = {**schema, 'properties': {field: speech, **schema['properties']}}
         if compact_reply:
             # A string means the same self-contained direct reply as the full object.
             # The full form remains valid for previously configured clients and for main.
             output['properties'][field]['anyOf'].append(text_schema(160))
         if combined:
-            output['required'] = [*schema['required'], field]
+            output['required'] = [field, *schema['required']]
         extension = field_reading
         def with_situation(stage, system, user):
             if 'face_name_answer' in output['properties']['items']['items']['properties']:

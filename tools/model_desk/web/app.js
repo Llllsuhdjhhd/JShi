@@ -150,6 +150,12 @@ function appSettings(){
     const model = launchConfig.routeModels?.[name] || '项目设置';
     return '<label>'+label+'<select name="'+name+'">'+option('', '沿用匠石 · '+model)+chatModels+'</select></label>';
   };
+  const machineAddresses = Object.entries(launchConfig.phoneAddresses || {});
+  const publicAddress = launchConfig.publicAddress || '';
+  const currentAddress = machineAddresses[0] ? machineAddresses[0][1]+' '+machineAddresses[0][0] : '没有查到';
+  const otherAddresses = machineAddresses.slice(1).map(([ip,label])=>label+' '+ip).join('，');
+  const phoneChoices = machineAddresses.map(([ip,label])=>option(ip,label+' · '+ip));
+  if(publicAddress && !machineAddresses.some(([ip])=>ip===publicAddress)) phoneChoices.push(option(publicAddress,'外网地址 · '+publicAddress));
   return `<div class="app-heading"><h1>应用设置</h1><div class="app-switch" aria-label="选择应用">
     <button type="button" data-show-app="jshi" aria-pressed="true">匠石</button>
     <button type="button" data-show-app="webui" aria-pressed="false">Open WebUI</button></div></div>
@@ -174,10 +180,12 @@ function appSettings(){
       <label>语音播报<select name="tts">${voiceOptions(['online','local'],launchConfig.tts)}</select></label>
       <label>本地声纹库<select name="speaker">${Object.entries(launchConfig.banks || {}).map(([name,count])=>option(name,name.toUpperCase()+' · '+count+' 条记录')).join('')}</select></label>
       <label>初始采集来源<select name="capture"><option value="desktop">电脑</option><option value="phone">手机 · 麦克风和摄像头</option></select></label>
-      <label class="phone-network" hidden>Windows 局域网地址<select name="phoneIp">${Object.entries(launchConfig.phoneAddresses || {}).map(([ip,label])=>option(ip,label+' · '+ip)).join('') || option('','未检测到网络地址')}</select></label>
+      <label class="phone-network" hidden>本机地址<select name="phoneIp">${phoneChoices.join('') || option('','未检测到网络地址')}</select></label>
+      <label class="phone-network" hidden>手机打开的地址<input name="phoneHost" placeholder="要填域名时写在这里，留空则用上面选的地址"></label>
       <label>网页入口<select name="mode"><option value="vision">语音＋图像</option><option value="voice">语音</option></select></label>
       <label>记忆模块<select name="memory">${option('','项目默认 · '+(launchConfig.defaultMemory || '默认'))}${(launchConfig.memory || []).map(m=>option(m,m)).join('')}</select></label></div>
-      <small class="phone-help" hidden>手机和电脑 连接同一局域网。用配对码连接后，在交谈页开始采集。</small>
+      <small>当前网络地址：${escapeText(currentAddress)}${otherAddresses ? '。其他：'+escapeText(otherAddresses) : ''}。外网地址：${escapeText(publicAddress || '这次没有查到')}。</small>
+      <small class="phone-help" hidden>手机和这台电脑连同一个 Wi-Fi 时，选当前网络地址。不在同一个 Wi-Fi 时，选外网地址；路由器要把手机端口转到这台电脑。要用域名时，写在「手机打开的地址」。</small>
       <small>使用已有存档 · ${escapeText(launchConfig.directory || '未找到目录')}</small>
       <small>火山识别可配合本地声纹认人。主体、入口和记忆模块在新进程启动时生效。</small></section>
       <button class="primary">启动并打开匠石</button><p role="status" class="launch-status"></p></form>
@@ -198,12 +206,14 @@ function bindLaunchers(){
     for(const select of form.querySelectorAll('select')){
       if([...select.options].some(o=>o.value===saved[select.name]))select.value=saved[select.name];
     }
+    for(const input of form.querySelectorAll('input[name]')){
+      if(input.type!=='password'&&saved[input.name]!=null)input.value=saved[input.name];
+    }
     const sync=()=>{
       const field=form.querySelector('.launch-key');
       if(form.elements.capture){
         const phone=form.elements.capture.value==='phone';
-        form.querySelector('.phone-network').hidden=!phone;
-        form.querySelector('.phone-help').hidden=!phone;
+        for(const node of form.querySelectorAll('.phone-network, .phone-help')) node.hidden=!phone;
       }
       if(field){
         field.hidden=![...form.querySelectorAll('select')].some(select=>select.value.startsWith('openai|'));

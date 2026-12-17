@@ -478,18 +478,47 @@ class VoiceTurnMixin:
         if self.pending_plans and self.delivery.snapshot().get('state') in {None, 'completed', 'failed', 'stopped'}:
             await self._next_plan()
 
+    async def _begin_early_main(self, turn, text):
+        if (self.closed or turn.epoch != self.epoch or turn.turn_key in self.retired_turns
+                or not self._slow_delivery_allowed(turn.turn_key)
+                or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}):
+            if getattr(turn, 'verbal_claim', None) == text:
+                turn.verbal_claim = None
+                turn.verbal_started = False
+            return
+        self._early_claim = {'text': text, 'ids': list(getattr(turn, 'current_ids', ())),
+                             'drop': False, 'started': True, 'reply_id': ''}
+        await self._start_main_verbal(turn, (ResponseItem('verbal', text, (turn.envelope.speaker.object_id,)),))
+
     async def _start_main_verbal(self, turn, items):
+        spoken = '\n'.join(i.text for i in items)
+        claim = getattr(self, '_early_claim', None)
+        if claim and claim.get('text') == spoken and claim.get('reply_id') and self.delivery.accepts(claim['reply_id']):
+            return
+        if getattr(turn, 'verbal_claim', None) not in (None, spoken):
+            await self._retract_early_speech()
+        turn.verbal_claim = spoken
         if not self._slow_delivery_allowed(turn.turn_key):
             self._hold_slow_delivery(turn.turn_key, 'verbal', self._start_main_verbal, turn, items)
             return
+        if claim and claim.get('text') == spoken:
+            if claim.get('reply_id') == 'pending':
+                return
+            claim['reply_id'] = 'pending'
         envelope = turn.envelope
-        spoken = '\n'.join(i.text for i in items)
         targets = {target for i in items for target in i.target_ids}
         if len(targets) <= 1 and not (envelope.overlap or any(u.overlap for u in envelope.current_utterances)):
             await self._prepare_spoken_face_question(spoken, turn.turn_key, turn.epoch,
                 envelope.visual_snapshot_id, envelope.visual_field_anchor)
         work = self.slow_work.by_key[turn.turn_key]
         await self._start_plan(items, work.owner, turn.epoch, turn.turn_key)
+        claim = getattr(self, '_early_claim', None)
+        current = self.delivery.current
+        if claim and current and claim.get('text') == spoken and claim.get('reply_id') == 'pending':
+            if any(piece and spoken.startswith(piece) for piece in current.texts):
+                claim['reply_id'] = current.reply_id
+            else:
+                claim['reply_id'] = ''
 
     def _schedule_waiting_ack(self, turn, preparation_route):
         if len(turn.envelope.jev_calls) == 1:
@@ -570,9 +599,22 @@ class VoiceTurnMixin:
                 if turn.envelope.tool_event_ids:
                     call = self.process.experience_tool_results
                     args = (self.subject_id, turn.envelope.speaker.object_id, turn.envelope.tool_event_ids)
+                def early_verbal(text):
+                    sentence = (text or '').strip()
+                    if (not sentence or getattr(turn, 'verbal_claim', None)
+                            or any(c.get('silent_operation') for c in turn.envelope.jev_calls)
+                            or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}):
+                        return
+                    turn.verbal_claim = sentence
+                    def schedule():
+                        task = asyncio.create_task(self._begin_early_main(turn, sentence))
+                        self.background_tasks.add(task)
+                        task.add_done_callback(self.background_tasks.discard)
+                    turn.loop.call_soon_threadsafe(schedule)
                 result = call(*args, envelope=turn.envelope,
                     objects={u.speaker.label:u.speaker.object_id for u in (*turn.envelope.utterances, *turn.envelope.current_utterances) if u.speaker.status in {"introduced", "recognized"}},
-                    resolved_speaker=self.identities.candidate(turn.envelope.speaker), on_voice_plan=plan_ready,
+                    resolved_speaker=self.identities.candidate(turn.envelope.speaker), on_verbal=early_verbal,
+                    on_voice_plan=plan_ready,
                     on_phase=phase_ready,
                     defer_write=True, code_restore=self.restore_codes,
                     preparation_context=preparation_context, light_finalize=prepared is not None,
@@ -645,6 +687,7 @@ class VoiceTurnMixin:
                         time(),
                         speaker_label=turn.envelope.speaker.label,
                         speaker_id=turn.envelope.speaker.object_id,
+                        speaker_status=turn.envelope.speaker.status,
                         user_text=turn.envelope.text,
                         reply_text=verbal,
                     )

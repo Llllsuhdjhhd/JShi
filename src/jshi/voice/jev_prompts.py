@@ -273,7 +273,7 @@ route 决定本批原话的去向。留作现场背景选 background。确在向
 
 【返回】
 
-按本次给定的格式返回一个JSON对象。participation.verdict 只填 idle、continue、withdraw、uncertain。keep、redirect、stop 属于 control。每条本批输入在 items 中恰好一次。items 逐句给人物和依据。decision_reason 说明旧表达如何处置、新话归到哪段交往。decision_refs 只填本次格式列出的有效引用。prepare 必须选出现在可处理的原话，不能和 incomplete 同填。wait 必须有待续原话。原话已经构成完整纠正或追问时，就按已说完处理，不把回答尚未完成当作对方还没讲完。background 不接管新话，process_refs 为空。只有本批话语确实解释并处理了待判断的视觉线索才引用 V0。{front_reason}提交前核对同一句的关系是否一致。若人物依据或现场记录已经指向别的受话人，只有本轮出现新的转向依据，才能在决策理由里改判为对匠石说。"""
+按本次给定的格式返回一个JSON对象。先写 front：没有要说的话写 null，有答语就先把答语写完，再写其余字段。participation.verdict 只填 idle、continue、withdraw、uncertain。keep、redirect、stop 属于 control。每条本批输入在 items 中恰好一次。items 逐句给人物和依据。decision_reason 说明旧表达如何处置、新话归到哪段交往。decision_refs 只填本次格式列出的有效引用。prepare 必须选出现在可处理的原话，不能和 incomplete 同填。wait 必须有待续原话。原话已经构成完整纠正或追问时，就按已说完处理，不把回答尚未完成当作对方还没讲完。background 不接管新话，process_refs 为空。只有本批话语确实解释并处理了待判断的视觉线索才引用 V0。{front_reason}提交前核对同一句的关系是否一致。若人物依据或现场记录已经指向别的受话人，只有本轮出现新的转向依据，才能在决策理由里改判为对匠石说。"""
 
 
 

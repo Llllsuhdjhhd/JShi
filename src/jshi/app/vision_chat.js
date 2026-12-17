@@ -77,7 +77,11 @@ class JShiVisionChat {
     this.card.label.textContent=m.text;
     if(!m.sending){this.preview?.close();this.card.video.srcObject=null;}
   }
-  handlePreview(m){if(this.remote)this.preview?.answer(m,this.card.video);}
+  handlePreview(m){
+    if(!this.remote)return;
+    if(m.sdp?.type==='offer')this.preview?.answer(m,this.card.video);
+    else this.preview?.accept(m);
+  }
   start() {
     if(this.active)return Promise.resolve(true);
     if(this.starting)return this.starting;

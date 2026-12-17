@@ -58,6 +58,106 @@ def test_http_pool_retries_remote_disconnected_on_fresh_socket(monkeypatch):
     assert resp.status == 200
     assert len(calls) == 2
     assert resp.transport['stale_retry'] is True
+    assert resp.transport['first_attempt']['error_type'] == 'RemoteDisconnected'
+    assert 'failed_stage_ms' in resp.transport['first_attempt']
+    assert resp.transport['first_attempt']['error_phase']
+    resp.close()
+
+
+def test_http_pool_retries_when_response_headers_miss_the_deadline(monkeypatch):
+    calls = []
+
+    class FakeResp:
+        status = 200
+        reason = 'OK'
+        headers = {}
+        will_close = False
+
+        def isclosed(self):
+            return True
+
+        def read(self):
+            return b'{}'
+
+        def close(self):
+            pass
+
+    class FakeConn:
+        def __init__(self, host, port, timeout=None, context=None):
+            self.sock = None
+            self.timeout = timeout
+
+        def connect(self):
+            pass
+
+        def request(self, method, path, body=None, headers=None):
+            calls.append(path)
+
+        def getresponse(self):
+            if len(calls) == 1:
+                raise TimeoutError('timed out')
+            return FakeResp()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http_pool.http.client, 'HTTPSConnection', FakeConn)
+    monkeypatch.setattr(http_pool, 'getproxies', lambda: {})
+    monkeypatch.setattr(http_pool, '_idle', {})
+    resp = http_pool.urlopen(http_pool.Request('https://api.deepseek.com/chat/completions', data=b'{}'), timeout=30)
+    assert len(calls) == 2
+    assert resp.transport['first_attempt']['cut'] == 'headers_deadline'
+    assert resp.transport['first_attempt']['error_phase'] == 'response_headers'
+    resp.close()
+
+
+def test_http_pool_drops_a_long_idle_connection(monkeypatch):
+    closed = []
+
+    class Old:
+        sock = None
+
+        def close(self):
+            closed.append('old')
+
+    class FakeResp:
+        status = 200
+        reason = 'OK'
+        headers = {}
+        will_close = True
+
+        def isclosed(self):
+            return True
+
+        def read(self):
+            return b'{}'
+
+        def close(self):
+            pass
+
+    class FakeConn:
+        def __init__(self, host, port, timeout=None, context=None):
+            self.sock = None
+
+        def connect(self):
+            pass
+
+        def request(self, method, path, body=None, headers=None):
+            pass
+
+        def getresponse(self):
+            return FakeResp()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http_pool.http.client, 'HTTPSConnection', FakeConn)
+    monkeypatch.setattr(http_pool, 'getproxies', lambda: {})
+    key = ('api.deepseek.com', 443, '')
+    monkeypatch.setattr(http_pool, '_idle', {key: [(Old(), http_pool.monotonic() - 40)]})
+    resp = http_pool.urlopen(http_pool.Request('https://api.deepseek.com/chat/completions', data=b'{}'), timeout=5)
+    assert closed == ['old']
+    assert resp.transport['reused'] is False
     resp.close()
 
 
@@ -842,7 +942,7 @@ def test_voice_confirmed_speaker_auto_binds_single_contemporaneous_face():
     proc.vision.associate_face.assert_called_once()
     args, kwargs = proc.vision.associate_face.call_args
     assert args == ('stone', 'frame-1', 'F1', 'obj-lux')
-    assert kwargs['basis'] == 'dialogue_confirmation'
+    assert kwargs['basis'] == 'spoken_identity_confirmation'
 
 
 def test_coerce_to_schema_normalizes_visual_facts_and_environment_field():
@@ -1378,6 +1478,116 @@ def test_visual_identity_is_program_owned_and_not_downgraded_by_speaker_gap(tmp_
         assert details_after['身份'] == 'lux'
         header_after = journal.view(journal.snapshot(db, 'stone', 's1'), 4000)['现场清晰度']
         assert '人物：lux' in header_after and '1人待核' not in header_after
+
+
+def _person_action(text, *, owner, basis, binding, nature='目击', quotes=()):
+    return {
+        '操作': '新增', '目标': '新', '类别': '人物现况', '对象': owner,
+        '内容': text, '缺口': '', '依据性质': nature, '实见人体': True,
+        '依据': basis, '关联经过': [], '选中原句': list(quotes),
+        '细项': {
+            '身份': '待核', '在场': '可见', '首次所见或入场': '',
+            '位置': '中部', '活动': '在场', '去向及依据': '',
+        },
+        '轨迹对应': binding,
+    }
+
+
+def test_confirmed_visual_identity_survives_unverified_track_and_nickname(tmp_path):
+    store = SituationStore(tmp_path / 'keep-name.db')
+    now = 1_700_000_100.0
+    lux = {
+        'state': '本段对应', 'visual_owner': 'OBJ-lux',
+        'segment': {'run': 'r', 'track': 1, 'start': now, 'from': now, 'to': now, 'confirmed_owner': 'OBJ-lux'},
+    }
+    with store._transaction(write=True) as db:
+        journal.initialize(db)
+        rows = (
+            (1, '慢看', '身穿灰色羽绒服的男性正对镜头。', '{}'),
+            (2, '快看', '轨迹暂时对不上。', '{}'),
+            (3, '慢看', '戴红顶鸭舌帽男子仍在镜头前。', json.dumps({'owners': {'OBJ-lux': 'lux'}}, ensure_ascii=False)),
+            (4, '慢看', '黑发女子低头看手机。', '{}'),
+        )
+        for i, src, text, meta in rows:
+            db.execute(
+                'insert into field_inputs(id,subject,session,source,event,part,captured,received,text,meta,lane,urgent,done) '
+                "values(?,?,?,?,?,?,?,?,?,?, 'field',0,0)",
+                (i, 'stone', 's1', src, f'ev{i}', '现场人物与关系', now + i, now + i, text, meta),
+            )
+        b1 = {'E1': {'id': 1, 'source': '慢看', 'captured': now, 'text': rows[0][2], 'meta': '{}', 'members': [1]}}
+        assert journal.commit_field(db, 'stone', 's1', b1, {}, {'E1': [
+            _person_action(rows[0][2], owner='身穿灰色羽绒服的男性', basis=['E1'], binding=lux),
+        ]}, 0, labels={'OBJ-lux': 'lux'})
+        person = next(r for r in journal.facts(db, 'stone', 's1') if r['kind'] == '人物现况')
+        assert json.loads(person['details'])['视觉身份']['称呼'] == 'lux'
+
+        b2 = {'E2': {'id': 2, 'source': '快看', 'captured': now + 2, 'text': rows[1][2], 'meta': '{}', 'members': [2]}}
+        targets = journal.aliases(journal.facts(db, 'stone', 's1'))
+        code = next(k for k, r in targets.items() if r['id'] == person['id'])
+        assert journal.commit_field(db, 'stone', 's1', b2, targets, {'E2': [{
+            **_person_action('轨迹暂时对不上。', owner='身穿灰色羽绒服的男性', basis=['E2'],
+                             binding={'state': '待核', 'reason': '这一步没有确认对象'}),
+            '操作': '修正', '目标': code,
+        }]}, 1, labels={})
+        kept = next(r for r in journal.facts(db, 'stone', 's1') if r['kind'] == '人物现况' and r['active'])
+        assert json.loads(kept['details'])['视觉身份'] == {'称呼': 'lux', '状态': '已确认'}
+        assert kept['owner'] == 'lux'
+
+        b3 = {'E3': {'id': 3, 'source': '慢看', 'captured': now + 3, 'text': rows[2][2], 'meta': rows[2][3], 'members': [3]}}
+        targets = journal.aliases(journal.facts(db, 'stone', 's1'))
+        assert journal.commit_field(db, 'stone', 's1', b3, targets, {'E3': [
+            _person_action(rows[2][2], owner='红顶鸭舌帽男子', basis=['E3'], binding=lux),
+        ]}, 2, labels={})
+        people = [r for r in journal.facts(db, 'stone', 's1') if r['kind'] == '人物现况' and r['active']]
+        assert len(people) == 1
+        assert people[0]['owner'] == 'lux'
+        assert json.loads(people[0]['details'])['身份'] == 'lux'
+
+        b4 = {'E4': {'id': 4, 'source': '慢看', 'captured': now + 4, 'text': rows[3][2], 'meta': '{}', 'members': [4]}}
+        targets = journal.aliases(journal.facts(db, 'stone', 's1'))
+        assert journal.commit_field(db, 'stone', 's1', b4, targets, {'E4': [
+            _person_action(rows[3][2], owner='黑发女子', basis=['E4'], binding=lux),
+        ]}, 3, labels={})
+        people = [r for r in journal.facts(db, 'stone', 's1') if r['kind'] == '人物现况' and r['active']]
+        assert len(people) == 2
+        assert {r['owner'] for r in people} == {'lux', '黑发女子'}
+
+
+def test_agent_reply_cannot_be_self_report_or_sole_appearance_evidence(tmp_path):
+    store = SituationStore(tmp_path / 'agent-speech.db')
+    now = 1_700_000_200.0
+    spoken = 'lux说：我没戴帽子；匠石回复：怎么戴了顶红檐的帽子'
+    with store._transaction(write=True) as db:
+        journal.initialize(db)
+        db.execute(
+            'insert into field_inputs(id,subject,session,source,event,part,captured,received,text,meta,lane,urgent,done) '
+            "values(1,'stone','s1','交谈陈述','ev1','现场人物与关系',?,?,?, '{}', 'field',0,0)",
+            (now, now, spoken),
+        )
+        batch = {'E1': {'id': 1, 'source': '交谈陈述', 'captured': now, 'text': spoken, 'meta': '{}', 'members': [1]}}
+        agent_quote = [{'input': 1, '来源': '交谈陈述', '采集': now, '原句': '怎么戴了顶红檐的帽子'}]
+        with pytest.raises(ValueError, match='匠石自己说过的话'):
+            journal.commit_field(db, 'stone', 's1', batch, {}, {'E1': [{
+                '操作': '新增', '目标': '新', '类别': '人物现况', '对象': '戴红顶帽的人',
+                '内容': '对方戴着红顶帽子。', '缺口': '', '依据性质': '自述', '实见人体': False,
+                '依据': ['E1'], '关联经过': [], '选中原句': agent_quote, '细项': {
+                    '身份': '待核', '在场': '可见', '首次所见或入场': '', '位置': '', '活动': '', '去向及依据': '',
+                },
+            }]}, 0)
+        user_quote = [{'input': 1, '来源': '交谈陈述', '采集': now, '原句': '我没戴帽子'}]
+        assert journal.commit_field(db, 'stone', 's1', batch, {}, {'E1': [{
+            '操作': '新增', '目标': '新', '类别': '经过', '对象': 'lux',
+            '内容': 'lux说自己没戴帽子。', '缺口': '', '依据性质': '自述', '实见人体': False,
+            '依据': ['E1'], '关联经过': [], '选中原句': user_quote, '细项': {},
+        }]}, 0)
+
+
+def test_wear_change_needs_two_images_in_this_round():
+    from jshi.vision.slow_views import unsupported_wear_change
+
+    assert unsupported_wear_change({'observation': '男子摘下红边鸭舌帽', 'images': [3], 'notes': [1]})
+    assert not unsupported_wear_change({'observation': '男子摘下红边鸭舌帽', 'images': [2, 4]})
+    assert not unsupported_wear_change({'observation': '男子向左走了一步', 'images': [1]})
 
 
 def test_field_experience_skips_mismatched_old_target_without_failing_batch(tmp_path):

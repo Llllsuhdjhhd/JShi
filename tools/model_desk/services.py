@@ -34,6 +34,16 @@ VISION_MODELS = {
 
 
 def lan_addresses():
+    found = _windows_addresses() if os.name == "nt" else _posix_addresses()
+    if found:
+        return found
+    try:
+        return {ip:"局域网" for ip in socket.gethostbyname_ex(socket.gethostname())[2] if usable_address(ip)}
+    except OSError:
+        return {}
+
+
+def _windows_addresses():
     # ConvertTo-Json also preserves non-ASCII interface names regardless of the console code page.
     command = ("[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);"
                "Get-NetIPAddress -AddressFamily IPv4 -AddressState Preferred | "
@@ -44,16 +54,54 @@ def lan_addresses():
         rows = json.loads(result.stdout.decode("utf-8-sig"))
         if isinstance(rows, dict):
             rows = [rows]
-        found = {row["IPAddress"]:row["InterfaceAlias"] for row in rows or []
-                 if usable_address(row["IPAddress"])}
-        if found:
-            return found
-    except (OSError, subprocess.SubprocessError, ValueError):
-        pass
-    try:
-        return {ip:"局域网" for ip in socket.gethostbyname_ex(socket.gethostname())[2] if usable_address(ip)}
-    except OSError:
+        return {row["IPAddress"]:row["InterfaceAlias"] for row in rows or []
+                if usable_address(row["IPAddress"])}
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError):
         return {}
+
+
+def _posix_addresses():
+    try:
+        result = subprocess.run(["ifconfig"], capture_output=True, timeout=3, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    found = {}
+    name = ""
+    for line in result.stdout.decode("utf-8", "replace").splitlines():
+        if line and not line[:1].isspace():
+            name = line.split(":", 1)[0]
+            continue
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "inet" and usable_address(parts[1]):
+            found.setdefault(parts[1], name or "局域网")
+    preferred = _default_ipv4()
+    if preferred in found:
+        label = found.pop(preferred)
+        return {preferred: label, **found}
+    return found
+
+
+def _default_ipv4():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("192.0.2.1", 9))
+        return sock.getsockname()[0]
+    except OSError:
+        return ""
+    finally:
+        sock.close()
+
+
+def public_address():
+    """这台电脑当前被外面看到的 IPv4。查不到时返回空字符串。"""
+    request = Request("https://api4.ipify.org", headers={"User-Agent": "jshi-model-desk"})
+    try:
+        with http.open(request, timeout=6) as response:
+            value = response.read(64).decode("ascii", "replace").strip()
+        ipaddress.IPv4Address(value)
+    except (OSError, ValueError):
+        return ""
+    return value if usable_address(value) else ""
 
 
 def usable_address(value):
@@ -122,7 +170,7 @@ def jshi_args(options, config, asr, tts):
     args += [options.get("mode","vision"), options.get("subject","stone"), "--port", str(PORTS["jshi-app"]),
              "--asr", asr, "--tts", tts]
     if options.get("capture")=="phone":
-        args += ["--phone", options["phoneIp"], "--phone-port", str(PHONE_PORT)]
+        args += ["--phone", (options.get("phoneHost") or options.get("phoneIp") or "").strip(), "--phone-port", str(PHONE_PORT)]
     return args
 
 
@@ -134,6 +182,18 @@ THINKING_ROUTES = {
 
 def launch_options():
     # Read the CLI's effective dotenv values and catalog without opening its databases.
+    found = {}
+
+    def lookup():
+        try:
+            found["lan"] = lan_addresses()
+            found["public"] = public_address()
+        except Exception:
+            found.setdefault("lan", {})
+            found.setdefault("public", "")
+
+    worker = threading.Thread(target=lookup, daemon=True)
+    worker.start()
     script = """import json, os
 from jshi.app.cli import _load_local_env
 from jshi.app.model_settings import MODELS
@@ -173,7 +233,9 @@ print(json.dumps(dict(directory=os.getenv('JSHI_DATA_DIR','.jshi'),models={**MOD
         config["routeModels"][name] = next(iter(profile.get("choices", [])), {}).get("model", "")
     config["visionModels"] = {service:[m for m in models if m in config["models"].get(service,())]
                               for service,models in VISION_MODELS.items()}
-    config["phoneAddresses"] = lan_addresses()
+    worker.join(timeout=8)
+    config["phoneAddresses"] = found.get("lan") or {}
+    config["publicAddress"] = found.get("public") or ""
     config["models"].pop("mlx", None)
     return config
 
@@ -327,9 +389,9 @@ def launch_jshi(options):
     if "mlx" in (asr,tts):
         raise ValueError("当前项目使用 Mac 的 MLX 语音服务，请选择 Windows 上可用的语音识别和播报。")
     capture = options.get("capture","desktop")
-    address = options.get("phoneIp") if capture=="phone" else None
-    if capture not in ("desktop","phone") or (capture=="phone" and address not in config["phoneAddresses"]):
-        raise ValueError("请选择此电脑的局域网地址，让 iPhone 与电脑连接同一网络。")
+    address = ((options.get("phoneHost") or options.get("phoneIp") or "").strip() if capture=="phone" else None)
+    if capture not in ("desktop","phone") or (capture=="phone" and not address):
+        raise ValueError("请填写手机用来打开的地址。同一局域网选本机地址；不在同一网络时填能到达这台电脑的 IP 或域名。")
     chat, vision = options.get("chat",""), options.get("vision","")
     for choice, catalog in [(chat,config["models"]), (vision,config["visionModels"])]:
         if choice and choice not in {s+"|"+m for s,models in catalog.items() for m in models}:

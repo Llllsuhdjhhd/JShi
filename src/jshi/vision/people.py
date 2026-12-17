@@ -39,6 +39,7 @@ class PeopleWorker:
         self.store = store
         self.faces = EvidenceModules({'face': faces})
         self.on_update = on_update
+        self.on_face_evidence = None
         self.collect_unknown = collect_unknown
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='vision-identity')
         self.lock = RLock()
@@ -252,6 +253,8 @@ class PeopleWorker:
             self.timeline.append((self.at, self._current()))
         if self.store.frame_is_live(item.subject, item.frame, scope[2]):
             self.store.add_evidence(item.subject, item.frame, rows)
+            if self.on_face_evidence:
+                self.on_face_evidence(item.subject, item.frame)
             self._notify(item, scope, 'identity', generation=generation)
 
     def _notify(self, item, scope, stage, *, generation=None):

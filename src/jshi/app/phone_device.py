@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import ipaddress
 import secrets
+import socket
 import ssl
 from collections import deque
 from dataclasses import dataclass
@@ -57,12 +58,26 @@ class PhoneExpressionDisplays:
                 await asyncio.wait_for(ws.send_json(event), .25)
 
 
+def _can_bind(ip):
+    family = socket.AF_INET6 if ':' in ip else socket.AF_INET
+    probe = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        probe.bind((ip, 0))
+    except OSError:
+        return False
+    else:
+        return True
+    finally:
+        probe.close()
+
+
 @dataclass
 class PhoneListener:
     host: str
     port: int
     tls: ssl.SSLContext
     code: str
+    bind: str = ''
 
     @classmethod
     def from_args(cls, args):
@@ -72,24 +87,31 @@ class PhoneListener:
             raise SystemExit('--phone-cert 与 --phone-key 需要同时指定。')
         if not 1 <= args.phone_port <= 65535 or args.phone_port == args.port:
             raise SystemExit('手机端口应在 1–65535 之间，并与桌面端口不同。')
+        raw = str(args.phone).strip()
         try:
-            address = ipaddress.ip_address(args.phone)
-            if address.is_unspecified:
-                raise ValueError
+            address = ipaddress.ip_address(raw)
         except ValueError:
-            raise SystemExit('--phone 请填写本机局域网接口的具体 IP 地址。') from None
+            address = None
+        # The certificate name is the address the phone opens. A public address is
+        # not on this machine, so using it replaces the LAN certificate and the
+        # phone can no longer open the Wi-Fi address either.
+        if address is None or address.is_unspecified or address.is_multicast or not (
+                address.is_loopback or _can_bind(str(address))):
+            raise SystemExit('--phone 请填写本机当前的局域网地址。')
+        host = str(address)
+        bind = host
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.minimum_version = ssl.TLSVersion.TLSv1_2
         cert, key = args.phone_cert, args.phone_key
         if not cert:
             from .phone_tls import local_certificate
             try:
-                cert, key, ca = local_certificate(args.data_dir/'phone-tls', str(address))
+                cert, key, ca = local_certificate(args.data_dir/'phone-tls', host)
             except (OSError, ValueError) as exc:
                 raise SystemExit(str(exc)) from exc
             print(f'首次连接请将公开证书 {ca} 传到 iPhone，安装并开启完全信任。')
         tls.load_cert_chain(cert, key)
-        return cls(str(address), args.phone_port, tls, f'{secrets.randbelow(10**8):08d}')
+        return cls(host, args.phone_port, tls, f'{secrets.randbelow(10**8):08d}', bind)
 
     @property
     def url(self):
@@ -293,7 +315,7 @@ def install_listener(desktop, config, devices, submit_frame, vision_config, *, c
         runner = web.AppRunner(device, shutdown_timeout=5)
         await runner.setup()
         try:
-            site = web.TCPSite(runner, config.host, config.port, ssl_context=config.tls)
+            site = web.TCPSite(runner, config.bind or config.host, config.port, ssl_context=config.tls)
             await site.start()
             print(f'手机设备入口 {config.url}   配对码 {config.code}', flush=True)
             yield

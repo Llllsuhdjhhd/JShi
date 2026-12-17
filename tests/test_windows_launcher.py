@@ -16,6 +16,7 @@ from tools.model_desk import services
 
 
 def test_windows_interface_names_and_localized_listeners(monkeypatch):
+    monkeypatch.setattr(os, "name", "nt")
     addresses = [{"IPAddress":"127.0.0.1","InterfaceAlias":"Loopback"},
                  {"IPAddress":"192.168.1.23","InterfaceAlias":"无线网络"}]
     def run(command, **kwargs):
@@ -28,6 +29,40 @@ def test_windows_interface_names_and_localized_listeners(monkeypatch):
     assert services.lan_addresses()=={"192.168.1.23":"无线网络"}
     assert services.listener(8767)==42
     assert services.listener(8766) is None
+
+
+def test_mac_addresses_prefer_the_current_network(monkeypatch):
+    sample = b"""lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+	inet 127.0.0.1 netmask 0xff000000
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet 192.168.1.23 netmask 0xffffff00 broadcast 192.168.1.255
+utun0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
+	inet 10.8.0.2 --> 10.8.0.1 netmask 0xffffffff
+"""
+    def run(command, **kwargs):
+        assert command == ["ifconfig"]
+        return SimpleNamespace(returncode=0, stdout=sample)
+    monkeypatch.setattr(os, "name", "posix")
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(services, "_default_ipv4", lambda: "192.168.1.23")
+    assert list(services.lan_addresses().items()) == [("192.168.1.23", "en0"), ("10.8.0.2", "utun0")]
+
+
+def test_public_address_reads_one_ipv4(monkeypatch):
+    class Response:
+        def read(self, _size):
+            return b"203.0.113.8\n"
+        def __enter__(self):
+            return self
+        def __exit__(self, *_args):
+            return False
+    monkeypatch.setattr(services.http, "open", lambda *_args, **_kwargs: Response())
+    assert services.public_address() == "203.0.113.8"
+
+    def offline(*_args, **_kwargs):
+        raise OSError("offline")
+    monkeypatch.setattr(services.http, "open", offline)
+    assert services.public_address() == ""
 
 
 def test_launch_phone_pair_reuse_and_exit(tmp_path,monkeypatch):

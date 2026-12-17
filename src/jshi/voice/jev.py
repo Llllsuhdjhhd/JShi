@@ -673,7 +673,18 @@ class VoiceJEV:
             usable = remaining() - reserve
             if usable <= 0:
                 raise ProviderFailure(408, True, 'JEV gate', 'wall-clock budget exhausted')
-            return _cap_model_timeout(model, usable).generate(request)
+            target = _cap_model_timeout(model, usable)
+            speak = getattr(self, '_on_spoken', None)
+            inner = getattr(target, '_model', target)
+            if (speak is not None and request.purpose in {'voice_jev', 'voice_jev_entry', 'voice_jev_reply'}
+                    and hasattr(inner, 'generate_stream')):
+                from jshi.models.base import ModelResponse
+                from jshi.voice.speech_stream import consume_spoken
+                text = consume_spoken(target.generate_stream(request), speak)
+                if not text.strip():
+                    raise RuntimeError('模型未返回正文')
+                return ModelResponse(text=text, model=getattr(target, 'name', ''), metadata={'stream': True})
+            return target.generate(request)
 
         def lite_reserve():
             # Only reserve when a fallback provider is configured.
@@ -798,12 +809,13 @@ class VoiceJEV:
                        and (row.get('speaker') or {}).get('method') == 'user_selected'
                        and re.fullmatch(r'P\d+', who)) else ''
 
-    def decide_batch(self, subject_id: str, batch: list, context: list, delivery: dict, *, overlap: bool = False, on_request=None, on_entry=None, is_current=None) -> BatchDecision:
+    def decide_batch(self, subject_id: str, batch: list, context: list, delivery: dict, *, overlap: bool = False, on_request=None, on_entry=None, is_current=None, on_spoken=None) -> BatchDecision:
         review_face = any(r.get('face_name_exchange') for r in batch)
         if (self.mode != 'legacy' or review_face) and self.model is not None and any(str(r.get('text', '')).strip() for r in batch):
             from .jev_serial import decide_serial
             result = decide_serial(self, subject_id, batch, context, delivery, overlap=overlap,
-                                   on_request=on_request, on_entry=on_entry, is_current=is_current)
+                                   on_request=on_request, on_entry=on_entry, is_current=is_current,
+                                   on_spoken=on_spoken)
             from jshi.situation.questions import repeated_ask, without_repeated_question
             questions = question_rows(delivery.get('_situation_material'))
             if result.direct_reply and repeated_ask(getattr(self,'_situation_guard',{'context':questions}),result.question_update):

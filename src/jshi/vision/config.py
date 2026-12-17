@@ -4,17 +4,39 @@ from urllib.parse import urlsplit
 
 MLX_MODEL = 'mlx-community/Qwen3.6-35B-A3B-4bit'
 MLX_ENDPOINT = 'http://127.0.0.1:18765/v1'
+BRIEF_MLX_MODEL = 'mlx-community/Qwen3-VL-4B-Instruct-4bit'
+BRIEF_MLX_ENDPOINT = 'http://127.0.0.1:18767/v1'
+
+
+def _local_v1(endpoint, error):
+    url = urlsplit(endpoint)
+    if (url.scheme != 'http' or url.hostname not in {'localhost', '127.0.0.1', '::1'} or
+            not url.port or url.path != '/v1' or url.username or url.password or url.query or url.fragment):
+        raise ValueError(error)
+    return endpoint
 
 
 def mlx_deployment():
     """One managed chat/vision server; per-purpose application routes choose its model."""
     model = os.getenv('JSHI_MLX_MODEL') or MLX_MODEL
-    endpoint = (os.getenv('JSHI_MLX_ENDPOINT') or MLX_ENDPOINT).rstrip('/')
-    url = urlsplit(endpoint)
-    if (url.scheme != 'http' or url.hostname not in {'localhost', '127.0.0.1', '::1'} or
-            not url.port or url.path != '/v1' or url.username or url.password or url.query or url.fragment):
-        raise ValueError('JSHI_MLX_ENDPOINT 须为本机 HTTP 地址并包含端口和 /v1')
+    endpoint = _local_v1((os.getenv('JSHI_MLX_ENDPOINT') or MLX_ENDPOINT).rstrip('/'),
+                         'JSHI_MLX_ENDPOINT 须为本机 HTTP 地址并包含端口和 /v1')
     return model, endpoint
+
+
+def brief_deployment():
+    """快看的本机服务。两项都未设置时用 4B；两项都留空则与慢看共用主视觉服务。"""
+    model = os.getenv('JSHI_VISION_BRIEF_MODEL')
+    endpoint = os.getenv('JSHI_VISION_BRIEF_ENDPOINT')
+    if model is None and endpoint is None:
+        return BRIEF_MLX_MODEL, BRIEF_MLX_ENDPOINT
+    model = (model or '').strip()
+    endpoint = (endpoint or '').strip().rstrip('/')
+    if not model and not endpoint:
+        return None
+    if not model or not endpoint:
+        raise ValueError('单独指定快看模型时，须同时提供模型名和本机端点')
+    return model, _local_v1(endpoint, 'JSHI_VISION_BRIEF_ENDPOINT 须为本机 HTTP 地址并包含端口和 /v1')
 
 
 @dataclass(frozen=True)
@@ -125,6 +147,10 @@ class VisionConfig:
                                   os.getenv('JSHI_API_DEEPSEEK_ENDPOINT') or 'https://api.deepseek.com/chat/completions')
         if 'model' not in values:
             values['model'] = local_model if cls(model=local_model, endpoint=values['endpoint']).local_mlx else 'deepseek-flash'
+        if 'brief_model' not in values and 'brief_endpoint' not in values:
+            brief_model, brief_endpoint = brief_deployment()
+            values['brief_model'] = brief_model
+            values['brief_endpoint'] = brief_endpoint
         return cls(**values)
 
     @property

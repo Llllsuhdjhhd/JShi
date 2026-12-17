@@ -104,6 +104,10 @@ class VisionService:
         self.person_delivery = {}
         self._last_visual_change = {}
         self._last_idle_brief = {}
+        # (subject, stream, change frame, present): a return and a departure are separate.
+        self._presence_sent = set()
+        if self.people is not None:
+            self.people.on_face_evidence = self._presence_update
 
     @property
     def local_model(self):
@@ -252,8 +256,24 @@ class VisionService:
         interval = max(PERSON_INTERVAL if self.people else self.config.sample_seconds, 2.5)
         with self.store.db() as conn:
             change = recent_presence(conn, subject, frame, interval)
-        if change and change.frame == frame:
-            self._brief_contact(subject, frame, change.text, presence=change)
+            stream = ''
+            if change:
+                row = conn.execute(
+                    'select field_stream from frames where id=? and subject=?', (change.frame, subject),
+                ).fetchone()
+                stream = row[0] if row else ''
+        if not change:
+            return
+        # The change belongs to the frame where presence flipped, which can be
+        # earlier than the frame that completed the evidence (face arriving late).
+        key = (subject, stream, change.frame, bool(change.present))
+        with self.lock:
+            if key in self._presence_sent:
+                return
+            self._presence_sent.add(key)
+            if len(self._presence_sent) > 64:
+                self._presence_sent = set(list(self._presence_sent)[-32:])
+        self._brief_contact(subject, change.frame, change.text, presence=change)
 
     @property
     def model_name(self):

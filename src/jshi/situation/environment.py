@@ -99,6 +99,7 @@ class FieldInbox:
         *,
         speaker_label='',
         speaker_id='',
+        speaker_status='',
         user_text='',
         reply_text='',
     ):
@@ -115,7 +116,9 @@ class FieldInbox:
             parts.append(f'匠石回复：{r_clean[:120]}')
         text = '；'.join(parts)[:240]
         sid = str(speaker_id or '').strip()
-        owners = {sid: '本句已确认发言人'} if sid and not sid.startswith('input:') else {}
+        # Only a speaker the program has already confirmed becomes an experience anchor.
+        confirmed = speaker_status in ('recognized', 'confirmed', 'introduced')
+        owners = {sid: speaker_label or '已确认发言人'} if sid and confirmed and not sid.startswith('input:') else {}
         self.submit(
             subject,
             session,
@@ -261,11 +264,12 @@ class FieldInbox:
 
 
 class EnvironmentField(FieldInbox):
-    def __init__(self, store, ask, slow_ask, *, original=None, session_for_time=None, on_error=None, trajectory_reader=None, on_commit=None):
+    def __init__(self, store, ask, slow_ask, *, original=None, session_for_time=None, on_error=None, trajectory_reader=None, on_commit=None, profile_repo=None, bind_face=None):
         super().__init__(store, original=original)
         self.trajectory_reader = trajectory_reader
         self.on_commit = on_commit
         self.ask, self.slow_ask = ask, slow_ask
+        self.profile_repo, self.bind_face = profile_repo, bind_face
         self.session_for_time, self.on_error = session_for_time, on_error
         self.closed = False
         self.threads = []
@@ -357,6 +361,8 @@ class EnvironmentField(FieldInbox):
                         subject,
                         self.ask,
                         max_items=4 if getattr(self.ask, '_local_mlx', False) else None,
+                        profile_repo=self.profile_repo,
+                        bind_face=self.bind_face,
                     )
                     self.experience_failures = 0
                 elif kind == 'portrait':
@@ -529,6 +535,13 @@ class EnvironmentField(FieldInbox):
                 ).fetchone()
                 if portrait:
                     return ('portrait', portrait['subject'], [dict(portrait)]), None
+            if lane == 'review' and now >= self.review_retry:
+                claim = db.execute(
+                    "select subject from field_identity_claims where status='pending' and attempts<3 "
+                    "order by id limit 1"
+                ).fetchone()
+                if claim:
+                    return ('experience', claim['subject'], []), None
             if lane == 'review' and now >= self.review_retry and (row := field_experience.due(db, now)):
                 latest_active = db.execute(
                     "select max(received) from field_inputs where subject=? and (source='交谈陈述' or urgent=1)",

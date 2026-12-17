@@ -797,6 +797,20 @@ def test_blank_visual_key_falls_back_to_provider_key(monkeypatch):
     assert VisionConfig.from_env().api_key == 'test-only-key'
 
 
+def test_quick_look_defaults_to_the_4b_and_a_blank_pair_shares(monkeypatch):
+    from jshi.vision.config import BRIEF_MLX_ENDPOINT, BRIEF_MLX_MODEL, brief_deployment
+    monkeypatch.delenv('JSHI_VISION_BRIEF_MODEL', raising=False)
+    monkeypatch.delenv('JSHI_VISION_BRIEF_ENDPOINT', raising=False)
+    assert brief_deployment() == (BRIEF_MLX_MODEL, BRIEF_MLX_ENDPOINT)
+    config = VisionConfig.from_env()
+    assert (config.brief_model, config.brief_endpoint) == (BRIEF_MLX_MODEL, BRIEF_MLX_ENDPOINT)
+    monkeypatch.setenv('JSHI_VISION_BRIEF_MODEL', '')
+    monkeypatch.setenv('JSHI_VISION_BRIEF_ENDPOINT', '')
+    assert brief_deployment() is None
+    shared = VisionConfig.from_env()
+    assert (shared.brief_model, shared.brief_endpoint) == ('', '')
+
+
 def test_visual_loopback_proxy_preserves_provider_auth_and_json_format(monkeypatch):
     from jshi.vision.config import MLX_MODEL
     from jshi.vision.model import observation_format

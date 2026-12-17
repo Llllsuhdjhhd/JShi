@@ -23,7 +23,7 @@ from jshi.style.zone import ZoneStore
 from jshi.subject.initiative import instruction as initiative_instruction
 from jshi.voice.jev_prompts import SCENE_INSTRUCTION, SPLIT_HANDOFF_INSTRUCTION
 from jshi.voice.jev_serial import combined_instruction, split_instruction
-from jshi.vision.config import mlx_deployment
+from jshi.vision.config import brief_deployment, mlx_deployment
 from jshi.style.packs import AQIU, SMITH, SUXIPO, WOOD, StylePackStore, reply_instruction_for, reply_schema_for, write_instruction_for, zone_chars_for
 
 
@@ -101,6 +101,49 @@ def warm_prefixes(names):
     return [(name, prefixes[name]()) for name in dict.fromkeys(names)]
 
 
+def _stop(child):
+    if child is None or child.poll() is not None:
+        return
+    child.terminate()
+    try:
+        child.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait()
+
+
+def _serve(root, url, model_name, env):
+    return subprocess.Popen([str(root/'venv/bin/mlx_vlm.server'), '--host', url.hostname,
+                             '--port', str(url.port), '--model', model_name], env=env)
+
+
+def _healthy(url, model_name, http):
+    try:
+        with http.open(f'{url.scheme}://{url.netloc}/health', timeout=2) as response:
+            health = json.load(response)
+    except (OSError, URLError, ValueError):
+        return False
+    return bool(health.get('model_ready') and health.get('loaded_model') == model_name)
+
+
+def _ready(child, url, model_name, http, started, label):
+    while child.poll() is None:
+        if monotonic()-started > 120:
+            raise TimeoutError(f'{label}启动超时')
+        try:
+            with http.open(f'{url.scheme}://{url.netloc}/health', timeout=2) as response:
+                health = json.load(response)
+        except (OSError, URLError):
+            sleep(.25)
+            continue
+        if health.get('preload_failures'):
+            raise RuntimeError(f'{label}模型加载失败')
+        if health.get('model_ready') and health.get('loaded_model') == model_name:
+            return True
+        sleep(.25)
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data-dir', type=Path, help='读取本次匠石运行目录的模型设置与人格')
@@ -114,42 +157,41 @@ def main():
     root = Path(os.environ.get('JSHI_LOCAL_AI_DIR', '~/local-ai')).expanduser()
     model_name, endpoint = mlx_deployment()
     url = urlsplit(endpoint)
-    env = dict(child_environment, HF_HOME=str(root/'hf'), HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
-               APC_ENABLED='1', APC_DISK_ENABLED='0', APC_CHECKPOINT_INTERVAL_TOKENS='512',
+    brief = brief_deployment()
+    base = dict(child_environment, HF_HOME=str(root/'hf'), HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
+    env = dict(base, APC_ENABLED='1', APC_DISK_ENABLED='0', APC_CHECKPOINT_INTERVAL_TOKENS='512',
                APC_CHECKPOINT_ENTRIES='32', APC_MEMORY_MAX_GB='3')
     data_dir = args.data_dir or Path(os.getenv('JSHI_DATA_DIR', '.jshi'))
     names = configured_prefixes(data_dir, args.subject_id)
     if args.warm_prefixes is not None:
         names = [name for name in args.warm_prefixes if name in names]
     started = monotonic()
-    child = subprocess.Popen([root/'venv/bin/mlx_vlm.server', '--host', url.hostname,
-                              '--port', str(url.port), '--model', model_name], env=env)
+    child = None
+    brief_child = None
     def stop(signum, frame):
         raise SystemExit(128 + signum)
     signal.signal(signal.SIGTERM, stop)
     try:
         http = build_opener(ProxyHandler({}))
-        while child.poll() is None:
-            if monotonic()-started > 120:
-                raise TimeoutError('MLX 启动超时')
-            try:
-                with http.open(f'{url.scheme}://{url.netloc}/health', timeout=2) as response:
-                    health = json.load(response)
-            except (OSError, URLError):
-                sleep(.25)
-                continue
-            if health.get('preload_failures'):
-                raise RuntimeError('MLX 模型加载失败')
-            if health.get('model_ready') and health.get('loaded_model') == model_name:
-                break
-            sleep(.25)
-        if child.poll() is not None:
+        child = _serve(root, url, model_name, env)
+        if brief:
+            brief_name, brief_endpoint = brief
+            brief_url = urlsplit(brief_endpoint)
+            if _healthy(brief_url, brief_name, http):
+                print(f'快看服务已在运行 {brief_name} {brief_endpoint}', flush=True)
+            else:
+                brief_child = _serve(root, brief_url, brief_name, dict(base, APC_ENABLED='0'))
+        if not _ready(child, url, model_name, http, started, 'MLX'):
             return child.returncode
+        if brief_child is not None and not _ready(brief_child, brief_url, brief_name, http, started, '快看'):
+            return brief_child.returncode
         ready = monotonic()
         model = ProviderModel({'label':'本机 MLX', 'protocol':'mlx',
                                'endpoint':endpoint}, model_name, 'off', timeout=60)
         # Qwen's chat template requires a user turn. Discard the warmup token.
         print(f'MLX 服务就绪 {ready-started:.2f}s', flush=True)
+        if brief_child is not None:
+            print(f'快看服务就绪 {brief_name} {brief_endpoint}', flush=True)
         warmed = set()
         for name, prefix in warm_prefixes(names):
             if prefix in warmed:
@@ -164,13 +206,8 @@ def main():
             print(f'{PREFIX_LABELS[name]}预加载 {monotonic()-began:.2f}s，输入 {usage["prompt_tokens"]} tokens', flush=True)
         return child.wait()
     finally:
-        if child.poll() is None:
-            child.terminate()
-            try:
-                child.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.wait()
+        _stop(brief_child)
+        _stop(child)
 
 
 if __name__ == '__main__':

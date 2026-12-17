@@ -18,6 +18,11 @@ from urllib.request import Request, getproxies, proxy_bypass, urlopen as _plain_
 _IDLE_PER_HOST = 4
 # A prewarmed connection younger than this is assumed still open; older ones may have been closed by the server.
 _FRESH_S = 15.0
+# Reusing a connection that has sat idle this long usually finds it already closed.
+_IDLE_DROP_S = 30.0
+# A healthy cloud response starts within a fraction of a second. Waiting longer on the
+# first attempt just holds a dead socket; give up and open a fresh one.
+_HEADERS_DEADLINE_S = 3.0
 _idle: dict[tuple[str, int, str], list[tuple[http.client.HTTPSConnection, float]]] = {}
 _lock = threading.Lock()
 _context = ssl.create_default_context()
@@ -88,10 +93,14 @@ def _connection(key, timeout):
         idle = _idle.get(key) or []
         conn, since = idle.pop() if idle else (None, 0.0)
     if conn is not None:
+        idle_s = monotonic() - since
+        if idle_s > _IDLE_DROP_S:
+            conn.close()
+            return _new_connection(key, timeout), False, None
         if conn.sock is not None:
             conn.sock.settimeout(timeout)
         conn.timeout = timeout
-        return conn, True, monotonic() - since
+        return conn, True, idle_s
     return _new_connection(key, timeout), False, None
 
 
@@ -164,6 +173,7 @@ def _urlopen_local(request: Request, timeout: float = 60):
                         ('Connection', 'keep-alive'), *request.header_items()]:
         headers[name.title()] = value  # urllib stores 'User-agent'; avoid sending two copies.
     stale = False
+    first_attempt = None
     for attempt in range(2):
         # The retry never takes another idle connection: it may be just as stale.
         conn, reused, idle_s = _connection(key, timeout) if attempt == 0 else (_new_connection(key, timeout), False, None)
@@ -177,22 +187,40 @@ def _urlopen_local(request: Request, timeout: float = 60):
             phase_started = sent
             conn.request(request.get_method(), path, body=request.data, headers=headers)
             phase, phase_started = 'response_headers', monotonic()
+            # Only the first attempt is cut short. The fresh retry keeps the caller's timeout,
+            # and local MLX never reaches this pool (it is plain HTTP).
+            if attempt == 0 and conn.sock is not None:
+                conn.sock.settimeout(min(timeout, _HEADERS_DEADLINE_S))
             response = conn.getresponse()
             headers_ms = round((monotonic() - sent) * 1000, 1)
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout)
         except (OSError, http.client.HTTPException) as exc:
             conn.close()
-            if isinstance(exc, TimeoutError):
+            failed_ms = round((monotonic() - phase_started) * 1000, 1)
+            cut = phase == 'response_headers' and isinstance(exc, TimeoutError) and attempt == 0
+            if isinstance(exc, TimeoutError) and not cut:
                 raise TransportTimeout(str(exc), {'error_phase':phase, 'reused':reused, 'connect_ms':connect_ms,
-                    'failed_stage_ms':round((monotonic() - phase_started) * 1000, 1),
+                    'failed_stage_ms':failed_ms,
                     'idle_s':round(idle_s, 1) if idle_s is not None else None, 'stale_retry':stale}) from exc
-            # An idle kept-alive connection or transient gateway drop before response
-            # headers (RemoteDisconnected, reset, TLS EOF); retry once on a fresh socket.
-            if (reused or isinstance(exc, http.client.RemoteDisconnected)) and attempt == 0:
+            # An idle kept-alive connection, a dead socket that never returns headers,
+            # or a transient gateway drop (RemoteDisconnected, reset, TLS EOF).
+            if attempt == 0 and (cut or reused or isinstance(exc, http.client.RemoteDisconnected)):
                 stale = True
+                first_attempt = {
+                    'error_type': type(exc).__name__,
+                    'error_phase': phase,
+                    'failed_stage_ms': failed_ms,
+                    'reused': reused,
+                    'idle_s': round(idle_s, 1) if idle_s is not None else None,
+                    'cut': 'headers_deadline' if cut else '',
+                }
                 continue
             raise URLError(exc) from None
         transport = {'reused': reused, 'connect_ms': connect_ms, 'headers_ms': headers_ms,
                      'idle_s': round(idle_s, 1) if idle_s is not None else None, 'stale_retry': stale}
+        if first_attempt:
+            transport['first_attempt'] = first_attempt
         wrapped = _PooledResponse(key, conn, response, request.full_url, transport)
         if response.status >= 400:
             raise HTTPError(request.full_url, response.status, response.reason, response.headers, wrapped)

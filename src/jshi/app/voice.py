@@ -2172,7 +2172,9 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             periodic = loop.time() >= next_poll
             if periodic:
                 next_poll = loop.time() + AUTONOMOUS_POLL_SECONDS
-            if self.slow_work.active() and not self._autonomous_blocked(reviewing_work=True):
+            pending_contact = self.wakeups.pending_contact()
+            return_now = bool(pending_contact and pending_contact.presence_change)
+            if (self.slow_work.active() or return_now) and not self._autonomous_blocked(reviewing_work=True):
                 batch = self.wakeups.claim(only_contact=True)
                 if batch:
                     await self._review_contact_during_work(batch)
@@ -3364,14 +3366,25 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 return False
             direct = call.get('direct_reply', '')
             oid = current[0].speaker.object_id if current else ''
+            claim = getattr(self, '_early_claim', None)
+            same_early = bool(claim and not claim.get('drop') and claim.get('text') == direct
+                              and set(claim.get('ids') or ()) == {u.input_id for u in current})
             if (direct and current and all(u.speaker.object_id == oid for u in current)
                     and set(call.get('input_ids', ())) == {u.input_id for u in current}
                     and (call.get('collection_complete') is not False
                          or call.get('utterance_complete') == 'complete' and not call.get('pending_refs'))
                     and self.direct_replies.accept(self.subject_id, oid, '\n'.join(u.text for u in current), direct, include_reply=False, allow_general=getattr(self.jev, 'mode', 'legacy') != 'legacy')):
-                await self._direct_reply(direct, oid, epoch, envelope, current, call)
+                already = same_early and (claim.get('started') or self.delivery.accepts(claim.get('reply_id') or ''))
+                if already:
+                    self._early_claim = None
+                else:
+                    if same_early:
+                        await self._retract_early_speech()
+                    await self._direct_reply(direct, oid, epoch, envelope, current, call)
                 call['fast_expression_handled'] = True
                 return not call.get('work_target')
+            if same_early:
+                await self._retract_early_speech()
         return False
 
     async def _turns(self) -> None:
@@ -3613,6 +3626,51 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
     async def _start_reply(self, text: str, object_id: str, epoch: int) -> None:
         await self._start_plan((ResponseItem("verbal", text, (object_id,)),), object_id, epoch, epoch)
 
+    async def _speak_early_reply(self, text, object_id, epoch, judgment, activity_id):
+        claim = getattr(self, '_early_claim', None)
+        if (not claim or claim.get('drop') or claim.get('text') != text or self.closed or epoch != self.epoch
+                or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}):
+            return
+        claim['started'] = True
+        call = {
+            'prompt_activity_id': activity_id,
+            'input_ids': [u.input_id for u in judgment.utterances],
+            'visual_snapshot_id': judgment.envelope.visual_snapshot_id,
+            'visual_field_anchor': judgment.envelope.visual_field_anchor,
+            'route': 'self_reply',
+        }
+        await self._direct_reply(text, object_id, epoch, judgment.envelope, tuple(judgment.utterances), call)
+        current = self.delivery.current
+        if claim is getattr(self, '_early_claim', None) and current and self.delivery.accepts(current.reply_id):
+            claim['reply_id'] = current.reply_id
+        elif claim is getattr(self, '_early_claim', None) and not claim.get('reply_id'):
+            self._early_claim = None
+
+    async def _retract_early_speech(self):
+        claim = getattr(self, '_early_claim', None)
+        self._early_claim = None
+        current = self.delivery.current
+        if not claim or not current or current.state in {'completed', 'stopped', 'failed'}:
+            return
+        rid = claim.get('reply_id') or ''
+        if rid and rid != 'pending' and current.reply_id != rid:
+            return
+        stopped = self.delivery.stop('early_reply_retracted')
+        if self.tts_task and not self.tts_task.done():
+            self.tts_task.cancel()
+        if stopped:
+            await self.emit('stop', reply_id=stopped, reason_id='early_reply_retracted')
+
+    async def _settle_early_speech(self, judgment, final):
+        claim = getattr(self, '_early_claim', None)
+        if not claim:
+            return
+        ids = {u.input_id for u in judgment.utterances}
+        if final and claim.get('text') == final and set(claim.get('ids') or ()) == ids and not claim.get('drop'):
+            return
+        claim['drop'] = True
+        await self._retract_early_speech()
+
     async def _direct_reply(self, text, object_id, epoch, envelope, current, call, *, channel='verbal'):
         if ('shared_scene_revision' in call and
                 tuple(call['shared_scene_revision']) != self._shared_scene_revision()):
@@ -3701,6 +3759,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                         time(),
                         speaker_label=speaker_label,
                         speaker_id=speaker_id,
+                        speaker_status=(current[-1].speaker.status if current else envelope.speaker.status),
                         user_text=user_text,
                         reply_text=text,
                     )
@@ -5565,7 +5624,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                         if kind == 'preview_signal' and peer:
                             if peer.camera_token and payload.get('camera') == peer.camera_token:
                                 await peer.socket.send_json({'type':'preview_signal','camera':peer.camera_token,
-                                    'id':payload.get('id'),'sdp':payload.get('sdp')})
+                                    'id':payload.get('id'),'sdp':payload.get('sdp'),'candidate':payload.get('candidate')})
                             continue
                         if kind == 'device_camera' and peer:
                             await peer.camera(payload.get('enabled') is True)

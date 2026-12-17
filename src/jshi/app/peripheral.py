@@ -122,7 +122,7 @@ class Peripheral:
             if kind == 'preview_signal':
                 if self.camera_token and event.get('camera') == self.camera_token:
                     await self.controller.send_json({'type':'preview_signal','camera':self.camera_token,
-                        'id':event.get('id'),'sdp':event.get('sdp')})
+                        'id':event.get('id'),'sdp':event.get('sdp'),'candidate':event.get('candidate')})
                 return
             if kind == 'device_video':
                 if self.camera_token and event.get('camera') == self.camera_token:

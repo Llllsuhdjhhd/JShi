@@ -20,6 +20,18 @@ from tests.test_voice import FakeCloud, process
 from tests.test_voice_transport import Local
 
 
+def test_phone_entry_keeps_the_lan_address(tmp_path):
+    with pytest.raises(SystemExit):
+        PhoneListener.from_args(SimpleNamespace(phone='192.0.2.1', phone_port=8766, port=8765,
+                                                phone_cert=None, phone_key=None, data_dir=tmp_path))
+    with pytest.raises(SystemExit):
+        PhoneListener.from_args(SimpleNamespace(phone='phone.example', phone_port=9443, port=8765,
+                                                phone_cert=None, phone_key=None, data_dir=tmp_path))
+    local = PhoneListener.from_args(SimpleNamespace(phone='127.0.0.1', phone_port=8766, port=8765,
+                                                    phone_cert=None, phone_key=None, data_dir=tmp_path))
+    assert local.bind == '127.0.0.1' and local.url == 'https://127.0.0.1:8766/'
+
+
 def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path):
     from PIL import Image
 

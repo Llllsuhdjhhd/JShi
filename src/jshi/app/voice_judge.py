@@ -303,8 +303,13 @@ class VoiceJudgmentMixin:
         with (writers.writing(self.subject_id, '快思考判断新输入，可提议更新环境场',
                               (u.input_id for u in utterances), ' / '.join(u.text for u in utterances),
                               base=reading.snap['revision'] if reading else None) if writers else nullcontext()):
-            attempt = await self._judge_call(judgment, entry_job, retry_labels)
+            try:
+                attempt = await self._judge_call(judgment, entry_job, retry_labels)
+            except BaseException:
+                await self._retract_early_speech()
+                raise
         if attempt is None:
+            await self._retract_early_speech()
             return await self._judge(utterances, speaker, overlap, judgment.envelope, retry_labels=False)
         return await self._judge_record(judgment, attempt, schedule_scope)
 
@@ -773,11 +778,33 @@ class VoiceJudgmentMixin:
                              activity_id=prompt_activity_id):
                 return decide()
 
+        def on_spoken(text):
+            import re
+            sentence = (text or '').strip()
+            if (not sentence or judgment.overlap or not is_current()
+                    or re.search(r'(?<![A-Za-z0-9_])[PS]\d+(?![A-Za-z0-9_])', sentence)):
+                return
+            speakers = {u.speaker.object_id for u in judgment.utterances}
+            if len(speakers) != 1 or self.closed:
+                return
+            if self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}:
+                return
+            claim = {'text': sentence, 'ids': [u.input_id for u in judgment.utterances],
+                     'drop': False, 'started': False, 'reply_id': ''}
+            self._early_claim = claim
+            oid = next(iter(speakers))
+            def start():
+                task = asyncio.create_task(self._speak_early_reply(
+                    sentence, oid, validity['epoch'], judgment, prompt_activity_id))
+                self.background_tasks.add(task)
+                task.add_done_callback(self.background_tasks.discard)
+            loop.call_soon_threadsafe(start)
+
         def decide():
             if hasattr(self.jev, "decide_batch"):
                 if isinstance(self.jev, VoiceJEV) and type(self.jev).decide_batch is VoiceJEV.decide_batch:
                     return gate_snapshot.decide_batch(self.subject_id, judgment.batch, judgment.context, delivery,
-                                                 overlap=judgment.overlap, on_request=capture_request, on_entry=on_entry, is_current=is_current)
+                                                 overlap=judgment.overlap, on_request=capture_request, on_entry=on_entry, is_current=is_current, on_spoken=on_spoken)
                 return self.jev.decide_batch(self.subject_id, judgment.batch, judgment.context, delivery, overlap=judgment.overlap)
             legacy_delivery = self._single_jev_context(delivery, judgment.context, judgment.utterances, judgment.cutoff)
             decision = self.jev.decide(self.subject_id, "\n".join(item["text"] for item in judgment.batch),
@@ -950,6 +977,8 @@ class VoiceJudgmentMixin:
                         main_input_ids=[u.input_id for n, u in enumerate(judgment.utterances, 1)
                                         if f'I{n}' in result.process_refs], at_ms=time()*1000)
         record['direct_reply'] = result.direct_reply if not attempt.timed_out else ''
+        final_spoken = '' if (attempt.stale_causes or attempt.timed_out or result.model_error or result.routing_error) else record['direct_reply']
+        await self._settle_early_speech(judgment, final_spoken)
         record['waiting_reply'] = result.waiting_reply if not attempt.timed_out else ''
         record['front_choice'] = result.front_choice
         record['route'] = record.get('route') or result.route

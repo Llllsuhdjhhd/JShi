@@ -128,6 +128,13 @@ class ProviderModel:
                 'reused': transport.get('reused'), 'connect_ms': transport.get('connect_ms'),
                 'headers_ms': transport.get('headers_ms'), 'idle_s': transport.get('idle_s'),
                 'stale_retry': transport.get('stale_retry'),
+                **({'first_attempt_ms': transport['first_attempt']['failed_stage_ms'],
+                    'first_attempt_error': transport['first_attempt']['error_type'],
+                    'first_attempt_phase': transport['first_attempt']['error_phase'],
+                    'first_attempt_idle_s': transport['first_attempt'].get('idle_s'),
+                    'first_attempt_reused': transport['first_attempt'].get('reused'),
+                    'first_attempt_cut': transport['first_attempt'].get('cut') or ''}
+                   if isinstance(transport.get('first_attempt'), dict) else {}),
                 'total_ms': round((monotonic() - started) * 1000, 1), **usage_fields(usage), **stage_times})
 
     def _timeout(self, phase, cause=None):
@@ -443,6 +450,21 @@ class _TimeoutBound:
             finally:
                 model.timeout = previous
         return model.generate(request)
+
+    def generate_stream(self, request):
+        model = self._model
+        if isinstance(model, ProviderModel):
+            yield from model._with_timeout(self.timeout).generate_stream(request)
+            return
+        previous = getattr(model, 'timeout', None)
+        if previous is not None:
+            model.timeout = self.timeout
+            try:
+                yield from model.generate_stream(request)
+            finally:
+                model.timeout = previous
+            return
+        yield from model.generate_stream(request)
 
 
 def _cap_model_timeout(model, remaining_s):

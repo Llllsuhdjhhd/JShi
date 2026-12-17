@@ -267,7 +267,8 @@ class VisionModel:
         # mandatory checks. Room comparisons only describe the sampled views.
         schema_name = (response_schema or {}).get('name')
         field_update = schema_name in ('environment_field', 'environment_visual_facts', 'environment_experience')
-        max_tokens = (1400 if (schema_name == 'environment_experience' and self.config.local_mlx)
+        # Local archive aims at about 1000 characters and must finish by 1200.
+        max_tokens = (1200 if (schema_name == 'environment_experience' and self.config.local_mlx)
                       else (4096 if field_update else 1600))
         payload = {'model': self.config.model, 'messages': [{'role': 'user', 'content': content}],
                    'max_tokens': max_tokens, 'stream': bool(schema_name == 'environment_experience' and self.config.local_mlx)}

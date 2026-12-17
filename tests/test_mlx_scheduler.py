@@ -332,7 +332,7 @@ def test_background_slot_prioritizes_higher_priority_over_experience_and_strips_
     out = model.background_json('test', material={'a': 1}, response_schema={'name': 'environment_experience', 'type': 'object'})
     assert out == {'ok': True}
     assert seen_priorities == [20]
-    assert sent_payloads[0]['max_tokens'] == 1400
+    assert sent_payloads[0]['max_tokens'] == 1200
     assert sent_payloads[0]['stream'] is True
     assert '_mlx_priority' not in sent_payloads[0]
     assert '_mlx_preemptible' not in sent_payloads[0]

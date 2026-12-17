@@ -138,7 +138,51 @@ def recall(db, subject, identities, *, layer='all'):
     return result
 
 
-def review(store, subject, ask, *, max_items=None):
+def _pending_claims(db, subject):
+    try:
+        return [dict(r) for r in db.execute(
+            "select * from field_identity_claims where subject=? and status='pending' and attempts<3 order by id limit 6",
+            (subject,),
+        )]
+    except Exception:
+        return []
+
+
+def _claim_codes(claims, repo):
+    """Short codes for one identity request. The map stays on the program side."""
+    from .identity_evidence import name_candidates
+    profiles, faces, places = {}, {}, {}
+    packed = []
+    for index, claim in enumerate(claims, 1):
+        code = 'C' + str(index)
+        evidence = {}
+        try:
+            evidence = json.loads(claim.get('evidence') or '{}')
+        except (TypeError, ValueError):
+            evidence = {}
+        for cand in evidence.get('name_candidates') or name_candidates(repo, claim.get('name')):
+            key = next((k for k, oid in profiles.items() if oid == cand['object_id']), None)
+            if key is None:
+                key = 'P' + str(len(profiles) + 1)
+                profiles[key] = cand['object_id']
+            cand['代号'] = key
+        for face in json.loads(claim.get('faces') or '[]'):
+            if isinstance(face, dict) and face.get('face'):
+                key = 'F' + str(len(faces) + 1)
+                faces[key] = face
+                face['代号'] = key
+        for unit in json.loads(claim.get('place_units') or '[]'):
+            if isinstance(unit, dict) and unit.get('id'):
+                key = next((k for k, row in places.items() if row.get('id') == unit['id']), None)
+                if key is None:
+                    key = 'L' + str(len(places) + 1)
+                    places[key] = unit
+                unit['代号'] = key
+        packed.append((code, claim))
+    return packed, {'profiles': profiles, 'faces': faces, 'places': places}
+
+
+def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=None):
     batch_limit = max_items if max_items is not None else REVIEW_BATCH_LIMIT
     per_version_limit = min(PER_VERSION_LIMIT, batch_limit)
     with store._transaction() as db:
@@ -148,9 +192,20 @@ def review(store, subject, ask, *, max_items=None):
             'select * from field_versions where subject=? and version>? order by version limit 10',
             (subject, base),
         ).fetchall()
-        if not rows:
+        claims = _pending_claims(db, subject)
+        if not rows and not claims:
             return
-        versions = {}
+        if not rows:
+            identity_claims = claims
+            versions = {}
+            through = base
+            owners, places, old, material, portraits = {}, {}, {}, {}, []
+            meta = {}
+        else:
+            identity_claims = claims
+        versions = {} if not rows else None
+        if rows:
+            versions = {}
         through = base
         for row in rows:
             raw_changes = [
@@ -169,10 +224,12 @@ def review(store, subject, ask, *, max_items=None):
                 if len(versions) >= batch_limit:
                     break
                 versions['V' + str(len(versions) + 1)] = change
-        if not versions:
+        if not versions and not identity_claims:
             with store._transaction(write=True) as wdb:
                 wdb.execute('insert or replace into field_review_cursor values(?,?)', (subject, through))
             return
+        if not versions:
+            owners, places, old, material, portraits, meta = {}, {}, {}, {'身份认定': []}, [], {}
         ids = {n for c in versions.values() for n in c['依据']}
         sources = {
             r['id']: dict(r)
@@ -282,7 +339,29 @@ def review(store, subject, ask, *, max_items=None):
     new_places = {}
     places = {k: p for k, p in owners.items() if p['kind'] == 'place'}
     send = (lambda p, **kwargs: ask(p, images=portraits, **kwargs)) if portraits else ask
-    answer = checked(send, EXPERIENCE, material, experience_schema(versions, owners, places, old)) if versions else {}
+    packed_claims, identity_codes = _claim_codes(identity_claims, profile_repo) if identity_claims else ([], {})
+    schema = experience_schema(versions, owners, places, old) if versions else None
+    if packed_claims:
+        from .field_protocol import identity_schema
+        block = identity_schema(
+            [code for code, _ in packed_claims],
+            identity_codes.get('profiles', {}),
+            identity_codes.get('faces', {}),
+            identity_codes.get('places', {}),
+        )
+        if schema is None:
+            from .field_protocol import contract
+            schema = contract('environment_experience', {'身份认定': block})
+        else:
+            schema['schema']['properties']['身份认定'] = block
+            schema['schema']['required'].append('身份认定')
+        material = {**material, '身份认定': [
+            {'代号': code, '种类': claim.get('kind'), '称呼': claim.get('name'),
+             '来源': claim.get('source'), '上次未采纳的原因': claim.get('last_error') or ''}
+            for code, claim in packed_claims
+        ]}
+    answer = checked(send, EXPERIENCE, material, schema) if schema is not None else {}
+    identity_answer = answer.pop('身份认定', None) if isinstance(answer, dict) else None
     with store._transaction(write=True) as db:
         previous = db.execute(
             'select version from field_review_cursor where subject=?', (subject,)
@@ -458,6 +537,14 @@ def review(store, subject, ask, *, max_items=None):
                 )
         db.execute('insert into field_review_receipts values(?,?,?)', (subject, through, pack(answer)))
         db.execute('insert or replace into field_review_cursor values(?,?)', (subject, through))
+    if identity_answer and packed_claims:
+        from . import identity_commit
+        with store._transaction(write=True) as db:
+            identity_commit.apply(
+                db, profile_repo, identity_answer,
+                [{**claim, 'code': code} for code, claim in packed_claims],
+                identity_codes, bind_face=bind_face, subject=subject,
+            )
 
 
 def deliver_portrait(store, job):
