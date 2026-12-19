@@ -3,6 +3,7 @@ const html=fs.readFileSync(require('node:path').join(__dirname,'../src/jshi/app/
 class Element {
   constructor(){this.children=[];this.style={};this.value='';this.textContent='';const classes=new Set();this.classList={add:x=>classes.add(x),remove:x=>classes.delete(x),contains:x=>classes.has(x)};}
   appendChild(x){x.parent=this;this.children.push(x);}
+  append(...nodes){nodes.forEach(x=>this.appendChild(x));}
   insertBefore(x,reference){assert.equal(reference.parent,this);x.parent=this;this.children.splice(this.children.indexOf(reference),0,x);}
   prepend(x){x.parent=this;this.children.unshift(x);}
   replaceChildren(...xs){this.children=[];xs.forEach(x=>this.appendChild(x));}
@@ -135,6 +136,13 @@ assert.equal(node('text-dock').hidden,true);
 node('mode-text').onclick();
 assert.equal(node('text-dock').hidden,false);
 assert.equal(node('voice-dock').hidden,true);
+node('typed').value='一段尚未发送的文字';
+node('mode-text').onclick();
+assert.equal(node('draft-preview').textContent,'一段尚未发送的文字');
+node('mode-text').onclick();
+assert.equal(node('typed').value,'一段尚未发送的文字');
+node('typed').value='';
+assert.equal(vm.runInContext("inputRows.get('ranked').training.box.parent===inputRows.get('ranked').extra",ctx),true);
 const hiddenBefore=vm.runInContext(`inputRows.get('ranked').extra.hidden`,ctx);assert.equal(hiddenBefore,true);
 vm.runInContext(`inputRows.get('ranked').toggle.onclick()`,ctx);assert.equal(vm.runInContext(`inputRows.get('ranked').extra.hidden`,ctx),false);
 assert.equal(vm.runInContext(`inputRows.get('one').extra.hidden`,ctx),true);
@@ -177,7 +185,9 @@ assert.equal(vm.runInContext('typedRow.inputDetails.toggle.textContent',ctx),'�
 vm.runInContext('typedRow.inputDetails.toggle.onclick()',ctx);
 assert.equal(vm.runInContext('typedExtra.hidden',ctx),true);
 vm.runInContext(`var modelRow=log('JEV入口判断：DeepSeek（deepseek-v4-flash）','model-info');`,ctx);
-assert.match(html, /#log:not\(\.show-model-info\) \.model-info\{display:none!important\}/);
+const mainCSS=fs.readFileSync(require('node:path').join(__dirname,'../src/jshi/app/voice_ui/main.css'),'utf8');
+assert.match(html,/href="\/voice-ui\/main\.css"/);
+assert.match(mainCSS, /#log:not\(\.show-model-info\) \.model-info\{display:none!important\}/);
 assert.equal(node('log').classList.contains('show-model-info'),false);
 node('show-model-info').checked=true;node('show-model-info').onchange();
 assert.equal(node('log').classList.contains('show-model-info'),true);
@@ -398,8 +408,10 @@ assert.equal(vm.runInContext(`personalPredictionText({ranking:[{label:'lux',scor
   `,ctx);
   await vm.runInContext(`$('composer').onsubmit({preventDefault(){}})`,ctx);
   assert.equal(vm.runInContext('sentBeforeLayout',ctx),true);
-  vm.runInContext(`log=originalTypedLog;pendingTyped.row.querySelector=()=>null;message({type:'typed_input',text:'给我一个简单建议',label:'lux',input_id:'early-sent'});`,ctx);
+  vm.runInContext(`log=originalTypedLog;message({type:'typed_input',original_text:'给我一个简单建议',text:'给我一个简单建议。',label:'lux',input_id:'early-sent'});`,ctx);
   assert.equal(vm.runInContext('textSending',ctx),false);
+  assert.equal(vm.runInContext("inputRows.get('early-sent').p.author.textContent",ctx),'lux · 文字');
+  assert.equal(vm.runInContext("inputRows.get('early-sent').p.body.textContent",ctx),'给我一个简单建议。');
   console.log('Text sends before message layout, then binds the actual receive confirmation');
 })().catch(error=>{console.error(error);process.exitCode=1;});
 

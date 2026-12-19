@@ -3,257 +3,157 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>和匠石说话</title>
-<style>
-  :root{color-scheme:light;--ink:#25272b;--muted:#737780;--line:#e8e9ed;--accent:#3478f6;--surface:#f7f8fa;--input:#edf4ff}
-  *{box-sizing:border-box}
-  body{margin:0;background:#fff;color:var(--ink);font:15px/1.65 "Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
-  main{max-width:1500px;margin:0 auto;padding:24px 32px}h1{font-size:22px;letter-spacing:-.03em;font-weight:600;margin:0;display:flex;align-items:center;gap:10px}
-  .brand-mark{width:28px;height:28px;border-radius:50%;display:grid;place-items:center;background:#c83b32;color:#fff;font-size:14px;font-weight:500;letter-spacing:0;flex:none}
-  .page-header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.view-controls{display:flex;gap:4px;flex:none}
-  .header-actions{position:relative;top:18px;display:flex;align-items:center;gap:6px;margin-left:auto;flex-wrap:wrap}.header-actions button{margin:0}
-  .help-popup{position:relative}.help-popup>summary{list-style:none;display:grid;place-items:center;width:30px;height:30px;border-radius:8px;color:#747b88;font-size:15px;font-weight:500}
-  .help-popup>summary::marker{content:""}.help-popup>summary::-webkit-details-marker{display:none}.help-popup>summary:hover,.help-popup[open]>summary{background:#edf4ff;color:var(--accent)}
-  .help-bubble{position:absolute;right:0;top:calc(100% + 9px);z-index:5;width:min(320px,calc(100vw - 40px));background:#fff;border:1px solid var(--line);border-radius:12px;padding:14px 16px;box-shadow:0 8px 32px #20283814;color:#626975;font-size:12px;line-height:1.7}
-  .help-bubble p{margin:0 0 8px}.help-bubble p:last-child{margin:0}
-  #connection-history{max-height:min(50vh,24rem);overflow:auto}
-  .state-row{display:flex;align-items:center;gap:10px 16px;flex-wrap:wrap;padding:12px 0 14px;margin-bottom:10px;border-bottom:1px solid #f0f1f3}
-  .judge-popup>summary{width:auto;height:auto;padding:3px 7px;font-size:11px}.judge-popup .help-bubble{right:auto;left:0}
-  .view-toggle{display:grid;place-items:center;padding:7px;margin:0;background:transparent;color:#747b88;border-radius:8px}
-  .view-toggle:hover:not(:disabled){background:#f0f2f6;color:#374151}.view-toggle[aria-pressed=true]{background:#edf4ff;color:var(--accent)}
-  .view-toggle svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
-  [hidden]{display:none!important}.workspace.single-pane{grid-template-columns:minmax(0,1fr)}.workspace.single-pane .inspector{border-left:0;padding-left:0}
-  .layout-empty{color:var(--muted);text-align:center;padding:32px;font-size:13px}
-  .workspace{display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:30px;align-items:start}
-  .conversation{min-width:0;min-height:70vh}.inspector{position:sticky;top:16px;border-left:1px solid var(--line);padding-left:22px;max-height:95vh;overflow:auto}
-  button{border:0;border-radius:9px;background:#292b30;color:#fff;font:inherit;font-size:13px;padding:8px 13px;cursor:pointer;margin-right:8px;transition:background .15s ease}
-  button:hover:not(:disabled){background:#41444b}button.secondary{background:#f2f3f5;color:#555a64}button.secondary:hover:not(:disabled){background:#e9ebef}
-  button:disabled{opacity:.4;cursor:default}.toolbar button{margin:0}#start{background:var(--accent)}#start:hover:not(:disabled){background:#2563de}
-  :is(button,input,select,summary):focus-visible{outline:2px solid var(--accent);outline-offset:3px}
-  #status{margin:0;font-size:13px;font-weight:500;color:#414956}
-  #speaker{color:#737780;font-size:12px;margin:0}#judge{font-size:12px;color:var(--muted)}
-  #live{min-height:24px;padding:4px 0;color:#536eaa;font-size:13px}#live:empty{min-height:12px;padding:0}
-  details.panel{border:1px solid var(--line);border-radius:12px;background:#fff;padding:14px;margin:0 0 12px}
-  summary{cursor:pointer;font-weight:600;font-size:13px;color:#3f434c}summary::marker{color:#959ba6}
-  .inspector>.panel>summary{display:flex;align-items:center;gap:9px;list-style:none}
-  .inspector>.panel>summary::marker{content:""}.inspector>.panel>summary::-webkit-details-marker{display:none}
-  .panel-icon{width:26px;height:26px;padding:5px;border-radius:7px;background:#f2f3f5;color:#737b89;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
-  .inspector>.panel[open]>summary .panel-icon{background:#edf4ff;color:var(--accent)}
-  .inspector>.panel>summary:hover .panel-icon{color:var(--accent)}
-  #log .model-toggle{position:absolute;left:-82px;top:16px;width:74px;padding:5px 3px;font-size:11px;background:#edf3fb;color:#536d91}
-  #log .model-live{font-size:12px;color:#65758b;background:#f1f5fb;border:1px solid #e0e8f3;border-radius:10px;padding:10px 12px;white-space:pre-wrap;max-height:calc(100vh - 32px);overflow-y:auto;overflow-wrap:anywhere;line-height:1.65;z-index:2;box-sizing:border-box}
-  #log .model-live[hidden]{display:none}#log .model-live-title{display:block;font-weight:500;margin-bottom:6px}#log .model-live-body{display:block;font-size:11px}
-  #log .model-toggle[hidden]{display:none}#log .model-records{font-size:11px;color:var(--muted);white-space:pre-wrap}
-  @media(max-width:800px){#log .model-toggle{position:static;width:auto;margin:6px 8px 0 0}}
-  #log{display:flex;flex-direction:column;gap:9px}#log p{margin:0;padding:9px 12px;border-radius:10px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid var(--line)}
-  #log p.input{background:var(--input);margin-left:8%;border:1px solid transparent}#log p.reply{margin-right:6%;background:#fff;border:1px solid transparent;padding-left:0}
-  #log p.notice{padding:8px 12px;font-size:12px;color:#6e737e;background:var(--surface);border:0;border-left:2px solid #edbc69;border-radius:0 8px 8px 0}
-  #log:not(.show-model-info) .model-info{display:none!important}
-  #log .model-info details{display:inline-block;margin:0;vertical-align:top}
-  #log time{display:inline-block;color:var(--muted);font-size:11px;margin:0 8px 3px 0}#log .message-meta{font-size:11px;color:var(--muted)}#log .message-body{display:block;clear:both}
-  #log details{margin-top:4px}#log details>summary{font-size:11px;font-weight:400;color:var(--muted)}
-  #log p.selected{outline:2px solid var(--accent);background:#e7f0ff}.select-input{display:block;float:right;margin:0 0 3px 8px;padding:3px 8px;background:#ffffffb3;color:#5c677e;border:1px solid #dce4f2;font-size:11px}
-  .select-input:hover:not(:disabled){background:#fff;color:#2468da;border-color:#b6ccf5}
-  label{display:block;margin:10px 0;font-size:13px}input[type=text],select{width:100%;border:1px solid #e0e3e8;border-radius:9px;background:#fff;color:var(--ink);font:inherit}
-  input[type=text]{padding:9px}select{font-size:13px;padding:8px}input[type=range]{vertical-align:middle;accent-color:var(--accent)}
-  meter{width:100%;height:14px;accent-color:var(--accent)}audio{width:100%;margin-top:10px}
-  small,.tip{color:var(--muted)}.tip{font-size:12px}#enroll-status{font-size:12px;color:var(--muted)}#match-value{color:var(--accent);font-weight:600}
-  .debug pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:44vh;overflow:auto;font:12px/1.6 monospace;background:var(--surface);color:#4e5666;border-radius:8px;padding:12px}
-  .debug-controls{display:flex;gap:4px;flex-wrap:wrap;margin-top:10px}.debug-controls button{margin:0}#debug-title{font-size:12px;overflow-wrap:anywhere}
-  .empty{color:#8b909a;padding:40px 20px;text-align:center;font-size:13px}
-  #composer{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}#composer textarea{width:100%;min-height:80px;resize:vertical;padding:12px;border:1px solid #e0e3e8;border-radius:9px;font:inherit}#composer select{flex:1;min-width:150px}#composer button{margin:0;background:var(--accent)}
-  #rename-ask{margin:8px 0 0;padding:10px 12px;border-radius:10px;background:#f5f8ff;border:1px solid #d5e4ff}
-  @media(max-width:900px){main{padding:20px}.workspace{grid-template-columns:1fr;gap:24px}.inspector{position:static;max-height:none;border-left:0;padding:0}.conversation{min-height:28vh}#log p.input{margin-left:5%}#log p.reply{margin-right:3%}}
-  /* Conversation first; specialist tools live in an on-demand workspace. */
-  body{background:#f8f9fc}main{max-width:1160px;height:100dvh;display:flex;flex-direction:column;padding:24px 32px 16px}
-  .workspace{display:flex;flex:1;min-height:0;align-items:stretch}.conversation{display:flex;flex-direction:column;flex:1;min-height:0;width:100%}
-  .message-region{position:relative;display:flex;flex:1;min-height:0}
-  .message-scroll{flex:1;min-width:0;min-height:0;overflow:auto;padding:12px 8px 24px;scrollbar-width:thin;scrollbar-color:transparent transparent}
-  .message-scroll.scrollbar-visible{scrollbar-color:#c9ced8 transparent}
-  .message-scroll::-webkit-scrollbar{width:6px}
-  .message-scroll::-webkit-scrollbar-thumb{background:transparent;border-radius:4px}
-  .message-scroll.scrollbar-visible::-webkit-scrollbar-thumb{background:#c9ced8}
-  #jump-latest{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);z-index:3;display:grid;place-items:center;width:38px;height:38px;padding:0;margin:0;border-radius:50%;background:#fff;color:#525b68;border:1px solid #dfe4ec;box-shadow:0 3px 12px #20283818}
-  #jump-latest:hover{background:#f0f4fa;color:#252b35}#jump-latest svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
-  #log{max-width:840px;margin:0 auto}#log p.reply{padding:14px 18px;background:#fff;border:1px solid #e9edf3;margin-right:10%}#log p.input{padding:14px 18px;margin-left:10%}
-  #log .voice-ranking{display:block;margin-top:6px}
-  .send-state{display:block;font-size:11px;color:#8b97a8;margin-top:5px}.send-state.failed{color:#b56655}
-  .empty{display:grid;place-content:center;min-height:0;gap:8px;color:#8b94a3;padding:12px 16px}.empty strong{font-size:22px;font-weight:500;color:#48556b}.empty span{font-size:13px}
-  .message-scroll:has(#empty){display:flex;flex-direction:column;padding:0 8px}.message-scroll:has(#empty) #log{flex:1;min-height:0;width:100%;justify-content:center;overflow:auto}.message-scroll:has(#empty) #live:empty{display:none}
-  .flow-status{display:flex;gap:8px 18px;flex-wrap:wrap;font-size:11px;color:#758094;flex:none;margin:0 0 8px}.flow-status span:empty{display:none}#log p.action{font-size:12px;background:transparent;border:0;border-left:2px solid #b9c9e1;border-radius:0;color:#65758b;margin:0 10% 6px;padding:5px 12px}
-  .input-dock{flex:none;max-height:45dvh;overflow:auto;scrollbar-width:none;background:#f8f9fc;padding:12px 0 0;border-top:1px solid #e5e9f1}
-  .input-modes{display:flex;align-items:center;gap:6px;margin-bottom:10px}.input-modes button{background:transparent;color:#758094;padding:7px 16px;border-radius:20px;margin:0}.input-modes button[aria-pressed=true]{background:#e6edfb;color:#2b66cf}.input-modes .dock-help{margin-left:auto;color:#8993a2;font-size:12px}
-  .voice-dock{padding:10px 14px;color:#7a8697;font-size:13px;display:flex;gap:10px;align-items:center}.voice-dot{width:8px;height:8px;background:#9ba9bf;border-radius:50%;flex:none}.voice-dock.active .voice-dot{background:#3d9d7b;box-shadow:0 0 0 5px #3d9d7b12}
-  #composer{margin:0;padding:12px 14px;background:#fff;border:1px solid #dfe5ee;border-radius:16px;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px 12px;box-shadow:0 3px 16px #243b5e04}
-  .composer-top{grid-column:1/-1;display:flex;align-items:center;gap:8px}.composer-top label{margin:0;font-size:12px;color:#8390a1;white-space:nowrap}#composer select{width:auto;max-width:250px;flex:0 1 220px;min-width:120px;border:0;background:#f5f7fa;padding:6px 10px;font-size:12px}#composer #text-people-refresh{background:transparent;color:#8a95a6;font-size:12px;padding:5px 9px}
-  #composer textarea{grid-column:1;min-height:48px;max-height:160px;resize:vertical;border:0;padding:4px 0;font-size:14px;outline:none}#composer #send-text{grid-column:2;align-self:end;border-radius:10px;padding:8px 18px;background:var(--accent);color:#fff}#text-status{margin:5px 12px 0;font-size:11px}
-  .view-controls #toggle-conversation{display:none}
-  .dialog-header{display:flex;align-items:center;justify-content:space-between;padding:16px 20px;background:#fff;border-bottom:1px solid #e5e9f0;gap:12px}.dialog-header h2{font-size:16px;margin:0;font-weight:600}.dialog-header p{margin:3px 0 0;color:#8b95a4;font-size:12px}.dialog-close{background:#f2f4f7;color:#667285;margin:0;font-size:12px;padding:7px 10px}
-  .inspector{position:static;border:0;padding:22px 24px;max-height:calc(100% - 84px);overflow:auto;display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start}.inspector>.panel{margin:0;padding:18px;border:1px solid #e2e7ef}.inspector>.debug{grid-column:1/-1}.inspector a,.inspector a:visited{color:#45668d;text-decoration:none}.inspector a:hover{color:#286ad5}.inspector .tip{font-size:12px;line-height:1.8}.inspector .panel>summary{font-size:14px}
-  .data-shortcuts{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:14px}.data-shortcuts button{margin:0;text-align:left;background:#f4f7fb;color:#506887;padding:12px;font-size:12px}.data-shortcuts button:hover{background:#eaf1fc;color:#286ad5}.data-shortcuts .all-data{grid-column:1/-1;background:#edf3ff;color:#3567bc}.registry-link{display:inline-block;background:#f4f7fb;padding:8px 12px;border-radius:8px;font-size:12px}
-  #data-frame{display:block;width:100%;height:100%;border:0}.debug pre{max-height:none;min-height:100px}.debug-controls{margin:14px 0}
-  main:has(.debug-open){max-width:1600px}.workspace.debug-open{display:grid;grid-template-columns:minmax(300px,1fr) minmax(420px,1fr);gap:20px}.workspace.debug-full{grid-template-columns:minmax(320px,.85fr) minmax(480px,1.15fr)}
-  .debug-open .model-live,.debug-open .model-toggle{display:none!important}
-  .debug-workspace{min-width:0;min-height:0;display:flex;flex-direction:column;border:1px solid #e1e6ee;border-radius:16px;background:#fff;overflow:hidden;flex:1}.debug-toolbar{display:flex;gap:6px;flex:none}.debug-toolbar button{margin:0}.debug-nav{display:flex;gap:6px;padding:10px 20px;border-bottom:1px solid #edf0f5;background:#fff}.debug-nav button{margin:0;background:transparent;color:#7a8798;padding:6px 12px}.debug-nav button[aria-pressed=true]{background:#edf3fd;color:#356cc5}
-  #settings-pane{flex:1;min-height:0;overflow:auto;background:#f8f9fc}#data-pane{flex:1;min-height:0}.inspector{max-height:none;overflow:visible;grid-template-columns:1fr;padding:16px;gap:12px}.debug-full .inspector{grid-template-columns:1fr 1fr}.debug-full .inspector>.debug{grid-column:1/-1}.inspector>.panel:has(>summary){grid-column:auto}.inspector>.panel[open]{grid-column:1/-1}.panel>summary{padding:2px 0}.panel[open]>summary{padding-bottom:12px;border-bottom:1px solid #eef1f6;margin-bottom:14px}.panel label{color:#65738a;font-size:12px}.debug>.debug-form{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}.debug>.debug-form label{margin:0}.debug .tip{margin:12px 0}.debug pre{background:#f3f6fa;border:1px solid #e5eaf2;padding:18px;line-height:1.8}
-  @media(max-width:900px){.workspace.debug-open{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(220px,1fr) minmax(200px,1fr);gap:10px}.debug-workspace{width:100%}}
-  @media(max-width:700px){main{padding:16px 14px 10px}.page-header h1{font-size:18px}.header-actions{gap:3px}.header-actions button{padding:7px 9px}.input-modes .dock-help{display:none}.inspector,.debug-full .inspector{grid-template-columns:1fr;padding:12px}.debug>.debug-form{grid-template-columns:1fr}.dialog-header{padding:12px}.dialog-header p{display:none}#log p.input{margin-left:5%}#log p.reply{margin-right:5%}#toggle-inspector svg{display:none}}
-
-  .composer-top{flex-wrap:wrap}#composer #attach-photo,#composer #camera-toggle{background:#f5f7fa;color:#65738a;padding:5px 9px;font-size:12px}
-  #log .media-message{background:#fff;border:1px solid #e2e8f1;border-radius:14px;padding:12px 14px;max-width:620px;width:100%;align-self:flex-end}
-  .media-header{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:#65738a}.media-title{font-weight:600;color:#40516a}.media-header button{font-size:11px;padding:3px 7px;margin:0;background:#f3f6fa;color:#65738a}
-  .media-body{display:flex;gap:12px;margin-top:9px;align-items:center;min-width:0}.media-preview{width:144px;height:96px;object-fit:cover;border-radius:9px;flex:none;cursor:zoom-in;background:#edf2f7}.media-copy{min-width:0;flex:1}.media-description{font-size:13px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;margin:0!important;border:0!important;padding:0!important;background:transparent!important}.media-meta{font-size:11px;color:#8793a4;margin-top:5px}
-  .media-message[data-display=normal] .media-description{display:block;overflow:visible}.media-message[data-display=hidden] .media-body{display:none}.media-message[data-display=compact] .media-preview{width:72px;height:48px}.media-message[data-display=compact] .media-description{-webkit-line-clamp:1}.photo-body{flex-direction:column;align-items:stretch}.media-message[data-display=compact] .media-photos img{width:72px;height:48px}.media-photos{display:flex;gap:8px;overflow-x:auto;max-width:100%;padding-top:8px}.media-photos img{width:112px;height:80px;object-fit:cover;border-radius:8px;cursor:zoom-in;flex:none}
-  .input-modes{flex-wrap:wrap}#vision-dock{min-width:0;max-width:360px;flex:1}#vision-dock .media-message{padding:4px 8px;border-radius:10px;background:#fff;border:1px solid #e2e8f1}#vision-dock .media-header{gap:4px;font-size:10px}#vision-dock .media-header button{padding:2px 5px;border-radius:5px;font-size:10px}#vision-dock .media-body{margin-top:3px;gap:8px}#vision-dock .media-preview{width:64px;height:40px}#vision-dock .media-description{font-size:11px}#vision-dock .media-meta{font-size:10px;margin-top:2px}#vision-dock .media-title{font-size:10px}#media-video{display:block;width:min(80vw,900px);max-height:72vh;border-radius:8px}#media-video[hidden]{display:none}#media-caption{max-width:80vw;font-size:13px}#media-view img[hidden]{display:none}
-  #media-view{border:0;border-radius:14px;max-width:94vw;padding:12px;background:#fff}#media-view::backdrop{background:#18243a99}#media-view img{display:block;max-width:88vw;max-height:78vh;border-radius:8px}#media-view button{display:block;margin:0 0 8px auto}
-  @media(max-width:700px){.media-preview{width:104px;height:72px}.media-photos img{width:88px;height:64px}.composer-top{gap:5px}#composer select{min-width:95px;flex:1}}
-#start,#camera-toggle{background:#f0f2f6;color:#738095}#start[aria-pressed=true],#camera-toggle[aria-pressed=true]{background:#3275f5;color:#fff}#log p.input .message-body{display:inline}#log p.input .input-person{font-size:16px}#log p.input{position:relative;padding-right:65px}#log .input-toggle{position:absolute;right:14px;top:16px;font-size:11px;padding:3px 6px;background:#fff;color:#718099}#log .input-extra{margin-top:10px;padding-top:8px;border-top:1px solid #dfe7f3}#log .input-extra[hidden]{display:none}#log .jev-detail{display:block;white-space:pre-wrap;margin:6px 0}#log .jev-detail[hidden]{display:none}#log .input-extra .select-input{float:none;margin-top:8px}
-  #vision-dock[data-sized]:has([data-display=compact]){flex:0 1 var(--preview-height);min-height:0}
-  #vision-dock .preview-size{display:inline-flex;align-items:center;gap:4px;font-size:11px;color:#617188}
-  #vision-dock .preview-size input{width:clamp(48px,9vw,110px)}
-  #vision-dock .media-header{flex-wrap:wrap}
-  /* The live picture is the main stage; chat stays below it. */
-  #vision-dock{display:flex;flex:6 1 0;min-height:0;max-width:none;width:100%;margin-bottom:12px}
-  #vision-dock:has([data-display=normal]){flex:12 1 0;min-height:0}
-  #vision-dock .media-message{display:flex;flex-direction:column;width:100%;min-height:0;padding:12px;border-radius:16px;overflow:hidden;background:#fff}
-  #vision-dock .media-header{gap:6px;font-size:12px;flex:none}#vision-dock .media-title{font-size:12px;margin-right:auto}#vision-dock .media-header button{font-size:11px;padding:4px 8px;border-radius:7px}
-  #vision-dock .media-header button[aria-pressed=true]{background:#eaf1fe;color:#2867d6}
-  #vision-dock .media-body{display:grid;grid-template-columns:minmax(0,1.618fr) minmax(0,1fr);grid-template-rows:minmax(0,1fr);align-items:stretch;flex:1;min-height:0;margin-top:10px;gap:12px}
-  #vision-dock .media-preview{display:block;min-width:0;min-height:0;width:100%;height:100%;object-fit:contain;background:#19212d;border-radius:11px}
-  #vision-dock .media-copy{display:flex;flex-direction:column;min-width:0;min-height:0;width:auto;padding:16px;background:#f5f7fb;border:1px solid #edf0f5;border-radius:11px;overflow:hidden}
-  #vision-dock .media-copy-label{font-size:11px;font-weight:600;letter-spacing:.06em;color:#7b8799;margin-bottom:10px;flex:none}
-  #vision-dock .media-description{display:block;flex:1;min-height:0;overflow:auto;scrollbar-width:none;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.85;color:#4b586b;-webkit-line-clamp:unset}
-  #vision-dock .media-description::-webkit-scrollbar{display:none}
-  #vision-dock .media-meta{flex:none;font-size:11px;line-height:1.6;margin-top:12px;padding-top:10px;border-top:1px solid #e5eaf2;color:#8a96a7}
-  .conversation:has(#vision-dock:not([hidden])) .message-region{flex:4 1 0;min-height:min(100px,14dvh);border-top:1px solid #e5e9f1;padding-top:10px}
-  .conversation:has(#vision-dock [data-display=normal]) .message-region{flex:2 1 0}
-  #vision-dock:has([data-display=hidden]){flex:0 0 auto;min-height:0}#vision-dock .media-message[data-display=hidden] .media-body{display:none}
-  .conversation:has(#vision-dock [data-display=hidden]) .message-region{flex:1}
-  @media(max-width:700px){#vision-dock{min-height:200px}#vision-dock:has([data-display=normal]){min-height:260px}#vision-dock .media-message{padding:8px}#vision-dock .media-header{gap:4px}#vision-dock .media-body{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto;gap:8px}#vision-dock .media-copy{max-height:100px;padding:10px 12px}#vision-dock .media-copy-label{margin-bottom:4px}#vision-dock .media-meta{margin-top:6px;padding-top:5px;font-size:10px}#vision-dock .media-description{font-size:12px}#vision-dock:has([data-display=hidden]){min-height:0}}
-.recording-settings{border:1px solid #e1e6ef;border-radius:14px;background:#fff;padding:18px 20px}.recording-settings>summary{cursor:pointer;font-weight:600}.recording-body{padding-top:16px}.recording-row{display:flex;align-items:center;justify-content:space-between;gap:16px}.recording-row strong{font-size:14px}.recording-row .tip{margin:6px 0;color:#738097}.recording-link{flex-shrink:0;background:#edf3ff;color:#2763c8;border:1px solid #dbe6ff;border-radius:9px;padding:8px 13px;text-decoration:none;font-size:13px}.recording-context{margin-top:18px;padding-top:15px;border-top:1px solid #edf0f5}.recording-context label{display:flex;align-items:center;gap:7px}.recording-context .tip{margin:7px 0;color:#738097}
-#source-picker:not([hidden]){display:inline-flex;align-items:center;gap:5px;margin:0;color:var(--muted);white-space:nowrap}
-#capture-source{width:auto;max-width:11em;padding:6px 4px;font-size:13px}
-</style>
-<style>
-  #log .training-label{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:10px;padding-top:7px;border-top:1px solid #dfe7f3;white-space:normal;font-size:11px;color:#7a879a}
-  #log .training-label select{width:auto;max-width:180px;min-width:95px;padding:3px 7px;font-size:12px;background:#ffffffa6}
-  #log .training-label button{margin:0;padding:4px 8px;font-size:11px;background:#fff;color:#536d91;border:1px solid #dce5f1}
-  #log .training-label button.saved{color:#398366;background:#f2faf5;border-color:#cce7d6;opacity:1}
-  #log .training-status{font-size:11px;color:#9a6759}
-  #log .personal-mlp,#log .voiceprint-scores{font-size:12px;color:#506c91;overflow-wrap:anywhere}
-  #log .identity-conflict{font-size:12px;color:#c53030;font-weight:600;overflow-wrap:anywhere}
-  #log .input-person{cursor:pointer;text-decoration:underline dotted;text-underline-offset:4px}
-  #log .input-person:focus-visible{outline:2px solid #8bb7f3;outline-offset:3px}
-  #log .identity-evidence{white-space:pre-line;font-size:12px;color:#526882;background:#f7faff;border-left:2px solid #aac6eb;padding:10px 12px;margin-top:12px;border-radius:5px}
-  #log .model-live-body{font-size:12px;line-height:2.1}
-  .avatar-stage{position:relative;flex:0 0 clamp(132px,24dvh,255px);min-height:0;overflow:hidden;border-radius:16px;background:radial-gradient(ellipse at 50% 28%,#f6f3ef,#e5e2df)}
-  #avatar-view{position:absolute;inset:0}#avatar-view canvas{display:block}
-  #avatar-status{position:absolute;inset:auto 8px 5px;text-align:center;font-size:12px;color:#4a4c54;pointer-events:none}
-  .conversation:has(#vision-dock:not([hidden])) .avatar-stage{flex-basis:clamp(88px,14dvh,150px)}
-  @media(max-height:620px){.avatar-stage{flex-basis:100px}}
-  .field-workspace{display:flex;align-items:stretch;gap:16px;flex:1;min-height:0}
-  .field-workspace>.workspace{min-width:0}
-  .edge-tab{position:fixed;z-index:6;top:clamp(120px,27dvh,260px);display:flex;align-items:center;gap:9px;
-    margin:0;padding:12px 5px;background:#f8f9fc;border:solid #cbd3df;border-width:0;color:#617086;
-    font-family:inherit;font-weight:500;font-size:12px;line-height:1.25;letter-spacing:.12em;writing-mode:vertical-rl}
-  .edge-tab::after{content:'';width:5px;height:5px;border-top:1.5px solid;border-right:1.5px solid;transform:rotate(45deg)}
-  .edge-tab.left{left:0;border-left-width:2px;border-radius:0 4px 4px 0}
-  .edge-tab.right{right:0;border-right-width:2px;border-radius:4px 0 0 4px}
-  #toggle-experiences{top:calc(clamp(120px,27dvh,260px) + 118px)}
-  #experience-view label{display:block;margin:12px 0 4px}
-  #experience-view select,#experience-view input{width:100%;min-width:0}
-  #experience-view button{margin:6px 4px 0 0}
-  #experience-view p{white-space:pre-wrap;overflow-wrap:anywhere}
-  .edge-tab.right::after,.edge-tab.left[aria-expanded=true]::after{transform:rotate(225deg)}
-  .edge-tab.right[aria-expanded=true]::after{transform:rotate(45deg)}
-  button.edge-tab:hover:not(:disabled),.edge-tab[aria-expanded=true]{color:#345781;background:#eaf0f7;border-color:#6e8cad}
-  .edge-tab:focus-visible{outline:2px solid #527aaf;outline-offset:-2px}
-  #situation-panel{width:clamp(250px,23vw,340px);flex:none;overflow:auto;padding:16px;background:#fff;border:1px solid #e1e6ee;border-radius:14px;font-size:13px}
-  @media(min-width:961px){
-    main:has(#situation-panel:not([hidden])),main:has(.debug-open){max-width:none}
-    .field-workspace .conversation{max-width:1096px;margin-inline:auto;min-width:0}
-    .workspace.debug-open{grid-template-columns:clamp(300px,27vw,490px) minmax(0,1fr)}
-    .workspace.debug-full{grid-template-columns:minmax(340px,1.15fr) minmax(0,.85fr)}
-    .debug-open>.debug-workspace{order:-1}
-  }
-  @media(min-width:1850px){
-    main:has(.debug-open):not(:has(.debug-full)),main:has(#situation-panel:not([hidden])):not(:has(.debug-full)){max-width:1160px}
-    .workspace.debug-open:not(.debug-full){display:flex}
-    .workspace.debug-open:not(.debug-full)>.debug-workspace,main:not(:has(.debug-full)) #situation-panel{
-      position:fixed;top:24px;bottom:16px;width:min(390px,calc((100vw - 1160px)/2 - 44px))}
-    .workspace.debug-open:not(.debug-full)>.debug-workspace{left:32px}
-    main:not(:has(.debug-full)) #situation-panel{right:32px}
-  }
-  #situation-panel h2{margin:0;font-size:15px}#situation-panel h3{margin:18px 0 5px;color:#617086;font-size:12px}
-  #situation-panel dl{margin:0}#situation-panel dt{margin-top:9px;font-weight:600}#situation-panel dd{margin:2px 0 0;white-space:pre-wrap;overflow-wrap:anywhere}
-  #situation-status{margin:3px 0 0;color:#788497;font-size:12px}
-  #situation-more{margin-top:16px;border-top:1px solid #e1e6ee}
-  #situation-more summary{cursor:pointer;padding:9px 0;color:#53647b}
-  #situation-panel .fact-proof{margin-top:4px;font-size:12px;color:#6c7b90}
-  #situation-panel .fact-proof summary{cursor:pointer;color:#5c7498;font-size:11px}
-  #situation-panel .fact-proof div{margin-top:4px;padding:6px 8px;background:#f5f7fb;border-radius:6px;line-height:1.55}
-  .quick-face-bind{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 12px;margin:0 0 10px;background:#f3f7ff;border:1px solid #d9e5fb;border-radius:11px;font-size:12px;color:#355078}
-  .quick-face-bind[hidden]{display:none}
-  .quick-face-bind select{width:auto;min-width:110px;max-width:180px;padding:4px 8px;font-size:12px;background:#fff}
-  .quick-face-bind button{margin:0;padding:5px 11px;font-size:12px;background:#3275f5;color:#fff}
-  .quick-face-bind .tip{margin:0;font-size:11px}
-  #vision-dock .media-copy{overflow-y:auto}#vision-dock .media-description{min-height:2em}
-  .media-field{flex:none;margin-top:8px;padding-top:7px;border-top:1px solid #dfe5ee;color:#46566d}
-  .media-field[open]{max-height:65%;overflow:auto}
-  .media-field>summary{cursor:pointer;font-size:12px;font-weight:600}
-  .media-field-preview,.media-field-text{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;line-height:1.65;font-weight:400}
-  .media-field-preview{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-  .media-field[open] .media-field-preview{display:none}
-  .media-field-text{margin-top:3px}
-  @media(max-width:960px){
-    main{padding-inline:28px}
-    .workspace.debug-open{display:flex}
-    .workspace.debug-open>.debug-workspace,#situation-panel{position:fixed;z-index:5;top:12px;bottom:12px;
-      max-height:calc(100dvh - 24px);box-shadow:0 4px 24px #25334b22}
-    .workspace.debug-open>.debug-workspace{left:28px;width:min(460px,calc(100% - 56px))}
-    #situation-panel{right:28px;width:min(340px,calc(100% - 56px))}
-  }
-  @media(max-width:700px){#vision-dock .media-copy{max-height:min(170px,22dvh)}}
-</style>
+<meta name="theme-color" content="#fafbf9">
+<link rel="icon" href="/voice-ui/brand.svg">
+<link rel="stylesheet" href="/voice-ui/main.css">
+<link rel="stylesheet" href="/voice-ui/media.css">
+<link rel="stylesheet" href="/voice-ui/panels.css">
+<body>
 <main>
-  <nav aria-label="侧栏">
-    <button id="toggle-inspector" type="button" class="edge-tab left" aria-controls="debug-workspace" aria-expanded="false">设置与调试</button>
-    <button id="toggle-situation" type="button" class="edge-tab right" aria-controls="situation-panel" aria-expanded="false">当前环境场</button>
-    <button id="toggle-experiences" type="button" class="edge-tab right" aria-controls="situation-panel" aria-expanded="false">环境与人物经验</button>
-  </nav>
-  <header class="page-header"><h1><span class="brand-mark" aria-hidden="true">匠</span>和匠石说话</h1>
-    <div class="header-actions">
-      <label id="source-picker" title="收音、摄像和匠石的播报均使用所选设备">来源 <select id="capture-source" aria-label="采集来源"><option disabled selected>正在读取来源…</option></select></label>
-      <button id="start" class="secondary" aria-pressed="false">开始对话</button><button id="camera-toggle" class="secondary" aria-pressed="false" hidden>开始视频</button><button id="end" hidden disabled>结束</button><button id="stop" hidden disabled>停止播放</button><button id="retry-write" class="secondary" hidden>重试写场</button>
-      <details class="help-popup"><summary aria-label="使用提示" title="使用提示">?</summary><div class="help-bubble">
-        <p>使用 LARK A2 等电脑麦克风时，来源选“本机”。使用手机时选在线的 iPhone。点“开始对话”或“开始视频”即可采集。<span id="deployment-speaker"></span></p>
-        <p>说“我是 lux”可关联姓名，也可以选中发言手动登记声纹。</p>
-        <p>检测到声音不会自动停播；由 JEV 结合内容与现场判断是否接话。</p>
-        <p>最新消息在下方；翻看旧消息时，可点击圆形下箭头回到最新消息。录音时间和身份依据可展开“输入详情”查看。</p>
-      </div></details>
-    <nav class="view-controls" aria-label="面板显示">
-      <button id="toggle-avatar" hidden class="view-toggle" aria-controls="avatar-stage" aria-pressed="true">人物形象</button>
-      <button id="toggle-conversation" class="view-toggle" aria-label="隐藏对话区" aria-controls="conversation" aria-expanded="true" aria-pressed="false" title="隐藏对话区"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/><path d="M5 7h2v10H5z" fill="currentColor" stroke="none"/></svg></button>
-    </nav></div></header>
-  <div class="state-row" aria-label="当前状态">
-    <span id="status" role="status" aria-live="polite">尚未连接</span>
-    <details class="help-popup judge-popup"><summary>连接详情</summary><div class="help-bubble" id="connection-history">尚无连接记录</div></details>
-    <span id="speaker">说话人待确认</span>
-    <details class="help-popup judge-popup"><summary title="查看本次接话判断">接话判断</summary><div class="help-bubble" id="judge">尚无接话判断。</div></details>
-
-  </div>
-  <p id="layout-empty" class="layout-empty" hidden>对话与检查面板已隐藏，点击右上角图标恢复。</p>
-  <div class="field-workspace"><div class="workspace" id="workspace"><section class="conversation" id="conversation" aria-label="对话">
-  <section id="avatar-stage" hidden class="avatar-stage" aria-label="匠石的屏幕形象"><div id="avatar-view"></div><span id="avatar-status" role="status">正在载入形象…</span></section>
-  <div id="vision-dock" hidden aria-label="实时画面"></div>
-  <div id="quick-face-bind" hidden class="quick-face-bind" aria-label="快速绑定当前人脸"><span id="quick-face-info"></span><select id="quick-face-person" aria-label="选择绑定人物"><option value="">选择人物</option></select><button id="quick-face-apply" type="button">绑定当前人脸</button><span id="quick-face-status" class="tip" role="status"></span></div>
-  <div class="flow-status" aria-live="polite"><span id="flow-input"></span><span id="flow-main"></span><span id="flow-write"></span></div>
-  <div class="message-region"><div class="message-scroll" id="message-scroll" tabindex="0" aria-label="聊天记录"><div id="live"></div><section id="log" aria-live="polite"><div class="empty" id="empty"><strong>在这里，和匠石聊聊</strong><span>开启语音，或在下方切换文字输入</span></div></section><p id="rename-ask" hidden></p></div><button id="jump-latest" type="button" aria-label="回到最新消息" title="回到最新消息" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M5 13l7 7 7-7"/></svg></button></div>
-  <div class="input-dock"><div class="input-modes" aria-label="输入方式"><button id="mode-voice" hidden aria-pressed="false">语音</button><button id="mode-text" aria-pressed="false">文字</button><button id="mode-vision" aria-pressed="false" hidden>视觉</button></div>
-  <div class="voice-dock" id="voice-dock" hidden><span class="voice-dot"></span><span id="voice-hint">点击右上角「开始对话」，开启语音输入</span></div>
-  <div id="text-dock" hidden><form id="composer" aria-label="文字对话"><div class="composer-top"><label for="text-person">发言人物</label><select id="text-person" aria-label="选择文字输入人物"><option value="">请选择人物</option></select><button id="text-people-refresh" type="button" class="secondary">刷新</button><button id="attach-photo" type="button" class="secondary" hidden>图片</button><input id="photo-file" type="file" accept="image/*" hidden></div><textarea id="typed" maxlength="2000" placeholder="写点什么…  Enter 发送，Shift + Enter 换行"></textarea><button id="send-text">发送</button></form>
-  <p id="text-status" class="tip" role="status" aria-live="polite">选择发言人物后即可发送。Enter 发送，Shift + Enter 换行。</p>
-  </div></div></section>
-  <section id="debug-workspace" class="debug-workspace" aria-labelledby="inspector-heading" hidden><header class="dialog-header"><div><h2 id="inspector-heading">设置与调试</h2><p>声音、数据与运行记录</p></div><div class="debug-toolbar"><button id="maximize-debug" class="secondary" aria-pressed="false">铺满</button><button id="close-inspector" class="secondary" aria-label="隐藏设置与调试">隐藏</button></div></header><nav class="debug-nav" aria-label="调试工作区"><button id="debug-settings-tab" aria-pressed="true">模型与声音</button><button id="debug-data-tab" aria-pressed="false">记录与数据</button></nav><div id="settings-pane"><aside class="inspector" id="inspector" aria-label="声音登记与检查">
+  <header class="page-header">
+    <h1><span class="brand-mark" aria-hidden="true">匠</span>匠石</h1>
+    <details class="help-popup connection">
+      <summary title="连接详情">
+        <span id="status" role="status" aria-live="polite">语音未连接</span>
+        <svg class="icon chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </summary>
+      <div class="help-bubble" id="connection-history">尚无连接记录</div>
+    </details>
+    <nav aria-label="面板显示">
+      <button id="toggle-avatar" hidden aria-label="人物形象" title="人物形象" aria-controls="avatar-stage" aria-pressed="false">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M8 14.5a4.5 4.5 0 0 0 8 0M9 9v1m6-1v1"/></svg>
+        <span>形象</span>
+      </button>
+      <button id="toggle-conversation" hidden aria-label="隐藏对话区" aria-controls="conversation" aria-expanded="true" aria-pressed="false"></button>
+      <button id="toggle-situation" title="当前环境场" aria-label="当前环境场" aria-controls="situation-panel" aria-expanded="false">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8V5a2 2 0 0 1 2-2h3m8 0h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m8 0h3a2 2 0 0 0 2-2v-3"/><circle cx="12" cy="12" r="4"/></svg>
+        <span>环境场</span>
+      </button>
+      <button id="toggle-experiences" title="环境与人物经验" aria-label="环境与人物经验" aria-controls="situation-panel" aria-expanded="false">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q8 3 2.5 5v14Q8 17 12 20q4-3 9.5-1V5Q16 3 12 6v14"/></svg>
+        <span>经验</span>
+      </button>
+      <button id="toggle-inspector" title="设置与调试" aria-label="设置与调试" aria-controls="debug-workspace" aria-expanded="false">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg>
+        <span>设置</span>
+      </button>
+      <details class="help-popup guide">
+        <summary aria-label="使用提示" title="使用提示">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M9.2 9a2.85 2.85 0 1 1 4 2.7Q12 12.3 12 14M12 17h.01"/></svg>
+        </summary>
+        <div class="help-bubble">
+          <strong>使用提示</strong>
+          <p>在设备菜单选「本机」或在线的 iPhone，收音、摄像和播报都使用这台设备。<span id="deployment-speaker"></span></p>
+          <p>点「开始对话」开启语音。点「开始视频」会同时开启语音。再次点击相应按钮即可关闭，结束对话会同时停止视频。</p>
+          <p>点输入框，选定发言人物，按 Enter 发送，Shift + Enter 换行。收起输入框会保留草稿。添加或粘贴图片会开启语音并停止实时视频。</p>
+          <p>说「我是小林」可以关联姓名。你也可以展开消息详情，选择声音并登记声纹。检测到声音后，匠石会结合内容和现场判断是否接话。</p>
+          <p>翻看旧消息时，点向下箭头回到最新消息。点左上角的状态查看连接详情。</p>
+        </div>
+      </details>
+    </nav>
+  </header>
+  <p id="layout-empty" hidden>对话区已隐藏。</p>
+  <div class="field-workspace">
+    <div class="workspace" id="workspace">
+      <section class="conversation" id="conversation" aria-label="对话">
+        <div class="turn-info">
+          <span id="speaker"></span>
+          <details class="help-popup judge-popup">
+            <summary title="查看本次接话判断">接话判断</summary>
+            <div class="help-bubble" id="judge">尚无接话判断。</div>
+          </details>
+          <button id="stop" class="secondary" disabled>停止播放</button>
+        </div>
+        <div id="session-media">
+          <section id="avatar-stage" hidden class="avatar-stage" aria-label="匠石的屏幕形象">
+            <div id="avatar-view"></div><span id="avatar-status" role="status">正在载入形象…</span>
+          </section>
+          <div id="vision-dock" hidden aria-label="实时画面"></div>
+        </div>
+        <div id="quick-face-bind" hidden class="quick-face-bind" aria-label="快速绑定当前人脸">
+          <span id="quick-face-info"></span>
+          <select id="quick-face-person" aria-label="选择绑定人物"><option value="">选择人物</option></select>
+          <button id="quick-face-apply" type="button">绑定当前人脸</button>
+          <span id="quick-face-status" class="tip" role="status"></span>
+        </div>
+        <div class="flow-status" aria-live="polite">
+          <span id="flow-input"></span><span id="flow-main"></span><span id="flow-write"></span>
+          <button id="retry-write" class="secondary" hidden>重试写场</button>
+        </div>
+        <div class="message-region">
+          <div class="message-scroll" id="message-scroll" tabindex="0" aria-label="聊天记录">
+            <section id="log" aria-live="polite">
+              <div class="empty" id="empty">
+                <img src="/voice-ui/stone.svg" width="76" height="56" alt="">
+                <h2 id="greeting">今天想聊点什么？</h2>
+              </div>
+            </section>
+            <p id="rename-ask" hidden></p>
+          </div>
+          <button id="jump-latest" type="button" aria-label="回到最新消息" title="回到最新消息" hidden>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M5 13l7 7 7-7"/></svg>
+          </button>
+        </div>
+        <div id="live" aria-live="polite"></div>
+        <div class="input-dock">
+          <form id="composer" aria-label="文字与语音对话">
+            <button id="mode-text" type="button" aria-label="展开文字输入" aria-pressed="false" aria-controls="text-dock">
+              <span id="draft-preview">给匠石发消息…</span>
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <div id="text-dock" hidden>
+              <textarea id="typed" maxlength="2000" rows="2" aria-label="消息内容" placeholder="给匠石发消息…"></textarea>
+            </div>
+            <div class="composer-tools">
+              <label id="source-picker" class="picker" title="收音、摄像和播报设备">
+                <svg class="icon computer" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3.5" width="20" height="14" rx="2.5"/><path d="M12 17.5V21m-4 0h8"/></svg>
+                <svg class="icon phone" viewBox="0 0 24 24" aria-hidden="true"><rect x="5.5" y="1.5" width="13" height="21" rx="3"/><path d="M11 19h2"/></svg>
+                <select id="capture-source" aria-label="采集来源"><option disabled selected>正在读取来源…</option></select>
+                <svg class="icon chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              </label>
+              <label for="text-person" class="picker person-picker" title="文字发言人物">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/></svg>
+                <select id="text-person" aria-label="选择文字输入人物"><option value="">选择人物</option></select>
+                <svg class="icon chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              </label>
+              <button id="text-people-refresh" type="button" title="刷新人物列表" aria-label="刷新人物列表">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4v5h-5M4 20v-5h5M4.3 9A8.4 8.4 0 0 1 20 9M4 15a8.4 8.4 0 0 0 15.7 0"/></svg>
+              </button>
+              <button id="attach-photo" type="button" hidden aria-label="添加图片" title="添加图片会开启语音并停止实时视频">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.7" cy="8.5" r="1.4"/><path d="m3 17 4-4 4 4 6-7 4 5"/></svg>
+              </button>
+              <input id="photo-file" type="file" accept="image/*" hidden>
+              <div class="actions">
+                <button id="camera-toggle" type="button" title="开启视频和语音" aria-pressed="false" hidden>开始视频</button>
+                <button id="start" type="button" title="开启语音对话" aria-pressed="false">开始对话</button>
+                <button id="send-text" aria-label="发送" title="发送（Enter）">
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg>
+                </button>
+              </div>
+            </div>
+          </form>
+          <p id="text-status" class="tip" role="status" aria-live="polite"></p>
+          <button id="end" hidden disabled>结束</button>
+          <button id="mode-voice" hidden aria-pressed="false">语音</button>
+          <button id="mode-vision" hidden aria-pressed="false">视觉</button>
+          <div id="voice-dock" hidden><span id="voice-hint">点「开始对话」开启语音输入</span></div>
+        </div>
+      </section>
+      <section id="debug-workspace" class="debug-workspace" aria-labelledby="inspector-heading" hidden>
+        <header class="dialog-header">
+          <h2 id="inspector-heading">设置与调试</h2>
+          <div class="debug-toolbar">
+            <button id="maximize-debug" class="secondary" aria-pressed="false">展开</button>
+            <button id="close-inspector" class="panel-close" aria-label="隐藏设置与调试">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+            </button>
+          </div>
+        </header>
+        <nav class="debug-nav" aria-label="调试工作区">
+          <button id="debug-settings-tab" aria-pressed="true">常规设置</button>
+          <button id="debug-data-tab" aria-pressed="false">记录与数据</button>
+        </nav>
+        <div id="settings-pane"><aside class="inspector" id="inspector" aria-label="声音登记与检查">
 <label class="panel"><input type="checkbox" id="show-model-info"> 在对话中显示模型调用信息</label>
 <details class="panel" id="person-links-panel"><summary>人物归属更正</summary><p class="tip">查看哪些发言后来确认属于某人。撤销只影响关联范围内的材料。</p><button type="button" class="secondary" id="refresh-person-links">刷新</button><div id="person-links-list" role="status">展开后查看</div></details>
 
@@ -267,7 +167,7 @@
   </details>
   <details class="panel"><summary><svg class="panel-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.5"/><path d="M5 20v-2a7 7 0 0 1 14 0v2"/></svg>声音与姓名</summary>
     <p><button id="open-enrollment" class="secondary">声纹登记与测试 →</button></p>
-    <p class="tip">也可以在这里直接登记：在左侧点几句同一个人说的话的“选择声音”，填写姓名后点登记。</p>
+    <p class="tip">也可以在这里直接登记：在消息详情中选择同一人的几段声音，填写姓名后点登记。</p>
     <label>姓名 <input id="enroll-name" type="text" maxlength="40" list="known-names" placeholder="例如 lux"><datalist id="known-names"></datalist></label>
     <p id="enroll-count">尚未选择声音</p>
     <button id="enroll" disabled>登记声纹</button><button id="enroll-clear" class="secondary">清空选择</button>
@@ -319,6 +219,9 @@
   </details>
   </aside></div><div id="data-pane" hidden><iframe id="data-frame" title="保存数据与调试工作台"></iframe></div></section></div>
   <aside id="situation-panel" hidden aria-labelledby="situation-title">
+    <button id="close-situation" type="button" class="panel-close" aria-label="关闭环境与经验面板">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+    </button>
     <div id="situation-view">
     <h2 id="situation-title">当前环境场</h2>
     <details><summary>查看系统流程</summary>
@@ -481,6 +384,11 @@ function showSituation(open,experience=false){
 }
 situationToggle.addEventListener('click',()=>showSituation(situationPanel.hidden||$('situation-view').hidden));
 $('toggle-experiences').addEventListener('click',()=>showSituation(situationPanel.hidden||$('experience-view').hidden,true));
+$('close-situation').onclick=()=>{
+  const toggle=$('experience-view').hidden?situationToggle:$('toggle-experiences');
+  showSituation(false);
+  requestAnimationFrame(()=>toggle.focus());
+};
 function experienceOptions(id,rows,value,empty){
   const select=$(id),names=new Map(),options=[];
   for(const row of rows)names.set(row.name,(names.get(row.name)||0)+1);
@@ -774,7 +682,7 @@ function refreshPanels(){
 }
 $('toggle-conversation').onclick=()=>{panelVisibility.conversation=!panelVisibility.conversation;refreshPanels();};
 $('toggle-inspector').onclick=()=>{panelVisibility.inspector=!panelVisibility.inspector;refreshPanels();if(panelVisibility.inspector)refreshDebugTurns();};
-$('close-inspector').onclick=()=>{panelVisibility.inspector=false;refreshPanels();};
+$('close-inspector').onclick=()=>{panelVisibility.inspector=false;refreshPanels();requestAnimationFrame(()=>$('toggle-inspector').focus());};
 $('maximize-debug').onclick=()=>{debugFull=!debugFull;refreshPanels();};
 function debugTab(view){debugView=view;$('settings-pane').hidden=view!=='settings';$('data-pane').hidden=view!=='data';$('debug-settings-tab').ariaPressed=String(view==='settings');$('debug-data-tab').ariaPressed=String(view==='data');}
 function openData(source=''){$('data-frame').src='/data?embedded=1'+(source?'&source='+encodeURIComponent(source):'');panelVisibility.inspector=true;debugTab('data');refreshPanels();}
@@ -790,18 +698,39 @@ function inputMode(mode){
  if(mode!=='vision')stopVision();
  if(textShown)$('typed').focus();
 }
-$('mode-text').onclick=()=>{textShown=!textShown;$('text-dock').hidden=!textShown;$('mode-text').ariaPressed=String(textShown);if(textShown)$('typed').focus();};
+function refreshDraftPreview(){
+  $('draft-preview').textContent=$('typed').value.trim() || '给匠石发消息…';
+}
+$('mode-text').onclick=()=>{
+  textShown=!textShown;
+  $('text-dock').hidden=!textShown;
+  $('mode-text').ariaPressed=String(textShown);
+  $('mode-text').ariaLabel=textShown?'收起文字输入':'展开文字输入';
+  refreshDraftPreview();
+  if(textShown)$('typed').focus();
+  else if($('text-status').textContent===personRequired)$('text-status').textContent='';
+};
 $('mode-voice').onclick=async()=>{inputMode('voice');await startVoice()};
 $('mode-vision').onclick=async()=>{inputMode('vision');await visualChat?.start()};
+// The welcome view has no renderer. Open the configured face on the first
+// voice conversation or explicit request, then respect the user's visibility choice.
+let avatarEnabled=false, avatarStarted=false;
+function startAvatar(){
+  if(!avatarEnabled || avatarStarted)return;
+  avatarStarted=true;
+  $('avatar-stage').hidden=false;
+  $('toggle-avatar').ariaPressed='true';
+  import('/avatar/character.mjs').catch(() => {
+    $('avatar-status').textContent = '人物资源未能载入，请刷新页面。';
+  });
+}
 fetch('/status').then(r => r.json()).then(status => {
   $('mode-vision').hidden = true;
   if (status.capabilities?.speaker) $('deployment-speaker').textContent = status.capabilities.speaker + '。';
   if (!status.capabilities?.screen_actions?.length) return;
+  avatarEnabled=true;
   $('toggle-avatar').hidden = false;
-  $('avatar-stage').hidden = false;
-  return import('/avatar/character.mjs').catch(() => {
-    $('avatar-status').textContent = '人物资源未能载入，请刷新页面。';
-  });
+  if(ready)startAvatar();
 }).catch(() => {});
 inputMode('text');
 refreshPanels();
@@ -824,6 +753,7 @@ function attachPlaybackMouth(context) {
   }).catch(error => log('本机口型组件载入失败：'+error.message, 'notice'));
 }
 $('toggle-avatar').onclick = () => {
+  if(!avatarStarted)return startAvatar();
   const stage = $('avatar-stage');
   stage.hidden = !stage.hidden;
   $('toggle-avatar').setAttribute('aria-pressed', String(!stage.hidden));
@@ -1011,7 +941,7 @@ function trainingLabel(row,inputId,candidates,prediction,comparison){
   mlp.title='各个人模型独立的0～1分类分数，尚未校准为身份概率。'+(prediction?.ranking||[]).filter(r=>Number.isFinite(r.threshold)).map(r=>(r.label||'未命名人物')+'模型门槛 '+r.threshold.toFixed(3)).join('；');
   row.personalPrediction={element:mlp,result:prediction};
   row.voiceprintScores=document.createElement('span');row.voiceprintScores.className='voiceprint-scores';
-  box.appendChild(label);box.appendChild(pick);box.appendChild(button);box.appendChild(undo);box.appendChild(train);box.appendChild(mlp);box.appendChild(row.voiceprintScores);box.appendChild(status);box.appendChild(trainStatus);row.p.appendChild(box);
+  box.appendChild(label);box.appendChild(pick);box.appendChild(button);box.appendChild(undo);box.appendChild(train);box.appendChild(mlp);box.appendChild(row.voiceprintScores);box.appendChild(status);box.appendChild(trainStatus);row.extra.appendChild(box);
   refreshIdentityConflict(row,comparison);
   if(row.overlap)status.textContent='重叠声音不能收录';
   refreshTrainingLabel(row);
@@ -1224,14 +1154,24 @@ function connectionNote(text){
   history.appendChild(row);
   if(history.children.length>24)history.firstChild.remove();
 }
-function log(text, kind='notice', atMs=null, before=null) {
+function log(text, kind='notice', atMs=null, before=null, author='') {
   // Also recognize model notices from a server that has not yet restarted.
   if(kind==='notice' && /：正在调用(?:可能计费的百炼模型|付费DeepSeek)（/.test(text))kind='model-info';
   if(kind!=='model-info' && $('empty') && $('empty').remove) $('empty').remove();
-  const p = document.createElement('p'); p.className = kind; p.textContent = text;
+  const p = document.createElement('p'); p.className = kind;
+  if(author){
+    p.author=document.createElement('span');
+    p.author.className='message-author';
+    p.author.textContent=author;
+    p.body=document.createElement('span');
+    p.body.className='message-body';
+    p.body.textContent=text;
+    p.prepend(p.body);
+  }else p.textContent=text;
   if(kind==='model-info'){p.className='notice model-info';p.textContent='';const detail=document.createElement('details'),summary=document.createElement('summary'),body=document.createElement('span');summary.textContent='模型调用信息';body.textContent=text;detail.open=false;detail.appendChild(summary);detail.appendChild(body);p.appendChild(detail);}
   if(kind==='notice' && text.length>140){p.textContent=text.slice(0,90)+'…';const details=document.createElement('details'),summary=document.createElement('summary'),body=document.createElement('span');summary.textContent='查看完整信息';body.textContent=text;details.appendChild(summary);details.appendChild(body);p.appendChild(details);}
   const time=document.createElement('time');time.textContent=(kind==='input' ? '收到 ' : kind==='reply' ? '生成 ' : '')+new Date(atMs || Date.now()).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});p.prepend(time);
+  if(p.author)p.prepend(p.author);
   if(before)$('log').insertBefore(p,before);else $('log').appendChild(p);
   const modelRow=kind==='model-info';
   const sameKind=Array.from($('log').children).filter(row=>(row.className==='notice model-info')===modelRow);
@@ -1434,10 +1374,10 @@ function message(m) {
   if(m.type==='model_status'){modelCallStatus(m);return;}
   if(m.type==='typed_input'){
     let p;
-    if(pendingTyped&&(pendingTyped.text===m.text||pendingTyped.text===m.original_text)){pendingTyped.badge.textContent='已接收';p=pendingTyped.row;const body=p.querySelector('.message-body');if(body)body.textContent=m.label+'（文字）：'+m.text;pendingTyped=null;textSending=false;$('send-text').disabled=false;}
-    else {p=log(m.label+'（文字）：'+m.text,'input');typedDetails(p,m.label);}
+    if(pendingTyped&&(pendingTyped.text===m.text||pendingTyped.text===m.original_text)){pendingTyped.badge.textContent='已接收';p=pendingTyped.row;p.author.textContent=m.label+' · 文字';p.body.textContent=m.text;pendingTyped=null;textSending=false;$('send-text').disabled=false;}
+    else {p=log(m.text,'input',null,null,m.label+' · 文字');typedDetails(p,m.label);}
     bindPipelineRow(p,m.input_id,m.pipeline);$('text-status').textContent='已进入当前对话，等待主流程处理。';return;}
-  if(m.type==='typed_error'){if(pendingTyped){pendingTyped.badge.textContent='未发送：'+m.text;pendingTyped.badge.classList.add('failed');if(!$('typed').value)$('typed').value=pendingTyped.text;pendingTyped=null;}textSending=false;$('send-text').disabled=false;$('text-status').textContent=m.text;return;}
+  if(m.type==='typed_error'){if(pendingTyped){pendingTyped.badge.textContent='未发送：'+m.text;pendingTyped.badge.classList.add('failed');if(!$('typed').value)$('typed').value=pendingTyped.text;refreshDraftPreview();pendingTyped=null;}textSending=false;$('send-text').disabled=false;$('text-status').textContent=m.text;return;}
   if(m.type==='voice_settings' || m.type==='voice_settings_error'){
     if(m.match_threshold!=null){$('match-threshold').value=m.single_confirmation_threshold ?? m.match_threshold;$('match-value').textContent=Number(m.single_confirmation_threshold ?? m.match_threshold).toFixed(2);}
     $('match-status').textContent=m.type==='voice_settings_error' ? '设置失败：'+m.text : '已生效并保存；与第二候选仍须相差 '+m.match_margin;return;
@@ -1633,10 +1573,13 @@ function message(m) {
     const wall=ms=>new Date(ms).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});
     const audioOrder=audioRowOrder(m);
     const before=audioOrder&&Array.from($('log').children).find(row=>row.audioOrder?.axis===audioOrder.axis&&row.audioOrder.start>audioOrder.start);
-    const stamp='音频 +'+time(m.start_ms)+'–'+time(m.end_ms), p=log('','input',m.received_at_ms,before),meta=document.createElement('span'),body=document.createElement('span');
+    const stamp='音频 +'+time(m.start_ms)+'–'+time(m.end_ms), meta=document.createElement('span');
+    const p=log(m.text,'input',m.received_at_ms,before,displayedSpeaker(m.speaker,'',[],m.identity_display)+'：');
+    const who=p.author,body=p.body;
+    who.className='message-author input-person';
+    who.title=(m.identity_display?.label||m.speaker.label)+'：'+(m.identity_display?.reason||'');
     p.audioOrder=audioOrder;
     meta.textContent=personLabel(m.speaker.label)+' · 轨迹 '+m.speaker.track_id+(m.overlap ? ' · 声音重叠' : '')+' · 声纹初判，等待 JEV';meta.className='message-meta';meta.title=stamp;
-    const who=document.createElement('span');who.className='input-person';who.textContent=displayedSpeaker(m.speaker,'',[],m.identity_display)+'：';who.title=(m.identity_display?.label||m.speaker.label)+'：'+(m.identity_display?.reason||'');body.textContent=m.text;body.className='message-body';p.appendChild(who);p.appendChild(body);
     const {extra,toggle}=inputDetails(p);extra.appendChild(meta);
     if(m.audio_saved){const audio=document.createElement('audio');audio.controls=true;audio.preload='none';audio.src='/api/recent-audio/'+encodeURIComponent(m.input_id)+'.wav';extra.appendChild(audio);}
     const jevNote=document.createElement('small');jevNote.className='jev-detail';jevNote.hidden=true;extra.appendChild(jevNote);
@@ -1713,9 +1656,9 @@ function message(m) {
       const named=(item.target_labels||[]).filter(name=>name && !String(name).startsWith('OBJ-'));
       const known=(item.target_ids||[]).map(id=>speakerLabels.get(id)).filter(name=>name && !String(name).startsWith('OBJ-'));
       const to=(named.length?named:known).join('、') || '现场';
-      lastRow=log('匠石 → '+to+'：'+item.text,'reply',m.generated_at_ms);
+      lastRow=log(item.text,'reply',m.generated_at_ms,null,'匠石 → '+to);
       clockEntry.nodes.push(lastRow.querySelector('time'));
-    } else {lastRow=log('匠石：'+m.text,'reply',m.generated_at_ms);clockEntry.nodes.push(lastRow.querySelector('time'));}
+    } else {lastRow=log(m.text,'reply',m.generated_at_ms,null,'匠石');clockEntry.nodes.push(lastRow.querySelector('time'));}
     showPlaybackClock(replyId,'generated');
     const displayedReply=replyId;
     requestAnimationFrame(()=>send({type:'reply_displayed',reply_id:displayedReply,browser_at_ms:Date.now()}));
@@ -1779,7 +1722,7 @@ async function end() {
 async function closeVoice() {
   if(cancelHandshake){cancelHandshake(false);cancelHandshake=null;}
   captureToken='';captureId='';stopVision();inputMode('text');
-  if(pendingTyped){pendingTyped.badge.textContent='连接已关闭，接收状态待确认';if(!$('typed').value)$('typed').value=pendingTyped.text;pendingTyped=null;textSending=false;$('send-text').disabled=false;}
+  if(pendingTyped){pendingTyped.badge.textContent='连接已关闭，接收状态待确认';if(!$('typed').value)$('typed').value=pendingTyped.text;refreshDraftPreview();pendingTyped=null;textSending=false;$('send-text').disabled=false;}
   $('voice-dock').classList.remove('active');$('voice-hint').textContent='语音已停止，点击「开始对话」重新连接';
   ready=false;voiceButton(false); mainBusy=false;clearTimeout(silenceTimer); clearPlayback();
   $('match-threshold').disabled=true;
@@ -1842,29 +1785,38 @@ setInterval(async()=>{
  const owner=$('text-person').value;initiativePolling=true;
  try{
   const response=await fetch('/initiative-results',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({object_id:owner,screen_avatar:avatarVisible()})});
-  if(response.ok){const data=await response.json();if(owner===$('text-person').value){const row=data.reply?log('匠石：'+data.reply,'reply',Date.now()):null;showActions(data.actions,row);if(row)acknowledgeShownQuestion(data.activity_id,data.reply,row);}}
+  if(response.ok){const data=await response.json();if(owner===$('text-person').value){const row=data.reply?log(data.reply,'reply',Date.now(),null,'匠石'):null;showActions(data.actions,row);if(row)acknowledgeShownQuestion(data.activity_id,data.reply,row);}}
  }catch{}finally{initiativePolling=false;}
 },1000);
 
+const personRequired='请选择发言人物。';
 async function refreshTextPeople(){
  const previous=$('text-person').value;
  try{const r=await fetch('/text-people',{cache:'no-store'});if(!r.ok)throw Error(await r.text());const d=await r.json();
- $('text-person').replaceChildren(new Option('请选择人物',''));for(const p of d.people){$('text-person').add(new Option(p.label,p.object_id));if(p.object_id&&p.label)speakerLabels.set(p.object_id,p.label);}
+ $('text-person').replaceChildren(new Option('选择人物',''));for(const p of d.people){$('text-person').add(new Option(p.label,p.object_id));if(p.object_id&&p.label)speakerLabels.set(p.object_id,p.label);}
  trainingPeople=d.people.filter(p=>p.source!=='voice_anonymous'&&p.source!=='voice_scene');
  for(const row of inputRows.values())refreshTrainingLabel(row);
  const personalPrevious=$('personal-person').value;$('personal-person').replaceChildren(new Option('选择已有的人物',''));for(const p of trainingPeople)$('personal-person').add(new Option(p.label,p.object_id));if(trainingPeople.some(p=>p.object_id===personalPrevious))$('personal-person').value=personalPrevious;
  $('personal-person').add(new Option('其他（电视／电子设备，仅反例）','__negative_other__'));if(personalPrevious==='__negative_other__')$('personal-person').value=personalPrevious;
  if(d.people.some(p=>p.object_id===previous))$('text-person').value=previous;
  else{try{const saved=localStorage.getItem('jshi.text.person');if(d.people.some(p=>p.object_id===saved))$('text-person').value=saved;}catch{}}
+ if($('text-status').textContent?.startsWith('人物列表读取失败'))$('text-status').textContent='';
  }catch(e){$('text-status').textContent='人物列表读取失败：'+e.message;setTimeout(()=>refreshTextPeople(),3000);}
 }
 $('text-people-refresh').onclick=refreshTextPeople;
-$('text-person').onchange=()=>{try{localStorage.setItem('jshi.text.person',$('text-person').value);}catch{}};
+$('text-person').onchange=()=>{
+  const person=$('text-person').value;
+  try{localStorage.setItem('jshi.text.person',person);}catch{}
+  if(person && $('text-status').textContent===personRequired){
+    $('text-status').textContent='';
+    $('typed').focus();
+  }
+};
 refreshTextPeople();
 $('typed').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229){e.preventDefault();$('composer').onsubmit(e);}};
 $('composer').onsubmit=async event=>{
  event.preventDefault();if(textSending)return;const submitted=Date.now(),submitMono=performance.now();const text=$('typed').value.trim(),object_id=$('text-person').value;
- if(!text){$('typed').focus();return;}if(!object_id){$('text-status').textContent='先选择这段文字由谁说。';$('text-person').focus();return;}
+ if(!text){$('typed').focus();return;}if(!object_id){$('text-status').textContent=personRequired;$('text-person').focus();return;}
  const viaVoice=ready&&ws&&ws.readyState===WebSocket.OPEN;
  textSending=true;$('send-text').disabled=true;
  // Send before building the message/details panel: layout must not hold up input.
@@ -1872,7 +1824,7 @@ $('composer').onsubmit=async event=>{
  const textRequest=viaVoice?null:fetch('/text-input',{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/x-ndjson'},body:JSON.stringify(payload)});
  if(viaVoice)send({type:'text',...payload});
  const actor=Array.from($('text-person').options).find(p=>p.value===object_id)?.textContent||speakerLabels.get(object_id)||'对方';
- const row=log(actor+'（文字）：'+text,'input',submitted),badge=document.createElement('span');badge.className='send-state';badge.textContent='正在发送…';row.appendChild(badge);const extra=typedDetails(row,actor);modelProgress(row,'准备中');$('typed').value='';$('typed').focus();
+ const row=log(text,'input',submitted,null,actor+' · 文字'),badge=document.createElement('span');badge.className='send-state';badge.textContent='正在发送…';row.appendChild(badge);const extra=typedDetails(row,actor);modelProgress(row,'准备中');$('typed').value='';$('typed').focus();
  if(viaVoice){pendingTyped={text,badge,row};$('text-status').textContent='已显示输入，等待接收确认。';return;}
  let phase='正在生成回应',started=Date.now(),timer,shown=false,complete=false,replyRow,shownWords='';
  function progress(){const seconds=Math.floor((Date.now()-started)/1000);$('text-status').textContent=phase+(seconds?' · 已用时 '+seconds+' 秒':'…');timer=setTimeout(progress,1000);}progress();
@@ -1888,16 +1840,16 @@ $('composer').onsubmit=async event=>{
     detailLine(extra,'入口判断失败（'+reason+'），已保留文字和所选人物，转交主认知处理。');
     modelHistory(row,'入口判断失败（'+reason+'），转交主认知');return;
   }
-  if(d.type==='waiting_ack'){log('匠石 → '+(d.label||actor)+'：'+d.text,'reply');phase='匠石正在处理';$('text-status').textContent=phase;return;}
-  if(d.reply&&!shown){replyRow=log('匠石 → '+(d.label||actor)+'：'+d.reply,'reply');shown=true;shownWords=d.reply;}
+  if(d.type==='waiting_ack'){log(d.text,'reply',null,null,'匠石 → '+(d.label||actor));phase='匠石正在处理';$('text-status').textContent=phase;return;}
+  if(d.reply&&!shown){replyRow=log(d.reply,'reply',null,null,'匠石 → '+(d.label||actor));shown=true;shownWords=d.reply;}
   if(d.type==='reply'){phase=shown?'回复已显示，正在完成本轮处理':'正在完成本轮处理';badge.textContent='已接收';$('text-status').textContent=phase;}
-  if(d.type==='complete'){if(shown)acknowledgeShownQuestion(d.activity_id,shownWords,replyRow);modelProgress(row,'已完成',true);if(d.timing&&timingSummary(d.timing)){modelHistory(row,'服务端耗时：'+timingSummary(d.timing));updateModelPanel(row);}detailLine(extra,(d.route==='self_reply'?'JEV直接回答，未进入主认知。':d.route==='control'?'入口判断结束，本轮未进入主认知。':d.jev_fallback?'入口判断失败后，已转交主认知处理。':'已进入主认知。')+(d.timing&&timingSummary(d.timing)?'\n'+timingSummary(d.timing):''));showActions(d.actions,replyRow);complete=true;badge.textContent=d.route==='self_reply'?'JEV直接回答':d.route==='control'?'未进入主认知':'已处理';phase=d.route==='self_reply'?'短时聊天，本轮未进入主流程和记忆写入。':(shown?'本轮已完成。':'本轮已完成，未开口（'+d.mode+'）。')+(d.scene_write==='background'?'记忆在后台整理，可继续发送。':'');}
+  if(d.type==='complete'){if(shown)acknowledgeShownQuestion(d.activity_id,shownWords,replyRow);modelProgress(row,'已完成',true);if(d.timing&&timingSummary(d.timing)){modelHistory(row,'服务端耗时：'+timingSummary(d.timing));updateModelPanel(row);}detailLine(extra,(d.route==='self_reply'?'JEV直接回答，未进入主认知。':d.route==='control'?'入口判断结束，本轮未进入主认知。':d.jev_fallback?'入口判断失败后，已转交主认知处理。':'已进入主认知。')+(d.timing&&timingSummary(d.timing)?'\n'+timingSummary(d.timing):''));showActions(d.actions,replyRow);complete=true;badge.hidden=shown;badge.textContent=d.route==='self_reply'?'JEV直接回答':d.route==='control'?'未进入主认知':'已处理';phase=d.route==='self_reply'?'短时聊天，本轮未进入主流程和记忆写入。':(shown?'':'本轮已完成，未开口（'+d.mode+'）。')+(d.scene_write==='background'?'记忆在后台整理，可继续发送。':'');}
  }
  try{const r=await textRequest;if(!r.ok)throw Error(await r.text());
   if((r.headers.get('Content-Type')||'').includes('application/x-ndjson')){const reader=r.body.getReader(),decoder=new TextDecoder();let buffer='';while(true){const chunk=await reader.read();if(chunk.done)break;buffer+=decoder.decode(chunk.value,{stream:true});let end;while((end=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,end);buffer=buffer.slice(end+1);if(line.trim())eventReceived(JSON.parse(line));}}buffer+=decoder.decode();if(buffer.trim())eventReceived(JSON.parse(buffer));if(!complete)throw Error('连接中断，未收到处理完成确认');}
   else eventReceived({...(await r.json()),type:'complete'});
   $('text-status').textContent=phase;
- }catch(e){modelProgress(row,'处理失败',true);detailLine(extra,'失败原因：'+e.message);modelHistory(row,'失败原因：'+e.message);updateModelPanel(row);badge.textContent=shown?'回复已显示，后续处理未完成':'发送或处理失败';badge.title=e.message;badge.classList.add('failed');log('处理失败：'+e.message);if(!shown&&!$('typed').value)$('typed').value=text;$('text-status').textContent=(shown?'后续保存异常：':'发送失败，输入仍保留在对话区：')+e.message;}
+ }catch(e){badge.hidden=false;modelProgress(row,'处理失败',true);detailLine(extra,'失败原因：'+e.message);modelHistory(row,'失败原因：'+e.message);updateModelPanel(row);badge.textContent=shown?'回复已显示，后续处理未完成':'发送或处理失败';badge.title=e.message;badge.classList.add('failed');log('处理失败：'+e.message);if(!shown&&!$('typed').value)$('typed').value=text;refreshDraftPreview();$('text-status').textContent=(shown?'后续保存异常：':'发送失败，输入仍保留在对话区：')+e.message;}
  finally{clearTimeout(timer);textSending=false;$('send-text').disabled=false;$('typed').focus();}
 };
 $('enroll-clear').onclick=()=>{for(const id of selectedInputs.keys()){const row=inputRows.get(id);if(row){row.p.classList.remove('selected');row.button.textContent='选择声音';}}selectedInputs.clear();selectionChanged();};
@@ -2150,11 +2102,23 @@ function startVoice(){
   task.finally(()=>{if(connectionPromise===task){connectionPromise=null;voiceButton(ready);}});
   return task;
 }
-function voiceButton(active,label){$('start').disabled=false;$('start').textContent=label||(active?'对话中':'开始对话');$('start').ariaPressed=String(active);}
+function voiceButton(active,label){
+  $('start').disabled=false;
+  $('start').textContent=label||(active?'对话中':'开始对话');
+  $('start').ariaPressed=String(active);
+  $('start').title=active?'点击结束对话':'开启语音对话';
+  $('start').ariaLabel=active?'结束对话':'开始对话';
+  if(active && ready)startAvatar();
+  if($('empty')){
+    $('greeting').textContent=active?(ready?'我在听':'正在连接…'):'今天想聊点什么？';
+  }
+}
 $('start').onclick=()=>ready||connectionPromise?end():startVoice();
 </script>
+<script src="/voice-ui/controls.js"></script>
 <script src="/recent_video.js"></script>
 <script src="/device_preview.js"></script>
-<script src="/vision_chat.js?v=preview-height-1"></script>
+<script src="/vision_chat.js?v=media-controls-3"></script>
 <script src="/model_settings.js?v=conversation-visibility-1"></script>
+</body>
 </html>

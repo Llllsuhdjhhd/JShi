@@ -32,11 +32,10 @@ class JShiVisionChat {
       const slider=this.element('input','');
       slider.type='range';slider.min='15';slider.max='70';slider.step='1';
       slider.setAttribute('aria-label','画面高度（占窗口高度百分比）');
-      const dock=this.doc.getElementById('vision-dock');
+      const media=this.doc.getElementById('session-media');
       const setSize=value=>{
         slider.value=String(value);
-        dock.dataset.sized='true';
-        dock.style.setProperty('--preview-height',value+'dvh');
+        media.style.setProperty('--preview-height',value+'dvh');
       };
       setSize(32);
       try{
@@ -283,7 +282,13 @@ else {
     pin:card=>{$('vision-dock').replaceChildren(card);$('vision-dock').hidden=false},
     remoteSource:()=>selectedSource,send, captureToken:()=>captureToken,captureId:()=>captureId,ensureVoice:async()=>{inputMode('vision');return startVoice()},notice:log,
     insert:card=>{if($('empty'))$('empty').remove();$('log').appendChild(card);while($('log').children.length>100)$('log').firstChild.remove()},
-    state:active=>{$('camera-toggle').textContent=active?'观察中':'开始视频';$('camera-toggle').ariaPressed=String(active)}});
+    state:active=>{
+      const button=$('camera-toggle');
+      button.textContent=active?'观察中':'开始视频';
+      button.title=active?'停止视频，继续语音':'开启视频和语音';
+      button.ariaLabel=active?'停止视频':'开始视频';
+      button.ariaPressed=String(active);
+    }});
   // The observation page operates the camera in the tab that owns the microphone.
   if(typeof BroadcastChannel==='function'){
     const controls=new BroadcastChannel('jshi-desktop-vision');

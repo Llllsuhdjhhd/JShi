@@ -13,6 +13,23 @@ from jshi.voice.config import VoiceConfig
 from tests.test_voice import FakeCloud, process
 
 
+def test_chat_page_serves_its_local_interface_assets(process):
+    async def run():
+        app = create_app(process, 'stone', VoiceConfig(api_key=''))
+        async with TestClient(TestServer(app)) as client:
+            page = await (await client.get('/')).text()
+            for name in ('main.css', 'media.css', 'panels.css', 'controls.js',
+                         'brand.svg', 'stone.svg', 'mic.svg', 'video.svg'):
+                path = '/voice-ui/' + name
+                if name not in ('mic.svg', 'video.svg'):
+                    assert path in page
+                async with client.get(path) as response:
+                    assert response.status == 200
+                    assert response.content_type != 'text/html'
+                    assert await response.read()
+    asyncio.run(run())
+
+
 def test_person_photo_binding_requires_existing_person_and_same_origin(process):
     from PIL import Image
     from jshi.recognition.photos import PersonPhotos

@@ -1,0 +1,215 @@
+/* Both panels can be narrow on a wide display. Size their controls to the pane. */
+#debug-workspace, #situation-panel {
+  container-type: inline-size;
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+#debug-workspace .dialog-header, #debug-workspace .debug-nav,
+#inspector, #situation-view, #experience-view {
+  padding-inline: clamp(14px, 5cqi, 24px);
+}
+
+#debug-workspace .dialog-header, #debug-workspace .debug-toolbar, #debug-workspace .debug-nav {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+#debug-workspace .dialog-header {
+  justify-content: space-between;
+  padding-block: 16px 8px;
+}
+#debug-workspace h2, #situation-panel h2 {
+  margin: 0;
+  font-size: 18px;
+  line-height: 1.5;
+  font-weight: 600;
+}
+#debug-workspace .dialog-header p {
+  color: var(--muted);
+  margin: 3px 0 0;
+  font-size: 12px;
+}
+#maximize-debug { margin: 0; padding: 6px 12px; font-size: 12px; }
+#debug-workspace .debug-nav {
+  gap: 24px;
+  border-bottom: 1px solid var(--line);
+}
+#debug-workspace .debug-nav button {
+  padding: 10px 0;
+  margin: 0 0 -1px;
+  color: var(--muted);
+  background: none;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  font-size: 14px;
+  font-weight: 500;
+}
+#debug-workspace .debug-nav button:hover { color: var(--accent); }
+#debug-workspace .debug-nav [aria-pressed="true"] {
+  color: var(--accent);
+  border-bottom-color: currentColor;
+}
+#settings-pane, #data-pane { flex: 1; min-height: 0; }
+#settings-pane, #situation-panel {
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+#data-frame { display: block; width: 100%; height: 100%; border: 0; }
+
+/* Nested summaries share one disclosure marker. */
+:is(#inspector, #situation-panel) summary {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-block: 7px;
+  list-style: none;
+  font-weight: 500;
+}
+:is(#inspector, #situation-panel) summary::-webkit-details-marker { display: none; }
+:is(#inspector, #situation-panel) summary::after {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border: solid var(--muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+  margin: -3px 4px 0 auto;
+}
+:is(#inspector, #situation-panel) details[open] > summary::after { transform: rotate(225deg); margin-top: 3px; }
+:is(#inspector, #situation-panel) summary:hover { color: var(--accent); }
+:is(#inspector, #situation-panel) a { color: var(--accent); text-underline-offset: 3px; }
+:is(#inspector, #situation-panel) label {
+  display: block;
+  color: var(--muted);
+  margin: 12px 0 4px;
+}
+:is(#inspector, #situation-panel) :is(select, input:not([type=checkbox]), audio, meter) {
+  display: block;
+  min-width: 0;
+  width: 100%;
+  margin-block: 5px;
+}
+:is(#inspector, #situation-panel) input[type=checkbox] {
+  margin: 0 6px 0 0;
+  vertical-align: -2px;
+}
+:is(#inspector, #experience-view) button { margin: 5px 6px 0 0; }
+:is(#inspector, #situation-panel) p { margin: 6px 0; }
+:is(#inspector, #situation-panel) :is(small, .tip, [role=status]) {
+  color: var(--muted);
+  font-size: 12px;
+}
+:is(#inspector, #situation-panel) small { display: block; margin-top: 6px; }
+
+/* Use dividers for groups, reserving tinted backgrounds for data and status. */
+#inspector { padding-bottom: 24px; }
+#inspector > .panel { padding-block: 10px; min-width: 0; border-bottom: 1px solid var(--line); }
+#inspector > label.panel { margin: 0; padding-block: 16px; color: var(--ink); }
+#inspector > .panel[open] { padding-bottom: 18px; }
+#inspector > .panel > summary { font-size: 15px; font-weight: 600; }
+#inspector .panel-icon {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+#inspector .panel[open] > summary .panel-icon { stroke: var(--accent); }
+#inspector h3 { font-size: 14px; margin: 0; font-weight: 600; }
+#inspector .model-card {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+#inspector .model-card > p { color: var(--muted); font-size: 12px; }
+#inspector .model-card .model-current, #match-value { color: var(--accent); }
+#inspector .model-status:not(:empty) {
+  position: sticky;
+  bottom: 8px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: var(--ink);
+}
+#inspector .model-save-row { display: flex; justify-content: flex-end; margin-top: 8px; }
+#inspector .purpose-row, #inspector .data-shortcuts, #inspector .debug-form {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+}
+#inspector .purpose-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  padding-block: 8px;
+}
+#inspector .purpose-row :is(small, select) { grid-column: 1 / -1; margin: 0; }
+#inspector .purpose-row button { grid-column: 2; grid-row: 1; }
+#inspector .data-shortcuts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+#inspector .data-shortcuts button {
+  color: var(--ink);
+  background: var(--surface);
+  padding: 10px 6px;
+  border: 1px solid transparent;
+}
+#inspector .data-shortcuts .all-data { grid-column: 1 / -1; color: var(--accent); }
+#inspector .data-shortcuts button:hover { color: var(--accent); border-color: currentColor; }
+#inspector .debug-controls { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 12px; }
+#inspector .debug-form label, #inspector :is(.purpose-row, .model-save-row, .data-shortcuts, .debug-controls) button { margin: 0; }
+#inspector pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border-radius: 8px;
+  font: 12px/1.7 ui-monospace, monospace;
+}
+#inspector pre:not(:empty) { padding: 12px; background: var(--surface); }
+#inspector .recording-row { display: flex; align-items: center; gap: 12px; justify-content: space-between; }
+#inspector .recording-link { flex: none; }
+
+/* Field evidence and personal experience. */
+#situation-view, #experience-view { padding-block: 18px 24px; }
+#situation-panel h2 { padding-right: 40px; margin-bottom: 8px; }
+#situation-panel ol { padding-left: 20px; color: var(--muted); }
+#situation-panel li { margin-bottom: 10px; }
+#situation-panel h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 20px 0 8px;
+  font-size: 14px;
+  font-weight: 600;
+}
+#situation-panel h3::before {
+  content: "";
+  flex: none;
+  width: 3px;
+  height: 1em;
+  background: var(--accent);
+  border-radius: 2px;
+}
+#situation-panel dl { margin: 0; }
+#situation-panel dt:not(:empty) { margin: 10px 0 2px; color: var(--muted); font-size: 12px; }
+#situation-panel dd, #experience-view p { margin: 0; white-space: pre-wrap; line-height: 1.8; }
+#situation-panel .fact-proof { color: var(--muted); font-size: 12px; }
+#situation-panel .fact-proof div { padding: 8px 10px; background: var(--surface); border-radius: 8px; }
+#situation-more, #experience-view > details { margin-top: 16px; padding-top: 8px; border-top: 1px solid var(--line); }
+#experience-view p + p, #experience-view p[role=status]:not(:empty) { margin-top: 8px; }
+#experience-current { color: var(--muted); }
+
+@container (min-width: 560px) {
+  #inspector .debug-form { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  #inspector .purpose-row { grid-template-columns: 1fr 1.8fr 1.2fr auto; }
+  #inspector .purpose-row :is(button, select) { grid-area: auto; }
+  #inspector .purpose-row small { grid-column: 2 / -1; }
+  #inspector .data-shortcuts { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}

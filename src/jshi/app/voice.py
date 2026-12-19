@@ -5786,6 +5786,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
 
     app.router.add_get('/avatar/mpfb.glb', avatar_model)
     app.router.add_static('/avatar/', Path(__file__).with_name('avatar'))
+    app.router.add_static('/voice-ui/', Path(__file__).with_name('voice_ui'))
     app.router.add_get("/", page)
     from .entry_tests import register as register_entry_tests
     register_entry_tests(app, process.repository.path.parent/'entry_test_assets', recent_audio)

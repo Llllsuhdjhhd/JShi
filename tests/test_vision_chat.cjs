@@ -26,7 +26,7 @@ async function main(){
   release({getTracks:()=>[{stop:()=>stops++}]});assert.equal(await first,true);
   const heightSlider=chat.card.node.children[0].children.find(x=>x.textContent==='画面高度').children[0];
   heightSlider.value='21';heightSlider.oninput();
-  assert.equal(nodes.get('vision-dock').style['--preview-height'],'21dvh');
+  assert.equal(nodes.get('session-media').style['--preview-height'],'21dvh');
   chat.viewCamera();assert.equal(chat.card.node.dataset.display,'normal');assert.equal(nodes.has('media-view'),false);assert.equal(calls,1);
   const expand=chat.card.node.children[0].children.find(x=>x.textContent==='收起');
   assert.equal(expand['aria-pressed'],'true');expand.onclick();assert.equal(chat.card.node.dataset.display,'compact');
