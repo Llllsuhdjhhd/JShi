@@ -302,6 +302,7 @@ def test_memory_batch_associations_and_recall(store):
     batch = MemoryBatch('batch','stone',tuple(MemoryExperience('stone','你好',source_ids=(f'fact-{i}',),segment_id=f's{i}') for i in [1,2]),1,2)
     memory.ingest_batch(batch)
     assert sum(e.text.count('客厅里') for e in b.batch.experiences)==1
+    assert all(e.ledger_text_chars == len('你好') for e in b.batch.experiences)
     recalled = memory.recall('stone','客厅')[0]
     assert recalled.visual_observations == ()
     assert '回看照片' not in recalled.content
