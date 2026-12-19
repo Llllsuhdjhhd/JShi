@@ -27,6 +27,7 @@ def test_answer_about_place_survives_a_turn_without_main_cognition(process, rout
 
     session = SimpleNamespace(process=process, subject_id='stone', session_id='visit',
         unsettled_work_inputs={}, _finish_waiter_rechecks=lambda *a, **k: None,
+        _remember_scene_participation=lambda *a, **k: None,
         _capture_jev_inputs=lambda *a, **k: None, _update_jev_continuation=lambda *a: None,
         _preserve_background=lambda *a: None)
     speaker = SpeakerEvidence('t', 'p', '程禾', 'recognized', 'voiceprint_match')
@@ -88,6 +89,7 @@ def test_unsolicited_introduction_uses_the_accepted_referent_of_this_utterance(p
     receipt = reading.apply('quick_speech',{'refs':['I1','I2'],'changes':[change]})
     session = SimpleNamespace(process=process, subject_id='stone', session_id='visit',
         unsettled_work_inputs={}, _finish_waiter_rechecks=lambda *a, **k: None,
+        _remember_scene_participation=lambda *a, **k: None,
         _capture_jev_inputs=lambda *a,**k:None,_update_jev_continuation=lambda *a:None,
         _preserve_background=lambda *a:None)
     record = {'judged':True,'interaction':'direct','process_refs':['I1','I2'],'route':'background','control':'keep',

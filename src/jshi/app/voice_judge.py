@@ -47,6 +47,7 @@ class JudgeMaterial:
     visual_contact: object = None
     situation: object = None
     work_ticket: dict = field(default_factory=dict)
+    early_speech: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -169,8 +170,8 @@ class VoiceJudgmentMixin:
                 record['waiter_handoff'] = rechecks
         self._finish_waiter_rechecks(current, valid=valid_judgment or explicit_stop)
         if origin == 'speech':
-            self._capture_jev_inputs(current, items, entry_status='rule' if explicit_stop else None,
-                                     interaction=record.get('interaction'))
+            self._remember_scene_participation(current, items, record, valid=valid_judgment)
+            self._capture_jev_inputs(current, items, entry_status='rule' if explicit_stop else None)
         else:
             self._capture_jev_inputs(current, items)
         if origin == 'typed':
@@ -695,20 +696,34 @@ class VoiceJudgmentMixin:
                                                 '重叠声音':bool(judgment.overlap or u.overlap)}, u.input_id)
 
     def _early_permission(self, judgment):
+        return not self._early_blocker(judgment)
+
+    def _early_blocker(self, judgment):
+        """Explain the first failed permission without logging speech or identity data."""
         short = judgment.delivery.get('short_chat') or {}
         speakers = {u.speaker.object_id for u in judgment.utterances}
-        if (short.get('allowed') is not True or self.closed or self.output_disconnected
-                or judgment.delivery.get('state') not in {'idle', 'completed'}
-                or judgment.delivery.get('slow_work') or judgment.overlap
-                or any(u.overlap or u.speaker.method == 'visual_scene' for u in judgment.utterances)
-                or len(speakers) != 1 or not judgment.speaker.object_id
-                or judgment.speaker.object_id not in speakers):
-            return False
+        if self.closed or self.output_disconnected:
+            return 'disconnected'
+        if judgment.overlap or any(u.overlap for u in judgment.utterances):
+            return 'overlap'
+        if any(u.speaker.method == 'visual_scene' for u in judgment.utterances):
+            return 'visual_scene'
+        if len(speakers) != 1 or not judgment.speaker.object_id or judgment.speaker.object_id not in speakers:
+            return 'speaker_scope'
+        if short.get('allowed') is not True:
+            return 'no_permission'
+        if judgment.delivery.get('state') not in {'idle', 'completed'}:
+            return 'busy'
+        if judgment.delivery.get('slow_work'):
+            return 'slow_work'
         if short.get('scope') == 'general':
-            return not short.get('person') and not short.get('recent') and len(judgment.utterances) == 1
-        return (short.get('scope') == 'person'
-                and self.code_owner.get(short.get('person_code')) == judgment.speaker.object_id
-                and self.direct_replies.context(self.subject_id, speakers)['allowed'])
+            if short.get('person') or short.get('recent') or len(judgment.utterances) != 1:
+                return 'general_scope'
+        elif (short.get('scope') != 'person'
+              or self.code_owner.get(short.get('person_code')) != judgment.speaker.object_id
+              or not self.direct_replies.context(self.subject_id, speakers)['allowed']):
+            return 'person_permission'
+        return ''
 
     async def _judge_call(self, judgment: JudgeMaterial, entry_job, retry_labels) -> JudgeRun | None:
         delivery = judgment.delivery
@@ -801,24 +816,84 @@ class VoiceJudgmentMixin:
                              activity_id=prompt_activity_id):
                 return decide()
 
+        async def start_when_quiet(claim):
+            # Recheck only while this very judgment is streaming. Never hold up
+            # a finished judgment or let a delayed callback start a second plan.
+            diag = judgment.early_speech
+
+            def can_start():
+                # Face lookup and label checks can yield while somebody resumes speaking.
+                if (validity['expired'] or claim is not self._early_claim or claim['drop']
+                        or self.closed or (entry_job and not entry_job.valid)
+                        or validity['epoch'] != self.epoch or not same_sources()
+                        or self.jev_scene_store.state['generation'] != validity['generation']
+                        or self._shared_scene_revision() != judgment.shared_revision):
+                    diag['status'] = 'stale'
+                elif (self.judge_pending or self.preparation.fragments or self.pending_voice
+                      or self.entry_scheduler.schedule.blocks_start() or self.speech_active()):
+                    diag['status'] = 'new_input'
+                elif self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}:
+                    diag['status'] = 'player_busy'
+                elif blocker := self._early_blocker(judgment):
+                    diag['status'] = blocker
+                else:
+                    return True
+                return False
+
+            while claim is self._early_claim and not claim['drop'] and not validity['expired']:
+                if self.closed or validity['epoch'] != self.epoch or not same_sources():
+                    diag['status'] = 'stale'
+                    return
+                if self.judge_pending or self.preparation.fragments:
+                    diag['status'] = 'new_input'
+                    return
+                if self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}:
+                    diag['status'] = 'player_busy'
+                    return
+                if self.speech_active():
+                    diag.update(status='speech_active', waited_for_quiet=True)
+                    await asyncio.sleep(.025)
+                    continue
+                if diag.get('waited_for_quiet') and not await asyncio.to_thread(is_current):
+                    diag['status'] = 'stale'
+                    return
+                if not can_start():
+                    return
+                diag.update(status='starting', start_ms=round((monotonic()-judgment.started)*1000))
+                await self._speak_early_reply(claim['text'], judgment.speaker.object_id,
+                                              validity['epoch'], judgment, prompt_activity_id, can_start)
+                return
+
         def on_spoken(text):
             import re
             sentence = (text or '').strip()
-            if (not sentence or len(sentence) > 160 or not is_current() or not self._early_permission(judgment)
-                    or re.search(r'(?<![A-Za-z0-9_])[PS]\d+(?![A-Za-z0-9_])', sentence)
-                    or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}
-                    or getattr(self, '_early_claim', None)):
+            if validity['expired']:
                 return False
+            diag = judgment.early_speech
+            diag.update(sentence_ms=round((monotonic()-judgment.started)*1000))
+            blocker = self._early_blocker(judgment)
+            if not sentence or len(sentence) > 160 or re.search(r'(?<![A-Za-z0-9_])[PS]\d+(?![A-Za-z0-9_])', sentence):
+                blocker = 'invalid_sentence'
+            elif not blocker and not is_current():
+                blocker = 'stale'
+            elif self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}:
+                blocker = 'player_busy'
+            elif getattr(self, '_early_claim', None):
+                blocker = 'already_claimed'
+            if blocker:
+                diag['status'] = blocker
+                return False
+            diag['status'] = 'scheduled'
             claim = {'text': sentence, 'ids': [u.input_id for u in judgment.utterances],
                      'activity_id': prompt_activity_id, 'turn_key': prompt_activity_id + '-early',
                      'drop': False, 'reply_id': ''}
-            self._early_claim = claim
-
             def start():
-                if claim is not self._early_claim or claim['drop']:
+                if (validity['expired'] or self.closed or (entry_job and not entry_job.valid)
+                        or getattr(self, '_early_claim', None)):
+                    diag['status'] = 'expired_or_busy'
                     return
-                task = asyncio.create_task(self._speak_early_reply(
-                    sentence, judgment.speaker.object_id, validity['epoch'], judgment, prompt_activity_id))
+                self._early_claim = claim
+                task = asyncio.create_task(start_when_quiet(claim))
                 self.background_tasks.add(task)
                 task.add_done_callback(self.background_tasks.discard)
             loop.call_soon_threadsafe(start)
@@ -1024,10 +1099,21 @@ class VoiceJudgmentMixin:
             self.direct_replies.accept(self.subject_id, judgment.speaker.object_id,
                 '\n'.join(u.text for u in judgment.utterances), result.direct_reply,
                 include_reply=False, allow_general=judgment.delivery['short_chat'].get('scope') == 'general')
+        if judgment.early_speech or result.route == 'self_reply':
+            early = dict(judgment.early_speech)
+            if early_handled:
+                early['status'] = 'accepted'
+            elif early.get('status') == 'starting':
+                early['status'] = 'retracted' if claim and claim.get('reply_id') else 'not_delivered'
+            elif early.get('status') == 'scheduled':
+                early['status'] = 'judgment_finished'
+            early.setdefault('status', 'no_streamed_reply')
+            record['early_speech'] = early
         self.trace_voice_stage('jev_attempt_finished', input_ids=record['input_ids'],
             activity_id=attempt.prompt_activity_id, elapsed_ms=record['ms'],
             stale_causes=attempt.stale_causes, timed_out=record['timed_out'],
-            failure_kind=record['failure_kind'], degraded=early_degraded)
+            failure_kind=record['failure_kind'], degraded=early_degraded,
+            early_speech=record.get('early_speech'))
         await self.emit('jev_completeness', utterance_complete=result.utterance_complete, control=record['control'],
                         route=record.get('route') or result.route, input_ids=[u.input_id for u in judgment.utterances],
                         failed=bool((result.model_error or result.routing_error or attempt.timed_out) and not early_degraded),
@@ -1038,8 +1124,10 @@ class VoiceJudgmentMixin:
                                         if f'I{n}' in result.process_refs], at_ms=time()*1000)
         if not early_handled:
             record['direct_reply'] = result.direct_reply if not attempt.timed_out else ''
-            final_spoken = '' if (attempt.stale_causes or attempt.timed_out or result.model_error or result.routing_error) else record['direct_reply']
-            await self._settle_early_speech(judgment, final_spoken)
+            # Only an accepted delivery can retain the claim. A word-perfect
+            # but unstarted draft must not block this or the next answer.
+            if claim and claim.get('activity_id') == attempt.prompt_activity_id:
+                await self._retract_early_speech()
         # A retracted stream may already have reached the loudspeaker. Never send
         # its pending tail as a delivery fact or schedule a second acknowledgement.
         early = self.reply_records.get(attempt.prompt_activity_id + '-early')
@@ -1239,7 +1327,7 @@ class VoiceJudgmentMixin:
         heard = recent_episode(list(self.played_history), cutoff)
         return context, "\n".join(f"{(cutoff-r['at'])/1000:.1f}秒前已播：{r['text']}" for r in heard)
 
-    def _capture_jev_inputs(self, current, items=(), *, entry_status=None, interaction=None):
+    def _capture_jev_inputs(self, current, items=(), *, entry_status=None):
         marks = {r.n: r for r in items}
         evidence_rows = self._jev_batch(current)
         for n, u in enumerate(current, 1):
@@ -1273,11 +1361,9 @@ class VoiceJudgmentMixin:
             source_record = self.input_records.get(u.input_id, {})
             if evidence_rows[n-1].get('audio_delivery'):
                 row['audio_delivery'] = evidence_rows[n-1]['audio_delivery']
-            item_interaction = interaction
-            if item_interaction is None and n in marks and getattr(marks[n], 'to_jiangshi', None) == 'yes':
-                item_interaction = 'direct'
-            if item_interaction in {'direct', 'uncertain', 'none'}:
-                source_record['entry_interaction'] = item_interaction
+            if (n in marks and not marks[n].identity_only and marks[n].to_jiangshi == 'yes'
+                    and not source_record.get('scene_unaligned')):
+                source_record.setdefault('entry_interaction', 'direct')
             if source_record.get('entry_interaction') in {'direct', 'uncertain', 'none'}:
                 # Recapturing the same input for main must not erase its prior direction.
                 row['entry_interaction'] = source_record['entry_interaction']

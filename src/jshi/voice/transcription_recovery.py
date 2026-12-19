@@ -142,6 +142,59 @@ class RecoveryIntake:
         at = receipt.get('audio_end_received_at_ms')
         return round(time()*1000 - at) if at is not None else None
 
+    async def offer_endpoint(self, timeline, start_ms, end_ms):
+        """Recheck just the last closed speaker segment on a matching local pause.
+
+        The two local detectors have different frame grids. Require both ends
+        to agree, a measured quiet tail inside the speaker window, and the
+        usual silence after *both* ends. Never cut a segment at a VAD edge.
+        """
+        if self.closed or self.pending or end_ms <= start_ms:
+            return
+        captured = timeline.end_ms
+        analyzed = timeline.last_bounds[1]
+        if captured - end_ms < self.ready_gap_ms or captured - analyzed >= timeline.step_ms:
+            return
+        # Keep a guard on both edges. A second speaker ending just before
+        # the local start must not be stitched into a slightly longer segment.
+        margin_ms = 120
+        parts = [s for s in timeline.segments if s.end_ms > start_ms - margin_ms]
+        if len(parts) != 1:
+            return
+        s = parts[0]
+        if (s.overlap or not s.speaker_cluster_id
+                or abs(s.start_ms - start_ms) > margin_ms or abs(s.end_ms - end_ms) > margin_ms
+                or analyzed - max(s.end_ms, end_ms) < 60):
+            return
+
+        def still_single_speaker():
+            # The rolling analysis can split or relabel this span during ASR.
+            current = [p for p in timeline.segments
+                       if p.end_ms > start_ms - margin_ms and p.start_ms < end_ms + margin_ms]
+            return (len(current) == 1 and not current[0].overlap
+                    and current[0].speaker_cluster_id == s.speaker_cluster_id
+                    and abs(current[0].start_ms - start_ms) <= margin_ms
+                    and abs(current[0].end_ms - end_ms) <= margin_ms)
+
+        # A partial correction, an in-progress main result or a possibly
+        # overlapping source belongs to normal reconciliation, never a shortcut.
+        if not self._endpoint_busy(s.start_ms, s.end_ms):
+            await self._offer_uncovered(s, captured, endpoint_check=still_single_speaker)
+
+    def _endpoint_busy(self, start, end, *, result=None):
+        if any(a < end and b > start
+               for a, b in (*self.covered, *self.final_scopes, *(e['bounds'] for e in self.events.values()))):
+            return True
+        partials = [r for r in self.interim if r.start_ms < end and r.end_ms > start]
+        if result is None or len(partials) != 1:
+            return bool(partials)
+        # A short preview may arrive while the independent final is in flight.
+        # Its words are never used as the answer. Evidence of a longer or
+        # overlapping utterance invalidates this early cut, even after matching.
+        r = partials[0]
+        return (r.overlap or r.start_ms < start or r.end_ms > end
+                or r.words[0].start_ms < result.start_ms or r.words[-1].end_ms > result.end_ms)
+
     async def offer(self, segments, start, end):
         if self.closed:
             return
@@ -166,7 +219,7 @@ class RecoveryIntake:
                 await self._offer_uncovered(replace(s, start_ms=a, end_ms=b,
                     samples=s.samples[(a-s.start_ms)*16:(b-s.start_ms)*16]), end)
 
-    async def _offer_uncovered(self, s, end):
+    async def _offer_uncovered(self, s, end, *, endpoint_check=None):
         if s.end_ms-s.start_ms < 160:
             return
         if (s.start_ms,s.end_ms) in self.playback_holds:
@@ -191,9 +244,10 @@ class RecoveryIntake:
             self.report('recovery_backlog', {'start_ms': s.start_ms, 'end_ms': s.end_ms})
             return
         self.attempted.append((s.start_ms, s.end_ms))
-        self.pending_at[s.start_ms,s.end_ms] = monotonic()
+        self.pending_at[s.start_ms,s.end_ms] = (monotonic(), endpoint_check)
         report_safely(self.report, 'recovery_work_timing', {'stage':'queued',
             'start_ms':s.start_ms,'end_ms':s.end_ms,'pending_ahead':len(self.pending),
+            'trigger':'local_endpoint' if endpoint_check else 'rolling',
             'boundary_age_ms':self._boundary_age_ms(s)})
         self.pending.append(s)
         self.wake.set()
@@ -316,9 +370,15 @@ class RecoveryIntake:
                     fresh=[]
         return tuple(ready)
 
-    async def publish(self, rows, *, preliminary=False, source=None, source_span=None, **arrival):
+    async def publish(self, rows, *, preliminary=False, source=None, source_span=None, endpoint_check=None, **arrival):
         """Late full-stream packets reconcile against already delivered audio."""
         async with async_lock(self.lock, self.report, 'reconcile_lock_wait', preliminary=preliminary):
+            # The main stream may have advanced during recognition, speaker
+            # matching or this lock wait. Recheck before claiming any audio.
+            if endpoint_check and rows and (not endpoint_check() or self._endpoint_busy(*source_span, result=rows[0])):
+                report_safely(self.report, 'recovery_work_timing', {
+                    'stage':'endpoint_superseded', 'start_ms':source_span[0], 'end_ms':source_span[1]})
+                return False
             if preliminary and source_span and self.final_owns(*source_span):
                 # The final may arrive while the recovery request is in flight.
                 self.report('recovery_final_owned', {'start_ms': source_span[0], 'end_ms': source_span[1]})
@@ -453,28 +513,45 @@ class RecoveryIntake:
                 s = self.pending.popleft()
                 started = monotonic()
                 empty_success = False
-                queued = self.pending_at.pop((s.start_ms,s.end_ms),started)
+                deferred = False
+                scope = (s.start_ms, s.end_ms)
+                queued, endpoint_check = self.pending_at.pop(scope, (started, None))
                 report_safely(self.report, 'recovery_work_timing', {'stage':'started',
                     'start_ms':s.start_ms,'end_ms':s.end_ms,
                     'queue_ms':round((started-queued)*1000,3),'boundary_age_ms':self._boundary_age_ms(s)})
+                # Another recovery may have been running when this was queued.
+                if endpoint_check and (not endpoint_check() or self._endpoint_busy(*scope)):
+                    self.attempted.remove(scope)
+                    continue
                 if self.covered_span(s.start_ms, s.end_ms) or self.final_owns(s.start_ms, s.end_ms):
                     continue
                 pcm = self.audio.segment(s.start_ms,s.end_ms)
                 if pcm is None:
+                    if endpoint_check:
+                        self.attempted.remove(scope)
                     self.report('recovery_audio_missing', {'start_ms':s.start_ms,'end_ms':s.end_ms})
                     continue
                 try:
-                    rows = self.from_interim(s)
+                    # Accelerating a local boundary never promotes a partial
+                    # main-stream transcript to a completed answer.
+                    rows = () if endpoint_check else self.from_interim(s)
                     source = 'recovery_interim'
                     if not rows:
                         now = monotonic()
                         while self.recognized_at and now - self.recognized_at[0] > 60:
                             self.recognized_at.popleft()
                         if len(self.recognized_at) >= self.max_recognitions_per_minute:
+                            deferred = endpoint_check is not None
                             self.report('recovery_rate_limited', {'start_ms': s.start_ms, 'end_ms': s.end_ms})
                             continue
                         self.recognized_at.append(now)
                         rows = await self.recognize(pcm,s.start_ms)
+                        if endpoint_check and rows and (len(rows) != 1 or not rows[0].final
+                                or rows[0].overlap or rows[0].audio_kind != 'original'):
+                            deferred = True
+                            report_safely(self.report, 'recovery_work_timing', {
+                                'stage':'ambiguous_endpoint', 'start_ms':s.start_ms,'end_ms':s.end_ms})
+                            continue
                         source = 'recovery_recognized'
                     if rows:
                         self.report(source, {'start_ms': s.start_ms, 'end_ms': s.end_ms,
@@ -506,7 +583,9 @@ class RecoveryIntake:
                             **played, 'text':rows[0].text, 'start_ms':rows[0].start_ms,
                             'end_ms':rows[0].end_ms, 'source':source})
                         continue
-                    await self.publish(rows, preliminary=True, source_span=(s.start_ms,s.end_ms))
+                    if await self.publish(rows, preliminary=True, source_span=scope, endpoint_check=endpoint_check) is False:
+                        deferred = True
+                        continue
                     report_safely(self.report, 'recovery_work_timing', {'stage':'delivered',
                         'start_ms':s.start_ms,'end_ms':s.end_ms,'source':source,'row_count':len(rows),
                         'work_ms':round((monotonic()-started)*1000,3)})
@@ -518,11 +597,11 @@ class RecoveryIntake:
                 finally:
                     # An empty long checkpoint must not permanently block the
                     # later, correctly closed short segment inside its range.
-                    scope = (s.start_ms, s.end_ms)
-                    if not self.covered_span(*scope):
+                    # Deferring an early cut is not a failed rolling attempt.
+                    if deferred or not self.covered_span(*scope):
                         if scope in self.attempted:
                             self.attempted.remove(scope)
-                        if scope not in self.playback_holds:
+                        if not deferred and scope not in self.playback_holds:
                             old = self.failed_attempts.get(scope, (0, 0))
                             self.failed_attempts[scope] = (monotonic(), old[1]+1, .5 if empty_success else 2)
                             while len(self.failed_attempts) > 256:

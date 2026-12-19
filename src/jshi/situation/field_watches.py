@@ -292,6 +292,18 @@ def recent_speech(db, subject, session, at):
              **({'对象': r['owner']} if r['owner'] else {})} for r in rows]
 
 
+def prior_closures(db, subject, session, at):
+    """Match the historical scene's scope. A legacy DONE is not a playback receipt."""
+    rows = db.execute(
+        "select owner,goal,condition,status from field_watches where subject=? and session=? "
+        "and status in (?,?) and updated_at<=? order by updated_at desc,id desc limit 6",
+        (subject, session, DONE, CANCELLED, at),
+    )
+    return [{'事项': r['goal'], '结束状态': r['status'],
+             **({'当时条件': r['condition']} if r['condition'] else {}),
+             **({'对象': r['owner']} if r['owner'] else {})} for r in rows]
+
+
 def format_for_prompt(rows, *, now=None):
     ts = float(time() if now is None else now)
     out = {}

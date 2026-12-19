@@ -4,7 +4,7 @@ from time import time
 
 from jshi.recognition.profile import ObjectProfile, new_object_id
 
-from .field_journal import pack
+from .field_journal import pack, statement_speaker
 
 
 def _loads(raw, default):
@@ -25,8 +25,10 @@ def _target_id(decision, codes):
 def guard(claim, decision, codes):
     """Raise ValueError when the decision contradicts evidence the program already has."""
     evidence = _loads(claim.get('evidence'), {})
-    speaker = evidence.get('speaker_object') if evidence.get('speaker_status') == 'recognized' else ''
-    recognized = speaker if claim.get('kind') == 'person' and claim.get('source') == '自述' else ''
+    speaker = statement_speaker(evidence)
+    # An identified introducer is not necessarily a voiceprint match.
+    recognized = (speaker if evidence.get('speaker_status') == 'recognized'
+                  and claim.get('kind') == 'person' and claim.get('source') == '自述' else '')
     choice = decision.get('决定')
     target = _target_id(decision, codes)
     if choice in ('新建', '对应已有'):

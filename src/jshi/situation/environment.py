@@ -102,28 +102,53 @@ class FieldInbox:
         speaker_status='',
         user_text='',
         reply_text='',
+        utterances=(),
     ):
-        """Record a completed conversation turn into the field inbox."""
+        """Keep the evidence for each utterance separate, including inside a single answer."""
+        spoken = [u for u in (utterances or ()) if u.text.strip() and u.speaker.method != 'visual_scene']
+        if spoken:
+            for i, u in enumerate(spoken):
+                speaker = u.speaker
+                end = u.recorded_end_at_ms or u.received_at_ms
+                status = speaker.status
+                if (speaker.method in ('unassigned_audio', 'voice_scene')
+                        or u.overlap and speaker.method not in ('manual_annotation', 'user_selected')):
+                    status = 'unknown'
+                self._record_statement(
+                    subject, session, f'turn:{event_id}:{i}', end / 1000 if end else at,
+                    u.input_id or event_id, speaker.label, speaker.object_id, status,
+                    u.text, reply_text if i == len(spoken) - 1 else '',
+                )
+            return
+        if utterances:
+            user_text = ''
+        self._record_statement(subject, session, f'turn:{event_id}', at, event_id,
+                               speaker_label, speaker_id, speaker_status, user_text, reply_text)
+
+    def _record_statement(self, subject, session, event, at, event_id, speaker_label,
+                          speaker_id, speaker_status, user_text, reply_text):
         u_clean = ' '.join((user_text or '').split())
         r_clean = ' '.join((reply_text or '').split())
         if not subject or not session or not event_id or (not u_clean and not r_clean):
             return
-        who = ' '.join((speaker_label or '').split()) or '对方'
+        sid = str(speaker_id or '').strip()
+        confirmed = bool(u_clean and sid and not sid.startswith('input:')
+                         and speaker_status in ('recognized', 'confirmed', 'introduced'))
+        who = journal.speaker_label(speaker_label, sid)
+        if speaker_status and not confirmed:
+            who = ''
         parts = []
         if u_clean:
-            parts.append(f'{who}说：{u_clean[:100]}')
+            parts.append(f'{who or "对方"}说：{u_clean[:100]}')
         if r_clean:
             parts.append(f'匠石回复：{r_clean[:120]}')
         text = '；'.join(parts)[:240]
-        sid = str(speaker_id or '').strip()
-        # Only a speaker the program has already confirmed becomes an experience anchor.
-        confirmed = speaker_status in ('recognized', 'confirmed', 'introduced')
-        owners = {sid: speaker_label or '已确认发言人'} if sid and confirmed and not sid.startswith('input:') else {}
+        owners = {sid: who or '已确认发言人'} if confirmed else {}
         self.submit(
             subject,
             session,
             '交谈陈述',
-            f'turn:{event_id}',
+            event,
             at,
             {EVENTS: text, 'evidence': [str(event_id)], 'owners': owners,
              'speaker_status': speaker_status, 'speaker_object': sid if owners else ''},
@@ -174,13 +199,18 @@ class FieldInbox:
             if row['类型'] == '现场陈述':
                 for code in row['新证据']:
                     utterance = refs[code]
-                    if not utterance.text or row['摘录'] not in utterance.text:
+                    if getattr(utterance, 'visual', False) or not utterance.text or row['摘录'] not in utterance.text:
                         continue
-                    owners = (
-                        {p: '本句已确认发言人' for p in utterance.people}
-                        if len(utterance.people) == 1
-                        else {}
-                    )
+                    # The voice reader has already removed provisional and mixed ownership.
+                    sid = utterance.people[0] if len(utterance.people) == 1 else ''
+                    if sid.startswith('input:'):
+                        sid = ''
+                    profiles = getattr(self, 'profile_repo', None) or getattr(self.store, 'profiles', None)
+                    profile = profiles.get(sid) if sid and profiles else None
+                    if profile and profile.status == 'rejected':
+                        sid = ''
+                    who = journal.speaker_label(profile.label, sid) if profile and sid else ''
+                    owners = {sid: who or '已确认发言人'} if sid else {}
                     self.submit(
                         subject,
                         session,
@@ -188,9 +218,11 @@ class FieldInbox:
                         utterance.material_id + ':' + row['摘录'],
                         utterance.at,
                         {
-                            EVENTS: '自述：' + row['摘录'],
+                            EVENTS: (who or '对方') + '说：' + row['摘录'],
                             'evidence': [utterance.material_id],
                             'owners': owners,
+                            'speaker_object': sid,
+                            'speaker_status': 'confirmed' if sid else 'unknown',
                         },
                     )
                 continue
@@ -699,16 +731,26 @@ class EnvironmentField(FieldInbox):
             period, predecessors = continuity.recent(db, subject, session, latest, targets)
             fulfilled = field_watches.recent_speech(db, subject, session, latest)
             history = field_experience.recall(db, subject, field_experience.anchors(metas.values()), layer='field')
+            corrections = {}
+            for key, meta in metas.items():
+                unit = meta.get('recognized_unit')
+                if unit and unit not in corrections:
+                    corrections[unit] = field_experience.place_corrections(db, subject, unit, batch[key]['captured'])
             past = {}
             if not facts:
                 prior = db.execute(
-                    'select session from field_versions where subject=? and session<>? order by version desc limit 1',
-                    (subject, session),
+                    'select session from field_versions where subject=? and session<>? and created<=? '
+                    'order by version desc limit 1',
+                    (subject, session, latest),
                 ).fetchone()
                 if prior:
                     past['上次会话末次记录'] = [
-                        journal.describe_fact(r) for r in journal.facts(db, subject, prior['session'])[:6]
-                    ]
+                        journal.describe_fact(r) for r in journal.facts(db, subject, prior['session'])
+                        if r['captured'] <= latest
+                    ][:6]
+                    closures = field_watches.prior_closures(db, subject, prior['session'], latest)
+                    if closures:
+                        past['上次会话已结束的约定'] = closures
                 head = self.store._head(db, subject)
                 fields = self.store._fields(db, subject, head['process_id'])
                 past.update(
@@ -757,6 +799,7 @@ class EnvironmentField(FieldInbox):
         }
         evidence = {}
         path_refs = {}
+        speakers = {}
         for key, row in batch.items():
             meta = metas[key]
             item = {
@@ -766,6 +809,21 @@ class EnvironmentField(FieldInbox):
                 '相对本批末条秒': round(row['captured'] - latest, 1),
                 '共同出处': [pictures[r] for r in meta['evidence']],
             }
+            if row['source'] == '交谈陈述' and not row['text'].startswith('匠石回复：'):
+                sid = journal.statement_speaker(meta)
+                if sid:
+                    code = speakers.setdefault(sid, f'A{len(speakers) + 1}')
+                    name = journal.speaker_label(meta.get('owners', {}).get(sid), sid)
+                    if not name and self.profile_repo:
+                        profile = self.profile_repo.get(sid)
+                        if profile and profile.status != 'rejected':
+                            name = journal.speaker_label(profile.label, sid)
+                            if name:
+                                meta.setdefault('owners', {})[sid] = name
+                                meta.update(speaker_object=sid, speaker_status=meta.get('speaker_status') or 'confirmed')
+                    item['发言归属'] = {'代号': code, **({'称呼': name} if name else {})}
+                else:
+                    item['发言归属'] = '待核'
             if key in by_input:
                 item['同期可选轨迹段'] = by_input[key]
             if row.get('carry'):
@@ -794,6 +852,8 @@ class EnvironmentField(FieldInbox):
                 item['已有房间关联'] = meta['room_anchor']
             if 'unit_basis' in meta:
                 item['地点复核'] = {'所在单位': meta.get('unit_name') or '待辨', '依据': meta['unit_basis']}
+                if earlier := corrections.pop(meta.get('recognized_unit'), None):
+                    item['地点复核']['同处旧观察被修正时的原话'] = earlier
             if meta.get('tracks') and not (meta.get('trajectory') and field_tracks.anonymous(meta)):
                 item['人体轨迹'] = [
                     {

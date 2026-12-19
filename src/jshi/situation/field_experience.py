@@ -7,7 +7,7 @@ from . import place_recall
 from time import time
 from datetime import datetime
 
-from .field_journal import pack
+from .field_journal import pack, statement_speaker
 from .field_protocol import EXPERIENCE, TRACK_KIND, checked, experience_schema
 
 PLACE_LIMIT = 100
@@ -119,6 +119,63 @@ def filter_experience(records, *, layer='field'):
     return filtered
 
 
+def place_corrections(db, subject, unit, at):
+    """Recall a disputed observation only where both surrounding views match.
+
+    A correction can be a late addition to a place fact. The receipt still
+    records the original operation even when the visible fact has moved on.
+    """
+    if not unit:
+        return []
+    rows = db.execute("""
+        with recent as (
+          select id, session, captured, text, receipt from field_inputs
+          where subject=? and source='交谈陈述' and done=1 and instr(receipt,'修正')>0 and captured<?
+          order by captured desc limit 64
+        )
+        select * from recent r where exists (
+          select 1 from json_each(case when json_valid(r.receipt) then r.receipt else '[]' end) j
+          join field_facts f on f.id=json_extract(case when j.type='object' then j.value end,'$.目标')
+          where f.subject=? and f.session=r.session and f.kind in ('所在与所见','布局与地标','物品与状况')
+            and json_extract(case when j.type='object' then j.value end,'$.操作')='修正'
+        ) order by captured desc
+        """, (subject, at, subject))
+    result = []
+    for row in rows:
+        # Never give an assistant's own answer the authority of a user correction.
+        human = row['text'].partition('；匠石回复：')[0].strip()
+        if (not human or human.startswith('匠石回复：') or 'JEV 初判' in human
+                or '程序说明' in human or 'OBJ-' in human):
+            continue
+        if human.startswith('自述：'):
+            human = human[3:].strip()
+        elif '说：' in human:
+            label, human = human.split('说：', 1)
+            human = human.removeprefix(label + '：').strip()
+        else:
+            continue
+        if not human or human in result:
+            continue
+        stamp = row['captured']
+        views = db.execute("""
+            select captured, json_extract(meta,'$.capture_id') as camera,
+                   json_extract(meta,'$.recognized_unit') as unit
+            from field_inputs where subject=? and session=? and source='慢看' and done=1
+            and captured between ? and ? and json_valid(meta)
+            order by captured""", (subject, row['session'], stamp - 45, min(at, stamp + 45))).fetchall()
+        # Place recognition runs less often than slow looks. An intervening
+        # unlabelled view is fine only if its camera has stayed the same.
+        before = next((v for v in reversed(views) if v['unit'] and v['captured'] <= stamp), None)
+        after = next((v for v in views if v['unit'] and v['captured'] > stamp), None)
+        if (before and after and before['camera'] and before['unit'] == after['unit'] == unit
+                and all(v['camera'] == before['camera'] and v['unit'] in (None, '', unit)
+                        for v in views if before['captured'] <= v['captured'] <= after['captured'])):
+            result.append(human)
+            if len(result) == 2:
+                break
+    return result
+
+
 def recall(db, subject, identities, *, layer='all'):
     """Load place/person experience. layer='field' keeps full place hierarchy + visible person cues only."""
     result = []
@@ -188,10 +245,10 @@ def _claim_codes(claims, repo):
         choices = {}
         scope[code] = choices
         candidates = []
-        speaker = evidence.get('speaker_object') if evidence.get('speaker_status') == 'recognized' else ''
+        speaker = statement_speaker(evidence)
         if claim['kind'] == 'person':
             candidates = list(evidence.get('name_candidates') or name_candidates(repo, claim.get('name')))
-            if speaker and claim['source'] == '自述' and repo is not None:
+            if speaker and evidence.get('speaker_status') == 'recognized' and claim['source'] == '自述' and repo is not None:
                 known = repo.get(speaker)
                 if known:
                     candidates.insert(0, {'object_id': speaker, 'label': known.label, '方式': '本句发言人'})

@@ -4,9 +4,9 @@ import json
 
 from .field import PEOPLE, PLACE
 from .field_journal import only_track_number
-from .field_protocol import KINDS, array, checked, choices, contract, obj, string
+from .field_protocol import KINDS, PRIOR_CONTEXT, array, checked, choices, contract, obj, string
 
-TASK = (
+TASK = PRIOR_CONTEXT + (
     '把最近快看、最新慢看和同期人物轨迹一起对照旧场，维护唯一一份跨越近约30分钟、始终以当下为重心的当前环境场（以原地增删改为主，严禁流水账式叠建重复条）。旧轮待核保留可能遗漏的事实及其原时段，逐项核对。每栏只交有依据的变化或复见，无新变化可以留空。'
     '【静态环境·维护一份】同一房间或空间只维护1条当前环境主卡：把本轮看清的布局、门框、橱柜、吊灯、开关及常规物品全部整合进唯一的“所在与所见”主卡（已有则原地修正/补充/刷新）；“布局与地标”“物品与状况”直接留空[]，严禁在所处环境里写人物；没有明确具体地名时“地点识别”也必须留空[]。'
     '【动态换场·重心切新】严禁另起第二个环境场。同一大环境内切换子场所（如商场里从商店A到商店B、家里从客厅到厨房）时，保留大环境脉络，把当下“所在与所见”重心切到新子场所持续增删改，并在“经过”将前子场所压成简明背景交代；确认彻底离开旧大环境进入全新处所（如从教室进入体育馆）时，撤回旧场所的环境卡及过时旧场疑问，在“经过”留1条100至200字的前一处环境简要总结（写清从哪来、关键人与事及如何进入新处），再把重心切到新空间的唯一1条“所在与所见”主卡。'

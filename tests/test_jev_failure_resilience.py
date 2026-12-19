@@ -262,6 +262,87 @@ def test_streaming_answer_lifecycle_through_voice_queue(process, outcome):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('transition', ['quiet', 'still_talking', 'revised', 'resumed_during_face_lookup'])
+def test_streamed_sentence_can_use_a_pause_before_the_verdict(process, transition):
+    """Simulate a detector still active when the first JSON string closes."""
+    from threading import Event
+    release = Event()
+    traces, messages = [], []
+
+    class Stream(Model):
+        def generate_stream(self, request):
+            self.requests.append(request)
+            yield '{"front":"你好。",'
+            assert release.wait(5)
+            rest = entry(control='keep',
+                         items=[dict(i=1, person='unknown', certainty='unknown', why='无实名依据')])
+            yield json.dumps(rest, ensure_ascii=False)[1:]
+
+    async def run():
+        active = True
+        checked, started = asyncio.Event(), asyncio.Event()
+
+        def speech():
+            if getattr(c, '_early_claim', None):
+                checked.set()
+            return active and bool(model.requests)
+
+        async def send(message):
+            messages.append(message)
+            if message['type'] == 'audio':
+                started.set()
+
+        model = Stream([])
+        c = VoiceConversation(process, 'stone', FakeCloud(), send, input_pause_s=.01,
+                              jev=VoiceJEV(model, mode='split', fallback_models=[]))
+        c.speech_active = speech
+        resumed = asyncio.Event()
+        if transition == 'resumed_during_face_lookup':
+            async def face_lookup(*args, **kwargs):
+                nonlocal active
+                await asyncio.sleep(0)
+                active = True
+                resumed.set()
+            c._prepare_spoken_face_question = face_lookup
+        c.trace_voice_stage = lambda stage, **kw: traces.append((stage, kw))
+        try:
+            await c.accept(Transcript('匠石，给你打个招呼。', 'A', 0, 1200, True, input_id='first'))
+            await asyncio.wait_for(checked.wait(), 2)
+            assert c.delivery.current is None and not started.is_set()
+            if transition == 'quiet':
+                active = False
+                await asyncio.wait_for(started.wait(), 2)
+                assert not release.is_set()
+            elif transition == 'resumed_during_face_lookup':
+                active = False
+                await asyncio.wait_for(resumed.wait(), 2)
+                assert c.delivery.current is None and not started.is_set()
+            elif transition == 'revised':
+                c.input_records['first']['superseded_by'] = 'new'
+                active = False
+                await asyncio.sleep(.09)
+                assert not started.is_set()
+            release.set()
+            await asyncio.wait_for(c.queue.join(), 3)
+            early = next(kw['early_speech'] for stage, kw in traces if stage == 'jev_attempt_finished')
+            assert early['waited_for_quiet'] and early['sentence_ms'] >= 0
+            if transition == 'quiet':
+                assert early['status'] == 'accepted'
+                assert len([m for m in messages if m['type'] == 'reply']) == 1
+            elif transition == 'revised':
+                assert early['status'] == 'stale' and not started.is_set()
+            elif transition == 'resumed_during_face_lookup':
+                assert early['status'] == 'new_input'
+            else:
+                assert early['status'] == 'speech_active' and 'start_ms' not in early
+            assert c._early_claim is None
+        finally:
+            release.set()
+            await c.close()
+
+    asyncio.run(run())
+
+
 def test_recent_scene_voice_marks_already_answered_utterance(process, tmp_path):
     from time import time
     from jshi.core.envelope import InputEnvelope

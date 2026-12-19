@@ -40,6 +40,23 @@ class AudioReceiptClock:
         return None
 
 
+def provider_final_timing(audio, row, received_mono):
+    """Separate the provider's trailing audio from the wait for its final result."""
+    if not row.final or row.end_ms <= row.start_ms:
+        return {}
+    def arrival(end):
+        value = audio.receipt_timing(row.start_ms, end).get('_audio_end_received_mono')
+        return value if value is not None and value <= received_mono else None
+    packet = arrival(row.end_ms)
+    result = {'segment_end_received_to_final_ms': elapsed_ms(received_mono, packet)}
+    if row.words and row.start_ms < row.words[-1].end_ms <= row.end_ms:
+        word = row.words[-1].end_ms
+        result.update(last_word_end_ms=word,
+                      trailing_audio_ms=row.end_ms-word,
+                      last_word_received_to_final_ms=elapsed_ms(received_mono, arrival(word)))
+    return result
+
+
 def public_timing(timing, now=None):
     """Durations with explicit scopes; private monotonic anchors stay server-side."""
     now = timing.get('_text_sent_mono') if now is None else now

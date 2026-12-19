@@ -30,6 +30,11 @@ class OnlineTurnGate:
                         'input_audio_ms': getattr(self.detector, 'total', 0)/16,
                         'semantic_complete': None,
                         'basis': 'local_vad_not_cloud_final'})
+            # A completed local pause can let recovery recheck an already
+            # analyzed speaker segment before the next one-second window.
+            if windows and not self.speech_active():
+                samples, start_ms = windows[-1]
+                return start_ms, start_ms + len(samples) // 16
 
     def speech_active(self):
         return self.detector.speech_active()

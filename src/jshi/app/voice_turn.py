@@ -738,6 +738,7 @@ class VoiceTurnMixin:
                         speaker_id=turn.envelope.speaker.object_id,
                         speaker_status=turn.envelope.speaker.status,
                         user_text=turn.envelope.text,
+                        utterances=turn.envelope.current_utterances,
                         reply_text=verbal,
                     )
                 except Exception:

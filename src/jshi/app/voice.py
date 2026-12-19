@@ -1394,6 +1394,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         old = [row['transcript'].text for _, row in rows]
         if (transcript.audio_kind == 'revision_context' or
                 len({row['transcript'].speaker_cluster_id or row['transcript'].track_id for _, row in rows}) > 1):
+            self._revise_scene_voice(ids, unaligned=True)
             self.environment_scene.revise_transcript(ids, transcript.text, unaligned=True)
             correction = '【跨声音转写修订】原多段声音收到整体修订：“' + transcript.text + '”；字词与各人物尚未重新对齐，不把修订全文归给某一人。'
             self.record('voice_asr_cross_speaker_revision', {'input_ids': ids, 'text': transcript.text,
@@ -1432,6 +1433,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         # Publish the merged text and retire its component rows before yielding to archive I/O.
         for _, row in rows[1:]:
             row['superseded_by'] = first_id
+        if not cosmetic or len(ids) > 1 or preserve_sentence or first.get('scene_unaligned'):
+            self._revise_scene_voice(ids, unaligned=preserve_sentence)
         await self._archive_update(first_id,transcript=asdict(first['transcript']))
         self.environment_scene.revise_transcript(ids, transcript.text)
         self.dialogue.revise_input(self.subject_id, ids, transcript.text)
@@ -3634,12 +3637,9 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
     async def _start_reply(self, text: str, object_id: str, epoch: int) -> None:
         await self._start_plan((ResponseItem("verbal", text, (object_id,)),), object_id, epoch, epoch)
 
-    async def _speak_early_reply(self, text, object_id, epoch, judgment, activity_id):
+    async def _speak_early_reply(self, text, object_id, epoch, judgment, activity_id, can_start):
         claim = getattr(self, '_early_claim', None)
-        if (not claim or claim.get('activity_id') != activity_id or not self._early_permission(judgment)
-                or claim.get('drop') or claim.get('text') != text or self.closed or epoch != self.epoch
-                or self.speech_active() or self.judge_pending or self.preparation.fragments
-                or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}):
+        if not claim or claim.get('activity_id') != activity_id or claim.get('text') != text:
             return
         call = {
             'prompt_activity_id': claim['turn_key'], 'provisional': True,
@@ -3648,7 +3648,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             'visual_field_anchor': judgment.envelope.visual_field_anchor,
             'route': 'self_reply',
         }
-        await self._direct_reply(text, object_id, epoch, judgment.envelope, tuple(judgment.utterances), call)
+        await self._direct_reply(text, object_id, epoch, judgment.envelope, tuple(judgment.utterances), call,
+                                 still_current=can_start)
 
     def _early_delivery_valid(self, claim):
         key = claim.get('turn_key')
@@ -3684,19 +3685,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         if stopped:
             await self.emit('stop', reply_id=stopped, reason_id='early_reply_retracted')
 
-    async def _settle_early_speech(self, judgment, final):
-        claim = getattr(self, '_early_claim', None)
-        if not claim:
-            return
-        ids = {u.input_id for u in judgment.utterances}
-        if set(claim.get('ids') or ()) != ids:
-            return
-        if final and claim.get('text') == final and self._early_permission(judgment) and not claim.get('drop'):
-            return
-        claim['drop'] = True
-        await self._retract_early_speech()
-
-    async def _direct_reply(self, text, object_id, epoch, envelope, current, call, *, channel='verbal'):
+    async def _direct_reply(self, text, object_id, epoch, envelope, current, call, *, channel='verbal', still_current=None):
         if ('shared_scene_revision' in call and
                 tuple(call['shared_scene_revision']) != self._shared_scene_revision()):
             self.record('jev_reply_withheld', {'reason': '主认知认识更新已到达，旧直接回答不再交付'})
@@ -3744,7 +3733,10 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     and not (envelope.overlap or any(u.overlap for u in current))):
                 snap_id = call.get('visual_snapshot_id', envelope.visual_snapshot_id)
                 await self._prepare_spoken_face_question(text, activity_id, epoch,
-                    snap_id, call.get('visual_field_anchor', envelope.visual_field_anchor))
+                    snap_id, call.get('visual_field_anchor', envelope.visual_field_anchor), still_current=still_current)
+                if still_current and not still_current():
+                    self._expression_receipt(activity_id)
+                    return
             await self._start_plan((ResponseItem('verbal', text, (object_id,)),), object_id, epoch, activity_id)
             if not call.get('provisional'):
                 await self._record_direct_dialogue(activity_id, envelope, current, object_id, text)
@@ -3793,6 +3785,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     speaker_id=speaker_id,
                     speaker_status=(current[-1].speaker.status if current else envelope.speaker.status),
                     user_text=user_text,
+                    utterances=current,
                     reply_text=text,
                 )
             except Exception:
@@ -5580,6 +5573,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                         return f"ASR connection closed (code={getattr(asr, 'close_code', None)}, detail={detail_text})"
                     try:
                         from jshi.voice.streaming_asr import buffered_results
+                        from jshi.voice.latency import provider_final_timing
                         async for transcripts, final, received_mono, received_at_ms in buffered_results(asr, report=conversation.record):
                             for transcript in transcripts:
                                 report_safely(conversation.record, 'voice_input_stage', {
@@ -5587,7 +5581,8 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                                     'source_start_ms': transcript.start_ms, 'source_end_ms': transcript.end_ms,
                                     'asr_received_at_ms': received_at_ms,
                                     'received_to_row_ms': round((monotonic()-received_mono)*1000, 3),
-                                    'final': transcript.final})
+                                    'final': transcript.final,
+                                    **provider_final_timing(audio, transcript, received_mono)})
                                 aligned = (transcript,)
                                 if transcript.final and (backend == 'bailian' or cloud_alignment is not None):
                                     from jshi.voice.cloud_alignment import unknown, complete_alignment
@@ -5701,7 +5696,9 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                         if audio_timeline is not None:
                             audio_timeline.feed()
                         if online_turn:
-                            online_turn.feed(frame.pcm)
+                            endpoint = online_turn.feed(frame.pcm)
+                            if endpoint and recovery_intake is not None:
+                                await recovery_intake.offer_endpoint(audio_timeline, *endpoint)
                         intake_lag_ms = audio.clock_drift_ms()
                         if intake_lag_ms is not None and intake_lag_ms > 3000 and not intake_lag_reported:
                             intake_lag_reported = True

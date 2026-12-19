@@ -30,6 +30,7 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     assert field_protocol.EXPERIENCE in archive['parts'][0]['text']
     assert '2400 token' in archive['condition']
     assert '介绍人与被介绍人' in archive['condition']
+    assert '迟到介绍不绑定当前面孔' in archive['condition']
     assert '不能把同一次招呼或履约改成疑问' in field_protocol.FIELD
     assert '不能把同一次招呼或履约改成疑问' in field_visual.TASK
     fast = rows['P10-30.0']
@@ -61,7 +62,10 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
             handoff = [p for p in variant['parts'] if p['optional'] and '本轮抢播交接' in p['text']]
             assert bool(handoff) == ('主动' not in variant['label'])
     scene = rows['P10-27.0']['current'][-1]
-    from jshi.voice.jev import WAITING_FOR_ANSWER
+    from jshi.voice.jev import SCENE_REVIEW, WAITING_FOR_ANSWER
+    assert all(SCENE_REVIEW in row['parts'][0]['text'] for row in rows['P10-27.0']['current'])
+    assert '语音当时判断' in scene['condition']
+    assert any('语音当时判断为' in p['text'] for p in scene['parts'])
     assert any(WAITING_FOR_ANSWER == part['text'] for part in scene['parts'])
     assert '前20秒' in scene['condition']
     for template in [first, combined, *(v for key in ('P20-10.0', 'P20-20.0', 'P20-50.0', 'P20-60.0')
@@ -122,6 +126,8 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     assert field_watches.WATCH_EVAL_INSTRUCTION in watch_eval['parts'][0]['text']
     assert '最多六项' in watch_eval['condition']
     assert all('本场已播完的约定回应' in item['condition'] for item in (visual, history, general))
+    assert all('上次会话已结束的约定' in item['condition'] for item in (visual, history, general, place))
+    assert all('发言归属' in item['condition'] for item in (general, place))
     assert field_visual.TASK in visual['parts'][0]['text']
     assert json.loads(visual['parts'][1]['text'])['json_schema']['name'] == 'environment_visual_facts'
     assert '接续前段' in history['parts'][1]['text']

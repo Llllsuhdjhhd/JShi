@@ -14,6 +14,82 @@ SCENE_PREPARE_TIMEOUT_S = 5.0
 
 
 class VoiceSceneResponseMixin:
+    def _remember_scene_participation(self, current, items, record, *, valid):
+        """Keep the accepted voice decision on its input, never on the latest face."""
+        ids = record.get('input_ids') or [u.input_id for u in current]
+        positions = {iid: n for n, iid in enumerate(ids, 1)}
+        marks = {item.n: item for item in items}
+        for u in current:
+            source = self.input_records.get(u.input_id)
+            n = positions.get(u.input_id)
+            if not source or not n or source.get('superseded_by'):
+                continue
+            version = source.get('revision_version', 0)
+            if source.get('last_judged_revision_version', version) != version:
+                continue
+            source.pop('scene_participation', None)
+            source.pop('entry_interaction', None)
+            if not valid or source.get('scene_unaligned'):
+                continue
+            ref = f'I{n}'
+            process = ref in record.get('process_refs', ())
+            waiting = ref in record.get('pending_refs', ())
+            route = record.get('route')
+            direction = record.get('interaction')
+            # A batch may contain a question from A and side talk from B.
+            # The batch's direct interaction does not extend to unselected lines.
+            if len(ids) > 1 and not (process or waiting) and direction != 'none':
+                direction = None
+            item = marks.get(n)
+            if item and not item.identity_only:
+                direction = {'yes': 'direct', 'no': 'none', 'maybe': 'uncertain'}.get(item.to_jiangshi, direction)
+            notes = []
+            if route == 'background' or (len(ids) > 1 and not (process or waiting)):
+                notes.append('留作背景')
+            if route in {'main', 'self_reply'} and (process or len(ids) == 1):
+                notes.append('交主认知' if route == 'main' else '交快答')
+            if waiting or (len(ids) == 1 and route == 'wait'):
+                notes.append('等后文')
+            if direction in ('direct', 'uncertain', 'none'):
+                # Speech history and visual review must refer to the same line.
+                source['entry_interaction'] = direction
+                notes.append({'direct': '指向匠石', 'uncertain': '指向待核', 'none': '未见指向匠石'}[direction])
+            if notes:
+                source['scene_participation'] = (version, u.speaker, '，'.join(notes))
+
+    def _revise_scene_voice(self, ids, *, unaligned=False):
+        for iid in ids:
+            source = self.input_records[iid]
+            source.pop('scene_participation', None)
+            source.pop('entry_interaction', None)
+            source['scene_voice_revision'] = source.get('scene_voice_revision', 0) + 1
+            source['scene_unaligned'] = unaligned
+        voice = self.recent_scene_voice
+        if voice and len(voice) > 3 and voice[3] in ids:
+            self.recent_scene_voice = None
+
+    def _scene_voice_details(self, iid, labels, now, max_age):
+        source = self.input_records.get(iid, {})
+        if source.get('scene_unaligned'):
+            return {'发言人': '待核', '声音归属': '修订后未对齐'}
+        decision = source.get('scene_participation')
+        if not decision or source.get('superseded_by'):
+            return {}
+        version, speaker, note = decision
+        at = source.get('received_at_ms')
+        if version != source.get('revision_version', 0) or not at or not 0 <= now - at/1000 <= max_age:
+            return {}
+        latest = self.annotations.get(iid, speaker)
+        name = labels.get(latest.object_id)
+        if (not name or name == latest.object_id or latest.status == 'unknown'
+                or latest.method in {'unassigned_audio', 'voice_scene', 'visual_scene'}):
+            details = {'发言人': '未知', '声音归属': '待核'}
+        else:
+            details = {'发言人': name, '声音归属': '确认' if latest.status == 'recognized' else '暂定'}
+        if latest.object_id == speaker.object_id:
+            details['语音当时判断'] = note
+        return details
+
     async def _visual_review_live(self, vision, snapshot, delayed_anchor, reviewed_frame):
         if delayed_anchor:
             return await asyncio.to_thread(vision.store.delayed_review_sample,
@@ -77,7 +153,7 @@ class VoiceSceneResponseMixin:
             return FaceQuestion(anchor, sample[1], sample[0], owner, name, turn, time(), spoken=spoken,
                                 earlier_spoken=prior.name_request() if renewal else '', prior_check=prior_check)
 
-    async def _scene_material(self, envelope, vision, observation):
+    async def _scene_material(self, envelope, vision, observation, *, voice_versions=None):
         from jshi.core.person_names import visual_labels
         from jshi.vision.jev_field import jev_field
         labels = await asyncio.to_thread(visual_labels, self.process.profiles, self.code_owner)
@@ -89,10 +165,8 @@ class VoiceSceneResponseMixin:
             jev_field, vision, self.subject_id, anchor, label=labels.get, include_familiarity=False)
         field = observation.get('field') or {}
         cue = field.get('initiative') or envelope.wake_context
-        dialogue = self.dialogue.recent(self.subject_id, session=self.session_id, session_only=True)
         material = {
             '视觉观察与新采样': visual_field,
-            '近期交谈和交付': self.dialogue.format_note(dialogue)[-1800:],
             '可用屏幕动作': list(available_screen_actions(self.process, self.screen_avatar)),
         }
         if field.get('contact') and field['contact'] != '无明确招呼':
@@ -125,11 +199,45 @@ class VoiceSceneResponseMixin:
             written = scene_view['scene_written_at']
             if written is not None:
                 material['片场编排距今秒数'] = round(max(0, time()-written/1000), 1)
-        material['近期片场事件'] = [
-            {'人物': row.get('who') or row.get('p') or '未知', '内容': str(row['text'])[:180],
-             '依据': row.get('basis') or '片场记录',
-             **({'距今秒数':round(max(0,time()-row['at']/1000),1)} if row.get('at') else {})}
-            for row in events[-5:] if row.get('text')]
+        now = time()
+        dialogue = self.dialogue.recent(self.subject_id, session=self.session_id, session_only=True, include_ids=True)
+
+        def voice_details(iid):
+            if iid and voice_versions is not None:
+                voice_versions[iid] = self.input_records.get(iid, {}).get('scene_voice_revision', 0)
+            return self._scene_voice_details(iid, labels, now, vision.config.recent_scene_seconds)
+
+        # Include the decision beside the exact words even outside the 2s face pairing window.
+        # Keep the original basis in dialogue for the delivery/recency checks below.
+        lines = []
+        for row in dialogue:
+            iid = row.get('input_id')
+            source = self.input_records.get(iid, {})
+            if source.get('superseded_by'):
+                continue
+            if source.get('transcript'):
+                row = {**row, 'text': source['transcript'].text}
+            details = voice_details(iid) if iid else {}
+            if details:
+                basis = row['basis'] + '，声音归属' + details['声音归属']
+                if '语音当时判断' in details:
+                    basis += '，语音当时判断为' + details['语音当时判断']
+                row = {**row, 'who': details['发言人'], 'basis': basis}
+            lines.append(row)
+        material['近期交谈和交付'] = self.dialogue.format_note(lines)[-1800:]
+        material['近期片场事件'] = []
+        for row in events[-5:]:
+            iid = row.get('input_id')
+            source = self.input_records.get(iid, {})
+            if not row.get('text') or source.get('superseded_by'):
+                continue
+            details = voice_details(iid) if iid else {}
+            transcript = source.get('transcript')
+            material['近期片场事件'].append({
+                '人物': details.pop('发言人', None) or row.get('who') or row.get('p') or '未知',
+                '内容': (transcript.text if transcript else str(row['text']))[:180],
+                '依据': row.get('basis') or '片场记录', **details,
+                **({'距今秒数':round(max(0,now-row['at']/1000),1)} if row.get('at') else {})})
         place = observation.get('environment_experience') or {}
         if place.get('place'):
             status = {'reported': '这次有人明确说明', 'consistent': '本次观察与已知地点相符',
@@ -195,7 +303,10 @@ class VoiceSceneResponseMixin:
             relation = ('该句已由语音通道应答，仅作现场背景，不要重复回答' if already_answered
                         else '语音通道正在处理该句，暂不抢答' if processing
                         else '按采样与录音的时间配对，发声面孔和受话对象尚待判断')
-            material['同场邻近发言'] = {**voice[2], '录音结束相对观察秒数':round(voice[1]-sampled_at,1),
+            transcript = self.input_records.get(voice_input_id, {}).get('transcript')
+            material['同场邻近发言'] = {**voice[2], **voice_details(voice_input_id),
+                                      **({'原话': transcript.text[:160]} if transcript else {}),
+                                      '录音结束相对观察秒数':round(voice[1]-sampled_at,1),
                                       '与画面的关联': relation,
                                       **({'已应答': True} if already_answered else {})}
         # Match only the known names implicated by this observation or nearby speech.
@@ -401,8 +512,9 @@ class VoiceSceneResponseMixin:
                 if watch_id is None and (observation.get('field') or {}).get('presence_change') == 'not_detected' and not cards:
                     return True, ResponsePlan('wait'), envelope
                 read_at = time()
+                voice_versions = {}
                 material, image_parts, anchor, scene_key, pending, sample = await asyncio.wait_for(
-                    self._scene_material(envelope, vision, observation),
+                    self._scene_material(envelope, vision, observation, voice_versions=voice_versions),
                     timeout=SCENE_PREPARE_TIMEOUT_S,
                 )
                 if delayed_anchor:
@@ -486,7 +598,9 @@ class VoiceSceneResponseMixin:
                 return True, None, envelope
             current_revision = await asyncio.to_thread(vision.store.annotation_revision, self.subject_id)
             proof = envelope.visual_snapshot_id, delayed_anchor, reviewed_frame, current_revision
-            if (epoch != self.epoch or self.closed or self.speech_active() or self.judging
+            speech_revised = any(self.input_records.get(iid, {}).get('scene_voice_revision', 0) != version
+                                 for iid, version in voice_versions.items())
+            if (epoch != self.epoch or speech_revised or self.closed or self.speech_active() or self.judging
                     or not self.input_idle.is_set() or self.pending_voice
                     or (not cards and (self.entry_scheduler.schedule.blocks_start()
                         or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}))
