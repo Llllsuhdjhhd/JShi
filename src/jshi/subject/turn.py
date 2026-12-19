@@ -771,7 +771,7 @@ class SubjectTurnMixin:
         event_text = f"[{turn.activity.created_at.isoformat()}] " + "\n".join(event_blocks)
         with self._write_lock:
             self.pending_scene.append(subject_id, turn.activity.id, event_text, blocks=event_blocks,
-                sequence=max((segment.sequence for segment in self.activity_ledger.list_experiences(subject_id)), default=0),
+                sequence=self.activity_ledger.head_sequence(subject_id),
                 input_ids=tuple(u.input_id for u in turn.envelope.current_utterances) if turn.envelope else (turn.fact.id,),
                 prompt_level=self._prompt_profile(current).level, session_id=current.source_session_id)
             self._write_payloads[turn.activity.id] = (

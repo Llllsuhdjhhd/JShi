@@ -13,6 +13,7 @@ dependencies = ["opencc-python-reimplemented>=0.1.7", "pypinyin>=0.55,<1"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+backup = ["cryptography>=42", "portalocker>=2.8"]
 talk = ["textual>=0.86,<9"]
 voice = ["aiohttp>=3.10,<4", "pyaec==1.0.1", "numpy>=1.24,<3", "cryptography>=42"]
 vision = ["av>=14,<19", "aiohttp>=3.10,<4", "Pillow>=10,<13", "pyaec==1.0.1", "numpy>=1.24,<3", "cryptography>=42"]

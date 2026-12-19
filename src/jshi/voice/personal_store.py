@@ -195,6 +195,9 @@ class PersonalStore:
             raise ValueError('原声纹分数未达自动采集门槛')
         sid = self.sample_id(session_id, input_id)
         with self.connect() as db:
+            if (db.execute("SELECT 1 FROM sqlite_master WHERE name='withdrawn_samples'").fetchone()
+                    and db.execute('SELECT 1 FROM withdrawn_samples WHERE id=?', (sid,)).fetchone()):
+                return None
             if source != 'manual' and db.execute('SELECT 1 FROM excluded_samples WHERE id=?', (sid,)).fetchone():
                 return None
             if source == 'manual':

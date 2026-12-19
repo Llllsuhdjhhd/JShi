@@ -20,7 +20,7 @@ if defined JSHI_PYTHON (
 
 set "PYTHONPATH=%JSHI_ROOT%src;%PYTHONPATH%"
 if /i "%~1"=="model-desk" goto model_desk
-"%JSHI_PYTHON_EXE%" -m jshi.app.cli --data-dir "%JSHI_ROOT%.jshi" %*
+"%JSHI_PYTHON_EXE%" -m jshi.app.cli %*
 goto finished
 
 :model_desk

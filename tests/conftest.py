@@ -1,8 +1,30 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import os
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _isolated_runtime(monkeypatch, tmp_path_factory, tmp_path):
+    """Keep inherited live destinations out of CLI tests and their child processes."""
+    from jshi.core import data_space
+
+    for name in list(os.environ):
+        if (name.startswith(("JSHI_MEMORY_", "JSHI_INPROCESS_", "JSHI_REMS_", "REMS_"))
+                or name in {"JSHI_DATA_DIR", "JSHI_PI_HOME", "JSHI_VOICE_LOCAL_DIR", "JSHI_ENV_FILE"}):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("JSHI_RUN_PURPOSE", "test")
+    monkeypatch.setenv("JSHI_TOOL_ENGINE", "stub")
+    monkeypatch.setattr("jshi.tool.pi_engine._default_home", lambda: tmp_path / "pi")
+    monkeypatch.setattr(data_space, "_fixture_root", tmp_path_factory.getbasetemp().resolve())
+    try:
+        yield
+    finally:
+        for space in list(data_space._active.values()):
+            if space.root.is_relative_to(data_space._fixture_root):
+                space.close()
 
 
 @pytest.fixture(autouse=True)

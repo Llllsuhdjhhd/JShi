@@ -6,7 +6,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from time import time
 
-_path: Path | None = None
+_log = None
 _voice_trace = ContextVar('model_call_voice_trace', default=None)
 
 
@@ -24,8 +24,9 @@ def voice_trace(session_id, input_ids, *, activity_id=None, turn_key=None):
 
 
 def configure(path: Path | None) -> None:
-    global _path
-    _path = Path(path) if path is not None else None
+    global _log
+    from jshi.voice.diagnostics import diagnostic_log
+    _log = diagnostic_log(Path(path)) if path is not None else None
 
 
 def usage_fields(usage) -> dict:
@@ -46,7 +47,7 @@ def usage_fields(usage) -> dict:
 
 
 def record(row: dict) -> None:
-    if _path is None:
+    log = _log
+    if log is None:
         return
-    from jshi.voice.diagnostics import diagnostic_log
-    diagnostic_log(_path).write({'at_ms': round(time() * 1000), **(_voice_trace.get() or {}), **row})
+    log.write({'at_ms': round(time() * 1000), **(_voice_trace.get() or {}), **row})

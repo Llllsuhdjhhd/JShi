@@ -5,6 +5,8 @@ from . import experience_updates as updates
 
 
 def pending(executor, subject):
+    namespace = getattr(getattr(executor.process, 'activity_ledger', None), 'memory_namespace', None)
+    portrait_origin = 'portrait:' + namespace if namespace else 'portrait'
     with executor.store.connect() as db:
         row = db.execute("""select i.id,i.created,i.payload from insights i
             where i.subject=? and exists(select 1 from json_each(i.outlets) where value='person_experience')
@@ -12,15 +14,32 @@ def pending(executor, subject):
                 select 1 from person_review_receipts r where r.subject=i.subject and r.origin='reflection'
                 and r.source_key=i.id) order by i.created,i.id limit 1""", (subject,)).fetchone()
         cursor = db.execute("""select coalesce(max(seq),0) from person_review_receipts
-                               where subject=? and origin='portrait'""", (subject,)).fetchone()[0]
+                               where subject=? and origin=?""", (subject, portrait_origin)).fetchone()[0]
     candidates = []
     if row:
         item = json.loads(row['payload'])
         candidates.append(dict(origin='reflection', key=row['id'], person=item['object_id'], seq=0,
                                at=row['created'], sources=item['source_ids'], material=item['content']))
     reader = getattr(getattr(executor.process, 'long_term_experience', None), 'next_portrait_review', None)
-    if reader and (portrait := reader(subject, cursor)):
+    policy = getattr(executor.store, 'withdrawal_policy', None)
+    if policy and policy.quarantine_backend(subject):
+        reader = None
+    while reader and (portrait := reader(subject, cursor)):
+        if namespace:
+            # Match pre-namespace receipts by stable revision AND person. Never
+            # advance a new store from the old store's numeric high-water mark.
+            with executor.store.connect() as db:
+                legacy = db.execute("""SELECT 1 FROM person_review_receipts
+                    WHERE subject=? AND origin='portrait' AND person=? AND source_key=?""",
+                    (subject, portrait['person'], portrait['key'])).fetchone()
+            if legacy:
+                if portrait['seq'] <= cursor:
+                    raise ValueError('人物修订序号没有前进')
+                cursor = portrait['seq']
+                continue
+            portrait = dict(portrait, receipt_origin=portrait_origin)
         candidates.append(portrait)
+        break
     if candidates:
         source = min(candidates, key=lambda item:item['at'])
         return {'scope':'person', 'key':source['person'], 'external':source}
@@ -64,7 +83,7 @@ def review(executor, subject, source):
     with executor.store.connect() as db:
         base = updates.checkpoint(db, owner)
         if db.execute('SELECT 1 FROM person_review_receipts WHERE subject=? AND origin=? AND source_key=?',
-                      (subject, source['origin'], source['key'])).fetchone():
+                      (subject, source.get('receipt_origin', source['origin']), source['key'])).fetchone():
             return base
         archive = updates.load_archive(db, owner)
         generation = updates.person_generation(db, owner)

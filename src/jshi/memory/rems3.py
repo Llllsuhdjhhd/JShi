@@ -319,7 +319,12 @@ def build_rems_pipeline(data_dir: Path, pipeline_cls: Any, config_cls: Any) -> A
     data_dir.mkdir(parents=True, exist_ok=True)
     # CLI profiles already selected the environment. Do not reapply another
     # module's .env policy after select_module deliberately cleared it.
-    config = config_cls(_env_file=None) if os.getenv('JSHI_MEMORY_MODULE') else config_cls()
+    from jshi.core.data_space import context_for
+    managed = context_for(data_dir) is not None or os.getenv('JSHI_MEMORY_MODULE')
+    config = config_cls(_env_file=None) if managed else config_cls()
+    recent = getattr(getattr(config, "recent_memory", None), "path", None)
+    if managed and recent and not Path(recent).resolve().is_relative_to(data_dir.resolve()):
+        raise ValueError("近期记忆配置超出对应的受管记忆库")
     apply_jshi_llm_settings(config)
     if hasattr(config, 'portrait_max_chars'):
         config.portrait_max_chars = 800
@@ -346,23 +351,30 @@ class Rems3MemoryBackend:
         data_dir: Path | None = None,
         engine_types: tuple[Any, Any] | None = None,
     ) -> None:
+        self._scratch = None
         if pipeline is not None:
+            if data_dir is None:
+                from tempfile import TemporaryDirectory
+                self._scratch = TemporaryDirectory(prefix="jshi-injected-memory-")
+                data_dir = Path(self._scratch.name)
             self._pipeline = pipeline
             self._engine_types = engine_types
         else:
+            if data_dir is None:
+                raise ValueError("启动 REMS 必须明确独立存储目录")
             rems_port, pipeline_cls, config_cls = load_rems()
             self._engine_types = (rems_port.MemoryBatch, rems_port.MemoryExperience)
             self._pipeline = build_rems_pipeline(
-                data_dir or Path(".jshi") / "rems",
+                data_dir,
                 pipeline_cls,
                 config_cls,
             )
         self._semantic_disabled = disable_local_embedding_if_needed(self._pipeline)
-        self._simplified_pending_path = Path(data_dir or '.jshi/rems') / 'simplified-reindex.json'
+        self._simplified_pending_path = Path(data_dir) / 'simplified-reindex.json'
         self.long_term_experience = None
         self._portrait_refresh = None
         from .portrait_views import PortraitViews
-        self._portrait_views = PortraitViews(Path(data_dir or '.jshi/rems') / 'jshi_person_views.json')
+        self._portrait_views = PortraitViews(Path(data_dir) / 'jshi_person_views.json')
         if all(
             hasattr(self._pipeline, name)
             for name in ("config", "role_repo", "db", "llm")
@@ -422,6 +434,8 @@ class Rems3MemoryBackend:
         close = getattr(self._pipeline, 'close', None)
         if callable(close):
             close()
+        if self._scratch is not None:
+            self._scratch.cleanup()
         self._closed = True
         atexit.unregister(self.close)
 

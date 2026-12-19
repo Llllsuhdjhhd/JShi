@@ -2,8 +2,8 @@
 
 用法（仓库根；使用已安装项目依赖的 Python）：
 
-  python tests/live/memory_loop.py --scenario .jshi/person-portrait-study-20260930/scenario.json
-  python tests/live/memory_loop.py --continue .jshi/person-portrait-study-20260930/isolated-run --one
+  python tests/live/memory_loop.py --scenario tests/live/scenarios/mars-quality.json
+  python tests/live/memory_loop.py --continue test_runs/memory-loop/<id> --one
 
 --one：只跑下一轮然后退出，便于改完代码再继续。
 --pause：同进程内每轮结束后等回车；改代码须停掉再 --continue。
@@ -20,24 +20,11 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[2]
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
-
-
-def _forbid_test_store(data_dir: Path) -> None:
-    """火星人与 lux 同一份正式库，落库不得写进测试目录。"""
-    resolved = data_dir.resolve()
-    for base in (ROOT / ".tmp", ROOT / ".pytest", ROOT / "tests"):
-        try:
-            resolved.relative_to(base.resolve())
-        except ValueError:
-            continue
-        raise SystemExit(
-            "落库必须用正式目录 .jshi（与 lux 同一份），"
-            f"不要写到临时目录或 tests（命中 {base}）。"
-        )
 
 
 def _prepare_env(data_dir: Path) -> None:
@@ -52,7 +39,8 @@ def _prepare_env(data_dir: Path) -> None:
             sys.path.remove(path)
         sys.path.insert(0, path)
     os.environ["JSHI_DATA_DIR"] = str(data_dir)
-    os.environ.pop("PYTEST_CURRENT_TEST", None)
+    os.environ["JSHI_RUN_PURPOSE"] = "benchmark"
+    os.environ["JSHI_TOOL_ENGINE"] = "stub"
     os.environ.pop("JSHI_TEST_REMS", None)
 
 
@@ -555,7 +543,8 @@ def _plan_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "goal": goal,
         "speaker": speaker,
         "subject_id": args.subject,
-        "data_dir": str(Path(args.data_dir).resolve()),
+        "data_dir": str(Path(args.data_dir or args.out or (
+            ROOT / "test_runs" / "memory-loop" / (_now_id() + "-" + uuid4().hex[:8]))).absolute()),
         "flush_each": bool(flush_each),
         "expect_seal": expect_seal,
         "from_now": from_now,
@@ -732,6 +721,9 @@ def run_turn(process, plan: dict[str, Any], spec: dict[str, Any], db: Path) -> d
             unclosed_after=after.get("unclosed") or [],
         )
     return {
+        "run_id": plan["run_id"],
+        "space_id": plan["space_id"],
+        "activity_id": result.activity.id,
         "phase": spec["phase"],
         "index": spec["index"],
         "text": spec["text"],
@@ -764,7 +756,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "  python tests/live/memory_loop.py --scenario tests/live/scenarios/mars-quality.json\n"
             "例：落库 3 轮、每轮看结果再改：\n"
             "  python tests/live/memory_loop.py --scenario tests/live/scenarios/mars-ingest.json --one\n"
-            "  python tests/live/memory_loop.py --continue .tmp/live-loop/<id> --one"
+            "  python tests/live/memory_loop.py --continue test_runs/memory-loop/<id> --one"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -773,7 +765,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--continue", dest="continue_dir", help="已有 experiment.json 的目录，接着跑")
     parser.add_argument("--speaker", help="说话人名字，默认火星人")
     parser.add_argument("--subject", default="stone")
-    parser.add_argument("--data-dir", default=".jshi")
+    parser.add_argument("--data-dir", help="独立测评目录，默认 test_runs/memory-loop/<id>")
     parser.add_argument("--seed", type=int, help="写入轮数")
     parser.add_argument("--recall", type=int, help="回忆轮数")
     parser.add_argument("--seed-file", help="写入原话，一行一句")
@@ -814,15 +806,34 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="不触发 30 投递（积压很大、REMS 会长时间不返回时用）",
     )
-    parser.add_argument("--out", help="报告目录，默认 .tmp/live-loop/<时间>")
+    parser.add_argument("--out", help="报告目录，必须位于本次独立测评目录内")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
+    cwd, environment, search_path = Path.cwd(), dict(os.environ), sys.path[:]
+    try:
+        return _main(argv)
+    finally:
+        os.chdir(cwd)
+        sys.path[:] = search_path
+        for name in set(os.environ).difference(environment):
+            os.environ.pop(name)
+        os.environ.update(environment)
+
+
+def _main(argv):
     args = parse_args(argv)
+    sys.path.insert(0, str(ROOT / "src"))
+    from jshi.core.data_space import validate_root, MANIFEST
     if args.continue_dir:
-        out_dir = Path(args.continue_dir)
+        if args.data_dir or args.out:
+            raise SystemExit("续跑不得切换数据或报告目录")
+        out_dir = Path(args.continue_dir).resolve()
         plan = _load_json(out_dir / "experiment.json")
+        if (plan.get("run_purpose") != "benchmark" or not plan.get("space_id")
+                or plan.get("out_dir") != str(out_dir)):
+            raise SystemExit("旧计划没有可验证的独立测评空间，拒绝续跑")
         plan["one"] = bool(args.one)
         plan["pause"] = bool(args.pause)
         if args.max_turns is not None:
@@ -835,26 +846,43 @@ def main(argv: list[str] | None = None) -> int:
             plan["skip_ingest"] = True
     else:
         plan = _plan_from_args(args)
-        out_dir = Path(args.out) if args.out else ROOT / ".tmp" / "live-loop" / _now_id()
-        plan["out_dir"] = str(out_dir.resolve())
-        _save(plan, out_dir)
+        out_dir = Path(args.out or plan["data_dir"]).resolve()
 
     plan.setdefault("cost", {"cognition": [], "rems": [], "total_cny": 0.0})
 
-    data_dir = Path(plan["data_dir"])
-    _forbid_test_store(data_dir)
+    data_dir = validate_root(Path(plan["data_dir"]), "benchmark")
+    if not out_dir.is_relative_to(data_dir):
+        raise SystemExit("报告目录不属于本次独立测评空间")
+    if bool(args.continue_dir) != (data_dir / MANIFEST).is_file():
+        raise SystemExit("请使用全新目录，或对已有独立测评使用 --continue")
     _prepare_env(data_dir)
-    from jshi.app.cli import _load_local_env, _runtime
-    from jshi.experienceledger.port import ConsumerKind
-
+    from jshi.app.cli import _load_local_env
+    from jshi.memory.modules import open_runtime_space
     _load_local_env()
+    os.environ.setdefault("JSHI_MEMORY_BACKEND", "rems3")
+    with open_runtime_space(data_dir, purpose="benchmark", entrypoint="memory_loop",
+                            subject_id=plan["subject_id"], expected_space_id=plan.get("space_id")) as space:
+        plan.update(run_purpose=space.run_purpose, space_id=space.space_id, run_id=space.run_id,
+                    data_dir=str(space.root), out_dir=str(out_dir))
+        _save(plan, out_dir)
+        return _run(plan, data_dir, out_dir)
+
+
+def _run(plan, data_dir, out_dir):
+    from jshi.app.cli import _runtime
+    from jshi.experienceledger.port import ConsumerKind
+    from jshi.identity import IdentityProfile
+    from jshi.memory.factory import rems_data_dir
+
     try:
         process, _identities, _subjects = _runtime(data_dir)
+        if not _identities.subject_ids():
+            _identities.create(IdentityProfile(plan["subject_id"], "匠石", "独立记忆测评"))
     except Exception as exc:  # noqa: BLE001
         message = str(exc)
         if "AlreadyLocked" in type(exc).__name__ or "Permission denied" in message:
             print(
-                "rems 的 qdrant 被占用。先关掉 talk 或其他占用 .jshi/rems/qdrant 的进程。",
+                "独立测评记忆库正在使用，请检查是否在重复运行测评。",
                 file=sys.stderr,
             )
         raise
@@ -882,7 +910,7 @@ def main(argv: list[str] | None = None) -> int:
         process.memory_control._flush_max_segments = 2
         print("已把本进程冲刷段数改为 2（只影响这一次脚本，不改默认 20）。", flush=True)
 
-    db = data_dir / "rems" / "rems.db"
+    db = rems_data_dir(data_dir) / "rems.db"
     remaining = plan["turns"][plan["cursor"] :]
     if not remaining:
         print("没有剩余轮次。", flush=True)

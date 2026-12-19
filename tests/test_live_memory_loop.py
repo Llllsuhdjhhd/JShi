@@ -173,12 +173,46 @@ def test_parse_args_accepts_continue_and_one():
     assert args.one is True
 
 
-def test_forbid_test_store_rejects_tmp_dir():
-    try:
-        memory_loop._forbid_test_store(
-            Path(__file__).resolve().parents[1] / ".tmp" / "mars-live"
-        )
-    except SystemExit as exc:
-        assert ".jshi" in str(exc)
-    else:
-        raise AssertionError("expected SystemExit")
+def test_live_loop_rejects_formal_store_before_output(tmp_path):
+    import pytest
+    root = tmp_path / ".jshi"
+    with pytest.raises(ValueError, match=".jshi"):
+        memory_loop.main(["--goal", "实验", "--seed", "1", "--data-dir", str(root)])
+    assert not root.exists()
+
+
+def test_live_loop_requires_its_original_manifest_for_resume(tmp_path):
+    import json
+    import pytest
+    plan = {"data_dir": str(tmp_path / ".jshi"), "from_now": True}
+    path = tmp_path / "experiment.json"
+    path.write_text(json.dumps(plan))
+    with pytest.raises(SystemExit, match="拒绝续跑"):
+        memory_loop.main(["--continue", str(tmp_path)])
+    assert json.loads(path.read_text()) == plan
+    assert not (tmp_path / ".jshi").exists()
+
+
+def test_live_loop_resumes_only_same_space(tmp_path, monkeypatch):
+    import json
+    import pytest
+    from jshi.core.data_space import context_for
+    root = tmp_path / "trial"
+    calls = []
+
+    def simulate(plan, data_dir, output):
+        assert context_for(data_dir).run_purpose == "benchmark"
+        calls.append((plan["space_id"], plan["run_id"]))
+        return 0
+
+    monkeypatch.setattr(memory_loop, "_run", simulate)
+    monkeypatch.setenv("JSHI_MEMORY_BACKEND", "inprocess")
+    memory_loop.main(["--goal", "实验", "--seed", "1", "--data-dir", str(root)])
+    memory_loop.main(["--continue", str(root)])
+    assert calls[0][0] == calls[1][0] and calls[0][1] != calls[1][1]
+    assert context_for(root) is None
+    path = root / "experiment.json"
+    path.write_text(json.dumps(dict(json.loads(path.read_text()), space_id="wrong")))
+    with pytest.raises(ValueError, match="续跑"):
+        memory_loop.main(["--continue", str(root), "--from-now"])
+    assert len(calls) == 2

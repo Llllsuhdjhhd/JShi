@@ -161,7 +161,8 @@ def main():
     base = dict(child_environment, HF_HOME=str(root/'hf'), HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
     env = dict(base, APC_ENABLED='1', APC_DISK_ENABLED='0', APC_CHECKPOINT_INTERVAL_TOKENS='512',
                APC_CHECKPOINT_ENTRIES='32', APC_MEMORY_MAX_GB='3')
-    data_dir = args.data_dir or Path(os.getenv('JSHI_DATA_DIR', '.jshi'))
+    from jshi.core.data_space import default_root
+    data_dir = args.data_dir or Path(os.getenv('JSHI_DATA_DIR') or default_root())
     names = configured_prefixes(data_dir, args.subject_id)
     if args.warm_prefixes is not None:
         names = [name for name in args.warm_prefixes if name in names]

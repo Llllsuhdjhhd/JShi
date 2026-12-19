@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+
+from jshi.core.diagnostics import append_diagnostic
 
 
 @dataclass(frozen=True)
@@ -27,8 +28,6 @@ def append_timing(
     end_to_end: dict | None = None,
     substeps: tuple[tuple[str, float], ...] = (),
 ) -> None:
-    file = Path(path)
-    file.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "subject_id": subject_id,
         "activity_id": activity_id,
@@ -40,5 +39,4 @@ def append_timing(
         payload['end_to_end'] = end_to_end
     if substeps:
         payload['substeps'] = [[name, ms] for name, ms in substeps]
-    with file.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    append_diagnostic(path, payload)

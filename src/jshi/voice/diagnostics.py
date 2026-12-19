@@ -1,9 +1,8 @@
 """High-frequency voice observations kept out of the subject history database."""
-import atexit
-import json
-import logging
-import queue
 import threading
+
+from jshi.core.diagnostics import append_diagnostic, flush_diagnostics
+from jshi.core.data_space import context_for
 
 # Observation streams: written per window or per ASR final. Rare failures and
 # anything conversation logic reads back stay in subject history.
@@ -19,42 +18,34 @@ DIAGNOSTIC_EVENTS = frozenset({
     'recovery_playback_candidate',
     'recovery_interim', 'recovery_recognized', 'recovery_rate_limited', 'event_loop_lag', 'event_loop_blocked_stack',
 })
-MAX_BYTES = 20 * 1024 * 1024
 
 
 class DiagnosticLog:
+    """Bind callbacks to their original run, including off-loop writers."""
     def __init__(self, path):
         self.path = path
-        self.rows = queue.Queue()
-        self.thread = threading.Thread(target=self._run, name='jshi-voice-diagnostics', daemon=True)
-        self.thread.start()
+        try:
+            self.space = context_for(path)
+        except (OSError, ValueError):
+            self.path = None
 
     def write(self, row):
-        self.rows.put(row)
+        if self.path is None:
+            return False
+        if self.space is not None:
+            try:
+                self.space.assert_writable(self.path)
+            except (ValueError, OSError):
+                return False
+        return append_diagnostic(self.path, row)
 
     def flush(self):
-        if threading.current_thread() is not self.thread:
-            self.rows.join()
+        if self.path is not None:
+            flush_diagnostics(self.path)
 
-    def _run(self):
-        while True:
-            batch = [self.rows.get()]
-            while len(batch) < 256:
-                try:
-                    batch.append(self.rows.get_nowait())
-                except queue.Empty:
-                    break
-            try:
-                if self.path.exists() and self.path.stat().st_size > MAX_BYTES:
-                    self.path.replace(self.path.with_suffix('.previous.jsonl'))
-                with self.path.open('a', encoding='utf-8') as stream:
-                    for row in batch:
-                        stream.write(json.dumps(row, ensure_ascii=False, default=str) + '\n')
-            except Exception:
-                logging.getLogger(__name__).exception('Voice diagnostics could not be saved')
-            finally:
-                for _ in batch:
-                    self.rows.task_done()
+
+def diagnostic_log(path):
+    return DiagnosticLog(path)
 
 
 async def watch_event_loop(report, *, interval_s=.25, window_s=10, threshold_ms=100):
@@ -118,21 +109,3 @@ class LoopWatchdog:
     def close(self):
         self.stop.set()
         self.thread.join(timeout=.3)
-
-
-_logs = {}
-_lock = threading.Lock()
-
-
-def diagnostic_log(path):
-    key = str(path.resolve())
-    with _lock:
-        if key not in _logs:
-            _logs[key] = DiagnosticLog(path)
-        return _logs[key]
-
-
-@atexit.register
-def _flush_all():
-    for log in list(_logs.values()):
-        log.flush()

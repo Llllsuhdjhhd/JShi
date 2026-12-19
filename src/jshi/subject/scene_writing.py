@@ -352,13 +352,8 @@ class SceneWritingMixin:
         """写场独立实测；挂起时仍能查到开始记录，记录失败不阻断写场。"""
         payload = dict(subject_id=subject_id, activity_id=activity_id,
             phase=phase, status=status, started_at=started_at, **extra)
-        try:
-            with self._write_timing_lock:
-                self._write_timings_path.parent.mkdir(parents=True, exist_ok=True)
-                with self._write_timings_path.open("a", encoding="utf-8") as handle:
-                    handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        except Exception:
-            logger.exception("write timing persist failed")
+        from jshi.core.diagnostics import append_diagnostic
+        append_diagnostic(self._write_timings_path, payload)
 
     def _commit_zone_impl(
         self, subject_id, activity, current, response, speaker, working_recalled,

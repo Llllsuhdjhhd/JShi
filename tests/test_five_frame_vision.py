@@ -147,6 +147,11 @@ def test_five_frame_service_marks_latest_detection_and_older_summary(tmp_path, m
         for index in range(4):
             submit(index)
         assert service.brief_worker.future is None
+        # Body tracks and the fifth-frame summary run independently. Establish
+        # a measured track before checking how that track is presented.
+        detection = service.future
+        if detection:
+            detection.result(timeout=2)
         anchor = submit(4)
         assert started.wait(1)
         pages = model.material['images']

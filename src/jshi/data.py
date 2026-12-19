@@ -1,0 +1,78 @@
+"""Inspect, copy or restore an offline profile. Never edit the original history."""
+import argparse
+import json
+from pathlib import Path
+
+from .core import archive
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='匠石本地档案工具。只在停写后制作副本，不覆盖任何已有目录。')
+    commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('audit', help='只读盘点').add_argument('root', type=Path)
+    commands.add_parser('keygen', help='生成独立密钥，不覆盖已有文件').add_argument('path', type=Path)
+    for name in ('trial', 'backup', 'restore'):
+        command = commands.add_parser(name)
+        command.add_argument('package' if name == 'restore' else 'source', type=Path)
+        command.add_argument('destination', type=Path)
+        if name != 'trial':
+            command.add_argument('--key', required=True, type=Path)
+        if name == 'backup':
+            command.add_argument('--full', action='store_true', help='原样灾备，可能包括凭据、测试和诊断')
+            command.add_argument('--omit-media', dest='include_media', action='store_false',
+                                 help='不复制独立媒体库和环境场像素。不能作为匿名化导出')
+        if name == 'trial':
+            command.add_argument('--include-media', action='store_true')
+        if name == 'restore':
+            command.add_argument('--authority', required=True, type=Path, help='同一档案的最新撤回清单所在数据根')
+    review = commands.add_parser('review-sources', help='只读核对指定历史记录的用途、经历和入库编号')
+    review.add_argument('root', type=Path)
+    review.add_argument('--subject', required=True)
+    review.add_argument('--record-id', action='append', dest='records', required=True)
+    selected = commands.add_parser('experience-export', help='按编号加密导出有效经验，仅供复核')
+    selected.add_argument('root', type=Path)
+    selected.add_argument('destination', type=Path)
+    selected.add_argument('--key', required=True, type=Path)
+    selected.add_argument('--subject', required=True)
+    selected.add_argument('--entry', action='append', dest='entries', required=True)
+    rebuilt = commands.add_parser('register-rebuilt', help='登记核验过的独立重建库。默认只预览')
+    rebuilt.add_argument('root', type=Path)
+    rebuilt.add_argument('module')
+    rebuilt.add_argument('--data-dir', required=True, type=Path, help='档案内的新库目录，相对档案根解析')
+    rebuilt.add_argument('--seed', required=True, type=int, help='已核实的接管序号')
+    rebuilt.add_argument('--apply', action='store_true')
+    from .core.exchange import ISSUES, exchange, handoff
+    for name in ('exchange', 'handoff'):
+        command = commands.add_parser(name)
+        command.add_argument('root', type=Path)
+        command.add_argument('--subject', required=True)
+        if name == 'handoff':
+            command.add_argument('--record-id', required=True, help='已复核的 introspection_done 回执编号')
+            command.add_argument('--issue', choices=ISSUES, required=True)
+            command.add_argument('--apply', action='store_true')
+        else:
+            command.add_argument('--limit', type=int, default=50)
+    options = vars(parser.parse_args(argv))
+    action = options.pop('command')
+    try:
+        from .memory.modules import register_rebuilt_store
+        from .core.lineage import review_sources
+        if action == 'experience-export':
+            from .core.experience_export import export_experience
+            result = export_experience(**options)
+        else:
+            result = {
+                'review-sources': review_sources, 'exchange': exchange, 'handoff': handoff,
+                'register-rebuilt': register_rebuilt_store, 'audit': archive.audit,
+                'keygen': archive.new_key, 'trial': archive.trial,
+                'backup': archive.backup, 'restore': archive.restore,
+            }[action](**options)
+    except ImportError as exc:
+        parser.error(f'缺少备份或记忆库依赖，请检查安装选项。{exc.name}')
+    except Exception as exc:
+        parser.error(str(exc) or '备份损坏或密钥不匹配')
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+if __name__ == '__main__':
+    main()

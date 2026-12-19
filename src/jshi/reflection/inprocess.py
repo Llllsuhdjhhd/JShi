@@ -289,7 +289,11 @@ class InProcessReflection(IntrospectionPort):
         frozen = freeze_question_materials(request, self.ledger, self.memory, self.repository)
         from jshi.capabilities import historical, scene_refs
         ids = [row[0] for row in frozen['references'].values()]
-        refs = scene_refs(request, self.ledger.list_experiences(request.subject_id), ids)
+        lookup = getattr(self.ledger, 'source_segments', None)
+        selected_ids = [request.entry_ref[8:]] if request.entry_ref.startswith('segment:') else ids
+        segments = (lookup(request.subject_id, selected_ids) if lookup
+                    else self.ledger.list_experiences(request.subject_id))
+        refs = scene_refs(request, segments, ids)
         frozen['historical_capabilities'] = historical(self._process, request.subject_id, refs)
         return frozen
 

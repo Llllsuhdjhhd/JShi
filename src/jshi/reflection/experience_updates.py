@@ -55,6 +55,25 @@ def evidence_dependencies(item):
             if r['source']=='vision_snapshot' or SPATIAL_SCOPE in (r.get('fields') or ())]
 
 
+def invalid_situation(subject, item, situation):
+    """Shared by live recall and the offline read-only experience exporter."""
+    if situation is None:
+        return False
+    for ref in item['source_refs']:
+        if isinstance(ref, dict) and ref.get('named_visit'):
+            if not any(v == ref['named_visit'] and rev == ref['revision']
+                       for v, _, rev in situation.named_visits(subject, ref['place_id'])):
+                return True
+    dependencies = evidence_dependencies(item)
+    refs = [ref for ref in dependencies if isinstance(ref, dict) and isinstance(ref.get('revision'), int)]
+    for ref in dependencies:
+        if isinstance(ref, str):
+            refs.extend(situation.for_sources(subject, [ref]))
+    disputed = situation.invalidated_fields(subject, [ref['revision'] for ref in refs])
+    return any(disputed.get(ref['revision']) and
+               (not ref.get('fields') or disputed[ref['revision']].intersection(ref['fields'])) for ref in refs)
+
+
 def dependencies(item):
     return [(r.get('revision'),field) for r in evidence_dependencies(item)
             if isinstance(r,dict) for field in r.get('fields',())]
@@ -97,7 +116,7 @@ def commit(store, owner, base, revision, operations, *, external=None, generatio
         db.execute('BEGIN IMMEDIATE')
         current = checkpoint(db, owner)
         if external and db.execute('SELECT 1 FROM person_review_receipts WHERE subject=? AND origin=? AND source_key=?',
-                                   (owner[0], external['origin'], external['key'])).fetchone():
+                                   (owner[0], external.get('receipt_origin', external['origin']), external['key'])).fetchone():
             return current
         if not external and current >= revision:
             return current
@@ -190,7 +209,7 @@ def commit(store, owner, base, revision, operations, *, external=None, generatio
                        ((*owner,field,root,revision) for field,root in seen_this_batch))
         if external:
             db.execute('INSERT INTO person_review_receipts VALUES (?,?,?,?,?,?)',
-                       (owner[0], external['origin'], external['key'], external['seq'], owner[2],
+                       (owner[0], external.get('receipt_origin', external['origin']), external['key'], external['seq'], owner[2],
                         json.dumps(operations, ensure_ascii=False)))
         else:
             db.execute('INSERT INTO experience_batches VALUES (?,?,?,?,?,?)',

@@ -311,7 +311,7 @@ def test_runtime_reloads_active_zone_after_new_process(tmp_path):
 
 
 def test_timing_command_reads_last_round_without_experience(tmp_path):
-    host, identities, _subjects = _runtime(tmp_path)
+    host, identities, _subjects = _runtime(tmp_path / "active")
     identities.create(
         IdentityProfile(
             subject_id="stone", name="匠石", origin="测试", narrative="测试主体"
@@ -320,7 +320,7 @@ def test_timing_command_reads_last_round_without_experience(tmp_path):
     counted = CountingProcess(host)
     session = TalkSession(
         counted,
-        data_dir=tmp_path,
+        data_dir=tmp_path / "active",
         subject_id="stone",
         speaker="dp",
         channel=None,

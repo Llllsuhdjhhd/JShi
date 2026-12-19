@@ -29,10 +29,12 @@ class IdleSource:
     moments = frozenset({MOMENT_IDLE})
 
     def detect(self, context: SourceContext) -> tuple[IntrospectionRequest, ...]:
-        segments = list(context.ledger.list_experiences(context.subject_id))
+        idle_window = introspection_idle_window()
+        recent = getattr(context.ledger, 'recent_experiences', None)
+        segments = (recent(context.subject_id, idle_window) if recent and idle_window > 0
+                    else context.ledger.list_experiences(context.subject_id))
         if not segments:
             return ()
-        idle_window = introspection_idle_window()
         window = segments[-idle_window:] if idle_window > 0 else segments
         seen = _introspected_refs(context)
         if context.source_owners is not None:

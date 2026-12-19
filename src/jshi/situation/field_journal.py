@@ -111,10 +111,33 @@ def initialize(db):
 
 
 def save_pixels(db, subject, frames):
+    """Cap new evidence, never delete a shared image to make room for another."""
+    import os
+    if not frames:
+        return
+    limit = max(0, int(os.environ.get('JSHI_FIELD_PIXEL_BYTES', 256 * 1024 * 1024)))
+    db.execute("""CREATE TABLE IF NOT EXISTS field_pixel_usage(
+               id INTEGER PRIMARY KEY CHECK(id=1), bytes INTEGER, rejected INTEGER)""")
+    if not db.execute("SELECT 1 FROM field_pixel_usage").fetchone():
+        db.execute("INSERT INTO field_pixel_usage SELECT 1,coalesce(sum(length(data)),0),0 FROM field_pixels")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS field_pixel_added AFTER INSERT ON field_pixels
+                  BEGIN UPDATE field_pixel_usage SET bytes=bytes+length(new.data); END""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS field_pixel_removed AFTER DELETE ON field_pixels
+                  BEGIN UPDATE field_pixel_usage SET bytes=bytes-length(old.data); END""")
+    withdrawn = db.execute("select 1 from sqlite_master where name='withdrawn_frames'").fetchone()
     for frame, image in frames.items():
+        if withdrawn and db.execute("SELECT 1 FROM withdrawn_frames WHERE subject=? AND frame=?",
+                                    (subject, frame)).fetchone():
+            continue
+        if db.execute("SELECT 1 FROM field_frames WHERE subject=? AND frame=?", (subject, frame)).fetchone():
+            continue
         digest = sha256(image).hexdigest()
-        db.execute('insert or ignore into field_pixels values(?,?)', (digest, image))
-        db.execute('insert or ignore into field_frames values(?,?,?)', (subject, frame, digest))
+        if not db.execute("SELECT 1 FROM field_pixels WHERE hash=?", (digest,)).fetchone():
+            if db.execute("SELECT bytes FROM field_pixel_usage").fetchone()[0] + len(image) > limit:
+                db.execute("UPDATE field_pixel_usage SET rejected=rejected+1")
+                continue
+            db.execute('INSERT OR IGNORE INTO field_pixels VALUES(?,?)', (digest, image))
+        db.execute('INSERT OR IGNORE INTO field_frames VALUES(?,?,?)', (subject, frame, digest))
 
 
 def version(db, subject):

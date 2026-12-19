@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+from contextlib import closing
 from collections import deque
 from pathlib import Path
 
@@ -21,7 +22,16 @@ REFLECTION_TABLES = {'observations': '回忆评价 · 候选、可见与使用',
                     'recall_working_sets': '回忆工作集 · 会话范围',
                     'recall_working_items': '回忆工作集 · 保留证据',
                     'feedback': '回忆反馈 · 后续检索参考'}
-FILES = {'tool_work': ('tool_work.jsonl', '工具', '工件 / 工作事项'),
+FILES = {
+    'gate_detail': ('diagnostics/voice_jev_diagnostics.jsonl', '调试', '语音入口判断明细'),
+    'turn_detail': ('diagnostics/voice_turn_diagnostics.jsonl', '调试', '语音主流程明细'),
+    'text_detail': ('diagnostics/text_jev_diagnostics.jsonl', '调试', '文字入口判断明细'),
+    'clock': ('audio_clock.jsonl', '调试', '采集时钟'),
+    'latency': ('voice_latency.jsonl', '调试', '语音延迟'),
+    'voice_detail': ('voice_diagnostics.jsonl', '调试', '语音管线诊断'),
+    'model_detail': ('model_calls.jsonl', '调试', '模型调用测量'),
+    'decision_detail': ('decision_calls.jsonl', '调试', '辅助决策诊断'),
+    'tool_work': ('tool_work.jsonl', '工具', '工件 / 工作事项'),
     'tool': ('tool.jsonl', '工具', '工具任务与结果'),
     'tool_metrics': ('tool_metrics.json', '工具', '工具运行指标'),
     'prompts': ('step_inputs.jsonl', '调试', '实际提示词与模型调用'),
@@ -35,6 +45,11 @@ FILES = {'tool_work': ('tool_work.jsonl', '工具', '工件 / 工作事项'),
     'tuning': ('tuning_suggestions.jsonl', '调试', '调优建议')}
 
 
+DIAGNOSTICS = {'gate_detail', 'turn_detail', 'text_detail', 'clock', 'latency',
+               'voice_detail', 'model_detail', 'decision_detail', 'timing',
+               'memory_phase_timing', 'write_timing', 'recall', 'prompts'}
+
+
 def unpack(value):
     if isinstance(value, str) and value[:1] in '{[':
         try:
@@ -46,25 +61,50 @@ def unpack(value):
 
 class WebData:
     def __init__(self, root, subject_id, subject_path=None):
-        self.root = Path(root)
+        self.root = Path(root).resolve()
         self.subject_id = subject_id
+        from jshi.core.data_space import MANIFEST, _read, context_for
+        space = context_for(self.root)
+        manifest = space.manifest if space else (_read(self.root) if (self.root / MANIFEST).exists() else {})
+        self.memory_path = self.root / 'rems' / 'rems.db'
+        if manifest:
+            backend = manifest['stores'].get(manifest.get('active_store'))
+            self.memory_path = None
+            if (backend and backend['backend'] == 'rems3' and Path(manifest['root']) == self.root
+                    and manifest['subject_id'] in ('', subject_id)):
+                candidate = self.root / backend['path'] / 'rems.db'
+                if candidate.resolve().is_relative_to(self.root):
+                    self.memory_path = candidate
         self.subject_path = Path(subject_path) if subject_path else self.root/'subject.sqlite3'
+
+    def _readable(self, path, database):
+        if not path or not path.is_file() or not path.resolve().is_relative_to(self.root):
+            return False
+        if database == 'memory':
+            from jshi.core.withdrawal import WithdrawalPolicy
+            return not WithdrawalPolicy(self.root).quarantine_backend(self.subject_id)
+        return True
 
     def catalog(self):
         result = []
         for db, tables, group, relative in [('subject', SUBJECT_TABLES, '主流程', 'subject.sqlite3'),
-                ('memory', MEMORY_TABLES, '记忆', 'rems/rems.db'),
+                ('memory', MEMORY_TABLES, '记忆', self.memory_path.relative_to(self.root).as_posix() if self.memory_path else ''),
                 ('reflection', REFLECTION_TABLES, '记忆', 'reflection_memory.sqlite3')]:
-            path = self.subject_path if db == 'subject' else self.root / relative
+            path = self.subject_path if db == 'subject' else self.memory_path if db == 'memory' else self.root / relative
             available = set()
-            if path.is_file():
-                with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True) as conn:
+            if self._readable(path, db):
+                with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
                     available = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             for table, label in tables.items():
                 result.append({'id': f'{db}:{table}', 'group': group, 'label': label,
                                'available': table in available, 'path': relative})
-        result.extend({'id': key, 'group': group, 'label': label, 'available': (self.root/path).is_file(),
-                       'path': path} for key, (path, group, label) in FILES.items())
+        from jshi.core.diagnostics import diagnostic_path
+        for key, (name, group, label) in FILES.items():
+            old = self.root / name
+            path = diagnostic_path(old) if key in DIAGNOSTICS else old
+            result.append({'id': key, 'group': group, 'label': label,
+                           'available': path.is_file() or old.is_file(),
+                           'path': str(path.absolute().relative_to(self.root.absolute()))})
         result.append({'id': 'jev_scenes', 'group': '片场', 'label': 'JEV 会话片场',
                        'available': (self.root/'jev_scenes').is_dir(), 'path': 'jev_scenes/'})
         result.append({'id':'memory_placement','group':'记忆','label':'输入落位 · 人物与来源',
@@ -152,15 +192,17 @@ class WebData:
             db, table = source.split(':')
             relative = {'subject': 'subject.sqlite3', 'memory': 'rems/rems.db',
                         'reflection': 'reflection_memory.sqlite3'}[db]
-            path = self.subject_path if db == 'subject' else self.root / relative
-            if not path.is_file():
+            path = self.subject_path if db == 'subject' else self.memory_path if db == 'memory' else self.root / relative
+            if not self._readable(path, db):
                 return {'rows': [], 'total': 0, 'page': page, 'size': size}
-            with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=3) as conn:
+            with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=3)) as conn:
                 conn.row_factory = sqlite3.Row
                 columns = [r['name'] for r in conn.execute(f'PRAGMA table_info("{table}")')]
                 if not columns:
                     return {'rows': [], 'total': 0, 'page': page, 'size': size}
                 conditions, args = [], []
+                if table == 'experience_segments' and 'payload' in columns:
+                    conditions.append("coalesce(json_extract(payload,'$.state_delta.withdrawn'),0)=0")
                 if placement:
                     if 'event_type' not in columns:
                         return {'rows':[], 'total':0, 'page':page, 'size':size}
@@ -190,18 +232,25 @@ class WebData:
             limited = len(paths) > 200
         else:
             path = self.root / FILES[source][0]
-            if path.is_file():
+            if path.is_file() or source in DIAGNOSTICS:
                 if path.suffix == '.jsonl':
-                    # Bounded result memory; retain latest records, never rewrite logs.
                     tail = deque(maxlen=2000)
                     count = 0
-                    with path.open(encoding='utf-8') as handle:
-                        for line in handle:
-                            try:
-                                tail.append(json.loads(line))
-                                count += 1
-                            except ValueError:
-                                continue  # A writer may still be appending its final line.
+                    from jshi.core.diagnostics import iter_diagnostics
+                    if source in DIAGNOSTICS:
+                        for item in iter_diagnostics(path, subject_id=self.subject_id):
+                            tail.append(item)
+                            count += 1
+                    else:
+                        with path.open(encoding='utf-8') as handle:
+                            for line in handle:
+                                try:
+                                    item = json.loads(line)
+                                except ValueError:
+                                    continue
+                                if isinstance(item, dict) and item.get('subject_id', self.subject_id) == self.subject_id:
+                                    tail.append(item)
+                                    count += 1
                     rows = list(reversed(tail))
                     limited = count > 2000
                     if source == 'prompts':

@@ -65,8 +65,12 @@ def build_memory_backend(
     repository: SubjectRepository,
     data_dir: Path | None = None,
 ) -> MemoryBackendPort:
-    from .modules import acquire_module_runtime
-    acquire_module_runtime(data_dir or Path('.jshi'))
+    from .modules import acquire_module_runtime, assert_memory_writable
+    if data_dir is None and not getattr(repository, "path", None):
+        raise ValueError("打开记忆后端必须明确数据目录")
+    root = Path(data_dir) if data_dir is not None else Path(repository.path).parent
+    context = assert_memory_writable(root)
+    acquire_module_runtime(root)
     name = memory_backend_name()
     if name == BACKEND_INPROCESS:
         explicit=os.getenv('JSHI_INPROCESS_MEMORY_DATA_DIR')
@@ -75,7 +79,7 @@ def build_memory_backend(
             repository=SubjectRepository(Path(explicit)/'memory.sqlite3')
         backend: MemoryBackendPort = InProcessMemoryBackend(repository)
     elif name == BACKEND_REMS3:
-        storage = rems_data_dir(data_dir or Path('.jshi'))
+        storage = rems_data_dir(root)
         check_rems_storage_available(storage)
         from .rems3 import Rems3MemoryBackend
 
@@ -91,5 +95,17 @@ def build_memory_backend(
         raise UnknownMemoryBackendError(
             f"未知记忆后端 {name!r}，应为 {BACKEND_INPROCESS} 或 {BACKEND_REMS3}"
         )
+    if context and callable(getattr(backend, "close", None)):
+        context.on_close(backend.close)
+    if context and name == BACKEND_REMS3 and callable(getattr(backend, "runtime_info", None)):
+        recent = backend.runtime_info().get("recent_database")
+        if recent:
+            from jshi.core.data_space import DataSpaceError
+            directory = context.assert_writable(recent)
+            if not directory.is_relative_to(storage.resolve()) or directory == storage.resolve():
+                raise DataSpaceError("近期记忆目录与已登记库不匹配")
+            record = context.manifest["stores"][context.manifest["active_store"]]
+            record["recent_path"] = str(directory.relative_to(context.root))
+            context.save()
     logger.info("memory backend: %s", type(backend).__name__)
     return backend

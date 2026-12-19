@@ -22,8 +22,21 @@ async def replay(store, case, runs_root, *, decoder_factory=None, gate_factory=N
         raise ValueError('JEV回放需要gate_factory，模型配置缺失')
     if not 0 <= observation_ms <= 30000:
         raise ValueError('观察期须在0至30000毫秒')
-    run = Path(runs_root).resolve() / uuid4().hex
-    run.mkdir(parents=True)
+    from jshi.core.data_space import prepare_space
+    from jshi.memory.modules import _validate_paths
+    run = Path(runs_root) / uuid4().hex
+    if any(mode not in {"combined", "split", "decision"} for mode in modes):
+        raise ValueError("无效的回放模式")
+    if run.resolve().is_relative_to(store.root):
+        raise ValueError("回放输出不得与素材库共用目录")
+    # The supplied decoders read weights here. Profiles and voiceprints use state/.
+    _validate_paths(run.resolve(), "replay", read_only_voice_models=True)
+    with prepare_space(run, run_purpose="replay", entrypoint="entry_replay") as space:
+        return await _replay(store, case, space.root, decoder_factory, gate_factory,
+                             modes, realtime, observation_ms)
+
+
+async def _replay(store, case, run, decoder_factory, gate_factory, modes, realtime, observation_ms):
     write_json(run / 'scenario.json', case)
     origin = monotonic()
     events, results, requests = [], [], []

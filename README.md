@@ -130,7 +130,9 @@ python -m pip install -e ".[dev]"
 jshi --help
 ```
 
-配置参考 [.env.example](.env.example)。语音需要相应的可选依赖和服务配置，REMS 需要单独安装。默认数据目录为 `.jshi`，也可以指定其他目录。
+配置参考 [.env.example](.env.example)。语音需要相应的可选依赖和服务配置，REMS 需要单独安装。
+
+新正式档案默认放在系统应用数据目录的 `JShi/profiles/default`。使用已有档案时，通过 `jshi --data-dir PATH` 或 `JSHI_DATA_DIR` 明确选定。普通启动采用 `live`，试用、自动测试、回放和基准测评各用独立目录。首次建档、复制试用和续跑见[启动指南](doc/启动指南.md#档案和运行用途)。
 
 - [用 iPhone 作为麦克风和摄像头](doc/手机设备.md)
 - [文档入口](doc/README.md)：项目文档与阅读导航。

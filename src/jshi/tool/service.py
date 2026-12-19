@@ -961,7 +961,7 @@ class ToolService:
         )
         with self._lock:
             self._planner_threads.append(thread)
-        thread.start()
+            thread.start()
         return record
 
     def _plan_and_launch(self, intake_id: str) -> None:
@@ -1175,7 +1175,7 @@ class ToolService:
         )
         with self._lock:
             self._planner_threads.append(thread)
-        thread.start()
+            thread.start()
 
     def _continue_after_create(self, task_id: str) -> None:
         hang = self.hang_store.get(task_id)
@@ -2839,6 +2839,20 @@ class ToolService:
                 self.runner.cancel(intake.task_id)
                 self.hang_store.cancel(intake.task_id)
         return found
+
+    def wait_until_idle(self) -> None:
+        """Join in-flight planning, executions and wrapping, including their follow-up work."""
+        while True:
+            with self._lock:
+                pending, self._planner_threads = self._planner_threads, []
+            pending.extend(self.runner.take_threads())
+            with self._wrap_lock:
+                pending.extend(self._wrap_threads)
+                self._wrap_threads.clear()
+            if not pending:
+                return
+            for thread in pending:
+                thread.join()
 
     def drain_planning_for_tests(self, timeout: float = 5.0) -> None:
         with self._lock:

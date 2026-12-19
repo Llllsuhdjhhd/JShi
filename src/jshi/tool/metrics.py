@@ -118,6 +118,10 @@ class ToolMetricsStore:
         time_ms = float(result.time_ms or 0.0)
         cost = float(result.cost or 0.0)
         tokens = _tokens_from_result(result)
+        # Aggregate terminal latency by outcome. Commands, parameters and tool output stay out.
+        from jshi.core.diagnostics import append_diagnostic
+        append_diagnostic(self.path.with_name('tool_timings.jsonl'),
+                          {'status': result.status, 'total_ms': result.time_ms})
         with self._lock:
             old = self._stats.get(command, ToolRunStats(command=command))
             updated = ToolRunStats(

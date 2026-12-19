@@ -91,6 +91,7 @@ class MemoryBatch:
     to_sequence: int
     source_ids: tuple[str, ...] = ()
     created_at: datetime = field(default_factory=utc_now)
+    sequences: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -120,7 +120,7 @@ class VisualMemory:
         timings['finished_at'] = datetime.now(timezone.utc).isoformat()
         try:
             path = self.store.root.parent / 'memory_phase_timings.jsonl'
-            with path.open('a', encoding='utf-8') as out:
-                out.write(json.dumps(timings, ensure_ascii=False) + '\n')
+            from jshi.core.diagnostics import append_diagnostic
+            append_diagnostic(path, timings)
         except Exception:
             logging.getLogger(__name__).warning('Memory phase timing could not be saved', exc_info=True)

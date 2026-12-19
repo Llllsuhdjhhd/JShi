@@ -150,7 +150,7 @@ class ToolRunner:
         with self._lock:
             self._threads.append(thread)
             self._cancels[hang_id] = cancel
-        thread.start()
+            thread.start()
 
     def cancel(self, hang_id: str) -> None:
         with self._lock:
@@ -207,10 +207,12 @@ class ToolRunner:
             with self._lock:
                 self._cancels.pop(hang_id, None)
 
-    def drain_for_tests(self, timeout: float = 5.0) -> None:
+    def take_threads(self) -> list[threading.Thread]:
         with self._lock:
-            threads = list(self._threads)
-            self._threads.clear()
-        for thread in threads:
+            threads, self._threads = self._threads, []
+            return threads
+
+    def drain_for_tests(self, timeout: float = 5.0) -> None:
+        for thread in self.take_threads():
             thread.join(timeout)
 

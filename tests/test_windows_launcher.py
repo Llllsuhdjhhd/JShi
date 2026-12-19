@@ -66,9 +66,10 @@ def test_public_address_reads_one_ipv4(monkeypatch):
 
 
 def test_launch_phone_pair_reuse_and_exit(tmp_path,monkeypatch):
+    from jshi.core.data_space import prepare_space
     data=tmp_path/"独立存档"
-    data.mkdir()
-    (data/"identities.json").write_text(json.dumps([{"subject_id":"stone","name":"匠石","origin":"test"}]),encoding="utf-8")
+    with prepare_space(data, run_purpose="test", entrypoint="phone_fixture", subject_id="stone"):
+        (data/"identities.json").write_text(json.dumps([{"subject_id":"stone","name":"匠石","origin":"test"}]),encoding="utf-8")
     for k,v in {
         "JSHI_DATA_DIR":str(data), "PYTHONPATH":str(services.JSHI/"src"),
         "JSHI_MEMORY_BACKEND":"inprocess","JSHI_VOICE_API_KEY":"test-fixture",
@@ -121,6 +122,7 @@ def test_launch_phone_pair_reuse_and_exit(tmp_path,monkeypatch):
         child=services.processes["jshi-app"]
         services.switch_device(child.pid)
         assert child.poll() is not None
+        assert json.loads((data / "space_manifest.json").read_text())["run_purpose"] == "test"
         assert services.listener(phone_port) is None
         assert services.listener(port) is None
     finally:

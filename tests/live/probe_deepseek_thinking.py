@@ -6,7 +6,7 @@
   enabled   开思考 + reasoning_effort=high（等同 high）
   low/high/max  开思考并设对应 reasoning_effort
 
-默认用 .jshi 里现成的斯密斯提示词 + 片场拼一份接近 /prompt 的材料；
+默认使用独立测评目录，可指定已有测评目录或已选取的提示词文件；
 加 --from-jshi 则走 TalkSession._prompt_parts，与对话里 /prompt 同一份。
 
 用法（仓库根；HTTP 本身不依赖 torch，--from-jshi 组装提示词才需要 py3125）：
@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import json
 import os
 import sqlite3
@@ -34,6 +35,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def _load_env() -> None:
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return
     path = ROOT / ".env"
     if not path.is_file():
         return
@@ -117,15 +120,15 @@ def _memory_lines(data_dir: Path, query: str) -> list[str]:
     db = data_dir / "rems" / "rems.db"
     if not ids or not db.is_file():
         return []
-    con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
     placeholders = ",".join("?" * len(ids))
-    found = {
-        str(event_id): (text or "").strip()
-        for event_id, text in con.execute(
-            f"SELECT event_id, content_raw FROM events WHERE event_id IN ({placeholders})",
-            ids,
-        )
-    }
+    with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+        found = {
+            str(event_id): (text or "").strip()
+            for event_id, text in con.execute(
+                f"SELECT event_id, content_raw FROM events WHERE event_id IN ({placeholders})",
+                ids,
+            )
+        }
     lines: list[str] = []
     for event_id in ids:
         text = found.get(event_id, "")
@@ -157,7 +160,6 @@ def _reconstruct_prompt(data_dir: Path, query: str) -> tuple[str, str]:
 def _dump_from_jshi(data_dir: Path, query: str) -> tuple[str, str]:
     os.chdir(ROOT)
     os.environ["JSHI_DATA_DIR"] = str(data_dir)
-    os.environ.pop("PYTEST_CURRENT_TEST", None)
     from jshi.app.cli import _runtime
     from jshi.app.talk_session import prepare_talk
 
@@ -284,7 +286,7 @@ def main() -> int:
     parser.add_argument(
         "--out-dir",
         type=Path,
-        default=ROOT / ".tmp" / "live-loop" / "probe-thinking",
+        default=ROOT / "test_runs" / "probe-thinking",
     )
     args = parser.parse_args()
 
@@ -298,7 +300,18 @@ def main() -> int:
     if not endpoint or not api_key or not model:
         raise SystemExit("缺少 JSHI_MODEL_ENDPOINT / JSHI_MODEL_API_KEY / JSHI_MODEL_NAME")
 
-    data_dir = Path(os.getenv("JSHI_DATA_DIR") or (ROOT / ".jshi")).resolve()
+    from jshi.core.data_space import prepare_space
+    from jshi.memory.modules import open_runtime_space
+    root = args.out_dir
+    kwargs = dict(entrypoint="probe_deepseek_thinking", subject_id="stone")
+    context = (open_runtime_space(root, purpose="benchmark", **kwargs) if args.from_jshi
+               else prepare_space(root, run_purpose="benchmark", **kwargs))
+    with context as space:
+        args.out_dir = space.run_path.parent
+        return _probe(args, space.root, endpoint, api_key, model)
+
+
+def _probe(args, data_dir, endpoint, api_key, model):
     query = (args.query or "").strip() or _last_query(
         data_dir, "那这个怎么考证呢？四大名著好像作者都不太能确定或者生平都不清楚"
     )

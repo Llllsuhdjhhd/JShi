@@ -74,6 +74,9 @@ class PersonPhotos:
         photo_id = sha256((subject_id+'\0'+object_id+'\0').encode()+encoded).hexdigest()
         with sqlite3.connect(self.path, timeout=3) as c:
             c.execute('begin immediate')
+            if (c.execute("select 1 from sqlite_master where name='withdrawn_photos'").fetchone()
+                    and c.execute('select 1 from withdrawn_photos where id=?', (photo_id,)).fetchone()):
+                return None
             portrait_budget.initialize(c)
             c.execute('create table if not exists person_photos(subject_id text, object_id text, image blob not null, updated real not null, primary key(subject_id,object_id))')
             c.execute('''create table if not exists person_photo_history(id text primary key, subject_id text,

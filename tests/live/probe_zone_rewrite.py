@@ -68,6 +68,8 @@ MEMORY_LINES = (
 
 
 def _load_env() -> None:
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return
     path = ROOT / ".env"
     if not path.is_file():
         return
@@ -638,7 +640,7 @@ def main() -> int:
     parser.add_argument(
         "--out-dir",
         type=Path,
-        default=ROOT / ".tmp" / "live-loop" / "probe-zone",
+        default=ROOT / "test_runs" / "probe-zone",
     )
     args = parser.parse_args()
 
@@ -655,6 +657,13 @@ def main() -> int:
         print(f"未知 case: {unknown}；可选 {sorted(CASES)}", file=sys.stderr)
         return 2
 
+    from jshi.core.data_space import prepare_space
+    with prepare_space(args.out_dir, run_purpose="benchmark", entrypoint="probe_zone_rewrite") as space:
+        args.out_dir = space.run_path.parent
+        return _probe(args, names, endpoint, api_key, model)
+
+
+def _probe(args, names, endpoint, api_key, model):
     print(f"model={model} thinking={args.thinking} cap={args.cap}")
     print("说明：hard=格式/预算；soft=语义弱信号。最优价值请对照 note 与 after 人工看。")
     fails = 0
