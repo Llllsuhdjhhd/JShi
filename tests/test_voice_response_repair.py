@@ -58,21 +58,25 @@ def test_revision_equivalence_is_conservative(old, new, same):
     assert same_request_wording(old, new) is same
 
 
-def test_revision_keeps_or_replaces_only_its_own_response(process):
+@pytest.mark.parametrize('before,after', [
+    ('石，你还在吗？', '匠石，你还在吗？'),
+    ('那我走我走开一下我们再做个测试吧好不好', '那我走，我走开一下，我们再做个测试吧，好不好？'),
+])
+def test_revision_keeps_or_replaces_only_its_own_response(process, before, after):
     async def run():
         sent = []
         async def send(m): sent.append(m)
         c = VoiceConversation(process, 'stone', FakeCloud(), send)
         try:
             # Populate a running turn without starting recognition or a remote model.
-            c.input_records['a'] = {'transcript': Transcript('石，你还在吗？', 'a', 100, 1100, True), 'processing_started': True}
-            c.scene.append(speech('a', '石，你还在吗？'))
+            c.input_records['a'] = {'transcript': Transcript(before, 'a', 100, 1100, True), 'processing_started': True}
+            c.scene.append(speech('a', before))
             c.reply_input_ids[(0, 1)] = ['a']
             c.reply_input_ids[(0, 2)] = ['unrelated']
             c.answer_status.update({(0, 1): 'ready', (0, 2): 'ready'})
             items = (ResponseItem('verbal', '我在呢。', ('person-a',)),)
             c.pending_plans.extend([(items, 'person-a', 0, (0, 1)), (items, 'other', 0, (0, 2))])
-            await c._revise_transcript(Transcript('匠石，你还在吗？', 'a', 100, 1100, True, replaces=((100, 1100),)))
+            await c._revise_transcript(Transcript(after, 'a', 100, 1100, True, replaces=((100, 1100),)))
             assert not c.retired_turns and len(c.pending_plans) == 2 and not c.judge_pending
             assert '保留' in c._answer_handling_context()
             await c._revise_transcript(Transcript('匠石，帮我开灯。', 'a', 100, 1100, True, replaces=((100, 1100),)))

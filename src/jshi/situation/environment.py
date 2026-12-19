@@ -125,7 +125,8 @@ class FieldInbox:
             '交谈陈述',
             f'turn:{event_id}',
             at,
-            {EVENTS: text, 'evidence': [str(event_id)], 'owners': owners},
+            {EVENTS: text, 'evidence': [str(event_id)], 'owners': owners,
+             'speaker_status': speaker_status, 'speaker_object': sid if owners else ''},
         )
 
     def feedback(self, subject, session, source, event, snap, frozen, refs, feedback):
@@ -255,6 +256,22 @@ class FieldInbox:
             except Exception:
                 pass
         return changed
+
+    def reserve_watch_speech(self, subject, session, refs, reply_id):
+        with self.store._transaction(write=True) as db:
+            return field_watches.reserve_speech(db, subject, session, refs, reply_id)
+
+    def release_unsent_watch_speech(self, subject, session, reply_id):
+        if not reply_id:
+            return
+        with self.store._transaction(write=True) as db:
+            db.execute("update field_watches set delivery_id='' where subject=? and session=? "
+                       "and delivery_id=? and status in (?,?)",
+                       (subject, session, reply_id, field_watches.OPEN, field_watches.READY))
+
+    def complete_watch_speech(self, subject, session, reply_id, note):
+        with self.store._transaction(write=True) as db:
+            return field_watches.complete_speech(db, subject, session, reply_id, note)
 
     def resolve_watch(self, subject, session, watch_id, *, status=field_watches.DONE, note=''):
         if not subject or not session or not watch_id:
@@ -403,12 +420,14 @@ class EnvironmentField(FieldInbox):
                     self.review_retry = time() + 30
                 else:
                     ids = [i for r in rows for i in r.get('members', [r['id']])]
+                    from jshi.skill.base import SkillError
+                    isolate = isinstance(exc, (ValueError, SkillError))
                     with self.store._transaction(write=True) as db:
                         db.execute(
-                            """update field_inputs set attempts=attempts+1,last_error=?,isolated_retry=?,
+                            """update field_inputs set attempts=attempts+1,last_error=?,isolated_retry=max(isolated_retry,?),
                             retry=?+min(30,3*(attempts+1)) where done=0 and id in
                             (select value from json_each(?))""",
-                            (str(exc)[:240], int(isinstance(exc, ValueError)), time(), journal.pack(ids)),
+                            (str(exc)[:240], int(isolate), time(), journal.pack(ids)),
                         )
                         from jshi.models.mlx_scheduler import LocalQueueBusy
                         from jshi.models.routing import ProviderFailure
@@ -471,7 +490,7 @@ class EnvironmentField(FieldInbox):
             if att >= 3:
                 to_drop.append((journal.pack([{'操作': '失败放弃'}]), rid))
                 continue
-            if sess != latest_session.get(subj) and (now - rec) > 60.0:
+            if sess != latest_session.get(subj) and (now - rec) > 60.0 and src != '交谈陈述':
                 to_drop.append((journal.pack([{'操作': '过期跳过', '原因': '旧会话已结束'}]), rid))
                 continue
             if urg:
@@ -678,6 +697,7 @@ class EnvironmentField(FieldInbox):
             )
             journal.attach_events(db, subject, session, targets)
             period, predecessors = continuity.recent(db, subject, session, latest, targets)
+            fulfilled = field_watches.recent_speech(db, subject, session, latest)
             history = field_experience.recall(db, subject, field_experience.anchors(metas.values()), layer='field')
             past = {}
             if not facts:
@@ -817,6 +837,8 @@ class EnvironmentField(FieldInbox):
             evidence[key] = item
         material = {'旧场': {k: journal.describe_fact(r) for k, r in targets.items()}, '新材料': evidence}
         material['近半小时变化'] = period
+        if fulfilled:
+            material['本场已播完的约定回应'] = fulfilled
         if segments:
             material['轨迹段'] = continuity.show_segments(segments, latest)
         if tracker and tracker['captured'] <= latest:

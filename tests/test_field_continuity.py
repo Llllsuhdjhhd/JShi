@@ -84,6 +84,20 @@ def test_same_track_across_windows_and_reuse_after_crossing(tmp_path):
         assert db.execute('select previous from field_changes where fact=?',(records[1]['id'],)).fetchone()[0] is None
 
 
+def test_continuity_keeps_a_single_correction_in_a_busy_window(tmp_path):
+    store = SituationStore(tmp_path / 'busy.db')
+    with store._transaction(write=True) as db:
+        from jshi.situation import field_journal
+        field_journal.initialize(db)
+        rows = [{'时刻': t, '事实': 2 if t == 12 else 1, '处置': '修正' if t == 12 else '补充',
+                 '类别': '人物现况', '对象': '乙' if t == 12 else '甲', '内容': str(t)} for t in range(1, 82)]
+        timeline.save(db, 'stone', 's', 1, rows)
+        period, refs = timeline.recent(db, 'stone', 's', 81)
+    stamps = [r['at'] for r in refs.values()]
+    assert stamps == sorted(stamps) and {1, 12, 81}.issubset(stamps)
+    assert len(stamps) == 8 and period['另存变化数'] == 73
+
+
 
 def test_nested_names_from_one_observation_do_not_create_two_people():
     from jshi.situation import field_visual

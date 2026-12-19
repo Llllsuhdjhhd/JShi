@@ -234,6 +234,8 @@ class VoiceSceneResponseMixin:
         material['受话对象依据'] = recipients
         # Past names can disqualify a literal address but never authorize one.
         # Keep them local, outside the model's current candidate list.
+        self.visual_address_names.update(label for label in labels.values()
+                                         if len(label) > 1 and label not in self.code_owner)
         self.visual_address_names.update(recipients.values())
         for name, record in material.get('候选人物的相识记录', {}).items():
             self.visual_address_names.add(name)
@@ -443,6 +445,9 @@ class VoiceSceneResponseMixin:
                 gate = copy(gate)
                 gate._scene_address_names = frozenset(self.visual_address_names)
                 if reading:
+                    receipts = (reading.snap.get('field_state') or {}).get('watch_receipts')
+                    if receipts:
+                        material['本场已播完的约定回应'] = receipts
                     material['环境场与本轮依据'] = reading.material(four_sections=True, scene_text=material.get('交往片场',''),
                         labels_by_id={oid:code for code,oid in self.code_owner.items()})
                     gate._review_situation = changes.append
@@ -559,11 +564,17 @@ class VoiceSceneResponseMixin:
                     self.record('visual_work_review', {'input_id': envelope.input_id, 'snapshot': envelope.visual_snapshot_id,
                                 'reviewed_frame': reviewed_frame, 'work_updates': updates, 'work_target': target,
                                 'playback': playback_choice, 'mode': plan.mode if plan else 'main', 'ms': model_ms})
+            watch_actions = changes[-1][3] if changes and len(changes[-1]) > 3 else ()
+            speech_refs = {}
+            if plan and plan.verbal_text():
+                from jshi.situation.field_watches import speech_actions
+                watch_actions, speech_refs = speech_actions(
+                    watch_actions, getattr(reading, 'snap', None), envelope.wake_context)
             if reading and changes:
                 if len(changes[-1])>2 and changes[-1][2]:
                     await asyncio.to_thread(reading.register_feedback, changes[-1][2], '快思考', 'jev-'+envelope.input_id)
-                if len(changes[-1])>3 and changes[-1][3]:
-                    await asyncio.to_thread(reading.register_watches, changes[-1][3], '视觉快思考')
+                if watch_actions:
+                    await asyncio.to_thread(reading.register_watches, watch_actions, '视觉快思考')
                 await asyncio.to_thread(reading.apply, 'quick_visual', changes[-1][0], question=changes[-1][1],
                                         spoken=plan.verbal_text() if plan else '', activity='jev-'+envelope.input_id)
             if plan is not None:
@@ -593,21 +604,10 @@ class VoiceSceneResponseMixin:
                             'prompt_activity_id':'jev-' + envelope.input_id, 'expression_claim': claim}
                     if cards and item.channel == 'verbal':
                         call['visual_delivery_check'] = proof
+                    if speech_refs:
+                        self._watch_turns[call['prompt_activity_id']] = speech_refs
                     await self._direct_reply(item.text, envelope.speaker.object_id, epoch, envelope, (), call,
                                              channel=item.channel)
-                    if watch_id is not None and envelope.session_id:
-                        organizer = getattr(vision, 'field_organizer', None)
-                        if organizer is not None and hasattr(organizer, 'resolve_watch'):
-                            try:
-                                await asyncio.to_thread(
-                                    organizer.resolve_watch,
-                                    self.subject_id,
-                                    envelope.session_id,
-                                    watch_id,
-                                    note=(item.text or '').strip()[:80],
-                                )
-                            except Exception:
-                                logging.getLogger(__name__).warning('Failed to resolve watch W%s', watch_id, exc_info=True)
                 if not target:
                     return True, plan, envelope
             if during_work and return_wake and not (plan and plan.verbal_text()):

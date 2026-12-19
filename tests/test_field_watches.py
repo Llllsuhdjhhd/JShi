@@ -14,6 +14,106 @@ def _read_snapshot(store, subject='stone', session='sess-1'):
         return journal.snapshot(db, subject, session)
 
 
+def test_revised_watch_rejects_old_evaluation_and_old_audio(tmp_path):
+    store = SituationStore(tmp_path / 'changed.db')
+    def apply(action):
+        with store._transaction(write=True) as db:
+            watches.apply_actions(db, 'stone', 'sess-1', [action])
+    with store._transaction(write=True) as db:
+        journal.initialize(db)
+    apply({'操作': '新增', '要做的事': '打招呼', '触发条件': '入镜'})
+    def ask(prompt, *, material, response_schema):
+        apply({'操作': '更新', '编号': 'W1', '触发条件': '先离开再入镜'})
+        return {'评估': [{'编号': 'W1', '状态': '条件已成熟', '进展': '已入镜', '原因': ''}]}
+    assert watches.evaluate_watches(store, 'stone', 'sess-1', ask,
+        batch={'E1': {'source': '快看', 'text': '人在画面中', 'captured': time()}},
+        metas={}, field_summary={}) == (False, False)
+    with store._transaction(write=True) as db:
+        db.execute('update field_watches set status=?', (watches.READY,))
+    apply({'操作': '更新', '编号': 'W1', '进展': '上一条件满足'})
+    assert _read_snapshot(store)['watches']['W1']['状态'] == watches.READY
+    apply({'操作': '更新', '编号': 'W1', '触发条件': '挥手'})
+    snap = _read_snapshot(store)
+    assert snap['watches']['W1']['状态'] == watches.OPEN
+    assert '已收集进展' not in snap['watches']['W1']
+    _, refs = watches.speech_actions([{'操作': '兑现', '编号': 'W1'}], {'field_state': snap})
+    with store._transaction(write=True) as db:
+        assert not watches.reserve_speech(db, 'stone', 'sess-1', {1: 2}, 'old')
+        assert watches.reserve_speech(db, 'stone', 'sess-1', refs, 'reply')
+        assert not watches.reserve_speech(db, 'stone', 'sess-1', refs, 'race')
+        assert not watches.complete_speech(db, 'stone', 'sess-1', 'race')
+        assert not watches.list_active(db, 'stone', 'sess-1')
+    apply({'操作': '更新', '编号': 'W1', '对象': '另一个人'})
+    with store._transaction(write=True) as db:
+        assert not watches.complete_speech(db, 'stone', 'sess-1', 'reply')
+        assert watches.list_active(db, 'stone', 'sess-1')[0]['status'] == watches.OPEN
+
+
+def test_watch_pages_cover_all_active_entries(tmp_path):
+    store = SituationStore(tmp_path / 'pages.db')
+    with store._transaction(write=True) as db:
+        journal.initialize(db)
+        for i in range(8):
+            watches.apply_actions(db, 'stone', 's', [{'操作': '新增', '要做的事': '提醒',
+                                  '对象': str(i), '触发条件': '看到'}])
+    pages = []
+    def ask(prompt, *, material, response_schema):
+        page = list(material['当前留心事项'])
+        pages.append(page)
+        return {'评估': [{'编号': k, '状态': '条件已成熟', '进展': '已见', '原因': ''} for k in page]}
+    watches.evaluate_watches(store, 'stone', 's', ask, batch={'E': {
+        'source': '快看', 'captured': time(), 'text': '都已到场'}}, metas={}, field_summary={})
+    assert [len(p) for p in pages] == [6, 2]
+    with store._transaction() as db:
+        assert len(watches.ready_watches(db, 'stone', 's')) == 8
+
+
+def test_ready_time_changed_to_visual_does_not_reuse_timer(tmp_path):
+    store = SituationStore(tmp_path / 'clock.db')
+    with store._transaction(write=True) as db:
+        journal.initialize(db)
+        watches.apply_actions(db, 'stone', 's', [
+            {'操作': '新增', '要做的事': '问好', '多少秒后': 5}], now=100)
+        watches.promote_due_time_watches(db, now=105)
+        watches.apply_actions(db, 'stone', 's', [
+            {'操作': '更新', '编号': 'W1', '触发条件': '离开后复见', '关注信号': ['视觉']}], now=106)
+        row, = watches.list_active(db, 'stone', 's', now=110)
+        assert row['status'] == watches.OPEN and row['due_at'] is None and row['progress'] == []
+        assert not watches.promote_due_time_watches(db, now=120)
+        _, old = watches.speech_actions([], {}, '【留心事项条件已成熟】{"留心编号":"W1","条件版本":1}')
+        assert not watches.reserve_speech(db, 'stone', 's', old, 'old', now=120)
+
+
+def test_truncated_dialogue_batch_retries_by_event(tmp_path):
+    from jshi.situation import field_batch
+    from jshi.skill.base import SkillError
+    store = SituationStore(tmp_path / 'truncated.db')
+    worker = EnvironmentField(store, None, None)
+    worker.close()
+    now = time()
+    for i in range(3):
+        worker.record_dialogue_turn('stone', 's', str(i + 1), now, user_text='这是第几位')
+    with store._transaction() as db:
+        job, _ = field_batch.choose(db, now + 12)
+        assert len(job[2]) == 3
+    worker.closed = False
+    worker._next = lambda lane: (job, None)
+    def truncate(subject, rows):
+        worker.closed = True
+        raise SkillError('non-JSON skill output')
+    worker._settle = truncate
+    try:
+        worker._worker('field')
+    finally:
+        worker.close()
+    with store._transaction(write=True) as db:
+        assert db.execute('select count(*) from field_inputs where done=0 and isolated_retry=1').fetchone()[0] == 3
+        for _ in range(3):
+            job, _ = field_batch.choose(db, now + 20)
+            row, = job[2]
+            db.execute('update field_inputs set done=1 where id=?', (row['id'],))
+
+
 def test_watch_crud_readonly_view_and_expiry(tmp_path):
     store = SituationStore(tmp_path / 'watch.db')
     with store._transaction(write=True) as db:
@@ -100,7 +200,7 @@ def test_watch_crud_readonly_view_and_expiry(tmp_path):
 
     # 5) Max cap + TTL expiry.
     with store._transaction(write=True) as db:
-        for i in range(watches.MAX_ACTIVE_PER_SESSION + 2):
+        for i in range(watches.PROMPT_LIMIT + 2):
             watches.apply_actions(
                 db,
                 'stone',
@@ -110,9 +210,10 @@ def test_watch_crud_readonly_view_and_expiry(tmp_path):
                 now=now + i,
             )
         capped = watches.list_active(db, 'stone', 'sess-1', now=now + 20)
-        assert len(capped) == watches.MAX_ACTIVE_PER_SESSION
+        assert len(capped) == watches.PROMPT_LIMIT + 2
+        assert len(watches.format_for_prompt(capped)) == watches.PROMPT_LIMIT
         expired_count = watches.expire_stale(db, 'stone', 'sess-1', now=now + watches.DEFAULT_TTL_SECONDS + 10)
-        assert expired_count == watches.MAX_ACTIVE_PER_SESSION
+        assert expired_count == watches.PROMPT_LIMIT + 2
         assert watches.list_active(db, 'stone', 'sess-1', now=now + watches.DEFAULT_TTL_SECONDS + 10) == []
 
 

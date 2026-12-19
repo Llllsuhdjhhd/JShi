@@ -1,5 +1,6 @@
 """Identity decisions: the model chooses, the program only rejects contradictions and writes."""
 import json
+import pytest
 from time import time
 
 from jshi.recognition.profile import CarrierEntry, ObjectProfile, ObjectProfileRepository
@@ -61,6 +62,61 @@ def test_voiceprint_match_only_adds_a_spelling(tmp_path):
     assert '陆信' in repo.get('OBJ-lux').aliases
     assert repo.get('OBJ-lux').status == 'confirmed'
     assert len(repo.list()) == 2
+
+
+def test_introducer_is_never_treated_as_the_named_person(tmp_path):
+    from jshi.situation import field_experience
+    repo = _repo(tmp_path)
+    store = SituationStore(tmp_path / 'intro.db')
+    with store._transaction(write=True) as db:
+        journal.initialize(db)
+        speech = {'id': 1, 'source': '交谈陈述', 'meta': json.dumps({
+            'speaker_status': 'recognized', 'speaker_object': 'OBJ-lux'})}
+        journal._remember_identity_claim(db, 'stone', 's', 1, {
+            '称呼来源': '他人介绍', '介绍人': 'lux', '类别': '人物现况', '称呼': '陆广'}, [speech])
+        claim = dict(db.execute('select * from field_identity_claims').fetchone())
+        assert json.loads(claim['evidence'])['speaker_object'] == 'OBJ-lux'
+        assert guard(claim, {'决定': '新建', '理由': '首次介绍'}, {})
+        with pytest.raises(ValueError, match='介绍者'):
+            guard(claim, {'决定': '对应已有', '档案': 'P1'}, {'profiles': {'P1': 'OBJ-lux'}})
+        assert guard({**claim, 'kind': 'place'}, {'决定': '新建', '写法': '北区客厅'}, {})
+    def ask(prompt, *, material, response_schema, **kwargs):
+        row, = material['身份认定']
+        assert row['介绍人'] == 'lux' and 'OBJ-' not in str(row)
+        ref, = [r for r, v in row['候选'].items() if v['人物'] == 'luguang']
+        return {'身份认定': {'C1': {'决定': '对应已有', '档案': ref, '写法': '陆广',
+                '绑定面孔': [], '上级': '无', '并入': [], '理由': '介绍与已知人物相符'}}}
+    field_experience.review(store, 'stone', ask, profile_repo=repo)
+    assert '陆广' in repo.get('OBJ-luguang').aliases
+    assert '陆广' not in repo.get('OBJ-lux').aliases
+
+
+def test_place_categories_and_descriptive_qualifiers():
+    from jshi.situation.field_experience import is_generic_or_person_place
+    assert is_generic_or_person_place('陈明', '人物档案')
+    assert is_generic_or_person_place('白墙室内（有书架和帘幕）')
+    assert is_generic_or_person_place('白墙空间 (窗边)')
+    assert not is_generic_or_person_place('星河书店（城东店）', '商店')
+    assert not is_generic_or_person_place('客厅', '室内空间')
+    with pytest.raises(ValueError, match='称呼'):
+        guard(_claim('本句已确认发言人'), {'决定': '新建'}, {})
+
+
+def test_profile_audit_preserves_rows_and_blocks_marker_labels(tmp_path):
+    from jshi.situation import field_experience as experience
+    store = SituationStore(tmp_path / 'audit.db')
+    with store._transaction(write=True) as db:
+        journal.initialize(db)
+        db.executemany("insert into field_profiles(subject,kind,anchor,name,category) values('s',?,?,?,?)",
+                       [('person','u','本句已确认发言人',''), ('place','wrong','李明','人物档案'),
+                        ('place','unknown','白墙室内（有沙发）','室内空间'), ('place','room','客厅','房间')])
+        before = db.total_changes
+        assert len(list(experience.profile_warnings(db))) == 3
+        visible = experience.recall(db, 's', [('place','wrong'), ('person','u'), ('place','room')])
+        assert [row['称呼'] for row in visible] == ['', '客厅']
+        assert db.total_changes == before
+    for order in [('本句已确认发言人', '李明'), ('李明', '本句已确认发言人')]:
+        assert experience.anchors([{'owners': {'u': label}} for label in order]) == {('person', 'u'): '李明'}
 
 
 def test_introduction_binds_face_and_confirms(tmp_path):

@@ -456,10 +456,15 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                                 cur_req = req
                                 for attempt in range(2):
                                     try:
-                                        raw_text = worker.generate(cur_req).text
+                                        generated = worker.generate(cur_req)
+                                        raw_text = generated.text
                                     except (ProviderFailure, OSError, TimeoutError, RuntimeError):
                                         last_validation_error = None
                                         break
+                                    if (getattr(generated, 'metadata', None) or {}).get('finish_reason') in ('length', 'MAX_TOKENS'):
+                                        # Never accept a repaired prefix as a completed batch.
+                                        from jshi.skill.base import SkillError
+                                        raise SkillError('环境场输出达到长度上限，未提交截断结果')
                                     try:
                                         parsed = coerce_to_schema(
                                             simplify_data(parse_json_object(raw_text)),

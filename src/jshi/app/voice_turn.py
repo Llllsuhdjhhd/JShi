@@ -109,6 +109,11 @@ class VoiceTurnMixin:
             self.answer_status.pop(old_key, None)
             self.slow_ack_owners.pop(old_key, None)
         turn = VoiceTurn(envelope, epoch, turn_key, loop, feedback_revision)
+        if envelope.wake_context:
+            from jshi.situation.field_watches import speech_actions
+            _, refs = speech_actions((), None, envelope.wake_context)
+            if refs:
+                self._watch_turns[turn_key] = refs
         self._turn_metrics(turn, preparation_started, preparation_finish_ms)
         plan_ready = self._make_plan_ready(turn)
         self._schedule_waiting_ack(turn, preparation_route)

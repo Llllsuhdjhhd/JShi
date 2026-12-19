@@ -269,6 +269,12 @@ def current_requests(repo, code, text, overview, docs):
         variants.append(choice(label, part('User · 依次发送', body),
                                part('传输 Schema', first(schema), optional=True), condition=label))
     if variants:
+        if code == 'P10-29.0':
+            for branch in variants:
+                if '留心事项进展评估' in branch['label']:
+                    branch['condition'] += '。匹配的留心事项每批最多六项，按条件版本复核。'
+                elif '合批' in branch['label'] or '交谈或专项材料' in branch['label']:
+                    branch['condition'] += '。按需附本场已播完的约定回应，截断后按事件拆批。'
         return variants
     if code in ('P10-21.0', 'P10-23.0', 'P10-24.0'):
         body = blocks(text)
@@ -279,7 +285,7 @@ def current_requests(repo, code, text, overview, docs):
                                                body[::2], body[1::2])]
     if code == 'P80-70.0':
         return [choice('增量回顾', part('User · 任务', first(blocks(overview))),
-                       condition='定时或达到版本批量后按游标回顾。约 1000 字，可略超。本机预留 2400 token，完整 JSON 才进入校验。')]
+                       condition='待核命名可单独触发，介绍人与被介绍人分开。定时或达到版本批量后按游标回顾。约 1000 字，可略超。本机预留 2400 token，完整 JSON 才进入校验。')]
     if code == 'P10-30.0':
         return fast_thinking(text, docs)
     rendered = []
@@ -329,7 +335,7 @@ def current_requests(repo, code, text, overview, docs):
                        part('User · 同一人重新入镜', first(fenced(text, '同一人重新入镜的快速审视')), optional=True),
                        part('System · 等待回应', first(fenced(text, '播完后等对方回应')), optional=True),
                        part('User · 等待回应', last(fenced(text, '播完后等对方回应')), optional=True),
-                       condition='同场且相差不超过两秒。正式回答播完才标已应答，处理中暂不抢答，等待语和撤回不算答完。留心提醒须复核时序和身份。同一人连续未见后本帧重新确认，优先审视，无须全画面无人。请对方告知地点后，仍在等回答的前20秒内不重复问地点。')]
+                       condition='同场且相差不超过两秒。正式回答播完才标已应答，处理中暂不抢答，等待语和撤回不算答完。留心提醒须复核条件版本、时序和身份。按需附本场已播完的约定回应。同一人连续未见后本帧重新确认，优先审视，无须全画面无人。请对方告知地点后，仍在等回答的前20秒内不重复问地点。')]
     if code == 'P10-36.0':
         items = blocks(overview)[:4]
         return [pair('续修候选待交付', *items[:2]), pair('旧答已交付后核对原话', *items[2:])] if len(items) == 4 else []

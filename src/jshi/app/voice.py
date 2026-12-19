@@ -198,6 +198,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self.direct_reply_ids = set()
         self.recorded_inputs = deque(maxlen=256)
         self.reply_epochs = {}
+        self._watch_turns = {}
         self.tool_handling = {}
         self.tool_notice_deliveries = {}
         self.turn_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jshi-voice-turn")
@@ -3991,6 +3992,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         if len(self.reply_records) > 32:
             for old in list(self.reply_records)[:-32]:
                 old_reply = self.reply_records.pop(old)
+                self._watch_turns.pop(old, None)
                 self.direct_reply_ids.discard(old_reply.reply_id)
                 self.reply_epochs.pop(old_reply.reply_id, None)
                 self.slow_ack_owners.pop(old, None)
@@ -4036,8 +4038,13 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
 
     async def _synthesize(self, d) -> None:
         synthesis_started = monotonic()
+        key = self.reply_epochs.get(d.reply_id)
+        refs = self._watch_turns.get(key)
+        organizer = None
+        audio_sent = False
         try:
             for segment, text in enumerate(d.texts):
+                check_watch = bool(refs)
                 from jshi.voice.tts_retry import sentence_audio
                 stream = sentence_audio(self.cloud, text,
                     is_current=lambda: self.delivery.accepts(d.reply_id) and not self.closed,
@@ -4047,6 +4054,20 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     async for pcm in stream:
                         if not self.delivery.accepts(d.reply_id):
                             return
+                        if check_watch:
+                            organizer = getattr(self.process.vision, 'field_organizer', None)
+                            reserved = organizer and await asyncio.to_thread(
+                                organizer.reserve_watch_speech, self.subject_id, self.session_id, refs, d.reply_id)
+                            if not self.delivery.accepts(d.reply_id):
+                                return
+                            if not reserved:
+                                self.delivery.stop('watch_changed')
+                                self.answer_status[key] = 'failed'
+                                self._expression_receipt(key)
+                                await self.emit('stop', reply_id=d.reply_id, reason_id='watch_changed')
+                                await self._next_plan()
+                                return
+                            check_watch = False
                         measured = self.voice_timings.get(self.reply_epochs.get(d.reply_id))
                         first_packet = bool(measured and 'first_audio_ms' not in measured[1])
                         if first_packet:
@@ -4058,8 +4079,12 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                                 'reply_ready_at_ms':measured[1].get('reply_ready_at_ms'),
                                 'transport':{k:v for k,v in getattr(getattr(self.cloud,'_tts',None),'last_metrics',{}).items() if k.endswith('_ms')}})
                         packet_at_ms = time()*1000 if first_packet else None
-                        await self.emit("audio", reply_id=d.reply_id, segment=segment,
+                        sent = await self.emit("audio", reply_id=d.reply_id, segment=segment,
                                         text=text, pcm=base64.b64encode(pcm).decode(), rate=self.cloud.config.template.sample_rate)
+                        if refs:
+                            if not sent:
+                                return
+                            audio_sent = True
                         if first_packet:
                             turn_key = self.reply_epochs.get(d.reply_id)
                             self.trace_voice_stage('audio_first_emit_complete', reply_id=d.reply_id, turn_key=turn_key,
@@ -4096,6 +4121,11 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             await self.emit("notice", device_notice=True, text=f"语音合成失败，文字回应已保留：{exc}")
             await self.flush_slow_work()
             await self._next_plan()
+        finally:
+            # After even one packet, missing receipts are ambiguous. Never blindly replay it.
+            if organizer and not audio_sent:
+                await asyncio.to_thread(organizer.release_unsent_watch_speech,
+                                        self.subject_id, self.session_id, d.reply_id)
 
     def _is_waiting_ack(self, key):
         return (key in self.slow_ack_owners or isinstance(key, str) and key.startswith('ack-')
@@ -4117,6 +4147,14 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             key = self.reply_epochs.get(str(payload.get('reply_id', '')))
             self.answer_status[key] = ('completed' if len(self.delivery.current.completed) == len(self.delivery.current.texts) else 'playing')
             d = self.delivery.current
+            if self.answer_status[key] == 'completed' and self._watch_turns.pop(key, None):
+                organizer = getattr(self.process.vision, 'field_organizer', None)
+                if organizer:
+                    try:
+                        await asyncio.to_thread(organizer.complete_watch_speech, self.subject_id, self.session_id,
+                                                d.reply_id, d.snapshot()['played_text'][:80])
+                    except Exception:
+                        logging.getLogger(__name__).exception('Failed to record completed watch speech')
             if (self.answer_status[key] == 'completed' and key not in self.retired_turns
                     and not self._is_waiting_ack(key)):
                 for iid in self.reply_input_ids.get(key, ()):

@@ -29,6 +29,9 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     archive = rows['P80-70.0']['current'][0]
     assert field_protocol.EXPERIENCE in archive['parts'][0]['text']
     assert '2400 token' in archive['condition']
+    assert '介绍人与被介绍人' in archive['condition']
+    assert '不能把同一次招呼或履约改成疑问' in field_protocol.FIELD
+    assert '不能把同一次招呼或履约改成疑问' in field_visual.TASK
     fast = rows['P10-30.0']
     first, = fast['current']
     assert first['label'] == '分步模式 · 第一步判断'
@@ -117,6 +120,8 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     visual, history, refresh, general, place, first_view, watch_eval = rows['P10-29.0']['current']
     repair, tracks = rows['P10-29.0']['otherModes']
     assert field_watches.WATCH_EVAL_INSTRUCTION in watch_eval['parts'][0]['text']
+    assert '最多六项' in watch_eval['condition']
+    assert all('本场已播完的约定回应' in item['condition'] for item in (visual, history, general))
     assert field_visual.TASK in visual['parts'][0]['text']
     assert json.loads(visual['parts'][1]['text'])['json_schema']['name'] == 'environment_visual_facts'
     assert '接续前段' in history['parts'][1]['text']

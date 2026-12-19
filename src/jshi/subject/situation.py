@@ -333,29 +333,22 @@ def apply_main_updates(process, turn):
     snap = getattr(turn.current, 'situation_snapshot', None)
     organizer = field_port(process, snap) if snap else None
     if organizer and snap and snap.get('session_id'):
-        if turn.response.watch_updates:
+        actions = turn.response.watch_updates or ()
+        wake_text = getattr(getattr(turn, 'envelope', None), 'wake_context', '') or ''
+        if wake_text and turn.response.text.strip():
+            from jshi.situation.field_watches import extract_watch_id, parse_watch_id
+            watch_id = extract_watch_id(wake_text)
+            if watch_id:
+                # A voice wakeup is acknowledged by the browser, not by text generation.
+                actions = [a for a in actions if not (a.get('操作') == '兑现'
+                           and parse_watch_id(a.get('编号')) == watch_id)]
+        if actions:
             organizer.apply_watches(
                 turn.subject_id,
                 snap['session_id'],
-                turn.response.watch_updates,
+                actions,
                 origin='主认知',
             )
-        wake_text = getattr(getattr(turn, 'envelope', None), 'wake_context', '') or ''
-        from jshi.situation.field_watches import extract_watch_id, parse_watch_id
-        watch_id = extract_watch_id(wake_text)
-        if watch_id is not None and turn.response.text.strip():
-            touched_ids = {
-                parse_watch_id(item.get('编号'))
-                for item in (turn.response.watch_updates or ())
-                if isinstance(item, dict)
-            }
-            if watch_id not in touched_ids:
-                organizer.resolve_watch(
-                    turn.subject_id,
-                    snap['session_id'],
-                    watch_id,
-                    note=turn.response.text.strip()[:80],
-                )
     if turn.response.field_feedback:
         from jshi.situation.field import register
         snap = turn.current.situation_snapshot

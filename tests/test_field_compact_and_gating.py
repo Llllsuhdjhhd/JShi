@@ -1559,8 +1559,16 @@ def test_confirmed_visual_identity_survives_unverified_track_and_nickname(tmp_pa
             _person_action(rows[3][2], owner='黑发女子', basis=['E4'], binding=lux),
         ]}, 3, labels={})
         people = [r for r in journal.facts(db, 'stone', 's1') if r['kind'] == '人物现况' and r['active']]
-        assert len(people) == 2
-        assert {r['owner'] for r in people} == {'lux', '黑发女子'}
+        assert [r['owner'] for r in people] == ['lux']
+        assert '黑发女子' not in people[0]['text']
+        # A different confirmed object, even in the same frame, can have its own card.
+        other = {**lux, 'visual_owner': 'OBJ-guest',
+                 'segment': {**lux['segment'], 'track': 2, 'confirmed_owner': 'OBJ-guest'}}
+        assert journal.commit_field(db, 'stone', 's1', b4, targets, {'E4': [
+            _person_action(rows[3][2], owner='黑发女子', basis=['E4'], binding=other),
+        ]}, journal.version(db, 'stone'), labels={'OBJ-guest': 'guest'})
+        people = [r for r in journal.facts(db, 'stone', 's1') if r['kind'] == '人物现况' and r['active']]
+        assert {json.loads(r['details'])['视觉身份']['称呼'] for r in people} == {'lux', 'guest'}
 
 
 def test_agent_reply_cannot_be_self_report_or_sole_appearance_evidence(tmp_path):

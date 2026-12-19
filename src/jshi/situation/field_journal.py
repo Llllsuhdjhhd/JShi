@@ -253,7 +253,9 @@ def snapshot(db, subject, session):
     as_of = max((float(r.get('captured') or 0.0) for r in rows.values()), default=0.0)
     return {'period':period, 'version': version(db, subject), 'facts': rows,
             'pending': unprocessed, 'pending_refs':bindings, 'captured_at': now, 'as_of': as_of,
-            'watches': watches_view}
+            'watches': watches_view,
+            'watch_receipts': field_watches.recent_speech(db, subject, session, now),
+            'watch_revisions': {w['id']: w['revision'] for w in active_watches if f"W{w['id']}" in watches_view}}
 
 
 def coverage(db, subject, session, refs):
@@ -722,6 +724,12 @@ def _sanitize_question_text(text):
     return stripped or cleaned
 
 
+def _appearance_conflict(current, item):
+    old = _coarse_person_group(current['owner'], current['text'], json.loads(current['details'] or '{}'))
+    new = _coarse_person_group(item['对象'], item['内容'], item.get('细项') or {})
+    return bool(old and new and old != new)
+
+
 def _find_matching_person(db, subject, session, item, cited):
     track_binding = item.get('轨迹对应') or {}
     track_conflict = bool((track_binding.get('segment') or {}).get('conflict'))
@@ -745,7 +753,7 @@ def _find_matching_person(db, subject, session, item, cited):
         (subject, session),
     ).fetchall()
     bound = _binding_owner(track_binding)
-    if bound:
+    if bound and not track_conflict:
         for old_person in active_people:
             try:
                 old_binding = json.loads(old_person['track_binding'] or 'null') or {}
@@ -753,10 +761,7 @@ def _find_matching_person(db, subject, session, item, cited):
                 old_binding = {}
             if _binding_owner(old_binding) != bound:
                 continue
-            old_details = json.loads(old_person['details'] or '{}')
-            old_group = _coarse_person_group(old_person['owner'], old_person['text'], old_details)
-            if old_group and new_group and old_group != new_group:
-                continue
+            # A coarse appearance estimate cannot split the same confirmed object.
             return old_person
     if multi_cue or (track_counts and max(track_counts) >= 2):
         return None
@@ -771,6 +776,8 @@ def _find_matching_person(db, subject, session, item, cited):
         if old_group and new_group and old_group != new_group:
             continue
         old_tb = json.loads(old_person['track_binding'] or 'null') or {}
+        if bound and _binding_owner(old_tb) and _binding_owner(old_tb) != bound:
+            continue
         old_cues = _identity_cues(old_details, old_tb, old_person['text'], old_person['owner'])
         compatible.append((old_person, old_details, old_group, old_cues & new_cues))
     if not compatible:
@@ -976,7 +983,7 @@ def _place_gap_conflicts(db, subject, session, item):
     return False
 
 
-def _remember_identity_claim(db, subject, session, fact_id, item):
+def _remember_identity_claim(db, subject, session, fact_id, item, cited=()):
     source = (item.get('称呼来源') or '').strip()
     name = (item.get('称呼') or '').strip()
     if source not in ('自述', '他人介绍') or not name:
@@ -990,11 +997,19 @@ def _remember_identity_claim(db, subject, session, fact_id, item):
     if existing:
         return
     now = time()
+    # A visual owner is never evidence of who made a statement.
+    speech = [r for r in cited if r['source'] == '交谈陈述']
+    evidence = {}
+    if len(speech) == 1:
+        meta = json.loads(speech[0]['meta'])
+        evidence['input'] = speech[0]['id']
+        if meta.get('speaker_status') == 'recognized' and meta.get('speaker_object'):
+            evidence.update(speaker_status='recognized', speaker_object=meta['speaker_object'])
     db.execute(
-        '''insert into field_identity_claims(subject,session,kind,fact,name,name_kind,source,introducer,created,updated)
-           values(?,?,?,?,?,?,?,?,?,?)''',
+        '''insert into field_identity_claims(subject,session,kind,fact,name,name_kind,source,introducer,evidence,created,updated)
+           values(?,?,?,?,?,?,?,?,?,?,?)''',
         (subject, session, 'person' if item['类别'] == '人物现况' else 'place', fact_id, name,
-         (item.get('称呼性质') or '').strip(), source, (item.get('介绍人') or '').strip(), now, now),
+         (item.get('称呼性质') or '').strip(), source, (item.get('介绍人') or '').strip(), pack(evidence), now, now),
     )
 
 
@@ -1050,7 +1065,7 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                 raise ValueError('所在与所见不写人物。人物写到人物现况。')
             if item.get('称呼来源') == '他人介绍' and item.get('介绍人') and item.get('介绍人') == item.get('对象'):
                 raise ValueError('他人介绍的介绍人不能是被介绍的这张卡本身。')
-            if (not target and op in ('新增', '待核')
+            if (not target and op in ('新增', '待核') and any(r['source'] in _DIALOGUE_SOURCES for r in cited)
                     and (used := _quote_already_used(db, subject, session, item.get('选中原句') or []))):
                 raise ValueError(f'这句原话已经记在“{used[1]}”（事实{used[0]}），请修改原条，不要新增。')
             if _place_gap_conflicts(db, subject, session, item):
@@ -1131,6 +1146,15 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                     receipt[-1]['目标'] = target['id']
             if target:
                 current = db.execute('select * from field_facts where id=?', (target['id'],)).fetchone()
+                if current['kind'] == item['类别'] == '人物现况' and op not in ('撤回', '已解决'):
+                    prior = _binding_owner(json.loads(current['track_binding'] or '{}'))
+                    incoming = _binding_owner(item.get('轨迹对应'))
+                    if prior and incoming and prior != incoming:
+                        raise ValueError('人物归属冲突，不能把另一已确认人物写入原卡')
+                    if (prior and len(cited) == 1 and cited[0]['source'] in ('快看', '慢看')
+                            and _appearance_conflict(current, item)):
+                        receipt[-1].update(操作='不写', 原因='单次外观与已有归属冲突，保留观察待核')
+                        continue
                 if not current['active'] or stamp < current['captured']:
                     receipt[-1]['处置'] = '补记当时'
                     changes.append(
@@ -1229,7 +1253,7 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                     selected = list(by_clause.values())
                 db.execute('update field_facts set selected_quotes=? where id=?',(pack(selected[-4:]),ident))
             if op not in ('撤回', '已解决', '不写'):
-                _remember_identity_claim(db, subject, session, ident, item)
+                _remember_identity_claim(db, subject, session, ident, item, cited)
             if binding := item.get('轨迹对应'):
                 db.execute('update field_facts set track_binding=? where id=?', (pack(binding),ident))
             if item['类别'] == '人物现况':

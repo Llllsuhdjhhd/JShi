@@ -1,6 +1,7 @@
 """Incremental, sourced person and place experience. The cursor and changes commit together."""
 
 import json
+import re
 from uuid import uuid4
 from . import place_recall
 from time import time
@@ -19,22 +20,38 @@ GENERIC_PLACE_NAMES = frozenset({
     '白墙室内空间', '白墙室内', '室内空间', '室内房间', '室内近景', '室内场所',
     '深色短发成年男性', '匿名熟悉男性', '短发男性', '男性', '女性', '人物',
 })
-import re as _re
-_GENERIC_PLACE_RE = _re.compile(
+_GENERIC_PLACE_RE = re.compile(
     r'^(?:.*(?:男性|女性|男子|女子|人物|近景|的室内|白墙室内(?:空间)?|室内空间|室内房间|室内场所|未知房间|未命名地点|所在位置待确认)|(?:带|有).{1,16}室内)$'
 )
 
 
+PERSON_CATEGORIES = frozenset({'人物', '人', '人物档案'})
+OWNER_MARKERS = frozenset({'本句已确认发言人', '已确认发言人', '已确认人物'})
+
+
+def _base_label(value):
+    return re.sub(r'(?:\s*[（(][^()（）]*[)）])+$', '', (value or '').strip()).strip()
+
+
 def is_generic_or_person_place(name, category=''):
-    cleaned = (name or '').strip()
-    cat = (category or '').strip()
-    if cat in ('人物', '人'):
-        return True
-    if not cleaned:
-        return True
-    if cleaned in GENERIC_PLACE_NAMES or _GENERIC_PLACE_RE.match(cleaned):
-        return True
-    return False
+    cleaned = _base_label(name)
+    return (_base_label(category) in PERSON_CATEGORIES or not cleaned
+            or cleaned in OWNER_MARKERS or cleaned in GENERIC_PLACE_NAMES
+            or cleaned in {'白墙空间', '白色墙面室内'} or bool(_GENERIC_PLACE_RE.fullmatch(cleaned)))
+
+
+def profile_warnings(db):
+    """Report suspect rows only. A descriptive label alone cannot establish a duplicate."""
+    for row in db.execute('select id,kind,name,category from field_profiles where active=1 order by id'):
+        if row['kind'] == 'person' and row['name'].strip() in OWNER_MARKERS:
+            reason = '人物称呼为程序占位语'
+        elif row['kind'] == 'place' and _base_label(row['category']) in PERSON_CATEGORIES:
+            reason = '地点使用人物类别'
+        elif row['kind'] == 'place' and is_generic_or_person_place(row['name']):
+            reason = '描述性地点，需核对实际范围'
+        else:
+            continue
+        yield {'档案': row['id'], '名称': row['name'], '待核原因': reason}
 
 
 def due(db, now):
@@ -78,7 +95,13 @@ def anchors(materials):
             result['place', unit] = meta['unit_name']
         if place := meta.get('place'):
             result['place', place] = meta.get('place_name') or '当前关联地点'
-        result.update({('person', owner): name for owner, name in meta.get('owners', {}).items() if owner})
+        for owner, name in meta.get('owners', {}).items():
+            if owner:
+                key = ('person', owner)
+                if name and name.strip() not in OWNER_MARKERS:
+                    result[key] = name.strip()
+                else:
+                    result.setdefault(key, '')
     return result
 
 
@@ -107,6 +130,8 @@ def recall(db, subject, identities, *, layer='all'):
         ).fetchone()
         while row and row['id'] not in visited:
             visited.add(row['id'])
+            if row['kind'] == 'place' and _base_label(row['category']) in PERSON_CATEGORIES:
+                break
             entries = profile_entries(db, row['id'])
             if layer == 'field' and row['kind'] == 'person':
                 entries = [e for e in entries if e.get('category') in FIELD_PERSON_CATEGORIES]
@@ -121,7 +146,7 @@ def recall(db, subject, identities, *, layer='all'):
                 {
                     '上级': parent[0] if parent else None,
                     '档案类型': '人物' if row['kind'] == 'person' else '地点',
-                    '称呼': row['name'],
+                    '称呼': '' if row['name'].strip() in OWNER_MARKERS else row['name'],
                     '类型': row['category'],
                     '位置关系': row['relation'],
                     '经验条目': [{'类别': e['category'], '内容': e['content']} for e in entries],
@@ -151,7 +176,7 @@ def _pending_claims(db, subject):
 def _claim_codes(claims, repo):
     """Short codes for one identity request. The map stays on the program side."""
     from .identity_evidence import name_candidates
-    profiles, faces, places = {}, {}, {}
+    profiles, faces, places, scope = {}, {}, {}, {}
     packed = []
     for index, claim in enumerate(claims, 1):
         code = 'C' + str(index)
@@ -160,26 +185,39 @@ def _claim_codes(claims, repo):
             evidence = json.loads(claim.get('evidence') or '{}')
         except (TypeError, ValueError):
             evidence = {}
-        for cand in evidence.get('name_candidates') or name_candidates(repo, claim.get('name')):
+        choices = {}
+        scope[code] = choices
+        candidates = []
+        speaker = evidence.get('speaker_object') if evidence.get('speaker_status') == 'recognized' else ''
+        if claim['kind'] == 'person':
+            candidates = list(evidence.get('name_candidates') or name_candidates(repo, claim.get('name')))
+            if speaker and claim['source'] == '自述' and repo is not None:
+                known = repo.get(speaker)
+                if known:
+                    candidates.insert(0, {'object_id': speaker, 'label': known.label, '方式': '本句发言人'})
+        for cand in candidates:
+            if speaker and claim['source'] == '他人介绍' and cand['object_id'] == speaker:
+                continue
             key = next((k for k, oid in profiles.items() if oid == cand['object_id']), None)
             if key is None:
-                key = 'P' + str(len(profiles) + 1)
+                key = 'R' + str(len(profiles) + 1)
                 profiles[key] = cand['object_id']
-            cand['代号'] = key
+            choices.setdefault(key, {'人物': cand.get('label', ''), '依据': cand.get('方式', ''),
+                                     '已有关联': cand.get('凭据', '')})
         for face in json.loads(claim.get('faces') or '[]'):
-            if isinstance(face, dict) and face.get('face'):
-                key = 'F' + str(len(faces) + 1)
+            if claim['kind'] == 'person' and isinstance(face, dict) and face.get('face'):
+                key = 'M' + str(len(faces) + 1)
                 faces[key] = face
-                face['代号'] = key
+                choices[key] = {'面孔': face.get('description') or '归属待核'}
         for unit in json.loads(claim.get('place_units') or '[]'):
-            if isinstance(unit, dict) and unit.get('id'):
+            if claim['kind'] == 'place' and isinstance(unit, dict) and unit.get('id'):
                 key = next((k for k, row in places.items() if row.get('id') == unit['id']), None)
                 if key is None:
-                    key = 'L' + str(len(places) + 1)
+                    key = 'D' + str(len(places) + 1)
                     places[key] = unit
-                unit['代号'] = key
-        packed.append((code, claim))
-    return packed, {'profiles': profiles, 'faces': faces, 'places': places}
+                choices[key] = {'地点': unit.get('name', '')}
+        packed.append((code, {**claim, 'candidates': choices}))
+    return packed, {'profiles': profiles, 'faces': faces, 'places': places, 'scope': scope}
 
 
 def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=None):
@@ -195,17 +233,8 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
         claims = _pending_claims(db, subject)
         if not rows and not claims:
             return
-        if not rows:
-            identity_claims = claims
-            versions = {}
-            through = base
-            owners, places, old, material, portraits = {}, {}, {}, {}, []
-            meta = {}
-        else:
-            identity_claims = claims
-        versions = {} if not rows else None
-        if rows:
-            versions = {}
+        identity_claims = claims
+        versions = {}
         through = base
         for row in rows:
             raw_changes = [
@@ -228,8 +257,6 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
             with store._transaction(write=True) as wdb:
                 wdb.execute('insert or replace into field_review_cursor values(?,?)', (subject, through))
             return
-        if not versions:
-            owners, places, old, material, portraits, meta = {}, {}, {}, {'身份认定': []}, [], {}
         ids = {n for c in versions.values() for n in c['依据']}
         sources = {
             r['id']: dict(r)
@@ -258,8 +285,12 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
         owners = {}
         counts = {'place': 0, 'person': 0}
         for p in profiles:
+            if p['kind'] == 'place' and _base_label(p['category']) in PERSON_CATEGORIES:
+                continue
             if p['kind'] == 'person' and ('person', p['anchor']) not in linked:
                 continue
+            if p['name'].strip() in OWNER_MARKERS:
+                p = {**p, 'name': linked.get((p['kind'], p['anchor'])) or ''}
             counts[p['kind']] += 1
             owners[('L' if p['kind'] == 'place' else 'P') + str(counts[p['kind']])] = p
 
@@ -357,7 +388,9 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
             schema['schema']['required'].append('身份认定')
         material = {**material, '身份认定': [
             {'代号': code, '种类': claim.get('kind'), '称呼': claim.get('name'),
-             '来源': claim.get('source'), '上次未采纳的原因': claim.get('last_error') or ''}
+             '来源': claim.get('source'), '候选': claim['candidates'],
+             **({'介绍人': claim['introducer']} if claim.get('introducer') else {}),
+             '上次未采纳的原因': claim.get('last_error') or ''}
             for code, claim in packed_claims
         ]}
     answer = checked(send, EXPERIENCE, material, schema) if schema is not None else {}
@@ -369,6 +402,7 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
         if (previous[0] if previous else 0) != base:
             return
         pending = [(key, a) for key, actions in answer.items() for a in actions]
+        rejected_places = set()
         while pending:
             # A new upper-level unit has to exist before inserting its child.
             ready = next(
@@ -376,7 +410,7 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
                     idx
                     for idx, (_, a) in enumerate(pending)
                     if not a['上级'].startswith('新地点')
-                    or a['上级'] in new_places
+                    or a['上级'] in new_places or a['上级'] in rejected_places
                     or a['操作'] in ('跳过', '沿用')
                 ),
                 None,
@@ -429,7 +463,8 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
             if selected.startswith('新地点'):
                 if not a['称呼'] or a['操作'] != '新增':
                     raise ValueError('新增地点缺少称呼或事实')
-                if is_generic_or_person_place(a['称呼'], a.get('地点类型', '')):
+                if a['上级'] in rejected_places or is_generic_or_person_place(a['称呼'], a.get('地点类型', '')):
+                    rejected_places.add(selected)
                     continue
                 p = new_places.setdefault(
                     selected,
@@ -437,6 +472,17 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
                 )
             if not p:
                 raise ValueError('经验缺少档案')
+            label = a['称呼'].strip() or p['name']
+            if p['kind'] == 'place':
+                if a['上级'] in rejected_places or is_generic_or_person_place(label, a['地点类型'] or p.get('category')):
+                    continue
+                parent = places.get(a['上级']) or new_places.get(a['上级'])
+                if parent and not parent['id'] and is_generic_or_person_place(parent['name'], parent.get('category')):
+                    continue
+            elif label in OWNER_MARKERS or not label:
+                label = p['name'] if p['name'] not in OWNER_MARKERS else ''
+                if not label and not p['id']:
+                    continue
             if not p['id']:
                 if (
                     p['kind'] == 'place'
@@ -480,7 +526,7 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
                         subject,
                         p['kind'],
                         p['anchor'],
-                        a['称呼'] or p['name'],
+                        label,
                         a['地点类型'],
                         parent['id'] if parent else None,
                         a['位置关系'],
@@ -535,8 +581,9 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
                     'update field_experiences set content=?,basis=?,active=? where id=?',
                     (a['内容'] or current['content'], pack(basis), int(a['操作'] != '撤回'), current['id']),
                 )
-        db.execute('insert into field_review_receipts values(?,?,?)', (subject, through, pack(answer)))
-        db.execute('insert or replace into field_review_cursor values(?,?)', (subject, through))
+        if rows:
+            db.execute('insert into field_review_receipts values(?,?,?)', (subject, through, pack(answer)))
+            db.execute('insert or replace into field_review_cursor values(?,?)', (subject, through))
     if identity_answer and packed_claims:
         from . import identity_commit
         with store._transaction(write=True) as db:

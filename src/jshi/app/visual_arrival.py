@@ -239,6 +239,7 @@ class VisualArrival:
         notes = [p.get('note') for p in (watch.get('progress') or ()) if isinstance(p, dict) and p.get('note')]
         payload = {
             '留心编号': f'W{watch["id"]}',
+            '条件版本': watch.get('revision', 1),
             '要做的事': watch['goal'],
             '触发条件': watch['condition'],
             **({'已收集进展': notes[-3:]} if notes else {}),

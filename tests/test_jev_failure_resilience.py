@@ -16,6 +16,48 @@ from tests.test_jev_split_modes import Model, entry
 from tests.test_voice import FakeCloud, process
 
 
+def test_watch_is_fulfilled_only_after_browser_completion(process, tmp_path):
+    from jshi.situation.environment import FieldInbox
+    from jshi.situation import field_journal, field_watches
+    from jshi.situation.store import SituationStore
+    async def run():
+        store = SituationStore(tmp_path / 'delivery.db')
+        with store._transaction(write=True) as db:
+            field_journal.initialize(db)
+        port = FieldInbox(store)
+        port.apply_watches('stone', 's', [{'操作': '新增', '要做的事': '问好', '触发条件': '复见'}])
+        async def send(event):
+            pass
+        c = VoiceConversation(process, 'stone', FakeCloud(), send, session_id='s')
+        original = getattr(process, 'vision', None)
+        process.vision = SimpleNamespace(field_organizer=port)
+        try:
+            key = 'jev-hello'
+            c._watch_turns[key] = {1: 1}
+            await c._start_plan((ResponseItem('verbal', '欢迎回来。', ('guest',)),), 'guest', c.epoch, key)
+            await c.tts_task
+            rid = c.delivery.current.reply_id
+            await c.acknowledge(dict(reply_id=rid, segment=0, phase='started'))
+            with store._transaction() as db:
+                assert tuple(db.execute('select status,delivery_id from field_watches').fetchone()) == (field_watches.OPEN, rid)
+            await c.acknowledge(dict(reply_id=rid, segment=0, phase='completed'))
+            with store._transaction() as db:
+                assert db.execute('select status from field_watches').fetchone()[0] == field_watches.DONE
+                at = db.execute('select updated_at from field_watches').fetchone()[0]
+                assert not field_watches.recent_speech(db, 'stone', 's', at - 1)
+                assert field_watches.recent_speech(db, 'stone', 's', at)[0]['已兑现'] == '问好'
+                assert not field_watches.recent_speech(db, 'stone', 'other', at)
+            # A racing visual cue can still be queued before the first receipt.
+            c._watch_turns['jev-replay'] = {1: 1}
+            await c._start_plan((ResponseItem('verbal', '欢迎回来。', ('guest',)),), 'guest', c.epoch, 'jev-replay')
+            await c.tts_task
+            assert c.delivery.current.state == 'stopped' and c.delivery.current.reason == 'watch_changed'
+        finally:
+            process.vision = original
+            await c.close()
+    asyncio.run(run())
+
+
 def test_participation_verdict_keep_normalizes_by_playback_state():
     idle_resp = entry(route='background', control='keep', interaction='none', process_refs=[], pending_refs=[])
     idle_resp['participation'] = {'basis': '已播回复仍面向交流对象，没有被撤回。', 'verdict': 'keep'}

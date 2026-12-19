@@ -19,7 +19,7 @@ SIGNAL_TIME = '时间'
 VALID_SIGNALS = (SIGNAL_VISUAL, SIGNAL_DIALOGUE, SIGNAL_TIME)
 
 DEFAULT_TTL_SECONDS = 1800.0
-MAX_ACTIVE_PER_SESSION = 6
+PROMPT_LIMIT = 6
 MAX_PROGRESS_ENTRIES = 6
 
 WATCH_ACTION_NOTE = (
@@ -63,6 +63,11 @@ def initialize(db):
             on field_watches(subject, session, status, updated_at);
         """
     )
+    columns = {r[1] for r in db.execute('pragma table_info(field_watches)')}
+    if 'revision' not in columns:
+        db.execute('alter table field_watches add column revision integer not null default 1')
+    if 'delivery_id' not in columns:
+        db.execute("alter table field_watches add column delivery_id text not null default ''")
 
 
 def _pack(value):
@@ -94,6 +99,27 @@ def extract_watch_id(text):
         return None
     match = re.search(r'"留心编号"\s*:\s*"?(W?\d+)"?', text)
     return parse_watch_id(match.group(1)) if match else None
+
+
+def speech_actions(actions, snapshot, wake_context=''):
+    """Separate a spoken fulfillment from edits, retaining the version shown to the model."""
+    revisions = ((snapshot or {}).get('field_state') or {}).get('watch_revisions', {})
+    refs = {}
+    cue = extract_watch_id(wake_context)
+    if cue:
+        version = re.search(r'"条件版本"\s*:\s*(\d+)', wake_context)
+        refs[cue] = int(version[1]) if version else 1
+    edits = []
+    for item in actions or ():
+        if not isinstance(item, dict):
+            continue
+        wid = parse_watch_id(item.get('编号'))
+        if item.get('操作') == '兑现':
+            if wid:
+                refs.setdefault(wid, revisions.get(wid, revisions.get(str(wid), 0)))
+        else:
+            edits.append(item)
+    return edits, refs
 
 
 def watch_action_schema(active_refs=()):
@@ -164,6 +190,7 @@ def _row_to_dict(row, *, now=None):
         status = READY
     return {
         'id': int(row['id']),
+        'revision': row['revision'],
         'subject': row['subject'],
         'session': row['session'],
         'status': status,
@@ -239,7 +266,7 @@ def list_active(db, subject, session, *, now=None):
         return []
     ts = float(time() if now is None else now)
     rows = db.execute(
-        "select * from field_watches where subject=? and session=? and status in (?,?) and expires_at>? "
+        "select * from field_watches where subject=? and session=? and status in (?,?) and expires_at>? and delivery_id='' "
         "order by case when status=? then 0 else 1 end, updated_at desc, id desc",
         (subject, session, OPEN, READY, ts, READY),
     ).fetchall()
@@ -254,10 +281,21 @@ def ready_watches(db, subject, session, *, now=None):
     return [w for w in list_active(db, subject, session, now=ts) if w['status'] == READY]
 
 
+def recent_speech(db, subject, session, at):
+    """Short, same-session receipts. Only include speech completed by the read cutoff."""
+    rows = db.execute(
+        "select owner,goal,updated_at from field_watches where subject=? and session=? and status=? "
+        "and delivery_id<>'' and updated_at between ? and ? order by updated_at desc,id desc limit 3",
+        (subject, session, DONE, at - 1800, at),
+    )
+    return [{'已兑现': r['goal'], '距当时秒': round(at - r['updated_at'], 1),
+             **({'对象': r['owner']} if r['owner'] else {})} for r in rows]
+
+
 def format_for_prompt(rows, *, now=None):
     ts = float(time() if now is None else now)
     out = {}
-    for w in rows:
+    for w in rows[:PROMPT_LIMIT]:
         entry = {
             '状态': w['status'],
             '要做的事': w['goal'],
@@ -296,16 +334,44 @@ def _normalize_signals(raw_signals, has_due):
     return signals
 
 
-def resolve_watch(db, subject, session, watch_id, *, status=DONE, note='', now=None):
+def reserve_speech(db, subject, session, refs, reply_id, *, now=None):
+    """Claim all referenced versions in one write transaction, immediately before audio."""
+    if not refs or not reply_id:
+        return False
+    ts = time() if now is None else now
+    for wid, revision in refs.items():
+        if not db.execute(
+            "select 1 from field_watches where id=? and subject=? and session=? and revision=? "
+            "and status in (?,?) and expires_at>? and delivery_id in ('',?)",
+            (wid, subject, session, revision, OPEN, READY, ts, reply_id),
+        ).fetchone():
+            return False
+    db.executemany('update field_watches set delivery_id=? where id=?', [(reply_id, wid) for wid in refs])
+    return True
+
+
+def complete_speech(db, subject, session, reply_id, note='', *, now=None):
+    if not reply_id:
+        return False
+    rows = db.execute('select id from field_watches where subject=? and session=? and delivery_id=?',
+                      (subject, session, reply_id)).fetchall()
+    changed = False
+    for row in rows:
+        if resolve_watch(db, subject, session, row['id'], note=note, now=now, delivery_id=reply_id):
+            changed = True
+    return changed
+
+
+def resolve_watch(db, subject, session, watch_id, *, status=DONE, note='', now=None, delivery_id=''):
     """Transition an active watch to 已兑现 or 已取消. Write transaction required."""
     if not subject or not session or not watch_id or status not in (DONE, CANCELLED):
         return False
     ts = float(time() if now is None else now)
     row = db.execute(
-        "select id, progress from field_watches where id=? and subject=? and session=? and status in (?,?)",
+        "select id, progress, delivery_id from field_watches where id=? and subject=? and session=? and status in (?,?)",
         (int(watch_id), subject, session, OPEN, READY),
     ).fetchone()
-    if not row:
+    if not row or (status == DONE and row['delivery_id'] != delivery_id):
         return False
     prog = _append_progress(_loads_list(row['progress']), note, ts) if note else _loads_list(row['progress'])
     db.execute(
@@ -366,20 +432,29 @@ def apply_actions(db, subject, session, actions, *, origin='', now=None):
             new_goal = goal or row['goal']
             new_cond = condition or row['condition']
             new_owner = owner or row['owner']
-            new_due = due_at if due_at is not None else row['due_at']
             raw_sig = raw.get('关注信号')
+            changed_terms = (new_goal, new_cond, new_owner) != (row['goal'], row['condition'], row['owner'])
+            new_due = due_at if due_at is not None else row['due_at']
+            if due_at is None and ((raw_sig and SIGNAL_TIME not in raw_sig)
+                                   or (changed_terms and new_due is not None and new_due <= ts)):
+                new_due = None
             new_signals = (
                 _normalize_signals(raw_sig, new_due is not None)
                 if raw_sig
-                else _normalize_signals(_loads_list(row['trigger_kinds']), new_due is not None)
+                else _normalize_signals([s for s in _loads_list(row['trigger_kinds'])
+                                         if s != SIGNAL_TIME or new_due is not None], new_due is not None)
             )
-            prog = _append_progress(_loads_list(row['progress']), note, ts) if note else _loads_list(row['progress'])
+            changed_terms |= new_due != row['due_at'] or set(new_signals) != set(_loads_list(row['trigger_kinds']))
+            prog = _append_progress([] if changed_terms else _loads_list(row['progress']), note, ts)
             expires_at = max(float(row['expires_at']), ts + DEFAULT_TTL_SECONDS, (new_due + 300.0) if new_due else 0.0)
-            new_status = READY if (row['status'] == READY or (new_due is not None and new_due <= ts)) else OPEN
+            new_status = OPEN if changed_terms else row['status']
+            if new_due is not None and new_due <= ts:
+                new_status = READY
             db.execute(
                 "update field_watches set owner=?, goal=?, condition=?, trigger_kinds=?, due_at=?, progress=?, "
-                "status=?, updated_at=?, expires_at=? where id=?",
-                (new_owner, new_goal, new_cond, _pack(new_signals), new_due, _pack(prog), new_status, ts, expires_at, wid),
+                "status=?, updated_at=?, expires_at=?, revision=revision+?, delivery_id=? where id=?",
+                (new_owner, new_goal, new_cond, _pack(new_signals), new_due, _pack(prog), new_status, ts, expires_at,
+                 int(changed_terms), '' if changed_terms else row['delivery_id'], wid),
             )
             if new_status == READY and row['status'] != READY:
                 became_ready = True
@@ -397,29 +472,18 @@ def apply_actions(db, subject, session, actions, *, origin='', now=None):
         signals = _normalize_signals(raw.get('关注信号'), due_at is not None)
         dup = db.execute(
             "select id, progress, due_at, expires_at, status from field_watches "
-            "where subject=? and session=? and status in (?,?) and goal=? and condition=? limit 1",
-            (subject, session, OPEN, READY, goal, condition),
+            "where subject=? and session=? and status in (?,?) and goal=? and condition=? and owner=? limit 1",
+            (subject, session, OPEN, READY, goal, condition, owner),
         ).fetchone()
         if dup:
             prog = _append_progress(_loads_list(dup['progress']), note, ts) if note else _loads_list(dup['progress'])
-            merged_due = due_at if due_at is not None else dup['due_at']
-            expires_at = max(float(dup['expires_at']), ts + DEFAULT_TTL_SECONDS, (merged_due + 300.0) if merged_due else 0.0)
+            expires_at = max(float(dup['expires_at']), ts + DEFAULT_TTL_SECONDS)
             db.execute(
-                "update field_watches set owner=?, trigger_kinds=?, due_at=?, progress=?, updated_at=?, expires_at=? where id=?",
-                (owner or '', _pack(signals), merged_due, _pack(prog), ts, expires_at, dup['id']),
+                "update field_watches set progress=?, updated_at=?, expires_at=? where id=?",
+                (_pack(prog), ts, expires_at, dup['id']),
             )
             changed = True
             continue
-
-        active_rows = db.execute(
-            "select id, status from field_watches where subject=? and session=? and status in (?,?) "
-            "order by updated_at asc, id asc",
-            (subject, session, OPEN, READY),
-        ).fetchall()
-        while len(active_rows) >= MAX_ACTIVE_PER_SESSION:
-            victim = next((r for r in active_rows if r['status'] == OPEN), active_rows[0])
-            db.execute("update field_watches set status=?, updated_at=? where id=?", (EXPIRED, ts, victim['id']))
-            active_rows = [r for r in active_rows if r['id'] != victim['id']]
 
         status = READY if (due_at is not None and due_at <= ts) else OPEN
         prog = _append_progress([], note, ts) if note else []
@@ -495,6 +559,16 @@ def evaluate_watches(store, subject, session, ask, *, batch, metas, field_summar
     if not clues:
         return (False, False)
 
+    updated = ready = False
+    for start in range(0, len(candidates), PROMPT_LIMIT):
+        changed, matured = _evaluate_page(store, ask, candidates[start:start + PROMPT_LIMIT],
+                                          field_summary, clues, ts, now)
+        updated |= changed
+        ready |= matured
+    return updated, ready
+
+
+def _evaluate_page(store, ask, candidates, field_summary, clues, ts, now):
     watch_map = {f'W{w["id"]}': w for w in candidates}
     material = {
         '当前留心事项': format_for_prompt(candidates, now=ts),
@@ -516,8 +590,9 @@ def evaluate_watches(store, subject, session, ask, *, batch, metas, field_summar
             verdict = item.get('状态')
             note = (item.get('进展') or '').strip()
             row = db.execute(
-                "select status, progress from field_watches where id=? and status=?",
-                (watch['id'], OPEN),
+                "select status, progress from field_watches where id=? and status=? and revision=? "
+                "and updated_at=? and delivery_id='' and expires_at>?",
+                (watch['id'], OPEN, watch['revision'], watch['updated_at'], eval_ts),
             ).fetchone()
             if not row:
                 continue

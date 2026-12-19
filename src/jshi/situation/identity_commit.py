@@ -25,14 +25,32 @@ def _target_id(decision, codes):
 def guard(claim, decision, codes):
     """Raise ValueError when the decision contradicts evidence the program already has."""
     evidence = _loads(claim.get('evidence'), {})
-    recognized = evidence.get('speaker_object') if evidence.get('speaker_status') == 'recognized' else ''
+    speaker = evidence.get('speaker_object') if evidence.get('speaker_status') == 'recognized' else ''
+    recognized = speaker if claim.get('kind') == 'person' and claim.get('source') == '自述' else ''
     choice = decision.get('决定')
     target = _target_id(decision, codes)
+    if choice in ('新建', '对应已有'):
+        from .field_experience import OWNER_MARKERS, is_generic_or_person_place
+        spelling = (decision.get('写法') or claim.get('name') or '').strip()
+        if not spelling or spelling in OWNER_MARKERS:
+            raise ValueError('缺少可用称呼。')
+        if claim.get('kind') == 'place' and is_generic_or_person_place(spelling):
+            raise ValueError('地点命名缺少具体场所依据。')
+        if claim.get('kind') == 'person' and claim.get('source') == '他人介绍' and speaker:
+            if target == speaker and choice == '对应已有':
+                raise ValueError('介绍者与被介绍者不能指向同一人。')
+        scope = codes.get('scope', {}).get(claim.get('code'))
+        if scope is not None:
+            refs = [*(decision.get('绑定面孔') or []), *(decision.get('并入') or []), decision.get('上级')]
+            if choice == '对应已有':
+                refs.append(decision.get('档案'))
+            if any(ref not in (None, '', '无', '新') and ref not in scope for ref in refs):
+                raise ValueError('引用了其他命名申请的候选。')
     if recognized and choice == '新建':
         raise ValueError(f'声纹已对上已有档案，不能新建。')
     if recognized and choice == '对应已有' and target and target != recognized:
         raise ValueError('声纹已对上的档案与决定对应的档案不是同一个。')
-    if choice == '新建' and evidence.get('name_candidates') and not (decision.get('理由') or '').strip():
+    if choice == '新建' and (evidence.get('name_candidates') or claim.get('candidates')) and not (decision.get('理由') or '').strip():
         raise ValueError('名字与已有档案读音相近，新建需要说明为什么不是同一人。')
     owner = target
     for face in decision.get('绑定面孔') or []:
