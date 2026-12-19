@@ -206,7 +206,7 @@ def equivalent_input_revision(previous, current):
             if re.search(r'(?:不|别|没|无|否|莫|勿|休|未|不要|不能|不用|不是|没有),|,(?:不|别|没|无|否|莫|勿|休|未)(?:[,。.!?]|$)|\d[,，]\d',text):
                 return None
             # Merely adding ? to a plain statement is not necessarily cosmetic.
-            if re.search(r'(?:吗|么|呢|谁|什么|啥|怎么样|多少|哪里|哪儿)[?。.]*$',text):
+            if re.search(r'(?:吗|么|呢|谁|什么|啥|怎么样|多少|哪里|哪儿|([\u4e00-\u9fff])不\1)[?。.]*$',text):
                 text=text.rstrip('?。.')
             else:
                 text=text.rstrip('。.')

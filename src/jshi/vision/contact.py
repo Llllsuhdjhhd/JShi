@@ -12,6 +12,7 @@ class PresenceChange(NamedTuple):
     text: str
     present: bool
     since: float
+    recognized_again: bool = False
 
 
 def recent_presence(connection, subject, frame, sample_seconds):
@@ -54,6 +55,76 @@ def recent_presence(connection, subject, frame, sample_seconds):
     if change and samples[0][2] == change.present and samples[0][1] - change.captured < VISUAL_CONTACT_SECONDS:
         return change
     return None
+
+
+def recognized_return(connection, subject, frame, sample_seconds):
+    """A particular person can come back while other bodies remain in view."""
+    from .faces import _face_overlap
+
+    # Read just this live capture, newest first. The usual case stops at the
+    # preceding measurement because the same body is still visible.
+    rows = connection.execute("""select f.id, f.captured,
+        json_extract(d.data,'$.result.raw_person_count'),
+        json_extract(d.data,'$.result.detections'), json_extract(v.data,'$.result.faces')
+        from frames anchor join frames f on f.field_stream=anchor.field_stream
+            and f.capture_id=anchor.capture_id and f.subject=anchor.subject and f.source=anchor.source
+        left join evidence d on d.frame=f.id and d.module='local_detection'
+            and json_extract(d.data,'$.status')='completed'
+        left join evidence v on v.frame=f.id and v.module='face'
+            and json_extract(v.data,'$.status')='completed'
+        where anchor.id=? and anchor.subject=? and anchor.source!='photo' and anchor.capture_id!=''
+          and f.person_sample=1 and f.captured>=anchor.captured-60
+          and (f.captured,f.rowid)<=(anchor.captured,anchor.rowid)
+        order by f.captured desc,f.rowid desc limit 320""", (frame, subject))
+    candidates = {}
+    missing = []
+    previous = None
+    for fid, at, count, detections, raw_faces in rows:
+        # The ordinary empty-to-occupied transition has its own signal. An
+        # incomplete measurement cannot show that a specific track was absent.
+        if not count or not detections or (previous is not None and not 0 < previous-at <= 2*sample_seconds):
+            return None
+        bodies = {p['track']: p['box'] for p in json.loads(detections)
+                  if p.get('class') == 'person' and p.get('track') is not None and len(p.get('box') or ()) == 4}
+        if len(bodies) != count:
+            return None
+        faces = json.loads(raw_faces or '[]')
+        confirmed = {p['object_id']: p for p in faces
+                     if p.get('object_id') and p.get('face') and p.get('track') in bodies
+                     and p.get('identity_status') == 'confirmed' and p.get('basis') != '人体轨迹延续'
+                     and not p.get('ambiguous') and not p.get('track_disagreement')
+                     and sum(other.get('object_id') == p['object_id'] for other in faces) == 1}
+        if previous is None:
+            if fid != frame or not confirmed:
+                return None
+            now = at
+            candidates = {owner: (p, bodies[p['track']]) for owner, p in confirmed.items()}
+        else:
+            for owner, (current, box) in list(candidates.items()):
+                if owner in confirmed:
+                    # Require a sustained gap, not a single missed frame or a
+                    # turned head. Track numbers may be reused or reassigned.
+                    prior_track = confirmed[owner]['track']
+                    if (len(missing) >= 2 and now - missing[-1][0] >= 1
+                            and all(prior_track not in tracks for _, tracks in missing)):
+                        span = missing[0][0] - missing[-1][0]
+                        text = (f'同一镜头此前已认出本帧{current["face"]}对应的人。随后连续{len(missing)}次采样'
+                                f'（跨度{span:.1f}秒）未见此人的身体轨迹，仍有其他人体检测。'
+                                '本帧人脸再次确认是同一人，有重新入镜的依据。')
+                        return PresenceChange(frame, now, text, True, at, recognized_again=True)
+                    del candidates[owner]
+                elif (current['track'] in bodies or not raw_faces
+                      or any(p.get('object_id') == owner for p in faces)
+                      or any(_face_overlap(box, other) >= .12 for other in bodies.values())):
+                    # A replacement track in the same position could be the
+                    # original person with a new tracker ID.
+                    del candidates[owner]
+            if not candidates:
+                return None
+            missing.append((at, bodies))
+        previous = at
+    return None
+
 
 def visual_cue(environment):
     field = environment.get('field') or {}

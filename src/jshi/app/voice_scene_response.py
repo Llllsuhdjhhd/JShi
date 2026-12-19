@@ -30,7 +30,7 @@ class VoiceSceneResponseMixin:
         if not self.face_question or not self.face_question.played:
             self.face_question = question
 
-    async def _prepare_spoken_face_question(self, spoken, turn, epoch, snapshot, anchor):
+    async def _prepare_spoken_face_question(self, spoken, turn, epoch, snapshot, anchor, *, still_current=None):
         vision = getattr(self.process, 'vision', None)
         if not snapshot or not spoken.strip() or not getattr(getattr(vision, 'config', None), 'portrait_enabled', False):
             return
@@ -42,7 +42,8 @@ class VoiceSceneResponseMixin:
             if observation:
                 question = await self._ground_face_utterance(vision, observation['frame'],
                     anchor or observation['frame'], spoken, turn)
-                if epoch == self.epoch and not self.closed and turn not in self.retired_turns:
+                if (epoch == self.epoch and not self.closed and turn not in self.retired_turns
+                        and (still_current is None or still_current())):
                     self._stage_face_question(question)
         except (KeyError, ValueError, OSError, sqlite3.Error):
             logging.getLogger(__name__).exception('Could not verify the visible face for this spoken turn')
@@ -180,8 +181,23 @@ class VoiceSceneResponseMixin:
                     '匠石当时的判断':previous['understanding']}
         voice = self.recent_scene_voice
         if scene_key and voice and voice[0] == scene_key and abs(sampled_at - voice[1]) <= 2:
+            voice_input_id = voice[3] if len(voice) > 3 else None
+            claim = getattr(self, '_early_claim', None)
+            already_answered = self.input_records.get(voice_input_id, {}).get('answered') is True
+            processing = bool(voice_input_id and (
+                (claim and not claim.get('drop') and voice_input_id in claim.get('ids', ())
+                 and (not claim.get('reply_id') or self._early_delivery_valid(claim)))
+                or any(voice_input_id in ids and key not in self.retired_turns
+                       and not self._is_waiting_ack(key)
+                       and self.answer_status.get(key) in {'running', 'ready', 'playing'}
+                       and (key not in self.reply_records or self.delivery.accepts(self.reply_records[key].reply_id))
+                       for key, ids in self.reply_input_ids.items())))
+            relation = ('该句已由语音通道应答，仅作现场背景，不要重复回答' if already_answered
+                        else '语音通道正在处理该句，暂不抢答' if processing
+                        else '按采样与录音的时间配对，发声面孔和受话对象尚待判断')
             material['同场邻近发言'] = {**voice[2], '录音结束相对观察秒数':round(voice[1]-sampled_at,1),
-                                  '与画面的关联':'按采样与录音的时间配对，发声面孔和受话对象尚待判断'}
+                                      '与画面的关联': relation,
+                                      **({'已应答': True} if already_answered else {})}
         # Match only the known names implicated by this observation or nearby speech.
         candidate_names = {person['人物'] for person in material.get('在场人物证据', ())}
         candidate_names.update(person['人物'] for person in material.get('同场邻近发言', {}).get('声音候选', ()))
@@ -216,6 +232,20 @@ class VoiceSceneResponseMixin:
             if await asyncio.to_thread(single_face, vision.store, self.subject_id, frame):
                 recipients['核对'] = voice_names.pop()
         material['受话对象依据'] = recipients
+        # Past names can disqualify a literal address but never authorize one.
+        # Keep them local, outside the model's current candidate list.
+        self.visual_address_names.update(label for label in labels.values()
+                                         if len(label) > 1 and label not in self.code_owner)
+        self.visual_address_names.update(recipients.values())
+        for name, record in material.get('候选人物的相识记录', {}).items():
+            self.visual_address_names.add(name)
+            self.visual_address_names.update(n for n in (
+                record.get('confirmed_name_spelling'), record.get('reported_name'),
+                *(record.get('possible_reported_names') or ())) if n)
+        if field.get('presence_change') in ('detected', 'not_detected'):
+            material['触发观察的人物变化'] = (
+                '连续未检出人后重新检测到人，身份另核' if field['presence_change'] == 'detected'
+                else '连续未检出人，未观察到重新入镜')
         if pending and pending['scope'] == scene_key and monotonic() < pending['expires']:
             material['上次仍待弄清'] = pending['question']
         questions = self.interaction_feedback.snapshot()['questions']
@@ -264,7 +294,9 @@ class VoiceSceneResponseMixin:
             stale = envelope.input_id in getattr(self, '_stale_visual_reviews', ())
             if stale:
                 self._stale_visual_reviews.discard(envelope.input_id)
-            accepted = any(c.get('reviewed_work') for c in reviewed.jev_calls)
+            # A return can be reviewed while no slow task is active. An empty
+            # assignment map still means the model decided this opportunity.
+            accepted = any('reviewed_work' in c for c in reviewed.jev_calls)
             retry = [replace(signal, presence_change=False) for signal in batch
                      if signal.expires > self.wakeups.clock()]
             self.wakeups.finish(retry or batch, success=accepted or stale or not retry or self.closed or epoch != self.epoch)
@@ -286,7 +318,8 @@ class VoiceSceneResponseMixin:
         ids = (envelope.input_id,)
         cards = self.slow_work.begin_review(ids)
         ticket = self.slow_work.ticket(ids)
-        if during_work and not cards:
+        return_wake = '人物重新入镜' in str(getattr(envelope, 'wake_context', '') or '') or '重新回到镜头' in str(getattr(envelope, 'wake_context', '') or '')
+        if during_work and not cards and not return_wake:
             return True, ResponsePlan('wait'), envelope
         settled = False
         review_state = {'aborted': False, 'stale': False}
@@ -300,7 +333,7 @@ class VoiceSceneResponseMixin:
                 return applied
             return True
         try:
-            return await self._review_new_scene(envelope, epoch, cards, settle, during_work, review_state=review_state)
+            return await self._review_new_scene(envelope, epoch, cards, settle, during_work, return_wake=return_wake, review_state=review_state)
         finally:
             if review_state['stale']:
                 stale_set = getattr(self, '_stale_visual_reviews', None)
@@ -320,7 +353,7 @@ class VoiceSceneResponseMixin:
                         await settle(hold_updates, '本次画面未形成有效交割，待新材料核对' if hold_updates else '', clear_missing=True)
                 await self.flush_slow_work()
 
-    async def _review_new_scene(self, envelope, epoch, cards, settle, during_work, *, review_state=None):
+    async def _review_new_scene(self, envelope, epoch, cards, settle, during_work, *, return_wake=False, review_state=None):
         if review_state is None:
             review_state = {'aborted': False, 'stale': False}
         async def _abort(*, stale=False):
@@ -410,7 +443,11 @@ class VoiceSceneResponseMixin:
             gate = self.jev
             if isinstance(gate, VoiceJEV):
                 gate = copy(gate)
+                gate._scene_address_names = frozenset(self.visual_address_names)
                 if reading:
+                    receipts = (reading.snap.get('field_state') or {}).get('watch_receipts')
+                    if receipts:
+                        material['本场已播完的约定回应'] = receipts
                     material['环境场与本轮依据'] = reading.material(four_sections=True, scene_text=material.get('交往片场',''),
                         labels_by_id={oid:code for code,oid in self.code_owner.items()})
                     gate._review_situation = changes.append
@@ -494,8 +531,8 @@ class VoiceSceneResponseMixin:
                 wake_text = str(getattr(envelope, 'wake_context', '') or '')
                 has_visual_cue = bool(
                     (obs_field.get('initiative') or '').strip()
-                    or obs_field.get('presence_change') in ('appeared', 'returned', 'entered')
-                    or any(k in wake_text for k in ('挥手', '招手', '进门', '进入', '进来', '新来', '留心'))
+                    or obs_field.get('presence_change') in ('appeared', 'returned', 'entered', 'detected')
+                    or any(k in wake_text for k in ('挥手', '招手', '进门', '进入', '进来', '新来', '留心', '重新入镜'))
                 )
                 has_kept_voice_work = any(
                     updates.get(ref) == 'keep'
@@ -527,11 +564,17 @@ class VoiceSceneResponseMixin:
                     self.record('visual_work_review', {'input_id': envelope.input_id, 'snapshot': envelope.visual_snapshot_id,
                                 'reviewed_frame': reviewed_frame, 'work_updates': updates, 'work_target': target,
                                 'playback': playback_choice, 'mode': plan.mode if plan else 'main', 'ms': model_ms})
+            watch_actions = changes[-1][3] if changes and len(changes[-1]) > 3 else ()
+            speech_refs = {}
+            if plan and plan.verbal_text():
+                from jshi.situation.field_watches import speech_actions
+                watch_actions, speech_refs = speech_actions(
+                    watch_actions, getattr(reading, 'snap', None), envelope.wake_context)
             if reading and changes:
                 if len(changes[-1])>2 and changes[-1][2]:
                     await asyncio.to_thread(reading.register_feedback, changes[-1][2], '快思考', 'jev-'+envelope.input_id)
-                if len(changes[-1])>3 and changes[-1][3]:
-                    await asyncio.to_thread(reading.register_watches, changes[-1][3], '视觉快思考')
+                if watch_actions:
+                    await asyncio.to_thread(reading.register_watches, watch_actions, '视觉快思考')
                 await asyncio.to_thread(reading.apply, 'quick_visual', changes[-1][0], question=changes[-1][1],
                                         spoken=plan.verbal_text() if plan else '', activity='jev-'+envelope.input_id)
             if plan is not None:
@@ -561,23 +604,21 @@ class VoiceSceneResponseMixin:
                             'prompt_activity_id':'jev-' + envelope.input_id, 'expression_claim': claim}
                     if cards and item.channel == 'verbal':
                         call['visual_delivery_check'] = proof
+                    if speech_refs:
+                        self._watch_turns[call['prompt_activity_id']] = speech_refs
                     await self._direct_reply(item.text, envelope.speaker.object_id, epoch, envelope, (), call,
                                              channel=item.channel)
-                    if watch_id is not None and envelope.session_id:
-                        organizer = getattr(vision, 'field_organizer', None)
-                        if organizer is not None and hasattr(organizer, 'resolve_watch'):
-                            try:
-                                await asyncio.to_thread(
-                                    organizer.resolve_watch,
-                                    self.subject_id,
-                                    envelope.session_id,
-                                    watch_id,
-                                    note=(item.text or '').strip()[:80],
-                                )
-                            except Exception:
-                                logging.getLogger(__name__).warning('Failed to resolve watch W%s', watch_id, exc_info=True)
                 if not target:
                     return True, plan, envelope
+            if during_work and return_wake and not (plan and plan.verbal_text()):
+                if plan is None:
+                    self.record('visual_jev', {
+                        'snapshot': envelope.visual_snapshot_id,
+                        'mode': 'quiet',
+                        'encounter': '人物重新入镜，快思考没有开口',
+                        'expression': '',
+                    })
+                return True, ResponsePlan('wait'), envelope
             if links and not target:
                 return True, ResponsePlan('wait'), envelope
             # Main cognition continues the same encounter, even if nobody spoke

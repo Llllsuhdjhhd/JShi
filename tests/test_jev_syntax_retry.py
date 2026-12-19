@@ -40,3 +40,20 @@ def test_only_empty_extra_marker_is_ignored():
         result = VoiceJEV(Model(), mode='split', fallback_models=[]).decide_batch(
             'stone', [{'n': 1, 'text': '电视讲话', 'who': 'P1'}], [], {})
         assert (not result.model_error) == accepted
+
+
+def test_empty_unknown_decision_basis_echo_is_ignored_without_retry():
+    valid = entry(route='background', control='keep', interaction='none', process_refs=[], pending_refs=[])
+    valid['决策依据'] = []
+
+    class Model:
+        calls = 0
+
+        def generate(self, request):
+            self.calls += 1
+            return ModelResponse(text=json.dumps(valid, ensure_ascii=False), model='fake')
+
+    model = Model()
+    result = VoiceJEV(model, mode='split', fallback_models=[]).decide_batch(
+        'stone', [{'n': 1, 'text': '电视讲话', 'who': 'P1'}], [], {})
+    assert not result.model_error and model.calls == 1

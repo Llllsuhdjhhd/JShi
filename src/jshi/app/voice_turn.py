@@ -71,6 +71,7 @@ class VoiceTurnMixin:
         if work.version > 1:
             envelope = replace(envelope, delivery_context='\n'.join(filter(None, (envelope.delivery_context,
                 '【正在修订的同一事项】承接原问题和等答的人，根据已确认的交付只补足仍需处理的目标。'
+                '把原话和同一人的补充合起来理解。后句只补全动作或速度时，保留前句的执行条件，条件未到只确认约定。'
                 '逐条核对已播的原话及其实际交付对象，受话人未辨明时保留未知。'
                 '若之前列出的余项已向相应的人办完，可以安静结束。已开播但未确认播完的内容保留为未知。\n'
                 + json.dumps(work.card(full=True), ensure_ascii=False)))))
@@ -108,6 +109,11 @@ class VoiceTurnMixin:
             self.answer_status.pop(old_key, None)
             self.slow_ack_owners.pop(old_key, None)
         turn = VoiceTurn(envelope, epoch, turn_key, loop, feedback_revision)
+        if envelope.wake_context:
+            from jshi.situation.field_watches import speech_actions
+            _, refs = speech_actions((), None, envelope.wake_context)
+            if refs:
+                self._watch_turns[turn_key] = refs
         self._turn_metrics(turn, preparation_started, preparation_finish_ms)
         plan_ready = self._make_plan_ready(turn)
         self._schedule_waiting_ack(turn, preparation_route)
@@ -478,27 +484,100 @@ class VoiceTurnMixin:
         if self.pending_plans and self.delivery.snapshot().get('state') in {None, 'completed', 'failed', 'stopped'}:
             await self._next_plan()
 
+    async def _begin_early_main(self, turn, text):
+        # The complete plan may already have arrived while this callback waited
+        # on the event loop. In that case only the complete plan owns delivery.
+        if getattr(turn, 'emitted', False):
+            return
+        prior = self._prior_speech(turn.turn_key)
+        # Completed acknowledgments already have stable receipts. _start_plan
+        # can trim their opening now, before the rest of the plan arrives.
+        can_continue = prior is None
+        if prior:
+            work = self.slow_work.by_key[turn.turn_key]
+            can_continue = (prior.state == 'completed' and self._is_waiting_ack(self.reply_epochs.get(prior.reply_id))
+                            and prior.object_id == work.owner == turn.envelope.speaker.object_id
+                            and not work.needs_coverage_review and not turn.envelope.overlap
+                            and not any(u.overlap or u.speaker.object_id != work.owner
+                                        for u in turn.envelope.current_utterances))
+        if (self.closed or turn.epoch != self.epoch or turn.turn_key in self.retired_turns
+                or not can_continue
+                or not self._slow_delivery_allowed(turn.turn_key)
+                or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}):
+            if getattr(turn, 'verbal_claim', None) == text:
+                turn.verbal_claim = None
+                turn.verbal_started = False
+            return
+        self._early_main_claim = {'turn_key': turn.turn_key, 'text': text, 'reply_id': ''}
+        speaker = turn.envelope.speaker
+        targets = () if speaker.method in {'unassigned_audio', 'voice_scene'} else (speaker.object_id,)
+        await self._start_main_verbal(turn, (ResponseItem('verbal', text, targets),))
+
+    def _prior_speech(self, key):
+        """Only the same main turn can inherit its acknowledgment or interrupted quick reply."""
+        if key not in self.slow_work.by_key:
+            return None
+        ids = set(self.reply_input_ids.get(key, ()))
+        for ack, owner in self.slow_ack_owners.items():
+            if owner == key and ids == set(self.reply_input_ids.get(ack, ())):
+                return self.reply_records.get(ack)
+        for call in self.voice_timings.get(key, (None, {}))[1].get('jev_calls', ()):
+            if call.get('early_interrupted') and ids and ids == set(call.get('input_ids', ())):
+                return self.reply_records.get(call['prompt_activity_id'] + '-early')
+        return None
+
     async def _start_main_verbal(self, turn, items):
+        spoken = '\n'.join(i.text for i in items)
+        claim = getattr(self, '_early_main_claim', None)
+        if claim and claim['turn_key'] != turn.turn_key:
+            claim = None
+        if claim and claim['text'] == spoken and self._early_delivery_valid(claim):
+            return
+        if getattr(turn, 'verbal_claim', None) not in (None, spoken):
+            if claim:
+                self._early_main_claim = None
+                await self._stop_claimed_reply(claim)
+        turn.verbal_claim = spoken
         if not self._slow_delivery_allowed(turn.turn_key):
             self._hold_slow_delivery(turn.turn_key, 'verbal', self._start_main_verbal, turn, items)
             return
+        if claim and claim.get('text') == spoken:
+            if claim.get('reply_id') == 'pending':
+                return
+            claim['reply_id'] = 'pending'
         envelope = turn.envelope
-        spoken = '\n'.join(i.text for i in items)
         targets = {target for i in items for target in i.target_ids}
         if len(targets) <= 1 and not (envelope.overlap or any(u.overlap for u in envelope.current_utterances)):
             await self._prepare_spoken_face_question(spoken, turn.turn_key, turn.epoch,
-                envelope.visual_snapshot_id, envelope.visual_field_anchor)
+                envelope.visual_snapshot_id, envelope.visual_field_anchor,
+                still_current=lambda: turn.verbal_claim == spoken)
+            if turn.verbal_claim != spoken:
+                return
         work = self.slow_work.by_key[turn.turn_key]
         await self._start_plan(items, work.owner, turn.epoch, turn.turn_key)
 
     def _schedule_waiting_ack(self, turn, preparation_route):
+        from jshi.voice.wait_ack import ack_context, interrupted_context
+        notes = []
+        current_ids = turn.current_ids or {turn.envelope.input_id}
+        for call in turn.envelope.jev_calls:
+            ids = set(call.get('input_ids', ()))
+            if ids and not ids.intersection(current_ids):
+                continue
+            if call.get('early_interrupted'):
+                receipt = self.reply_records.get(call['prompt_activity_id'] + '-early')
+                if receipt:
+                    notes.append(interrupted_context(receipt.snapshot()))
+            elif call.get('waiting_ack_started'):
+                receipt = self.reply_records.get(call.get('waiting_ack_key'))
+                notes.append(ack_context(call['waiting_reply'], completed=bool(
+                    receipt and len(receipt.completed) == len(receipt.texts))))
+        if notes:
+            turn.envelope = replace(turn.envelope, delivery_context='\n'.join(
+                filter(None, (turn.envelope.delivery_context, *dict.fromkeys(notes)))))
+            return
         if len(turn.envelope.jev_calls) == 1:
             call = turn.envelope.jev_calls[0]
-            if call.get('waiting_ack_started'):
-                from jshi.voice.wait_ack import ack_context
-                turn.envelope = replace(turn.envelope, delivery_context='\n'.join(filter(None,
-                    (turn.envelope.delivery_context, ack_context(call['waiting_reply'])))))
-                return
             if call.get('waiting_ack_considered') or call.get('expression_claim'):
                 # The speech handoff already used or declined this opportunity.
                 return
@@ -508,7 +587,6 @@ class VoiceTurnMixin:
                     and not self.pending_voice and not turn.envelope.overlap
                     and not self.output_disconnected
                     and self.delivery.snapshot().get('state') not in {'playing', 'paused', 'queued'}):
-                from jshi.voice.wait_ack import ack_context
                 turn.envelope = replace(turn.envelope, delivery_context='\n'.join(filter(None,
                     (turn.envelope.delivery_context, ack_context(brief)))))
                 ack_key = (turn.epoch, -turn.turn_key[1])
@@ -570,9 +648,22 @@ class VoiceTurnMixin:
                 if turn.envelope.tool_event_ids:
                     call = self.process.experience_tool_results
                     args = (self.subject_id, turn.envelope.speaker.object_id, turn.envelope.tool_event_ids)
+                def early_verbal(text):
+                    sentence = (text or '').strip()
+                    if (not sentence or getattr(turn, 'verbal_claim', None)
+                            or any(c.get('silent_operation') for c in turn.envelope.jev_calls)
+                            or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}):
+                        return
+                    turn.verbal_claim = sentence
+                    def schedule():
+                        task = asyncio.create_task(self._begin_early_main(turn, sentence))
+                        self.background_tasks.add(task)
+                        task.add_done_callback(self.background_tasks.discard)
+                    turn.loop.call_soon_threadsafe(schedule)
                 result = call(*args, envelope=turn.envelope,
                     objects={u.speaker.label:u.speaker.object_id for u in (*turn.envelope.utterances, *turn.envelope.current_utterances) if u.speaker.status in {"introduced", "recognized"}},
-                    resolved_speaker=self.identities.candidate(turn.envelope.speaker), on_voice_plan=plan_ready,
+                    resolved_speaker=self.identities.candidate(turn.envelope.speaker), on_verbal=early_verbal,
+                    on_voice_plan=plan_ready,
                     on_phase=phase_ready,
                     defer_write=True, code_restore=self.restore_codes,
                     preparation_context=preparation_context, light_finalize=prepared is not None,
@@ -645,6 +736,7 @@ class VoiceTurnMixin:
                         time(),
                         speaker_label=turn.envelope.speaker.label,
                         speaker_id=turn.envelope.speaker.object_id,
+                        speaker_status=turn.envelope.speaker.status,
                         user_text=turn.envelope.text,
                         reply_text=verbal,
                     )

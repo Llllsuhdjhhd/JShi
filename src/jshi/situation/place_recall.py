@@ -75,21 +75,25 @@ def remember(db, profile, subject, records):
 
 
 def recognize(store, subject, row, meta, ask):
-    if row['source'] not in ('慢看', '固定场景') or not meta.get('evidence'):
+    if row['source'] not in ('慢看', '固定场景'):
         return None
+    if not meta.get('evidence'):
+        return {'place_recall': 'no_evidence'}
     with store._transaction() as db:
         candidates = db.execute(
             '''select v.profile,v.frame,v.vector,v.description,p.name,p.anchor,p.category,
                     p.relation,parent.name as parent from field_place_views v join field_profiles p on v.profile=p.id
-                    left join field_profiles parent on parent.id=p.parent where v.subject=? and p.active=1''',
+                    left join field_profiles parent on parent.id=p.parent
+                    where v.subject=? and p.active=1 and p.kind='place'
+                      and coalesce(p.category,'') not in ('人物', '人物档案')''',
             (subject,),
         ).fetchall()
         if not candidates:
-            return None
+            return {'place_recall': 'no_reference'}
         frame = meta.get('sample_frame') or meta['evidence'][0]
         pixels = image(db, subject, frame)
         if not pixels or not (values := vector(pixels)):
-            return None
+            return {'place_recall': 'no_pixels'}
         cur_desc = meta.get('原描述') or row['text']
         cur_tokens = _text_tokens(cur_desc)
         known_place = str(meta.get('place_name') or '').strip()
@@ -141,8 +145,10 @@ def recognize(store, subject, row, meta, ask):
     }
     answer = checked(lambda p, **k: ask(p, images=images, **k), TASK, material, schema)
     code = answer['所在']
+    matched = aliases.get(code, '')
     return {
-        'recognized_unit': aliases.get(code, ''),
+        'recognized_unit': matched,
         'unit_name': prompts.get(code, {}).get('称呼', ''),
         'unit_basis': answer['支持与反证'],
+        'place_recall': 'matched' if matched else 'unknown',
     }

@@ -192,7 +192,9 @@ class FaceReferences:
                                   (subject, *faces)))
 
     def bind(self, subject, face, object_id, *, basis, frame="", reason="", other_faces=()):
-        if not object_id or basis not in ('main_visual_association', 'spoken_identity_confirmation', 'manual'):
+        if not object_id or basis not in (
+            'main_visual_association', 'spoken_identity_confirmation', 'field_identity_confirmation', 'manual',
+        ):
             raise ValueError('explicit visual identity association required')
         with self.lock, sqlite3.connect(self.path) as c:
             c.execute('begin immediate')

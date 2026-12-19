@@ -241,6 +241,7 @@ class VoiceJudgmentMixin:
             own_stop = record.get('control_applied') and record.get('applied_epoch') == self.epoch
             work_input = record.get('reviewed_work') or any(u.input_id in self.waiter_rechecks for u in utterances)
             invalid_handoff = (work_input and not causes and not self.judge_pending
+                               and not any(s.get('status') == 'retried' for s in record.get('stages', ()))
                                and any(u.input_id not in self.unsettled_work_inputs for u in utterances)
                                and (record.get('work_error') or record.get('failure_kind') == 'output_schema'))
             if (not self.closed and (invalid_handoff or causes and causes <= {'generation', 'epoch', 'playback'}
@@ -303,8 +304,13 @@ class VoiceJudgmentMixin:
         with (writers.writing(self.subject_id, '快思考判断新输入，可提议更新环境场',
                               (u.input_id for u in utterances), ' / '.join(u.text for u in utterances),
                               base=reading.snap['revision'] if reading else None) if writers else nullcontext()):
-            attempt = await self._judge_call(judgment, entry_job, retry_labels)
+            try:
+                attempt = await self._judge_call(judgment, entry_job, retry_labels)
+            except BaseException:
+                await self._retract_early_speech()
+                raise
         if attempt is None:
+            await self._retract_early_speech()
             return await self._judge(utterances, speaker, overlap, judgment.envelope, retry_labels=False)
         return await self._judge_record(judgment, attempt, schedule_scope)
 
@@ -686,7 +692,23 @@ class VoiceJudgmentMixin:
                              if c.get('names') and c.get('source') in ('voiceprint','personal_classifier')]
                     self.recent_scene_voice = ((scoped['field_stream'], scoped['start_seq']), u.recorded_end_at_ms/1000,
                                                {'原话':u.text[:160], '声音候选':judgment.names[:6],
-                                                '重叠声音':bool(judgment.overlap or u.overlap)})
+                                                '重叠声音':bool(judgment.overlap or u.overlap)}, u.input_id)
+
+    def _early_permission(self, judgment):
+        short = judgment.delivery.get('short_chat') or {}
+        speakers = {u.speaker.object_id for u in judgment.utterances}
+        if (short.get('allowed') is not True or self.closed or self.output_disconnected
+                or judgment.delivery.get('state') not in {'idle', 'completed'}
+                or judgment.delivery.get('slow_work') or judgment.overlap
+                or any(u.overlap or u.speaker.method == 'visual_scene' for u in judgment.utterances)
+                or len(speakers) != 1 or not judgment.speaker.object_id
+                or judgment.speaker.object_id not in speakers):
+            return False
+        if short.get('scope') == 'general':
+            return not short.get('person') and not short.get('recent') and len(judgment.utterances) == 1
+        return (short.get('scope') == 'person'
+                and self.code_owner.get(short.get('person_code')) == judgment.speaker.object_id
+                and self.direct_replies.context(self.subject_id, speakers)['allowed'])
 
     async def _judge_call(self, judgment: JudgeMaterial, entry_job, retry_labels) -> JudgeRun | None:
         delivery = judgment.delivery
@@ -747,6 +769,12 @@ class VoiceJudgmentMixin:
                 if reviewed_reply and not self.delivery.accepts(reviewed_reply):
                     playback_changed = True
                     return False
+                claim = getattr(self, '_early_claim', None)
+                if (result.control == 'redirect' and claim and claim.get('activity_id') == prompt_activity_id
+                        and not reviewed_reply and judgment.delivery.get('state') in {'idle', 'completed'}):
+                    # The newly streamed answer is not the old reply being redirected.
+                    entry_result = replace(result, control_applied=True, applied_epoch=self.epoch)
+                    return self.epoch
                 await self.stop('semantic_' + result.control)
                 validity['epoch'] = self.epoch
                 entry_result = replace(result, control_applied=True, applied_epoch=self.epoch)
@@ -773,11 +801,49 @@ class VoiceJudgmentMixin:
                              activity_id=prompt_activity_id):
                 return decide()
 
+        def on_spoken(text):
+            import re
+            sentence = (text or '').strip()
+            if (not sentence or len(sentence) > 160 or not is_current() or not self._early_permission(judgment)
+                    or re.search(r'(?<![A-Za-z0-9_])[PS]\d+(?![A-Za-z0-9_])', sentence)
+                    or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}
+                    or getattr(self, '_early_claim', None)):
+                return False
+            claim = {'text': sentence, 'ids': [u.input_id for u in judgment.utterances],
+                     'activity_id': prompt_activity_id, 'turn_key': prompt_activity_id + '-early',
+                     'drop': False, 'reply_id': ''}
+            self._early_claim = claim
+
+            def start():
+                if claim is not self._early_claim or claim['drop']:
+                    return
+                task = asyncio.create_task(self._speak_early_reply(
+                    sentence, judgment.speaker.object_id, validity['epoch'], judgment, prompt_activity_id))
+                self.background_tasks.add(task)
+                task.add_done_callback(self.background_tasks.discard)
+            loop.call_soon_threadsafe(start)
+            return True
+
+        async def retract_unplayed():
+            # Check the player receipt and invalidate this plan on its owning loop
+            # before allowing another generation for the same inputs.
+            claim = getattr(self, '_early_claim', None)
+            if not claim or claim.get('activity_id') != prompt_activity_id or not is_current():
+                return False
+            reply = self.reply_records.get(claim['turn_key'])
+            if reply and (reply.started_at_ms is not None or reply.completed or reply.state == 'stopped'):
+                return False
+            await self._retract_early_speech()
+            return True
+
         def decide():
             if hasattr(self.jev, "decide_batch"):
                 if isinstance(self.jev, VoiceJEV) and type(self.jev).decide_batch is VoiceJEV.decide_batch:
                     return gate_snapshot.decide_batch(self.subject_id, judgment.batch, judgment.context, delivery,
-                                                 overlap=judgment.overlap, on_request=capture_request, on_entry=on_entry, is_current=is_current)
+                                                 overlap=judgment.overlap, on_request=capture_request, on_entry=on_entry,
+                                                 is_current=is_current, on_spoken=on_spoken,
+                                                 retract_unplayed=lambda: asyncio.run_coroutine_threadsafe(
+                                                     retract_unplayed(), loop).result())
                 return self.jev.decide_batch(self.subject_id, judgment.batch, judgment.context, delivery, overlap=judgment.overlap)
             legacy_delivery = self._single_jev_context(delivery, judgment.context, judgment.utterances, judgment.cutoff)
             decision = self.jev.decide(self.subject_id, "\n".join(item["text"] for item in judgment.batch),
@@ -897,10 +963,6 @@ class VoiceJudgmentMixin:
                 record['reviewed_reply_id'] = (judgment.snapshot or {}).get('reply_id', '')
         if record['failure_kind'] == 'stale' or set(attempt.stale_causes) - {'entry_job'}:
             record['stale_causes'] = attempt.stale_causes
-        self.trace_voice_stage('jev_attempt_finished', input_ids=record['input_ids'],
-            activity_id=attempt.prompt_activity_id, elapsed_ms=record['ms'],
-            stale_causes=attempt.stale_causes, timed_out=record['timed_out'],
-            failure_kind=record['failure_kind'])
         if judgment.situation and (result.field_feedback or getattr(result, 'watch_updates', ()) or result.situation_update or result.question_update):
             from jshi.voice.situation import apply_entry, audio_owners
             def write_situation():
@@ -942,15 +1004,49 @@ class VoiceJudgmentMixin:
             record['action'] = 'stop'
             decision = InterruptDecision('stop', record['decision_reason'] or 'withheld stop')
             result = replace(result, control='stop', action='stop', route='background', reason=decision.reason)
+        ids = {u.input_id for u in judgment.utterances}
+        claim = getattr(self, '_early_claim', None)
+        early_handled = bool(
+            claim and claim.get('activity_id') == attempt.prompt_activity_id
+            and set(claim['ids']) == ids and self._early_permission(judgment)
+            and not attempt.stale_causes and not attempt.timed_out and not record['failure_kind']
+            and not result.model_error and not result.routing_error
+            and result.judged and result.route == 'self_reply' and result.control != 'stop'
+            and result.direct_reply == claim['text'] and self._early_delivery_valid(claim)
+        )
+        early_degraded = early_handled and any(
+            stage.get('overlong_explanations') or stage.get('discarded_annotations')
+            for stage in result.stage_records)
+        if early_handled:
+            self._early_claim = None
+            record.update(early_speech_degraded=early_degraded, direct_reply=result.direct_reply,
+                          route='self_reply', fast_expression_handled=True, accepted_early_key=claim['turn_key'])
+            self.direct_replies.accept(self.subject_id, judgment.speaker.object_id,
+                '\n'.join(u.text for u in judgment.utterances), result.direct_reply,
+                include_reply=False, allow_general=judgment.delivery['short_chat'].get('scope') == 'general')
+        self.trace_voice_stage('jev_attempt_finished', input_ids=record['input_ids'],
+            activity_id=attempt.prompt_activity_id, elapsed_ms=record['ms'],
+            stale_causes=attempt.stale_causes, timed_out=record['timed_out'],
+            failure_kind=record['failure_kind'], degraded=early_degraded)
         await self.emit('jev_completeness', utterance_complete=result.utterance_complete, control=record['control'],
                         route=record.get('route') or result.route, input_ids=[u.input_id for u in judgment.utterances],
-                        failed=bool(result.model_error or result.routing_error or attempt.timed_out),
+                        failed=bool((result.model_error or result.routing_error or attempt.timed_out) and not early_degraded),
+                        degraded=early_degraded,
                         failure_kind=record['failure_kind'], stale_causes=record.get('stale_causes', []),
                         fallback_to_main=attempt.text_fallback,
                         main_input_ids=[u.input_id for n, u in enumerate(judgment.utterances, 1)
                                         if f'I{n}' in result.process_refs], at_ms=time()*1000)
-        record['direct_reply'] = result.direct_reply if not attempt.timed_out else ''
-        record['waiting_reply'] = result.waiting_reply if not attempt.timed_out else ''
+        if not early_handled:
+            record['direct_reply'] = result.direct_reply if not attempt.timed_out else ''
+            final_spoken = '' if (attempt.stale_causes or attempt.timed_out or result.model_error or result.routing_error) else record['direct_reply']
+            await self._settle_early_speech(judgment, final_spoken)
+        # A retracted stream may already have reached the loudspeaker. Never send
+        # its pending tail as a delivery fact or schedule a second acknowledgement.
+        early = self.reply_records.get(attempt.prompt_activity_id + '-early')
+        if (not early_handled and result.route == 'main' and early
+                and (early.completed or early.started_at_ms is not None)):
+            record['early_interrupted'] = True
+        record['waiting_reply'] = result.waiting_reply if not attempt.timed_out and not record.get('early_interrupted') else ''
         record['front_choice'] = result.front_choice
         record['route'] = record.get('route') or result.route
         record['shared_scene_revision'] = list(judgment.shared_revision)
@@ -971,12 +1067,12 @@ class VoiceJudgmentMixin:
                 self.input_records[u.input_id]['jev_finished_at'] = monotonic()
                 self.stamp_pipeline(u.input_id, jev_finished_at_ms=jev_finished_at_ms)
         await self.publish_pipeline(u.input_id for u in judgment.utterances if u.input_id)
-        if (attempt.timed_out or result.model_error) and monotonic() - self._last_jev_notice >= 30:
+        if (attempt.timed_out or result.model_error) and not early_degraded and monotonic() - self._last_jev_notice >= 30:
             self._last_jev_notice = monotonic()
             categories = {'billing':'计费失败', 'authentication':'认证或权限失败', 'rate_limit':'限流',
                           'timeout':'超时', 'transport':'网络连接失败', 'provider_http':'服务请求失败',
                           'output_json':'JSON解析失败', 'output_schema':'输出格式不符合约定',
-                          'routing':'路由校验失败', 'stale':'材料已过期', 'cooldown':'接口冷却中'}
+                          'identity':'人物校验失败', 'routing':'路由校验失败', 'stale':'材料已过期', 'cooldown':'接口冷却中'}
             if attempt.timed_out and result.judged and record['route'] == 'main' and not attempt.text_fallback:
                 message = '已将入口选定的原话交主认知；后续快思考处理超时。'
             else:

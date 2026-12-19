@@ -99,6 +99,7 @@ class FieldInbox:
         *,
         speaker_label='',
         speaker_id='',
+        speaker_status='',
         user_text='',
         reply_text='',
     ):
@@ -115,14 +116,17 @@ class FieldInbox:
             parts.append(f'匠石回复：{r_clean[:120]}')
         text = '；'.join(parts)[:240]
         sid = str(speaker_id or '').strip()
-        owners = {sid: '本句已确认发言人'} if sid and not sid.startswith('input:') else {}
+        # Only a speaker the program has already confirmed becomes an experience anchor.
+        confirmed = speaker_status in ('recognized', 'confirmed', 'introduced')
+        owners = {sid: speaker_label or '已确认发言人'} if sid and confirmed and not sid.startswith('input:') else {}
         self.submit(
             subject,
             session,
             '交谈陈述',
             f'turn:{event_id}',
             at,
-            {EVENTS: text, 'evidence': [str(event_id)], 'owners': owners},
+            {EVENTS: text, 'evidence': [str(event_id)], 'owners': owners,
+             'speaker_status': speaker_status, 'speaker_object': sid if owners else ''},
         )
 
     def feedback(self, subject, session, source, event, snap, frozen, refs, feedback):
@@ -253,6 +257,22 @@ class FieldInbox:
                 pass
         return changed
 
+    def reserve_watch_speech(self, subject, session, refs, reply_id):
+        with self.store._transaction(write=True) as db:
+            return field_watches.reserve_speech(db, subject, session, refs, reply_id)
+
+    def release_unsent_watch_speech(self, subject, session, reply_id):
+        if not reply_id:
+            return
+        with self.store._transaction(write=True) as db:
+            db.execute("update field_watches set delivery_id='' where subject=? and session=? "
+                       "and delivery_id=? and status in (?,?)",
+                       (subject, session, reply_id, field_watches.OPEN, field_watches.READY))
+
+    def complete_watch_speech(self, subject, session, reply_id, note):
+        with self.store._transaction(write=True) as db:
+            return field_watches.complete_speech(db, subject, session, reply_id, note)
+
     def resolve_watch(self, subject, session, watch_id, *, status=field_watches.DONE, note=''):
         if not subject or not session or not watch_id:
             return False
@@ -261,11 +281,12 @@ class FieldInbox:
 
 
 class EnvironmentField(FieldInbox):
-    def __init__(self, store, ask, slow_ask, *, original=None, session_for_time=None, on_error=None, trajectory_reader=None, on_commit=None):
+    def __init__(self, store, ask, slow_ask, *, original=None, session_for_time=None, on_error=None, trajectory_reader=None, on_commit=None, profile_repo=None, bind_face=None):
         super().__init__(store, original=original)
         self.trajectory_reader = trajectory_reader
         self.on_commit = on_commit
         self.ask, self.slow_ask = ask, slow_ask
+        self.profile_repo, self.bind_face = profile_repo, bind_face
         self.session_for_time, self.on_error = session_for_time, on_error
         self.closed = False
         self.threads = []
@@ -357,6 +378,8 @@ class EnvironmentField(FieldInbox):
                         subject,
                         self.ask,
                         max_items=4 if getattr(self.ask, '_local_mlx', False) else None,
+                        profile_repo=self.profile_repo,
+                        bind_face=self.bind_face,
                     )
                     self.experience_failures = 0
                 elif kind == 'portrait':
@@ -397,12 +420,14 @@ class EnvironmentField(FieldInbox):
                     self.review_retry = time() + 30
                 else:
                     ids = [i for r in rows for i in r.get('members', [r['id']])]
+                    from jshi.skill.base import SkillError
+                    isolate = isinstance(exc, (ValueError, SkillError))
                     with self.store._transaction(write=True) as db:
                         db.execute(
-                            """update field_inputs set attempts=attempts+1,last_error=?,isolated_retry=?,
+                            """update field_inputs set attempts=attempts+1,last_error=?,isolated_retry=max(isolated_retry,?),
                             retry=?+min(30,3*(attempts+1)) where done=0 and id in
                             (select value from json_each(?))""",
-                            (str(exc)[:240], int(isinstance(exc, ValueError)), time(), journal.pack(ids)),
+                            (str(exc)[:240], int(isolate), time(), journal.pack(ids)),
                         )
                         from jshi.models.mlx_scheduler import LocalQueueBusy
                         from jshi.models.routing import ProviderFailure
@@ -465,7 +490,7 @@ class EnvironmentField(FieldInbox):
             if att >= 3:
                 to_drop.append((journal.pack([{'操作': '失败放弃'}]), rid))
                 continue
-            if sess != latest_session.get(subj) and (now - rec) > 60.0:
+            if sess != latest_session.get(subj) and (now - rec) > 60.0 and src != '交谈陈述':
                 to_drop.append((journal.pack([{'操作': '过期跳过', '原因': '旧会话已结束'}]), rid))
                 continue
             if urg:
@@ -529,6 +554,13 @@ class EnvironmentField(FieldInbox):
                 ).fetchone()
                 if portrait:
                     return ('portrait', portrait['subject'], [dict(portrait)]), None
+            if lane == 'review' and now >= self.review_retry:
+                claim = db.execute(
+                    "select subject from field_identity_claims where status='pending' and attempts<3 "
+                    "order by id limit 1"
+                ).fetchone()
+                if claim:
+                    return ('experience', claim['subject'], []), None
             if lane == 'review' and now >= self.review_retry and (row := field_experience.due(db, now)):
                 latest_active = db.execute(
                     "select max(received) from field_inputs where subject=? and (source='交谈陈述' or urgent=1)",
@@ -665,6 +697,7 @@ class EnvironmentField(FieldInbox):
             )
             journal.attach_events(db, subject, session, targets)
             period, predecessors = continuity.recent(db, subject, session, latest, targets)
+            fulfilled = field_watches.recent_speech(db, subject, session, latest)
             history = field_experience.recall(db, subject, field_experience.anchors(metas.values()), layer='field')
             past = {}
             if not facts:
@@ -804,6 +837,8 @@ class EnvironmentField(FieldInbox):
             evidence[key] = item
         material = {'旧场': {k: journal.describe_fact(r) for k, r in targets.items()}, '新材料': evidence}
         material['近半小时变化'] = period
+        if fulfilled:
+            material['本场已播完的约定回应'] = fulfilled
         if segments:
             material['轨迹段'] = continuity.show_segments(segments, latest)
         if tracker and tracker['captured'] <= latest:
@@ -847,6 +882,13 @@ class EnvironmentField(FieldInbox):
             self._first_view(batch, answer)
 
         committed = False
+        labels = {
+            owner: name.strip()
+            for meta in metas.values()
+            for owner, name in (meta.get('owners') or {}).items()
+            if owner and isinstance(name, str) and name.strip()
+            and name.strip() not in ('本句已确认发言人', '已确认人物')
+        }
         with self.store._transaction(write=True) as db:
             if db.execute(
                 'select count(*) from field_inputs where done=0 and id in (select value from json_each(?))',
@@ -857,7 +899,9 @@ class EnvironmentField(FieldInbox):
                     db.execute(
                         'update field_inputs set meta=? where id=?', (journal.pack(meta), batch[key]['id'])
                     )
-                committed = bool(journal.commit_field(db, subject, session, batch, targets, answer, base))
+                committed = bool(journal.commit_field(
+                    db, subject, session, batch, targets, answer, base, labels=labels
+                ))
         _, watch_ready = self._evaluate_watches(subject, session, batch, metas, latest)
         if (committed or watch_ready) and self.on_commit:
             try:

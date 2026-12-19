@@ -1,43 +1,81 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#101310"><title>匠石 · 手机连接器</title>
+<meta name="theme-color" content="#090f14"><title>匠石 · 手机连接器</title>
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="manifest" href="/phone.webmanifest"><link rel="stylesheet" href="/phone_face.css">
-<style>
-:root{color-scheme:dark;font:16px/1.45 -apple-system,BlinkMacSystemFont,sans-serif;color:#f6f7f2;background:#101310}
-*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0}main{position:relative;height:100vh;height:100dvh;overflow:hidden;isolation:isolate}
-button,select,input{font:inherit}button,summary,select{cursor:pointer}button{color:inherit;border:1px solid #ffffff40;border-radius:24px;background:#222823ed;min-height:44px;padding:8px 16px}
-button:disabled{opacity:.42}button:focus-visible,summary:focus-visible{outline:3px solid #b4ee95}button[aria-pressed=true],.primary{background:#c9f0ac;color:#162312;border-color:transparent}
-#stage,#camEmpty{position:absolute;inset:0;display:grid;place-items:center;background:#101310}
-#camEmpty{color:#a4aea5;font-size:15px}
-#confirmFrame{position:absolute;z-index:2;bottom:calc(max(12px,env(safe-area-inset-bottom)) + 58px);left:50%;transform:translateX(-50%)}
-#sensor,#preview{grid-area:1/1}#sensor{width:100%;height:100%;object-fit:contain;pointer-events:none;visibility:visible}
-#preview{z-index:1;width:min(100vw,calc(100vh * var(--ratio,1)));width:min(100vw,calc(100dvh * var(--ratio,1)));height:auto;max-height:100%;background:#101310;touch-action:none}
-header,footer,#gate,#settings,#notice{position:absolute;z-index:2}
-header{top:max(12px,env(safe-area-inset-top));left:max(14px,env(safe-area-inset-left));right:max(14px,env(safe-area-inset-right));display:flex;justify-content:space-between;align-items:center;pointer-events:none}
-header button{pointer-events:auto}#state{padding:7px 12px;border-radius:20px;background:#141914d9;font-size:13px;font-weight:600}
-#state::before{content:'';display:inline-block;width:7px;height:7px;margin-right:7px;border-radius:100%;background:#9ba49b}main.online #state::before{background:#b5e99a}
-footer{bottom:max(12px,env(safe-area-inset-bottom));left:0;right:0;display:flex;justify-content:center;gap:7px;align-items:center}
-footer button{font-size:14px;min-width:74px}#gate,#settings{background:#1a201cf5;box-shadow:0 8px 40px #0005;border:1px solid #ffffff29;border-radius:20px;padding:20px}
-#gate{width:min(88%,335px);top:50%;left:50%;transform:translate(-50%,-50%)}h1{font-size:22px;margin:0 0 8px}#detail{font-size:14px;color:#c3cbc1;margin:0 0 18px}
-#pair{display:grid;gap:8px}input,select{width:100%;border:1px solid #59625a;border-radius:8px;background:#101510;color:inherit;padding:8px}#code{font-size:20px;letter-spacing:.15em}#connect{width:100%}
-#settings{right:max(12px,env(safe-area-inset-right));top:calc(max(12px,env(safe-area-inset-top)) + 50px);width:min(340px,94vw);max-height:calc(100% - 140px);overflow:auto}
-#settings label{display:grid;grid-template-columns:1fr 1.4fr;align-items:center;gap:6px;margin-bottom:10px}
-#settings small,#camHint{color:#bfcbbe;font-size:13px}#frameTools{margin:12px 0}#settings button{font-size:14px;padding:7px 12px}#notice{bottom:calc(max(12px,env(safe-area-inset-bottom)) + 54px);left:50%;transform:translateX(-50%);width:max-content;max-width:88%;padding:5px 12px;border-radius:10px;background:#1d231ef2;font-size:14px}#notice:empty{display:none}
-@media(max-height:500px){footer{right:max(12px,env(safe-area-inset-right));left:auto}#settings{max-height:calc(100% - 90px)}}
-</style></head><body><main id="app">
-<div id="camEmpty">摄像头已关闭</div>
-<div id="stage" hidden><video id="sensor" muted playsinline autoplay disablepictureinpicture aria-hidden="true"></video><canvas id="preview" width="640" height="360" aria-label="完整取景与遮蔽预览"></canvas><button id="confirmFrame" class="primary" hidden>确认并传画面</button></div>
-<header><span id="state" role="status">未连接</span><div class="phone-modes"><button id="faceOptions" aria-controls="faceSettings">机器人表情</button><button id="options" aria-expanded="false" aria-controls="settings" hidden>设置</button></div></header>
-<section id="gate"><h1>匠石采集设备</h1><p id="detail">正在连接主机…</p><form id="pair" hidden><label for="code">主机配对码</label><input id="code" required pattern="[0-9]{8}" maxlength="8" inputmode="numeric" autocomplete="one-time-code"><button class="primary" name="mode" value="device">配对并连接</button><button name="mode" value="face">仅配对表情联动</button></form><button id="connect" class="primary" hidden>启用手机设备</button></section>
-<footer id="toolbar" hidden><button id="unlockAudio" hidden>启用手机声音</button><button id="mute" aria-pressed="false">麦克风</button><button id="camera">摄像头</button><button id="switchLens">翻转镜头</button></footer>
-<div id="notice" role="status"></div>
-<section id="settings" hidden><label>发送分辨率<select id="resolution"><option value="640">640 px</option><option value="1280" selected>1280 px</option><option value="1920">1920 px</option></select></label>
-<label>摄像头传图间隔<select id="interval"><option value=".5">0.5 秒</option><option value="1">1 秒</option><option value="2" selected>2 秒</option><option value="5">5 秒</option><option value="10">10 秒</option></select></label>
-<div id="frameTools" hidden><small id="camState"></small><p id="camHint"></p><button id="mask" aria-pressed="false">画遮蔽区</button> <button id="undo">撤销遮蔽</button> <button id="sendFrame">恢复发送</button></div>
-<small id="network"></small><p><button id="disconnect">断开设备</button></p></section>
+<link rel="stylesheet" href="/phone.css">
+</head><body>
+<svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+  <symbol id="stone" viewBox="0 0 48 48">
+    <path fill="#80f1d3" d="m23 3 20 11-1 20-18 11L5 34V14Z"/>
+    <path fill="#47bfa8" d="m5 14 19 10v21L5 34Z"/><path fill="#2a847e" d="M24 24 43 14l-1 20-18 11Z"/>
+    <path fill="#c1f9e2" d="m5 14 18-11 6 4-17 11Z"/>
+    <rect x="12" y="17" width="24" height="16" rx="7" fill="#08151c"/>
+    <path d="M19 23v4m10-4v4" stroke="#9affdf" stroke-width="3.2" stroke-linecap="round"/>
+  </symbol>
+  <symbol id="robot" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="14" rx="5"/><path d="M12 3v3m-4 6v2m8-2v2M1 11v4m22-4v4"/></symbol>
+  <symbol id="tune" viewBox="0 0 24 24"><path d="M3 7h4m5 0h9M3 17h10m5 0h3"/><circle cx="9.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></symbol>
+  <symbol id="mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v4m-3 0h6"/></symbol>
+  <symbol id="video" viewBox="0 0 24 24"><rect x="2" y="5" width="14" height="14" rx="3"/><path d="m16 10 6-4v12l-6-4"/></symbol>
+  <symbol id="rotate" viewBox="0 0 24 24"><path d="M4 10a8.3 8.3 0 0 1 14-4l2 2m0-5v5h-5m5 6a8.3 8.3 0 0 1-14 4l-2-2m0 5v-5h5"/><circle cx="12" cy="12" r="2"/></symbol>
+  <symbol id="privacy" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m13-5v3a2 2 0 0 1-2 2h-3"/><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="cross" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+</svg>
+<main id="app">
+  <header>
+    <div class="brand"><svg aria-hidden="true"><use href="#stone"/></svg>匠石</div>
+    <span id="state" role="status">未连接</span>
+    <div class="phone-modes">
+      <button id="faceOptions" aria-label="机器人表情" aria-controls="faceSettings"><svg class="icon"><use href="#robot"/></svg></button>
+      <button id="options" aria-label="画面设置" aria-expanded="false" aria-controls="settings" hidden><svg class="icon"><use href="#tune"/></svg></button>
+    </div>
+  </header>
+  <div id="view">
+    <div id="camEmpty">
+      <div class="orb"><svg aria-hidden="true"><use href="#stone"/></svg></div>
+      <div class="idle"><h1 id="idleTitle">手机已连接</h1><p id="idleDetail"></p></div>
+    </div>
+    <section id="gate">
+      <h1 id="gateTitle">连接匠石</h1><p id="detail">正在连接主机…</p>
+      <form id="pair" hidden>
+        <input id="code" aria-label="八位主机配对码" placeholder="00000000" required pattern="[0-9]{8}" maxlength="8" inputmode="numeric" autocomplete="one-time-code">
+        <button class="primary" name="mode" value="device">配对并连接</button>
+        <button class="text" name="mode" value="face">仅配对表情联动</button>
+      </form>
+      <button id="connect" class="primary" hidden>启用手机设备</button>
+    </section>
+    <div id="stage" hidden>
+      <video id="sensor" muted playsinline autoplay disablepictureinpicture aria-hidden="true"></video>
+      <canvas id="preview" width="640" height="360" aria-label="完整取景与遮蔽预览"></canvas>
+    </div>
+  </div>
+  <div id="cameraBar" hidden><span id="camState" role="status"></span><span id="quality"></span></div>
+  <div id="actions">
+    <div id="notice" role="status"></div>
+    <button id="unlockAudio" hidden>启用手机声音</button>
+    <button id="confirmFrame" class="primary" hidden>确认并传画面</button>
+    <div id="maskTools" hidden><span>拖动框选遮蔽区</span><button id="undo">撤销</button><button id="doneMask" class="primary">完成</button></div>
+  </div>
+  <footer id="toolbar" hidden>
+    <button id="mute" aria-pressed="false"><span class="disc"><svg class="icon"><use href="#mic"/></svg></span><span id="muteLabel">静音</span></button>
+    <button id="camera"><span class="disc"><svg class="icon"><use href="#video"/></svg></span><span id="cameraLabel">摄像头</span></button>
+    <button id="switchLens"><span class="disc"><svg class="icon"><use href="#rotate"/></svg></span>翻转</button>
+    <button id="mask" aria-pressed="false"><span class="disc"><svg class="icon"><use href="#privacy"/></svg></span>遮蔽</button>
+  </footer>
+  <dialog id="settings" aria-labelledby="settingsTitle" hidden>
+    <div class="sheet">
+      <div class="sheet-head"><h1 id="settingsTitle">画面设置</h1><button id="closeSettings" aria-label="关闭设置" autofocus><svg class="icon"><use href="#cross"/></svg></button></div>
+      <label for="resolution"><span>发送分辨率<small id="imageSize">按画面长边设置</small></span>
+        <select id="resolution"><option value="640">640 px</option><option value="1280" selected>1280 px</option><option value="1920">1920 px</option></select></label>
+      <label for="interval"><span>采样间隔<small id="intervalHint"></small></span>
+        <select id="interval"><option value=".5">0.5 秒</option><option value="1">1 秒</option><option value="2" selected>2 秒</option><option value="5">5 秒</option><option value="10">10 秒</option></select></label>
+      <div id="frameTools" hidden><span id="camHint"></span><button id="sendFrame">恢复发送</button></div>
+      <div class="stats"><span id="network"></span><span id="reference"></span></div>
+      <button id="disconnect">断开设备</button>
+    </div>
+  </dialog>
 </main>
 <section id="faceSettings" aria-labelledby="faceTitle" hidden>
   <div class="face-settings-card">

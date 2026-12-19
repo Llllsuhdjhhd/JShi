@@ -9,7 +9,10 @@ def install_vision(app, process, subject_id, deliver, *, captures, record_presen
     from aiohttp import web
     vision = process.vision
     queue = asyncio.Queue(maxsize=1)
-    job = None
+    # An ordinary observation may be waiting for a conversation to finish.
+    # A measured return must still reach the independent quick reviewer.
+    returns = asyncio.Queue(maxsize=1)
+    jobs = {}
     last_session = None
     last_sample = {}
     from .video_history import VideoClip
@@ -298,7 +301,7 @@ def install_vision(app, process, subject_id, deliver, *, captures, record_presen
             raise web.HTTPBadRequest(text=str(exc))
         return web.json_response(result)
 
-    async def watch():
+    async def watch(queue):
         while True:
             _, environment, quiet = await queue.get()
             try:
@@ -312,23 +315,24 @@ def install_vision(app, process, subject_id, deliver, *, captures, record_presen
                 queue.task_done()
 
     async def start(app):
-        nonlocal job
         loop = asyncio.get_running_loop()
         def enqueue(s, quiet=False):
-            if job is None or job.done():
+            returning = (s.get('field') or {}).get('presence_change') in ('detected', 'recognized_again')
+            target = returns if returning else queue
+            if target not in jobs or jobs[target].done():
                 return
             session = captures.active
             capture_id = session.capture_id if session else None
-            if queue.full():
-                previous_capture, pending, pending_quiet = queue.get_nowait()
-                queue.task_done()
+            if target.full():
+                previous_capture, pending, pending_quiet = target.get_nowait()
+                target.task_done()
                 if quiet and not pending_quiet and capture_id == previous_capture:
                     s, quiet = pending, False
                 elif ((pending.get('field') or {}).get('initiative') and not (s.get('field') or {}).get('initiative')
                         and (pending.get('envelope') or {}).get('source') == (s.get('envelope') or {}).get('source')
                         and capture_id == previous_capture and time()-pending['captured'] < 12):
                     s, quiet = pending, pending_quiet
-            queue.put_nowait((capture_id, s, quiet))
+            target.put_nowait((capture_id, s, quiet))
         def update(snapshot):
             field = snapshot.get('field') or {}
             if record_presence and field.get('presence_change'):
@@ -343,15 +347,17 @@ def install_vision(app, process, subject_id, deliver, *, captures, record_presen
             loop.call_soon_threadsafe(enqueue, snapshot)
         vision.on_update = update
         vision.on_quiet_observation = lambda s: loop.call_soon_threadsafe(enqueue, s, True)
-        job = asyncio.create_task(watch())
+        for target in (queue, returns):
+            jobs[target] = asyncio.create_task(watch(target))
 
     async def close(app):
         vision.wants_scene_followup = None
         vision.on_update = None
         vision.on_quiet_observation = None
-        if job:
+        for job in jobs.values():
             job.cancel()
-            await asyncio.gather(job, return_exceptions=True)
+        await asyncio.gather(*jobs.values(), return_exceptions=True)
+        jobs.clear()
         await asyncio.to_thread(vision.close)
 
     app.on_startup.append(start)

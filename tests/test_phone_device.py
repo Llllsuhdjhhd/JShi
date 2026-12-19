@@ -62,7 +62,7 @@ def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path):
 
             assert '启用手机设备' in (await get('/'))[1]
             assert '进入全屏表情' in (await get('/'))[1]
-            for path in ('/phone_face.js', '/phone_face.css', '/phone_offline.js', '/phone.webmanifest'):
+            for path in ('/phone.css', '/phone_face.js', '/phone_face.css', '/phone_offline.js', '/phone.webmanifest'):
                 assert (await get(path))[0] == 200
             assert (await get('/api/debug'))[0] == 404
             with pytest.raises(WSServerHandshakeError) as denied:
@@ -80,9 +80,9 @@ def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path):
             Image.new('RGB',(24,32),'black').save(data,format='JPEG')
             captured = time() - .5
             camera_token = ""
-            async def frame(stream, stamp=None):
+            async def frame(stream, stamp=None, lens='environment'):
                 async with phone.post(root+'/api/device/frame', data=data.getvalue(), ssl=trust,
-                        headers={**origin,'Content-Type':'image/jpeg','X-Device-Lens':'environment',
+                        headers={**origin,'Content-Type':'image/jpeg','X-Device-Lens':lens,
                                  'X-Device-Stream':stream,'X-Device-Camera':camera_token,'X-Captured-At':str(captured if stamp is None else stamp),'X-Clock-Offset':'0.5'}) as r:
                     return r.status
 
@@ -196,6 +196,10 @@ def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path):
                         assert await clip(camera_token) == 202
                         buffered, = vision.store.recent_video.clips
                         assert buffered.source == ('stone',ready['capture_id'],frames[0][3],'active')
+                    # The same phone stream and camera grant can carry a new lens.
+                    assert await frame(stream, time()-.49, lens='user') == 202
+                    assert frames[-1][3] == 'phone-'+device_id+'-user'
+                    assert (await (await desktop.get('/status')).json())['busy']
                     await ws.send_json({'type':'device_camera','enabled':False})
                     assert not (await sensor.receive_json())['camera']
                     assert await frame(stream) == 409

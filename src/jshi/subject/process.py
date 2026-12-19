@@ -314,6 +314,8 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         from uuid import uuid4
         self._main_images = MainImageGate()
         self._media_context = uuid4().hex
+        self.profiles = ObjectProfileRepository(repository.path)
+        self.situation.profiles = self.profiles
         if vision is not None and hasattr(vision,'on_field_material'):
             from jshi.situation.field import record_observation
             self.visual_field_session = lambda at: self._media_context
@@ -454,10 +456,15 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                                 cur_req = req
                                 for attempt in range(2):
                                     try:
-                                        raw_text = worker.generate(cur_req).text
+                                        generated = worker.generate(cur_req)
+                                        raw_text = generated.text
                                     except (ProviderFailure, OSError, TimeoutError, RuntimeError):
                                         last_validation_error = None
                                         break
+                                    if (getattr(generated, 'metadata', None) or {}).get('finish_reason') in ('length', 'MAX_TOKENS'):
+                                        # Never accept a repaired prefix as a completed batch.
+                                        from jshi.skill.base import SkillError
+                                        raise SkillError('环境场输出达到长度上限，未提交截断结果')
                                     try:
                                         parsed = coerce_to_schema(
                                             simplify_data(parse_json_object(raw_text)),
@@ -501,10 +508,17 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                                                         response_schema=response_schema, images=images)
 
                 field_ask._local_mlx = bool(getattr(getattr(vision.model, 'config', None), 'local_mlx', False))
+                def bind_identified_face(person_subject, frame, face, object_id):
+                    vision.associate_face(
+                        person_subject, frame, face, object_id,
+                        basis='field_identity_confirmation', reason='环境场身份认定',
+                    )
+
                 vision.field_organizer = EnvironmentField(self.situation, field_ask, slow_review,
                                                          original=vision.store.field_original, on_error=vision.store.error,
                                                          trajectory_reader=getattr(vision, 'read_person_trajectory', None),
-                                                         session_for_time=lambda at:self.visual_field_session(at))
+                                                         session_for_time=lambda at:self.visual_field_session(at),
+                                                         profile_repo=self.profiles, bind_face=bind_identified_face)
                 if vision.brief_worker:
                     vision.brief_worker.field_summary = vision.field_organizer.summary
             def record_field(subject, frame, at, source, material, *, place=''):
@@ -606,8 +620,6 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             personal_world = InProcessPersonalWorld(repository, reflection_store=self.reflection_memory)
         self.personal_world = personal_world
         self.values = getattr(personal_world, "values", None)
-        self.profiles = ObjectProfileRepository(repository.path)
-        self.situation.profiles = self.profiles
         self.situation.bound_face_owners = getattr(getattr(vision, 'faces', None), 'bound_objects', None)
         self.situation.active_place_sources = getattr(getattr(vision, 'store', None), 'active_place_sources', None)
         self.object_system = object_system or InProcessObjectSystem(self.profiles)
@@ -1151,6 +1163,13 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         if len(confirmed_u) != 1 or len(rows) != 1:
             return False
         u = confirmed_u[0]
+        # A known voice may be introducing the only visible face from off
+        # camera. An explicit identity check owns its answer, even on defer.
+        from jshi.voice.interaction import explicit_person_review
+        if (explicit_person_review(u.text or '') or re.search(r'他|她|这位|那位|[这那]个人', u.text or '')
+                or any(call.get('spoken_face_check') or call.get('early_speech_degraded')
+                       for call in getattr(envelope, 'jev_calls', ()))):
+            return False
         oid = u.speaker.object_id
         profile = self.profiles.get(oid)
         names = {getattr(u.speaker, 'label', ''), getattr(profile, 'label', ''), *(getattr(profile, 'aliases', ()) or ())} - {''}
@@ -1167,13 +1186,13 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         try:
             self.vision.associate_face(
                 subject_id, snapshot['frame'], face_rows[0]['face'], oid,
-                basis='dialogue_confirmation', reason='单人正面在场且经声纹与对话确认身份',
+                basis='spoken_identity_confirmation', reason='单人正面在场且经声纹与对话确认身份',
             )
             self.repository.add_history(HistoryRecord(
                 subject_id=subject_id, kind=HistoryKind.SUBJECT,
                 event_type='visual_identity_association',
                 content={'frame': snapshot['frame'], 'face': face_rows[0]['face'],
-                         'object_id': oid, 'basis': 'dialogue_confirmation'},
+                         'object_id': oid, 'basis': 'spoken_identity_confirmation'},
             ))
             return True
         except (ValueError, KeyError) as exc:

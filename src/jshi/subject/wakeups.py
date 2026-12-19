@@ -49,6 +49,11 @@ class WakeQueue:
               presence_change=False, urgent=False):
         # Evidence itself stays in shared scene; this is only a wakeup marker.
         now = self.clock()
+        previous = self.pending.get(source)
+        pending = previous and (not previous.expires or now < previous.expires)
+        if (source == 'visual_contact' and pending and previous.urgent and previous.presence_change
+                and not presence_change and previous.scene_scope == scene_scope):
+            return
         if fingerprint is not None:
             if self.last_fingerprints.get(source) == fingerprint:
                 return
@@ -58,8 +63,6 @@ class WakeQueue:
                     return
                 self.recent_contacts[fingerprint] = now + ttl
             self.last_fingerprints[source] = fingerprint
-        previous = self.pending.get(source)
-        pending = previous and (not previous.expires or now < previous.expires)
         first_snapshot = snapshot
         if source == 'visual_contact' and scene_scope:
             if previous and previous.expires > now and previous.scene_scope == scene_scope and previous.description == description:
@@ -69,7 +72,7 @@ class WakeQueue:
         if source != 'timer':
             self.quiet_rounds = 0
             self.pending.pop("timer", None)
-            if source == 'visual_contact' and self.enabled and self.notify and not pending:
+            if source == 'visual_contact' and self.enabled and self.notify and (not pending or urgent):
                 self.notify()
 
     def claim(self, *, allow_timer=True, only_contact=False):

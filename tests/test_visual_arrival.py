@@ -593,3 +593,46 @@ def test_field_question_not_burned_when_skipped_or_blocked(tmp_path, monkeypatch
     assert sig is not None and '眼前看着我的男士' in sig.description
     assert len(arrival._woken_field_questions[1]) == 1
 
+
+def test_person_return_while_main_turn_is_busy_wakes_fast_thinking():
+    from time import time
+    from jshi.subject.wakeups import WakeQueue
+
+    recorded = []
+    offered = []
+    wakes = WakeQueue()
+    store = Mock()
+    store.frame_is_live.return_value = True
+    store._brief_scope.return_value = {'field_stream': 'cam', 'start_seq': 1}
+    visual = SimpleNamespace(store=store, config=SimpleNamespace(main_scene_seconds=30, recent_scene_seconds=90))
+    session = SimpleNamespace(capture_id='live', accepting=True)
+    conversation = SimpleNamespace(
+        session_id='s', session_started_at_ms=0, wakeups=wakes,
+        pending_visual_question=None, enqueue_turn=Mock(),
+        record=lambda kind, payload: recorded.append((kind, payload)),
+    )
+    arrival = VisualArrival(
+        Mock(), 'stone', visual, SimpleNamespace(active=session),
+        conversation=lambda: conversation, busy=lambda: True, text_wakes=None,
+        offer_scene_observation=lambda *args: offered.append(args),
+    )
+    now = time()
+    text = '此前连续2次采样未检出人，随后镜头内检测到人。'
+    environment = {
+        'id': 'snap', 'frame': 'f1', 'description': text, 'captured': now,
+        'model': 'local', 'reason': 'brief_contact',
+        'field': {
+            'contact': text, 'initiative': text, 'spatial_observation': '',
+            'presence_change': 'detected', 'presence_since': now - 3,
+        },
+    }
+    asyncio.run(asyncio.wait_for(
+        arrival.deliver(environment, {'observation_recorded': True}), timeout=2,
+    ))
+    signal = wakes.pending_contact()
+    assert signal is not None and signal.urgent and signal.presence_change
+    assert '人物重新入镜' in signal.description
+    assert recorded and recorded[0][0] == 'person_return_cue' and recorded[0][1]['busy'] is True
+    assert offered
+    conversation.enqueue_turn.assert_not_called()
+

@@ -38,7 +38,8 @@ async function main() {
   camera.pause(); finish({}); await encoding;
   assert.equal(requests,0,'old unmasked JPEG cannot leave the device after a mask edit');
 
-  const state = {online:true, camera:'capture-a', minInterval:1, congested:()=>false};
+  const state = {online:true, stream:'audio-a', camera:'capture-a', minInterval:1, congested:()=>false,
+    reportCamera:(_text,sending)=>events.push('report:'+sending)};
   const events = [], nodes = new Map();
   const track = {muted:false, getSettings:()=>({deviceId:'back'}), stop(){}};
   const stream = {getTracks:()=>[track], getVideoTracks:()=>[track]};
@@ -54,7 +55,8 @@ async function main() {
   box.screen = {orientation:{angle:0}};
   box.window = {innerHeight:800,innerWidth:400};
   box.navigator = {mediaDevices:{getUserMedia:async()=>stream}};
-  const capture = new box.Camera(ui,()=>state,assert.fail,{
+  const notices=[];
+  const capture = new box.Camera(ui,()=>state,text=>notices.push(text),{
     publish(_canvas,token){events.push(token);}, close(){events.push('close');}
   });
   capture.send=()=>events.push('upload');
@@ -63,7 +65,7 @@ async function main() {
     capture.masks=[{x:0,y:0,w:0.2,h:0.2}];
     const frame=()=>{ui('sensor').currentTime+=1;capture.draw();};
     capture.request(true);frame();
-    assert.deepEqual(events.slice(-4),['draw','mask','capture-a','upload']);
+    assert.deepEqual(events.filter(e=>!e.startsWith('report:')).slice(-4),['draw','mask','capture-a','upload']);
     track.muted=true;track.onmute();frame();
     assert.equal(capture.sending,false);
     assert.equal(capture.pendingSend,true);
@@ -72,7 +74,7 @@ async function main() {
     capture.draw();
     assert.ok(!events.includes('capture-a'), 'do not republish the pre-interruption frame');
     frame();
-    assert.deepEqual(events.slice(-4),['draw','mask','capture-a','upload']);
+    assert.deepEqual(events.filter(e=>!e.startsWith('report:')).slice(-4),['draw','mask','capture-a','upload']);
     track.muted=true;track.onmute();ui('sendFrame').onclick();
     track.muted=false;frame();capture.request(true);frame();
     assert.equal(capture.sending,false,'manual pause survives unmute and a desktop request');
@@ -83,7 +85,7 @@ async function main() {
     state.videoReview=true;
     box.RecentVideoRecorder={open(input){
       assert.equal(input,maskedStream);
-      assert.ok(events.lastIndexOf('mask')>events.lastIndexOf('draw'));
+      if(capture.masks.length)assert.ok(events.lastIndexOf('mask')>events.lastIndexOf('draw'));
       recordings++;return {active:true,run:'test-run',stop(){canceled++;}};
     }};
     capture.pause();capture.request(true);frame();
@@ -97,11 +99,58 @@ async function main() {
     capture.request(false);frame();
     assert.equal(capture.sending,false,'a canceled request cannot restart on the next frame');
     capture.request(true);ui('confirmFrame').onclick();frame();
-    ui('switchLens').onclick();
-    await new Promise(resolve=>setTimeout(resolve,0));
-    frame();assert.equal(capture.sending,false);
-    assert.equal(ui('confirmFrame').hidden,false,'new lens offers confirmation directly on the preview');
+    events.length=0;
+    const priorEpoch=capture.epoch;
+    ui('resolution').value='320';ui('resolution').onchange();frame();
+    assert.equal(ui('preview').width,320);
+    assert.equal(capture.epoch,priorEpoch);
+    assert.equal(capture.sending,true);
+    assert.equal(events.includes('close'),false);
+    assert.equal(recordings,4,'recorder restarted on the resized canvas');
+    events.length=0;
+    let calls=0;
+    let resumed=0;
+    state.ctx={state:'running',resume:async()=>{resumed++;state.ctx.state='running';}};
+    box.navigator.mediaDevices.getUserMedia=async options=>{
+      calls++;assert.equal(options.audio,false);assert.equal(options.video.facingMode.exact,'user');return stream;
+    };
+    await ui('switchLens').onclick();
+    assert.equal(capture.sending,false);
+    assert.ok(!events.includes('upload'),'no image before the new sensor delivers');
+    track.muted=true;track.onmute();frame();track.muted=false;
+    state.ctx.state='interrupted';
+    frame();assert.equal(capture.sending,true);
+    assert.equal(resumed,2,'resume interrupted audio when the new sensor starts');
+    assert.equal(calls,1);
+    assert.equal(capture.actualLens,'user');
+    assert.equal(state.stream,'audio-a');
+    assert.equal(state.camera,'capture-a');
+    assert.ok(events.includes('upload'));
+    assert.ok(!events.some(e=>['close','capture-a','report:false'].includes(e)),'keep the same preview connection');
+    box.navigator.mediaDevices.getUserMedia=async options=>{
+      if(options.video.facingMode.exact==='environment')throw Error('busy');
+      return stream;
+    };
+    await capture.flip();frame();
+    assert.equal(capture.actualLens,'user');assert.equal(capture.sending,true);
+    assert.match(notices.at(-1),/已恢复原镜头/);
+    box.navigator.mediaDevices.getUserMedia=async()=>stream;
+    capture.masks=[{x:0,y:0,w:.3,h:.5}];
+    await capture.flip();frame();
+    assert.equal(capture.sending,false,'a private mask on the prior view requires review');
+    assert.equal(ui('confirmFrame').hidden,false);
     ui('confirmFrame').onclick();frame();assert.equal(capture.sending,true);
+    ui('sendFrame').onclick();await capture.flip();frame();
+    assert.equal(capture.sending,false,'manual pause survives lens change');
+    ui('resolution').onchange();frame();assert.equal(capture.sending,false);
+    ui('confirmFrame').onclick();frame();
+    let resolveLens;
+    box.navigator.mediaDevices.getUserMedia=()=>new Promise(r=>{resolveLens=r;});
+    const opening=capture.flip();
+    capture.request(false);
+    resolveLens(stream);await opening;frame();
+    assert.equal(capture.sending,false,'desktop stop wins over a late lens');
+    capture.request(true);frame();
     capture.request(false);
     capture.blocked=true;capture.request(true);frame();assert.equal(capture.sending,false);
   } finally {capture.close();}
@@ -123,7 +172,7 @@ async function checkPhoneDuplex(){
   const ctx={state:'running',currentTime:0,destination,resume:async()=>{},createGain:()=>new AudioNode(),
     createMediaStreamSource:()=>micSource,audioWorklet:{addModule:async()=>{}}};
   const element={classList:{toggle(){}},setAttribute(){}};
-  const scope=vm.createContext({performance,atob, WebSocket:{OPEN:1},document:{getElementById:()=>element,addEventListener(){}},
+  const scope=vm.createContext({performance,atob,setTimeout,clearTimeout, WebSocket:{OPEN:1},document:{getElementById:()=>element,addEventListener(){}},
     window:{addEventListener(){}},fetch:async()=>({ok:true,json:async()=>({server_time:0})}),
     DevicePreview:class{},PhoneCamera:class{render(){}},PhoneFace:class{status(){}},navigator:{mediaDevices:{getUserMedia:async()=>({
       getTracks:()=>[track],getAudioTracks:()=>[track]})}},AudioWorkletNode:class extends AudioNode{
@@ -150,5 +199,19 @@ async function checkPhoneDuplex(){
   track.getSettings=()=>{throw new Error('settings unavailable');};
   s.frames=749;s.worklet.port.onmessage({data:{pcm,level:0}});
   assert.deepEqual(clocks()[3].track_settings,{});assert.equal(clocks()[3].reference_frames_sent,1);
+  const playerBefore=s.player,workletBefore=s.worklet;
+  s.lastSwitch=performance.now();
+  track.onended();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(s.player,playerBefore);
+  assert.equal(s.worklet,workletBefore);
+  assert.equal(s.stream,'test');
+  assert.equal(s.micError,false);
+  assert.equal(links.filter(([from,to])=>from===micSource&&to===workletBefore).length,2);
+  s.ws.bufferedAmount=18000;
+  s.worklet.port.onmessage({data:{pcm,level:0}});
+  s.ws.bufferedAmount=0;
+  s.worklet.port.onmessage({data:{pcm,level:0}});
+  assert.equal(s.stream,'test','transient burst should not close the conversation');
 }
 checkPhoneDuplex().catch(e=>{console.error(e);process.exitCode=1;});

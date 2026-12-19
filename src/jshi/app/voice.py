@@ -125,6 +125,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self.face_answer_samples = {}
         self.pending_visual_question = None
         self.previous_visual_review = None
+        self.visual_address_names = set()
         self.recent_scene_voice = None
         self.environment_scene = EnvelopeJournal()
         self.last_visual_action = None
@@ -197,6 +198,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self.direct_reply_ids = set()
         self.recorded_inputs = deque(maxlen=256)
         self.reply_epochs = {}
+        self._watch_turns = {}
         self.tool_handling = {}
         self.tool_notice_deliveries = {}
         self.turn_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jshi-voice-turn")
@@ -2172,7 +2174,9 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             periodic = loop.time() >= next_poll
             if periodic:
                 next_poll = loop.time() + AUTONOMOUS_POLL_SECONDS
-            if self.slow_work.active() and not self._autonomous_blocked(reviewing_work=True):
+            pending_contact = self.wakeups.pending_contact()
+            return_now = bool(pending_contact and pending_contact.presence_change)
+            if (self.slow_work.active() or return_now) and not self._autonomous_blocked(reviewing_work=True):
                 batch = self.wakeups.claim(only_contact=True)
                 if batch:
                     await self._review_contact_during_work(batch)
@@ -3312,7 +3316,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                          and not envelope.overlap and not self.entry_scheduler.schedule.blocks_start()
                          and self.delivery.snapshot().get('state') not in {'playing', 'paused', 'queued'}
                          and self._latest_utterances(current) == list(current))
-                if (reviewed or fresh) and await self._try_quick_reply(envelope, current, input_epoch):
+                if (reviewed or fresh or record.get('fast_expression_handled')) and await self._try_quick_reply(envelope, current, input_epoch):
                     continue
                 if record.get('route') == 'main' and record.get('waiting_reply'):
                     record['waiting_ack_considered'] = True
@@ -3351,6 +3355,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self.voice_timings[key] = (monotonic(), {'route': 'waiting_ack'})
         self._bind_expression(call, key)
         call['waiting_ack_started'] = True
+        call['waiting_ack_key'] = key
         await self._start_plan((ResponseItem('verbal', brief, (recipient,)),), recipient, epoch, key)
         await self.emit('jev_reply', text=brief, route='waiting_ack', main_called=False,
                         input_ids=self.reply_input_ids[key], memory_written=False)
@@ -3359,19 +3364,35 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         if len(envelope.jev_calls) == 1:
             call = envelope.jev_calls[0]
             if call.get('fast_expression_handled'):
+                # The speculative plan had no final attribution or permission yet.
+                if call.get('accepted_early_key'):
+                    await self._record_direct_dialogue(call.pop('accepted_early_key'), envelope, current,
+                                                       current[-1].speaker.object_id, call['direct_reply'])
                 return not call.get('work_target')
             if call.get('expression_claim') and call['expression_claim'] not in self.unbound_expressions:
                 return False
             direct = call.get('direct_reply', '')
             oid = current[0].speaker.object_id if current else ''
+            claim = getattr(self, '_early_claim', None)
+            same_early = bool(claim and not claim.get('drop') and claim.get('text') == direct
+                              and set(claim.get('ids') or ()) == {u.input_id for u in current})
             if (direct and current and all(u.speaker.object_id == oid for u in current)
                     and set(call.get('input_ids', ())) == {u.input_id for u in current}
                     and (call.get('collection_complete') is not False
                          or call.get('utterance_complete') == 'complete' and not call.get('pending_refs'))
                     and self.direct_replies.accept(self.subject_id, oid, '\n'.join(u.text for u in current), direct, include_reply=False, allow_general=getattr(self.jev, 'mode', 'legacy') != 'legacy')):
-                await self._direct_reply(direct, oid, epoch, envelope, current, call)
+                already = same_early and self._early_delivery_valid(claim)
+                if already:
+                    self._early_claim = None
+                    await self._record_direct_dialogue(claim['turn_key'], envelope, current, oid, direct)
+                else:
+                    if same_early:
+                        await self._retract_early_speech()
+                    await self._direct_reply(direct, oid, epoch, envelope, current, call)
                 call['fast_expression_handled'] = True
                 return not call.get('work_target')
+            if same_early:
+                await self._retract_early_speech()
         return False
 
     async def _turns(self) -> None:
@@ -3613,6 +3634,68 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
     async def _start_reply(self, text: str, object_id: str, epoch: int) -> None:
         await self._start_plan((ResponseItem("verbal", text, (object_id,)),), object_id, epoch, epoch)
 
+    async def _speak_early_reply(self, text, object_id, epoch, judgment, activity_id):
+        claim = getattr(self, '_early_claim', None)
+        if (not claim or claim.get('activity_id') != activity_id or not self._early_permission(judgment)
+                or claim.get('drop') or claim.get('text') != text or self.closed or epoch != self.epoch
+                or self.speech_active() or self.judge_pending or self.preparation.fragments
+                or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}):
+            return
+        call = {
+            'prompt_activity_id': claim['turn_key'], 'provisional': True,
+            'input_ids': [u.input_id for u in judgment.utterances],
+            'visual_snapshot_id': judgment.envelope.visual_snapshot_id,
+            'visual_field_anchor': judgment.envelope.visual_field_anchor,
+            'route': 'self_reply',
+        }
+        await self._direct_reply(text, object_id, epoch, judgment.envelope, tuple(judgment.utterances), call)
+
+    def _early_delivery_valid(self, claim):
+        key = claim.get('turn_key')
+        reply = self.reply_records.get(key)
+        return bool(not claim.get('drop') and key not in self.retired_turns and reply
+                    and reply.reply_id == claim.get('reply_id')
+                    and (reply.state == 'completed' or self.delivery.accepts(reply.reply_id)))
+
+    async def _retract_early_speech(self):
+        claim = getattr(self, '_early_claim', None)
+        self._early_claim = None
+        if not claim:
+            return
+        claim['drop'] = True
+        key = claim.get('turn_key')
+        if key and self.answer_status.get(key) != 'completed':
+            # Invalidate even a plan still preparing its face binding or queued
+            # behind another reply. The next _start_plan checks retired_turns.
+            self.retired_turns[key] = 'early_reply_retracted'
+            self.answer_status[key] = 'failed'
+            self.pending_plans = deque((plan for plan in self.pending_plans if plan[3] != key), maxlen=32)
+            while len(self.retired_turns) > 64:
+                self.retired_turns.pop(next(iter(self.retired_turns)))
+        await self._stop_claimed_reply(claim)
+
+    async def _stop_claimed_reply(self, claim):
+        rid = claim.get('reply_id')
+        if not rid or rid == 'pending' or not self.delivery.accepts(rid):
+            return
+        stopped = self.delivery.stop('early_reply_retracted')
+        if self.tts_task and not self.tts_task.done():
+            self.tts_task.cancel()
+        if stopped:
+            await self.emit('stop', reply_id=stopped, reason_id='early_reply_retracted')
+
+    async def _settle_early_speech(self, judgment, final):
+        claim = getattr(self, '_early_claim', None)
+        if not claim:
+            return
+        ids = {u.input_id for u in judgment.utterances}
+        if set(claim.get('ids') or ()) != ids:
+            return
+        if final and claim.get('text') == final and self._early_permission(judgment) and not claim.get('drop'):
+            return
+        claim['drop'] = True
+        await self._retract_early_speech()
+
     async def _direct_reply(self, text, object_id, epoch, envelope, current, call, *, channel='verbal'):
         if ('shared_scene_revision' in call and
                 tuple(call['shared_scene_revision']) != self._shared_scene_revision()):
@@ -3662,52 +3745,58 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 snap_id = call.get('visual_snapshot_id', envelope.visual_snapshot_id)
                 await self._prepare_spoken_face_question(text, activity_id, epoch,
                     snap_id, call.get('visual_field_anchor', envelope.visual_field_anchor))
-                vision = getattr(self.process, 'vision', None)
-                binder = getattr(self.process, 'maybe_auto_bind_face', None)
-                if vision is not None and callable(binder):
-                    try:
-                        def _try_bind_direct():
-                            store = getattr(vision, 'store', None)
-                            if store is None:
-                                return False
-                            snap = None
-                            if snap_id and callable(getattr(store, 'snapshot', None)):
-                                try:
-                                    snap = store.snapshot(snap_id, self.subject_id)
-                                except KeyError:
-                                    snap = None
-                            if snap is None and callable(getattr(store, 'latest_sample', None)):
-                                snap = store.latest_sample(self.subject_id, read_only=True)
-                            if snap is None and callable(getattr(store, 'latest', None)):
-                                snap = store.latest(self.subject_id)
-                            if not isinstance(snap, dict):
-                                return False
-                            return binder(self.subject_id, snap, envelope, reply_text=text, utterances=current)
-                        await asyncio.to_thread(_try_bind_direct)
-                    except Exception:
-                        pass
             await self._start_plan((ResponseItem('verbal', text, (object_id,)),), object_id, epoch, activity_id)
-            organizer = getattr(getattr(self.process, 'vision', None), 'field_organizer', None)
-            if organizer is not None and text:
-                try:
-                    user_text = self.batch_text(current) if current else envelope.text
-                    speaker_label = current[-1].speaker.label if current else envelope.speaker.label
-                    speaker_id = object_id or (current[-1].speaker.object_id if current else envelope.speaker.object_id)
-                    await asyncio.to_thread(
-                        organizer.record_dialogue_turn,
-                        self.subject_id,
-                        envelope.session_id,
-                        activity_id,
-                        time(),
-                        speaker_label=speaker_label,
-                        speaker_id=speaker_id,
-                        user_text=user_text,
-                        reply_text=text,
-                    )
-                except Exception:
-                    logging.getLogger(__name__).warning('Failed to record direct reply into field organizer', exc_info=True)
+            if not call.get('provisional'):
+                await self._record_direct_dialogue(activity_id, envelope, current, object_id, text)
         await self.emit('jev_reply', text=text if channel == 'verbal' else '', route='self_reply',
                         input_ids=[u.input_id for u in current if u.input_id], main_called=False, memory_written=False)
+
+    async def _record_direct_dialogue(self, activity_id, envelope, current, object_id, text):
+        # Wait for the final attribution, even when audio started speculatively.
+        # Never let the single-face shortcut answer its own clarification.
+        question = self.face_question
+        if (current and envelope.source in ('microphone', 'voice') and not envelope.overlap
+                and not any(u.overlap for u in current)
+                and not (question and (question.clarification_pending or question.prior_check))):
+            vision = getattr(self.process, 'vision', None)
+            binder = getattr(self.process, 'maybe_auto_bind_face', None)
+            if vision is not None and callable(binder):
+                call = envelope.jev_calls[0] if len(envelope.jev_calls) == 1 else {}
+                snap_id = call.get('visual_snapshot_id', envelope.visual_snapshot_id)
+                def bind_direct():
+                    store = getattr(vision, 'store', None)
+                    if snap_id and callable(getattr(store, 'snapshot', None)):
+                        snap = store.snapshot(snap_id, self.subject_id)
+                    elif callable(getattr(store, 'latest_sample', None)):
+                        snap = store.latest_sample(self.subject_id, read_only=True)
+                    else:
+                        return
+                    if isinstance(snap, dict):
+                        binder(self.subject_id, snap, envelope, reply_text=text, utterances=current)
+                try:
+                    await asyncio.to_thread(bind_direct)
+                except (ValueError, KeyError, OSError, sqlite3.Error):
+                    logging.getLogger(__name__).warning('Could not check the face for a direct reply', exc_info=True)
+        organizer = getattr(getattr(self.process, 'vision', None), 'field_organizer', None)
+        if organizer is not None and text:
+            try:
+                user_text = self.batch_text(current) if current else envelope.text
+                speaker_label = current[-1].speaker.label if current else envelope.speaker.label
+                speaker_id = object_id or (current[-1].speaker.object_id if current else envelope.speaker.object_id)
+                await asyncio.to_thread(
+                    organizer.record_dialogue_turn,
+                    self.subject_id,
+                    envelope.session_id,
+                    activity_id,
+                    time(),
+                    speaker_label=speaker_label,
+                    speaker_id=speaker_id,
+                    speaker_status=(current[-1].speaker.status if current else envelope.speaker.status),
+                    user_text=user_text,
+                    reply_text=text,
+                )
+            except Exception:
+                logging.getLogger(__name__).warning('Failed to record direct reply into field organizer', exc_info=True)
 
     async def _release_deferred_entry(self) -> None:
         group = self.entry_scheduler.deferred_group
@@ -3855,10 +3944,26 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         # Waiting acknowledgements are already scheduled by the host. Keep their wording
         # visible to main cognition without waiting for player playback receipts.
         hide = self.voice_timings.get(turn_key, (None, {}))[1].get('route') != 'waiting_ack'
-        self.dialogue.plan(self.subject_id, key, self.session_id,
-                           [segment for item in items for segment in sentences(item.text)],
-                           hide_until_played=hide, owner=object_id)
-        if self.delivery.snapshot().get("state") in {"queued", "playing", "paused"}:
+        prior = self._prior_speech(turn_key)
+        busy = self.delivery.snapshot().get("state") in {"queued", "playing", "paused"}
+        if prior and not busy and prior.completed and len(items) == 1:
+            from jshi.voice.wait_ack import remaining_speech
+            item = items[0]
+            if set(item.target_ids or (object_id,)) == {prior.object_id} and prior.object_id:
+                rest = remaining_speech(item.text, prior.snapshot()['played_text'],
+                                        acknowledgment=self._is_waiting_ack(self.reply_epochs.get(prior.reply_id)))
+                if not rest:
+                    self.answer_status[turn_key] = 'silent'
+                    self.slow_work.finish(turn_key, calculation=False)
+                    return
+                if rest != item.text:
+                    items = (replace(item, text=rest),)
+        # Wait for the acknowledgment receipt before fixing the formal segment numbers.
+        if not (busy and prior):
+            self.dialogue.plan(self.subject_id, key, self.session_id,
+                               [segment for item in items for segment in sentences(item.text)],
+                               hide_until_played=hide, owner=object_id)
+        if busy:
             self.record('voice_answer_deferred', {'reason': 'player_busy', 'turn_key': turn_key,
                 'input_ids': self.reply_input_ids.get(turn_key, []),
                 'playing_reply_id': self.delivery.snapshot().get('reply_id')})
@@ -3876,11 +3981,18 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         if self.voice_timings.get(turn_key, (None, {}))[1].get('route') in {'self_reply', 'waiting_ack'}:
             self.direct_reply_ids.add(d.reply_id)
         self.reply_records[turn_key] = d
+        claim = getattr(self, '_early_claim', None)
+        if claim and claim.get('turn_key') == turn_key:
+            claim['reply_id'] = d.reply_id
+        main_claim = getattr(self, '_early_main_claim', None)
+        if main_claim and main_claim['turn_key'] == turn_key:
+            main_claim['reply_id'] = d.reply_id
         self.reply_epochs[d.reply_id] = turn_key
         # A long-running voice session should not retain every synthesized reply.
         if len(self.reply_records) > 32:
             for old in list(self.reply_records)[:-32]:
                 old_reply = self.reply_records.pop(old)
+                self._watch_turns.pop(old, None)
                 self.direct_reply_ids.discard(old_reply.reply_id)
                 self.reply_epochs.pop(old_reply.reply_id, None)
                 self.slow_ack_owners.pop(old, None)
@@ -3926,8 +4038,13 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
 
     async def _synthesize(self, d) -> None:
         synthesis_started = monotonic()
+        key = self.reply_epochs.get(d.reply_id)
+        refs = self._watch_turns.get(key)
+        organizer = None
+        audio_sent = False
         try:
             for segment, text in enumerate(d.texts):
+                check_watch = bool(refs)
                 from jshi.voice.tts_retry import sentence_audio
                 stream = sentence_audio(self.cloud, text,
                     is_current=lambda: self.delivery.accepts(d.reply_id) and not self.closed,
@@ -3937,6 +4054,20 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     async for pcm in stream:
                         if not self.delivery.accepts(d.reply_id):
                             return
+                        if check_watch:
+                            organizer = getattr(self.process.vision, 'field_organizer', None)
+                            reserved = organizer and await asyncio.to_thread(
+                                organizer.reserve_watch_speech, self.subject_id, self.session_id, refs, d.reply_id)
+                            if not self.delivery.accepts(d.reply_id):
+                                return
+                            if not reserved:
+                                self.delivery.stop('watch_changed')
+                                self.answer_status[key] = 'failed'
+                                self._expression_receipt(key)
+                                await self.emit('stop', reply_id=d.reply_id, reason_id='watch_changed')
+                                await self._next_plan()
+                                return
+                            check_watch = False
                         measured = self.voice_timings.get(self.reply_epochs.get(d.reply_id))
                         first_packet = bool(measured and 'first_audio_ms' not in measured[1])
                         if first_packet:
@@ -3948,8 +4079,12 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                                 'reply_ready_at_ms':measured[1].get('reply_ready_at_ms'),
                                 'transport':{k:v for k,v in getattr(getattr(self.cloud,'_tts',None),'last_metrics',{}).items() if k.endswith('_ms')}})
                         packet_at_ms = time()*1000 if first_packet else None
-                        await self.emit("audio", reply_id=d.reply_id, segment=segment,
+                        sent = await self.emit("audio", reply_id=d.reply_id, segment=segment,
                                         text=text, pcm=base64.b64encode(pcm).decode(), rate=self.cloud.config.template.sample_rate)
+                        if refs:
+                            if not sent:
+                                return
+                            audio_sent = True
                         if first_packet:
                             turn_key = self.reply_epochs.get(d.reply_id)
                             self.trace_voice_stage('audio_first_emit_complete', reply_id=d.reply_id, turn_key=turn_key,
@@ -3986,6 +4121,15 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             await self.emit("notice", device_notice=True, text=f"语音合成失败，文字回应已保留：{exc}")
             await self.flush_slow_work()
             await self._next_plan()
+        finally:
+            # After even one packet, missing receipts are ambiguous. Never blindly replay it.
+            if organizer and not audio_sent:
+                await asyncio.to_thread(organizer.release_unsent_watch_speech,
+                                        self.subject_id, self.session_id, d.reply_id)
+
+    def _is_waiting_ack(self, key):
+        return (key in self.slow_ack_owners or isinstance(key, str) and key.startswith('ack-')
+                or self.voice_timings.get(key, (None, {}))[1].get('route') == 'waiting_ack')
 
     async def acknowledge(self, payload: dict, *, phone_echo=None) -> None:
         playback_ack_received_at_ms = time()*1000
@@ -4003,6 +4147,19 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             key = self.reply_epochs.get(str(payload.get('reply_id', '')))
             self.answer_status[key] = ('completed' if len(self.delivery.current.completed) == len(self.delivery.current.texts) else 'playing')
             d = self.delivery.current
+            if self.answer_status[key] == 'completed' and self._watch_turns.pop(key, None):
+                organizer = getattr(self.process.vision, 'field_organizer', None)
+                if organizer:
+                    try:
+                        await asyncio.to_thread(organizer.complete_watch_speech, self.subject_id, self.session_id,
+                                                d.reply_id, d.snapshot()['played_text'][:80])
+                    except Exception:
+                        logging.getLogger(__name__).exception('Failed to record completed watch speech')
+            if (self.answer_status[key] == 'completed' and key not in self.retired_turns
+                    and not self._is_waiting_ack(key)):
+                for iid in self.reply_input_ids.get(key, ()):
+                    if iid in self.input_records:
+                        self.input_records[iid]['answered'] = True
             snap = d.snapshot()
             targets_by_segment = [set(targets or (d.object_id,)) for targets in d.targets]
             recipients = set.intersection(*targets_by_segment) if targets_by_segment else {d.object_id}

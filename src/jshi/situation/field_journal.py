@@ -71,6 +71,18 @@ def initialize(db):
         db.execute("alter table field_facts add column selected_quotes text not null default '[]'")
     if 'basis_type' not in columns:
         db.execute("alter table field_facts add column basis_type text not null default ''")
+    profile_columns = {r[1] for r in db.execute('pragma table_info(field_profiles)')}
+    if 'aliases' not in profile_columns:
+        db.execute("alter table field_profiles add column aliases text not null default '[]'")
+    db.execute('''create table if not exists field_identity_claims(
+        id integer primary key, subject text not null, session text not null, kind text not null,
+        fact integer, name text not null, name_kind text not null default '', source text not null,
+        introducer text not null default '', speaker text not null default '', speaker_status text not null default '',
+        faces text not null default '[]', place_units text not null default '[]', evidence text not null default '{}',
+        status text not null default 'pending', decision text not null default '', result text not null default '',
+        last_error text not null default '', attempts integer not null default 0,
+        created real not null, updated real not null)''')
+    db.execute('create index if not exists field_identity_pending on field_identity_claims(subject,status)')
     db.execute('''create table if not exists field_portrait_jobs(subject text,person text,frame text,
         captured real,box text,traits text,description text,done integer default 0,primary key(subject,person,frame))''')
     db.execute(
@@ -241,7 +253,9 @@ def snapshot(db, subject, session):
     as_of = max((float(r.get('captured') or 0.0) for r in rows.values()), default=0.0)
     return {'period':period, 'version': version(db, subject), 'facts': rows,
             'pending': unprocessed, 'pending_refs':bindings, 'captured_at': now, 'as_of': as_of,
-            'watches': watches_view}
+            'watches': watches_view,
+            'watch_receipts': field_watches.recent_speech(db, subject, session, now),
+            'watch_revisions': {w['id']: w['revision'] for w in active_watches if f"W{w['id']}" in watches_view}}
 
 
 def coverage(db, subject, session, refs):
@@ -317,6 +331,47 @@ def describe_fact(row):
     return out
 
 
+def _saved_visual_identity(row):
+    """Program-owned visual identity stored on a person fact, if confirmed."""
+    raw = row.get('details') if isinstance(row, dict) else None
+    if isinstance(raw, str):
+        try:
+            details = json.loads(raw or '{}')
+        except (TypeError, ValueError):
+            details = {}
+    else:
+        details = raw if isinstance(raw, dict) else {}
+    visual = details.get('视觉身份')
+    if not isinstance(visual, dict) or visual.get('状态') != '已确认':
+        return ''
+    return str(visual.get('称呼') or '').strip()
+
+
+def _visual_identity(binding, labels=None, previous=None, previous_owner=None):
+    """Derive the current visible identity from the program-owned track segment.
+
+    Speaker attribution and cross-segment continuity are deliberately separate
+    from this verdict: a voiceprint candidate for another person (or a gap about
+    which utterance belongs to whom) must not turn a confirmed visible person
+    into an unknown one.
+    """
+    if not isinstance(binding, dict) or binding.get('alternatives'):
+        return previous if isinstance(previous, dict) and previous.get('称呼') else None
+    segment = binding.get('segment') or {}
+    owner = binding.get('visual_owner')
+    if not owner and binding.get('state') == '本段对应' and not binding.get('alternatives'):
+        owner = segment.get('confirmed_owner')
+    if not owner:
+        # A batch that only says the track is unverified does not revoke a name already confirmed.
+        return previous if isinstance(previous, dict) and previous.get('称呼') else None
+    label = str((labels or {}).get(owner) or '').strip()
+    if not label and isinstance(previous, dict) and (not previous_owner or previous_owner == owner):
+        label = str(previous.get('称呼') or '').strip()
+    if not label:
+        return None
+    return {'称呼': label, '状态': '已确认'}
+
+
 def clarity_header(state):
     """One-line situational clarity header so fast/slow thinking knows its grounding confidence."""
     facts_rows = list((state.get('facts') or {}).values())
@@ -334,8 +389,15 @@ def clarity_header(state):
         place_text = '未知'
     people = [r for r in facts_rows if r.get('kind') == '人物现况']
     if people:
-        known = [r['owner'] for r in people if r.get('basis') != '待核' and not r.get('gap')]
-        unknown_count = len(people) - len(known)
+        known, unknown_count = [], 0
+        for row in people:
+            label = _saved_visual_identity(row)
+            if label:
+                known.append(label)
+            elif row.get('basis') != '待核' and not row.get('gap'):
+                known.append(row['owner'])
+            else:
+                unknown_count += 1
         parts = []
         if known:
             parts.append('、'.join(known[:3]))
@@ -600,6 +662,7 @@ _UNKNOWN_ID_TOKENS = (
     '不确定', '未定', '访客', '成年', '男性', '女性', '男子',
     '女子', '人物', '男士', '女士', '熟悉',
 )
+_SPEAKER_ATTRIBUTION_TOKENS = ('说话人', '同一性', '谁说的', '声音归属', '声纹')
 _CHILD_TOKENS = ('男孩', '女孩', '男童', '女童', '小孩', '儿童', '幼童', '少年', '少女', '宝宝', '孩子')
 _FEMALE_ADULT_TOKENS = ('女性', '女子', '女士', '女人', '妈妈', '母亲', '阿姨', '大姐', '姑娘')
 _MALE_ADULT_TOKENS = ('男性', '男子', '男士', '男人', '胡茬', '小胡', '胡须', '爸爸', '父亲', '大叔', '小伙')
@@ -635,7 +698,9 @@ def _identity_cues(details=None, track_binding=None, text='', owner=''):
     if isinstance(seg, dict) and seg.get('confirmed_owner'):
         cues.add(str(seg['confirmed_owner']).strip().lower())
     id_text = (details or {}).get('身份', '') if isinstance(details, dict) else ''
-    scan = ' '.join((id_text, owner or '', text or ''))
+    visual = (details or {}).get('视觉身份') if isinstance(details, dict) else None
+    visual_name = visual.get('称呼', '') if isinstance(visual, dict) else ''
+    scan = ' '.join((id_text, str(visual_name or ''), owner or '', text or ''))
     for tok in _ASCII_NAME_RE.findall(scan):
         low = tok.lower()
         if low not in {'unknown', 'none', 'null'} and not re.fullmatch(r'[tfmqes]\d+', low):
@@ -659,6 +724,12 @@ def _sanitize_question_text(text):
     return stripped or cleaned
 
 
+def _appearance_conflict(current, item):
+    old = _coarse_person_group(current['owner'], current['text'], json.loads(current['details'] or '{}'))
+    new = _coarse_person_group(item['对象'], item['内容'], item.get('细项') or {})
+    return bool(old and new and old != new)
+
+
 def _find_matching_person(db, subject, session, item, cited):
     track_binding = item.get('轨迹对应') or {}
     track_conflict = bool((track_binding.get('segment') or {}).get('conflict'))
@@ -672,18 +743,29 @@ def _find_matching_person(db, subject, session, item, cited):
         for r in cited
         if json.loads(r.get('meta') or '{}').get('tracks')
     ]
-    if multi_cue or (track_counts and max(track_counts) >= 2):
-        return None
     owner = item['对象'].strip()
     new_details = item.get('细项') or {}
     new_id = (new_details.get('身份') or '').strip()
     new_group = _coarse_person_group(owner, item.get('内容', ''), new_details)
-    new_cues = _identity_cues(new_details, track_binding, item.get('内容', ''), owner)
     active_people = db.execute(
         "select * from field_facts where subject=? and session=? and kind='人物现况' and active=1 "
         "order by captured desc, id desc",
         (subject, session),
     ).fetchall()
+    bound = _binding_owner(track_binding)
+    if bound and not track_conflict:
+        for old_person in active_people:
+            try:
+                old_binding = json.loads(old_person['track_binding'] or 'null') or {}
+            except (TypeError, ValueError):
+                old_binding = {}
+            if _binding_owner(old_binding) != bound:
+                continue
+            # A coarse appearance estimate cannot split the same confirmed object.
+            return old_person
+    if multi_cue or (track_counts and max(track_counts) >= 2):
+        return None
+    new_cues = _identity_cues(new_details, track_binding, item.get('内容', ''), owner)
     compatible = []
     for old_person in active_people:
         old_details = json.loads(old_person['details'] or '{}')
@@ -694,6 +776,8 @@ def _find_matching_person(db, subject, session, item, cited):
         if old_group and new_group and old_group != new_group:
             continue
         old_tb = json.loads(old_person['track_binding'] or 'null') or {}
+        if bound and _binding_owner(old_tb) and _binding_owner(old_tb) != bound:
+            continue
         old_cues = _identity_cues(old_details, old_tb, old_person['text'], old_person['owner'])
         compatible.append((old_person, old_details, old_group, old_cues & new_cues))
     if not compatible:
@@ -760,9 +844,188 @@ def only_track_number(owner):
     return re.fullmatch(r'(?:T\d+|轨迹\s*T?\d+)', owner.strip(), re.IGNORECASE) is not None
 
 
-def commit_field(db, subject, session, batch, targets, actions, base_version):
+_AGENT_TURN = re.compile(r'^匠石(?:回复|说|对)')
+_DIALOGUE_SOURCES = frozenset({'交谈陈述', '交谈', '快思考', '慢思考', '慢思考复核'})
+_SKIP_OWNER_LABELS = frozenset({'本句已确认发言人', '已确认人物'})
+
+
+def _session_visual_labels(db, subject, session, labels):
+    """Recover object-id to name mappings already seen in this session."""
+    recovered = {
+        owner: name.strip()
+        for owner, name in (labels or {}).items()
+        if owner and isinstance(name, str) and name.strip() and name.strip() not in _SKIP_OWNER_LABELS
+    }
+    rows = db.execute(
+        'select meta from field_inputs where subject=? and session=?',
+        (subject, session),
+    ).fetchall()
+    for row in rows:
+        try:
+            owners = json.loads(row['meta'] or '{}').get('owners') or {}
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(owners, dict):
+            continue
+        for owner, name in owners.items():
+            if not owner or not isinstance(name, str) or owner in recovered:
+                continue
+            name = name.strip()
+            if name and name not in _SKIP_OWNER_LABELS:
+                recovered[owner] = name
+    people = db.execute(
+        "select details, track_binding from field_facts where subject=? and session=? and kind='人物现况'",
+        (subject, session),
+    ).fetchall()
+    for row in people:
+        try:
+            details = json.loads(row['details'] or '{}')
+            binding = json.loads(row['track_binding'] or 'null') or {}
+        except (TypeError, ValueError):
+            continue
+        visual = details.get('视觉身份') if isinstance(details, dict) else None
+        name = visual.get('称呼', '').strip() if isinstance(visual, dict) and visual.get('状态') == '已确认' else ''
+        owner = ''
+        if isinstance(binding, dict):
+            owner = binding.get('visual_owner') or ''
+            if not owner and binding.get('state') == '本段对应':
+                owner = (binding.get('segment') or {}).get('confirmed_owner') or ''
+        if owner and name and owner not in recovered:
+            recovered[owner] = name
+    return recovered
+
+
+def _turn_sides(text):
+    others, agent = [], []
+    for part in re.split(r'[；;\n]', text or ''):
+        part = part.strip()
+        if not part:
+            continue
+        (agent if _AGENT_TURN.match(part) else others).append(part)
+    return others, agent
+
+
+def _quoted_in(snippet, parts):
+    snippet = (snippet or '').strip()
+    return bool(snippet) and any(snippet in part or part in snippet for part in parts)
+
+
+def _agent_speech_only(cited, quotes):
+    """The cited speech is only what 匠石 already said, not the other person's words."""
+    dialogue = [row for row in cited if row.get('source') in _DIALOGUE_SOURCES]
+    if not dialogue or any(row.get('source') not in _DIALOGUE_SOURCES | {'人物'} for row in cited):
+        return False
+    others, agent = [], []
+    for row in dialogue:
+        left, right = _turn_sides(row.get('text') or '')
+        others.extend(left)
+        agent.extend(right)
+    if not agent:
+        return False
+    snippets = [q.get('原句', '') for q in quotes if isinstance(q, dict) and q.get('原句')]
+    if not snippets:
+        return not others
+    return all(_quoted_in(snippet, agent) and not _quoted_in(snippet, others) for snippet in snippets)
+
+
+_BOILERPLATE = re.compile(
+    r'(?:此事|此为)交谈陈述[，,][^。]*。?|不改变(?:此前)?(?:可见动作与)?在场状态。?|画外仅闻声。?'
+)
+_PLACE_NOUN = re.compile(r'我家|我们家|的家|客厅|书房|卧室|厨房|办公室|洗手间|卫生间|商场|商店|超市')
+_NOT_THIS_PLACE = ('我家那边', '跟我家', '像我家', '不指当前')
+
+
+def _clean_fact_text(text):
+    cleaned = _sanitize_question_text(text)
+    cleaned = _BOILERPLATE.sub('', cleaned)
+    return re.sub(r'[，,]{2,}', '，', cleaned).strip('，, ') or (text or '').strip()
+
+
+def _quote_already_used(db, subject, session, quotes):
+    snippets = [(q.get('原句') or '').strip() for q in quotes if isinstance(q, dict)]
+    snippets = [s for s in snippets if len(s) >= 4]
+    if not snippets:
+        return None
+    for row in db.execute(
+        "select id, owner, selected_quotes from field_facts where subject=? and session=? and active=1",
+        (subject, session),
+    ):
+        try:
+            previous = json.loads(row['selected_quotes'] or '[]')
+        except (TypeError, ValueError):
+            continue
+        for snippet in snippets:
+            for quote in previous:
+                old = (quote.get('原句') or '').strip() if isinstance(quote, dict) else ''
+                if old and (snippet in old or old in snippet):
+                    return row['id'], row['owner']
+    return None
+
+
+def _place_gap_conflicts(db, subject, session, item):
+    if item.get('类别') != '地点识别':
+        return False
+    gap = item.get('缺口') or ''
+    if not any(tok in gap for tok in ('未提供', '未明确', '无具体地名', '仍未', '未给出')):
+        return False
+    text = (item.get('内容') or '') + gap
+    if any(tok in text for tok in _NOT_THIS_PLACE):
+        return False
+    for row in db.execute(
+        "select text from field_inputs where subject=? and session=? and source='交谈陈述'",
+        (subject, session),
+    ):
+        spoken = row['text'] or ''
+        if any(tok in spoken for tok in _NOT_THIS_PLACE):
+            continue
+        if _PLACE_NOUN.search(spoken):
+            return True
+    return False
+
+
+def _remember_identity_claim(db, subject, session, fact_id, item, cited=()):
+    source = (item.get('称呼来源') or '').strip()
+    name = (item.get('称呼') or '').strip()
+    if source not in ('自述', '他人介绍') or not name:
+        return
+    if item.get('类别') not in ('人物现况', '地点识别'):
+        return
+    existing = db.execute(
+        "select id from field_identity_claims where subject=? and session=? and fact=? and name=? and status='pending'",
+        (subject, session, fact_id, name),
+    ).fetchone()
+    if existing:
+        return
+    now = time()
+    # A visual owner is never evidence of who made a statement.
+    speech = [r for r in cited if r['source'] == '交谈陈述']
+    evidence = {}
+    if len(speech) == 1:
+        meta = json.loads(speech[0]['meta'])
+        evidence['input'] = speech[0]['id']
+        if meta.get('speaker_status') == 'recognized' and meta.get('speaker_object'):
+            evidence.update(speaker_status='recognized', speaker_object=meta['speaker_object'])
+    db.execute(
+        '''insert into field_identity_claims(subject,session,kind,fact,name,name_kind,source,introducer,evidence,created,updated)
+           values(?,?,?,?,?,?,?,?,?,?,?)''',
+        (subject, session, 'person' if item['类别'] == '人物现况' else 'place', fact_id, name,
+         (item.get('称呼性质') or '').strip(), source, (item.get('介绍人') or '').strip(), pack(evidence), now, now),
+    )
+
+
+def _binding_owner(binding):
+    if not isinstance(binding, dict):
+        return ''
+    owner = binding.get('visual_owner') or ''
+    if not owner and binding.get('state') == '本段对应':
+        owner = (binding.get('segment') or {}).get('confirmed_owner') or ''
+    return str(owner or '').strip()
+
+
+def commit_field(db, subject, session, batch, targets, actions, base_version, *, labels=None):
     if version(db, subject) != base_version:
         return False
+    labels = _session_visual_labels(db, subject, session, labels)
     number = base_version + 1
     changes = []
     event_ids = {}
@@ -794,6 +1057,19 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
                 r['source'] in ('人物', '快看', '慢看', '固定场景') for r in cited
             ):
                 raise ValueError('自述须引用人物原话。画面和人体框只能提供观察、识别或推测依据。')
+            if _agent_speech_only(cited, item.get('选中原句') or []):
+                if item['依据性质'] == '自述' or item['类别'] == '人物现况':
+                    raise ValueError('匠石自己说过的话不能当成当事人自述，也不能单独作为看见了人物外观的依据。')
+            item = {**item, '内容': _clean_fact_text(item.get('内容', ''))}
+            if item['类别'] == '所在与所见' and '人形' in (item.get('内容') or ''):
+                raise ValueError('所在与所见不写人物。人物写到人物现况。')
+            if item.get('称呼来源') == '他人介绍' and item.get('介绍人') and item.get('介绍人') == item.get('对象'):
+                raise ValueError('他人介绍的介绍人不能是被介绍的这张卡本身。')
+            if (not target and op in ('新增', '待核') and any(r['source'] in _DIALOGUE_SOURCES for r in cited)
+                    and (used := _quote_already_used(db, subject, session, item.get('选中原句') or []))):
+                raise ValueError(f'这句原话已经记在“{used[1]}”（事实{used[0]}），请修改原条，不要新增。')
+            if _place_gap_conflicts(db, subject, session, item):
+                raise ValueError('同一次会话里用户原话含有场所名词，不能把缺口写成未提供。请写成地名，或说明这句话不指当前场所。')
             if item['细项'].get('在场') == '确认离场' and all(
                 r['source'] == '人物' and json.loads(r['meta']).get('tracks') for r in cited
             ):
@@ -870,6 +1146,15 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
                     receipt[-1]['目标'] = target['id']
             if target:
                 current = db.execute('select * from field_facts where id=?', (target['id'],)).fetchone()
+                if current['kind'] == item['类别'] == '人物现况' and op not in ('撤回', '已解决'):
+                    prior = _binding_owner(json.loads(current['track_binding'] or '{}'))
+                    incoming = _binding_owner(item.get('轨迹对应'))
+                    if prior and incoming and prior != incoming:
+                        raise ValueError('人物归属冲突，不能把另一已确认人物写入原卡')
+                    if (prior and len(cited) == 1 and cited[0]['source'] in ('快看', '慢看')
+                            and _appearance_conflict(current, item)):
+                        receipt[-1].update(操作='不写', 原因='单次外观与已有归属冲突，保留观察待核')
+                        continue
                 if not current['active'] or stamp < current['captured']:
                     receipt[-1]['处置'] = '补记当时'
                     changes.append(
@@ -884,6 +1169,21 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
                         }
                     )
                     continue
+            prior_visual = None
+            prior_owner = ''
+            if target:
+                try:
+                    prior_visual = json.loads(current['details'] or '{}').get('视觉身份')
+                except (TypeError, ValueError):
+                    prior_visual = None
+                try:
+                    prior_binding = json.loads(current['track_binding'] or 'null')
+                except (TypeError, ValueError):
+                    prior_binding = None
+                if isinstance(prior_binding, dict):
+                    prior_owner = prior_binding.get('visual_owner') or ''
+                    if not prior_owner and prior_binding.get('state') == '本段对应':
+                        prior_owner = (prior_binding.get('segment') or {}).get('confirmed_owner') or ''
             seen = stamp if item['实见人体'] and item['类别'] == '人物现况' else None
             first_seen = min(r.get('start', r['captured']) for r in cited) if seen else None
             if target:
@@ -952,8 +1252,79 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
                             by_clause[clause_key] = q
                     selected = list(by_clause.values())
                 db.execute('update field_facts set selected_quotes=? where id=?',(pack(selected[-4:]),ident))
+            if op not in ('撤回', '已解决', '不写'):
+                _remember_identity_claim(db, subject, session, ident, item, cited)
             if binding := item.get('轨迹对应'):
                 db.execute('update field_facts set track_binding=? where id=?', (pack(binding),ident))
+            if item['类别'] == '人物现况':
+                stored = db.execute(
+                    'select details,track_binding from field_facts where id=?', (ident,)
+                ).fetchone()
+                try:
+                    visual_details = json.loads(stored['details'] or '{}')
+                except (TypeError, ValueError):
+                    visual_details = {}
+                try:
+                    effective_binding = json.loads(stored['track_binding'] or 'null')
+                except (TypeError, ValueError):
+                    effective_binding = None
+                visual = _visual_identity(
+                    effective_binding, labels,
+                    visual_details.get('视觉身份') or prior_visual, prior_owner,
+                )
+                if visual and not target:
+                    new_group = _coarse_person_group(
+                        item.get('对象', ''), item.get('内容', ''), item.get('细项') or {},
+                    )
+                    bound_now = _binding_owner(effective_binding)
+                    if bound_now and new_group:
+                        for old_person in db.execute(
+                            "select owner,text,details,track_binding from field_facts "
+                            "where subject=? and session=? and kind='人物现况' and active=1 and id!=?",
+                            (subject, session, ident),
+                        ):
+                            try:
+                                old_binding = json.loads(old_person['track_binding'] or 'null') or {}
+                                old_details = json.loads(old_person['details'] or '{}')
+                            except (TypeError, ValueError):
+                                continue
+                            if _binding_owner(old_binding) != bound_now:
+                                continue
+                            old_group = _coarse_person_group(old_person['owner'], old_person['text'], old_details)
+                            if old_group and old_group != new_group:
+                                visual = None
+                                break
+                visual_changed = False
+                if visual:
+                    if visual_details.get('视觉身份') != visual:
+                        visual_details['视觉身份'] = visual
+                        visual_changed = True
+                    if visual_details.get('身份') != visual['称呼']:
+                        visual_details['身份'] = visual['称呼']
+                        visual_changed = True
+                elif item.get('轨迹对应') is not None and '视觉身份' in visual_details and not (
+                    isinstance(prior_visual, dict) and prior_visual.get('称呼')
+                ):
+                    visual_details.pop('视觉身份', None)
+                    visual_changed = True
+                if visual and visual.get('状态') == '已确认' and target and (
+                    current['owner'] == visual['称呼']
+                    or _saved_visual_identity(dict(current)) == visual['称呼']
+                ):
+                    new_group = _coarse_person_group(
+                        item.get('对象', ''), item.get('内容', ''), item.get('细项') or {},
+                    )
+                    old_group = _coarse_person_group(current['owner'], current['text'], {})
+                    if visual['称呼'] and not (new_group and old_group and new_group != old_group):
+                        db.execute(
+                            'update field_facts set owner=? where id=?',
+                            (visual['称呼'], ident),
+                        )
+                if visual_changed:
+                    db.execute(
+                        'update field_facts set details=? where id=?',
+                        (pack(visual_details), ident),
+                    )
             if slot := item.get('本批经过'):
                 event_ids.setdefault(slot, []).append(ident)
             if item['类别'] == '经过':
@@ -1043,7 +1414,7 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
             if confirmed_names and not has_unconfirmed_person:
                 identity_q_markers = ('还没认准', '怎么称呼', '未认准', '未确认身份', '他是谁', '她是谁', '叫什么')
                 open_qs = db.execute(
-                    "select id,owner,text from field_facts where subject=? and session=? and kind='疑问' and active=1",
+                    "select id,owner,text,gap from field_facts where subject=? and session=? and kind='疑问' and active=1",
                     (subject, session),
                 ).fetchall()
                 resolved_qs = [
@@ -1051,6 +1422,10 @@ def commit_field(db, subject, session, batch, targets, actions, base_version):
                     for q in open_qs
                     if any(marker in (q['text'] or '') for marker in identity_q_markers)
                     and not any(place_word in (q['owner'] or '') for place_word in ('地点', '所在场所', '房间', '场所'))
+                    and not any(
+                        token in (q['text'] or '') or token in (q['gap'] or '')
+                        for token in _SPEAKER_ATTRIBUTION_TOKENS
+                    )
                 ]
                 if resolved_qs:
                     db.executemany(

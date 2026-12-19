@@ -129,3 +129,82 @@ def test_five_frame_presence_update_tolerates_two_second_camera_frames(tmp_path)
         assert any((e.get('field') or {}).get('presence_change') == 'detected' for e in events)
     finally:
         service.close()
+
+
+def test_face_arriving_after_body_emits_return_once(tmp_path):
+    """Body evidence alone is one measurement. The face completing the same frame emits the return."""
+    cfg = VisionConfig(cloud_enabled=False, detector='yolo', brief_enabled=False, face_enabled=False)
+    store = VisionStore(tmp_path / 'vision', cfg)
+    store.set_capture('stone', 'visit')
+    service = VisionService(store, cfg, detector=SimpleNamespace(detect=lambda _: ([], False)))
+    events = []
+    service.on_update = events.append
+    base = time() - 30
+
+    def frame(offset):
+        return store.add_frame('stone', image(), base + offset, 'browser', capture_id='visit')
+
+    def evidence(fid, at, bodies=None, faces=None):
+        rows = []
+        if bodies is not None:
+            rows.append({'module': 'local_detection', 'frame': fid, 'status': 'completed',
+                         'observed_at': at, 'result': {'raw_person_count': bodies}})
+        if faces is not None:
+            rows.append({'module': 'face', 'frame': fid, 'status': 'completed',
+                         'observed_at': at, 'result': {'faces': ([{'box': [.2, .2, .4, .5]}] * faces)}})
+        store.add_evidence('stone', fid, rows)
+
+    try:
+        gone = [frame(0), frame(2)]
+        for fid, offset in zip(gone, (0, 2)):
+            evidence(fid, base + offset, bodies=0, faces=0)
+            service._presence_update('stone', fid)
+        arrived = frame(4)
+        evidence(arrived, base + 4, bodies=1)
+        service._presence_update('stone', arrived)
+        assert not any((e.get('field') or {}).get('presence_change') == 'detected' for e in events)
+        evidence(arrived, base + 4, faces=1)
+        service._presence_update('stone', arrived)
+        detected = [e for e in events if (e.get('field') or {}).get('presence_change') == 'detected']
+        assert len(detected) == 1 and detected[0]['frame'] == arrived
+        later = frame(6)
+        evidence(later, base + 6, bodies=1, faces=1)
+        service._presence_update('stone', later)
+        assert len([e for e in events if (e.get('field') or {}).get('presence_change') == 'detected']) == 1
+    finally:
+        service.close()
+
+
+def test_body_only_return_emits_once(tmp_path):
+    cfg = VisionConfig(cloud_enabled=False, detector='yolo', brief_enabled=False, face_enabled=False)
+    store = VisionStore(tmp_path / 'vision', cfg)
+    store.set_capture('stone', 'visit')
+    service = VisionService(store, cfg, detector=SimpleNamespace(detect=lambda _: ([], False)))
+    events = []
+    service.on_update = events.append
+    base = time() - 30
+
+    def feed(offset, bodies):
+        fid = store.add_frame('stone', image(), base + offset, 'browser', capture_id='visit')
+        store.add_evidence('stone', fid, [
+            {'module': 'local_detection', 'frame': fid, 'status': 'completed',
+             'observed_at': base + offset, 'result': {'raw_person_count': bodies}},
+            {'module': 'face', 'frame': fid, 'status': 'completed', 'observed_at': base + offset,
+             'result': {'faces': []}},
+        ])
+        service._presence_update('stone', fid)
+        return fid
+
+    try:
+        feed(0, 0)
+        feed(2, 0)
+        first = feed(4, 1)   # one body measurement is not yet a return
+        assert not any((e.get('field') or {}).get('presence_change') == 'detected' for e in events)
+        second = feed(6, 1)
+        detected = [e for e in events if (e.get('field') or {}).get('presence_change') == 'detected']
+        assert len(detected) == 1 and detected[0]['frame'] == second
+        assert first != second
+        feed(8, 1)
+        assert len([e for e in events if (e.get('field') or {}).get('presence_change') == 'detected']) == 1
+    finally:
+        service.close()

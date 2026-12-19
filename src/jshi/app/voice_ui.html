@@ -1633,7 +1633,10 @@ function message(m) {
     const labels={complete:'表达完整',incomplete:'表达未完，保留接续',uncertain:'完整度不确定'};
     $('judge').textContent='JEV：'+(labels[m.utterance_complete] || labels.uncertain);
     for(const owner of progressOwners(m)){
-      if(m.failed||m.failure_kind||m.stale_causes?.length){
+      if(m.degraded){
+        owner.modelUi.jevResult='已作答';
+        modelProgress(owner,'快思考已直接作答 · 附带字段格式有误',true,m.at_ms);
+      }else if(m.failed||m.failure_kind||m.stale_causes?.length){
         const stale=m.failure_kind==='stale'||m.stale_causes?.length;
         const cause=stale?'快思考结果已过期':m.failure_kind==='timeout'?'快思考超时':'快思考失败';
         owner.modelUi.jevResult=stale?'已过期':m.failure_kind==='timeout'?'超时':'失败';
@@ -1835,7 +1838,7 @@ $('composer').onsubmit=async event=>{
   if(d.type==='flow_phase'){phase=phaseNames[d.stage]||d.stage;modelProgress(row,d.stage,false,d.at_ms);return;}
   if(d.type==='model_notice'){modelNotice(row,d.text);return;}
   if(d.type==='jev_fallback'){
-    const kinds={authentication:'认证或权限',billing:'计费',rate_limit:'限流',timeout:'超时',transport:'网络连接',provider_http:'服务请求',model_call:'模型调用',request_record:'请求记录',cooldown:'接口冷却',output_json:'JSON解析',output_schema:'输出格式',routing:'路由校验',stale:'材料过期',internal:'程序内部',unclassified:'未分类'};
+    const kinds={authentication:'认证或权限',billing:'计费',rate_limit:'限流',timeout:'超时',transport:'网络连接',provider_http:'服务请求',model_call:'模型调用',request_record:'请求记录',cooldown:'接口冷却',output_json:'JSON解析',output_schema:'输出格式',identity:'人物校验',routing:'路由校验',stale:'材料过期',internal:'程序内部',unclassified:'未分类'};
     const reason=kinds[d.failure_kind]||d.failure_kind;
     detailLine(extra,'入口判断失败（'+reason+'），已保留文字和所选人物，转交主认知处理。');
     modelHistory(row,'入口判断失败（'+reason+'），转交主认知');return;

@@ -40,13 +40,33 @@ def save(db, subject, session, version, changes):
                     json.dumps(change.get('轨迹对应'), ensure_ascii=False)))
 
 
+def _select_changes(rows, limit):
+    """Give distinct facts and reversals room before repeated updates."""
+    if len(rows) <= limit:
+        return rows
+    by_fact = {}
+    for row in rows:
+        by_fact.setdefault(row['fact'], []).append(row)
+    latest = [group[-1] for group in by_fact.values()]
+    def priority(row):
+        return (row['op'] in ('撤回', '已解决', '修正'), row['at'], row['id'])
+    selected = {rows[-1]['id']}
+    for candidates in (sorted(latest, key=priority, reverse=True),
+                       (group[0] for group in by_fact.values()),
+                       sorted(rows, key=priority, reverse=True)):
+        for row in candidates:
+            if len(selected) == limit:
+                break
+            selected.add(row['id'])
+    return [r for r in rows if r['id'] in selected]
+
+
 def recent(db, subject, session, at, targets=None):
-    """Sample a busy window across its entire duration; keep the omission count explicit."""
+    """Bound the chronological view while retaining all original changes in storage."""
     rows = list(db.execute('''select * from field_changes where subject=? and session=? and at between ? and ?
                               and kind!='人体轨迹取样' order by at,id''', (subject,session,at-WINDOW,at)))
     total = len(rows)
-    if total > LIMIT:
-        rows = [rows[round(i*(total-1)/(LIMIT-1))] for i in range(LIMIT)]
+    rows = _select_changes(rows, LIMIT)
     refs = {f'H{i}':dict(row) for i,row in enumerate(rows,1)}
     codes = {row['id']:key for key,row in refs.items()}
     facts = {row['id']:key for key,row in (targets or {}).items()}

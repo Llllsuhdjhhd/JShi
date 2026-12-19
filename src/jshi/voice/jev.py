@@ -272,7 +272,7 @@ def _scene_greeting(expression, material):
     return match['greeting'] + expression[match.end():]
 
 
-def _addressed_scene_speech(data, material):
+def _addressed_scene_speech(data, material, *, prior_names=()):
     """Resolve an identity-dependent line against this sample before it can be delivered."""
     from jshi.core.environment_scene import ADDITIONS, HISTORY
     from jshi.vision.identity_question import asks_identity
@@ -280,7 +280,7 @@ def _addressed_scene_speech(data, material):
     recipient = data.get('recipient')
     named = targets.get(recipient, '') if isinstance(recipient, str) else ''
     records = material.get('候选人物的相识记录', {})
-    names = set(targets.values()) | set(records)
+    names = set(targets.values()) | set(records) | set(prior_names)
     for record in records.values():
         names.update([record.get('confirmed_name_spelling'), record.get('reported_name')])
         names.update(record.get('possible_reported_names', ()))
@@ -368,14 +368,14 @@ SCENE_REVIEW = (
     '依据连续画面区分人物移动、物体移动、观察位置或镜头朝向的改变。视角变化本身不能证明匠石自行行走。'
     '把环境场顶部的“现场清晰度”“未解疑问”及近期交谈和交付对起来：对方在等什么，你实际说过或答应过什么，现在有哪件事可以接着做？先前没播出的话不算已告诉对方。'
     '收到【环境场待回应处境问题】或【未解疑问】时，把它当成你此刻心里真实挂念、不弄清或回应就会没底的处境问题：就像人一样，还不清楚自己在哪、不认识眼前正在看自己或说话的人、或察觉对方刚有待接的互动与进出变化时，应在对方空闲、时机自然时选 speak/act/main 主动打招呼、回应或顺口问清；刚问过、时机未到或别人在互聊时选 quiet 安静等待。'
-    '收到【留心事项条件已成熟】或“当前留心事项”里出现“待兑现”事项时，说明之前留意的后续条件已经齐备，优先结合眼前人物与交谈节奏自然兑现（选 speak/act/main）；仅在眼下明显不便打断时选 quiet。'
+    '收到【留心事项待复核】或“待兑现”时，先按最新约定复核条件。状态、旧疑问和自己的推测只提醒你检查。需要先后发生的事，逐步对照采样和进展。约好离开再回来时，须先见离开、再认出约定对象重新入镜。约定后该人身体轨迹连续未见、本帧人脸再次直接确认同一人，即使画面里还有别人也可及时简短兑现，不必等慢看或场更新。单次跟丢、只见衣角、旧画面或未确认的轨迹都不够。证据不足或互相矛盾选 quiet。已有交付的一次性约定不因旧疑问再执行，明确要求每次都做才反复履行。'
     '环境场维护近半小时背景、人物身份与前文约定，整理通常滞后5至15秒属正常；收到【即时视觉处境问题】或处理瞬时进出、互动反应时，以“本帧所见”和“待整理证据”中的最新采样为准，不因旧环境场尚未刷新而保守选 quiet。'
     '同场邻近发言是现场听到的话，声音本身没有距离和方向；须结合环境场在场人物、发言前后的朝向、动作和谁接了话，判断交往发生在谁和谁之间。'
     '你收到的是文字。按采样先后理解整段交往。最近的姿态说明眼前状态；刚才朝你做了什么、你是否已经回应，决定此刻还有什么可以接上。'
     '其后尚未解释的新帧只采用各自已有的人脸、物体或变化检测线索。'
     '上次独立看到的颜色、姿势和物体位置只属于上次采样。检测未过阈值也无法确认它们仍然相同。'
     '像人与人相处一样，事情发展到了你想问或想说的时候，就可以主动开口，无需事先约定或点名。'
-    '按本帧识脸结果理解眼前是谁，结合当时的声音和交往判断谁在开口、说给谁。现场足以对应到相识的人，就按已有关系和本人给过的称呼接话。'
+    '按本帧识脸结果理解眼前是谁，结合当时的声音和交往判断谁在开口、说给谁。只有本帧确认到已命名人物，才按已有关系和本人给过的称呼接话；只匹配到匿名面孔、或面孔仍在复核、前后身份有冲突时，不因熟悉感问“我们以前见过吗”，也不猜姓名或称呼，先作普通问候或等新观察。匿名熟悉只说明可能见过，不等于当前身份已确认。对方说“你不认识我了”也不能充当身份证据；当前环境场已确认眼前人时，按已确认身份接话并纠正先前的误说，不把同场另一个人的话或经历接到眼前人身上。'
     '有人刚向你示意时，即使还不知道怎么称呼，也应自然接话。新示意的对象确实不清楚时，可以问一句。已经接上话就从实际播出的那句话往下想。同一个人继续在场或继续看你，本身不足以重新招呼、再问他是不是在和你说话。'
     '面孔代号只供核对。面对姓名未知的人，直接对他说“你”。称呼确实影响交往时再问。自报称呼按原话理解，人脸与姓名绑定以实际登记结果为准。'
     '从你这个观察位置，结合地点经验、认出的面孔和眼前发生的事，想清楚自己身在怎样的现场、与眼前的人已有怎样的交往。上次对同一现场的理解是你当时的判断，用新观察和对方的回答来核对或修正。'
@@ -396,6 +396,7 @@ SCENE_REVIEW = (
 
 WAITING_FOR_ANSWER = (
     '你刚把话交给对方。旧片场里的“刚才”以编排时刻为准；上一次发问、对方早先没说完的话，都不能代替他此刻接话。'
+    '请对方告诉你也算问过。未解疑问即使换了说法，仍在等同一个答案就别再问。'
     '让对方按自己的节奏回答。若问后出现新的、值得你回应的动作或事情，仍可回应它。'
     '选speak或main时，在new_cue中逐字摘录“问题播完后的现场观察”里直接促成这次表达的新依据。'
     '仅持续在场、注视或沉默，留给对方时间，选quiet。'
@@ -446,6 +447,10 @@ class VoiceJEV:
         handoff = handoff_material(material)
         packet = {k:v for k,v in material.items() if k not in {'本帧识脸', 'slow_work', 'field_handoff', 'playback_state'}}
         packet.update(handoff)
+        # Preserve the internal wake marker for routing. It is not evidence for the model.
+        cue = packet.get('关注线索')
+        if isinstance(cue, str) and cue.startswith('【留心事项条件已成熟】'):
+            packet['关注线索'] = '【留心事项待复核】' + cue.removeprefix('【留心事项条件已成熟】')
         pending = packet.get('上次仍待弄清')
         questions = question_rows(packet.get('环境场与本轮依据'))
         if pending and any(row['疑问'].strip() == pending.strip() for row in questions.values()):
@@ -512,7 +517,12 @@ class VoiceJEV:
             spoken = ''
             grounded = True
             if route == 'speak':
-                spoken, grounded = _addressed_scene_speech(data, material)
+                spoken, grounded = _addressed_scene_speech(
+                    data, material, prior_names=getattr(self, '_scene_address_names', ()))
+                if waiting:
+                    from .interaction import repeats_pending_place_request
+                    if repeats_pending_place_request(material, spoken):
+                        return fallback
                 if not grounded:
                     encounter = '这次取景还不足以把原表达中的受话对象与现场人物对应起来。'
             if grounded and (route in {'main', 'quiet'} and expression == ''
@@ -673,7 +683,18 @@ class VoiceJEV:
             usable = remaining() - reserve
             if usable <= 0:
                 raise ProviderFailure(408, True, 'JEV gate', 'wall-clock budget exhausted')
-            return _cap_model_timeout(model, usable).generate(request)
+            target = _cap_model_timeout(model, usable)
+            speak = getattr(self, '_on_spoken', None)
+            inner = getattr(target, '_model', target)
+            if (speak is not None and request.purpose in {'voice_jev', 'voice_jev_entry', 'voice_jev_reply'}
+                    and hasattr(inner, 'generate_stream')):
+                from jshi.models.base import ModelResponse
+                from jshi.voice.speech_stream import consume_spoken
+                text = consume_spoken(target.generate_stream(request), speak)
+                if not text.strip():
+                    raise RuntimeError('模型未返回正文')
+                return ModelResponse(text=text, model=getattr(target, 'name', ''), metadata={'stream': True})
+            return target.generate(request)
 
         def lite_reserve():
             # Only reserve when a fallback provider is configured.
@@ -798,12 +819,13 @@ class VoiceJEV:
                        and (row.get('speaker') or {}).get('method') == 'user_selected'
                        and re.fullmatch(r'P\d+', who)) else ''
 
-    def decide_batch(self, subject_id: str, batch: list, context: list, delivery: dict, *, overlap: bool = False, on_request=None, on_entry=None, is_current=None) -> BatchDecision:
+    def decide_batch(self, subject_id: str, batch: list, context: list, delivery: dict, *, overlap: bool = False, on_request=None, on_entry=None, is_current=None, on_spoken=None, retract_unplayed=None) -> BatchDecision:
         review_face = any(r.get('face_name_exchange') for r in batch)
         if (self.mode != 'legacy' or review_face) and self.model is not None and any(str(r.get('text', '')).strip() for r in batch):
             from .jev_serial import decide_serial
             result = decide_serial(self, subject_id, batch, context, delivery, overlap=overlap,
-                                   on_request=on_request, on_entry=on_entry, is_current=is_current)
+                                   on_request=on_request, on_entry=on_entry, is_current=is_current,
+                                   on_spoken=on_spoken, retract_unplayed=retract_unplayed)
             from jshi.situation.questions import repeated_ask, without_repeated_question
             questions = question_rows(delivery.get('_situation_material'))
             if result.direct_reply and repeated_ask(getattr(self,'_situation_guard',{'context':questions}),result.question_update):
@@ -1187,7 +1209,7 @@ class VoiceJEV:
             if pick == source.get("who"):
                 pick = who if re.fullmatch(r"P\d+", who) else "unknown" if certainty == "unknown" else pick
             if pick not in allowed | {"unknown"} or certainty not in {"confirmed", "tentative", "unknown"}:
-                raise ValueError("JEV输出非法人物或确定程度")
+                raise ValueError(f"JEV输出非法人物或确定程度：i={row['i']} pick={pick!r} certainty={certainty!r} allowed={sorted(allowed)}")
             if pick != 'unknown' and certainty == 'unknown':
                 raise ValueError('JEV已选人物却标为未知')
             voice = source.get("voice_evidence") or {}

@@ -84,6 +84,20 @@ def test_same_track_across_windows_and_reuse_after_crossing(tmp_path):
         assert db.execute('select previous from field_changes where fact=?',(records[1]['id'],)).fetchone()[0] is None
 
 
+def test_continuity_keeps_a_single_correction_in_a_busy_window(tmp_path):
+    store = SituationStore(tmp_path / 'busy.db')
+    with store._transaction(write=True) as db:
+        from jshi.situation import field_journal
+        field_journal.initialize(db)
+        rows = [{'时刻': t, '事实': 2 if t == 12 else 1, '处置': '修正' if t == 12 else '补充',
+                 '类别': '人物现况', '对象': '乙' if t == 12 else '甲', '内容': str(t)} for t in range(1, 82)]
+        timeline.save(db, 'stone', 's', 1, rows)
+        period, refs = timeline.recent(db, 'stone', 's', 81)
+    stamps = [r['at'] for r in refs.values()]
+    assert stamps == sorted(stamps) and {1, 12, 81}.issubset(stamps)
+    assert len(stamps) == 8 and period['另存变化数'] == 73
+
+
 
 def test_nested_names_from_one_observation_do_not_create_two_people():
     from jshi.situation import field_visual
@@ -109,6 +123,35 @@ def test_nested_names_from_one_observation_do_not_create_two_people():
     assert actions['E1'][0]['轨迹对应']['segment']['track']==1
 
     assert actions['E1'][0]['关联经过']==['经过1']
+
+
+def test_visual_owner_kept_when_track_continuity_is_pending():
+    from jshi.situation import field_visual
+
+    original = '身穿灰衣的男性正对镜头'
+    batch = {'E1': {'id': 1, 'source': '慢看', 'captured': 9, 'part': PEOPLE, 'text': original}}
+    material = {'新材料': {'E1': {'同期可选轨迹段': ['S1']}}}
+    segments = {'S1': {
+        'run': 'r', 'track': 1, 'start': 2, 'from': 5, 'to': 8,
+        'conflict': True, 'confirmed_owner': 'OBJ-lux',
+    }}
+
+    def ask(prompt, *, material, response_schema):
+        result = {kind: [] for kind in KINDS}
+        result['人物现况'] = [{
+            '处置': '新增', '引文': 'E1.1', '对象': '身穿灰衣的男性',
+            '指人原词': '身穿灰衣的男性', '内容': original, '性质': '目击',
+            '缺口': '', '关联经过': [], '补充引文': [], '在场': '可见',
+            '身份': '待核', '位置': '中部', '活动': '正对镜头',
+            '首次所见或入场': '', '去向及依据': '',
+            '对应轨迹段': 'S1', '对应状态': '本段对应', '对应依据': '位置与外观对应',
+        }]
+        return result
+
+    actions = field_visual.settle(ask, material, batch, {}, segments=segments)
+    binding = actions['E1'][0]['轨迹对应']
+    assert binding['state'] == '待核'
+    assert binding['visual_owner'] == 'OBJ-lux'
 
 
 def test_refresh_with_changed_location_requires_semantic_decision():

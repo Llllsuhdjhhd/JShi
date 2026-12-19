@@ -89,6 +89,24 @@ def test_cognition_skill_produces_usage_segments(tmp_path):
     assert resp.importance_ranking[0].importance == 0.9
 
 
+def test_main_can_register_a_visual_promise_only_with_supported_schema():
+    from jshi.situation.field_watches import WATCH_ACTION_NOTE
+    watch = {'操作': '新增', '要做的事': '打招呼', '对象': '说话人',
+             '关注信号': ['视觉'], '触发条件': '先离开镜头，随后认出同一人回来'}
+    payload = _payload()
+    payload['response_plan']['items'][0]['text'] = '好，等你回来我就打招呼。'
+    payload['留心'] = [watch]
+    skill = CognitionSkill(FakeModel(payload))
+    request = replace(make_request(), input_text='我走开一下，等我回来你给我打招呼。',
+                      question_refs={}, situation_refs={'four_sections': {}, 'native_field': True})
+    assert WATCH_ACTION_NOTE in skill.system_extra(request)
+    assert '留心' in skill.output_schema(request)['properties']
+    assert skill.run(request).watch_updates == (watch,)
+    legacy = replace(request, situation_refs={'four_sections': {}})
+    assert WATCH_ACTION_NOTE not in skill.system_extra(legacy)
+    assert '留心' not in skill.output_schema(legacy)['properties']
+
+
 def test_system_extra_has_compact_schema_and_no_speaker():
     skill = CognitionSkill(FakeModel(_payload()))
     system = skill.system_extra(make_request())

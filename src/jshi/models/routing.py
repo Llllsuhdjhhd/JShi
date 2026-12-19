@@ -11,7 +11,7 @@ from urllib.parse import quote, urlsplit
 from urllib.request import Request
 
 from jshi.models.http_pool import urlopen
-from jshi.models.mlx_scheduler import LocalQueueBusy, background_slot
+from jshi.models.mlx_scheduler import LocalQueueBusy, background_slot, preempted
 
 from .base import ModelResponse, deepseek_json_output, model_user_content, rejects_image_input, ImageInputUnsupported
 from .prompt import build_system, build_user
@@ -274,16 +274,18 @@ class ProviderModel:
         return nullcontext()
 
     @staticmethod
-    def _collect_background_response(response, first_text=None):
+    def _collect_background_response(response, first_text=None, *, archive_endpoint=None):
         """Read reasoning progress on the wire; release only a completed answer."""
         parts, usage, finish = [], None, None
         for line in response:
+            if archive_endpoint and not finish and preempted(archive_endpoint, my_priority=20):
+                raise LocalQueueBusy(0.0)
             line = line.decode('utf-8').strip()
             if not line.startswith('data:'):
                 continue
             payload = line[5:].strip()
             if payload == '[DONE]':
-                if finish != 'stop':
+                if finish != 'stop' and not (archive_endpoint and finish == 'length'):
                     raise RuntimeError('后台模型未生成完整正文')
                 return {'choices': [{'message': {'content': ''.join(parts)}, 'finish_reason': finish}],
                         'usage': usage}
@@ -306,13 +308,22 @@ class ProviderModel:
             nonlocal first_text_ms
             if first_text_ms is None:
                 first_text_ms = round((monotonic()-started)*1000, 1)
-        stream = bool((purpose or self.route) in {'voice_jev_scene', 'memory', 'write_zone'}
+        # The managed vision route receives the schema, not VisionModel's
+        # internal scheduling flags. Recover the archive's priority here.
+        archive_endpoint = None
+        if (self.route == 'vision' and self.service['protocol'] == 'mlx'
+                and isinstance(response_format, dict)
+                and response_format.get('json_schema', {}).get('name') == 'environment_experience'):
+            purpose = 'environment_experience'
+            archive_endpoint = self.service['endpoint']
+        stream = bool(archive_endpoint) or bool((purpose or self.route) in {'voice_jev_scene', 'memory', 'write_zone'}
                       and self.service['protocol'] == 'chat' and self.service.get('thinking_supported')
                       and self.name.lower().startswith('deepseek-') and self.effort != 'off')
         try:
             payload = self._payload(messages, stream=stream, max_tokens=max_tokens, response_format=response_format)
             with self._local_slot(purpose) as queue_ms, self._open(payload) as response:
-                result = self._collect_background_response(response, note_first_text) if stream else json.load(response)
+                result = (self._collect_background_response(response, note_first_text, archive_endpoint=archive_endpoint)
+                          if stream else json.load(response))
                 body_ready_ms = round((monotonic()-started)*1000, 1)
                 usage = result.get('usageMetadata') or result.get('usage') or {}
                 finish = ((result.get('candidates') or [{}])[0].get('finishReason') if self.service['protocol']=='gemini'
@@ -443,6 +454,21 @@ class _TimeoutBound:
             finally:
                 model.timeout = previous
         return model.generate(request)
+
+    def generate_stream(self, request):
+        model = self._model
+        if isinstance(model, ProviderModel):
+            yield from model._with_timeout(self.timeout).generate_stream(request)
+            return
+        previous = getattr(model, 'timeout', None)
+        if previous is not None:
+            model.timeout = self.timeout
+            try:
+                yield from model.generate_stream(request)
+            finally:
+                model.timeout = previous
+            return
+        yield from model.generate_stream(request)
 
 
 def _cap_model_timeout(model, remaining_s):

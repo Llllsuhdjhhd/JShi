@@ -104,6 +104,10 @@ class VisionService:
         self.person_delivery = {}
         self._last_visual_change = {}
         self._last_idle_brief = {}
+        # (subject, stream, change frame, present): a return and a departure are separate.
+        self._presence_sent = set()
+        if self.people is not None:
+            self.people.on_face_evidence = self._presence_update
 
     @property
     def local_model(self):
@@ -211,12 +215,16 @@ class VisionService:
             return
         # Keep the quick interaction separately from the consolidated view.
         field = {'contact':text, 'initiative':text, 'spatial_observation':''}
-        if presence:
+        if presence and presence.recognized_again:
+            field.update(presence_change='recognized_again', presence_since=presence.since)
+        elif presence:
             field.update(presence_change='detected' if presence.present else 'not_detected',
                          presence_since=presence.since, initiative=text if presence.present else '')
         event = self.store.publish(subject,frame,text,reason='brief_contact',model='local',
                                    make_current=False,field=field)
-        if self.field_organizer and (presence or text):
+        # A re-identification wakes the reviewer directly. Ordinary track
+        # evidence already goes to the organizer through the people worker.
+        if self.field_organizer and (presence or text) and not (presence and presence.recognized_again):
             from time import time as _now
             from jshi.situation.field import EVENTS, PEOPLE
             try:
@@ -248,12 +256,30 @@ class VisionService:
     def _presence_update(self, subject, frame):
         if not self.on_update:
             return
-        from .contact import recent_presence
+        from .contact import recent_presence, recognized_return
         interval = max(PERSON_INTERVAL if self.people else self.config.sample_seconds, 2.5)
         with self.store.db() as conn:
             change = recent_presence(conn, subject, frame, interval)
-        if change and change.frame == frame:
-            self._brief_contact(subject, frame, change.text, presence=change)
+            if not change and self.people and self.config.face_enabled:
+                change = recognized_return(conn, subject, frame, interval)
+            stream = ''
+            if change:
+                row = conn.execute(
+                    'select field_stream from frames where id=? and subject=?', (change.frame, subject),
+                ).fetchone()
+                stream = row[0] if row else ''
+        if not change:
+            return
+        # The change belongs to the frame where presence flipped, which can be
+        # earlier than the frame that completed the evidence (face arriving late).
+        key = (subject, stream, change.frame, bool(change.present))
+        with self.lock:
+            if key in self._presence_sent:
+                return
+            self._presence_sent.add(key)
+            if len(self._presence_sent) > 64:
+                self._presence_sent = set(list(self._presence_sent)[-32:])
+        self._brief_contact(subject, change.frame, change.text, presence=change)
 
     @property
     def model_name(self):

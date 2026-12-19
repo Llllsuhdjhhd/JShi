@@ -222,7 +222,7 @@ def create_device_app(code, devices, submit_frame, vision_config, *, captures, e
 
     assets = {'/': 'phone.html', **{'/' + name: name for name in (
         'phone.js', 'recent_video.js', 'device_preview.js', 'phone_camera.js', 'voice_capture.js',
-        'phone_playback.js', 'phone_face.js', 'phone_face.css', 'phone_offline.js', 'phone.webmanifest',
+        'phone_playback.js', 'phone_face.js', 'phone.css', 'phone_face.css', 'phone_offline.js', 'phone.webmanifest',
     )}}
     async def asset(request):
         return web.FileResponse(Path(__file__).with_name(assets[request.path]),
