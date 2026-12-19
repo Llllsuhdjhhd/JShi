@@ -247,8 +247,8 @@ class VisualArrival:
         cue_text = (
             '【留心事项条件已成熟】'
             + json.dumps(payload, ensure_ascii=False)
-            + '\n该留心事项条件已经成熟，请结合当前现场、人物与交谈节奏自然兑现；'
-              '仅在眼下明显不便打断（如对方正忙着和别人说话）时选 quiet 暂缓。'
+            + '\n先用新观察核对这个条件和已收集进展。'
+              '条件未齐、进展矛盾、已经兑现或不便打断时选 quiet，仍需兑现且证据齐备时再自然接话。'
         )
         return (watch, cue_text, f'field_watch:{watch["id"]}:{ver}:{attempt}')
 
@@ -473,7 +473,7 @@ class VisualArrival:
         # Only that case reads the conversation early; other deliveries keep the
         # original number of lookups.
         returning = False
-        if (environment.get('field') or {}).get('presence_change') == 'detected':
+        if (environment.get('field') or {}).get('presence_change') in ('detected', 'recognized_again'):
             conversation_now = self.conversation()
             returning = bool(getattr(conversation_now, 'wakeups', None) or self.text_wakes)
         if returning:
@@ -505,6 +505,7 @@ class VisualArrival:
             conversation.record('person_return_cue', {
                 'frame': environment.get('frame'),
                 'captured': environment.get('captured'),
+                'evidence': environment['field']['presence_change'],
                 'busy': bool(self.busy()),
             })
         # Loss of a visible person can invalidate an answer being prepared.

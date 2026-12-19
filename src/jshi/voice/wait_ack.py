@@ -75,7 +75,41 @@ def model_key(process):
     return str(getattr(model, 'model_tag', getattr(model, 'name', type(model).__name__)))
 
 
-def ack_context(text, *, channel='voice'):
+def remaining_speech(text, played, *, acknowledgment=False):
+    """Remove only matching opening sentences, never a substring inside an answer."""
+    from .delivery import sentences
+    import re
+    remaining = text.strip()
+    for segment in sentences(played):
+        if not remaining:
+            break
+        opening = next(iter(sentences(remaining)), '')
+        if not opening or not remaining.startswith(opening):
+            break
+        if opening.strip() == segment.strip():
+            remaining = remaining[len(opening):].lstrip()
+            continue
+        # A brief acknowledgment can carry a second clause after the opening.
+        # Keep questions, punctuation changes inside a sentence and short fragments.
+        if acknowledgment and opening.endswith('。') and len(opening) >= 4:
+            if re.split('[，,]', segment, maxsplit=1)[0] == opening[:-1]:
+                remaining = remaining[len(opening):].lstrip()
+        break
+    return remaining
+
+
+def interrupted_context(snapshot):
+    parts = ['【本轮抢播交接】']
+    if snapshot['played_text']:
+        parts.append('已确认播完' + json.dumps(snapshot['played_text'], ensure_ascii=False) + '。')
+    if snapshot['partial_text']:
+        parts.append('已开播但未确认播完' + json.dumps(snapshot['partial_text'], ensure_ascii=False) + '。')
+    return ''.join(parts) + '从新信息接着说，不照搬刚才的开头。保留仍需交付的要点，必要时简短纠正，未播完的内容不能当作对方已听到。'
+
+
+def ack_context(text, *, channel='voice', completed=False):
     """A provisional utterance is neither a user instruction nor a delivery fact."""
     status = '已安排语音，未确认播出，可能跳过' if channel == 'voice' else '已提交页面显示，未确认已读'
-    return f'【本轮过渡语】{status}：{json.dumps(text, ensure_ascii=False)}。这是匠石的预先接话，不是用户要求或执行结果；无论尚待播出还是已播，都不另写语义相同的确认或执行承诺；正式回应提供新增结果、必要澄清或明确变化。尚无结果时继续实际处理，不再仅说一遍“我查一下”等承诺；不能把预先接话当作工具已执行。确需纠正时简短说明。'
+    if completed and channel == 'voice':
+        status = '已确认播完'
+    return f'【本轮过渡语】{status}：{json.dumps(text, ensure_ascii=False)}。这是匠石的预先接话，不是用户要求或执行结果。把它和正式回应连起来读，直接从下一层意思说起。已接住的话不再换词确认、重复开头或复述原话。只补新增结果、必要澄清或改变的条件。没有新话可说时可以安静，仍需办理的事继续办。未确认交付时，正式回应也要能独立听懂，不假定对方已经听到。'

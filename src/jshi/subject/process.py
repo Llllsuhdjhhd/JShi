@@ -1158,6 +1158,13 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         if len(confirmed_u) != 1 or len(rows) != 1:
             return False
         u = confirmed_u[0]
+        # A known voice may be introducing the only visible face from off
+        # camera. An explicit identity check owns its answer, even on defer.
+        from jshi.voice.interaction import explicit_person_review
+        if (explicit_person_review(u.text or '') or re.search(r'他|她|这位|那位|[这那]个人', u.text or '')
+                or any(call.get('spoken_face_check') or call.get('early_speech_degraded')
+                       for call in getattr(envelope, 'jev_calls', ()))):
+            return False
         oid = u.speaker.object_id
         profile = self.profiles.get(oid)
         names = {getattr(u.speaker, 'label', ''), getattr(profile, 'label', ''), *(getattr(profile, 'aliases', ()) or ())} - {''}

@@ -332,7 +332,7 @@ def test_background_slot_prioritizes_higher_priority_over_experience_and_strips_
     out = model.background_json('test', material={'a': 1}, response_schema={'name': 'environment_experience', 'type': 'object'})
     assert out == {'ok': True}
     assert seen_priorities == [20]
-    assert sent_payloads[0]['max_tokens'] == 1200
+    assert sent_payloads[0]['max_tokens'] == 2400
     assert sent_payloads[0]['stream'] is True
     assert '_mlx_priority' not in sent_payloads[0]
     assert '_mlx_preemptible' not in sent_payloads[0]
@@ -376,3 +376,39 @@ def test_background_experience_stream_preempts_on_quick_look(monkeypatch):
     finally:
         if stream_obj.ctx is not None:
             stream_obj.ctx.__exit__(None, None, None)
+
+
+def test_archive_budget_preserves_complete_json_and_rejects_partial_records():
+    record = {'V1': [{'内容': '甲' * 250} for _ in range(5)]}
+    text = json.dumps(record, ensure_ascii=False)
+    def send(payload):
+        assert payload['max_tokens'] == 2400
+        return {'choices': [{'message': {'content': text}, 'finish_reason': 'length'}]}
+    model = VisionModel(VisionConfig(endpoint='http://127.0.0.1:24690/v1'), send)
+    schema = {'name': 'environment_experience'}
+    assert model.background_json('test', response_schema=schema) == record
+    text = text[:-1]
+    with pytest.raises(ValueError, match='重复的连续 16 字符片段') as exc:
+        model.background_json('test', response_schema=schema)
+    assert '甲' not in str(exc.value)
+
+
+@pytest.mark.parametrize('interrupt', [True, False])
+def test_managed_vision_archive_yields_to_live_work(monkeypatch, interrupt):
+    url = 'http://127.0.0.1:24690/v1'
+    provider = ProviderModel({'protocol': 'mlx', 'endpoint': url, 'label': 'local'}, 'local', route='vision')
+    fmt = {'type': 'json_schema', 'json_schema': {'name': 'environment_experience', 'schema': {'type': 'object'}}}
+    stream = io.BytesIO(b'data: {"choices":[{"delta":{"content":"{}"},"finish_reason":"length"}]}\n'
+                        b'data: [DONE]\n')
+    def send(packet):
+        assert json.loads(packet.data)['stream'] is True
+        return stream
+    monkeypatch.setattr(provider, '_open', send)
+    monkeypatch.setattr('jshi.models.routing.preempted', lambda endpoint, my_priority: interrupt and my_priority == 20)
+    if interrupt:
+        with pytest.raises(mlx_scheduler.LocalQueueBusy):
+            provider.chat([], 2400, response_format=fmt)
+    else:
+        response = provider.chat([], 2400, response_format=fmt)
+        assert response.text == '{}' and response.metadata['finish_reason'] == 'length'
+    assert stream.closed

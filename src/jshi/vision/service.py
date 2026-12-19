@@ -215,12 +215,16 @@ class VisionService:
             return
         # Keep the quick interaction separately from the consolidated view.
         field = {'contact':text, 'initiative':text, 'spatial_observation':''}
-        if presence:
+        if presence and presence.recognized_again:
+            field.update(presence_change='recognized_again', presence_since=presence.since)
+        elif presence:
             field.update(presence_change='detected' if presence.present else 'not_detected',
                          presence_since=presence.since, initiative=text if presence.present else '')
         event = self.store.publish(subject,frame,text,reason='brief_contact',model='local',
                                    make_current=False,field=field)
-        if self.field_organizer and (presence or text):
+        # A re-identification wakes the reviewer directly. Ordinary track
+        # evidence already goes to the organizer through the people worker.
+        if self.field_organizer and (presence or text) and not (presence and presence.recognized_again):
             from time import time as _now
             from jshi.situation.field import EVENTS, PEOPLE
             try:
@@ -252,10 +256,12 @@ class VisionService:
     def _presence_update(self, subject, frame):
         if not self.on_update:
             return
-        from .contact import recent_presence
+        from .contact import recent_presence, recognized_return
         interval = max(PERSON_INTERVAL if self.people else self.config.sample_seconds, 2.5)
         with self.store.db() as conn:
             change = recent_presence(conn, subject, frame, interval)
+            if not change and self.people and self.config.face_enabled:
+                change = recognized_return(conn, subject, frame, interval)
             stream = ''
             if change:
                 row = conn.execute(

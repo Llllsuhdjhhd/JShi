@@ -5,6 +5,72 @@ import re
 from time import time
 
 
+_INVITATION = re.compile(
+    r'(?:^|[，,。！、\s])(?:那就|还|就|这就)?'
+    r'(?:(?:得|需要|要靠|请|麻烦)(?:你|您)?(?:来|再|直接)?|(?:你|您)(?:来|再|直接|能不能|能))'
+    r'(?:告诉我|跟我说说|给我讲讲|说说|讲讲)'
+    r'|(?:^|[，,。！、\s])(?:请|你|您)?告诉我(?:这|那|你|您|吧)')
+
+
+_PLACE = r'(?:哪(?:里|儿|个地方)?|什么地方|什么地点)'
+_HERE = r'(?:这[里儿]?(?:是|在)|(?:(?:你|您|我们|咱们)(?:现在|此刻)?|现在|此刻)(?:身处|在))'
+_PLACE_QUESTION = re.compile(
+    r'(?:那|那么|请问)?(?:(?:你|您)?(?:还)?(?:知道|记得|认得|能认出|能看出))?'
+    + _HERE + _PLACE + r'(?:吗|呢|啊|呀|么)?')
+
+
+def current_place_question(text, names=()):
+    """Only a standalone question about here. Leave other referents to JEV."""
+    words = re.sub(r'[\s，,。.!！?？]', '', text)
+    for name in names:
+        if isinstance(name, str) and name and words.startswith(name):
+            words = words[len(name):]
+            break
+    return bool(_PLACE_QUESTION.fullmatch(words))
+
+
+_PERSON_REQUEST = re.compile(
+    r'(?:那|那么)?(?:请|麻烦)?(?:你要)?(?:你|您)?(?:要|得|帮我|能不能|一定要)?'
+    r'(?:把(?:他|她|它|这位|那位|[这那]个人)记住|记住(?:他|她|这位|那位|[这那]个人)(?:的(?:名字|长相|样子))?)'
+    r'(?:吧|啊|呀|好吗|好不好|行不行|可以吗)?')
+_INTRODUCTION = re.compile(
+    r'(?:他|她|这位|那位|[这那]个人)(?:就是|叫|叫做|的名字是)'
+    r'(?!很|太|有点|不|这么|那么|什么|怎么|一个)(?:[\u3400-\u9fff]{2,4}|[A-Za-z]{2,24})')
+
+
+def explicit_person_review(text, names=()):
+    """Hold speculative speech for standalone introductions and requests to remember.
+
+    Never extract a name or bind a face from these patterns. Contextual cases
+    (including references across turns) are for the entry model to interpret.
+    """
+    words = re.sub(r'[\s，,。.!！?？]', '', text)
+    for name in names:
+        if isinstance(name, str) and name and words.startswith(name):
+            words = words[len(name):]
+            break
+    return bool(_PERSON_REQUEST.fullmatch(words) or _INTRODUCTION.fullmatch(words))
+
+
+def asks_for_place(text):
+    """A request for the name of this place, including an invitation without a '?'."""
+    invited = _INVITATION.search(text)
+    return bool((invited or re.search(r'[？?]', text)) and (
+        re.search(r'(?:这[里儿]?(?:是|在)|(?:我们|咱们)(?:现在)?在|(?:^|[，。]|具体)在)'
+                  + _PLACE + r'(?=[呢啊呀吗吧么，。！？!?]|$)', text)
+        or invited and re.search(r'具体地点|这里的名字', text)))
+
+
+def repeats_pending_place_request(material, spoken):
+    waiting = material.get('正在等对方回应')
+    recent = material.get('近期已播问题与随后回应')
+    if not waiting or not recent or not spoken:
+        return False
+    last = recent[-1]
+    return (last.get('已播问题') == waiting.get('已播问题') and last.get('距今秒数', float('inf')) <= 20
+            and asks_for_place(last.get('已播问题', '')) and asks_for_place(spoken))
+
+
 class InteractionFeedback:
     def __init__(self, *, clock=time):
         self.clock = clock
@@ -13,7 +79,7 @@ class InteractionFeedback:
         self.notes = deque(maxlen=2)
 
     def played(self, reply_id, segment, text, targets, input_ids=()):
-        if not re.search(r'[？?]|怎么称呼|如何称呼|请告诉我|能否|是否', text):
+        if not (re.search(r'[？?]|怎么称呼|如何称呼|请告诉我|能否|是否', text) or _INVITATION.search(text)):
             return
         with self.lock:
             key = f'{reply_id}:{segment}'

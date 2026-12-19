@@ -1,7 +1,7 @@
 'use strict';
 
-const cacheName = 'jshi-phone-shell-v1';
-const shell = ['/', '/phone.webmanifest', '/phone_face.css', '/phone_face.js', '/phone.js',
+const cacheName = 'jshi-phone-shell-v3';
+const shell = ['/', '/phone.webmanifest', '/phone.css', '/phone_face.css', '/phone_face.js', '/phone.js',
   '/recent_video.js', '/phone_camera.js', '/device_preview.js', '/phone_playback.js'];
 
 self.addEventListener('install', event => {

@@ -27,16 +27,30 @@ function render(){
   ui('options').hidden=ui('toolbar').hidden=!online;
   ui('pair').hidden=!!info?.paired;ui('connect').hidden=!info?.paired;
   ui('connect').disabled=!!device;
-  ui('detail').textContent=info?.paired?'启用后可在电脑的“来源”里选择这部 iPhone。':'输入主机显示的八位配对码。';
-  ui('state').textContent=device?.stream?(muted?'麦克风静音':'采集中'):online?'已连接 · 待采集':device?'连接中':'未连接';
+  ui('gateTitle').textContent=info?.paired?'连接匠石':'配对手机';
+  ui('detail').textContent=info?.paired?'连接后，在电脑的「来源」里选择这部手机。':'输入电脑上显示的八位配对码。';
+  if(info?.mobile_calls && info.paired)ui('detail').textContent='连接后，在手机上发起语音或视频通话。';
+  ui('state').textContent=device?.stream?(device.micError?'收音中断':muted?'已静音':'采集中'):online?'已连接 · 待采集':device?'连接中':'未连接';
+  ui('app').classList.toggle('mobile-calls',!!info?.mobile_calls);
+  const call=device?.call;
+  ui('callControls').hidden=!online||!info?.mobile_calls||!!call||!!device?.stream;
+  ui('toolbar').hidden=!online||!ui('callControls').hidden;
+  ui('startVoice').hidden=ui('startVideo').hidden=!!call||!!device?.stream;
+  ui('startVideo').disabled=device?.minInterval==null;
+  ui('hangUp').hidden=!call;
+  ui('hangUp').disabled=!!device?.ending;
+  if(call&&!device.stream)ui('state').textContent='正在接通';
+  if(device?.ending)ui('state').textContent='正在挂断';
   ui('unlockAudio').hidden=!device?.stream || device.ctx.state==='running';
-  ui('mute').textContent=muted?'麦克风已静音':device?.stream?'麦克风开':'麦克风待用';ui('mute').setAttribute('aria-pressed',String(!muted));
+  ui('muteLabel').textContent=device?.micError?'恢复收音':muted?'取消静音':'静音';
+  ui('mute').disabled=!!device?.repairing;
+  ui('mute').setAttribute('aria-pressed',String(muted));
   camera.render();
 }
 function timing(s,data){
   Object.assign(s,{offset:data.offset,uncertainty:data.uncertainty,minInterval:data.min_interval,videoReview:data.video_review?.supported});
-  ui('network').textContent='主机往返 '+data.rtt+' ms'+
-    (s.stream && s.referenceFrames ? ' · 已发送 '+(s.referenceFrames*.02).toFixed(1)+' 秒播报参考' : '');
+  ui('network').textContent='主机往返 '+data.rtt+' ms';
+  ui('reference').textContent=s.stream && s.referenceFrames ? '播报参考 '+(s.referenceFrames*.02).toFixed(1)+' 秒' : '';
   const select=ui('interval');
   if(data.fixed_interval!=null&&!Array.from(select.options).some(o=>+o.value===data.fixed_interval))
     select.add(new Option(data.fixed_interval+' 秒',String(data.fixed_interval)),0);
@@ -46,22 +60,71 @@ function timing(s,data){
   if(+select.value<s.minInterval)select.value=Array.from(select.options).find(o=>!o.disabled).value;
   select.disabled=data.fixed_interval!=null;
   if(select.disabled)select.value=Array.from(select.options).find(o=>+o.value===data.fixed_interval).value;
+  ui('intervalHint').textContent=select.disabled?'主机已固定采样间隔':s.minInterval==null?'主机未开启视觉':'最短 '+s.minInterval+' 秒';
+  camera.render();
+}
+const micOptions={audio:{channelCount:1,echoCancellation:true,noiseSuppression:false,autoGainControl:true},video:false};
+function releaseInput(s){
+  clearTimeout(s.micTimer);
+  s.input?.disconnect();s.input=null;
+  s.mic?.getTracks().forEach(t=>{t.onended=t.onmute=t.onunmute=null;t.stop();});
+  s.mic=null;
+}
+function watchMic(s,token){
+  const track=s.mic.getAudioTracks()[0];
+  const current=()=>device===s && s.stream===token && s.mic?.getAudioTracks()[0]===track;
+  track.enabled=!muted;
+  const interrupted=()=>{
+    if(!current())return;
+    s.micError=true;
+    send(s,{type:'device_status',text:'手机收音中断，可在手机上恢复',muted:true});
+    render();
+    if(!muted && performance.now()-s.lastSwitch<6000)recoverMic(s);
+  };
+  track.onended=interrupted;
+  track.onmute=()=>{clearTimeout(s.micTimer);s.micTimer=setTimeout(interrupted,1500);};
+  track.onunmute=()=>{
+    if(!current())return;
+    clearTimeout(s.micTimer);
+    if(s.micError){s.micError=false;render();send(s,{type:'device_status',text:'手机收音已恢复',muted});}
+  };
+}
+async function recoverMic(s){
+  if(!s?.stream||!s.worklet||s.repairing||document.hidden)return;
+  const token=s.stream, worklet=s.worklet;
+  const current=()=>device===s && s.stream===token && s.worklet===worklet;
+  s.repairing=true;render();
+  try{
+    s.ctx.resume().catch(()=>{});
+    const mic=await navigator.mediaDevices.getUserMedia(micOptions);
+    if(!current()||!s.micError){mic.getTracks().forEach(t=>t.stop());return;}
+    releaseInput(s);
+    s.mic=mic;
+    watchMic(s,token);
+    s.input=s.ctx.createMediaStreamSource(mic);
+    s.input.connect(worklet);
+    s.micError=false;notice('');
+    send(s,{type:'device_status',text:'手机收音已恢复',muted});
+  }catch{
+    if(current())notice('收音中断，请检查权限后点「恢复收音」。');
+  }finally{if(current()){s.repairing=false;render();}}
 }
 function stopMic(s){
   s.releaseMouth?.();s.releaseMouth=null;
   s.player?.reset();s.player=null;
   s.speaker?.disconnect();s.speaker=null;
-  s.worklet?.disconnect();s.input?.disconnect();s.silent?.disconnect();
+  s.worklet?.disconnect();s.silent?.disconnect();
   if(s.worklet)s.worklet.port.onmessage=null;
-  s.mic?.getTracks().forEach(t=>t.stop());s.mic=s.worklet=s.input=s.silent=null;
+  releaseInput(s);
+  s.worklet=s.silent=null;s.repairing=s.micError=false;s.backlogAt=null;
 }
 function standby(s){
-  s.stream='';s.camera='';camera.pause();stopMic(s);render();
+  s.stream='';s.camera='';if(info?.mobile_calls)camera.close();else camera.pause();stopMic(s);render();
 }
 function closeDevice(reason='',retry=false){
   clearTimeout(reconnect);
-  const s=device;device=null;camera.close();ui('settings').hidden=true;ui('options').setAttribute('aria-expanded','false');
-  if(s){clearTimeout(s.deadline);clearInterval(s.ping);stopMic(s);if(s.ws){s.ws.onclose=null;s.ws.close();}
+  const s=device;device=null;camera.close();closeSettings();
+  if(s){clearTimeout(s.deadline);clearInterval(s.ping);stopMic(s);s.call?.close();if(s.ws){s.ws.onclose=null;s.ws.close();}
     s.ctx?.close().catch(()=>{});}
   render();notice(reason);
   if(retry&&!document.hidden&&retries<4)reconnect=setTimeout(connect,500*2**retries++);
@@ -83,7 +146,13 @@ function reportAudioClock(s){
 }
 function pcm(s,token,frame){
   if(device!==s||s.stream!==token||s.ws.readyState!==WebSocket.OPEN)return;
-  if(s.ws.bufferedAmount>16000){closeDevice('网络拥堵，正在重连',true);return;}
+  // Switching hardware can briefly dispatch several frames in one event loop.
+  // Bound real congestion without disconnecting on a single short burst.
+  if(s.ws.bufferedAmount>16000){
+    const now=performance.now();
+    s.backlogAt??=now;
+    if(s.ws.bufferedAmount>64000||now-s.backlogAt>750){closeDevice('网络拥堵，正在重连',true);return;}
+  }else s.backlogAt=null;
   // The host derives interruption activity from the cleaned microphone PCM.
   if(frame.reference){s.ws.send(frame.reference);s.referenceFrames++;}
   if(muted)new Uint8Array(frame.pcm).fill(0);
@@ -99,11 +168,11 @@ async function startMic(s,token){
       if(device===s&&s.stream===token)send(s,{...event,browser_at_ms:Date.now()+(s.offset||0)*1000});
     });
     const module=s.module??=s.ctx.audioWorklet.addModule('/voice_capture.js?duplex=1');
-    const mic=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:false,autoGainControl:true},video:false});
+    const mic=await navigator.mediaDevices.getUserMedia(micOptions);
     if(s!==device||token!==s.stream){mic.getTracks().forEach(t=>t.stop());return;}
     s.mic=mic;await Promise.all([module,s.ctx.resume()]);
     if(s!==device||token!==s.stream)return;
-    const track=mic.getAudioTracks()[0];track.enabled=!muted;track.onended=()=>{if(s.stream===token)closeDevice('麦克风已断开');};
+    watchMic(s,token);
     s.speaker=s.ctx.createGain();s.speaker.connect(s.ctx.destination);s.player.destination=s.speaker;
     const bus = s.speaker;
     import('/avatar/audio/playback.mjs').then(({observePlayback}) => {
@@ -144,18 +213,63 @@ function connect(context){
       if(device!==s)return;const m=JSON.parse(data);
       if(m.type==='available'){
         clearTimeout(s.deadline);s.online=true;retries=0;render();
-        if(s.minInterval!=null)camera.open();
+        if(s.minInterval!=null&&!info.mobile_calls)camera.open();
         s.ping=setInterval(async()=>{try{const t=await clock();if(device===s)timing(s,t);}catch{}},5000);
-      }else if(m.type==='start'){startMic(s,m.stream);}
+      }else if(m.type==='start'){if(!s.ending)startMic(s,m.stream);}
       else if(m.type==='playback'&&m.stream===s.stream){s.player?.handle(m.event);}
-      else if(m.type==='standby'){standby(s);}
-      else if(m.type==='camera'&&m.stream===s.stream){
+      else if(m.type==='standby'){if(s.call)s.ending=true;standby(s);}
+      else if(m.type==='camera'&&m.stream===s.stream&&!s.ending){
         s.camera=m.camera;s.videoState=null;camera.request(!!m.camera);
+        if(info.mobile_calls && m.camera && !camera.blocked)camera.open();
       }else if(m.type==='preview_signal'&&m.camera===s.camera)preview.accept(m);
     };
     s.ws.onclose=()=>{if(device===s)closeDevice('设备连接已断开',s.online);};
   }catch(e){closeDevice('未能连接：'+e.message);}
 }
+function dial(mode){
+  const s=device;
+  if(!info?.mobile_calls||!s?.online||s.call||s.stream)return;
+  if(mode==='video')camera.blocked=false;
+  s.ctx.resume().catch(()=>{});
+  const call=s.call=new WebSocket('wss://'+location.host+'/device-call?mode='+mode);
+  let ready=false, detail='';
+  notice('');render();
+  call.onopen=()=>{if(s.ending)call.send(JSON.stringify({type:'end'}));};
+  call.onmessage=({data})=>{
+    if(device!==s||s.call!==call)return;
+    const event=JSON.parse(data);
+    if(event.type==='ready')ready=true;
+    if(event.text){detail=event.text;notice(detail);}
+  };
+  call.onclose=async()=>{
+    if(device!==s||s.call!==call)return;
+    const ended=s.ending;
+    if(ready||ended){
+      s.ending=true;render();
+      try{
+        const until=Date.now()+15000;
+        while(device===s&&Date.now()<until&&(await clock()).voice_state==='this_device'){
+          await new Promise(resolve=>setTimeout(resolve,200));
+        }
+      }catch{}
+      if(device!==s||s.call!==call)return;
+    }
+    s.call=null;s.ending=false;render();
+    if(!ready&&!ended&&!detail){
+      let reason='通话未接通，请检查主机语音服务后重试。';
+      try{if((await clock()).voice_state!=='available')reason='已有会话在使用或收尾，请稍后再试。';}catch{}
+      if(device===s&&!s.call)notice(reason);
+    }
+  };
+}
+ui('startVoice').onclick=()=>dial('voice');
+ui('startVideo').onclick=()=>dial('video');
+ui('hangUp').onclick=()=>{
+  const s=device;
+  if(!s?.call||s.ending)return;
+  s.ending=true;standby(s);
+  if(s.call.readyState===WebSocket.OPEN)s.call.send(JSON.stringify({type:'end'}));
+};
 ui('pair').onsubmit=async e=>{
   e.preventDefault();
   const faceOnly=e.submitter?.value==='face';
@@ -176,9 +290,26 @@ ui('pair').onsubmit=async e=>{
 };
 ui('connect').onclick=()=>{retries=0;connect();};ui('disconnect').onclick=()=>closeDevice();
 ui('unlockAudio').onclick=()=>device?.ctx.resume().catch(()=>notice('手机音频尚未启用，请再点一次'));
-ui('mute').onclick=()=>{muted=!muted;device?.mic?.getAudioTracks().forEach(t=>{t.enabled=!muted;});
+ui('mute').onclick=()=>{
+  if(device?.micError)return recoverMic(device);
+  muted=!muted;device?.mic?.getAudioTracks().forEach(t=>{t.enabled=!muted;});
   send(device,{type:'device_status',text:muted?'iPhone 麦克风已静音':'iPhone 麦克风已打开',muted});render();};
-ui('options').onclick=()=>{const p=ui('settings');p.hidden=!p.hidden;ui('options').setAttribute('aria-expanded',String(!p.hidden));};
+function closeSettings(){
+  const panel=ui('settings');
+  if(panel.open)panel.close();
+  panel.hidden=true;
+  ui('options').setAttribute('aria-expanded','false');
+}
+ui('options').onclick=()=>{
+  const panel=ui('settings');
+  if(!panel.hidden){closeSettings();return;}
+  panel.hidden=false;panel.showModal();
+  ui('options').setAttribute('aria-expanded','true');
+};
+ui('closeSettings').onclick=closeSettings;
+ui('settings').onclick=e=>{if(e.target===ui('settings'))closeSettings();};
+ui('settings').oncancel=closeSettings;
+ui('sendFrame').addEventListener?.('click',closeSettings);
 window.addEventListener('pagehide',()=>closeDevice());
 document.addEventListener('visibilitychange',()=>{if(document.hidden)closeDevice('返回前台后可重新启用设备');});
 clock().then(v=>{info=v;render();face.status();}).catch(()=>{

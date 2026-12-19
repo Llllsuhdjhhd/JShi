@@ -943,6 +943,14 @@ def test_voice_confirmed_speaker_auto_binds_single_contemporaneous_face():
     args, kwargs = proc.vision.associate_face.call_args
     assert args == ('stone', 'frame-1', 'F1', 'obj-lux')
     assert kwargs['basis'] == 'spoken_identity_confirmation'
+    # A voiceprint identifies the person introducing a visitor, not the visitor.
+    proc.vision.associate_face.reset_mock()
+    for utterance.text in ('他就是陆广。', '你认识他吗？你跟他打个招呼怎么样？', '那你要你把它记住，行不行？'):
+        proc._apply_visual_associations('stone', current, response, allowed=True, envelope=envelope)
+    utterance.text = '对，是我。'
+    envelope.jev_calls = ({'spoken_face_check': {'binding_decision': 'ask', 'face_ref': 'F1'}},)
+    proc._apply_visual_associations('stone', current, response, allowed=True, envelope=envelope)
+    proc.vision.associate_face.assert_not_called()
 
 
 def test_coerce_to_schema_normalizes_visual_facts_and_environment_field():
@@ -1329,7 +1337,8 @@ def test_split_entry_prompt_default_silence_and_examples():
     assert '真实的处境挂念' not in prompt
 
 
-def test_field_inbox_record_dialogue_turn_writes_statement_with_speaker(tmp_path):
+@pytest.mark.parametrize('status,owners', [('', {}), ('recognized', {'obj-lux': 'lux'})])
+def test_field_inbox_record_dialogue_turn_writes_statement_with_speaker(tmp_path, status, owners):
     from jshi.situation.environment import FieldInbox
 
     store = SituationStore(tmp_path / 'dialogue.db')
@@ -1343,7 +1352,8 @@ def test_field_inbox_record_dialogue_turn_writes_statement_with_speaker(tmp_path
         'act-1',
         now,
         speaker_label='lux',
-        speaker_id='lux',
+        speaker_id='obj-lux',
+        speaker_status=status,
         user_text='我先走开一下，回来你跟我打个招呼',
         reply_text='好，你回来我先招呼你。',
     )
@@ -1355,7 +1365,7 @@ def test_field_inbox_record_dialogue_turn_writes_statement_with_speaker(tmp_path
     assert 'lux说：我先走开一下' in rows[0]['text']
     assert '匠石回复：好，你回来我先招呼你' in rows[0]['text']
     meta = json.loads(rows[0]['meta'])
-    assert meta['owners'] == {'lux': '本句已确认发言人'}
+    assert meta['owners'] == owners
 
 
 def test_field_journal_auto_closes_identity_question_once_person_confirmed(tmp_path):

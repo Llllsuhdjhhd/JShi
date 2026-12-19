@@ -3,6 +3,7 @@ const html=fs.readFileSync(require('node:path').join(__dirname,'../src/jshi/app/
 class Element {
   constructor(){this.children=[];this.style={};this.value='';this.textContent='';const classes=new Set();this.classList={add:x=>classes.add(x),remove:x=>classes.delete(x),contains:x=>classes.has(x)};}
   appendChild(x){x.parent=this;this.children.push(x);}
+  append(...nodes){nodes.forEach(x=>this.appendChild(x));}
   insertBefore(x,reference){assert.equal(reference.parent,this);x.parent=this;this.children.splice(this.children.indexOf(reference),0,x);}
   prepend(x){x.parent=this;this.children.unshift(x);}
   replaceChildren(...xs){this.children=[];xs.forEach(x=>this.appendChild(x));}

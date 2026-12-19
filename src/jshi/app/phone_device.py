@@ -119,11 +119,21 @@ class PhoneListener:
         return f'https://{host}:{self.port}/'
 
 
-def create_device_app(code, devices, submit_frame, vision_config, *, captures, expressions=None):
+class PhoneCallSocket(web.WebSocketResponse):
+    """The handset needs call status only. Media is on its paired device link."""
+    async def send_json(self, event, **kwargs):
+        if event['type'] == 'ready':
+            await super().send_json({'type':'ready'})
+        elif event['type'] in {'notice', 'device_status'}:
+            await super().send_json({'type':event['type'], 'text':event.get('text', '')})
+
+
+def create_device_app(code, devices, submit_frame, vision_config, *, captures, expressions=None, start_call=None):
     cookie_name = 'jshi_phone'
     signing_key = secrets.token_bytes(32)
     attempts = deque()
     uploading = set()
+    sockets = set()
     if expressions is None:
         expressions = {}
     max_bytes = vision_config.max_image_bytes if vision_config else 1024
@@ -173,6 +183,7 @@ def create_device_app(code, devices, submit_frame, vision_config, *, captures, e
         if is_paired and captures.active:
             state = 'this_device' if captures.active and captures.active.source == source(request) else 'in_use'
         return web.json_response({'paired': is_paired, 'server_time': time(), 'voice_state': state,
+            'mobile_calls': start_call is not None,
             'min_interval': vision_config.sample_seconds if vision_config else None,
             'fixed_interval': vision_config.sample_seconds if vision_config and vision_config.five_frame else None,
             'video_review':video_review_capability(vision_config)},
@@ -186,16 +197,30 @@ def create_device_app(code, devices, submit_frame, vision_config, *, captures, e
         ws = web.WebSocketResponse(max_msg_size=32768, heartbeat=15)
         peer = Peripheral(device, ws, playback=request.query.get('playback') == '1')
         devices[device.device_id] = peer
+        sockets.add(ws)
         try:
             await ws.prepare(request)
             await ws.send_json({'type':'available', 'device_id':device.device_id})
             async for message in ws:
                 await peer.incoming(message)
         finally:
+            sockets.discard(ws)
             devices.pop(device.device_id, None)
             with suppress(ConnectionError):
                 await peer.lost()
         return ws
+
+    async def call(request):
+        authorize(request)
+        mode = request.query.get('mode')
+        if mode not in ('voice', 'video') or set(request.query) != {'mode'}:
+            raise web.HTTPBadRequest(text='请选择语音或视频')
+        if mode == 'video' and vision_config is None:
+            raise web.HTTPConflict(text='主机没有开启视觉')
+        peer = devices.get(source(request).device_id)
+        if peer is None or not peer.socket.prepared or peer.socket.closed:
+            raise web.HTTPConflict(text='请先启用手机设备')
+        return await start_call(request, phone_peer=peer, video=mode == 'video')
 
     async def expression_link(request):
         authorize(request)
@@ -205,12 +230,14 @@ def create_device_app(code, devices, submit_frame, vision_config, *, captures, e
             raise web.HTTPConflict(text='该手机的表情页已经在线')
         ws = web.WebSocketResponse(max_msg_size=1024, heartbeat=15)
         expressions[device_id] = ws
+        sockets.add(ws)
         try:
             await ws.prepare(request)
             async for _ in ws:
                 # This link receives display commands and carries no capture data.
                 pass
         finally:
+            sockets.discard(ws)
             if expressions.get(device_id) is ws:
                 del expressions[device_id]
         return ws
@@ -244,7 +271,7 @@ def create_device_app(code, devices, submit_frame, vision_config, *, captures, e
 
     assets = {'/': 'phone.html', **{'/' + name: name for name in (
         'phone.js', 'recent_video.js', 'device_preview.js', 'phone_camera.js', 'voice_capture.js',
-        'phone_playback.js', 'phone_face.js', 'phone_face.css', 'phone_offline.js', 'phone.webmanifest',
+        'phone_playback.js', 'phone_face.js', 'phone.css', 'phone_face.css', 'phone_offline.js', 'phone.webmanifest',
     )}}
     async def asset(request):
         return web.FileResponse(Path(__file__).with_name(assets[request.path]),
@@ -256,17 +283,18 @@ def create_device_app(code, devices, submit_frame, vision_config, *, captures, e
     app.router.add_post('/pair', pair)
     app.router.add_get('/api/device', info)
     app.router.add_get('/device-link', peripheral)
+    if start_call is not None:
+        app.router.add_get('/device-call', call)
     app.router.add_get('/expression-link', expression_link)
     app.router.add_post('/api/device/frame', frame)
 
     async def shutdown(app):
-        sockets = [peer.socket for peer in devices.values()] + list(expressions.values())
         await asyncio.gather(*(socket.close(code=1001) for socket in sockets))
     app.on_shutdown.append(shutdown)
     return app
 
 
-def install_listener(desktop, config, devices, submit_frame, vision_config, *, captures, displays):
+def install_listener(desktop, config, devices, submit_frame, vision_config, *, captures, displays, start_call, certificate_root):
     device = create_device_app(config.code, devices, submit_frame, vision_config, captures=captures,
                                expressions=displays.sockets)
 
@@ -322,3 +350,7 @@ def install_listener(desktop, config, devices, submit_frame, vision_config, *, c
         finally:
             await runner.cleanup()
     desktop.cleanup_ctx.append(serve)
+
+    from .phone_remote import install_remote_phone
+    install_remote_phone(desktop, config, certificate_root, lambda: create_device_app(config.code, {}, submit_frame,
+                         vision_config, captures=captures, expressions=displays.sockets, start_call=start_call))

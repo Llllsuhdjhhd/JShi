@@ -185,6 +185,28 @@ def test_complete_followup_waiting_on_old_result_is_removed_from_listen_queue():
     assert result.stage_records[0]['normalization'] == 'complete_inputs_wait_on_work'
 
 
+def test_complete_direct_revision_during_playback_updates_the_named_work():
+    first = entry('wait', 'redirect', work_updates={'W4': 'revise'}, work_links={'I1': 'W4'},
+                  work_target='W4', work_playback='stop', work_coverage={})
+    received = []
+    delivery = {'state': 'playing', 'slow_work': {'W4': {'问题':'向刚介绍的人问好'}},
+                'interaction_origin': {'text': '匠石'}}
+    result, _ = run('split', first, delivery=delivery, on_entry=received.append)
+    assert not result.model_error and result.route == 'main' and not result.pending_refs
+    assert result.stage_records[0]['normalization'] == 'complete_inputs_revise_work'
+    assert result.work_links == {'I1':'W4'} and result.work_updates == {'W4':'revise'}
+    assert received[0].work_target == 'W4' and received[0].process_refs == ('I1',)
+    assert received[0].work_playback == 'stop' and received[0].control == 'redirect'
+    for invalid in ({'work_target': 'W9'}, {'work_playback': 'continue'}, {'work_updates': {}}):
+        received.clear()
+        result, _ = run('split', {**first, **invalid}, delivery=delivery, on_entry=received.append)
+        assert not received and result.model_error and not result.work_target
+    delivery.pop('interaction_origin')
+    result = VoiceJEV(Model([{**first, 'front': None}]), mode='split', fallback_models=[]).decide_batch(
+        'stone', [{'n': 1, 'source': 'voice', 'who': 'P1', 'text': '请解释一下'}], [], delivery)
+    assert result.route == 'background' and not result.work_target and not result.work_playback
+
+
 def test_speaking_without_explicit_coverage_for_each_old_goal_requires_review():
     first = entry('prepare', 'keep', work_updates={'W1': 'keep', 'W2': 'hold'},
                   work_target='', work_links={'I1': 'W1'}, work_coverage={})

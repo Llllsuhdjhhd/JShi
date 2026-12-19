@@ -2,6 +2,7 @@ import asyncio
 from collections import deque
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -533,5 +534,29 @@ def test_successive_corrections_wait_for_capacity_and_run_only_latest_words(proc
             for gate in release:
                 gate.set()
             await asyncio.gather(*tuple(c.jev_running), return_exceptions=True)
+            await c.close()
+    asyncio.run(run())
+
+
+def test_final_alternative_question_punctuation_keeps_playing_answer(process):
+    async def run():
+        send = AsyncMock()
+        c = VoiceConversation(process, 'stone', FakeCloud(), send)
+        try:
+            raw = '那我走我走开一下我们再做个测试吧好不好'
+            final = '那我走，我走开一下，我们再做个测试吧，好不好？'
+            c.input_records['turn'] = {'transcript': Transcript(raw, 'a', 100, 1100, True),
+                                       'processing_started': True}
+            c.scene.append(speech('turn', raw))
+            key = (c.epoch, 1)
+            c.reply_input_ids[key] = ['turn']
+            await c._start_plan((ResponseItem('verbal', '好，你去吧。', ('person-a',)),), 'person-a', c.epoch, key)
+            d = c.delivery.current
+            await c.acknowledge(dict(reply_id=d.reply_id, segment=0, phase='started'))
+            await c.accept(Transcript(final, 'a', 100, 1100, True, replaces_input_ids=('turn',)))
+            assert c.scene[0].text == final
+            assert c.delivery.accepts(d.reply_id) and not c.retired_turns and not c.judge_pending
+            assert '保留' in c._answer_handling_context()
+        finally:
             await c.close()
     asyncio.run(run())

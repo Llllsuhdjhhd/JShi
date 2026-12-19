@@ -15,6 +15,7 @@ from tests.test_voice import FakeCloud, process
 
 
 @pytest.mark.parametrize('case', ['old_fragment', 'before_played', 'continued_gaze', 'returned',
+                                  'place_repeat', 'gesture_after_invitation',
                                   'new_speech', 'asked_while_reading'])
 def test_visual_review_after_a_quick_question_uses_this_turn_and_new_evidence(process, tmp_path, case):
     import json
@@ -26,8 +27,10 @@ def test_visual_review_after_a_quick_question_uses_this_turn_and_new_evidence(pr
 
     question = ('刚才那个问题，你怎么看？' if case == 'old_fragment' else
                 '你这是走开又回来了，还是刚跟我打招呼呢？')
+    if case in ('place_repeat', 'gesture_after_invitation'):
+        question = '我这边看不到定位，只知道你正站在我镜头前——至于具体在什么地方，得你来告诉我呀。'
     gesture = '刚从门外回来，向镜头挥手。'
-    returned = case == 'returned'
+    returned = case in ('returned', 'gesture_after_invitation')
     cfg = VisionConfig()
     store = VisionStore(tmp_path / 'vision', cfg)
     process.vision = SimpleNamespace(store=store, config=cfg)
@@ -47,6 +50,10 @@ def test_visual_review_after_a_quick_question_uses_this_turn_and_new_evidence(pr
                 result = dict(route='speak', recipient='现场', expression='再问一次。', new_cue='朝着镜头')
             elif returned:
                 result = dict(route='speak', recipient='现场', expression='欢迎回来。', new_cue='从门外回来，向镜头挥手')
+            elif case == 'place_repeat':
+                # Even a verbatim quote of continuing gaze cannot justify asking again.
+                result = dict(route='speak', recipient='现场', new_cue='仍朝着镜头',
+                              expression='那我顺着问一句：你问我这是哪儿，是有想让我认出的地方吗？你要是在，就直接告诉我这是什么地方吧。')
             elif case == 'old_fragment':
                 result = dict(route='speak', recipient='现场', expression='我在听，你说“我倒觉得”，接着说完吧。')
             else:
@@ -96,6 +103,8 @@ def test_visual_review_after_a_quick_question_uses_this_turn_and_new_evidence(pr
             waiting = material['正在等对方回应']
             assert waiting['已播问题'] == question
             assert ('问题播完后的现场观察' in waiting) == (case != 'before_played')
+            if case == 'place_repeat':
+                assert '仍朝着镜头' in waiting['问题播完后的现场观察']
             handled, plan, _ = await c._respond_to_scene(env, c.epoch)
             assert requests and handled
             if case == 'old_fragment':

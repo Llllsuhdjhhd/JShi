@@ -74,7 +74,7 @@ def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path):
 
             assert '启用手机设备' in (await get('/'))[1]
             assert '进入全屏表情' in (await get('/'))[1]
-            for path in ('/phone_face.js', '/phone_face.css', '/phone_offline.js', '/phone.webmanifest'):
+            for path in ('/phone.css', '/phone_face.js', '/phone_face.css', '/phone_offline.js', '/phone.webmanifest'):
                 assert (await get(path))[0] == 200
             assert (await get('/api/debug'))[0] == 404
             with pytest.raises(WSServerHandshakeError) as denied:
@@ -92,9 +92,9 @@ def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path):
             Image.new('RGB',(24,32),'black').save(data,format='JPEG')
             captured = time() - .5
             camera_token = ""
-            async def frame(stream, stamp=None):
+            async def frame(stream, stamp=None, lens='environment'):
                 async with phone.post(root+'/api/device/frame', data=data.getvalue(), ssl=trust,
-                        headers={**origin,'Content-Type':'image/jpeg','X-Device-Lens':'environment',
+                        headers={**origin,'Content-Type':'image/jpeg','X-Device-Lens':lens,
                                  'X-Device-Stream':stream,'X-Device-Camera':camera_token,'X-Captured-At':str(captured if stamp is None else stamp),'X-Clock-Offset':'0.5'}) as r:
                     return r.status
 
@@ -208,6 +208,10 @@ def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path):
                         assert await clip(camera_token) == 202
                         buffered, = vision.store.recent_video.clips
                         assert buffered.source == ('stone',ready['capture_id'],frames[0][3],'active')
+                    # The same phone stream and camera grant can carry a new lens.
+                    assert await frame(stream, time()-.49, lens='user') == 202
+                    assert frames[-1][3] == 'phone-'+device_id+'-user'
+                    assert (await (await desktop.get('/status')).json())['busy']
                     await ws.send_json({'type':'device_camera','enabled':False})
                     assert not (await sensor.receive_json())['camera']
                     assert await frame(stream) == 409
@@ -276,6 +280,119 @@ def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path):
         with pytest.raises(OSError):
             await asyncio.open_connection('127.0.0.1',args.phone_port)
     asyncio.run(run())
+
+
+def test_optional_remote_phone_calls_alongside_lan(process, tmp_path, monkeypatch):
+    from aiohttp import web
+    from PIL import Image
+
+    ip = '100.75.10.11'
+    listener = PhoneListener.from_args(SimpleNamespace(phone='127.0.0.1', phone_port=unused_port(),
+        port=0, phone_cert=None, phone_key=None, data_dir=tmp_path))
+    remote_port = unused_port()
+    lan = listener.url.rstrip('/')
+    lan_ca = tmp_path/'phone-tls'/'127.0.0.1'/'iphone-ca.cer'
+    original_ca = lan_ca.read_bytes()
+    site = web.TCPSite
+    saved = tmp_path/'phone-tls'/'remote-ip'
+    saved.write_text(ip)
+    tailscale_online = False
+
+    def loopback_site(runner, host, port, **kwargs):
+        if host == ip:
+            if not tailscale_online:
+                raise OSError('test Tailscale interface offline')
+            return site(runner, '127.0.0.1', remote_port, **kwargs)
+        return site(runner, host, port, **kwargs)
+    monkeypatch.setattr(web, 'TCPSite', loopback_site)
+    config = VisionConfig(enabled=True, sample_seconds=.5, cloud_enabled=False)
+    process.vision = VisionService(VisionStore(tmp_path/'vision', config), config)
+
+    async def run():
+        nonlocal tailscale_online
+        app = create_app(process,'stone',VoiceConfig(''),local=Local(),local_tts=FakeCloud(),phone_listener=listener)
+        async with (
+            TestClient(TestServer(app)) as desk,
+            ClientSession(cookie_jar=CookieJar(unsafe=True)) as local,
+            ClientSession(cookie_jar=CookieJar(unsafe=True)) as phone,
+        ):
+            origin = {'Origin':str(desk.make_url('/')).rstrip('/')}
+            settings = await (await desk.get('/api/phone-remote')).json()
+            assert settings['address'] == ip and settings['error'] and not settings['url']
+            local_options = dict(ssl=ssl.create_default_context(cadata=original_ca), headers={'Origin':lan})
+            assert (await local.get(lan+'/api/device', **local_options)).status == 200
+            tailscale_online = True
+            async with desk.post('/api/phone-remote', data=ip) as denied:
+                assert denied.status == 403
+            async with desk.post('/api/phone-remote', data=ip, headers=origin) as enabled:
+                assert (await enabled.json())['url'] == f'https://{ip}:{listener.port}/'
+            assert (tmp_path/'phone-tls'/'remote-ip').read_text() == ip
+            assert lan_ca.read_bytes() == original_ca
+            remote = f'https://127.0.0.1:{remote_port}'
+            cert = await (await desk.get('/phone-remote-ca.cer')).read()
+            remote_options = dict(server_hostname=ip, ssl=ssl.create_default_context(cadata=cert),
+                                  headers={'Origin':remote})
+            assert (await local.get(lan+'/device-call?mode=voice', **local_options)).status == 404
+            assert (await phone.get(remote+'/device-call?mode=voice', **remote_options)).status == 401
+            assert (await phone.get(remote+'/api/phone-remote', **remote_options)).status == 404
+            for client, url, options in [(local, lan, local_options), (phone, remote, remote_options)]:
+                async with client.post(url+'/pair', data=listener.code, **options) as paired:
+                    assert paired.status == 200
+            async with (
+                local.ws_connect(lan+'/device-link?playback=1', **local_options) as lan_link,
+                phone.ws_connect(remote+'/device-link?playback=1', **remote_options) as device,
+            ):
+                lan_id = (await lan_link.receive_json(timeout=2))['device_id']
+                assert (await device.receive_json(timeout=2))['type'] == 'available'
+                assert (await (await desk.get('/api/capture-sources')).json())['phones'] == [lan_id]
+                for mode in ('voice', 'video'):
+                    async with phone.ws_connect(remote+'/device-call?mode='+mode, **remote_options) as control:
+                        start = await device.receive_json(timeout=3)
+                        assert start['type'] == 'start'
+                        assert await control.receive_json(timeout=3) == {'type':'ready'}
+                        if mode == 'video':
+                            camera = await device.receive_json(timeout=2)
+                            image = BytesIO()
+                            Image.new('RGB',(24,32),'black').save(image,format='JPEG')
+                            headers = {**remote_options['headers'], 'X-Device-Stream':start['stream'],
+                                'X-Device-Camera':camera['camera'], 'X-Device-Lens':'environment',
+                                'X-Captured-At':str(time()), 'X-Clock-Offset':'0', 'Content-Type':'image/jpeg'}
+                            async with phone.post(remote+'/api/device/frame', data=image.getvalue(),
+                                    **(remote_options | {'headers':headers})) as accepted:
+                                assert accepted.status == 202
+                        else:
+                            await device.send_json({'type':'started','stream':start['stream']})
+                            await device.send_bytes(bytes(640))
+                            audio = []
+                            while not audio or audio[-1]['type'] != 'audio_end':
+                                audio.append((await device.receive_json(timeout=5))['event'])
+                            assert any(event.get('pcm') for event in audio)
+                        with pytest.raises(WSServerHandshakeError) as busy:
+                            await desk.ws_connect('/voice?source='+lan_id, headers=origin)
+                        assert busy.value.status == 409
+                        await control.send_json({'type':'end'})
+                        assert (await device.receive_json(timeout=2))['type'] == 'standby'
+                        async for _ in control:
+                            pass
+                    for _ in range(100):
+                        if not (await (await desk.get('/status')).json())['busy']:
+                            break
+                        await asyncio.sleep(.01)
+                    else:
+                        pytest.fail('外出通话没有释放采集位置')
+                async with desk.post('/api/phone-remote', data='', headers=origin) as disabled:
+                    assert (await disabled.json())['url'] == ''
+                assert not (tmp_path/'phone-tls'/'remote-ip').exists()
+                assert (await (await desk.get('/api/capture-sources')).json())['phones'] == [lan_id]
+                async with desk.ws_connect('/voice?source='+lan_id, headers=origin) as control:
+                    assert (await lan_link.receive_json(timeout=3))['type'] == 'start'
+                    assert (await control.receive_json(timeout=3))['type'] == 'ready'
+                    await control.send_json({'type':'end'})
+        for port in (listener.port, remote_port):
+            with pytest.raises(OSError):
+                await asyncio.open_connection('127.0.0.1', port)
+
+    asyncio.run(asyncio.wait_for(run(), 30))
 
 
 def test_new_source_uses_the_same_exclusive_capture_slot():

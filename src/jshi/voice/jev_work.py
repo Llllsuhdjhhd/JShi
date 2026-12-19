@@ -2,6 +2,7 @@
 import re
 
 
+SPEECH_CONTINUATION = '同一人后一句补全前一请求时，先把“问题和条件”与本句合读。先说时机再说动作或速度，原条件仍有效。需要改变在途回答时用 revise，work_target 指向原项，交主认知合在一起处理。只有独立的新请求才另办。'
 THINKING_TURN = ('判断本轮开口许可时，把只有慢思考在途、尚无待播或播放的时段视为表达空闲。'
                  '旧表达获准暂停或停止后也可让出话轮。此时可以直接快答或先接一句，仍须符合本轮short_chat或waiting许可。')
 WORK_TASK = (
@@ -65,7 +66,7 @@ def handoff_material(source):
 def handoff_instruction(material, schema, *, input_refs, speech=False):
     notes = []
     if cards := material.get('在途慢思考'):
-        notes.append(WORK_TASK + (THINKING_TURN if speech else ''))
+        notes.append(WORK_TASK + (SPEECH_CONTINUATION + THINKING_TURN if speech else ''))
         schema['properties'].update(
             work_updates={'type': 'object', 'properties': {
                 ref: {'type': 'string', 'enum': ['keep', 'hold', 'revise', 'end']} for ref in cards},

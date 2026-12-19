@@ -19,7 +19,7 @@ def _host_name(host: str):
         return None, name
 
 
-def local_certificate(root: Path, host: str) -> tuple[Path, Path, Path]:
+def local_certificate(root: Path, host: str, *, issuer_name='JShi Phone Local CA') -> tuple[Path, Path, Path]:
     address, name = _host_name(host)
     root = root.resolve()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -30,7 +30,7 @@ def local_certificate(root: Path, host: str) -> tuple[Path, Path, Path]:
             tmp = Path(temp)
             bundle = tmp/'bundle'
             bundle.mkdir(mode=0o700)
-            _sign(bundle, address, name)
+            _sign(bundle, address, name, issuer_name)
             (bundle/'server.key').chmod(0o600)
             try:
                 os.rename(bundle, dest)
@@ -42,7 +42,7 @@ def local_certificate(root: Path, host: str) -> tuple[Path, Path, Path]:
     return cert, key, ca
 
 
-def _sign(bundle, address, name):
+def _sign(bundle, address, name, issuer_name):
     """Build the same trust chain on a host without an openssl executable."""
     from datetime import datetime, timedelta, timezone
     try:
@@ -54,7 +54,7 @@ def _sign(bundle, address, name):
         raise ValueError('自动签发需要 cryptography，请在匠石环境安装项目的 vision 依赖。') from exc
 
     now = datetime.now(timezone.utc)
-    issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'JShi Phone Local CA')])
+    issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, issuer_name)])
     issuer_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     server_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 

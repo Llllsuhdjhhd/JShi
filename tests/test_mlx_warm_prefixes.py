@@ -84,6 +84,9 @@ def test_writer_prefixes_stop_before_the_first_variable_section(tmp_path, monkey
     endpoint = 'http://127.0.0.1:18770/v1'
     monkeypatch.setenv('JSHI_MLX_MODEL', model)
     monkeypatch.setenv('JSHI_MLX_ENDPOINT', endpoint)
+    # This fixture simulates one chat server. Do not probe a separate fast vision server.
+    monkeypatch.setenv('JSHI_VISION_BRIEF_MODEL', '')
+    monkeypatch.setenv('JSHI_VISION_BRIEF_ENDPOINT', '')
     save_session(tmp_path, subject_id='stone')
     (tmp_path / 'style_pack.json').write_text('{"stone":"suxipo"}')
     ZoneStore(tmp_path / 'zone.json').save('stone', ['此前已保存'])

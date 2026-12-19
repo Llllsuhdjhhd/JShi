@@ -26,6 +26,9 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
         assert all(row['review'][key].strip() for key in ('purpose', 'basis', 'advice')), code
         assert row['current'] or row['status'] == '已退役', code
 
+    archive = rows['P80-70.0']['current'][0]
+    assert field_protocol.EXPERIENCE in archive['parts'][0]['text']
+    assert '2400 token' in archive['condition']
     fast = rows['P10-30.0']
     first, = fast['current']
     assert first['label'] == '分步模式 · 第一步判断'
@@ -34,6 +37,43 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     assert '按本轮原话核对环境场、信封和近期原话' in first['parts'][0]['text']
     assert [part['label'] for part in first['parts'] if not part['optional']] == ['第一步 · System', '第一步 · User']
     combined, native = fast['otherModes']
+    for mode in (first, combined, native):
+        assert any('上次输出未通过校验' in item['text'] and item['optional'] for item in mode['parts'])
+    for mode in (first, combined, native):
+        assert any('当面介绍第三人' in part['text'] for part in mode['parts'])
+    assert '明确指认或记人请求不生成短答' in native['condition']
+    assert '待播、播放中或暂停' in first['parts'][0]['text']
+    assert '相邻原话' in first['parts'][0]['text']
+    assert '符合快答条件就直接答完' in first['parts'][0]['text']
+    assert '地点经验或往事' in first['parts'][0]['text'] and '先查地点经验' in first['condition']
+    assert any('先说时机再说动作' in item['text'] for item in first['parts'])
+    assert '一句确认就能答完' in rows['P10-35.0']['current'][0]['parts'][0]['text']
+    assert '沿用原时机' in rows['P10-35.0']['current'][0]['condition']
+    assert '查以往的地点经验' in rows['P10-35.0']['current'][0]['parts'][0]['text']
+    from tools.start_mlx_chat import warm_prefixes
+    for route, prefix in warm_prefixes(['fast-entry', 'fast-combined', 'fast-handoff']):
+        assert prefix in rows['P90-20.0']['text'], route
+    for code in ('P20-10.0', 'P20-20.0', 'P20-50.0', 'P20-60.0'):
+        for variant in rows[code]['current']:
+            handoff = [p for p in variant['parts'] if p['optional'] and '本轮抢播交接' in p['text']]
+            assert bool(handoff) == ('主动' not in variant['label'])
+    scene = rows['P10-27.0']['current'][-1]
+    from jshi.voice.jev import WAITING_FOR_ANSWER
+    assert any(WAITING_FOR_ANSWER == part['text'] for part in scene['parts'])
+    assert '前20秒' in scene['condition']
+    for template in [first, combined, *(v for key in ('P20-10.0', 'P20-20.0', 'P20-50.0', 'P20-60.0')
+                                      for v in rows[key]['current'])]:
+        system = next(part['text'] for part in template['parts'] if 'JSON Schema：' in part['text']
+                      and (SLOW_FIELD_NOTE in part['text'] or FAST_FIELD_NOTE in part['text']))
+        assert field_watches.WATCH_ACTION_NOTE in system
+        schema = json.loads(system.split('JSON Schema：', 1)[1].splitlines()[0])
+        assert schema.get('anyOf', [schema])[0]['properties']['留心'] == field_watches.watch_action_schema()
+    assert '须先见离开' in rows['P10-27.0']['current'][0]['parts'][0]['text']
+    assert '无须全画面无人' in scene['condition']
+    assert any('本帧人脸再次确认' in p['text'] and p['optional'] for p in scene['parts'])
+    assert any('先用新观察核对' in p['text'] for p in scene['parts'])
+    assert '等待语和撤回' in scene['condition']
+    assert any('"已应答":true' in item['text'] for item in scene['parts'])
     assert combined['label'] == '合并模式' and any(FAST_FIELD_NOTE in part['text'] for part in combined['parts'])
     assert native['label'] == '原生决策模式' and not any('materialGuide' in v for v in fast['otherModes'])
     assert {code for code, row in rows.items() if row.get('otherModeOnly')} == {'P10-80.0', 'P10-100.0'}

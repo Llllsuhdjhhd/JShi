@@ -30,14 +30,14 @@ class Peripheral:
         self.playback = playback
         self.stopping = False
 
-    async def attach(self, session, controller):
+    async def attach(self, session, controller, *, handset_control=False):
         if self.socket.closed or self.session is not None:
             raise RuntimeError('手机来源暂不可用，请重新选择')
         self.session, self.controller = session, controller
         self.stopping = False
         self.reference_frames = 0
         self.queue = asyncio.Queue(maxsize=12)
-        self.pump = asyncio.create_task(self.read_controller())
+        self.pump = asyncio.create_task(self.read_controller(handset_control))
         await self.socket.send_json({'type':'start', 'stream':session.token})
 
     async def deliver(self, event, controller):
@@ -53,7 +53,7 @@ class Peripheral:
                 return
         await controller.send_json(event)
 
-    async def read_controller(self):
+    async def read_controller(self, handset_control=False):
         try:
             async for message in self.controller:
                 # PCM and microphone activity may only come from the selected peripheral.
@@ -61,6 +61,8 @@ class Peripheral:
                     continue
                 if message.type == WSMsgType.TEXT:
                     kind = message.json().get('type')
+                    if handset_control and kind != 'end':
+                        continue
                     if kind in {'speech_start','speech_end','audio_clock','played'}:
                         continue
                     if kind == 'end':
