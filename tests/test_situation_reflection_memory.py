@@ -282,6 +282,7 @@ def test_ingest_retains_original_units_and_bounds_historical_associations(tmp_pa
     assert event.text.startswith('LUX：你好\n【匠石稍后对这份材料的理解】')
     assert '门朝向街道' in event.text and '外滩' not in event.text
     assert other == second and first.text == 'LUX：你好'
+    assert event.ledger_text_chars == len(first.text)
     assert event.source_ids == first.source_ids and event.media == first.media
     assert sent[0].batch_id == batch.batch_id and len(sent[0].experiences) == 2
 

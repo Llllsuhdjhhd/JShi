@@ -28,8 +28,8 @@ class VisualMemory:
         finally:
             self._record_timings(timings, started)
 
-    def _ingest_batch(self, batch, timings):
-        prepared = perf_counter()
+    def prepare_batch(self, batch):
+        """Attach the currently available evidence without emitting delivery receipts."""
         seen = set()
         associations = {}
         experiences = []
@@ -56,9 +56,14 @@ class VisualMemory:
                           for s in ss if s['image_available'])
             experiences.append(replace(e, text=e.text + ('\n' + '\n'.join(additions) if additions else ''),
                                        media=tuple(getattr(e, 'media', ())) + media))
+        return replace(batch, experiences=tuple(experiences)), associations
+
+    def _ingest_batch(self, batch, timings):
+        prepared = perf_counter()
+        enriched, associations = self.prepare_batch(batch)
         timings['visual_prepare_ms'] = round((perf_counter() - prepared) * 1000, 3)
         backend_started = perf_counter()
-        result = self.backend.ingest_batch(replace(batch, experiences=tuple(experiences)))
+        result = self.backend.ingest_batch(enriched)
         timings['backend_ms'] = round((perf_counter() - backend_started) * 1000, 3)
         delivery_started = perf_counter()
         self.store.record_delivery(batch.subject_id, associations, result.stored_marks,

@@ -74,6 +74,13 @@ class MemoryExperience:
     interlocutor: str | None = None
     # Raw media stays in the visual store; the backend receives references and evidence.
     media: tuple[Mapping[str, object], ...] = ()
+    # Capture before MemoryShell / VisualMemory append variable evidence. dataclasses.replace
+    # preserves the boundary even when an empty ledger row gets a scene description.
+    ledger_text_chars: int | None = None
+
+    def __post_init__(self):
+        if self.ledger_text_chars is None:
+            object.__setattr__(self, "ledger_text_chars", len(self.text))
 
 
 @dataclass(frozen=True)

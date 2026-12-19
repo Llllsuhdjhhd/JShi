@@ -116,6 +116,7 @@ def experience_payload(experience: MemoryExperience) -> dict[str, Any]:
     return {
         "subject_id": experience.subject_id,
         "text": experience.text,
+        "ledger_text_chars": getattr(experience, "ledger_text_chars", None),
         "objects": dict(experience.objects or {}),
         "interlocutor": getattr(experience, "interlocutor", None),
         "source_ids": tuple(experience.source_ids or ()),
@@ -480,8 +481,14 @@ class Rems3MemoryBackend:
             )
         batch_cls, experience_cls = self._engine_types
         import inspect
-        accepts_media = 'media' in inspect.signature(experience_cls).parameters
-        experiences = tuple(experience_cls(**{k:v for k,v in dict(item).items() if accepts_media or k != 'media'}) for item in experiences_raw)
+        # A Pydantic model with an unresolved forward reference can expose only
+        # **data on first use. Its declared fields are already available.
+        params = getattr(experience_cls, "model_fields", None) or inspect.signature(experience_cls).parameters
+        unsupported = {"media", "ledger_text_chars"} - params.keys()
+        experiences = tuple(
+            experience_cls(**{k: v for k, v in item.items() if k not in unsupported})
+            for item in experiences_raw
+        )
         return batch_cls(
             subject_id=payload["subject_id"],
             experiences=experiences,
