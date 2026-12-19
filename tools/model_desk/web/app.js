@@ -19,12 +19,11 @@ const chatArchive = {
 };
 const $ = s => document.querySelector(s);
 const scenes = {
-  image: ['图片生成','输入描述，生成图片','IMAGE','<rect x="3" y="3" width="18" height="18" rx="3"/><path d="m4 17 6-6 4 4 3-3 4 4"/>'],
-  chat: ['多模态聊天','发送文字或图片，进行多轮对话','LLM','<path d="M4 5h16v11H9l-5 4z"/><path d="M8 9h8m-8 3h5"/>'],
-  asr: ['语音转写','上传音频，提取文字内容','ASR','<rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v4m-3 0h6"/>'],
-  tts: ['语音合成','把输入的文字转换为语音','TTS','<path d="M3 10v4m4-8v12m5-16v20m5-16v12m4-8v4"/>']
+  image: ['图片生成','输入描述，生成图片','IMAGE'],
+  chat: ['多模态聊天','用文字或图片进行多轮对话','LLM'],
+  asr: ['语音转写','上传音频，提取文字内容','ASR'],
+  tts: ['语音合成','把输入的文字转换为语音','TTS']
 };
-const icon = k => '<span class="icon '+k+'"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">'+scenes[k][3]+'</svg></span>';
 const escapeText = s => String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let models = JSON.parse(localStorage.getItem('model-desk.models') || '[]');
 let page = 'home', editing = null, activeId = '', renderVersion = 0, audioUrl;
@@ -117,10 +116,10 @@ function filters() {
 }
 function list() {
   const visible = available().sort((a,b) => Number(Boolean(b.project)) - Number(Boolean(a.project)));
-  if (!visible.length) return '<div class="panel empty"><span class="icon">▤</span><div><b>'+(models.length?'当前筛选下暂无模型':'接入你的第一个模型')+'</b><p class="muted">接入时可指定适用范围和部署位置。</p></div><button data-add>接入模型</button></div>';
+  if (!visible.length) return '<div class="panel empty"><div><b>'+(models.length?'当前筛选下暂无模型':'接入你的第一个模型')+'</b><p class="muted">接入时可指定适用范围和部署位置。</p></div><button data-add>接入模型</button></div>';
   return '<div class="service-grid">'+visible.map(m=>{
     const source=Object.keys(m.generation || {}).length?'含特殊参数':'沿用基础参数';
-    return '<div class="service-card"><div class="line">'+icon(m.kind)+'<span class="badge">'+escapeText(scopeName(m))+'</span></div>'+
+    return '<div class="service-card"><span class="badge">'+escapeText(scopeName(m))+'</span>'+
       '<h3>'+escapeText(m.name||m.model)+'</h3><p class="muted">'+capabilityLabel(m)+' · '+locationName(m)+'</p>'+
       '<code>'+escapeText(m.endpoint)+'</code>'+
       (m.kind==='chat'?'<small>'+source+'</small>':'')+
@@ -130,11 +129,67 @@ function list() {
 function control(m){
   return '<button data-check="'+m.id+'">检查连接</button>';
 }
-function pageHeading(title,description='',waveform=false){
-  const subtitle=description?'<p>'+escapeText(description)+'</p>':'';
-  return '<div class="page-heading hero"><h1>'+escapeText(title)+'</h1>'+subtitle+
-    (waveform?'<canvas aria-hidden="true"></canvas>':'')+'</div>';
+
+const glyph = name => `<svg class="glyph" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+
+function pageHeading(title,description=''){
+  return `<div class="page-heading"><h1>${escapeText(title)}</h1>
+    ${description ? '<p>'+escapeText(description)+'</p>' : ''}</div>`;
 }
+
+function environmentItem(label,value,extra='',className=''){
+  return `<div class="environment-item">
+    <strong>${label}</strong>
+    <span class="environment-value ${className}">${escapeText(value)}</span>
+    <button type="button" class="copy" aria-label="复制${label}" title="复制${label}" ${value?'':'disabled'}>${glyph('copy')}</button>
+    ${extra}
+  </div>`;
+}
+
+function toggleField(name,label,first,second){
+  return `<div class="toggle-field" role="group" aria-label="${label}">
+    <span>${label}</span>
+    <div class="segments">${[first,second].map(([value,text],index)=>
+      `<label><input type="radio" name="${name}" value="${value}" ${index===0?'checked':''}><span>${text}</span></label>`
+    ).join('')}</div>
+  </div>`;
+}
+
+// The menu and tooltip keep the original IDs. Show the source beside the current value.
+function syncLaunchFields(form){
+  for(const select of form.querySelectorAll('select')){
+    select.title=select.selectedOptions[0]?.textContent || '';
+    const field=select.closest('.model-choice');
+    if(!field)continue;
+    const [prefix, ...rest]=select.title.split(' · ');
+    const source=rest.length ? prefix : '';
+    const model=rest.length ? rest.join(' · ') : select.title;
+    field.querySelector('.hint').textContent=source==='沿用项目设置' ? '项目默认' : source;
+    field.querySelector('.model-value').textContent=model.replace(/^mlx-community\//,'');
+  }
+}
+
+function bindCopy(button){
+  button.onclick=async()=>{
+    const item=button.closest('.environment-item');
+    const value=item.querySelector('.environment-value');
+    const feedback=button.closest('.environment').querySelector('[role="status"]');
+    try{
+      await navigator.clipboard.writeText(value.textContent);
+      button.innerHTML=glyph('check');
+      feedback.textContent='已复制'+item.querySelector('strong').textContent;
+    }catch{
+      feedback.textContent='请手动复制选中的内容';
+      window.getSelection().selectAllChildren(value);
+    }
+    clearTimeout(feedback.timer);
+    feedback.timer=setTimeout(()=>{
+      feedback.textContent='';
+      for(const b of feedback.parentElement.querySelectorAll('.copy'))b.innerHTML=glyph('copy');
+    },1800);
+  };
+}
+
 let launchConfig={};
 function appSettings(){
   const subjects=Object.entries(launchConfig.subjects || {}).map(([id,name])=>'<option value="'+escapeText(id)+'">'+escapeText(name)+' · '+escapeText(id)+'</option>').join('');
@@ -142,58 +197,149 @@ function appSettings(){
   const chatModels=Object.entries(launchConfig.models || {}).flatMap(([service,models])=>models.map(model=>option(service+'|'+model,model))).join('');
   const visionModels=Object.entries(launchConfig.visionModels || {}).flatMap(([service,models])=>
     models.map(model=>option(service+'|'+model,model))).join('');
-  const currentVision=launchConfig.visionCurrent;
   const voiceLabels={online:'火山在线',local:'本机离线',qwen:'本机 Qwen ASR',bailian:'阿里云百炼',deepgram:'Deepgram'};
   const voiceOptions=(names,defaultValue)=>option('project','沿用项目设置 · '+(voiceLabels[defaultValue] || defaultValue || '默认'))+names.map(n=>option(n,voiceLabels[n])).join('');
   if(launchConfig.error)return pageHeading('应用设置')+'<p role="alert">'+escapeText(launchConfig.error)+'</p>';
+  const choice = (name,label,options) =>
+    `<label>${label}<span class="model-choice">
+      <select name="${name}">${options}</select>
+      <span class="selection" aria-hidden="true"><span class="model-value"></span><span class="hint"></span></span>
+    </span></label>`;
   const routeField = (name,label) => {
-    const model = launchConfig.routeModels?.[name] || '项目设置';
-    return '<label>'+label+'<select name="'+name+'">'+option('', '沿用匠石 · '+model)+chatModels+'</select></label>';
+    const model = name==='chat' ? launchConfig.current : name==='vision' ? launchConfig.visionCurrent : launchConfig.routeModels?.[name];
+    const defaults=option('', '沿用匠石 · '+(model || '项目默认'));
+    return choice(name,label,defaults+(name==='vision'?visionModels:chatModels));
   };
   const machineAddresses = Object.entries(launchConfig.phoneAddresses || {});
+  // Older launchers accept only a LAN address listed by the server.
+  const supportsPhoneHost = Object.hasOwn(launchConfig,'publicAddress');
   const publicAddress = launchConfig.publicAddress || '';
-  const currentAddress = machineAddresses[0] ? machineAddresses[0][1]+' '+machineAddresses[0][0] : '没有查到';
   const otherAddresses = machineAddresses.slice(1).map(([ip,label])=>label+' '+ip).join('，');
   const phoneChoices = machineAddresses.map(([ip,label])=>option(ip,label+' · '+ip));
   if(publicAddress && !machineAddresses.some(([ip])=>ip===publicAddress)) phoneChoices.push(option(publicAddress,'外网地址 · '+publicAddress));
-  return `<div class="app-heading"><h1>应用设置</h1><div class="app-switch" aria-label="选择应用">
-    <button type="button" data-show-app="jshi" aria-pressed="true">匠石</button>
-    <button type="button" data-show-app="webui" aria-pressed="false">Open WebUI</button></div></div>
-    <div class="app-workspace">
-    <form class="panel launcher" data-app="jshi"><h2>匠石</h2>
-    <section><h3>模型</h3><div class="launch-fields">
-      <label>默认对话模型<select name="chat">${option('','沿用匠石 · '+(launchConfig.current || '项目默认'))}${chatModels}</select></label>
-      ${routeField('voice_jev','快思考作答')}${routeField('cognition','慢思考作答')}
-    </div><h4>慢看与两项片场写场</h4><div class="launch-fields">
-      <label>慢看<select name="vision">${option('','沿用匠石 · '+(currentVision || '项目默认'))}${visionModels}</select></label>
-      ${routeField('voice_jev_scene','快思考写场')}${routeField('write_zone','慢思考写场')}
-      <label class="launch-key" hidden>OpenAI API Key<input name="apiKey" type="password" autocomplete="off" placeholder="已配置可留空"></label>
-      </div><details class="prompt-guide"><summary>提示词分工</summary>
-        <dl><dt>快思考作答</dt><dd>读取当前环境场，判断谁在和谁说话、是否接话或转交慢思考。有新依据时可提出修订。</dd>
-        <dt>慢思考作答</dt><dd>读取当前环境场，结合现场、对话和相关记忆决定怎样回应或行动，也可提出有依据的修订。</dd>
-        <dt>慢看</dt><dd>对照新旧画面，记录现场有什么变化。</dd>
-        <dt>快思考写场</dt><dd>整理交往片场，记录谁对谁说了什么、回应实际到了哪一步。环境场由后台整理，本轮只写交往片场。</dd>
-        <dt>慢思考写场</dt><dd>接收已采纳的认识修订，结合本轮经历与未完事项整理当前人格的主认知片场。</dd></dl></details>
-      </section><section><h3>主体与采集</h3><div class="launch-fields">
-      <label>主体<select name="subject">${subjects}</select></label>
-      <label>语音识别<select name="asr">${voiceOptions(['online','local','qwen','bailian','deepgram'],launchConfig.asr)}</select></label>
-      <label>语音播报<select name="tts">${voiceOptions(['online','local'],launchConfig.tts)}</select></label>
-      <label>本地声纹库<select name="speaker">${Object.entries(launchConfig.banks || {}).map(([name,count])=>option(name,name.toUpperCase()+' · '+count+' 条记录')).join('')}</select></label>
-      <label>初始采集来源<select name="capture"><option value="desktop">电脑</option><option value="phone">手机 · 麦克风和摄像头</option></select></label>
-      <label class="phone-network" hidden>本机地址<select name="phoneIp">${phoneChoices.join('') || option('','未检测到网络地址')}</select></label>
-      <label class="phone-network" hidden>手机打开的地址<input name="phoneHost" placeholder="要填域名时写在这里，留空则用上面选的地址"></label>
-      <label>网页入口<select name="mode"><option value="vision">语音＋图像</option><option value="voice">语音</option></select></label>
-      <label>记忆模块<select name="memory">${option('','项目默认 · '+(launchConfig.defaultMemory || '默认'))}${(launchConfig.memory || []).map(m=>option(m,m)).join('')}</select></label></div>
-      <small>当前网络地址：${escapeText(currentAddress)}${otherAddresses ? '。其他：'+escapeText(otherAddresses) : ''}。外网地址：${escapeText(publicAddress || '这次没有查到')}。</small>
-      <small class="phone-help" hidden>手机和这台电脑连同一个 Wi-Fi 时，选当前网络地址。不在同一个 Wi-Fi 时，选外网地址；路由器要把手机端口转到这台电脑。要用域名时，写在「手机打开的地址」。</small>
-      <small>使用已有存档 · ${escapeText(launchConfig.directory || '未找到目录')}</small>
-      <small>火山识别可配合本地声纹认人。主体、入口和记忆模块在新进程启动时生效。</small></section>
-      <button class="primary">启动并打开匠石</button><p role="status" class="launch-status"></p></form>
-    <form class="panel launcher" data-app="webui" hidden><h2>Open WebUI</h2><p>启动 WebUI 并打开聊天页，自动复用已运行的服务。</p>
-
-      <button class="primary">启动并打开 Open WebUI</button><p role="status" class="launch-status"></p></form></div>`;
+  return `<div class="app-workspace">
+    <h1 class="visually-hidden">应用设置</h1>
+    <div class="app-switch segments" role="group" aria-label="选择应用">
+      <button type="button" data-show-app="jshi" aria-pressed="true">匠石</button>
+      <button type="button" data-show-app="webui" aria-pressed="false">Open WebUI</button>
+    </div>
+    <form class="launcher" data-app="jshi" aria-label="匠石">
+      <div class="launch-controls">
+        <div class="launch-actions">
+          <button class="primary">${glyph('play')}启动并打开匠石</button>
+        </div>
+      </div>
+      <div role="status" class="launch-status"></div>
+      <div class="settings-sheet">
+        <div class="settings-column">
+          <section>
+            <div class="section-heading">
+              <h2>对话模型</h2>
+              <button type="button" class="help-button" aria-expanded="false" aria-controls="prompt-guide">提示词分工${glyph('down')}</button>
+            </div>
+            <dl class="prompt-guide help" id="prompt-guide" hidden>
+              <dt>快思考作答</dt><dd>读取当前环境场，判断谁在和谁说话、是否接话或转交慢思考。有新依据时可提出修订。</dd>
+              <dt>慢思考作答</dt><dd>读取当前环境场，结合现场、对话和相关记忆决定怎样回应或行动，也可提出有依据的修订。</dd>
+              <dt>慢看</dt><dd>对照新旧画面，记录现场有什么变化。</dd>
+              <dt>快思考写场</dt><dd>整理交往片场，记录谁对谁说了什么、回应实际到了哪一步。环境场由后台整理，本轮只写交往片场。</dd>
+              <dt>慢思考写场</dt><dd>接收已采纳的认识修订，结合本轮经历与未完事项整理当前人格的主认知片场。</dd>
+            </dl>
+            ${routeField('chat','默认对话模型')}
+            ${routeField('voice_jev','快思考作答')}
+            ${routeField('cognition','慢思考作答')}
+            <label class="launch-key" hidden>OpenAI API Key<input name="apiKey" type="password" autocomplete="off" placeholder="已配置可留空"></label>
+          </section>
+          <section>
+            <div class="section-heading"><h2>视觉与写场</h2></div>
+            ${routeField('vision','慢看')}
+            ${routeField('voice_jev_scene','快思考写场')}
+            ${routeField('write_zone','慢思考写场')}
+            <p class="field-routing">慢看与两项片场写场可分别选用模型。选择「沿用匠石」会使用项目配置。</p>
+          </section>
+        </div>
+        <div class="settings-column">
+          <section>
+            <div class="section-heading">
+              <h2>会话设置</h2>
+              <button type="button" class="help-button" aria-expanded="false" aria-controls="session-guide">设置说明${glyph('down')}</button>
+            </div>
+            <p class="help" id="session-guide" hidden>主体、网页入口和记忆模块在新进程启动时生效。选择手机采集会使用手机的麦克风和摄像头。火山语音识别可配合本地声纹库识别说话人。</p>
+            <label>主体<select name="subject">${subjects}</select></label>
+            ${choice('memory','记忆模块',option('','项目默认 · '+(launchConfig.defaultMemory || '默认'))+(launchConfig.memory || []).map(m=>option(m,m)).join(''))}
+            ${toggleField('mode','网页入口',['vision','语音＋图像'],['voice','语音'])}
+          </section>
+          <section>
+            <div class="section-heading"><h2>采集与识别</h2></div>
+            ${toggleField('capture','采集来源',['desktop','电脑'],['phone','手机'])}
+            <label class="phone-network" hidden>本机地址<select name="phoneIp">${phoneChoices.join('') || option('','未检测到网络地址')}</select></label>
+            ${supportsPhoneHost ? '<label class="phone-network" hidden>手机打开的地址<input name="phoneHost" placeholder="选填域名，留空使用所选地址"></label>' : ''}
+            <small class="phone-help" hidden>${supportsPhoneHost
+              ? '手机和这台电脑连同一个 Wi-Fi 时，选当前网络地址。不在同一个 Wi-Fi 时，选外网地址；路由器要把手机端口转到这台电脑。要用域名时，写在「手机打开的地址」。'
+              : '手机和电脑连接同一局域网。用配对码连接后，在交谈页开始采集。'}</small>
+            ${choice('asr','语音识别',voiceOptions(['online','local','qwen','bailian','deepgram'],launchConfig.asr))}
+            ${choice('tts','语音播报',voiceOptions(['online','local'],launchConfig.tts))}
+            <label>本地声纹库<select name="speaker">${Object.entries(launchConfig.banks || {}).map(([name,count])=>option(name,name.toUpperCase()+' · '+count+' 条记录')).join('')}</select></label>
+          </section>
+        </div>
+      </div>
+      <div class="environment">
+        ${environmentItem('当前网络地址',machineAddresses[0]?.[0] || '',
+          '<small>'+escapeText(machineAddresses[0]?.[1] || '未检测到网络地址')+
+          (otherAddresses?' · '+escapeText(otherAddresses):'')+
+          (supportsPhoneHost?' · 外网地址 '+escapeText(publicAddress || '未检测到'):'')+'</small>')}
+        ${environmentItem('存档位置',launchConfig.directory || '',launchConfig.directory?'':'<small>未找到目录</small>')}
+        <small role="status"></small>
+      </div>
+    </form>
+    <form class="launcher" data-app="webui" aria-label="Open WebUI" hidden>
+      <div class="launch-controls">
+        <div class="launch-actions"><button class="primary">${glyph('play')}启动并打开 Open WebUI</button></div>
+      </div>
+      <div role="status" class="launch-status"></div>
+      <section class="panel webui-settings">
+        <h2>Open WebUI</h2>
+        <p class="muted">启动后打开聊天页。若服务已在运行，将直接打开。</p>
+      </section>
+    </form>
+  </div>`;
 }
+function openLaunchTab(){
+  const tab=window.open('about:blank','_blank');
+  if(!tab)return null;
+  tab.opener=null;
+  const doc=tab.document;
+  doc.title='正在打开应用 · Model Desk';
+  doc.documentElement.lang='zh-CN';
+  // The blank tab must render immediately, even if the service is busy starting.
+  const style=doc.createElement('style');
+  style.textContent=`
+    body { margin:0; min-height:100vh; display:grid; align-content:center; justify-items:center;
+           background:#fafafa;
+           color:#55555e; font:15px/1.6 system-ui; text-align:center; overflow-wrap:anywhere }
+    .brand { display:flex; align-items:center; gap:10px; font-size:24px; font-weight:700; color:#202025; letter-spacing:-1px }
+    p { max-width:min(90vw,560px) }
+    .loading::before { content:''; display:inline-block; width:13px; height:13px; margin-right:8px;
+                       vertical-align:-.2em; border:2px solid #5941ce; border-right-color:transparent; border-radius:50% }
+    @media(prefers-reduced-motion:no-preference) { .loading::before { animation:spin .9s linear infinite } }
+    @keyframes spin { to { transform:rotate(360deg) } }`;
+  doc.head.append(style);
+  const message=doc.createElement('p');
+  message.setAttribute('role','status');
+  message.className='loading';
+  message.textContent='正在检查服务，应用就绪后会自动打开…';
+  doc.body.append($('.brand').cloneNode(true),message);
+  return tab;
+}
+
 function bindLaunchers(){
+  document.querySelectorAll('.environment .copy').forEach(bindCopy);
+  for(const button of document.querySelectorAll('.help-button')){
+    const help=document.getElementById(button.getAttribute('aria-controls'));
+    button.onclick=()=>{
+      help.hidden=!help.hidden;
+      button.setAttribute('aria-expanded',String(!help.hidden));
+    };
+  }
   const switches = document.querySelectorAll('[data-show-app]');
   switches.forEach(button => button.onclick = () => {
     for (const target of switches) target.setAttribute('aria-pressed', String(target === button));
@@ -203,13 +349,15 @@ function bindLaunchers(){
     const key='model-desk.launch.'+form.dataset.app;
     const saved=JSON.parse(localStorage.getItem(key) || '{}');
     if(saved.voice){saved.asr ??= saved.voice;saved.tts ??= saved.voice;}
+    for(const radio of form.querySelectorAll('input[type=radio]')){
+      if(saved[radio.name]===radio.value)radio.checked=true;
+    }
     for(const select of form.querySelectorAll('select')){
       if([...select.options].some(o=>o.value===saved[select.name]))select.value=saved[select.name];
     }
-    for(const input of form.querySelectorAll('input[name]')){
-      if(input.type!=='password'&&saved[input.name]!=null)input.value=saved[input.name];
-    }
+    if(form.elements.phoneHost)form.elements.phoneHost.value=saved.phoneHost || '';
     const sync=()=>{
+      syncLaunchFields(form);
       const field=form.querySelector('.launch-key');
       if(form.elements.capture){
         const phone=form.elements.capture.value==='phone';
@@ -225,12 +373,7 @@ function bindLaunchers(){
     form.onsubmit=async event=>{
       event.preventDefault();
       const button=form.querySelector('.primary'), status=form.querySelector('.launch-status');
-      const tab=window.open('about:blank','_blank');
-      if(tab){
-        tab.opener=null;tab.document.title='正在打开应用';
-        tab.document.body.textContent='正在检查服务，应用就绪后会自动打开…';
-        tab.document.body.style.cssText='font:16px system-ui;color:#166854;padding:32px;background:#fafcfb';
-      }
+      const tab=openLaunchTab();
       button.disabled=true;status.textContent='正在检查并启动服务…';
       try{
         const response=await fetch('/launch/'+form.dataset.app,{method:'POST',headers:{'Content-Type':'application/json','X-Model-Desk':'1'},body:JSON.stringify(Object.fromEntries(new FormData(form)))});
@@ -244,6 +387,7 @@ function bindLaunchers(){
               for(const [name,model] of Object.entries(current)){
                 if(form.elements[name])form.elements[name].options[0].textContent='沿用匠石 · '+(model || '项目设置');
               }
+              syncLaunchFields(form);
             }
           } catch {}
         }
@@ -251,7 +395,7 @@ function bindLaunchers(){
         if(form.dataset.app==='jshi')destination.searchParams.set('source',result.phone?'phone':'');
         const link=document.createElement('a');link.href=destination.href;link.target='_blank';link.rel='noopener';link.textContent='打开应用网页';
         if(form.elements.apiKey)form.elements.apiKey.value='';
-        status.replaceChildren(result.reused?'已复用运行中的匠石。':'服务已就绪。',link);
+        status.replaceChildren(result.reused?'已复用运行中的服务。':'服务已就绪。',link);
         if(result.phone){
           const title=document.createElement('strong'), address=document.createElement('p'), cert=document.createElement('a');
           title.textContent='配对码　'+result.phone.code;
@@ -262,19 +406,16 @@ function bindLaunchers(){
         if(tab && !tab.closed)tab.location.replace(destination.href);
       }catch(err){
         status.textContent=err.message;
-        if(tab && !tab.closed)tab.document.body.textContent='启动失败：'+err.message;
+        if(tab && !tab.closed){
+          tab.document.title='启动失败 · Model Desk';
+          const message=tab.document.querySelector('[role="status"]');
+          if(message){
+            message.classList.remove('loading');
+            message.textContent='启动失败：'+err.message;
+          }
+        }
       }finally{button.disabled=false}
     };
-  }
-}
-function wave() {
-  const canvas = $('canvas');
-  const ctx = canvas.getContext('2d');
-  canvas.width=650; canvas.height=310;
-  for(let x=0;x<650;x+=7) for(let j=0;j<42;j++) {
-    const y=85+j*3.8+Math.sin(x/74+j/21)*36+Math.sin(x/139-j/18)*33;
-    ctx.fillStyle='rgba(39,143,133,'+(.25+.52*(1+Math.cos(j/9+x/118))/2)+')';
-    ctx.fillRect(x,y,2.5,2.5);
   }
 }
 function chatPanel(options, model){
@@ -305,15 +446,18 @@ function render(next=page) {
   if(audioUrl){URL.revokeObjectURL(audioUrl);audioUrl=null}
   const titles={home:'模型设置',apps:'应用设置',try:'简单调用'};
   const title=titles[page] || scenes[page][0];
-  $('#crumb').textContent=title;
-  document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('active',b.dataset.page===(titles[page]?page:'try')));
+  document.title=title+' · Model Desk';
+  document.querySelectorAll('nav button').forEach(button=>{
+    if(button.dataset.page===(titles[page]?page:'try'))button.setAttribute('aria-current','page');
+    else button.removeAttribute('aria-current');
+  });
   if(page==='home'){
-    $('#content').innerHTML=pageHeading('模型设置','同一个模型可供多个项目使用，按需启动各自的服务。',true)+filters()+'<section><div class="line"><h2>模型服务</h2><small>'+available().length+' 个配置</small></div>'+list()+'<p class="muted footnote">语音识别与合成共用一个服务，首次调用时加载对应模型。</p></section>';
-    wave();return;
+    $('#content').innerHTML=pageHeading('模型设置','同一个模型可供多个项目使用，按需启动各自的服务。')+filters()+'<section><div class="line"><h2>模型服务</h2><small>'+available().length+' 个配置</small></div>'+list()+'<p class="muted footnote">语音识别与合成共用一个服务，首次调用时加载对应模型。</p></section>';
+    return;
   }
   if(page==='apps'){$('#content').innerHTML=appSettings();bindLaunchers();return}
   if(page==='try'){
-    $('#content').innerHTML=pageHeading('简单调用')+'<div class="cards">'+Object.entries(scenes).map(([k,s])=>'<button class="card" data-page="'+k+'">'+icon(k)+'<h3>'+s[0]+'</h3><p>'+s[1]+'</p></button>').join('')+'</div>';return;
+    $('#content').innerHTML=pageHeading('简单调用')+'<div class="cards">'+Object.entries(scenes).map(([k,s])=>'<button class="card" data-page="'+k+'"><strong>'+s[0]+'</strong><span>'+s[1]+'</span>'+glyph('open')+'</button>').join('')+'</div>';return;
   }
   const options=available().filter(m=>m.kind===page);
   if(!options.some(m=>m.id===activeId))activeId=options[0]?.id || '';
