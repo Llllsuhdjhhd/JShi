@@ -1,22 +1,65 @@
-.phone-modes{display:flex;gap:8px}
-#faceSettings,#faceDisplay{position:fixed;inset:0;z-index:4;color:#e2fbf3;background:#061012}
-#faceSettings{overflow:auto;padding:max(18px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) max(18px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left))}
-.face-settings-card{width:min(100%,440px);margin:clamp(0px,4dvh,42px) auto;padding:clamp(14px,4vw,24px);border:1px solid #244046;border-radius:24px;background:#0b1b20}
-.face-settings-header{display:flex;gap:8px;justify-content:space-between;align-items:center;margin-bottom:14px}
-.face-settings-header h1{margin:0;letter-spacing:.04em}
-#faceSettings button,#faceSettings select{border-color:#2f4d51;background:#142930}
-#faceSettings .primary,#faceSettings button[aria-pressed=true]{background:#8af0db;color:#092326;border-color:transparent}
-.face-preview{height:clamp(92px,23dvh,160px);overflow:hidden;border-radius:14px;border:1px solid #26494a;background:#071617}
+#faceOptions{gap:5px;width:auto;padding:0 12px;border-radius:24px;font-size:14px;color:var(--mint);background:#65e4cc0f;border-color:#65e4cc38}
+#faceSettings,#faceDisplay{position:fixed;inset:0;z-index:4;color:#f7f3ff;background:#121125;--mint:#ffdc8a}
+#faceSettings{overflow:auto;padding:max(14px,env(safe-area-inset-top)) var(--padX) max(14px,env(safe-area-inset-bottom))}
+.face-settings-card{width:min(100%,440px);margin:0 auto;display:grid;gap:16px}
+.face-settings-header{display:flex;justify-content:space-between;align-items:center}
+.face-settings-header h1{font-size:22px;letter-spacing:.04em}
+#faceBack{background:none;border:none;color:var(--mint);padding:0 3px 0 12px;font-size:14px}
+.face-stage{display:grid;align-content:start;gap:10px}
+.face-preview{height:clamp(134px,25dvh,235px);overflow:hidden;border-radius:22px;border:1px solid #524570;background:#14132c}
 .face-preview canvas,.face-surface canvas{display:block;width:100%;height:100%}
-.face-presets{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0 15px}
-.face-presets button{font-size:13px;padding:5px 12px;min-height:36px}
-.face-option{display:grid;grid-template-columns:1fr auto;gap:6px;align-items:center;padding:8px 0;border-top:1px solid #244046}
-.face-option select{width:auto}
-#faceRemote{width:22px;height:22px;accent-color:#8af0db}
-#faceConnection,.face-gesture{margin:4px 0 12px;color:#a9caca;font-size:13px}
-#faceEnter{width:100%;font-weight:650}
-.face-gesture{text-align:center;margin:9px 0 0}
-#faceDisplay{overflow:hidden;touch-action:none;user-select:none;background:#000}
-.face-surface{position:absolute;inset:0;background:#000}
-.face-accessible-exit{position:absolute;top:max(12px,env(safe-area-inset-top));left:max(12px,env(safe-area-inset-left))}
-.face-accessible-exit:not(:focus-visible){clip-path:inset(50%);width:1px;height:1px;min-height:0;padding:0;overflow:hidden;white-space:nowrap}
+#faceEnter{color:#2e1a21;width:100%;font-weight:650;min-height:48px}
+.face-choice,.face-tabs{display:flex;align-items:center;padding:4px;gap:2px;border:1px solid var(--edge);background:#2a2746;border-radius:16px}
+.face-choice button,.face-tabs button{flex:1;min-height:38px;font-size:15px;border:none;background:none;border-radius:12px;color:#c6bfdc;padding:5px 15px}
+.face-choice button[aria-pressed=true]{background:var(--mint);color:#2e1a21}
+.face-tabs{background:none;border:0;padding:0;justify-content:flex-start;gap:8px}
+.face-tabs button{padding:0 6px;flex:0 0 auto;font-size:16px;color:#b1abc6}
+.face-tabs button[aria-pressed=true]{color:var(--mint);font-weight:650}
+.face-tabs button[aria-pressed=true]:before{content:"";width:6px;height:6px;background:currentColor;border-radius:50%}
+.face-presets{display:grid;grid-template-columns:repeat(4,1fr);gap:7px;margin:5px 0 16px}
+.face-presets button{font-size:14px;padding:4px 0;min-height:40px;background:#23213c;border-radius:12px}
+.face-presets button[aria-pressed=true]{color:var(--mint);border-color:#ffcd6a;background:#433136}
+.face-option{display:flex;justify-content:space-between;align-items:center;padding:10px 0;min-height:50px;border-top:1px solid #383453}
+.face-option select{min-height:38px;font-size:14px;padding:5px 12px;background:#23213c}
+.face-option input{appearance:none;margin:0;min-height:26px;width:46px;cursor:pointer;padding:3px;border-radius:16px;background:#324457;border:0}
+.face-option input:checked{background:var(--mint)}
+.face-option input:before{content:"";display:block;width:20px;height:20px;border-radius:50%;background:#fff}
+.face-option input:checked:before{transform:translateX(20px);background:#2e1a21}
+.face-option input:disabled{opacity:.36}
+#faceConnection,#faceGazeHint,.face-gesture{color:#b1abc6;font-size:13px;line-height:1.5}
+#faceConnection,#faceGazeHint{margin:-4px 0 14px}
+.face-gesture{text-align:center}
+#faceDisplay{overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none}
+.face-surface{position:absolute;left:50%;top:50%;width:100%;height:100%;transform:translate(-50%,-50%)}
+#faceTools{position:absolute;inset:max(8px,env(safe-area-inset-top)) var(--padX) auto;display:flex;align-items:center;justify-content:space-between;gap:4px;
+  transition:opacity .25s;opacity:0;pointer-events:none}
+#faceTools.visible,#faceTools:focus-within{opacity:1;pointer-events:auto}
+#faceTools>button,#faceTools .face-choice,#faceConfirm{background:#201c3de8;border:1px solid #abd4fe36;box-shadow:0 4px 18px #01061140;border-radius:24px;font-size:14px}
+#faceTools .face-choice{position:absolute;left:50%;transform:translateX(-50%);padding:3px}
+#faceTools .face-choice button{border-radius:20px;min-height:36px;padding-inline:18px}
+#faceDisplay .face-surface{container-type:size}
+@container (min-width:560px){
+  #faceTools .face-choice{position:static;margin-left:auto;transform:none}
+  #faceExit{margin-left:6px}
+}
+#faceExit{width:44px;padding:0}
+#faceLink,#faceConfirm{position:absolute;bottom:max(10px,env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);white-space:nowrap}
+#faceLink{font-size:13px;color:#afccde}
+#faceConfirm{color:#ffe1b7}
+#faceConfirm:not([hidden])+#faceLink{display:none}
+@media(orientation:portrait){
+  .face-surface.landscape{width:100vh;width:100dvh;height:100vw;transform:translate(-50%,-50%) rotate(90deg)}
+  .landscape #faceTools{inset:8px max(12px,env(safe-area-inset-bottom)) auto max(12px,env(safe-area-inset-top))}
+}
+@media(min-width:680px),(orientation:landscape){
+  .face-settings-card{width:min(100%,920px);grid-template-columns:1.12fr 1fr;column-gap:clamp(18px,4vw,48px);row-gap:10px}
+  .face-settings-header{grid-column:1/-1}
+  .face-stage{position:sticky;top:0;align-self:start}
+  .face-preview{height:clamp(100px,calc(100dvh - 225px),330px)}
+}
+@media(max-width:370px){
+  #faceOptions{padding:0 8px;font-size:12px}
+  #faceDebug{padding:5px 9px}
+  #faceTools .face-choice button{padding-inline:11px}
+}
+@media(prefers-reduced-motion:reduce){#faceTools{transition:none}}

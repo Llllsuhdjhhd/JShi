@@ -32,8 +32,12 @@ def test_phone_entry_keeps_the_lan_address(tmp_path):
     assert local.bind == '127.0.0.1' and local.url == 'https://127.0.0.1:8766/'
 
 
-def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path):
+def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path, monkeypatch):
     from PIL import Image
+    from jshi.app import phone_device
+
+    displays = phone_device.PhoneExpressionDisplays()
+    monkeypatch.setattr(phone_device, 'PhoneExpressionDisplays', lambda: displays)
 
     class Vision(VisionService):
         def submit(self, subject, data, captured, source, *, clock):
@@ -72,17 +76,18 @@ def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path):
                 async with phone.post(root+'/pair', data=code, headers=headers, ssl=trust) as r:
                     return r.status
 
-            assert '启用手机设备' in (await get('/'))[1]
-            assert '进入全屏表情' in (await get('/'))[1]
-            for path in ('/phone.css', '/phone_face.js', '/phone_face.css', '/phone_offline.js', '/phone.webmanifest'):
+            _, home = await get('/')
+            assert '启用手机设备' in home and '进入全屏表情' in home
+            assert home.index('/phone_robot.js') < home.index('/phone_face.js')
+            status, worker = await get('/phone_offline.js')
+            assert status == 200 and '/phone_robot.js' in worker
+            for path in ('/phone.css', '/phone_robot.js', '/phone_face.js', '/phone_face.css', '/phone.webmanifest'):
                 assert (await get(path))[0] == 200
             assert (await get('/api/debug'))[0] == 404
-            with pytest.raises(WSServerHandshakeError) as denied:
-                await phone.ws_connect(root+'/device-link', headers=origin, ssl=trust)
-            assert denied.value.status == 401
-            with pytest.raises(WSServerHandshakeError) as denied:
-                await phone.ws_connect(root+'/expression-link', headers=origin, ssl=trust)
-            assert denied.value.status == 401
+            for path in ('/device-link', '/expression-link', '/expression-link?gaze=1'):
+                with pytest.raises(WSServerHandshakeError) as denied:
+                    await phone.ws_connect(root+path, headers=origin, ssl=trust)
+                assert denied.value.status == 401
             assert await pair(listener.code, {'Origin':'https://other.invalid'}) == 403
             assert await pair('bad', origin) == 400
             wrong_code = f'{(int(listener.code)+1)%100_000_000:08d}'
@@ -114,8 +119,12 @@ def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path):
                 assert status == 202
                 face_id = json.loads(body)['device_id']
                 assert await face.receive_json(timeout=2) == {'type':'expression','expression':'nod'}
-                assert (await expression({'device_id':face_id, 'expression':'wait'}))[0] == 202
-                assert await face.receive_json(timeout=2) == {'type':'expression','expression':'wait'}
+                # An ordinary display must see its next command, never a position.
+                gaze = {'type':'gaze', 'point':[.2,.6], 'at':time()}
+                await displays.send_gaze(face_id, gaze)
+                for name in ('wait', 'wave', 'excited'):
+                    assert (await expression({'device_id':face_id, 'expression':name}))[0] == 202
+                    assert await face.receive_json(timeout=2) == {'type':'expression','expression':name}
                 from jshi.models import ModelResponse, ResponseItem, ResponsePlan
                 from tests.test_voice import Model
                 class ActionModel(Model):
@@ -144,6 +153,11 @@ def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path):
                 finally:
                     process.cognition = previous
             assert (await expression({'expression':'nod'}))[0] == 409
+            async with phone.ws_connect(root+'/expression-link?gaze=1', headers=origin, ssl=trust) as face:
+                # Even a sole opted-in display must not receive another phone's measurements.
+                await displays.send_gaze('other-device', {**gaze, 'point':[.9,.3]})
+                await displays.send_gaze(face_id, gaze)
+                assert await face.receive_json(timeout=2) == gaze
 
             async def desktop_frame(token, source='browser'):
                 async with desktop.post('/api/vision/frame', data=data.getvalue(),

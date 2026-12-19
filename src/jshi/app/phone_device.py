@@ -22,12 +22,19 @@ from .peripheral import Peripheral
 
 PHONE_EXPRESSIONS = frozenset({
     'wait', 'idle', 'listen', 'think', 'speak', 'happy', 'curious', 'concerned', 'surprised', 'sleep',
-    'blink', 'wink', 'nod', 'shake',
+    'excited', 'shy', 'proud', 'sad', 'skeptical', 'focused', 'sleepy', 'amused',
+    'blink', 'wink', 'nod', 'shake', 'tilt', 'wave', 'bow', 'bounce',
 })
 SCREEN_EXPRESSIONS = {
     '屏幕微笑': 'happy', '屏幕点头': 'nod', '屏幕注视': 'listen', '屏幕平静': 'idle',
     '屏幕摇头': 'shake', '屏幕疑惑': 'curious', '屏幕关切': 'concerned',
 }
+
+
+class PhoneExpressionSocket(web.WebSocketResponse):
+    def __init__(self, *, gaze):
+        super().__init__(max_msg_size=1024, heartbeat=15)
+        self.gaze = gaze
 
 
 class PhoneExpressionDisplays:
@@ -42,6 +49,12 @@ class PhoneExpressionDisplays:
         if device_id:
             return device_id if device_id in available else ''
         return next(iter(available)) if len(available) == 1 else ''
+
+    async def send_gaze(self, device_id, event):
+        # A position belongs only to the phone whose camera measured it.
+        ws = self.sockets.get(device_id)
+        if ws is not None and ws.prepared and not ws.closed and ws.gaze:
+            await ws.send_json(event)
 
     async def present(self, actions, device_id=''):
         ws = self.sockets.get(self.target(device_id))
@@ -184,6 +197,7 @@ def create_device_app(code, devices, submit_frame, vision_config, *, captures, e
             state = 'this_device' if captures.active and captures.active.source == source(request) else 'in_use'
         return web.json_response({'paired': is_paired, 'server_time': time(), 'voice_state': state,
             'mobile_calls': start_call is not None,
+            'gaze_supported': bool(vision_config and (vision_config.face_enabled or vision_config.detector == 'yolo')),
             'min_interval': vision_config.sample_seconds if vision_config else None,
             'fixed_interval': vision_config.sample_seconds if vision_config and vision_config.five_frame else None,
             'video_review':video_review_capability(vision_config)},
@@ -228,7 +242,7 @@ def create_device_app(code, devices, submit_frame, vision_config, *, captures, e
         previous = expressions.get(device_id)
         if previous is not None and not previous.closed:
             raise web.HTTPConflict(text='该手机的表情页已经在线')
-        ws = web.WebSocketResponse(max_msg_size=1024, heartbeat=15)
+        ws = PhoneExpressionSocket(gaze=request.query.get('gaze') == '1')
         expressions[device_id] = ws
         sockets.add(ws)
         try:
@@ -271,7 +285,7 @@ def create_device_app(code, devices, submit_frame, vision_config, *, captures, e
 
     assets = {'/': 'phone.html', **{'/' + name: name for name in (
         'phone.js', 'recent_video.js', 'device_preview.js', 'phone_camera.js', 'voice_capture.js',
-        'phone_playback.js', 'phone_face.js', 'phone.css', 'phone_face.css', 'phone_offline.js', 'phone.webmanifest',
+        'phone_playback.js', 'phone_robot.js', 'phone_face.js', 'phone.css', 'phone_face.css', 'phone_offline.js', 'phone.webmanifest',
     )}}
     async def asset(request):
         return web.FileResponse(Path(__file__).with_name(assets[request.path]),

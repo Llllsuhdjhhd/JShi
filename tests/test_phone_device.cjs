@@ -17,16 +17,28 @@ async function main() {
   const event=(type,fields={})=>player.handle({type,reply_id:'reply',...fields});
   event('reply');const chunk={rate:16000,pcm:Buffer.alloc(3200).toString('base64')};
   event('audio',{...chunk,segment:0});assert.equal(sources.length,0);
+  assert.equal(player.speaking,false,'queued audio is not speech yet');
   player.enabled=true;player.pump();event('audio',{...chunk,segment:1});
   assert.equal(sources[1].at,.1);assert.deepEqual(receipts,[['started',0]]);
   event('segment_end',{segment:0});event('segment_end',{segment:1});
+  event('audio_end');assert.equal(player.speaking,true,'transport end is not playback end');
+  player.shape=3;
   audio.currentTime=.03;event('pause',{permit_seq:2,reason_id:'speech'});
+  assert.equal(player.speaking,false);assert.equal(player.shape,null);
   assert.ok(sources.every(n=>n.stopped));event('resume',{permit_seq:1});assert.equal(sources.length,2);
   audio.currentTime=.10;event('resume',{permit_seq:3,cleared:['speech']});
-  assert.equal(sources[2].offset,.03);audio.currentTime=.18;sources[2].onended();
-  audio.currentTime=.30;sources[3].onended();
+  assert.equal(sources[2].offset,.03);audio.currentTime=.18;
+  assert.equal(player.speaking,true,'second source is playing despite delayed onended');
+  sources[2].onended();
+  audio.currentTime=.30;
+  assert.equal(player.speaking,false,'no mouth movement after last sample');
+  sources[3].onended();
   assert.deepEqual(receipts,[['started',0],['completed',0],['started',1],['completed',1]]);
   event('stop');event('audio',{...chunk,segment:2});assert.equal(sources.length,4);
+  event('reply');event('audio',{...chunk,segment:0});player.shape=5;
+  event('block_next',{reason_id:'hold'});
+  assert.equal(player.speaking,true,'blocking the next chunk does not pause the current one');
+  event('stop');assert.equal(player.speaking,false);assert.equal(player.shape,null);
   let coords;
   box.paintMask({fillRect(...args){coords=args;}}, {x:.125,y:.22,w:.43,h:.42}, 101,101);
   assert.deepEqual(coords,[12,22,45,43], 'mask expands to cover partial edge pixels');
@@ -171,17 +183,55 @@ async function checkPhoneDuplex(){
   const micSource=new AudioNode(),destination=new AudioNode();
   const ctx={state:'running',currentTime:0,destination,resume:async()=>{},createGain:()=>new AudioNode(),
     createMediaStreamSource:()=>micSource,audioWorklet:{addModule:async()=>{}}};
-  const element={classList:{toggle(){}},setAttribute(){}};
-  const scope=vm.createContext({performance,atob,setTimeout,clearTimeout, WebSocket:{OPEN:1},document:{getElementById:()=>element,addEventListener(){}},
-    window:{addEventListener(){}},fetch:async()=>({ok:true,json:async()=>({server_time:0})}),
-    DevicePreview:class{},PhoneCamera:class{render(){}},PhoneFace:class{status(){}},navigator:{mediaDevices:{getUserMedia:async()=>({
+  const element={classList:{toggle(){}},setAttribute(){},options:[]};
+  class Socket {
+    static OPEN=1;
+    constructor(){this.readyState=1;this.bufferedAmount=0;}
+    send(v){sent.push(v);}
+    receive(type, fields={}){this.onmessage({data:JSON.stringify({type,stream:'test',...fields})});}
+  }
+  let activity;
+  const scope=vm.createContext({performance,atob,setTimeout,clearTimeout, WebSocket:Socket,location:{host:'phone.test'},
+    document:{getElementById:()=>element,addEventListener(){}},
+    window:{isSecureContext:true,addEventListener(){}},fetch:async()=>({ok:true,json:async()=>({server_time:0,paired:true})}),
+    DevicePreview:class{},PhoneCamera:class{render(){} pause(){}},PhoneFace:class{
+      constructor(ui, options){activity=options.activity;}
+      status(){}
+    },navigator:{mediaDevices:{getUserMedia:async()=>({
       getTracks:()=>[track],getAudioTracks:()=>[track]})}},AudioWorkletNode:class extends AudioNode{
       constructor(ctx,name,opts){super();this.options=opts;this.port={};}
-    },ctx,socket:{readyState:1,bufferedAmount:0,send:v=>sent.push(v)}});
+    },ctx});
   vm.runInContext(src('phone_playback.js')+'\n'+src('phone.js'),scope);
-  await vm.runInContext("device={ctx,ws:socket};startMic(device,'test')",scope);
+  await new Promise(resolve=>setImmediate(resolve));
+  await vm.runInContext("connect(ctx);clearTimeout(device.deadline);startMic(device,'test')",scope);
   const s=vm.runInContext('device',scope);
-  assert.ok(sent.filter(x=>typeof x==='string').map(JSON.parse).find(e=>e.type==='started').echo_reference);
+  const start=sent.filter(x=>typeof x==='string').map(JSON.parse).find(e=>e.type==='started');
+  assert.ok(start.echo_reference && start.display_activity);
+  const idle={listening:false,thinking:false,speaking:false,shape:null};
+  s.ws.receive('phone_listening',{stream:'old',active:true});
+  s.ws.receive('thinking',{stream:'old'});
+  assert.deepEqual({...activity()},idle);
+  s.ws.receive('phone_listening',{active:true});
+  assert.equal(activity().listening,true);
+  s.ws.receive('phone_listening',{active:false});
+  s.ws.receive('thinking');
+  s.ws.receive('turn_complete',{stream:'old'});
+  assert.deepEqual({...activity()},{...idle,thinking:true});
+  s.ws.receive('turn_complete');
+  assert.deepEqual({...activity()},idle);
+  s.ws.receive('playback',{event:{type:'reply',reply_id:'r'}});
+  assert.equal(activity().speaking,false);
+  s.player.chunks.push({source:{stop(){},disconnect(){}},at:0,buffer:{duration:1},offset:0});
+  s.player.shape=0;
+  assert.deepEqual({...activity()},{...idle,speaking:true,shape:0});
+  s.player.shape=-1;
+  assert.equal(activity().shape,-1,'an analyzed silence is distinct from a missing analyzer');
+  ctx.state='interrupted';ctx.onstatechange();
+  assert.deepEqual({...activity()},idle);
+  ctx.state='running';ctx.onstatechange();
+  assert.deepEqual({...activity()},{...idle,speaking:true});
+  s.ws.receive('playback',{event:{type:'stop',reply_id:'r'}});
+  assert.deepEqual({...activity()},idle);
   assert.equal(s.worklet.options.numberOfInputs,2);
   assert.ok(links.some(([from,to,i])=>from===s.speaker && to===s.worklet && i===1));
   assert.ok(links.some(([from,to,i])=>from===micSource && to===s.worklet && i===0));
@@ -213,6 +263,10 @@ async function checkPhoneDuplex(){
   s.ws.bufferedAmount=0;
   s.worklet.port.onmessage({data:{pcm,level:0}});
   assert.equal(s.stream,'test','transient burst should not close the conversation');
+  s.ws.receive('thinking');
+  s.ws.receive('phone_listening',{active:true});
+  s.ws.receive('standby');
+  assert.deepEqual({...activity()},idle);
 }
 checkPhoneDuplex().catch(e=>{console.error(e);process.exitCode=1;});
 
@@ -263,3 +317,63 @@ async function checkHandsetCalls(){
   }
 }
 checkHandsetCalls().catch(e=>{console.error(e);process.exitCode=1;});
+
+async function checkRobotMediaNotice(){
+  const nodes=new Map(), visibility=[], links=[];
+  const element=()=>({classList:{toggle(){}},dataset:{},contains:()=>false,focus(){},setAttribute(){},
+    addEventListener(){},replaceChildren(){},appendChild(){}});
+  const ui=id=>{
+    if(!nodes.has(id))nodes.set(id,element());
+    return nodes.get(id);
+  };
+  ui('confirmFrame').hidden=true;
+  const document={getElementById:ui,createElement:element,querySelectorAll:()=>[],
+    addEventListener(name,fn){if(name==='visibilitychange')visibility.push(fn);}};
+  let frame,paired=false;
+  const scope=vm.createContext({document,window:{matchMedia:()=>({matches:false}),addEventListener(){}},
+    navigator:{},location:{host:'phone.test'},localStorage:{getItem:key=>key==='phone.remote'?'false':null,setItem(){}},
+    setTimeout(){},clearTimeout,clearInterval,requestAnimationFrame(fn){frame=fn;},cancelAnimationFrame(){},
+    WebSocket:class{constructor(url){links.push(url);}close(){}},
+    DevicePreview:class{},PhoneCamera:class{render(){} close(){}},
+    fetch:async url=>{
+      if(url==='/pair')paired=true;
+      return {ok:true,json:async()=>({server_time:0,paired,gaze_supported:false})};
+    }});
+  vm.runInContext(['phone_robot.js','phone_face.js','phone.js'].map(src).join('\n'),scope);
+  await new Promise(resolve=>setImmediate(resolve));
+  const prompt=ui('faceConfirm');
+  ui('faceOptions').onclick();
+  assert.equal(prompt.hidden,true,'offline display has no media to recover');
+  ui('faceDebug').onclick();
+  ui('code').value='00000000';
+  await ui('pair').onsubmit({preventDefault(){},submitter:{value:'face'}});
+  assert.equal(ui('faceRemote').checked,true,'explicit display pairing overrides a saved opt-out');
+  assert.equal(ui('faceGaze').disabled,true);
+  ui('faceEnter').onclick();
+  assert.deepEqual(links,['wss://phone.test/expression-link']);
+  assert.equal(prompt.hidden,true,'display-only pairing needs no media connection');
+  const s=vm.runInContext("device={online:true,stream:'active',ctx:{state:'running',close:async()=>{}}}",scope);
+  s.micError=true;frame(100);
+  assert.equal(prompt.hidden,false);assert.match(prompt.textContent,/收音/);
+  ui('confirmFrame').hidden=false;frame(200);
+  assert.match(prompt.textContent,/确认取景/);
+  ui('confirmFrame').hidden=true;s.micError=false;s.ctx.state='interrupted';frame(300);
+  assert.match(prompt.textContent,/声音/);
+  s.ctx.state='running';s.camera='video';frame(400);
+  assert.match(prompt.textContent,/镜头/);
+  vm.runInContext('camera.stream={}',scope);frame(500);
+  assert.equal(prompt.hidden,true);
+  for(const hidden of [true,false]){
+    document.hidden=hidden;
+    for(const listener of visibility)listener();
+  }
+  frame(600);
+  assert.equal(vm.runInContext('device',scope),null,'backgrounding still releases capture');
+  assert.equal(prompt.hidden,false);assert.match(prompt.textContent,/设备已断开/);
+  prompt.onclick();
+  assert.equal(ui('app').inert,false);
+  ui('faceOptions').onclick();
+  assert.equal(prompt.hidden,true,'returning through debug clears the previous interruption');
+  ui('faceDebug').onclick();
+}
+checkRobotMediaNotice().catch(e=>{console.error(e);process.exitCode=1;});

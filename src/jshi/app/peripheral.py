@@ -28,6 +28,7 @@ class Peripheral:
         self.echo = None
         self.reference_frames = 0
         self.playback = playback
+        self.display_activity = False
         self.stopping = False
 
     async def attach(self, session, controller, *, handset_control=False):
@@ -43,12 +44,20 @@ class Peripheral:
     async def deliver(self, event, controller):
         """Keep the transcript on the controller and render audio only on its bound phone."""
         kind = event['type']
-        if kind in {'reply','audio','segment_end','audio_end','pause','resume','stop','block_next','clear_block'}:
+        activity = self.display_activity and kind in {'phone_listening', 'thinking', 'turn_complete'}
+        if activity or kind in {'reply','audio','segment_end','audio_end','pause','resume','stop','block_next','clear_block'}:
             if self.stopping or self.session is None or self.controller is not controller or not self.session.accepting:
                 return
-            payload = {k:event[k] for k in ('type','reply_id','segment','rate','pcm','paused','permit_seq','reason_id','cleared')
-                       if k in event}
-            await self.socket.send_json({'type':'playback','stream':self.session.token,'event':payload})
+            if activity:
+                # Do not forward turn metadata, text or participant identifiers.
+                packet = {'type': kind, 'stream': self.session.token}
+                if kind == 'phone_listening':
+                    packet['active'] = event.get('active') is True
+            else:
+                payload = {k:event[k] for k in ('type','reply_id','segment','rate','pcm','paused','permit_seq','reason_id','cleared')
+                           if k in event}
+                packet = {'type':'playback','stream':self.session.token,'event':payload}
+            await self.socket.send_json(packet)
             if kind == 'audio':
                 return
         await controller.send_json(event)
@@ -104,6 +113,7 @@ class Peripheral:
             if kind == 'started':
                 if not self.audio_ready and event.get('echo_reference') is True:
                     self.echo = PlaybackEcho()
+                self.display_activity = self.playback and event.get('display_activity') is True
                 self.audio_ready = True
                 return
             if kind == 'viseme':
@@ -175,7 +185,7 @@ class Peripheral:
             message = WSMessage(WSMsgType.BINARY, pcm, '')
         queue = self.queue
         if cue:
-            await self.controller.send_json({'type': 'phone_listening', 'active': cue['type'] == 'speech_start'})
+            await self.deliver({'type': 'phone_listening', 'active': cue['type'] == 'speech_start'}, self.controller)
         pending = [message]
         if activity:
             pending.insert(0, WSMessage(WSMsgType.TEXT, json.dumps(activity), ''))
@@ -208,6 +218,7 @@ class Peripheral:
             return
         self.session = None
         self.audio_ready = False
+        self.display_activity = False
         self.echo = None
         self.camera_token = ''
         self.pump.cancel()

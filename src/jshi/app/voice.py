@@ -6058,6 +6058,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         if getattr(visual, 'field_organizer', None) is not None:
             visual.field_organizer.on_commit = arrival.on_field_committed
         submit_frame = install_vision(app, process, subject_id, arrival.deliver, captures=captures,
+                                     send_gaze=phone_displays.send_gaze if phone_listener else None,
                                      record_presence=arrival.record_presence)
     if phone_listener is not None:
         from .phone_device import install_listener

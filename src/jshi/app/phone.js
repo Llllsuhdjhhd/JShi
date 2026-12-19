@@ -5,6 +5,23 @@ let device=null, info=null, muted=false, reconnect, retries=0;
 const preview=new DevicePreview(event=>send(device,event));
 const camera=new PhoneCamera(ui,()=>device,notice,preview);
 const face=new PhoneFace(ui,{
+  camera,
+  gazeSupported:()=>!!info?.gaze_supported,
+  mediaWarning:()=>{
+    // No media connection is normal for a standalone display.
+    if(!device?.online)return null;
+    if(device.stream && device.micError)return '收音中断，返回调试恢复';
+    if(device.stream && device.ctx.state!=='running')return '声音暂停，返回调试启用';
+    if(device.camera && !camera.blocked && !camera.opening && !camera.stream)
+      return '镜头中断，返回调试检查';
+    return '';
+  },
+  activity:()=>{
+    const s=device?.stream ? device : null;
+    const speaking=!!s?.player?.speaking;
+    return {listening:!!s?.listening && !muted && !s.micError, thinking:!!s?.thinking,
+      speaking, shape:speaking ? s.player.shape : null};
+  },
   paired:()=>!!info?.paired,
   goToPair:()=>{
     notice(info ? '输入配对码，再选“仅配对表情联动”。' : '连上主机后可配对。');
@@ -76,7 +93,7 @@ function watchMic(s,token){
   track.enabled=!muted;
   const interrupted=()=>{
     if(!current())return;
-    s.micError=true;
+    s.micError=true;s.listening=false;
     send(s,{type:'device_status',text:'手机收音中断，可在手机上恢复',muted:true});
     render();
     if(!muted && performance.now()-s.lastSwitch<6000)recoverMic(s);
@@ -110,6 +127,7 @@ async function recoverMic(s){
   }finally{if(current()){s.repairing=false;render();}}
 }
 function stopMic(s){
+  s.listening=s.thinking=false;
   s.releaseMouth?.();s.releaseMouth=null;
   s.player?.reset();s.player=null;
   s.speaker?.disconnect();s.speaker=null;
@@ -179,7 +197,8 @@ async function startMic(s,token){
       if (s.speaker !== bus || s.stream !== token) return;
       s.releaseMouth = observePlayback(bus, shape => {
         const player = s.player;
-        if (s.stream === token && player?.reply && !player.paused && device === s) {
+        if (s.stream === token && s.speaker === bus && player?.reply && !player.paused && device === s) {
+          player.shape = player.speaking ? shape : null;
           send(s,{type:'viseme',reply_id:player.reply,shape});
         }
       }, () => send(s,{type:'device_status',text:'手机口型分析不可用'}));
@@ -190,7 +209,7 @@ async function startMic(s,token){
     s.speaker.connect(s.worklet,0,1);
     s.silent=s.ctx.createGain();s.silent.gain.value=0;
     Object.assign(s,{frames:0,referenceFrames:0,lastMicSettings:null,startAt:performance.now(),startAudio:s.ctx.currentTime});
-    send(s,{type:'started',echo_reference:true});reportAudioClock(s);s.player.enabled=true;s.player.pump();
+    send(s,{type:'started',echo_reference:true,display_activity:true});reportAudioClock(s);s.player.enabled=true;s.player.pump();
     s.worklet.port.onmessage=({data})=>pcm(s,token,data);
     s.input.connect(s.worklet).connect(s.silent).connect(s.ctx.destination);
     send(s,{type:'device_status',text:muted?'iPhone 麦克风已静音 · 手机播报':'iPhone 收音 · 手机播报',muted});render();
@@ -217,6 +236,8 @@ function connect(context){
         s.ping=setInterval(async()=>{try{const t=await clock();if(device===s)timing(s,t);}catch{}},5000);
       }else if(m.type==='start'){if(!s.ending)startMic(s,m.stream);}
       else if(m.type==='playback'&&m.stream===s.stream){s.player?.handle(m.event);}
+      else if(m.type==='phone_listening'&&m.stream===s.stream){s.listening=m.active===true && !muted && !s.micError;}
+      else if((m.type==='thinking'||m.type==='turn_complete')&&m.stream===s.stream){s.thinking=m.type==='thinking';}
       else if(m.type==='standby'){if(s.call)s.ending=true;standby(s);}
       else if(m.type==='camera'&&m.stream===s.stream&&!s.ending){
         s.camera=m.camera;s.videoState=null;camera.request(!!m.camera);
@@ -282,7 +303,7 @@ ui('pair').onsubmit=async e=>{
     if(!r.ok)throw Error(await r.text());
     info=await clock();ui('code').value='';render();
     if(!document.hidden){
-      if(faceOnly){ui('faceRemote').checked=true;notice('');face.show('settings');}
+      if(faceOnly){face.setRemote(true);notice('');face.show('settings');}
       else connect(context);
     }
   }catch(err){notice(err.message);}
@@ -293,6 +314,7 @@ ui('unlockAudio').onclick=()=>device?.ctx.resume().catch(()=>notice('手机音�
 ui('mute').onclick=()=>{
   if(device?.micError)return recoverMic(device);
   muted=!muted;device?.mic?.getAudioTracks().forEach(t=>{t.enabled=!muted;});
+  if(muted && device)device.listening=false;
   send(device,{type:'device_status',text:muted?'iPhone 麦克风已静音':'iPhone 麦克风已打开',muted});render();};
 function closeSettings(){
   const panel=ui('settings');

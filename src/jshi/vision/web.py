@@ -1,10 +1,11 @@
 """Independent frame producer; completed observations join the shared input entry."""
 import asyncio
+from contextlib import suppress
 from pathlib import Path
 from time import monotonic, time
 
 
-def install_vision(app, process, subject_id, deliver, *, captures, record_presence=None):
+def install_vision(app, process, subject_id, deliver, *, captures, record_presence=None, send_gaze=None):
     from jshi.app.capture import DESKTOP
     from aiohttp import web
     vision = process.vision
@@ -12,6 +13,8 @@ def install_vision(app, process, subject_id, deliver, *, captures, record_presen
     # An ordinary observation may be waiting for a conversation to finish.
     # A measured return must still reach the independent quick reviewer.
     returns = asyncio.Queue(maxsize=1)
+    gaze = asyncio.Queue(maxsize=1)
+    front_view = None
     jobs = {}
     last_session = None
     last_sample = {}
@@ -94,8 +97,43 @@ def install_vision(app, process, subject_id, deliver, *, captures, record_presen
             raise web.HTTPBadRequest(text='未知桌面画面来源')
         return await accept_frame(request, source=source, session=session)
 
+    def gaze_callback(session, channel_active, captured, source_time):
+        # The detector runs in a worker. Check the camera grant on the host loop,
+        # including when a queued point is finally written to the display.
+        loop = asyncio.get_running_loop()
+        capture_id, owner, view = session.capture_id, session.source, front_view
+
+        def active():
+            return (view is front_view and session is captures.active and session.accepting and owner == session.source
+                    and capture_id == session.capture_id and channel_active() and -.25 <= time() - captured <= 1.2)
+
+        def enqueue(point):
+            if gaze not in jobs or not active():
+                return
+            if gaze.full():
+                gaze.get_nowait()
+                gaze.task_done()
+            gaze.put_nowait((active, owner.device_id, {'type':'gaze', 'at':source_time, 'point':point}))
+
+        def report(point):
+            with suppress(RuntimeError):  # The loop can close while a detection finishes.
+                loop.call_soon_threadsafe(enqueue, point)
+        return report
+
+    async def watch_gaze():
+        while True:
+            active, device_id, event = await gaze.get()
+            try:
+                if active():
+                    async with asyncio.timeout(.25):
+                        await send_gaze(device_id, event)
+            except (OSError, RuntimeError):  # Includes transport disconnects and timeouts.
+                pass
+            finally:
+                gaze.task_done()
+
     async def accept_frame(request, *, source, session, max_age=None, channel_active=lambda: True):
-        nonlocal last_session
+        nonlocal last_session, front_view
         if session is not captures.active or not session.accepting or not channel_active():
             raise web.HTTPConflict(text='采集会话已结束')
         if session is not last_session:
@@ -142,7 +180,15 @@ def install_vision(app, process, subject_id, deliver, *, captures, record_presen
                 raise web.HTTPConflict(text='采集会话已结束')
             if max_age is not None and time() - captured > max_age + min(uncertainty, 1):
                 raise web.HTTPRequestTimeout(text='跳过过期的手机画面')
-            accepted = await asyncio.to_thread(vision.submit, subject_id, data, captured, source,
+            feedback = {}
+            if (send_gaze and session.source.kind == 'phone' and source == f'phone-{session.source.device_id}-user'
+                    and (vision.config.face_enabled or vision.config.detector == 'yolo')):
+                if front_view is None:
+                    front_view = object()
+                feedback['on_gaze'] = gaze_callback(session, channel_active, captured, source_time)
+            else:
+                front_view = None
+            accepted = await asyncio.to_thread(vision.submit, subject_id, data, captured, source, **feedback,
                 clock={'capture_id':session.capture_id, 'source_time':source_time,'clock_offset':offset,'clock_uncertainty':uncertainty,
                        **({'video_run':video_run} if video_run and source!='photo' else {})})
             if session is not captures.active or not session.accepting or not channel_active():
@@ -349,8 +395,12 @@ def install_vision(app, process, subject_id, deliver, *, captures, record_presen
         vision.on_quiet_observation = lambda s: loop.call_soon_threadsafe(enqueue, s, True)
         for target in (queue, returns):
             jobs[target] = asyncio.create_task(watch(target))
+        if send_gaze:
+            jobs[gaze] = asyncio.create_task(watch_gaze())
 
     async def close(app):
+        nonlocal front_view
+        front_view = None
         vision.wants_scene_followup = None
         vision.on_update = None
         vision.on_quiet_observation = None

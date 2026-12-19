@@ -260,6 +260,7 @@ class PhoneCamera {
     if (this.drag) paintMask(this.ctx,maskRect(this.drag.start,this.drag.end),w,h);
     if (fresh && this.pendingSend && s.camera) {
       this.pendingSend = false;
+      this.sendingSince = captured;
       this.sending = true;
       this.nextAt = 0;
       if(!s.call && !this.holdingPreview)this.preview?.publish(c, s.camera);
