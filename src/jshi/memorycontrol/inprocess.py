@@ -221,6 +221,7 @@ class InProcessMemoryControl(MemoryControlPort):
             experiences=experiences,
             from_sequence=pending[0].sequence,
             to_sequence=pending[-1].sequence,
+            sequences=tuple(segment.sequence for segment in pending),
             source_ids=source_ids,
         )
 
@@ -422,7 +423,7 @@ class InProcessMemoryControl(MemoryControlPort):
         - 有 stored_marks：按封存段计算（未封存段内容已由后端缓冲持有，30 越过）；
         - 无 stored_marks（整批未封存）：推进到批次末端（后端已接管全部，等待闭环）。
         """
-        sequences = [
+        sequences = batch.sequences or [
             batch.from_sequence + index
             for index in range(len(batch.experiences))
         ]

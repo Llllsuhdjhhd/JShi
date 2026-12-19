@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-import json
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Any
+
+from jshi.core.diagnostics import append_diagnostic
 
 
 def _utc_now() -> datetime:
@@ -56,17 +59,15 @@ class RecallTrace:
 class JsonlRecallTraceStore:
     def __init__(self, path: str | Path | None = None) -> None:
         self.path = Path(path) if path is not None else None
-        self._rows: list[RecallTrace] = []
+        self._rows: deque[RecallTrace] = deque(maxlen=1024)
+        self._lock = Lock()
 
     def append(self, trace: RecallTrace) -> None:
-        self._rows.append(trace)
-        if self.path is None:
-            return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(trace.to_json(), ensure_ascii=False) + "\n")
+        with self._lock:
+            self._rows.append(trace)
+        if self.path is not None:
+            append_diagnostic(self.path, trace.to_json())
 
     def list(self, subject_id: str | None = None) -> tuple[RecallTrace, ...]:
-        if subject_id is None:
-            return tuple(self._rows)
-        return tuple(row for row in self._rows if row.subject_id == subject_id)
+        with self._lock:
+            return tuple(row for row in self._rows if subject_id is None or row.subject_id == subject_id)

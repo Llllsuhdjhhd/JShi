@@ -35,7 +35,9 @@ def evaluation_enabled(row):
 
 class ReflectionMemoryStore:
     def __init__(self, path: Path):
+        from jshi.core.withdrawal import WithdrawalPolicy
         self.path = Path(path)
+        self.withdrawal_policy = WithdrawalPolicy(self.path.parent)
         self.situation = None
         self.questions = QuestionStore(self)
         self.discovery_supported = True
@@ -121,22 +123,9 @@ class ReflectionMemoryStore:
             db.close()
 
     def invalid_experience(self, subject, item, *, situation=None):
-        situation = situation or self.situation
-        if situation is None:
-            return False
-        for ref in item['source_refs']:
-            if isinstance(ref,dict) and ref.get('named_visit'):
-                if not any(v == ref['named_visit'] and rev == ref['revision']
-                           for v, _, rev in situation.named_visits(subject, ref['place_id'])):
-                    return True
-        dependencies = experience_updates.evidence_dependencies(item)
-        refs = [ref for ref in dependencies if isinstance(ref,dict) and isinstance(ref.get('revision'),int)]
-        for ref in dependencies:
-            if isinstance(ref,str):
-                refs.extend(situation.for_sources(subject,[ref]))
-        disputed = situation.invalidated_fields(subject,[ref['revision'] for ref in refs])
-        return any(disputed.get(ref['revision']) and
-                   (not ref.get('fields') or disputed[ref['revision']].intersection(ref['fields'])) for ref in refs)
+        if self.withdrawal_policy.intersects(subject, (item.get('entry_id'), item['source_refs'])):
+            return True
+        return experience_updates.invalid_situation(subject, item, situation or self.situation)
 
     def inherited_place_experiences(self, subject, key, *, situation=None, people=None, limit=100):
         situation = situation or self.situation
@@ -506,7 +495,7 @@ class ReflectionMemoryStore:
     def latest_standard(self, subject, connection=None):
         with self.connect(connection) as db:
             row = db.execute('SELECT * FROM standards WHERE subject=? ORDER BY id DESC LIMIT 1', (subject,)).fetchone()
-        return dict(row) if row else None
+        return dict(row) if row and row['text'] else None
 
     def samples(self, subject, connection=None):
         with self.connect(connection) as db:
@@ -565,6 +554,8 @@ class ReflectionMemoryStore:
         added = []
         for item in items:
             ident = item['id']
+            if self.withdrawal_policy.intersects(subject, (ident, item.get('source_ids', []))):
+                continue
             if db.execute('SELECT 1 FROM pressure WHERE subject=? AND id=?', (subject, ident)).fetchone():
                 continue
             # 先填 A，再填 B；后续交替更新，两个容器永不封闭。
@@ -744,7 +735,8 @@ class ReflectionMemoryStore:
                 'SELECT origin,source_key FROM person_review_receipts WHERE subject=? AND person=?', (subject,person))}
             maintained = db.execute('''SELECT 1 FROM experience_versions
                 WHERE subject=? AND scope='person' AND scope_key=? LIMIT 1''', (subject,person)).fetchone()
-            return bool(maintained) or any(origin == 'portrait' for origin, _ in receipts), receipts
+            return (self.withdrawal_policy.quarantine_backend(subject) or bool(maintained)
+                    or any(origin == 'portrait' for origin, _ in receipts)), receipts
 
     def recall_insights(self, subject, query, object_id, limit, allowed_objects=()):
         from jshi.memory.port import RecalledFragment

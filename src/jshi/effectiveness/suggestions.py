@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from jshi.core.evidence import origin
 from jshi.memory.strategy import RecallStrategyStore
 
 CODE_REF = "src/jshi/effectiveness/memory_analyzer.py"
@@ -90,6 +91,8 @@ class SuggestionStore:
 
     def append(self, suggestion: Suggestion) -> dict[str, Any]:
         payload = suggestion.to_json()
+        if self.path is not None and (source := origin(self.path)):
+            payload["source"] = source
         self.rows.append(payload)
         if self.path is not None:
             self.path.parent.mkdir(parents=True, exist_ok=True)

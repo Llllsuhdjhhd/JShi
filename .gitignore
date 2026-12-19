@@ -9,7 +9,14 @@ test_runs/entry/
 .pytest_cache/
 .pytest-tmp*/
 .venv/
-# .jshi/ 可入库作会话样例；超大/易变文件仍忽略
+# 本地档案与备份不得作为样例入库。既有跟踪文件另行审查。
+.jshi/
+**/space_manifest.json
+**/run_manifest.json
+**/withdrawals.json
+**/diagnostics/**/*.jsonl
+**/.jshi-run.lock
+**/.jshi-store.json
 .jshi/hang.jsonl
 .jshi/voice_models/
 .jshi/voiceprints.json

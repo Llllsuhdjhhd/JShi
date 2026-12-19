@@ -396,17 +396,68 @@ def call_identity(purpose, system):
     return code, title
 
 
+def _local_file(root, path):
+    """Confine offline reads to ordinary files in the selected tree."""
+    try:
+        return (path.is_file() and path.stat().st_nlink == 1
+                and path.resolve() == root.resolve() / path.relative_to(root))
+    except (OSError, ValueError):
+        return False
+
+
+def _manifest(root, path):
+    if _local_file(root, path):
+        try:
+            payload = read_json(path.read_text(encoding='utf8'))
+            if isinstance(payload, dict):
+                return payload
+        except (OSError, UnicodeError):
+            pass
+    return {}
+
+
+def diagnostic_files(root, name, warnings):
+    """Include the two hot generations. Never count samples as additional calls."""
+    marker = root / 'space_manifest.json'
+    if not marker.exists() and not marker.is_symlink():
+        # Only explicitly selected legacy roots can reach this branch.
+        path = root / name
+        for item in (path.with_suffix('.jsonl.1'), path.with_suffix('.previous.jsonl'), path):
+            if _local_file(root, item):
+                yield item
+        return
+    space = _manifest(root, marker)
+    directory = root / 'diagnostics'
+    if not space.get('space_id') or not directory.is_dir() or directory.is_symlink():
+        return
+    runs = []
+    for folder in directory.iterdir():
+        if not re.fullmatch('[0-9a-f]{32}', folder.name) or folder.is_symlink() or not folder.is_dir():
+            continue
+        run = _manifest(root, root / 'runs' / folder.name / 'run_manifest.json')
+        if (run.get('run_id') != folder.name or run.get('space_id') != space['space_id']
+                or run.get('run_purpose') != space.get('run_purpose')):
+            warnings.append(f'运行清单缺失或归属不符，跳过 {source(folder)}')
+            continue
+        runs.append((run.get('started_at') or '', folder))
+    for _, folder in sorted(runs):
+        path = folder / name
+        for item in (path.with_suffix('.previous.jsonl'), path):
+            if _local_file(root, item):
+                yield item
+
+
 def collect_calls(root, limit, warnings):
     history = []
-    path = root / 'step_inputs.jsonl'
-    systems = {}
     calls = deque(maxlen=limit)
-    for line, row in json_lines(path, warnings):
-        if row.get('kind') == 'prompt':
-            systems[row.get('hash')] = row.get('text')
-        elif row.get('kind') == 'call':
-            calls.append((line, row))
-    for line, row in reversed(calls):
+    for path in diagnostic_files(root, 'step_inputs.jsonl', warnings):
+        systems = {}
+        for line, row in json_lines(path, warnings):
+            if row.get('kind') == 'prompt':
+                systems[row.get('hash')] = row.get('text')
+            elif row.get('kind') == 'call':
+                calls.append((path, line, row, systems))
+    for path, line, row, systems in reversed(calls):
         purpose = row.get('purpose')
         system = systems.get(row.get('system_hash'))
         code, title = call_identity(purpose, system)
@@ -416,14 +467,14 @@ def collect_calls(root, limit, warnings):
             refs=references(row), data=row))
 
     calls_by_id = {}
-    for path in (root / 'decision_calls.jsonl.1', root / 'decision_calls.jsonl'):
+    for path in diagnostic_files(root, 'decision_calls.jsonl', warnings):
         for line, row in json_lines(path, warnings):
             if (call_id := label(row.get('id'))) and row.get('kind') in ('request', 'result'):
-                entry = calls_by_id.setdefault(call_id, {})
+                identity = (path.parent, call_id)
+                entry = calls_by_id.pop(identity, {})
                 entry[row['kind']] = (path, line, row)
-    ordered = sorted(calls_by_id.items(), key=lambda pair: max((p.name.endswith('.jsonl'), n)
-                       for p, n, _ in pair[1].values()), reverse=True)
-    for call_id, entry in ordered[:limit]:
+                calls_by_id[identity] = entry
+    for (_, call_id), entry in list(reversed(calls_by_id.items()))[:limit]:
         path, line, row = entry.get('request') or entry['result']
         result = entry.get('result', (None, None, {}))[2]
         body = row.get('body') or {}
@@ -442,16 +493,21 @@ def collect_timings(root, limit, warnings):
         ('model_calls.jsonl', '模型响应', 'total_ms'), ('activity_timings.jsonl', '流程耗时', 'total_ms'),
         ('write_timings.jsonl', '写场耗时', 'total_ms'), ('voice_latency.jsonl', '语音延迟', None),
         ('memory_phase_timings.jsonl', '记忆阶段', 'total_ms'),
+        ('summary.jsonl', '运行分钟汇总', None),
     ]
     for filename, group, duration_field in definitions:
         entries = deque(maxlen=limit)
-        for path in (root / (filename + '.1'), root / filename):
+        for path in diagnostic_files(root, filename, warnings):
             for line, row in json_lines(path, warnings):
                 if row.get('kind') != 'prewarm':
                     entries.append((path, line, row))
         for path, line, row in reversed(entries):
             purpose = row.get('purpose') or row.get('operation') or row.get('stage') or row.get('phase')
             code, title = PURPOSES.get(purpose, ('', label(purpose, group)))
+            if filename == 'summary.jsonl' and number(row.get('minute_utc')) is not None:
+                results.append(record(path, line, label(row.get('stream'), group), group,
+                    at=date(row['minute_utc'] * 60), data=row, refs=[]))
+                continue
             end = row.get('end_to_end') or {}
             elapsed = number(row.get(duration_field))
             basis = duration_field
@@ -745,9 +801,11 @@ def collect_reports(target, limit, warnings, *, with_work):
 def test_roots(parents, count):
     roots = set()
     for parent in parents:
-        for filename in ('subject.sqlite3', 'model_calls.jsonl', 'step_inputs.jsonl',
-                         'decision_calls.jsonl', 'activity_timings.jsonl', 'dialogue-recordings.sqlite3'):
-            roots.update(p.parent for p in parent.rglob(filename) if not p.is_symlink())
+        for path in parent.rglob('space_manifest.json'):
+            manifest = _manifest(parent, path)
+            if (manifest.get('run_purpose') in ('test', 'benchmark', 'replay')
+                    and manifest.get('space_id') and manifest.get('root') == str(path.parent.resolve())):
+                roots.add(path.parent)
     return sorted(roots, key=lambda p: p.stat().st_mtime, reverse=True)[:count]
 
 
@@ -801,7 +859,7 @@ def build(target, args, roots):
     prompts, versions = collect_prompts(args.versions, roots)
     warnings = []
     test_paths = test_roots(args.test_dir, args.test_limit)
-    history, reports = collect_reports(target, args.limit, warnings, with_work=not args.docs_only)
+    history, reports = collect_reports(target, args.limit, warnings, with_work=bool(args.test_dir))
     metrics, scenes, audio, database = [], [], [], []
     for root in dict.fromkeys([*roots, *test_paths]):
         history.extend(collect_calls(root, args.limit, warnings))
@@ -849,14 +907,18 @@ def main():
         args.docs_only = True
     if args.docs_only and (args.data_dir or args.test_dir):
         parser.error('--docs-only 无法和数据目录选项一起使用')
-    if not args.docs_only and not args.test_dir:
-        args.test_dir = [p for p in (REPO / 'test_runs/entry', REPO / '.tmp/pytest') if p.is_dir()]
-    roots = [] if args.docs_only else (args.data_dir or [p for p in (REPO / '.jshi-mac', REPO / '.jshi') if p.is_dir()])
-    roots = [p.resolve() for p in roots]
+    # A fresh export must not silently combine live profiles and tests, or
+    # discover private data left behind by an earlier checkout.
+    if not args.data_dir and not args.test_dir:
+        args.docs_only = True
+    roots = [p.resolve() for p in args.data_dir]
     args.test_dir = [p.resolve() for p in args.test_dir]
     for path in [*roots, *args.test_dir]:
         if not path.is_dir():
             parser.error(f'数据目录不存在：{path}')
+    for root in roots:
+        if any((p / 'space_manifest.json').exists() for p in root.parents):
+            parser.error('请指定完整的数据空间，不能单独导出运行子目录')
     output = args.output.expanduser().resolve()
     if output.exists() and (not output.is_dir() or not (output / '.jshi-debug-inspector').is_file()):
         parser.error(f'输出必须是新目录或此前生成的查看器目录：{output}')

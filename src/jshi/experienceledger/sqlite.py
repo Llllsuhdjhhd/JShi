@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
@@ -49,6 +50,7 @@ def _segment_to_dict(segment: ExperienceSegment) -> dict[str, Any]:
         "source_ids": list(segment.source_ids),
         "occurred_at": segment.occurred_at.isoformat(),
         "status": segment.status.value,
+        **dict(segment.provenance),
     }
 
 
@@ -72,6 +74,7 @@ def _segment_from_dict(data: dict[str, Any]) -> ExperienceSegment:
         source_ids=tuple(data.get("source_ids") or ()),
         occurred_at=occurred,
         status=SegmentStatus(data.get("status") or SegmentStatus.ACCEPTED.value),
+        provenance={key: data[key] for key in ("space_id", "run_id", "run_purpose", "observed_at") if key in data},
     )
 
 
@@ -114,6 +117,7 @@ def _context_from_dict(data: dict[str, Any] | None) -> ContextViewState:
 def _ingest_to_dict(entry: MemoryIngestLedgerEntry) -> dict[str, Any]:
     return {
         "ingest_id": entry.ingest_id,
+        "namespace": entry.namespace, "segments": list(entry.segments),
         "batch_id": entry.batch_id,
         "status": entry.status,
         "attempts": entry.attempts,
@@ -128,6 +132,7 @@ def _ingest_to_dict(entry: MemoryIngestLedgerEntry) -> dict[str, Any]:
 def _ingest_from_dict(data: dict[str, Any]) -> MemoryIngestLedgerEntry:
     return MemoryIngestLedgerEntry(
         ingest_id=str(data["ingest_id"]),
+        namespace=data.get("namespace") or "", segments=tuple(data.get("segments") or ()),
         batch_id=str(data["batch_id"]),
         status=str(data.get("status") or "pending"),
         attempts=int(data.get("attempts") or 0),
@@ -170,6 +175,35 @@ def _state_from_rows(
     )
 
 
+def unsettled_ingests(db):
+    """A failed attempt is resolved only by a later, verifiable handover of every segment."""
+    unresolved = 0
+    for subject, position, raw in db.execute("""SELECT subject_id,position,payload FROM experience_ingest
+            WHERE json_extract(payload,'$.status') IS NOT 'ingested'"""):
+        failed = json.loads(raw)
+        namespace = failed.get('namespace')
+        missing = set(failed.get('segments') or ())
+        if failed.get('status') != 'failed' or not missing or not namespace:
+            unresolved += 1
+            continue
+        state = db.execute('SELECT payload FROM experience_ledger WHERE subject_id=?', (subject,)).fetchone()
+        cursor = (json.loads(state[0]).get('memory_cursors') or {}).get(namespace) if state else None
+        if type(cursor) is not int or db.execute("""SELECT count(*) FROM experience_segments
+                WHERE subject_id=? AND sequence<=? AND segment_id IN (SELECT value FROM json_each(?))""",
+                (subject, cursor, json.dumps(list(missing)))).fetchone()[0] != len(missing):
+            unresolved += 1
+            continue
+        later = db.execute("""SELECT json_extract(payload,'$.segments') FROM experience_ingest
+            WHERE subject_id=? AND position>? AND json_extract(payload,'$.namespace')=?
+            AND json_extract(payload,'$.status')='ingested' ORDER BY position""", (subject,position,namespace))
+        for (ids,) in later:
+            missing.difference_update(json.loads(ids) if ids else ())
+            if not missing:
+                break
+        unresolved += bool(missing)
+    return unresolved
+
+
 class SqliteExperienceLedger(InProcessExperienceLedger):
     """与 subject.sqlite3 同库的经历账本。一段一行，写入只落改动的行；新实例读回上一份活跃区。
 
@@ -195,10 +229,14 @@ class SqliteExperienceLedger(InProcessExperienceLedger):
         )
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        from jshi.core.data_space import context_for
+        self._space = context_for(self.path)
         self._hydrated: set[str] = set()
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
+        if self._space:
+            self._space.assert_writable(self.path)
         connection = sqlite3.connect(self.path)
         connection.row_factory = sqlite3.Row
         return connection
@@ -262,7 +300,8 @@ class SqliteExperienceLedger(InProcessExperienceLedger):
         start: datetime | None = None, end: datetime | None = None,
         newest_first: bool = False, object_id: str | None = None,
     ) -> tuple[ExperienceSegment, ...]:
-        where = ["subject_id=?", "sequence>?", "coalesce(json_extract(payload,'$.status'),'accepted')!='archived'"]
+        where = ["subject_id=?", "sequence>?", "coalesce(json_extract(payload,'$.status'),'accepted')!='archived'",
+                 "coalesce(json_extract(payload,'$.state_delta.withdrawn'),0)=0"]
         args = [subject_id, after_sequence]
         if object_id is not None:
             where.append("json_extract(payload,'$.actor_object_id')=?")
@@ -296,7 +335,7 @@ class SqliteExperienceLedger(InProcessExperienceLedger):
                                   (subject_id, *batch))
                 for row in rows:
                     segment = _segment_from_dict(json.loads(row[0]))
-                    if segment.status != SegmentStatus.ARCHIVED:
+                    if segment.status != SegmentStatus.ARCHIVED and not (segment.state_delta or {}).get('withdrawn'):
                         found[segment.segment_id] = segment
         return tuple(found[key] for key in keys if key in found)
 
@@ -324,21 +363,103 @@ class SqliteExperienceLedger(InProcessExperienceLedger):
             self._write(connection, subject_id, state,
                         segments=state.segments, ingest=state.ingest_entries)
             return state
-        segments = [
-            json.loads(item["payload"])
-            for item in connection.execute(
-                "SELECT payload FROM experience_segments WHERE subject_id = ? ORDER BY sequence",
-                (subject_id,),
-            )
-        ]
-        ingest = [
-            json.loads(item["payload"])
-            for item in connection.execute(
-                "SELECT payload FROM experience_ingest WHERE subject_id = ? ORDER BY position",
-                (subject_id,),
-            )
-        ]
-        return _state_from_rows(data, segments, ingest)
+        # Bounded working set, plus anything the exact current context still references.
+        # Historical ranges stay in SQLite, including completed memory receipts.
+        hot = {}
+        for query, arg in (
+            ("SELECT payload FROM experience_segments WHERE subject_id=? ORDER BY sequence DESC LIMIT ?", 128),
+            ("SELECT payload FROM experience_segments WHERE subject_id=? AND sequence IN (SELECT value FROM json_each(?))",
+             _dump(data.get('pending_sequences') or [])),
+            ("SELECT payload FROM experience_segments WHERE subject_id=? AND segment_id IN (SELECT value FROM json_each(?))",
+             _dump((data.get('context') or {}).get('segment_refs') or [])),
+        ):
+            for item in connection.execute(query, (subject_id, arg)):
+                value = json.loads(item[0])
+                hot[value['sequence']] = value
+        return _state_from_rows(data, [hot[key] for key in sorted(hot)], [])
+
+    def list_experiences(self, subject_id, *, after_sequence=0):
+        with closing(self._connect()) as db, db:
+            self._migrate_legacy_payload(db, subject_id)
+            rows = db.execute("""SELECT payload FROM experience_segments WHERE subject_id=? AND sequence>?
+                AND coalesce(json_extract(payload,'$.state_delta.withdrawn'),0)=0 ORDER BY sequence""",
+                (subject_id, after_sequence))
+            return tuple(_segment_from_dict(json.loads(row[0])) for row in rows)
+
+    def recent_experiences(self, subject_id, limit, *, with_text=False):
+        """Equivalent to a suffix of list_experiences, including archived (not withdrawn) rows."""
+        from .port import segment_view_text
+        with closing(self._connect()) as db, db:
+            self._migrate_legacy_payload(db, subject_id)
+            rows = db.execute("""SELECT payload FROM experience_segments WHERE subject_id=?
+                AND coalesce(json_extract(payload,'$.state_delta.withdrawn'),0)=0 ORDER BY sequence DESC""",
+                (subject_id,))
+            records = (_segment_from_dict(json.loads(row[0])) for row in rows)
+            if with_text:
+                records = filter(lambda item: segment_view_text(item).strip(), records)
+            return tuple(reversed(list(islice(records, limit))))
+
+    def source_segments(self, subject_id, refs):
+        """A keyed subset of list_experiences, preserving original order and archive semantics."""
+        with closing(self._connect()) as db, db:
+            self._migrate_legacy_payload(db, subject_id)
+            rows = db.execute("""SELECT payload FROM experience_segments WHERE subject_id=?
+                AND segment_id IN (SELECT value FROM json_each(?))
+                AND coalesce(json_extract(payload,'$.state_delta.withdrawn'),0)=0 ORDER BY sequence""",
+                (subject_id, json.dumps(list(refs))))
+            return tuple(_segment_from_dict(json.loads(row[0])) for row in rows)
+
+    def material_chars(self, subject_id):
+        with closing(self._connect()) as db, db:
+            self._migrate_legacy_payload(db, subject_id)
+            return db.execute("""SELECT coalesce(sum(length(json_extract(payload,'$.text_raw'))), 0)
+                FROM experience_segments WHERE subject_id=?
+                AND coalesce(json_extract(payload,'$.state_delta.withdrawn'),0)=0""", (subject_id,)).fetchone()[0]
+
+    def list_ingest_entries(self, subject_id):
+        with closing(self._connect()) as db, db:
+            self._migrate_legacy_payload(db, subject_id)
+            return tuple(_ingest_from_dict(json.loads(row[0])) for row in db.execute(
+                'SELECT payload FROM experience_ingest WHERE subject_id=? ORDER BY position', (subject_id,)))
+
+    def _ledger_entry(self, ingest_id):
+        try:
+            return super()._ledger_entry(ingest_id)
+        except KeyError:
+            with closing(self._connect()) as db:
+                row = db.execute("SELECT subject_id,payload FROM experience_ingest WHERE ingest_id=?",
+                                 (ingest_id,)).fetchone()
+            if not row:
+                raise
+            entry = _ingest_from_dict(json.loads(row[1]))
+            self._state(row[0]).ingest_entries.append(entry)
+            return entry
+
+    def archive_before(self, subject_id, sequence):
+        # Archiving is distinct from withdrawing: the memory consumer can still need old rows.
+        state = self._state(subject_id)
+        with closing(self._connect()) as db, db:
+            count = db.execute("""UPDATE experience_segments SET payload=json_set(payload,'$.status','archived')
+                WHERE subject_id=? AND sequence<? AND json_extract(payload,'$.status') IS NOT 'archived'""",
+                (subject_id, sequence)).rowcount
+        state.segments[:] = [replace(s, status=SegmentStatus.ARCHIVED) if s.sequence < sequence else s
+                             for s in state.segments]
+        return count
+
+    def active_window(self, subject_id, *, limit_chars=None):
+        start = self.consumer_cursor(subject_id, ConsumerKind.ACTIVE_ZONE)
+        cap = limit_chars if limit_chars is not None else self.active_window_chars
+        result, used = [], 0
+        with closing(self._connect()) as db:
+            for row in db.execute("""SELECT payload FROM experience_segments WHERE subject_id=? AND sequence>?
+                AND coalesce(json_extract(payload,'$.state_delta.withdrawn'),0)=0 ORDER BY sequence""",
+                (subject_id, start)):
+                segment = _segment_from_dict(json.loads(row[0]))
+                used += len(segment.text_raw or '')
+                if result and used > cap:
+                    break
+                result.append(segment)
+        return tuple(result)
 
     @staticmethod
     def _write(connection, subject_id, state, *, segments, ingest) -> None:
@@ -354,16 +475,14 @@ class SqliteExperienceLedger(InProcessExperienceLedger):
                 for segment in segments
             ],
         )
-        positions = {entry.ingest_id: index for index, entry in enumerate(state.ingest_entries)}
         connection.executemany(
             """
             INSERT INTO experience_ingest(subject_id, position, ingest_id, payload)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(subject_id, position) DO UPDATE SET
-                ingest_id = excluded.ingest_id, payload = excluded.payload
+            VALUES (?, (SELECT coalesce(max(position)+1,0) FROM experience_ingest WHERE subject_id=?), ?, ?)
+            ON CONFLICT(ingest_id) DO UPDATE SET payload = excluded.payload
             """,
             [
-                (subject_id, positions[entry.ingest_id], entry.ingest_id, _dump(_ingest_to_dict(entry)))
+                (subject_id, subject_id, entry.ingest_id, _dump(_ingest_to_dict(entry)))
                 for entry in ingest
             ],
         )
@@ -398,3 +517,9 @@ class SqliteExperienceLedger(InProcessExperienceLedger):
             connection.close()
         state.dirty_segments.clear()
         state.dirty_ingest.clear()
+        if len(state.segments) > 128:
+            pending = set(state.pending_sequences)
+            refs = set(state.context.segment_refs)
+            state.segments[:-128] = [s for s in state.segments[:-128]
+                                     if s.sequence in pending or s.segment_id in refs]
+        del state.ingest_entries[:-128]

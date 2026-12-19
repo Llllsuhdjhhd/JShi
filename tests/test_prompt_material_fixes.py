@@ -55,8 +55,13 @@ def test_direct_reply_restores_name_before_display_and_playback(tmp_path):
         seen.append(items[0].text)
     async def emit(kind, **kwargs):
         seen.append(kwargs['text'])
+    recorded = []
+
     class DirectHost(SimpleNamespace):
         _bind_expression = VoiceConversation._bind_expression
+
+        async def _record_direct_dialogue(self, activity_id, envelope, current, object_id, text):
+            recorded.append((activity_id, object_id, text))
 
     fake = DirectHost(process=SimpleNamespace(_timings_path=tmp_path / 'timings.jsonl'),
                            subject_id='stone', voice_timings={}, debug_history=[], reply_input_ids={},
@@ -68,6 +73,7 @@ def test_direct_reply_restores_name_before_display_and_playback(tmp_path):
         task.send(None)
     assert seen == ['哈喽，lux，我在呢。'] * 2
     assert fake.last_debug['response']['reply'] == seen[0]
+    assert recorded == [('jev-input', 'lux-id', seen[0])]
 
 
 def test_regrouped_duplicate_requires_exact_audio_boundaries_and_words():

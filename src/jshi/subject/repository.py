@@ -34,11 +34,15 @@ logger = logging.getLogger(__name__)
 
 class SubjectRepository:
     def __init__(self, path: str | Path) -> None:
+        from jshi.core.data_space import context_for
         self.path = Path(path)
+        self._space = context_for(self.path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
+        if self._space:
+            self._space.assert_writable(self.path)
         connection = sqlite3.connect(self.path, timeout=30)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA synchronous=NORMAL")
@@ -124,6 +128,10 @@ class SubjectRepository:
                     ON histories(subject_id, sequence);
                 """
             )
+            history_columns = {r["name"] for r in connection.execute("PRAGMA table_info(histories)")}
+            for name in ("space_id", "run_id", "run_purpose"):
+                if name not in history_columns:
+                    connection.execute(f"ALTER TABLE histories ADD COLUMN {name} TEXT")
             columns = {
                 row["name"]
                 for row in connection.execute(
@@ -154,7 +162,7 @@ class SubjectRepository:
                 connection.execute("PRAGMA journal_mode=WAL")
         except sqlite3.Error:
             logger.warning("WAL mode unavailable for %s", self.path)
-        self._history = _history_writer(self.path)
+        self._history = _history_writer(self.path, self._space)
 
     def flush_history(self) -> None:
         self._history.flush()
@@ -462,14 +470,21 @@ class SubjectRepository:
 
     def add_history(self, record: HistoryRecord, *, connection=None) -> None:
         """Queued in order; list_history sees every record added before it."""
+        from jshi.core.evidence import SPLIT_EVENTS, compact_input, origin, split_record
+        if self._space:
+            self._space.assert_writable(self.path)
+        source = origin(self.path)
+        content = (split_record(self.path.parent, record)
+                   if record.event_type in SPLIT_EVENTS else compact_input(record.content))
         values = (
             record.id,
             record.subject_id,
             record.kind.value,
             record.event_type,
-            json.dumps(record.content, ensure_ascii=False),
+            json.dumps(content, ensure_ascii=False),
             _dump_ids(record.source_ids),
             record.created_at.isoformat(),
+            source.get("space_id"), source.get("run_id"), source.get("run_purpose"),
         )
         if connection is None:
             self._history.put(values)
@@ -555,26 +570,43 @@ class SubjectRepository:
 
 _HISTORY_INSERT = """
     INSERT INTO histories
-    (id, subject_id, kind, event_type, content, source_ids, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+    (id, subject_id, kind, event_type, content, source_ids, created_at, space_id, run_id, run_purpose)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 
 class _HistoryWriter:
-    """One ordered writer per database file; callers never wait for disk or locks."""
+    """One bounded ordered queue per file. Required facts wait instead of dropping."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
-        self.queue: queue.Queue = queue.Queue()
+        self.queue: queue.Queue = queue.Queue(maxsize=1024)
+        self._gate = threading.Lock()
+        self._closed = False
+        self._failed = False
         self.thread = threading.Thread(target=self._run, name="jshi-history-writer", daemon=True)
         self.thread.start()
 
     def put(self, row: tuple) -> None:
-        self.queue.put(row)
+        with self._gate:
+            if self._closed:
+                raise RuntimeError("历史写入队列已关闭")
+            self.queue.put(row)
+
+    def close(self):
+        with self._gate:
+            if self._closed:
+                return
+            self._closed = True
+            self.queue.put(None)
+        self.thread.join()
+        self.flush()
 
     def flush(self) -> None:
         if threading.current_thread() is not self.thread:
             self.queue.join()
+            if self._failed:
+                raise RuntimeError("必要历史写入失败，请核对本次运行的日志")
 
     def _run(self) -> None:
         while True:
@@ -585,7 +617,17 @@ class _HistoryWriter:
                 except queue.Empty:
                     break
             try:
-                self._write(rows)
+                closing_queue = rows[-1] is None
+                batch = rows[:-1] if closing_queue else rows
+                if batch:
+                    self._write(batch)
+                if closing_queue:
+                    return
+            except Exception:
+                self._failed = True
+                logger.exception("history batch failed")
+                if rows[-1] is None:
+                    return
             finally:
                 for _ in rows:
                     self.queue.task_done()
@@ -603,6 +645,7 @@ class _HistoryWriter:
                 with closing(sqlite3.connect(self.path, timeout=30)) as connection, connection:
                     connection.execute(_HISTORY_INSERT, row)
             except sqlite3.Error:
+                self._failed = True
                 logger.exception("history write failed: %s %s", row[3], row[0])
 
 
@@ -610,12 +653,19 @@ _HISTORY_WRITERS: dict[str, _HistoryWriter] = {}
 _HISTORY_WRITERS_LOCK = threading.Lock()
 
 
-def _history_writer(path: Path) -> _HistoryWriter:
+def _history_writer(path: Path, space=None) -> _HistoryWriter:
     key = str(Path(path).resolve())
     with _HISTORY_WRITERS_LOCK:
         writer = _HISTORY_WRITERS.get(key)
         if writer is None:
-            writer = _HISTORY_WRITERS[key] = _HistoryWriter(Path(path))
+            writer = _HISTORY_WRITERS[key] = _HistoryWriter(Path(key))
+        if space:
+            def release():
+                with _HISTORY_WRITERS_LOCK:
+                    if _HISTORY_WRITERS.get(key) is writer:
+                        del _HISTORY_WRITERS[key]
+                        writer.close()
+            space.on_close(release)
         return writer
 
 

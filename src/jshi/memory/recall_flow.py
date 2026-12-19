@@ -51,7 +51,9 @@ class RecallFlow:
         rows, reused, query_runs, errors = [], [], [], []
         pools = []
         version = 0
-        if param('RECALL_WORKING_ENABLED'):
+        check = getattr(self.memory, 'backend_quarantined', None)
+        quarantined = callable(check) and check(request.subject_id)
+        if not quarantined and param('RECALL_WORKING_ENABLED'):
             try:
                 version, reused = self.working_set.load_scope(request,
                     ttl=float(param('RECALL_WORKING_TTL_SECONDS')),
@@ -86,7 +88,7 @@ class RecallFlow:
                                        'error': type(exc).__name__,
                                        'elapsed_ms': round((perf_counter() - query_started) * 1000, 3)})
                     logger.exception('recall candidate query failed')
-        if request.enabled and request.object_ids:
+        if request.enabled and request.object_ids and not quarantined:
             legacy = []
             for ref, text in legacy_excerpts:
                 if (ref.startswith('memory:') and text.strip()
@@ -101,6 +103,10 @@ class RecallFlow:
         # Query lanes and relevant retained evidence get a chance within the same cap.
         lanes = [pool for pool in (*pools, reused) if pool]
         merged = tuple(item for group in zip_longest(*lanes) for item in group if item is not None)
+        policy = getattr(self.store, 'withdrawal_policy', None)
+        if policy and request.subject_id in policy.refs:
+            merged = tuple(item for item in merged if policy.visible(request.subject_id, item))
+            reused = tuple(item for item in reused if policy.visible(request.subject_id, item))
         invalidated = tuple(dict.fromkeys(
             ref for item in merged
             for ref in (*item.supersedes, *((item.event_id,) if item.validity == 'superseded' else ()))

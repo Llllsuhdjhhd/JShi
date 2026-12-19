@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from threading import RLock
 
+from jshi.core.evidence import origin
 from jshi.memory.strategy import RecallStrategyStore
 from jshi.models import MemoryRatings
 
@@ -84,6 +86,8 @@ class InProcessEffectiveness:
         self, subject_id: str, activity_id: str, ratings: MemoryRatings
     ) -> None:
         example = candidate_from_ratings(subject_id, activity_id, ratings)
+        if source := origin(self._candidate_path):
+            example = replace(example, context={**example.context, "source": source})
         existing = [item for item in read_examples(self._candidate_path)
                     if not (item.subject_id == subject_id and item.context.get('activity_id') == activity_id)]
         write_examples(self._candidate_path, (*existing, example))
@@ -111,11 +115,7 @@ class InProcessEffectiveness:
             logger.exception("effectiveness run_due failed")
 
     def _run(self, subject_id: str) -> None:
-        unanalyzed = [
-            row
-            for row in self.ratings.list(subject_id)
-            if not row.analyzed
-        ]
+        unanalyzed = self.ratings.unanalyzed(subject_id)
         now = utc_now()
         if not should_run(
             unanalyzed,
@@ -151,7 +151,7 @@ class InProcessEffectiveness:
         )
         self._reports.append(report)
         self._last_report_at[subject_id] = now
-        self._append_report(report)
+        self._append_report(report, unanalyzed)
         # 过渡期不写 recall_strategy.json。只留下问题和原因，applied 保持 false。
         self._suggest(subject_id, unanalyzed, current_level, strategy)
         self.ratings.mark_analyzed(unanalyzed)
@@ -169,7 +169,7 @@ class InProcessEffectiveness:
         start = min(row.created_at for row in unanalyzed)
         end = max(row.created_at for row in unanalyzed)
         window = CountWindow(start=start, end=end)
-        counted = run_counter(counter_id, self.ratings.list(subject_id), window)
+        counted = run_counter(counter_id, self.ratings.list(subject_id, window=window), window)
         if not counted.activity_ids:
             return
         proposed = Change(
@@ -210,12 +210,14 @@ class InProcessEffectiveness:
         )
         self.suggestions.append(suggestion)
 
-    def _append_report(self, report: EffectivenessReport) -> None:
+    def _append_report(self, report: EffectivenessReport, materials) -> None:
         if self._reports_path is None:
             return
         self._reports_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "report_id": report.report_id,
+            "source": origin(self._reports_path),
+            "activity_ids": [row.activity_id for row in materials],
             "subject_id": report.subject_id,
             "analyzer": report.analyzer,
             "created_at": report.created_at.isoformat(),

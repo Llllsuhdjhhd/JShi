@@ -6,9 +6,11 @@ from pathlib import Path
 from time import monotonic
 from urllib.parse import urlsplit
 from dataclasses import asdict, replace
-from threading import Lock
 from copy import deepcopy
 from uuid import uuid4
+
+from jshi.core.data_space import context_for
+from jshi.core.diagnostics import append_diagnostic
 
 from .base import DecisionRequest, DecisionResult
 from .system_one import SystemOnePort
@@ -98,13 +100,17 @@ class DecisionService:
         self.speculative_slot = asyncio.Semaphore(1)
         self.cooldown = {}
         self.slots = asyncio.Semaphore(2)
-        self.audit_lock = Lock()
+        self.audit_space = context_for(self.root)
         self.audit_tasks = set()
         self.audit_slot = asyncio.Semaphore(1)
         self.audit_dropped = 0
 
     def audit(self, value):
         # Diagnostics must not spend the decision deadline on disk I/O.
+        if self.audit_space is not None:
+            # The common writer counts observations before applying its own queue limit.
+            self.record(value)
+            return
         if len(self.audit_tasks) >= 64:
             self.audit_dropped += 1
             return
@@ -119,16 +125,15 @@ class DecisionService:
 
     def record(self, value):
         """Local diagnostic request/answer, never headers or credentials; bounded rotation."""
-        path = self.root/'decision_calls.jsonl'
-        try:
-            with self.audit_lock:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                if path.exists() and path.stat().st_size > 20*1024*1024:
-                    path.replace(path.with_suffix('.jsonl.1'))
-                with path.open('a', encoding='utf8') as output:
-                    output.write(json.dumps(value,ensure_ascii=False,allow_nan=False)+'\n')
-        except (OSError, TypeError, ValueError):
-            pass  # Diagnostics never change routing or expose raw data in errors.
+        path = self.root / 'decision_calls.jsonl'
+        if self.audit_space is not None:
+            try:
+                self.audit_space.assert_writable(path)
+            except (ValueError, OSError):
+                self.audit_dropped += 1
+                return
+        if not append_diagnostic(path, value):
+            self.audit_dropped += 1
 
     def public(self):
         config = json.loads(json.dumps(self.config))

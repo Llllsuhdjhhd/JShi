@@ -61,6 +61,7 @@ class ExperienceSegment:
     source_ids: tuple[str, ...] = ()
     occurred_at: datetime = field(default_factory=utc_now)
     status: SegmentStatus = SegmentStatus.ACCEPTED
+    provenance: Mapping[str, str] = field(default_factory=dict, compare=False)
 
 
 DELIVERY_PLANNED_AUDIO = "planned_audio"
@@ -118,6 +119,8 @@ class MemoryIngestLedgerEntry:
     reason: str = ""
     ingested_at: datetime | None = None
     archived_at: datetime | None = None
+    namespace: str = ""
+    segments: tuple[str, ...] = ()
 
 
 class ExperienceLedgerPort(Protocol):

@@ -35,6 +35,9 @@ class RecentAudio:
                 CREATE TABLE IF NOT EXISTS inputs(
                     id TEXT PRIMARY KEY, capture TEXT, start_ms INTEGER, end_ms INTEGER,
                     created REAL, metadata TEXT);
+                CREATE TABLE IF NOT EXISTS withdrawn_audio(
+                    id TEXT PRIMARY KEY, capture TEXT NOT NULL, begin_byte INTEGER NOT NULL, end_byte INTEGER NOT NULL);
+                CREATE INDEX IF NOT EXISTS withdrawn_capture ON withdrawn_audio(capture, begin_byte);
             ''')
         self.prune()
 
@@ -56,6 +59,14 @@ class RecentAudio:
         if len(pcm) % 2:
             raise ValueError('音频保存需要16位PCM')
         with self.lock, self._db() as db:
+            # A retried or delayed chunk can overlap a withdrawn utterance.
+            for begin, end in db.execute(
+                    'SELECT begin_byte,end_byte FROM withdrawn_audio '
+                    'WHERE capture=? AND begin_byte<? AND end_byte>?',
+                    (capture, offset + len(pcm), offset)):
+                left, right = max(0, begin - offset), min(len(pcm), end - offset)
+                if left < right:
+                    pcm = bytes(pcm[:left]) + bytes(right - left) + bytes(pcm[right:])
             cursor = 0
             while cursor < len(pcm):
                 position = offset+cursor
@@ -144,6 +155,8 @@ class RecentAudio:
             'classification_pcm_sha256':hashlib.sha256(pcm).hexdigest() if pcm else None,
             'classification_pcm_bytes':len(pcm) if pcm else 0}
         with self.lock,self._db() as db:
+            if db.execute('SELECT 1 FROM withdrawn_audio WHERE id=?', (iid,)).fetchone():
+                return
             db.execute('INSERT OR IGNORE INTO inputs VALUES(?,?,?,?,?,?)',
                 (iid,capture,transcript['start_ms'],transcript['end_ms'],time(),json.dumps(metadata,ensure_ascii=False)))
 

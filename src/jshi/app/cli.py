@@ -8,6 +8,10 @@ import json
 import os
 import sys
 from pathlib import Path
+from uuid import uuid4
+
+from jshi.core.data_space import DataSpaceError, PURPOSES, context_for, default_root, validate_root
+from jshi.memory.modules import open_runtime_space
 
 from jshi.core.param_overlay import OverlayError, ensure_installed, load, rollback
 from jshi.core.params import active_zone_chars
@@ -165,7 +169,8 @@ def _tool_engine():
 
 def _tool_service(data_dir: Path, store: SkillConfigStore) -> ToolService:
     hang = HangStore(data_dir / "hang.jsonl")
-    engine = _tool_engine()
+    space = context_for(data_dir)
+    engine = StubEngine() if space and space.run_purpose != "live" else _tool_engine()
     runner = ToolRunner(ToolModule(engine), hang)
     plan_skill = ToolPlanSkill(build_model_port(store.profile("tool_plan")))
     wrap_skill = ToolWrapSkill(build_model_port(store.profile("tool_wrap")))
@@ -194,6 +199,23 @@ def _runtime(
     data_dir: Path,
     *, enable_vision: bool = False,
 ) -> tuple[SubjectProcess, IdentityRepository, SubjectRepository]:
+    existing = context_for(data_dir)
+    if existing is not None:
+        if existing.root != data_dir.resolve():
+            raise DataSpaceError("不能在另一个运行空间中启动主体")
+        return _build_runtime(existing.root, enable_vision)
+    space = open_runtime_space(data_dir, purpose=os.getenv("JSHI_RUN_PURPOSE", "live"),
+                               entrypoint="runtime")
+    try:
+        return _build_runtime(space.root, enable_vision)
+    except BaseException:
+        space.close(failed=True)
+        raise
+
+
+def _build_runtime(data_dir, enable_vision):
+    from jshi.memory.modules import assert_memory_writable
+    space = assert_memory_writable(data_dir)
     try:
         ensure_installed(data_dir / "param_overlay.json")
     except OverlayError as exc:
@@ -228,6 +250,7 @@ def _runtime(
     vision = None
     if vision_config.enabled or enable_vision:
         vision = VisionService(VisionStore(data_dir / 'vision', vision_config), vision_config)
+        space.on_close(lambda: None if vision.closed else vision.close())
         backend = VisualMemory(backend, vision.store, vision.archive_experience)
     activity_ledger=SqliteExperienceLedger(
         data_dir / 'subject.sqlite3',active_window_chars=active_zone_chars(),
@@ -257,17 +280,35 @@ def _runtime(
     )
     if vision:
         vision.store.profiles = process.profiles
+    space.on_close(lambda: _drain_runtime(process))
     return process, identities, subjects
+
+
+def _drain_runtime(process):
+    """Stop with the profile lease still held. Only consume already-started work."""
+    from concurrent.futures import wait
+    writer = process._scene_thread
+    if writer:
+        writer.join()
+    process.tool_service.wait_until_idle()
+    control = process.memory_control
+    for subject, (_, _, future, _) in tuple(control._inflight.items()):
+        wait((future,))
+        control.drain(subject)
+    process.repository.flush_history()
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="匠石主体过程实验框架")
+    parser.add_argument("--run-purpose", choices=PURPOSES, default=os.getenv("JSHI_RUN_PURPOSE", "live"))
+    parser.add_argument("--allow-external-memory", action="store_true",
+                        help="允许正式档案使用已核对的独立外置记忆目录")
     parser.add_argument('--memory-module', help='选择 memory-modules.json 中的记忆模块')
     parser.add_argument('--memory-modules-file', type=Path, help='记忆模块配置文件；默认在 data-dir 下')
     parser.add_argument(
         "--data-dir",
         type=Path,
-        default=Path(os.getenv("JSHI_DATA_DIR", ".jshi")),
+        default=Path(os.environ["JSHI_DATA_DIR"]) if os.getenv("JSHI_DATA_DIR") else None,
     )
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser('memory-modules', help='列出可选记忆模块，不打开数据库')
@@ -572,7 +613,7 @@ def _parser() -> argparse.ArgumentParser:
     grant_super.add_argument("--password", required=True, help="登录密码")
 
     tool = commands.add_parser(
-        "tool", help="进行一次工具使用（演示；默认 stub 引擎，--engine pi 用 Pi）"
+        "tool", help="在独立空间演示工具使用，只使用模拟引擎"
     )
     tool.add_argument("subject_id", help="主体 id")
     tool.add_argument("--need", default="", help="为什么用工具（人话）")
@@ -581,7 +622,7 @@ def _parser() -> argparse.ArgumentParser:
         "--engine",
         choices=["stub", "pi"],
         default="stub",
-        help="引擎：stub（默认，确定性）/ pi（RPC，需已装 Pi）",
+        help="演示使用 stub 模拟，真实 Pi 仅用于正式会话",
     )
     tool.add_argument("--params", default="", help="JSON 参数（可选）")
     tool.add_argument(
@@ -674,7 +715,7 @@ def main() -> None:
     from jshi.memory.factory import MemoryStorageInUseError
     try:
         _main()
-    except MemoryStorageInUseError as exc:
+    except (MemoryStorageInUseError, DataSpaceError) as exc:
         raise SystemExit(str(exc)) from None
 
 
@@ -705,20 +746,46 @@ def _situation_command(args):
 def _main() -> None:
     _load_local_env()
     args = _parser().parse_args()
-    if args.command in ("situation", "situation-review"):
-        _situation_command(args)
-        return
-    from jshi.memory.modules import read_modules, select_module
+    explicit = args.data_dir is not None
+    if args.command == "tool" and args.run_purpose == "live":
+        args.run_purpose = "trial"
+    if args.data_dir is None:
+        if args.run_purpose != "live":
+            args.data_dir = default_root().parents[1] / "runs" / uuid4().hex
+        elif any((Path(".jshi") / name).exists() for name in ("identities.json", "subject.sqlite3")):
+            raise DataSpaceError("存在旧 .jshi 档案，请用 --data-dir 或 JSHI_DATA_DIR 明确选择数据目录")
+        else:
+            args.data_dir = default_root()
+    from jshi.memory.modules import read_modules
     try:
         if args.command == 'memory-modules':
             registry=read_modules(args.data_dir,args.memory_modules_file)
             print(json.dumps({k:v for k,v in registry.items() if not k.startswith('_')},ensure_ascii=False,indent=2))
             return
-        selected=select_module(args.memory_module,args.data_dir,args.memory_modules_file)
-        if selected:
-            print(f"[jshi] memory module: {selected['name']}",file=sys.stderr)
+        args.data_dir = validate_root(args.data_dir, args.run_purpose, allow_existing=True)
+        if args.command in {"voice", "vision"}:
+            args.subject_id = _interactive_subject_id(args.data_dir, args.subject_id)
+        if args.run_purpose != "live":
+            if args.command == "tool" and args.engine == "pi":
+                raise DataSpaceError("工具演示只允许模拟引擎")
+            if getattr(args, "out", None) and not args.out.resolve().is_relative_to(args.data_dir):
+                raise DataSpaceError("导出路径超出当前运行空间")
+        space = open_runtime_space(args.data_dir, purpose=args.run_purpose,
+            entrypoint=f"cli.{args.command}", subject_id=getattr(args, "subject_id", "") or "",
+            module=args.memory_module, registry_path=args.memory_modules_file, allow_legacy=explicit,
+            allow_external=args.allow_external_memory)
     except (ValueError,KeyError) as exc:
         raise SystemExit(str(exc)) from None
+    with space:
+        if os.getenv("JSHI_MEMORY_MODULE"):
+            print(f"[jshi] memory module: {os.environ['JSHI_MEMORY_MODULE']}", file=sys.stderr)
+        _dispatch(args)
+
+
+def _dispatch(args):
+    if args.command in ("situation", "situation-review"):
+        _situation_command(args)
+        return
     if args.command == "voice-setup":
         from jshi.voice.model_assets import setup_models
         setup_models(args.data_dir, tts=args.tts, refine=args.refine, diarize=args.diarize, vad=args.vad, turn=args.turn, semantic_turn=args.semantic_turn, speaker_model=args.speaker_model)
@@ -745,8 +812,6 @@ def _main() -> None:
         result = port.refresh_person_experience(args.subject_id, args.object_id)
         print(json.dumps(vars(result), ensure_ascii=False))
         return
-    if args.command in {'voice', 'vision'}:
-        args.subject_id = _interactive_subject_id(args.data_dir, args.subject_id)
     process, identities, subjects = _runtime(args.data_dir, enable_vision=args.command == 'vision' or bool(getattr(args, 'phone', None)))
     if args.command == 'vision':
         from jshi.app.voice import run_voice

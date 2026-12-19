@@ -171,6 +171,10 @@ def _tool_call_key(event: Mapping[str, Any], fallback_index: int) -> str:
     return f"{tool_name or 'tool'}:{fallback_index}"
 
 
+def _default_home() -> Path:
+    return Path.cwd() / ".tmp" / "pi"
+
+
 class PiEngine:
     """把 ``ToolRequest`` 翻译成 Pi RPC 的一次 prompt，把 ``tool_execution_*``
     事件翻译成 ``ToolFeedback``。不 yield estimate。"""
@@ -197,9 +201,8 @@ class PiEngine:
         self.timeout_s = timeout_s
         self.list_timeout_s = list_timeout_s
         self.extra_args = tuple(extra_args)
-        # Pi 的配置 / session 落点。默认塞进仓库 `.tmp/pi`：Pi 要写 settings 锁、
-        # auth、sessions，落在用户目录下会被沙箱拒（EPERM），也会污染本机配置。
-        self.home_dir = Path(home_dir) if home_dir else Path(".tmp/pi")
+        from jshi.core.data_space import context_for
+        self._space = context_for()
         self.env_api_key_name = env_api_key_name
         self._stop_state = threading.local()
         self._last_stop = ""
@@ -207,13 +210,11 @@ class PiEngine:
         self.reviewer = None
         self._control_lock = threading.RLock()
         self._running: dict[str, subprocess.Popen] = {}
-        # home_dir 不再默认相对 CWD：cli 传 None 时也落到仓库工作区内的绝对路径，
-        # 避免换目录启动后写到工作区外撞沙箱。
-        self.home_dir = (
-            Path(home_dir).expanduser().resolve()
-            if home_dir is not None
-            else (Path.cwd() / ".tmp" / "pi").resolve()
-        )
+        # Pi persists its credentials, sessions and generated skills in this directory.
+        default = self._space.root / "pi" if self._space else _default_home()
+        self.home_dir = Path(home_dir or default).expanduser().resolve()
+        if self._space and self._space.run_purpose != "live":
+            self._space.assert_writable(self.home_dir)
         self._agent_dir.mkdir(parents=True, exist_ok=True)
         self._session_dir.mkdir(parents=True, exist_ok=True)
         self._scratch_dir.mkdir(parents=True, exist_ok=True)
@@ -256,6 +257,8 @@ class PiEngine:
         return env
 
     def _spawn(self) -> subprocess.Popen:
+        if self._space and self._space.run_purpose != "live":
+            raise PermissionError("仅正式会话可以运行真实 Pi 工具")
         args = self._base_args()
         # Windows 上 npm 只生成 pi.cmd。CreateProcess 不能直接执行 .cmd，
         # 因此 .cmd/.bat 走 cmd shell 启动，避免 PermissionError。

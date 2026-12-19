@@ -184,12 +184,13 @@ def launch_options():
     # Read the CLI's effective dotenv values and catalog without opening its databases.
     script = """import json, os
 from jshi.app.cli import _load_local_env
+from jshi.core.data_space import default_root
 from jshi.app.model_settings import MODELS
 from jshi.vision.config import VisionConfig, mlx_deployment
 _load_local_env()
 vision=VisionConfig.from_env()
 model,endpoint=mlx_deployment()
-print(json.dumps(dict(directory=os.getenv('JSHI_DATA_DIR','.jshi'),models={**MODELS,'mlx':[model]},
+print(json.dumps(dict(directory=os.getenv('JSHI_DATA_DIR') or str(default_root()),models={**MODELS,'mlx':[model]},
     visionEnabled=vision.enabled,visionDefault=vision.model,visionLocal=vision.local_mlx and vision.endpoint==endpoint,
     asr=os.getenv('JSHI_VOICE_ASR','online'),tts=os.getenv('JSHI_VOICE_TTS','online'))))
 """

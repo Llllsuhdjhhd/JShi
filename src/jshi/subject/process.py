@@ -1203,8 +1203,11 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         """木头攒下的素材字数：账本原文(活跃区) + 回忆 + 价值。"""
         total = 0
         subject_id = current.subject_state.subject_id
-        for segment in self.activity_ledger.list_experiences(subject_id):
-            total += len(segment.text_raw or "")
+        count = getattr(self.activity_ledger, 'material_chars', None)
+        if count:
+            total = count(subject_id)
+        else:
+            total = sum(len(s.text_raw or '') for s in self.activity_ledger.list_experiences(subject_id))
         for fragment in current.fragments:
             if getattr(fragment, "source", None) == "memory":
                 total += len(str(getattr(fragment, "content", "") or ""))
@@ -1307,6 +1310,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         *,
         subject_id: str,
         activity_id: str,
+        request_visibility=None,
     ) -> None:
         """存渲染后的系统提示词和用户提示词。失败不挡说话。"""
         try:
@@ -1323,10 +1327,17 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                 activity_id=activity_id,
                 purpose=request.purpose,
                 model=str(getattr(model, "name", "") or ""),
-                system_text=build_system(rendered),
-                user_text=build_user(rendered),
+                system_text=build_system(rendered) if self.step_inputs.enabled else '',
+                user_text=build_user(rendered) if self.step_inputs.enabled else '',
                 capability=snapshot(request) if request.purpose != 'introspection' else None,
                 source_refs=request.capability_refs,
+                visibility=({
+                    'recall_ids': (list(dict.fromkeys(request_visibility.values()))
+                                   if request_visibility is not None else None),
+                    'field_version': (request.situation_refs or {}).get('field_version'),
+                    'image_refs': [p.get('reference') for p in request.input_parts
+                                   if p.get('kind') == 'image' and p.get('reference')],
+                } if request.purpose == 'subject_activity' else None),
             )
         except Exception:
             logger.exception("step input persist failed")
@@ -1576,6 +1587,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             self.cognition,
             subject_id=current.subject_state.subject_id,
             activity_id=activity_id,
+            request_visibility=reference_map,
         )
         if persona_instruction and self.style_packs.get(current.subject_state.subject_id) == "smith":
             profile = self._prompt_profile(current)

@@ -34,7 +34,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-DEFAULT_WORK = ROOT / ".jshi" / "locomo-plus"
+DEFAULT_WORK = ROOT / "test_runs" / "locomo-plus"
 DEFAULT_DATA = ROOT.parent / "Locomo-Plus" / "data"
 
 SUBJECT = "stone"
@@ -212,6 +212,8 @@ class Layout:
         return self.base_dir(conv) / "meta.json"
 
     def item_dir(self, item_id: str) -> Path:
+        if not re.fullmatch(r"p[0-9]+", item_id):
+            raise ValueError("无效的测评条目")
         return self.work / "items" / item_id
 
     def item_ready(self, item_id: str) -> Path:
@@ -265,10 +267,24 @@ def _checkpoint(db: Path) -> None:
         pass
 
 
-def copy_data_dir(src: Path, dst: Path) -> None:
+def _retire(dst):
     if dst.exists():
-        shutil.rmtree(dst)
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns(".lock", "__pycache__"))
+        from jshi.core.data_space import offline_lock, MANIFEST
+        from uuid import uuid4
+        if read_json(dst / MANIFEST)["run_purpose"] != "benchmark":
+            raise ValueError("测评目标已被占用")
+        with offline_lock(dst):
+            dst.rename(dst.with_name(f"{dst.name}.prior-{uuid4().hex}"))
+
+
+def copy_data_dir(src: Path, dst: Path) -> None:
+    from jshi.core.data_space import relocate_space, MANIFEST
+    if read_json(src / MANIFEST)["run_purpose"] != "benchmark":
+        raise ValueError("只允许复制独立测评快照")
+    _retire(dst)
+    shutil.copytree(src, dst, ignore=shutil.ignore_patterns(".lock", ".jshi-run.lock", ".memory-module.lock",
+                                                           "__pycache__", "runs", "diagnostics"))
+    relocate_space(dst, fork_benchmark=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -283,14 +299,16 @@ def setup_env(data_dir: Path, work: Path) -> None:
         sys.stdout.reconfigure(encoding="utf-8")
         sys.stderr.reconfigure(encoding="utf-8")
     os.environ["JSHI_DATA_DIR"] = str(data_dir)
+    os.environ["JSHI_RUN_PURPOSE"] = "benchmark"
     os.environ["JSHI_MEMORY_BACKEND"] = "rems3"
     os.environ["JSHI_REMS_DATA_DIR"] = str(data_dir / "rems")
     os.environ["JSHI_TOOL_ENGINE"] = "stub"
-    os.environ.setdefault("REMS_LOG_DIR", str(work / "logs" / "llm_failures"))
-    os.environ.pop("PYTEST_CURRENT_TEST", None)
+    os.environ["REMS_LOG_DIR"] = str(data_dir / "logs" / "llm_failures")
     from jshi.app.cli import _load_local_env
+    from jshi.memory.modules import open_runtime_space
 
     _load_local_env()
+    open_runtime_space(data_dir, purpose="benchmark", entrypoint="locomo_plus", subject_id=SUBJECT)
 
 
 def init_data_dir(data_dir: Path, item_or_conv: dict) -> None:
@@ -524,7 +542,7 @@ def cmd_base(args) -> int:
     if existing:
         copy_data_dir(layout.snapshot(args.conv, start), work_dir)
     elif work_dir.exists():
-        shutil.rmtree(work_dir)
+        _retire(work_dir)
 
     setup_env(work_dir, args.work)
     init_data_dir(work_dir, {"conv": args.conv, "speaker_a": speaker_a})
@@ -657,7 +675,9 @@ def cmd_ask(args) -> int:
     })
     # 本进程的数据目录只为这一问，答完即删，保留回复文件。
     if not args.keep:
-        shutil.rmtree(data_dir, ignore_errors=True)
+        from jshi.core.data_space import context_for
+        context_for(data_dir).close()
+        shutil.rmtree(data_dir)
     print(f"{args.item}/{args.cond}：{(result.action_text or '')[:80]}")
     return 0
 
@@ -942,7 +962,19 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    args.work = args.work.resolve()
+    sys.path.insert(0, str(ROOT / "src"))
+    from jshi.core.data_space import validate_root, context_for, MANIFEST
+    args.work = validate_root(args.work, "benchmark", allow_existing=True, benchmark_children=True)
+    marker = args.work / ".locomo.json"
+    if any((args.work / name).exists() for name in (MANIFEST, "subject.sqlite3", "identities.json", "rems.db")):
+        raise SystemExit("测评不能使用已有档案")
+    if marker.exists():
+        if read_json(marker) != {"root": str(args.work), "run_purpose": "benchmark"}:
+            raise SystemExit("测评目录标记不符")
+    elif args.command in {"run", "plan"} and (not args.work.exists() or not any(args.work.iterdir())):
+        write_json(marker, {"root": str(args.work), "run_purpose": "benchmark"})
+    else:
+        raise SystemExit("请先在空目录建立独立测评计划")
     for cond in getattr(args, "conditions", ()):
         if cond not in CONDITIONS:
             raise SystemExit(f"未知条件：{cond}")
@@ -955,7 +987,14 @@ def main(argv: list[str] | None = None) -> int:
         "report": cmd_report,
         "run": cmd_run,
     }
-    return handlers[args.command](args)
+    try:
+        return handlers[args.command](args)
+    finally:
+        data = os.getenv("JSHI_DATA_DIR")
+        if data and Path(data).resolve().is_relative_to(args.work):
+            space = context_for(data)
+            if space and space.entrypoint == "locomo_plus":
+                space.close(failed=sys.exc_info()[0] is not None)
 
 
 if __name__ == "__main__":

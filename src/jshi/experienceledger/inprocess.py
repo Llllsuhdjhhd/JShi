@@ -238,6 +238,9 @@ class InProcessExperienceLedger(ExperienceLedgerPort):
     ) -> ExperienceSegment:
         state = self._state(subject_id)
         sequence = self.head_sequence(subject_id) + 1
+        space = getattr(self, '_space', None)
+        source = {'space_id': space.space_id, 'run_id': space.run_id, 'run_purpose': space.run_purpose,
+                  'observed_at': utc_now().isoformat()} if space else {}
         segment = ExperienceSegment(
             segment_id=new_id(),
             sequence=sequence,
@@ -253,6 +256,7 @@ class InProcessExperienceLedger(ExperienceLedgerPort):
             response_statuses=tuple(dict.fromkeys(response_statuses)),
             source_ids=tuple(dict.fromkeys(source_ids)),
             occurred_at=occurred_at or utc_now(),
+            provenance=source,
         )
         state.segments.append(segment)
         state.pending_sequences.append(sequence)
@@ -662,6 +666,8 @@ class InProcessExperienceLedger(ExperienceLedgerPort):
         entry = MemoryIngestLedgerEntry(
             ingest_id=new_id(),
             batch_id=batch.batch_id,
+            namespace=self.memory_namespace or "",
+            segments=tuple(item.segment_id for item in batch.experiences if item.segment_id),
         )
         state.ingest_entries.append(entry)
         state.dirty_ingest.add(entry.ingest_id)

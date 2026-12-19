@@ -24,10 +24,28 @@ TOOL = {'name': COMMAND, 'description': '从宿主实际对话源记录原话到
             'since': {'type': 'string', 'description': '可选起始时间ISO格式，必须含时区；不编造缺失原话'}}}}
 
 
+_TRANSFER_NOTICE = '迁移后原记录路径已停用，请发起新委托并明确指定新的 TXT 目标。'
+
+
+def pause_transferred_recordings(db):
+    """Run in the staging copy only. Never carry file-write authority across machines."""
+    db.execute('PRAGMA secure_delete=ON')
+    # Empty paths are never valid recording destinations. Preserve receipt IDs and
+    # event boundaries, but not old absolute paths or copies of pre-existing files.
+    db.execute("""UPDATE jobs SET path='',prefix=X'',content=X'',stop_seq=coalesce(stop_seq,cursor),
+                  state=CASE WHEN state='stopped' THEN 'stopped' ELSE 'blocked' END,error=?""",
+               (_TRANSFER_NOTICE,))
+
+
 class DialogueRecorder:
     def __init__(self, path, *, desktop=None, on_change=None):
+        from jshi.core.data_space import context_for
         self.path = Path(path)
+        self.space = context_for(self.path)
         self.desktop = Path(desktop) if desktop else Path.home() / 'Desktop'
+        if self.space and self.space.run_purpose != "live":
+            self.desktop = self.space.assert_writable(self.space.root / "tool-output")
+            self.desktop.mkdir(exist_ok=True)
         self.on_change = on_change
         self._lock = threading.RLock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -123,6 +141,8 @@ class DialogueRecorder:
 
     def _flush(self, db, job_id):
         row = dict(db.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone())
+        if not row['path']:
+            return self._public(db, job_id)
         events = db.execute('SELECT * FROM events WHERE subject=? AND seq>=? AND (? IS NULL OR seq<=?) '
             'AND (?="all" OR owner=?) AND (? OR role="user") AND (?="" OR stamp>=?) ORDER BY stamp,seq',
             (row['subject'], row['start_seq'], row['stop_seq'], row['stop_seq'], row['scope'], row['owner'], row['include_replies'], row['since'], row['since'])).fetchall()
@@ -133,6 +153,8 @@ class DialogueRecorder:
         target = Path(row['path'])
         temporary = None
         try:
+            if self.space and self.space.run_purpose != "live":
+                self.space.assert_writable(target)
             if len(content) > 8 * 1024 * 1024:
                 raise ValueError('记录达到8MB上限，请停止后新建记录')
             actual = target.read_bytes() if target.exists() else b''
@@ -216,10 +238,20 @@ class DialogueRecorder:
         with self._lock, self._db() as db:
             jobs = db.execute('SELECT * FROM jobs WHERE subject=? AND owner=? ORDER BY rowid DESC', (subject, owner)).fetchall()
             job = next((r for r in jobs if (not path or r['path'] == path)), None)
+            if any(not r['path'] for r in jobs):
+                old = db.execute("""SELECT id FROM jobs WHERE subject=? AND owner=? AND path=''
+                        AND (work_id=? OR id IN (SELECT job_id FROM job_works WHERE work_id=?))
+                        ORDER BY rowid DESC LIMIT 1""", (subject, owner, work_id, work_id)).fetchone()
+                if old or (job and not job['path']):
+                    if action in ('stop', 'status'):
+                        return self._public(db, old['id'] if old else job['id'])
+                    raise ValueError(_TRANSFER_NOTICE)
             if action == 'export' and job and job['state'] != 'stopped':
                 raise ValueError('该文件正在持续记录，请查看进度；未另行追加重复内容')
             if action in {'start', 'export'} and (job is None or job['state'] == 'stopped'):
                 target = Path(path) if path else self.desktop / f'jishi-record-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:6]}.txt'
+                if self.space and self.space.run_purpose != "live":
+                    self.space.assert_writable(target)
                 if target.suffix.lower() != '.txt' or not target.parent.is_dir():
                     raise ValueError('记录目标必须是已有目录内的TXT文件')
                 if db.execute("SELECT 1 FROM jobs WHERE path=? AND state!='stopped'", (str(target),)).fetchone():
@@ -278,10 +310,12 @@ class DialogueRecorder:
             for row in db.execute('SELECT * FROM jobs WHERE subject=? AND state="running"', (subject,)).fetchall():
                 try:
                     target = Path(row['path'])
+                    if self.space and self.space.run_purpose != "live":
+                        self.space.assert_writable(target)
                     if target.stat().st_size == len(row['content']) and target.read_bytes() == bytes(row['content']):
                         continue
                     error = '文件被外部改动，已暂停，未覆盖外部内容'
-                except OSError as exc:
+                except (OSError, ValueError) as exc:
                     error = '记录文件无法回读，已暂停：' + type(exc).__name__
                 db.execute('UPDATE jobs SET state="blocked",error=? WHERE id=?', (error, row['id']))
                 changes.append(self._public(db, row['id']))

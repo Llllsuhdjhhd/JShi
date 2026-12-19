@@ -1814,17 +1814,8 @@ def test_planner_lists_engine_tools_lazily() -> None:
     assert planned.command == "echo"
 
 
-def _workspace_tmp(name: str) -> Path:
-    root = Path(__file__).resolve().parents[1] / ".tmp" / "tool-ws" / name
-    root.mkdir(parents=True, exist_ok=True)
-    path = root / str(time.time_ns())
-    path.mkdir()
-    return path
-
-
-def test_service_wrap_contract_without_tmp_path() -> None:
-    """不走 pytest tmp_path，避免本机 basetemp scandir 把验收标成 ERROR。"""
-    folder = _workspace_tmp("wrap-contract")
+def test_service_wrap_contract_in_isolated_folder(tmp_path) -> None:
+    folder = tmp_path
     store = HangStore(folder / "hang.jsonl")
     engine = _StreamEngine()
     runner = ToolRunner(ToolModule(engine), store)
@@ -1881,8 +1872,8 @@ def test_scene_block_form_is_knowledge_not_speech() -> None:
     assert len(long_block) == SCENE_BLOCK_CHARS
 
 
-def test_delivered_feedback_leaves_tool_input_and_keeps_ledger() -> None:
-    folder = _workspace_tmp("deliver")
+def test_delivered_feedback_leaves_tool_input_and_keeps_ledger(tmp_path) -> None:
+    folder = tmp_path
     store = HangStore(folder / "hang.jsonl")
     service = ToolService(
         store,
@@ -1906,8 +1897,8 @@ def test_delivered_feedback_leaves_tool_input_and_keeps_ledger() -> None:
     assert service.deliver_to_scene("stone", "OBJ-B") == ((), ())
 
 
-def test_tool_response_written_back_to_hang() -> None:
-    folder = _workspace_tmp("writeback")
+def test_tool_response_written_back_to_hang(tmp_path) -> None:
+    folder = tmp_path
     store = HangStore(folder / "hang.jsonl")
     service = ToolService(
         store,
@@ -1931,8 +1922,8 @@ def test_tool_response_written_back_to_hang() -> None:
     assert done.responses[1]["mode"] == "think"  # 没开口也留轮次
 
 
-def test_append_only_roundtrip_keeps_delivery_and_responses() -> None:
-    folder = _workspace_tmp("roundtrip")
+def test_append_only_roundtrip_keeps_delivery_and_responses(tmp_path) -> None:
+    folder = tmp_path
     path = folder / "hang.jsonl"
     store = HangStore(path)
     record = store.create(subject_id="stone", object_id="OBJ-A", need="查一下")
@@ -2265,9 +2256,9 @@ def test_process_plan_reads_persona_zone(tmp_path: Path) -> None:
     assert record.field_ref.get("zone_kind") == "persona"
 
 
-def test_revoke_delivery_keeps_result_visible() -> None:
+def test_revoke_delivery_keeps_result_visible(tmp_path) -> None:
     """撤销「已送入主流程」后，可见句再次出现。"""
-    folder = _workspace_tmp("revoke")
+    folder = tmp_path
     store = HangStore(folder / "hang.jsonl")
     service = ToolService(
         store,

@@ -1,19 +1,12 @@
 """Diagnostic clocks only; never used to decide turns or sent to models."""
 from collections import deque
 from time import monotonic
-import json
-from threading import Lock
 
-_log_lock = Lock()
+from jshi.core.diagnostics import append_diagnostic
 
 
 def append_latency(path, row):
-    """Bound diagnostic files; do not mix traces into conversational memory."""
-    with _log_lock:
-        if path.exists() and path.stat().st_size > 10 * 1024 * 1024:
-            path.replace(path.with_suffix('.previous.jsonl'))
-        with path.open('a', encoding='utf-8') as stream:
-            stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n')
+    append_diagnostic(path, row)
 
 
 def elapsed_ms(end, start):

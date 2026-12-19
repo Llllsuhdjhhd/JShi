@@ -166,7 +166,10 @@ class TurnPromptMixin:
         recent: list[tuple[datetime | None, str]] = []
         total = 0
         from jshi.experienceledger.port import segment_view_text
-        for segment in reversed(self.activity_ledger.list_experiences(subject_id)):
+        fetch_recent = getattr(self.activity_ledger, 'recent_experiences', None)
+        rows = (fetch_recent(subject_id, 12, with_text=True) if fetch_recent
+                else self.activity_ledger.list_experiences(subject_id))
+        for segment in reversed(rows):
             text = segment_view_text(segment).strip()
             if not text:
                 continue
@@ -436,7 +439,10 @@ class TurnPromptMixin:
         actor_by_segment: dict[str, str | None] = {}
         time_by_segment: dict[str, datetime | None] = {}
         if context_view is not None:
-            for segment in self.activity_ledger.list_experiences(subject_id):
+            lookup = getattr(self.activity_ledger, 'source_segments', None)
+            records = (lookup(subject_id, (ref for ref, _ in context_view.segment_texts))
+                       if lookup else self.activity_ledger.list_experiences(subject_id))
+            for segment in records:
                 actor_by_segment[segment.segment_id] = segment.actor_object_id
                 time_by_segment[segment.segment_id] = segment.occurred_at
 

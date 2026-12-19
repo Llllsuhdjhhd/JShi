@@ -24,6 +24,15 @@ class MemoryShell:
         self.situation = None
         self._reflection_local = threading.local()
 
+    def backend_quarantined(self, subject_id):
+        policy = getattr(self.reflection_store, 'withdrawal_policy', None)
+        if not policy or not policy.quarantine_backend(subject_id):
+            return False
+        # A REMS call can itself update salience and indexes. Filtering its output
+        # afterwards would leave withdrawn evidence in use inside that pipeline.
+        from .rems3 import Rems3MemoryBackend
+        return isinstance(getattr(self._backend, 'backend', self._backend), Rems3MemoryBackend)
+
     def remember_fact(
         self,
         subject_id: str,
@@ -31,6 +40,8 @@ class MemoryShell:
         text: str,
         source_ids: tuple[str, ...] = (),
     ) -> str:
+        if self.backend_quarantined(subject_id):
+            raise ValueError('记忆后端待撤回复核，尚未写入')
         return self._backend.remember_fact(
             subject_id,
             event_type,
@@ -72,7 +83,7 @@ class MemoryShell:
         candidate_limit = expanded
         if added and expanded is not None:
             candidate_limit = expanded * (1 + len(added))
-        fragments = tuple(self._backend.recall(
+        fragments = () if self.backend_quarantined(subject_id) else tuple(self._backend.recall(
             subject_id,
             query,
             limit=candidate_limit,
@@ -82,6 +93,9 @@ class MemoryShell:
             level=level,
             anchor_event_ids=tuple(dict.fromkeys((*anchor_event_ids, *positive))),
         ))
+        policy = getattr(store, 'withdrawal_policy', None)
+        if policy and subject_id in policy.refs:
+            fragments = tuple(item for item in fragments if policy.visible(subject_id, item))
         if project is not None:
             # A link may have been revoked while the backend was retrieving.
             project = links.projector(subject_id)
@@ -133,21 +147,30 @@ class MemoryShell:
 
     def prepare_recall(self, subject_id, query, object_id):
         """Explicit read-only backend capability; never falls back to reinforcing recall."""
+        policy = getattr(self.reflection_store, 'withdrawal_policy', None)
+        if policy and subject_id in policy.refs:
+            return (), {'__withdrawal__': 'refresh_required'}
         if getattr(self,'person_links',None) is not None and self.person_links.links(subject_id):
             return (), {'__person_links__':'refresh_required'}
         fn = getattr(self._backend, 'prepare_recall', None)
         return fn(subject_id, query, object_id) if callable(fn) else ((), {})
 
     def validate_prepared(self, versions):
+        if '__withdrawal__' in versions:
+            return False
         if '__person_links__' in versions: return False
         fn = getattr(self._backend, 'validate_prepared', None)
         return bool(fn(versions)) if callable(fn) else not versions
 
     def memory_bytes(self, subject_id: str) -> int:
+        if self.backend_quarantined(subject_id):
+            return 0
         fn = getattr(self._backend, 'memory_bytes', None)
         return int(fn(subject_id)) if callable(fn) else 0
 
     def ingest_batch(self, batch: MemoryBatch) -> BackendIngestResult:
+        if self.backend_quarantined(batch.subject_id):
+            raise ValueError('记忆后端待撤回复核，保留未投递经历')
         if self.situation is not None:
             try:
                 batch = replace(batch, experiences=tuple(
@@ -199,4 +222,7 @@ class MemoryShell:
 
     def portrait(self, subject_id: str, object_id: str) -> dict | None:
         """读取后端已形成的人物描述肖像。"""
+        policy = getattr(self.reflection_store, 'withdrawal_policy', None)
+        if policy and policy.quarantine_backend(subject_id):
+            return None
         return self._backend.portrait(subject_id, object_id)

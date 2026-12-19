@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import sqlite3
+import tempfile
+from contextlib import closing
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,7 +27,13 @@ class StepInputStore:
     """含完整对话，不外传。超出上限后按调用时间删最旧的一行。"""
 
     def __init__(self, path: Path | str, *, max_bytes: int | None = None) -> None:
-        self.path = Path(path)
+        from jshi.core.diagnostics import diagnostic_path
+        from jshi.core.data_space import context_for
+        source = Path(path)
+        self._space = context_for(source)
+        self.path = diagnostic_path(source)
+        self._receipts = (source.parent / 'evidence.sqlite3'
+                          if source.name == 'step_inputs.jsonl' else None)
         self._max_bytes = max_bytes
         self._lock = RLock()
 
@@ -51,10 +61,15 @@ class StepInputStore:
         user_text: str,
         capability: dict | None = None,
         source_refs=(),
+        visibility=None,
     ) -> None:
         if purpose not in {"subject_activity", "write_zone", "voice_jev", "voice_jev_entry", "voice_jev_identity", "voice_jev_prepare", "voice_jev_handoff", "voice_person_review", "voice_jev_scene", "voice_jev_reply", "voice_jev_work_review", "voice_preparation", "introspection"}:
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._save_receipt(subject_id, activity_id, purpose, capability, source_refs,
+                           'call', visibility)
+        if not self.enabled:
+            return
+        self._prepare(self.path)
         digest = _hash(system_text)
         existing = self._read()
         if not any(
@@ -79,10 +94,43 @@ class StepInputStore:
         if self.path.stat().st_size > self._limit():
             self._compact()
 
+    @property
+    def enabled(self):
+        return os.getenv('JSHI_DIAGNOSTICS', 'full').strip().lower() not in ('off', 'no', 'false', '0', 'summary')
+
+    def _prepare(self, path):
+        from jshi.core.diagnostics import _checked
+        _checked(self._space, path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _save_receipt(self, subject, activity_id, purpose, capability, refs, kind, visibility=None):
+        if not self._receipts or not (capability or visibility):
+            return
+        from jshi.core.evidence import origin, save_capability
+        payload = {'kind':kind, 'subject_id':subject, 'activity_id':activity_id, 'purpose':purpose,
+                   'source_refs':list(refs), 'at':_now(), 'capability':capability,
+                   **origin(self._receipts)}
+        if visibility:
+            payload['visibility'] = visibility
+        self._prepare(self._receipts)
+        with closing(sqlite3.connect(self._receipts, timeout=3)) as db, db:
+            save_capability(db, payload)
+
+    def _receipt_rows(self, subject, refs):
+        if not self._receipts or not self._receipts.is_file():
+            return []
+        from jshi.core.evidence import capability_rows
+        with closing(sqlite3.connect(self._receipts.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='capability_receipts'").fetchone():
+                return capability_rows(db, subject, refs)
+        return []
+
     def confirm_capabilities(self, subject, activity_id, purpose, capability, refs):
         if capability:
             with self._lock:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self._save_receipt(subject, activity_id, purpose, capability, refs, 'capability_receipt')
+                if not self.enabled:
+                    return
                 self._append({'kind':'capability_receipt', 'subject_id':subject, 'activity_id':activity_id,
                               'purpose':purpose, 'source_refs':list(refs), 'at':_now(), 'capability':capability})
                 if self.path.stat().st_size > self._limit():
@@ -93,7 +141,7 @@ class StepInputStore:
         if not wanted:
             return ''
         selected = {}
-        for row in reversed(self._read()):
+        for row in self._receipt_rows(subject, wanted) or reversed(self._read()):
             if row.get('subject_id') != subject or not row.get('capability'):
                 continue
             if row.get('activity_id') not in wanted and not wanted.intersection(row.get('source_refs', ())):
@@ -114,6 +162,11 @@ class StepInputStore:
         return '\n'.join(reversed(selected.values()))
 
     def _append(self, payload: dict) -> None:
+        from jshi.core.evidence import origin
+        self._prepare(self.path)
+        payload = {**payload, **origin(self.path)}
+        if self._space:
+            payload.update(code_version=self._space.code_version, config_version=self._space.config_version)
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
 
@@ -160,6 +213,12 @@ class StepInputStore:
             if prompt:
                 needed[digest] = prompt
             remaining -= cost
-        temporary = self.path.with_suffix('.compact.tmp')
-        temporary.write_text(''.join((*needed.values(), *reversed(retained))), encoding='utf-8')
-        temporary.replace(self.path)
+        self._prepare(self.path)
+        with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+        try:
+            temporary.write_text(''.join((*needed.values(), *reversed(retained))), encoding='utf-8')
+            self._prepare(self.path)
+            temporary.replace(self.path)
+        finally:
+            temporary.unlink(missing_ok=True)

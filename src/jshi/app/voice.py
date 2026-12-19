@@ -4541,7 +4541,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             record.update(route='main', direct_reply='', waiting_reply='',
                           main_prompt_hint=None, control='keep')
         process.repository.add_history(HistoryRecord(subject_id=subject_id, kind=HistoryKind.FACT,
-            event_type='text_jev_diagnostics', content={'input': envelope.text,
+            event_type='text_jev_diagnostics', content={'input': envelope.text, 'session_id': envelope.session_id,
                 'input_id': envelope.input_id, **record}, source_ids=()))
         if result.model_error and not fallback:
             # Failure is never reported as a successful background/control decision.
@@ -5739,8 +5739,9 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                             if peer and 'phone_audio' in payload:
                                 row['phone_audio'] = payload['phone_audio']
                             try:
-                                with (process.repository.path.parent/'audio_clock.jsonl').open('a', encoding='utf-8') as stream:
-                                    stream.write(json.dumps(row)+'\n')
+                                from jshi.core.diagnostics import append_diagnostic
+                                append_diagnostic(process.repository.path.parent/'audio_clock.jsonl', row,
+                                                  subject_id=conversation.subject_id)
                             except OSError:
                                 logging.getLogger(__name__).exception('Audio clock could not be saved')
                         elif kind == 'tool_estimate_approve':
