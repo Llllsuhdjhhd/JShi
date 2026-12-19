@@ -21,6 +21,7 @@
   <symbol id="video" viewBox="0 0 24 24"><rect x="2" y="5" width="14" height="14" rx="3"/><path d="m16 10 6-4v12l-6-4"/></symbol>
   <symbol id="rotate" viewBox="0 0 24 24"><path d="M4 10a8.3 8.3 0 0 1 14-4l2 2m0-5v5h-5m5 6a8.3 8.3 0 0 1-14 4l-2-2m0 5v-5h5"/><circle cx="12" cy="12" r="2"/></symbol>
   <symbol id="privacy" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m13-5v3a2 2 0 0 1-2 2h-3"/><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="phone" viewBox="0 0 24 24"><path d="M8 3 5 2Q2 2 2 6c0 7 9 16 16 16q4 0 4-3l-1-3-5-2-2 2a14 14 0 0 1-6-6l2-2Z"/></symbol>
   <symbol id="cross" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
 </svg>
 <main id="app">
@@ -28,7 +29,7 @@
     <div class="brand"><svg aria-hidden="true"><use href="#stone"/></svg>匠石</div>
     <span id="state" role="status">未连接</span>
     <div class="phone-modes">
-      <button id="faceOptions" aria-label="机器人表情" aria-controls="faceSettings"><svg class="icon"><use href="#robot"/></svg></button>
+      <button id="faceOptions" aria-label="进入全屏机器人" aria-controls="faceDisplay"><svg class="icon"><use href="#robot"/></svg>机器人</button>
       <button id="options" aria-label="画面设置" aria-expanded="false" aria-controls="settings" hidden><svg class="icon"><use href="#tune"/></svg></button>
     </div>
   </header>
@@ -58,11 +59,16 @@
     <button id="confirmFrame" class="primary" hidden>确认并传画面</button>
     <div id="maskTools" hidden><span>拖动框选遮蔽区</span><button id="undo">撤销</button><button id="doneMask" class="primary">完成</button></div>
   </div>
+  <div id="callControls" hidden>
+    <button id="startVoice"><svg class="icon"><use href="#phone"/></svg>开始语音</button>
+    <button id="startVideo" class="primary"><svg class="icon"><use href="#video"/></svg>开始视频</button>
+  </div>
   <footer id="toolbar" hidden>
     <button id="mute" aria-pressed="false"><span class="disc"><svg class="icon"><use href="#mic"/></svg></span><span id="muteLabel">静音</span></button>
     <button id="camera"><span class="disc"><svg class="icon"><use href="#video"/></svg></span><span id="cameraLabel">摄像头</span></button>
     <button id="switchLens"><span class="disc"><svg class="icon"><use href="#rotate"/></svg></span>翻转</button>
     <button id="mask" aria-pressed="false"><span class="disc"><svg class="icon"><use href="#privacy"/></svg></span>遮蔽</button>
+    <button id="hangUp" hidden><span class="disc"><svg class="icon"><use href="#phone"/></svg></span>挂断</button>
   </footer>
   <dialog id="settings" aria-labelledby="settingsTitle" hidden>
     <div class="sheet">
@@ -79,17 +85,45 @@
 </main>
 <section id="faceSettings" aria-labelledby="faceTitle" hidden>
   <div class="face-settings-card">
-    <div class="face-settings-header"><h1 id="faceTitle">机器人表情</h1><button id="faceBack">返回连接</button></div>
-    <div class="face-preview"><canvas id="facePreview" aria-label="机器人表情预览"></canvas></div>
-    <div id="facePresets" class="face-presets" role="group" aria-label="预览表情"></div>
-    <label class="face-option" for="faceRemote">接收匠石的动作<input type="checkbox" id="faceRemote" aria-describedby="faceConnection"></label>
-    <p id="faceConnection" role="status">本机表情可离线使用</p>
-    <button id="faceEnter" class="primary">进入全屏表情</button>
-    <p class="face-gesture">双击屏幕返回设置</p>
+    <div class="face-settings-header">
+      <h1 id="faceTitle">机器人表情</h1>
+      <button id="faceBack">返回调试</button>
+    </div>
+    <div class="face-stage">
+      <div class="face-preview"><canvas id="facePreview" aria-label="机器人表情预览"></canvas></div>
+      <div class="face-choice" role="group" aria-label="机器人形象">
+        <button data-model="face">脸部</button><button data-model="body">全身</button>
+      </div>
+      <button id="faceEnter" class="primary">进入全屏表情</button>
+      <p class="face-gesture">轻点显示工具栏，双击返回设置</p>
+    </div>
+    <div class="face-controls">
+      <div class="face-tabs" role="group" aria-label="预览类别">
+        <button data-group="state">状态</button><button data-group="mood">表情</button><button data-group="gesture">动作</button>
+      </div>
+      <div id="facePresets" class="face-presets" role="group" aria-label="预览表情"></div>
+      <label class="face-option" for="faceOrientation">显示方向
+        <select id="faceOrientation"><option value="landscape">横屏优先</option><option value="auto">跟随设备</option></select>
+      </label>
+      <label class="face-option" for="faceRemote">接收匠石的动作<input type="checkbox" id="faceRemote" aria-describedby="faceConnection"></label>
+      <p id="faceConnection" role="status"></p>
+      <label class="face-option" for="faceGaze">视线跟随<input type="checkbox" id="faceGaze" checked aria-describedby="faceGazeHint"></label>
+      <p id="faceGazeHint">仅在前置镜头传送中，跟随主机检测到的单人位置。</p>
+    </div>
   </div>
 </section>
 <section id="faceDisplay" aria-label="机器人表情" hidden>
-  <div id="faceSurface" class="face-surface"><canvas id="faceCanvas" aria-label="匠石像素脸"></canvas></div>
-  <button id="faceExit" class="face-accessible-exit">返回表情设置</button>
+  <div id="faceSurface" class="face-surface">
+    <canvas id="faceCanvas" aria-label="匠石机器人"></canvas>
+    <div id="faceTools">
+      <button id="faceDebug">返回调试</button>
+      <div class="face-choice" role="group" aria-label="切换形象">
+        <button data-model="face">脸部</button><button data-model="body">全身</button>
+      </div>
+      <button id="faceExit" aria-label="表情设置"><svg class="icon"><use href="#tune"/></svg></button>
+    </div>
+    <button id="faceConfirm" hidden>画面已暂停，返回调试确认取景</button>
+    <span id="faceLink" role="status"></span>
+  </div>
 </section>
-<script src="/recent_video.js"></script><script src="/phone_camera.js"></script><script src="/device_preview.js"></script><script src="/phone_playback.js"></script><script src="/phone_face.js"></script><script src="/phone.js"></script></body></html>
+<script src="/recent_video.js"></script><script src="/phone_camera.js"></script><script src="/device_preview.js"></script><script src="/phone_playback.js"></script><script src="/phone_robot.js"></script><script src="/phone_face.js"></script><script src="/phone.js"></script></body></html>

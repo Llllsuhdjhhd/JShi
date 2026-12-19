@@ -1,5 +1,6 @@
 import re
 from collections import OrderedDict
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from time import monotonic, time
@@ -21,7 +22,22 @@ class _Sample(NamedTuple):
     clock: dict | None
     view_witness: bool
     pixel_change: bool | None
+    on_gaze: Callable[[list[float] | None], None] | None
     frame: str
+
+
+def _gaze_point(people, *, body):
+    """Use only a single current box. Body boxes approximate the head near the top."""
+    if len(people) != 1:
+        return None
+    box = people[0].get('box')
+    if not isinstance(box, (list, tuple)) or len(box) != 4 or not all(
+            type(n) in (int, float) and 0 <= n <= 1 for n in box):
+        return None
+    left, top, right, bottom = box
+    if left >= right or top >= bottom:
+        return None
+    return [round((left + right) / 2, 3), round(top + (bottom - top) * (.2 if body else .5), 3)]
 
 
 class _Observation(NamedTuple):
@@ -319,7 +335,7 @@ class VisionService:
             self.submitted_views[subject] = (source, capture_id, view)
         return broad, local, changed
 
-    def submit(self, subject, data, captured, source='visual', *, clock=None):
+    def submit(self, subject, data, captured, source='visual', *, clock=None, on_gaze=None):
         independent = self.people is not None and source != 'photo'
         capture_id = (clock or {}).get('capture_id', '')
         scope = (source, capture_id)
@@ -371,7 +387,7 @@ class VisionService:
                     if measured_stationary and now_mono - self._last_visual_change.get(subject, now_mono) >= 30.0:
                         self._last_idle_brief[subject] = now_mono
                     self.brief_worker.submit(subject, frame, captured, evidence=() if independent else None)
-                item = _Sample(subject, normalized, captured, source, clock, witness, pixel_change, frame)
+                item = _Sample(subject, normalized, captured, source, clock, witness, pixel_change, on_gaze, frame)
                 if person_due and (self.people or not self.config.face_enabled):
                     group = (subject, source, frame if source == 'photo' else capture_id)
                     retain = not independent and (witness or (local_change and semantic))
@@ -426,7 +442,7 @@ class VisionService:
                 return
             result = self.process(item.subject, item.image, item.captured, item.source, item.clock,
                                   background=True, accepted_frame=item.frame,
-                                  view_witness=item.view_witness, pixel_change=item.pixel_change)
+                                  view_witness=item.view_witness, pixel_change=item.pixel_change, on_gaze=item.on_gaze)
             if result and self.on_update:
                 self.on_update(result)
         finally:
@@ -446,7 +462,7 @@ class VisionService:
                 self.store.error(item.subject, exc)
 
     def process(self, subject, data, captured, source='visual', clock=None, *, background=False, accepted_frame=None,
-                view_witness=False, pixel_change=None):
+                view_witness=False, pixel_change=None, on_gaze=None):
         normalized = data if accepted_frame else self.store.prepare_image(data)
         # Detector state must not cross subjects or physical input sources.
         key = (subject, source)
@@ -489,6 +505,10 @@ class VisionService:
         if (accepted_frame and source != 'photo' and (independent or not self.config.face_enabled)
                 and not self.store.frame_is_live(subject, accepted_frame, capture_id)):
             return None
+        if independent and on_gaze:
+            people = [d for d in detections if d.get('class') == 'person']
+            # The tracker can temporarily withhold a second person detected in this frame.
+            on_gaze(_gaze_point(people, body=True) if raw_person_count in (None, 1) else None)
         from dataclasses import asdict
         from .evidence import VisualEvidence
         if isinstance(self.detector, ChangeDetector):
@@ -512,7 +532,7 @@ class VisionService:
                 self._presence_update(subject, accepted_frame)
             if independent:
                 self.people.tracked(_Sample(subject, normalized, captured, source, clock, view_witness,
-                                            pixel_change, accepted_frame), detections, raw_person_count)
+                                            pixel_change, None, accepted_frame), detections, raw_person_count)
                 # The environment sample has already been admitted on its own clock.
                 extra = self.tracking_modules.analyze(normalized, accepted_frame, captured, subject=subject,
                         detections=detections, track_view=(source, capture_id), raw_person_count=raw_person_count)
@@ -564,6 +584,10 @@ class VisionService:
                 evidence = [*local_evidence(frame), *evidence]
             if evidence and not self.store.add_evidence(subject, frame, evidence, publish_sample=self.config.face_enabled):
                 return None
+            if on_gaze and self.config.face_enabled and not independent:
+                faces = [face for row in evidence if row['module'] == 'face' and row['status'] == 'completed'
+                         for face in (row['result'] or {}).get('faces', ())]
+                on_gaze(_gaze_point(faces, body=False))
             if accepted_frame and self.config.face_enabled and not independent and self.brief_worker:
                 if self.config.five_frame and source != 'photo':
                     self.brief_worker.submit(subject,frame,captured,evidence=evidence)

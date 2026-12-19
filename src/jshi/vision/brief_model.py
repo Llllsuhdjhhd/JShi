@@ -143,7 +143,7 @@ class BriefModel:
         structured = LOOK_FORMAT in content[0]['text'] or QUICK_LOOK_FORMAT in content[0]['text']
         quick_five = QUICK_LOOK_FORMAT in content[0]['text']
         payload = {'model':name, 'messages':[{'role':'user','content':content}], 'stream':False,
-                   'max_tokens':180 if quick_five else (240 if structured else min(80, self.config.brief_text_chars + 16)), 'enable_thinking':False}
+                   'max_tokens':140 if quick_five else (240 if structured else min(80, self.config.brief_text_chars + 16)), 'enable_thinking':False}
         if structured:
             image_count = 5 if quick_five else sum(part['type'] == 'image_url' for part in content)
             payload['response_format'] = look_schema(image_count)

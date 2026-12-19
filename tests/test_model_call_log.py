@@ -66,16 +66,19 @@ def test_reused_socket_takes_the_next_routes_timeout(pool):
     response = http_pool.urlopen(http_pool.Request('https://api.deepseek.com/chat/completions', data=b'{}'), timeout=45)
     response.read()
     response.close()
-    assert observed == [45] and FakeConnection.opened[0].timeout == 45
+    assert observed == [45, 3.0, 45] and FakeConnection.opened[0].timeout == 45
     response = http_pool.urlopen(http_pool.Request('https://api.deepseek.com/chat/completions', data=b'{}'), timeout=7)
     response.read()
     response.close()
-    assert observed == [45, 7] and FakeConnection.opened[0].timeout == 7
+    assert observed == [45, 3.0, 45, 7, 3.0, 7] and FakeConnection.opened[0].timeout == 7
 
 
-@pytest.mark.parametrize('method,phase', [('connect','connect'), ('request','request_send'),
-                                          ('getresponse','response_headers')])
-def test_open_timeout_locates_the_socket_wait_without_resending(pool, monkeypatch, method, phase):
+@pytest.mark.parametrize('method,phase,limit,tries', [
+    ('connect', 'connect', 7, 1), ('request', 'request_send', 7, 1),
+    ('getresponse', 'response_headers', 2, 1), ('getresponse', 'response_headers', 3, 1),
+    ('getresponse', 'response_headers', 7, 2),
+])
+def test_open_timeout_retries_only_a_shortened_header_wait(pool, monkeypatch, method, phase, limit, tries):
     from jshi.models.routing import ProviderTimeout
     records = []
     monkeypatch.setattr(call_log, 'record', records.append)
@@ -87,12 +90,16 @@ def test_open_timeout_locates_the_socket_wait_without_resending(pool, monkeypatc
         raise TimeoutError('fixture timeout')
     monkeypatch.setattr(FakeConnection, method, timeout)
     model = ProviderModel({'protocol':'chat','label':'测试','api_key':'test','endpoint':'https://api.deepseek.com'},
-                          'test-model', timeout=7)
+                          'test-model', timeout=limit)
     with pytest.raises(ProviderTimeout):
         model.chat([{'role':'user','content':'文字'}])
-    assert attempts == [1] and len(records) == 1
+    assert len(attempts) == tries and len(records) == 1
     assert records[0]['error_phase'] == phase and records[0]['failed_stage_ms'] >= 0
-    assert records[0]['reused'] == (method != 'connect')
+    assert records[0]['reused'] == (method != 'connect' and tries == 1)
+    assert records[0]['stale_retry'] == (tries == 2)
+    if tries == 2:
+        assert records[0]['first_attempt_reused'] is True
+        assert records[0]['first_attempt_cut'] == 'headers_deadline'
 
 
 def test_chinese_payload_is_compact_utf8_and_preserves_arbitrary_text():

@@ -43,7 +43,7 @@
         </summary>
         <div class="help-bubble">
           <strong>使用提示</strong>
-          <p>在设备菜单选「本机」或在线的 iPhone，收音、摄像和播报都使用这台设备。<span id="deployment-speaker"></span></p>
+          <p>使用 LARK A2 等电脑麦克风时选「本机」，用手机时选在线的 iPhone。收音、摄像和播报都使用所选设备。<span id="deployment-speaker"></span></p>
           <p>点「开始对话」开启语音。点「开始视频」会同时开启语音。再次点击相应按钮即可关闭，结束对话会同时停止视频。</p>
           <p>点输入框，选定发言人物，按 Enter 发送，Shift + Enter 换行。收起输入框会保留草稿。添加或粘贴图片会开启语音并停止实时视频。</p>
           <p>说「我是小林」可以关联姓名。你也可以展开消息详情，选择声音并登记声纹。检测到声音后，匠石会结合内容和现场判断是否接话。</p>
@@ -155,6 +155,12 @@
         </nav>
         <div id="settings-pane"><aside class="inspector" id="inspector" aria-label="声音登记与检查">
 <label class="panel"><input type="checkbox" id="show-model-info"> 在对话中显示模型调用信息</label>
+<details class="panel" id="remote-phone" hidden><summary>外出手机连接</summary>
+  <form id="remote-phone-form"><label>这台电脑的 Tailscale IPv4 地址 <input id="remote-phone-ip" placeholder="100.x.x.x" maxlength="15" required></label>
+    <button id="remote-phone-enable">启用外出入口</button><button type="button" class="secondary" id="remote-phone-disable" hidden>关闭外出入口</button></form>
+  <p id="remote-phone-status" class="tip" role="status"></p>
+  <p id="remote-phone-setup" hidden><a href="/phone-remote-ca.cer" download="jshi-remote-ca.cer">下载外出入口公开证书</a>。首次使用时在 iPhone 上安装并信任，再用启动器本次的配对码连接。</p>
+</details>
 <details class="panel" id="person-links-panel"><summary>人物归属更正</summary><p class="tip">查看哪些发言后来确认属于某人。撤销只影响关联范围内的材料。</p><button type="button" class="secondary" id="refresh-person-links">刷新</button><div id="person-links-list" role="status">展开后查看</div></details>
 
   <details class="panel" open><summary>保存的数据</summary><p class="tip">查看历史记录，或按人物、任务与活动查找。</p><div class="data-shortcuts"><button id="open-memory">记忆与肖像</button><button id="open-work">工件与工具任务</button><button id="open-prompts">实际提示词</button><button id="open-timing">运行与耗时</button><button id="open-all-data" class="all-data">打开数据工作台 →</button></div></details>
@@ -1929,12 +1935,33 @@ function showSources(phones,unavailable){
   }
   select.replaceChildren(...choices);select.value=selectedSource;
 }
+async function remotePhoneSettings(ip){
+  const form=$('remote-phone-form'), enable=$('remote-phone-enable'), disable=$('remote-phone-disable');
+  if(form.dataset.saving)return;
+  form.dataset.saving='1';enable.disabled=disable.disabled=true;
+  try{
+    const response=await fetch('/api/phone-remote',ip===undefined?{cache:'no-store'}:{method:'POST',body:ip});
+    if(!response.ok)throw Error(await response.text());
+    const state=await response.json();
+    $('remote-phone-ip').value=state.address;
+    $('remote-phone-ip').disabled=enable.hidden=!!state.url;
+    disable.hidden=!state.address;
+    $('remote-phone-setup').hidden=!state.url;
+    $('remote-phone-status').textContent=state.url?'手机连接 Tailscale 后，用 Safari 打开 '+state.url:
+      state.error||'电脑和手机需登录同一个 Tailscale 网络。';
+  }catch(error){$('remote-phone-status').textContent=error.message;}
+  finally{delete form.dataset.saving;enable.disabled=disable.disabled=false;}
+}
+$('remote-phone').ontoggle=()=>{if($('remote-phone').open)remotePhoneSettings();};
+$('remote-phone-form').onsubmit=e=>{e.preventDefault();remotePhoneSettings($('remote-phone-ip').value.trim());};
+$('remote-phone-disable').onclick=()=>remotePhoneSettings('');
 async function refreshSources(){
   try{
     const response=await fetch('/api/capture-sources',{cache:'no-store'});
     if(!response.ok)throw Error();
     const state=await response.json();
     if(!Array.isArray(state.phones))throw Error();
+    $('remote-phone').hidden=!state.enabled;
     if(selectedSource==='phone'&&state.phones.length===1)rememberSource(state.phones[0]);
     showSources(state.phones,state.enabled?'未连接':'入口未启用');
     return state.phones;

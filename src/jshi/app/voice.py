@@ -5308,15 +5308,16 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                 if delivery != '服务端未确认发出':
                     record_text_jev_delivery(quick_reply, envelope, text_basis=delivery+'，页面显示和阅读未确认')
 
-    async def connection(request):
+    async def connection(request, *, phone_peer=None, video=False):
         nonlocal cleanup_stage, active_conversation
         origin = request.headers.get("Origin", "")
         if origin != f"{request.scheme}://{request.host}":
             raise web.HTTPForbidden(text="voice connection requires same origin")
         if captures.active or registry_busy:
             raise web.HTTPConflict(text="已有一个语音会话，请先结束它。")
-        device_id = request.query.get('source', '')
-        peer = devices.get(device_id)
+        options = {} if phone_peer is not None else request.query
+        device_id = phone_peer.source.device_id if phone_peer is not None else options.get('source', '')
+        peer = phone_peer if phone_peer is not None else devices.get(device_id)
         if device_id and (not peer or not peer.socket.prepared or peer.socket.closed):
             raise web.HTTPConflict(text='所选手机尚未连接，请先在手机上启用设备')
         if peer and not peer.playback:
@@ -5326,15 +5327,15 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             await socket.close(code=1008, message=reason.encode())
             return socket
         source = peer.source if peer else DESKTOP
-        backend = request.query.get('asr', interfaces['asr'])
+        backend = options.get('asr', interfaces['asr'])
         if backend not in ASR_BACKENDS:
             raise web.HTTPBadRequest(text="未知语音识别后端")
-        tts_backend = request.query.get('tts') or interfaces['tts_backend']
+        tts_backend = options.get('tts') or interfaces['tts_backend']
         if tts_backend not in {'local', 'online', 'mlx'}:
             raise web.HTTPBadRequest(text='未知语音播报后端')
-        if request.query.get('tts') == 'local' and local_tts is None:
+        if options.get('tts') == 'local' and local_tts is None:
             raise web.HTTPBadRequest(text='本地播报尚未加载')
-        if request.query.get('tts') == 'online' and not config.api_key:
+        if options.get('tts') == 'online' and not config.api_key:
             raise web.HTTPBadRequest(text='火山播报缺少语音密钥')
         use_local = local if local is not None and backend == getattr(local, 'backend', 'local') else None
         if backend == 'mlx' and (config.separation_backend != 'off' or config.identity_mode == 'voiceprint'):
@@ -5356,7 +5357,11 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         if config.separation_backend != 'off' and backend != 'qwen' and not config.api_key:
             raise web.HTTPBadRequest(text='当前后端分离音轨转写需要JSHI_VOICE_API_KEY')
         cleanup_stage = ""
-        ws = web.WebSocketResponse(max_msg_size=128 * 1024, heartbeat=20)
+        if phone_peer is not None:
+            from .phone_device import PhoneCallSocket
+            ws = PhoneCallSocket(max_msg_size=1024, heartbeat=20)
+        else:
+            ws = web.WebSocketResponse(max_msg_size=128 * 1024, heartbeat=20)
         conversation = None
         receiver = None
         loop_watch = None
@@ -5391,7 +5396,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                 speakers = use_local.speakers if use_local else (online_speakers or (local.speakers if local else None))
                 if backend == 'mlx':
                     speakers = None
-                selected_model = request.query.get('speaker_model', '')
+                selected_model = options.get('speaker_model', '')
                 if selected_model:
                     if not speaker_models or selected_model not in speaker_models:
                         raise ValueError('所选声纹模型不可用')
@@ -5438,7 +5443,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                     environment_idle_s=config.environment_idle_s,
                     personal_speakers=personal_speakers, audio_preparer=preparer,
                     utterance_material=config.utterance_material,
-                    session_id=request.query.get("session") or None)
+                    session_id=options.get("session") or None)
                 conversation.phone_screen_available = lambda: phone_displays.target(device_id)
                 active_conversation = conversation
                 conversation.record('capture_device', {'source': source.kind, 'device_id': source.device_id,
@@ -5666,7 +5671,9 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                 loop_watch = asyncio.create_task(watch_event_loop(conversation.record))
                 capture.accepting = True
                 if peer:
-                    await peer.attach(capture, ws)
+                    await peer.attach(capture, ws, handset_control=phone_peer is not None)
+                    if video:
+                        await peer.camera(True)
                 await conversation.emit("ready", output_device="phone" if peer else "desktop", stream=capture.controller_token if peer else capture.token, capture_id=capture.capture_id, session_id=conversation.session_id, identity_mode="local" if use_local or backend == "mlx" else config.identity_mode,
                     continuous_speaker_analysis=('disabled' if config.continuous_analysis == 'off' else
                         ('shadow' if config.continuous_analysis == 'shadow' else 'enabled') if audio_timeline else 'unavailable'),
@@ -5719,7 +5726,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                         if kind == 'preview_signal' and peer:
                             if peer.camera_token and payload.get('camera') == peer.camera_token:
                                 await peer.socket.send_json({'type':'preview_signal','camera':peer.camera_token,
-                                    'id':payload.get('id'),'sdp':payload.get('sdp')})
+                                    'id':payload.get('id'),'sdp':payload.get('sdp'),'candidate':payload.get('candidate')})
                             continue
                         if kind == 'device_camera' and peer:
                             await peer.camera(payload.get('enabled') is True)
@@ -6049,11 +6056,13 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         if getattr(visual, 'field_organizer', None) is not None:
             visual.field_organizer.on_commit = arrival.on_field_committed
         submit_frame = install_vision(app, process, subject_id, arrival.deliver, captures=captures,
+                                     send_gaze=phone_displays.send_gaze if phone_listener else None,
                                      record_presence=arrival.record_presence)
     if phone_listener is not None:
         from .phone_device import install_listener
         install_listener(app, phone_listener, devices, submit_frame, visual.config if visual else None,
-                         captures=captures, displays=phone_displays)
+                         captures=captures, displays=phone_displays, start_call=connection,
+                         certificate_root=process.repository.path.parent/'phone-tls')
     return app
 
 

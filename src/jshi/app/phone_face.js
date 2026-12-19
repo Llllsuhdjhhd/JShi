@@ -1,158 +1,143 @@
 'use strict';
 
-const PHONE_FACE_STATES = {
-  wait:'等待', idle:'平静', listen:'聆听', think:'思考', speak:'说话', happy:'微笑',
-  curious:'疑惑', concerned:'关切', surprised:'惊讶', sleep:'休息'
-};
-const PHONE_FACE_GESTURES = {blink:420, wink:680, nod:880, shake:880};
-const PHONE_FACE_GESTURE_LABELS = {blink:'眨眼', wink:'单眨', nod:'点头', shake:'摇头'};
-
-function drawPhoneFace(canvas, mood, gesture, elapsed, motion) {
-  const ratio = Math.min(2, window.devicePixelRatio || 1);
-  const width = Math.round(canvas.clientWidth * ratio);
-  const height = Math.round(canvas.clientHeight * ratio);
-  if (!width || !height) return;
-  if (canvas.width !== width || canvas.height !== height) {
-    canvas.width = width;
-    canvas.height = height;
-  }
-  const ctx = canvas.getContext('2d');
-  const unit = Math.max(1, Math.floor(Math.min(width / 45, height / 23)));
-  const x = Math.round((width - 42 * unit) / 2);
-  const y = Math.round((height - 21 * unit) / 2);
-  const seconds = elapsed / 1000;
-  const wave = motion ? Math.sin(seconds * 7) : 0;
-  const waiting = motion && mood === 'wait';
-  const waitPhase = seconds % 12;
-  const glance = waiting && waitPhase >= 4.2 && waitPhase < 5.5 ? -1 :
-    waiting && waitPhase >= 7.5 && waitPhase < 8.9 ? 1 : 0;
-  const offsetX = gesture === 'shake' ? motion ? Math.round(Math.sin(seconds * 30) * 2) : 1 : 0;
-  const offsetY = gesture === 'nod' ? motion ? Math.round(Math.sin(seconds * 5) * 2) : 1 : 0;
-  const glow = {happy:'#a3ffce', sleep:'#6caaad', curious:'#a2bdff', concerned:'#ffcd92',
-    surprised:'#dbf7ff', think:'#a0c4ff', listen:'#adffed'}[mood] || '#89ffe6';
-  const cell = (column, row, w, h, color) => {
-    ctx.fillStyle = color;
-    ctx.fillRect(x + column * unit, y + row * unit, w * unit, h * unit);
-  };
-  const pixel = (column, row, w = 1, h = 1, color = glow) =>
-    cell(column + offsetX, row + offsetY, w, h, color);
-  ctx.fillStyle = '#000';
-  ctx.fillRect(0, 0, width, height);
-  const slowBlink = waiting && ((waitPhase > 2.8 && waitPhase < 3.03) ||
-    (waitPhase > 10 && waitPhase < 10.18));
-  const blink = gesture === 'blink' || slowBlink ||
-    (motion && mood !== 'wait' && seconds % 5.7 > 5.55);
-  for (const [index, eye] of [8, 27].entries()) {
-    const wink = gesture === 'wink' && index === 1;
-    const think = mood === 'think' && index === 1;
-    if (mood === 'sleep' || blink || wink) {
-      pixel(eye, 9, 7, 1);
-      pixel(eye + 2, 10, 3, 1);
-    } else if (mood === 'happy') {
-      pixel(eye, 9, 2, 1);
-      pixel(eye + 2, 8, 3, 1);
-      pixel(eye + 5, 9, 2, 1);
-    } else {
-      const top = think ? 9 : mood === 'surprised' ? 7 : mood === 'curious' && index === 1 ? 8 : 8;
-      const h = think ? 2 : mood === 'surprised' ? 4 : 3;
-      pixel(eye + 1, top, 5, h);
-      const pupil = mood === 'curious' || mood === 'think' ? 4 : 3 + glance;
-      pixel(eye + pupil, top + 1, 2, Math.min(2, h - 1), '#164a4d');
-      pixel(eye + pupil, top + 1, 1, 1, '#f0fff6');
-      if (mood === 'concerned') pixel(eye + (index ? 0 : 4), top - 2, 3, 1);
-    }
-  }
-  for (const cheek of [5, 35]) {
-    pixel(cheek, 13, 2, 1, mood === 'happy' ? '#62bda5' : '#284d4e');
-  }
-  if (mood === 'speak' || mood === 'surprised') {
-    const open = mood === 'surprised' ? 4 : Math.round(2.5 + wave * 1.5);
-    pixel(19, 14, 4, 1);
-    pixel(18, 15, 6, open);
-    pixel(19, 15 + open, 4, 1);
-    pixel(19, 15, 4, open, '#194341');
-  } else if (mood === 'happy' || mood === 'listen') {
-    pixel(17, 14, 1, 2);
-    pixel(24, 14, 1, 2);
-    pixel(18, 16, 6, 1);
-  } else if (mood === 'think') {
-    for (let i = 0; i < 3; i++) pixel(18 + i * 2, 16, 1, 1,
-      Math.floor(seconds * 2) % 3 === i || !motion ? glow : '#427271');
-  } else {
-    pixel(mood === 'curious' ? 21 : 19, 16, mood === 'sleep' ? 4 : 5, 1);
-  }
-}
-
 class PhoneFace {
-  constructor(ui, {paired, goToPair}) {
+  constructor(ui, {paired, goToPair, camera, activity, gazeSupported, mediaWarning}) {
     this.ui = ui;
     this.paired = paired;
-    this.goToPair = goToPair;
+    this.camera = camera;
+    this.gazeSupported = gazeSupported;
+    this.activity = activity;
+    this.mediaWarning = mediaWarning;
     this.view = '';
     this.selected = 'wait';
     this.motion = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    for (const [id, label] of Object.entries(PHONE_FACE_STATES)) {
-      const button = document.createElement('button');
-      button.textContent = label;
-      button.dataset.mood = id;
-      button.setAttribute('aria-pressed', String(id === this.selected));
+    this.model = 'body';
+    this.remote = true;
+    try {
+      if (localStorage.getItem('phone.model') === 'face') this.model = 'face';
+      if (localStorage.getItem('phone.orientation') === 'auto') ui('faceOrientation').value = 'auto';
+      this.remote = localStorage.getItem('phone.remote') !== 'false';
+      ui('faceGaze').checked = localStorage.getItem('phone.gaze') !== 'false';
+    } catch {}
+    for (const button of document.querySelectorAll('[data-model]')) {
       button.onclick = () => {
-        this.selected = id;
-        for (const preset of ui('facePresets').querySelectorAll('[data-mood]')) {
-          preset.setAttribute('aria-pressed', String(preset === button));
-        }
-        this.setExpression(id);
+        this.model = button.dataset.model;
+        this.save('model',this.model);
+        this.mark('[data-model]', 'model', this.model);
+        if (this.view === 'display') this.tools(false);
       };
-      ui('facePresets').appendChild(button);
     }
-    for (const [id, label] of Object.entries(PHONE_FACE_GESTURE_LABELS)) {
-      const button = document.createElement('button');
-      button.textContent = label;
-      button.onclick = () => this.setExpression(id);
-      ui('facePresets').appendChild(button);
+    this.mark('[data-model]', 'model', this.model);
+    for (const button of document.querySelectorAll('[data-group]')) {
+      button.onclick = () => this.presets(button.dataset.group);
     }
-    ui('faceOptions').onclick = () => this.show('settings');
-    ui('faceBack').onclick = () => this.show('');
+    this.presets('state');
+    ui('faceOrientation').onchange = () => this.save('orientation',ui('faceOrientation').value);
+    ui('faceOptions').onclick = () => this.enter();
+    ui('faceBack').onclick = ui('faceDebug').onclick = ui('faceConfirm').onclick = () => this.show('');
     ui('faceEnter').onclick = () => this.enter();
     ui('faceExit').onclick = () => this.show('settings');
     ui('faceRemote').onchange = () => {
-      if (ui('faceRemote').checked && !paired()) {
+      this.setRemote(ui('faceRemote').checked);
+      if (this.remote && !paired()) {
         this.show('');
         goToPair();
       }
       this.status();
     };
-    ui('faceDisplay').addEventListener('pointerup', event => {
-      if (!event.isPrimary || event.button !== 0 || event.target === ui('faceExit')) return;
-      const now = performance.now();
-      const previous = this.lastTap;
+    ui('faceGaze').onchange = () => this.save('gaze', ui('faceGaze').checked);
+    ui('faceCanvas').addEventListener('pointerup', event => {
+      if (!event.isPrimary || event.button !== 0) return;
+      const now = performance.now(), previous = this.lastTap;
       if (previous && now - previous.time <= 440 &&
           Math.hypot(event.clientX - previous.x, event.clientY - previous.y) <= 48) {
         this.show('settings');
       } else {
         this.lastTap = {time:now, x:event.clientX, y:event.clientY};
+        this.tools(!ui('faceTools').classList.contains('visible'));
       }
     });
     document.addEventListener('keydown', event => {
       if (event.key === 'Escape' && this.view) this.show(this.view === 'display' ? 'settings' : '');
     });
+    document.addEventListener('fullscreenchange', () => {
+      if (this.full && !document.fullscreenElement && this.view === 'display') this.show('settings');
+      this.full = document.fullscreenElement === ui('faceDisplay');
+    });
+    const suspend = () => {
+      this.stopLink();
+      this.releaseWake();
+      this.tools(false);
+    };
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) {
-        this.stopLink();
-        this.releaseWake();
-      } else if (this.view === 'display') {
+      if (document.hidden) suspend();
+      else if (this.view === 'display') {
         this.link();
         this.keepAwake();
       }
     });
-    window.addEventListener('pagehide', () => { this.stopLink(); this.releaseWake(); });
+    window.addEventListener('pagehide', suspend);
   }
 
-  status(message) {
-    this.ui('faceConnection').textContent = message ||
-      (this.ui('faceRemote').checked
-        ? this.paired() ? '进入全屏后连接匠石' : '先输入主机的配对码'
-        : '本机表情可离线使用');
+  save(key, value) {
+    try { localStorage.setItem('phone.'+key, String(value)); } catch {}
+  }
+
+  setRemote(enabled) {
+    this.remote = enabled;
+    this.save('remote',enabled);
+  }
+
+  mark(selector, key, id) {
+    for (const button of document.querySelectorAll(selector)) {
+      button.setAttribute('aria-pressed', String(button.dataset[key] === id));
+    }
+  }
+
+  presets(group) {
+    this.mark('[data-group]', 'group', group);
+    const container = this.ui('facePresets');
+    container.replaceChildren();
+    const gestures = group === 'gesture';
+    const options = gestures ? Object.entries(PHONE_FACE_GESTURES) :
+      Object.entries(PHONE_FACE_STATES).filter(([id]) => (group === 'state') ===
+        ['wait','idle','listen','think','speak','sleep'].includes(id));
+    for (const [id, value] of options) {
+      const button = document.createElement('button');
+      button.textContent = gestures ? value[0] : value;
+      if (!gestures) button.dataset.mood = id;
+      button.onclick = () => {
+        if (!gestures) {
+          this.selected = id;
+          this.mark('[data-mood]', 'mood', id);
+        }
+        this.actor.play(id, performance.now());
+      };
+      container.appendChild(button);
+    }
+    this.mark('[data-mood]', 'mood', this.selected);
+  }
+
+  status() {
+    const ui = this.ui;
+    const linked = this.remote && this.paired();
+    ui('faceRemote').checked = linked;
+    ui('faceGaze').disabled = !linked || !this.gazeSupported();
+    ui('faceGazeHint').textContent = !linked ? '开启动作联动后可用。' : !this.gazeSupported() ?
+      '主机未开启人脸或人体检测。' : '前置镜头传送中，跟随画面中单个人的位置。';
+    ui('faceConnection').textContent = linked ? '全屏时自动联动，预览仅在本机显示。' :
+      this.paired() ? '使用本机选定的表情。' : '可离线显示，打开联动需先配对。';
+    if (this.view === 'display') this.link();
+  }
+
+  tools(visible) {
+    clearTimeout(this.hideControls);
+    const bar = this.ui('faceTools');
+    bar.classList.toggle('visible',visible);
+    if (visible) this.hideControls = setTimeout(() => this.tools(false),3200);
+    else if (bar.contains(document.activeElement) && !document.activeElement.matches(':focus-visible')) {
+      document.activeElement.blur();
+    }
   }
 
   enter() {
@@ -163,8 +148,20 @@ class PhoneFace {
         if (this.view !== 'display' && document.fullscreenElement === display) {
           document.exitFullscreen().catch(() => {});
         }
-      }).catch(() => {});
+      }).catch(() => {}); // The fixed surface also fills browsers without native fullscreen.
     }
+  }
+
+  updateMediaNotice() {
+    const warning = this.mediaWarning();
+    if (warning !== null) this.hadDevice = true;
+    const text = !this.ui('confirmFrame').hidden ? '画面已暂停，返回调试确认取景' :
+      warning ?? (this.hadDevice ? '设备已断开，返回调试重连' : '');
+    if (text === this.lastNotice) return;
+    this.lastNotice = text;
+    const button = this.ui('faceConfirm');
+    if (text) button.textContent = text;
+    button.hidden = !text;
   }
 
   show(view) {
@@ -173,63 +170,88 @@ class PhoneFace {
     ui('app').inert = !!view;
     ui('faceSettings').hidden = view !== 'settings';
     ui('faceDisplay').hidden = view !== 'display';
+    ui('faceSurface').classList.toggle('landscape', ui('faceOrientation').value === 'landscape');
     this.lastTap = null;
     cancelAnimationFrame(this.frame);
-    this.frame = null;
-    this.setExpression(this.selected);
-    if (view) {
-      const canvas = ui(view === 'display' ? 'faceCanvas' : 'facePreview');
-      let last = -Infinity;
-      const update = now => {
-        if (now - last >= 45) {
-          if (now >= this.until) this.setExpression(this.resting);
-          drawPhoneFace(canvas, this.mood, this.gesture, Math.max(0, now - this.started), this.motion);
-          last = now;
-        }
-        this.frame = requestAnimationFrame(update);
-      };
-      this.frame = requestAnimationFrame(update);
-      if (view === 'settings') ui('faceEnter').focus({preventScroll:true});
-    } else {
-      ui('faceOptions').focus({preventScroll:true});
-    }
+    this.tools(view === 'display');
     if (view === 'display') {
-      this.link();
+      this.updateMediaNotice();
       this.keepAwake();
     } else {
       if (document.fullscreenElement === ui('faceDisplay')) document.exitFullscreen().catch(() => {});
       this.stopLink();
       this.releaseWake();
-      this.status();
+      ui(view ? 'faceEnter' : 'faceOptions').focus({preventScroll:true});
     }
+    this.status();
+    if (!view) {
+      this.hadDevice = false;
+      return;
+    }
+    const canvas = ui(view === 'display' ? 'faceCanvas' : 'facePreview');
+    this.actor = new RobotPerformance(this.linked() ? 'wait' : this.selected, this.motion);
+    let last = -Infinity;
+    const update = now => {
+      if (now-last >= (this.motion ? 31 : 100)) {
+        const live = this.linked();
+        const gaze = live ? this.direction() : null;
+        const pose = this.actor.sample(now, live ? this.activity() : {}, gaze);
+        drawPhoneRobot(canvas, this.model, pose);
+        if (view === 'display') this.updateMediaNotice();
+        last = now;
+      }
+      this.frame = requestAnimationFrame(update);
+    };
+    this.frame = requestAnimationFrame(update);
   }
 
-  setExpression(expression, duration) {
-    this.started = performance.now();
-    this.gesture = Object.hasOwn(PHONE_FACE_GESTURES, expression) ? expression : '';
-    this.mood = this.gesture ? this.mood || this.selected : expression;
-    if (!this.gesture && !duration) this.resting = expression;
-    this.until = this.started + (duration || PHONE_FACE_GESTURES[this.gesture] || Infinity);
+  linked() {
+    return this.view === 'display' && this.ui('faceRemote').checked && this.paired();
+  }
+
+  direction() {
+    const camera = this.camera, gaze = this.gaze;
+    if (!gaze?.point || !camera.sending || camera.actualLens !== 'user' ||
+        gaze.at < camera.sendingSince || Date.now()/1000 - gaze.at > 2.4) return null;
+    // The sent canvas is unmirrored. Match the viewer once, then undo CSS rotation.
+    const x = 1-2*gaze.point[0], y = 2*gaze.point[1]-1;
+    const rotated = this.ui('faceOrientation').value === 'landscape' &&
+      window.matchMedia('(orientation: portrait)').matches;
+    return rotated ? {x:y,y:-x} : {x,y};
   }
 
   apply(message) {
+    if (!this.linked()) return;
+    if (message.type === 'gaze') {
+      const {at, point} = message, now = Date.now()/1000;
+      if (!this.gazeSupported() || !this.ui('faceGaze').checked || !this.camera.sending || this.camera.actualLens !== 'user' ||
+          !Number.isFinite(at) || at < this.camera.sendingSince || at <= this.gaze?.at || now-at > 1.2 || at > now+.25 ||
+          !(point === null || (Array.isArray(point) && point.length === 2 &&
+            point.every(n => Number.isFinite(n) && n >= 0 && n <= 1)))) return;
+      this.gaze = {at, point};
+      return;
+    }
     const {expression, duration_ms:duration} = message;
-    if (this.view !== 'display' || message.type !== 'expression' ||
-        !(Object.hasOwn(PHONE_FACE_STATES, expression) || Object.hasOwn(PHONE_FACE_GESTURES, expression)) ||
+    if (message.type !== 'expression' || typeof expression !== 'string' ||
         (duration !== undefined && (!Number.isInteger(duration) || duration < 100 || duration > 120000))) return;
-    this.setExpression(expression, duration);
+    this.actor.play(expression, performance.now(), duration);
   }
 
   link() {
-    if (this.view !== 'display' || document.hidden || this.socket || !this.ui('faceRemote').checked || !this.paired()) return;
-    const socket = this.socket = new WebSocket('wss://' + location.host + '/expression-link');
+    if (!this.linked() || document.hidden || this.socket) return;
+    const path = '/expression-link' + (this.ui('faceGaze').checked && this.gazeSupported() ? '?gaze=1' : '');
+    const socket = this.socket = new WebSocket('wss://' + location.host + path);
+    socket.onopen = () => {
+      if (this.socket === socket) this.ui('faceLink').textContent = '';
+    };
     socket.onmessage = event => {
       if (this.socket !== socket) return;
       try { this.apply(JSON.parse(event.data)); } catch {}
     };
     socket.onclose = () => {
       if (this.socket !== socket) return;
-      this.socket = null;
+      this.socket = this.gaze = null;
+      this.ui('faceLink').textContent = '动作连接中断，正在重连…';
       this.reconnect = setTimeout(() => this.link(), 3000);
     };
   }
@@ -237,7 +259,8 @@ class PhoneFace {
   stopLink() {
     clearTimeout(this.reconnect);
     const socket = this.socket;
-    this.socket = null;
+    this.socket = this.gaze = null;
+    this.ui('faceLink').textContent = '';
     socket?.close();
   }
 

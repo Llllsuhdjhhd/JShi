@@ -20,8 +20,24 @@ from tests.test_voice import FakeCloud, process
 from tests.test_voice_transport import Local
 
 
-def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path):
+def test_phone_entry_keeps_the_lan_address(tmp_path):
+    with pytest.raises(SystemExit):
+        PhoneListener.from_args(SimpleNamespace(phone='192.0.2.1', phone_port=8766, port=8765,
+                                                phone_cert=None, phone_key=None, data_dir=tmp_path))
+    with pytest.raises(SystemExit):
+        PhoneListener.from_args(SimpleNamespace(phone='phone.example', phone_port=9443, port=8765,
+                                                phone_cert=None, phone_key=None, data_dir=tmp_path))
+    local = PhoneListener.from_args(SimpleNamespace(phone='127.0.0.1', phone_port=8766, port=8765,
+                                                    phone_cert=None, phone_key=None, data_dir=tmp_path))
+    assert local.bind == '127.0.0.1' and local.url == 'https://127.0.0.1:8766/'
+
+
+def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path, monkeypatch):
     from PIL import Image
+    from jshi.app import phone_device
+
+    displays = phone_device.PhoneExpressionDisplays()
+    monkeypatch.setattr(phone_device, 'PhoneExpressionDisplays', lambda: displays)
 
     class Vision(VisionService):
         def submit(self, subject, data, captured, source, *, clock):
@@ -60,17 +76,18 @@ def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path):
                 async with phone.post(root+'/pair', data=code, headers=headers, ssl=trust) as r:
                     return r.status
 
-            assert '启用手机设备' in (await get('/'))[1]
-            assert '进入全屏表情' in (await get('/'))[1]
-            for path in ('/phone.css', '/phone_face.js', '/phone_face.css', '/phone_offline.js', '/phone.webmanifest'):
+            _, home = await get('/')
+            assert '启用手机设备' in home and '进入全屏表情' in home
+            assert home.index('/phone_robot.js') < home.index('/phone_face.js')
+            status, worker = await get('/phone_offline.js')
+            assert status == 200 and '/phone_robot.js' in worker
+            for path in ('/phone.css', '/phone_robot.js', '/phone_face.js', '/phone_face.css', '/phone.webmanifest'):
                 assert (await get(path))[0] == 200
             assert (await get('/api/debug'))[0] == 404
-            with pytest.raises(WSServerHandshakeError) as denied:
-                await phone.ws_connect(root+'/device-link', headers=origin, ssl=trust)
-            assert denied.value.status == 401
-            with pytest.raises(WSServerHandshakeError) as denied:
-                await phone.ws_connect(root+'/expression-link', headers=origin, ssl=trust)
-            assert denied.value.status == 401
+            for path in ('/device-link', '/expression-link', '/expression-link?gaze=1'):
+                with pytest.raises(WSServerHandshakeError) as denied:
+                    await phone.ws_connect(root+path, headers=origin, ssl=trust)
+                assert denied.value.status == 401
             assert await pair(listener.code, {'Origin':'https://other.invalid'}) == 403
             assert await pair('bad', origin) == 400
             wrong_code = f'{(int(listener.code)+1)%100_000_000:08d}'
@@ -102,8 +119,12 @@ def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path):
                 assert status == 202
                 face_id = json.loads(body)['device_id']
                 assert await face.receive_json(timeout=2) == {'type':'expression','expression':'nod'}
-                assert (await expression({'device_id':face_id, 'expression':'wait'}))[0] == 202
-                assert await face.receive_json(timeout=2) == {'type':'expression','expression':'wait'}
+                # An ordinary display must see its next command, never a position.
+                gaze = {'type':'gaze', 'point':[.2,.6], 'at':time()}
+                await displays.send_gaze(face_id, gaze)
+                for name in ('wait', 'wave', 'excited'):
+                    assert (await expression({'device_id':face_id, 'expression':name}))[0] == 202
+                    assert await face.receive_json(timeout=2) == {'type':'expression','expression':name}
                 from jshi.models import ModelResponse, ResponseItem, ResponsePlan
                 from tests.test_voice import Model
                 class ActionModel(Model):
@@ -132,6 +153,11 @@ def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path):
                 finally:
                     process.cognition = previous
             assert (await expression({'expression':'nod'}))[0] == 409
+            async with phone.ws_connect(root+'/expression-link?gaze=1', headers=origin, ssl=trust) as face:
+                # Even a sole opted-in display must not receive another phone's measurements.
+                await displays.send_gaze('other-device', {**gaze, 'point':[.9,.3]})
+                await displays.send_gaze(face_id, gaze)
+                assert await face.receive_json(timeout=2) == gaze
 
             async def desktop_frame(token, source='browser'):
                 async with desktop.post('/api/vision/frame', data=data.getvalue(),
@@ -268,6 +294,119 @@ def test_paired_device_audio_camera_reconnect_and_shutdown(process, tmp_path):
         with pytest.raises(OSError):
             await asyncio.open_connection('127.0.0.1',args.phone_port)
     asyncio.run(run())
+
+
+def test_optional_remote_phone_calls_alongside_lan(process, tmp_path, monkeypatch):
+    from aiohttp import web
+    from PIL import Image
+
+    ip = '100.75.10.11'
+    listener = PhoneListener.from_args(SimpleNamespace(phone='127.0.0.1', phone_port=unused_port(),
+        port=0, phone_cert=None, phone_key=None, data_dir=tmp_path))
+    remote_port = unused_port()
+    lan = listener.url.rstrip('/')
+    lan_ca = tmp_path/'phone-tls'/'127.0.0.1'/'iphone-ca.cer'
+    original_ca = lan_ca.read_bytes()
+    site = web.TCPSite
+    saved = tmp_path/'phone-tls'/'remote-ip'
+    saved.write_text(ip)
+    tailscale_online = False
+
+    def loopback_site(runner, host, port, **kwargs):
+        if host == ip:
+            if not tailscale_online:
+                raise OSError('test Tailscale interface offline')
+            return site(runner, '127.0.0.1', remote_port, **kwargs)
+        return site(runner, host, port, **kwargs)
+    monkeypatch.setattr(web, 'TCPSite', loopback_site)
+    config = VisionConfig(enabled=True, sample_seconds=.5, cloud_enabled=False)
+    process.vision = VisionService(VisionStore(tmp_path/'vision', config), config)
+
+    async def run():
+        nonlocal tailscale_online
+        app = create_app(process,'stone',VoiceConfig(''),local=Local(),local_tts=FakeCloud(),phone_listener=listener)
+        async with (
+            TestClient(TestServer(app)) as desk,
+            ClientSession(cookie_jar=CookieJar(unsafe=True)) as local,
+            ClientSession(cookie_jar=CookieJar(unsafe=True)) as phone,
+        ):
+            origin = {'Origin':str(desk.make_url('/')).rstrip('/')}
+            settings = await (await desk.get('/api/phone-remote')).json()
+            assert settings['address'] == ip and settings['error'] and not settings['url']
+            local_options = dict(ssl=ssl.create_default_context(cadata=original_ca), headers={'Origin':lan})
+            assert (await local.get(lan+'/api/device', **local_options)).status == 200
+            tailscale_online = True
+            async with desk.post('/api/phone-remote', data=ip) as denied:
+                assert denied.status == 403
+            async with desk.post('/api/phone-remote', data=ip, headers=origin) as enabled:
+                assert (await enabled.json())['url'] == f'https://{ip}:{listener.port}/'
+            assert (tmp_path/'phone-tls'/'remote-ip').read_text() == ip
+            assert lan_ca.read_bytes() == original_ca
+            remote = f'https://127.0.0.1:{remote_port}'
+            cert = await (await desk.get('/phone-remote-ca.cer')).read()
+            remote_options = dict(server_hostname=ip, ssl=ssl.create_default_context(cadata=cert),
+                                  headers={'Origin':remote})
+            assert (await local.get(lan+'/device-call?mode=voice', **local_options)).status == 404
+            assert (await phone.get(remote+'/device-call?mode=voice', **remote_options)).status == 401
+            assert (await phone.get(remote+'/api/phone-remote', **remote_options)).status == 404
+            for client, url, options in [(local, lan, local_options), (phone, remote, remote_options)]:
+                async with client.post(url+'/pair', data=listener.code, **options) as paired:
+                    assert paired.status == 200
+            async with (
+                local.ws_connect(lan+'/device-link?playback=1', **local_options) as lan_link,
+                phone.ws_connect(remote+'/device-link?playback=1', **remote_options) as device,
+            ):
+                lan_id = (await lan_link.receive_json(timeout=2))['device_id']
+                assert (await device.receive_json(timeout=2))['type'] == 'available'
+                assert (await (await desk.get('/api/capture-sources')).json())['phones'] == [lan_id]
+                for mode in ('voice', 'video'):
+                    async with phone.ws_connect(remote+'/device-call?mode='+mode, **remote_options) as control:
+                        start = await device.receive_json(timeout=3)
+                        assert start['type'] == 'start'
+                        assert await control.receive_json(timeout=3) == {'type':'ready'}
+                        if mode == 'video':
+                            camera = await device.receive_json(timeout=2)
+                            image = BytesIO()
+                            Image.new('RGB',(24,32),'black').save(image,format='JPEG')
+                            headers = {**remote_options['headers'], 'X-Device-Stream':start['stream'],
+                                'X-Device-Camera':camera['camera'], 'X-Device-Lens':'environment',
+                                'X-Captured-At':str(time()), 'X-Clock-Offset':'0', 'Content-Type':'image/jpeg'}
+                            async with phone.post(remote+'/api/device/frame', data=image.getvalue(),
+                                    **(remote_options | {'headers':headers})) as accepted:
+                                assert accepted.status == 202
+                        else:
+                            await device.send_json({'type':'started','stream':start['stream']})
+                            await device.send_bytes(bytes(640))
+                            audio = []
+                            while not audio or audio[-1]['type'] != 'audio_end':
+                                audio.append((await device.receive_json(timeout=5))['event'])
+                            assert any(event.get('pcm') for event in audio)
+                        with pytest.raises(WSServerHandshakeError) as busy:
+                            await desk.ws_connect('/voice?source='+lan_id, headers=origin)
+                        assert busy.value.status == 409
+                        await control.send_json({'type':'end'})
+                        assert (await device.receive_json(timeout=2))['type'] == 'standby'
+                        async for _ in control:
+                            pass
+                    for _ in range(100):
+                        if not (await (await desk.get('/status')).json())['busy']:
+                            break
+                        await asyncio.sleep(.01)
+                    else:
+                        pytest.fail('外出通话没有释放采集位置')
+                async with desk.post('/api/phone-remote', data='', headers=origin) as disabled:
+                    assert (await disabled.json())['url'] == ''
+                assert not (tmp_path/'phone-tls'/'remote-ip').exists()
+                assert (await (await desk.get('/api/capture-sources')).json())['phones'] == [lan_id]
+                async with desk.ws_connect('/voice?source='+lan_id, headers=origin) as control:
+                    assert (await lan_link.receive_json(timeout=3))['type'] == 'start'
+                    assert (await control.receive_json(timeout=3))['type'] == 'ready'
+                    await control.send_json({'type':'end'})
+        for port in (listener.port, remote_port):
+            with pytest.raises(OSError):
+                await asyncio.open_connection('127.0.0.1', port)
+
+    asyncio.run(asyncio.wait_for(run(), 30))
 
 
 def test_new_source_uses_the_same_exclusive_capture_slot():

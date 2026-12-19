@@ -85,7 +85,7 @@ LOOK_FORMAT = (
 
 QUICK_LEVELS = ('无明显变化', '一般变化', '紧急切换')
 QUICK_LOOK_FORMAT = (
-    '把这约两秒发生了什么、末图是什么样写在“观察”里，一句话，30字左右，最多40字。'
+    '把这约两秒发生了什么、末图是什么样写在“观察”里，一句话，最多50字。'
     '末图人物只按最后一张图判断：看见人体、脸或肢体填可见，只有物件填未见，完全遮挡填看不清。'
     '变动级别选无明显变化、一般变化或紧急切换：镜头微晃、普通坐姿或背景与人无实质变动一律选无明显变化（无明显变化时下游将跳过整理）；'
     '仅在突然换场、明显人物更替或明显画面冲突时选紧急切换，转身、短暂遮挡、轨迹换号或人走到门旁都不算紧急切换。'
@@ -97,7 +97,7 @@ QUICK_LOOK_FORMAT = (
 def quick_look_schema(image_count=5):
     index = {'type':'integer','minimum':1,'maximum':image_count}
     fields = {
-        '观察':{'type':'string','maxLength':60},
+        '观察':{'type':'string','maxLength':50},
         '末图人物':{'type':'string','enum':list(VISIBILITY)},
         '变动级别':{'type':'string','enum':list(QUICK_LEVELS)},
         '对匠石示意':{'type':'string','maxLength':45},
@@ -128,7 +128,7 @@ def parse_look(text, window, *, anchors=(), summary=None):
     observation = observation.strip()[:80]
     groups = anchors or [(sample.frame,) for sample in window]
     if '末图人物' in answer and '变动级别' in answer:
-        observation = observation[:60]
+        observation = observation[:50]
         visibility = answer.get('末图人物')
         level = answer.get('变动级别')
         indices = answer.get('依据图号')

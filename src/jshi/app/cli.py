@@ -360,7 +360,7 @@ def _parser() -> argparse.ArgumentParser:
     voice.add_argument("subject_id", nargs="?", default=None)
     voice.add_argument("--port", type=int, default=8765)
     for device_command in (voice, visual):
-        device_command.add_argument('--phone', metavar='LAN_IP', help='启用独立的局域网 HTTPS 手机设备入口')
+        device_command.add_argument('--phone', metavar='IP', help='启用手机入口。填写本机当前的局域网 IP')
         device_command.add_argument('--phone-port', type=int, default=8766)
         device_command.add_argument('--phone-cert', type=Path, help='手机信任的服务证书 PEM')
         device_command.add_argument('--phone-key', type=Path, help='服务证书私钥 PEM')

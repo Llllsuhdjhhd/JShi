@@ -46,7 +46,7 @@ header button,#closeSettings{width:44px;padding:0;border-radius:50%;background:#
 #code{width:100%;height:60px;text-align:center;padding-left:calc(.32em + 14px);letter-spacing:.32em;
   font-size:25px;font-weight:550;font-variant-numeric:tabular-nums;background:#0f191f;border-color:#40505c}
 #code::placeholder{color:#465760}
-#gate .primary{width:100%;min-height:54px}
+#gate .primary,#callControls button{width:100%;min-height:54px}
 #pair .text{color:#b6c8ce;background:transparent;border:none;font-size:14px}
 #stage{position:absolute;inset:0;display:grid;place-items:center;overflow:hidden;container-type:size;background:black}
 #sensor{position:absolute;width:1px;height:1px;pointer-events:none;opacity:.001}
@@ -62,7 +62,9 @@ header button,#closeSettings{width:44px;padding:0;border-radius:50%;background:#
 #notice:empty{display:none}
 #maskTools{width:100%;gap:8px;font-size:14px}
 #maskTools span{flex:1;color:#c2d0d8}
-footer{display:flex;justify-content:space-evenly;align-items:center;width:min(100%,490px);margin:0 auto;gap:3px;padding:12px 0 2px}
+footer,#callControls{display:flex;justify-content:space-evenly;align-items:center;width:min(100%,490px);margin:0 auto}
+#callControls{gap:12px;padding-bottom:10px}
+footer{gap:3px;padding:12px 0 2px}
 footer button{flex:1;flex-direction:column;gap:7px;min-width:0;max-width:100px;padding:0;background:none;border:0;font-size:12px;white-space:nowrap;color:#d9e4ea}
 .disc{position:relative;display:grid;place-items:center;width:clamp(48px,14vw,60px);aspect-ratio:1;border-radius:50%;background:#1c2831;border:1px solid var(--edge);color:#ebf4f6}
 .disc .icon{width:24px;height:24px}
@@ -70,6 +72,8 @@ footer button{flex:1;flex-direction:column;gap:7px;min-width:0;max-width:100px;p
 #mask[aria-pressed=true] .disc{background:#ffd194;color:#5a3300}
 #mute[aria-pressed=true] .disc,#camera[aria-pressed=false] .disc{background:#41262a;color:#ffaaa5}
 #mute[aria-pressed=true] .disc:after,#camera[aria-pressed=false] .disc:after{content:"";position:absolute;height:2px;width:29px;background:currentColor;transform:rotate(45deg);box-shadow:0 2px #41262a}
+#hangUp .disc{background:#e55255;color:white}
+#hangUp svg{transform:rotate(135deg)}
 #settings{padding:0;margin:0;max-height:none;max-width:none;width:100%;height:100%;background:transparent;color:inherit;border:none}
 #settings[open]{display:flex;align-items:flex-end;justify-content:center}
 #settings::backdrop{background:#02060a8f}
@@ -103,9 +107,10 @@ footer button{flex:1;flex-direction:column;gap:7px;min-width:0;max-width:100px;p
   #gate h1{font-size:21px}#pair{gap:5px}#gate .primary,#code{min-height:44px;height:44px}
   #cameraBar{grid-area:3/1/4/2;min-height:26px}
   #actions{grid-area:4/1/5/2}
-  footer{grid-area:2/2/5/3;flex-direction:column;padding:0 0 0 15px;width:auto;margin:0;gap:5px}
+  footer,#callControls{grid-area:2/2/5/3;flex-direction:column;padding:0 0 0 15px;width:auto;margin:0;gap:5px}
   footer button{flex:0 1 auto;font-size:11px;gap:1px;min-height:41px;width:58px}
   footer .disc{width:39px}footer .icon{width:20px;height:20px}
+  #callControls button{min-width:135px}
   #settings[open]{justify-content:flex-end}
   .sheet{border-radius:22px 0 0 22px;max-height:100%;width:min(68%,400px);padding-block:9px max(12px,env(safe-area-inset-bottom))}
   .sheet label,#frameTools,.stats{padding-block:8px}

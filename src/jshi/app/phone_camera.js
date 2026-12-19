@@ -200,9 +200,10 @@ class PhoneCamera {
     ui('maskTools').hidden = !this.drawing;
     ui('stage').hidden = !this.stream;
     ui('camEmpty').hidden = !!this.stream;
-    ui('idleTitle').textContent = busy ? '正在切换画面' : s?.stream ? '语音通话中' : '手机已连接';
+    ui('idleTitle').textContent = busy ? '正在切换画面' : s?.stream ? '语音通话中' :
+      s?.call ? '正在接通' : '手机已连接';
     ui('idleDetail').textContent = busy ? '正在等待镜头就绪' : s?.stream ? '摄像头已关闭' :
-      '在电脑上选择这部手机开始对话';
+      ui('app').classList?.contains?.('mobile-calls') ? '选择下方的通话方式' : '在电脑上选择这部手机开始对话';
     ui('cameraBar').hidden = !hasVideo;
     ui('camState').textContent = this.switching?.restoring ? '恢复原镜头中' : this.switching ? '切换镜头中' : this.opening ? '正在打开' :
       lens + (this.drawing ? ' · 编辑遮蔽' : this.sending ? ' · 传送中' : this.pendingSend ? ' · 等待画面' : ' · 仅预览');
@@ -259,9 +260,10 @@ class PhoneCamera {
     if (this.drag) paintMask(this.ctx,maskRect(this.drag.start,this.drag.end),w,h);
     if (fresh && this.pendingSend && s.camera) {
       this.pendingSend = false;
+      this.sendingSince = captured;
       this.sending = true;
       this.nextAt = 0;
-      if(!this.holdingPreview)this.preview?.publish(c, s.camera);
+      if(!s.call && !this.holdingPreview)this.preview?.publish(c, s.camera);
       this.holdingPreview=false;
       this.startRecording=true;
       this.render();

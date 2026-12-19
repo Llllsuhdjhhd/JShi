@@ -21,8 +21,15 @@ class PhonePlayback {
   }
   reset() {
     for(const item of this.chunks)this.unschedule(item);
-    this.chunks=[];this.reply='';this.paused=false;
+    this.chunks=[];this.reply='';this.paused=false;this.shape=null;
     this.started=new Set();this.ended=new Set();this.completed=new Set();
+  }
+  get speaking() {
+    // The server can finish sending audio long before the last scheduled sample.
+    if(!this.enabled || this.paused || this.context.state!=='running')return false;
+    const now=this.context.currentTime;
+    return this.chunks.some(item=>item.source && item.at<=now &&
+      now<item.at+item.buffer.duration-item.offset);
   }
   receipt(segment,phase) {
     this.acknowledge({type:'played',reply_id:this.reply,segment,phase,
@@ -35,7 +42,8 @@ class PhonePlayback {
     }
   }
   pump() {
-    if(!this.enabled||!this.reply||this.paused||this.blocks.size||this.context.state!=='running')return;
+    if(this.context.state!=='running'){this.shape=null;return;}
+    if(!this.enabled||!this.reply||this.paused||this.blocks.size)return;
     let at=this.context.currentTime;
     // Keep the next chunk scheduled even if the main thread's onended event is late.
     for(const item of this.chunks.slice(0,2)){
@@ -47,6 +55,7 @@ class PhonePlayback {
           if(item.source!==node)return;
           node.disconnect();item.source=null;
           this.chunks.splice(this.chunks.indexOf(item),1);
+          if(!this.speaking)this.shape=null;
           this.markStarted(item);this.complete(item.segment);this.pump();
         };
         node.start(at,item.offset);
@@ -97,7 +106,7 @@ class PhonePlayback {
       case 'segment_end': this.ended.add(m.segment);this.complete(m.segment);break;
       case 'pause':
         if(m.reason_id)this.holds.add(m.reason_id);
-        this.paused=true;this.suspend();break;
+        this.paused=true;this.shape=null;this.suspend();break;
       case 'resume':
         for(const id of m.cleared||[]){this.holds.delete(id);this.blocks.delete(id);}
         this.holds.delete(m.reason_id);

@@ -58,6 +58,111 @@ def test_http_pool_retries_remote_disconnected_on_fresh_socket(monkeypatch):
     assert resp.status == 200
     assert len(calls) == 2
     assert resp.transport['stale_retry'] is True
+    assert resp.transport['first_attempt']['error_type'] == 'RemoteDisconnected'
+    assert 'failed_stage_ms' in resp.transport['first_attempt']
+    assert resp.transport['first_attempt']['error_phase']
+    resp.close()
+
+
+def test_http_pool_retries_when_response_headers_miss_the_deadline(monkeypatch):
+    calls = []
+    timeouts = []
+
+    class FakeResp:
+        status = 200
+        reason = 'OK'
+        headers = {}
+        will_close = False
+
+        def isclosed(self):
+            return True
+
+        def read(self):
+            return b'{}'
+
+        def close(self):
+            pass
+
+    class FakeConn:
+        def __init__(self, host, port, timeout=None, context=None):
+            self.sock = None
+            self.timeout = timeout
+
+        def connect(self):
+            self.sock = self
+
+        def settimeout(self, timeout):
+            timeouts.append(timeout)
+
+        def request(self, method, path, body=None, headers=None):
+            calls.append(path)
+
+        def getresponse(self):
+            if len(calls) == 1:
+                raise TimeoutError('timed out')
+            return FakeResp()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http_pool.http.client, 'HTTPSConnection', FakeConn)
+    monkeypatch.setattr(http_pool, 'getproxies', lambda: {})
+    monkeypatch.setattr(http_pool, '_idle', {})
+    resp = http_pool.urlopen(http_pool.Request('https://api.deepseek.com/chat/completions', data=b'{}'), timeout=30)
+    assert len(calls) == 2
+    assert timeouts == [3.0]
+    assert resp.transport['first_attempt']['cut'] == 'headers_deadline'
+    assert resp.transport['first_attempt']['error_phase'] == 'response_headers'
+    resp.close()
+
+
+def test_http_pool_drops_a_long_idle_connection(monkeypatch):
+    closed = []
+
+    class Old:
+        sock = None
+
+        def close(self):
+            closed.append('old')
+
+    class FakeResp:
+        status = 200
+        reason = 'OK'
+        headers = {}
+        will_close = True
+
+        def isclosed(self):
+            return True
+
+        def read(self):
+            return b'{}'
+
+        def close(self):
+            pass
+
+    class FakeConn:
+        def __init__(self, host, port, timeout=None, context=None):
+            self.sock = None
+
+        def connect(self):
+            pass
+
+        def request(self, method, path, body=None, headers=None):
+            pass
+
+        def getresponse(self):
+            return FakeResp()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http_pool.http.client, 'HTTPSConnection', FakeConn)
+    monkeypatch.setattr(http_pool, 'getproxies', lambda: {})
+    key = ('api.deepseek.com', 443, '')
+    monkeypatch.setattr(http_pool, '_idle', {key: [(Old(), http_pool.monotonic() - 40)]})
+    resp = http_pool.urlopen(http_pool.Request('https://api.deepseek.com/chat/completions', data=b'{}'), timeout=5)
+    assert closed == ['old']
+    assert resp.transport['reused'] is False
     resp.close()
 
 
@@ -1500,6 +1605,14 @@ def test_agent_reply_cannot_be_self_report_or_sole_appearance_evidence(tmp_path)
         }]}, 0)
 
 
+def test_wear_change_needs_two_images_in_this_round():
+    from jshi.vision.slow_views import unsupported_wear_change
+
+    assert unsupported_wear_change({'observation': '男子摘下红边鸭舌帽', 'images': [3], 'notes': [1]})
+    assert not unsupported_wear_change({'observation': '男子摘下红边鸭舌帽', 'images': [2, 4]})
+    assert not unsupported_wear_change({'observation': '男子向左走了一步', 'images': [1]})
+
+
 def test_field_experience_skips_mismatched_old_target_without_failing_batch(tmp_path):
     from jshi.situation import field_experience as fe
 
@@ -1599,9 +1712,6 @@ def test_environment_field_next_defers_experience_while_active(tmp_path):
     job, delay = ef._next('review')
     assert job == ('experience', 'stone', [])
     assert delay is None
-
-
-
 
 
 

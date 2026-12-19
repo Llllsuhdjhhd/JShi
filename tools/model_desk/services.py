@@ -34,6 +34,16 @@ VISION_MODELS = {
 
 
 def lan_addresses():
+    found = _windows_addresses() if os.name == "nt" else _posix_addresses()
+    if found:
+        return found
+    try:
+        return {ip:"局域网" for ip in socket.gethostbyname_ex(socket.gethostname())[2] if usable_address(ip)}
+    except OSError:
+        return {}
+
+
+def _windows_addresses():
     # ConvertTo-Json also preserves non-ASCII interface names regardless of the console code page.
     command = ("[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);"
                "Get-NetIPAddress -AddressFamily IPv4 -AddressState Preferred | "
@@ -44,16 +54,54 @@ def lan_addresses():
         rows = json.loads(result.stdout.decode("utf-8-sig"))
         if isinstance(rows, dict):
             rows = [rows]
-        found = {row["IPAddress"]:row["InterfaceAlias"] for row in rows or []
-                 if usable_address(row["IPAddress"])}
-        if found:
-            return found
-    except (OSError, subprocess.SubprocessError, ValueError):
-        pass
-    try:
-        return {ip:"局域网" for ip in socket.gethostbyname_ex(socket.gethostname())[2] if usable_address(ip)}
-    except OSError:
+        return {row["IPAddress"]:row["InterfaceAlias"] for row in rows or []
+                if usable_address(row["IPAddress"])}
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError):
         return {}
+
+
+def _posix_addresses():
+    try:
+        result = subprocess.run(["ifconfig"], capture_output=True, timeout=3, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    found = {}
+    name = ""
+    for line in result.stdout.decode("utf-8", "replace").splitlines():
+        if line and not line[:1].isspace():
+            name = line.split(":", 1)[0]
+            continue
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "inet" and usable_address(parts[1]):
+            found.setdefault(parts[1], name or "局域网")
+    preferred = _default_ipv4()
+    if preferred in found:
+        label = found.pop(preferred)
+        return {preferred: label, **found}
+    return found
+
+
+def _default_ipv4():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("192.0.2.1", 9))
+        return sock.getsockname()[0]
+    except OSError:
+        return ""
+    finally:
+        sock.close()
+
+
+def public_address():
+    """这台电脑当前被外面看到的 IPv4。查不到时返回空字符串。"""
+    request = Request("https://api4.ipify.org", headers={"User-Agent": "jshi-model-desk"})
+    try:
+        with http.open(request, timeout=6) as response:
+            value = response.read(64).decode("ascii", "replace").strip()
+        ipaddress.IPv4Address(value)
+    except (OSError, ValueError):
+        return ""
+    return value if usable_address(value) else ""
 
 
 def usable_address(value):
