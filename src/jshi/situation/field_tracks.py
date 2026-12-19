@@ -37,6 +37,59 @@ def anonymous(meta):
     )
 
 
+def confirmed_presence(batch, metas, targets):
+    """Use a single unambiguous measurement, leaving interpretation to the visual lanes."""
+    if len(batch) != 1:
+        return None
+    key, row = next(iter(batch.items()))
+    meta = metas[key]
+    tracks, segments = meta.get('tracks', ()), meta.get('segments', ())
+    if (row['source'] != '人物' or not meta.get('trajectory') or meta.get('conflicts')
+            or meta.get('feedback') or meta.get('trigger') or len(tracks) != 1 or len(segments) != 1):
+        return None
+    person, segment = tracks[0], segments[0]
+    owner = person.get('object_id')
+    name = journal.speaker_label((meta.get('owners') or {}).get(owner), owner)
+    at = row['captured']
+    checked = person.get('identity_at')
+    if (not owner or not name
+            or person.get('presence') != 'present' or person.get('last_seen') != at
+            or person.get('identity_status') != 'confirmed' or not person.get('identity_evidence')
+            or person.get('conflicted_at') or person.get('withheld_object_id') or person.get('before_crossing')
+            or not segment.get('run') or segment.get('conflict') or segment.get('confirmed_owner') != owner
+            or segment.get('track') is None or segment.get('track') != person.get('track')
+            or segment.get('start') != person.get('segment_start')
+            or segment.get('to') != at or meta.get('sample_frame') not in segment.get('frames', ())
+            or checked is None or segment.get('start') is None or not segment['start'] <= checked <= at):
+        return None
+
+    # Only refresh an already linked, visible card. A changed segment, another
+    # person or an unresolved previous observation needs the usual review.
+    people = [(code, fact) for code, fact in targets.items() if fact['kind'] == '人物现况']
+    op, target = '新增', '新'
+    if people:
+        if len(people) != 1:
+            return None
+        target, fact = people[0]
+        prior = json.loads(fact.get('track_binding') or 'null') or {}
+        previous = prior.get('segment') or {}
+        if (prior.get('state') != '本段对应' or previous.get('conflict')
+                or journal._binding_owner(prior) != owner or max(fact['captured'], fact.get('last_seen') or 0) > at
+                or any(previous.get(k) != segment[k] for k in ('run', 'track', 'start'))
+                or json.loads(fact['details']).get('在场') != '可见'):
+            return None
+        op = '刷新'
+
+    reason = '本帧人脸与已登记人物匹配。' if checked == at else '同段人体持续可见，沿用本段较早的人脸比对。'
+    binding = {'state': '本段对应', 'segment': segment, 'visual_owner': owner, 'reason': reason}
+    return {key: [{
+        '操作': op, '目标': target, '类别': '人物现况', '对象': name,
+        '内容': f'画面中可见{name}。', '缺口': '', '依据性质': '识别结果',
+        '实见人体': True, '依据': [key], '关联经过': [], '轨迹对应': binding, '仅更新在场': True,
+        '细项': {'在场': '可见', '身份': name},
+    }]}
+
+
 def compact_observation(tracks):
     visible = [p for p in tracks if p.get('presence') == 'present']
     if not visible:

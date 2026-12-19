@@ -292,6 +292,18 @@ def recent_field(store, subject, *, anchor_frame=None, label=None, include_ancho
                 samples = samples[index:]
                 break
         described = [row for row in samples if row['description']]
+        # An old interpretation remains in the snapshot archive. Do not recycle
+        # it as a fresh caption after the same stream has resolved the overlap.
+        corrections = []
+        for row in reversed(described):
+            record = json.loads(row['field_record'] or '{}')
+            correction = record.get('visual_correction') or record.get('visual_recheck')
+            if correction:
+                corrections.append((row['captured'], correction['old']))
+        if corrections:
+            described = [row for row in described if not any(
+                row['captured'] < at and term in row['description'] for at, term in corrections)]
+            result['corrected_terms'] = corrections
         pending, result['pending_total'], states = _pending_rows(c,store,subject,anchor,include_anchor,cutoff)
         aliases = {}
         if not include_anchor:

@@ -291,12 +291,21 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
         if not rows and not claims:
             return
         identity_claims = claims
+        # A delayed archive pass may read both the mistaken attribution and
+        # its correction. Ignore superseded wording even across page boundaries.
+        withdrawn = {}
+        for fact, version, term in db.execute(
+                "select fact,version,retracted from field_changes where subject=? and version>? and retracted<>''",
+                (subject, base)):
+            withdrawn.setdefault(fact, []).append((version, term))
         versions = {}
         through = base
         for row in rows:
             raw_changes = [
                 c for c in json.loads(row['changes'])
                 if c.get('类别') != TRACK_KIND and c.get('处置') not in ('刷新', '补记当时', '不写')
+                and not any(version >= row['version'] and (term in c['内容'] or term in c.get('对象', ''))
+                            for version, term in withdrawn.get(c.get('事实'), ()))
             ]
             # Deduplicate repeated edits to the same (kind, owner) within one version and cap oversized imports.
             dedup = {}
@@ -380,7 +389,8 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
                 k: {
                     '来源': r['source'],
                     '采集月份': datetime.fromtimestamp(r['captured']).strftime('%Y-%m'),
-                    '内容': (meta[r['id']].get('原描述') or r['text'])[:200],
+                    '内容': (r['text'] if r['source'] == '慢看' else
+                           (meta[r['id']].get('原描述') or r['text']))[:200],
                     '已关联档案': [owner_ref(*a) for a in anchors([meta[r['id']]])],
                 }
                 for k, r in evidence.items()
@@ -478,6 +488,14 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
             if key not in a['依据']:
                 raise ValueError('经验处置未对应当前修订')
             selected = a['档案']
+            if a['操作'] == '新增' and (a['目标'] != '新' or not a['内容'].strip()):
+                # Record a local rejection before touching a profile or enqueuing
+                # its portrait. Independent, grounded entries can still commit.
+                reason = '新增目标指向已有事实' if a['目标'] != '新' else '新增经验缺少事实'
+                a.update(原操作='新增', 操作='跳过', 拒绝原因=reason)
+                if selected.startswith('新地点') and selected not in new_places:
+                    rejected_places.add(selected)
+                continue
             p = owners.get(selected)
             cited = list(dict.fromkeys(i for code in a['依据'] for i in versions[code]['依据']))
             attached = anchors(meta[i] for i in cited)
@@ -610,8 +628,6 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
                 )
                 place_recall.remember(db, p['id'], subject, [sources[i] for i in cited])
             if a['操作'] == '新增':
-                if a['目标'] != '新' or not a['内容']:
-                    raise ValueError('新增经验缺少事实')
                 duplicate = db.execute(
                     'select id,basis from field_experiences where profile=? and category=? and content=? and active=1 limit 1',
                     (p['id'], a['类别'], a['内容']),

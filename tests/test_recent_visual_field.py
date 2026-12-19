@@ -300,7 +300,10 @@ def test_uncertain_scene_rechecks_selected_images_after_cleanup(tmp_path, local)
             images = [b64decode(p['image_url']['url'].split(',')[1]) for p in parts if p['type']=='image_url']
             assert len(images) == (1 if n == 1 else 2)
         all_last = '\n'.join(p['text'] for p in requests[-1] if p.get('type') == 'text')
-        assert '一排红色座椅' in all_last and '雾中' in all_last
+        # The two historical images stay addressable even after cleanup.
+        # Their previous interpretations must not bias the new comparison.
+        assert '图1 ' in all_last and '图2 ' in all_last
+        assert '一排红色座椅' not in all_last and '雾中' not in all_last
         assert 'comparison_anchor' not in street['field']
     finally:
         service.close()

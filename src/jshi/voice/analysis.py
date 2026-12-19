@@ -29,10 +29,10 @@ class SpeakerAnalyzer:
         with timed_lock(self.lock, 'analyzer_lock_ms'):
             return self._analyze(samples, offset_ms)
 
-    def identify_segments(self, segments):
+    def identify_segments(self, segments, *, exact_only=False):
         """04 adds named evidence to 06's acoustic segments, without resegmentation."""
         if self.parallel_identity is not None:
-            return tuple(self.parallel_identity.identify(s) for s in segments)
+            return tuple(self.parallel_identity.identify(s, exact_only=exact_only) for s in segments)
         if self.speakers is None:
             return segments
         output = []
@@ -222,7 +222,7 @@ class ParallelIdentity:
                 self._trim(self.predictions)
             return self.predictions[key]
 
-    def start(self, segment):
+    def start(self, segment, *, exact_only=False):
         if segment.overlap or self.speakers is None:
             return None
         import numpy as np
@@ -233,7 +233,8 @@ class ParallelIdentity:
         with self.lock:
             if self.closed:
                 return None
-            reused = self._continuous_job(segment.track_id, segment.start_ms, segment.end_ms, 'voice', version)
+            reused = None if exact_only else self._continuous_job(
+                segment.track_id, segment.start_ms, segment.end_ms, 'voice', version)
             if reused is not None:
                 job = reused
                 report_safely(self.report, 'voice_identity_work', {'stage':'reused', 'lane':'voiceprint',
@@ -250,6 +251,10 @@ class ParallelIdentity:
                     self.jobs[key] = job
                     self._trim(self.jobs)
                 job = self.jobs[key]
+            if exact_only:
+                # A contextual check can share an exact job, but cannot lend
+                # weak candidates or an MLP result to the original short span.
+                return job
             # Reserve both lanes under one lock so concurrent 04/06 requests
             # cannot start a second job before the first scope is registered.
             mlp, mlp_version = None, None
@@ -288,8 +293,8 @@ class ParallelIdentity:
         while len(self.warmed) > 128:
             self.warmed.pop(next(iter(self.warmed)))
 
-    def identify(self, segment):
-        job = self.start(segment)
+    def identify(self, segment, *, exact_only=False):
+        job = self.start(segment, exact_only=exact_only)
         if job is None:
             return segment
         try:

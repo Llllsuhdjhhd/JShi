@@ -269,14 +269,27 @@ def current_requests(repo, code, text, overview, docs):
         variants.append(choice(label, part('User · 依次发送', body),
                                part('传输 Schema', first(schema), optional=True), condition=label))
     if variants:
+        if code == 'P10-20.0':
+            for branch in variants:
+                branch['condition'] += '。多图有可复核的随身物时，按物号对照。双图可提请纠正，末图无法判断时只请求待核。'
+        if code == 'P10-22.0':
+            for branch in variants:
+                branch['condition'] += '。画面静止满 30 秒后，快看每 15 秒最多提交一次，五帧窗口保持采样。'
         if code == 'P10-29.0':
             for branch in variants:
                 if '留心事项进展评估' in branch['label']:
                     branch['condition'] += '。匹配的留心事项每批最多六项，按条件版本复核。'
+                elif branch['label'] == '仅有匿名轨迹':
+                    branch['condition'] += '。旧版请求。当前纯匿名轨迹由程序直接登记人体取样，不调用整理模型。'
                 elif any(key in branch['label'] for key in ('合批', '交谈或专项材料', '单条原话解答')):
                     branch['condition'] += '。按需附本场已播完的约定回应、上次会话已结束的约定和同处旧观察被修正时的原话。截断后按事件拆批。'
-                    if '合批' not in branch['label']:
+                    if '合批' in branch['label']:
+                        branch['condition'] += '随身物复核按同段人物和本轮引文修正或降为待核。排队超时按批退让。快慢看可用同期轨迹段补充人物细节。断轨同号不继承旧姓名。静态空画面不登记动态经过，视觉识别不能作为本人自述命名的依据。'
+                    else:
                         branch['condition'] += '交谈陈述逐句附发言归属，A 号只在本批有效。'
+                    if branch['label'] == '交谈或专项材料':
+                        branch['condition'] += ('本批只有一条单人在场的人物采样，且同段有直接认脸证据、归属已确认且唯一无争议时，'
+                                                '程序按识别结果登记或刷新人物现况，不调用整理模型。纯匿名轨迹沿用程序取样。其余有争议、多轨迹或混合材料的批次仍按原分支整理。')
         return variants
     if code in ('P10-21.0', 'P10-23.0', 'P10-24.0'):
         body = blocks(text)
@@ -287,7 +300,7 @@ def current_requests(repo, code, text, overview, docs):
                                                body[::2], body[1::2])]
     if code == 'P80-70.0':
         return [choice('增量回顾', part('User · 任务', first(blocks(overview))),
-                       condition='待核命名可单独触发，介绍人与被介绍人分开。排除已确认的介绍人，迟到介绍不绑定当前面孔。定时或达到版本批量后按游标回顾。约 1000 字，可略超。本机预留 2400 token，完整 JSON 才进入校验。')]
+                       condition='本机忙于处理现场时让位。跳过已失效的旧随身物说法。待核命名可单独触发，介绍人与被介绍人分开。排除已确认的介绍人，迟到介绍不绑定当前面孔。定时或达到版本批量后按游标回顾。约 1000 字，可略超。本机预留 2400 token，完整 JSON 才进入校验。')]
     if code == 'P10-30.0':
         entries = fast_thinking(text, docs)
         for entry in entries:

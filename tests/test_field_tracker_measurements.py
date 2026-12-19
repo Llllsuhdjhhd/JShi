@@ -243,3 +243,132 @@ def test_full_view_reserves_selected_motion_quote_among_competing_facts():
     result = field_journal.view(state, 720)
     assert result['近期经过']['F1']['最近依据'] == event['proof']
     assert result['所处环境'] and cost(result) <= 720
+
+
+def _measurement(at=10, checked=10):
+    return {
+        PEOPLE: '本段可见一人。', 'capture_id': 'camera', 'trajectory': True,
+        'sample_frame': str(at), 'evidence': [str(at)], 'owners': {'OBJ-A': '小林'},
+        'tracks': [{'track': 1, 'presence': 'present', 'last_seen': at, 'segment_start': 10,
+                    'object_id': 'OBJ-A', 'identity_at': checked, 'identity_status': 'confirmed',
+                    'box': [0.2, 0, 0.8, 1], 'identity_evidence': [str(checked)]}],
+        'segments': [{'run': 'run', 'track': 1, 'start': 10, 'from': 10, 'to': at,
+                      'frames': ['10', str(at)], 'confirmed_owner': 'OBJ-A',
+                      'points': [[48, 50], [54, 50]], 'conflict': False}],
+    }
+
+
+def _settle_pending(worker):
+    with worker.store._transaction() as db:
+        pending = [dict(r) for r in db.execute('select * from field_inputs where done=0 order by id')]
+    worker._settle('stone', pending)
+    with worker.store._transaction() as db:
+        assert not db.execute('select 1 from field_inputs where done=0').fetchone()
+        return field_journal.facts(db, 'stone', 'visit')
+
+
+@pytest.mark.parametrize('source', ['快看', '慢看'])
+def test_named_presence_precedes_description_and_keeps_it_on_partial_view(tmp_path, source):
+    from jshi.situation.environment import EnvironmentField
+    from jshi.situation.field_protocol import KINDS
+
+    def describe(prompt, *, material, response_schema):
+        # The only model call here is for the later visual observation.
+        assert response_schema['name'] == 'environment_visual_facts'
+        assert material['新材料']['E1']['来源'] == source
+        assert material['新材料']['E1']['同期可选轨迹段'] == ['S1']
+        assert 'OBJ-A' not in json.dumps(material)
+        result = {k: [] for k in KINDS}
+        result['人物现况'] = [{
+            '处置': '新增', '引文': 'E1.1', '指人原词': '灰衣人', '对象': '灰衣人',
+            '内容': '灰衣人抬手。', '身份': '未知', '性质': '目击', '在场': '可见', '位置': '中部',
+            '活动': '抬手', '对应状态': '本段对应', '对应轨迹段': 'S1', '对应依据': '位于中部。',
+            '首次所见或入场': '', '去向及依据': '', '关联经过': [], '补充引文': [], '缺口': '',
+            '接续前段': '无',
+        }]
+        return result
+
+    def read(subject, frame, since):
+        return {'text': '中部一人。', 'captured': 12, 'evidence': ['10', frame],
+                'segments': _measurement(12)['segments']}
+
+    store = SituationStore(tmp_path / 'field.db')
+    worker = EnvironmentField(store, describe, None, trajectory_reader=read)
+    worker.close()
+    worker.submit('stone', 'visit', '人物', '10', 10, _measurement())
+    first, = _settle_pending(worker)
+    assert first['owner'] == '小林' and first['last_seen'] == 10
+    assert json.loads(first['details'])['视觉身份']['称呼'] == '小林'
+    if source == '慢看':
+        # This observation is delivered after a later body-only measurement.
+        worker.submit('stone', 'visit', '人物', '13', 13, _measurement(13))
+        _settle_pending(worker)
+    worker.submit('stone', 'visit', source, '12', 12, {
+        PEOPLE: '灰衣人抬手。', 'observed_since': 10, 'capture_id': 'camera', 'evidence': ['12']})
+    described, = _settle_pending(worker)
+    assert described['id'] == first['id']
+    assert '抬手' in described['text']
+    if source == '慢看':
+        assert described['captured'] == 12 and described['last_seen'] == 13
+        assert json.loads(described['track_binding'])['segment']['to'] == 13
+        with store._transaction() as db:
+            assert not db.execute('select 1 from field_fact_history where captured=12').fetchone()
+    worker.submit('stone', 'visit', '人物', '14', 14, _measurement(14))
+    last, = _settle_pending(worker)
+    assert last['id'] == first['id'] and last['last_seen'] == 14
+    assert '抬手' in last['text'] and json.loads(last['details'])['身份'] == '小林'
+    assert '较早' in json.loads(last['track_binding'])['reason']
+    assert last['captured'] == 12  # Seeing the body again at 14 does not repeat the gesture.
+    # A new segment with the same tracker number has no facial evidence.
+    new = {'state': '本段对应', 'segment': {'track': 1, 'start': 16, 'run': 'run'}}
+    with store._transaction() as db:
+        assert field_journal._find_matching_person(db, 'stone', 'visit', {
+            '对象': '灰衣人', '轨迹对应': new, '细项': {'在场': '可见'}}, []) is None
+
+
+@pytest.mark.parametrize('case', ['conflict', 'other', 'new_segment', 'hidden', 'late', 'no_face', 'multiple', 'candidate'])
+def test_inconclusive_measurement_requires_review(case):
+    m = _measurement(12)
+    p, seg = m['tracks'][0], m['segments'][0]
+    if case == 'conflict':
+        seg['conflict'] = True
+    elif case == 'other':
+        seg['confirmed_owner'] = 'OBJ-B'
+    elif case == 'new_segment':
+        seg['start'] = p['segment_start'] = 11
+    elif case == 'hidden':
+        p['presence'] = 'not_seen'
+    elif case == 'late':
+        p['identity_at'] = 14
+    elif case == 'no_face':
+        p['identity_evidence'] = []
+    elif case == 'multiple':
+        m['tracks'].append({**p, 'track': 2})
+    else:
+        p['identity_status'] = 'candidate'
+    batch = {'E1': {'source': '人物', 'captured': 12}}
+    assert field_tracks.confirmed_presence(batch, {'E1': m}, {}) is None
+
+
+def test_empty_view_is_not_an_event_or_a_reason_to_refresh_it(tmp_path):
+    from jshi.situation.field import EVENTS
+
+    store = SituationStore(tmp_path / 'empty.db')
+    with store._transaction(write=True) as db:
+        field_journal.initialize(db)
+    inbox = FieldInbox(store)
+    empty = '画面中无人，场景保持静止或仅含环境陈设。'
+    for at, text in enumerate([empty, '人走后画面中无人。', '门口无人应答。'], 1):
+        inbox.submit('stone', 'visit', '慢看', str(at), at, {EVENTS: text})
+        with store._transaction(write=True) as db:
+            row = dict(db.execute('select * from field_inputs where done=0').fetchone())
+            action = {'操作': '新增', '目标': '新', '类别': '经过', '对象': '场景状态',
+                      '内容': text, '依据性质': '目击', '依据': ['E1'], '细项': {}, '关联经过': [],
+                      '实见人体': False, '缺口': ''}
+            assert field_journal.commit_field(db, 'stone', 'visit', {'E1': row}, {}, {'E1': [action]},
+                                              field_journal.version(db, 'stone'))
+    with store._transaction() as db:
+        assert {r['text'] for r in field_journal.facts(db, 'stone', 'visit')} == {
+            '人走后画面中无人。', '门口无人应答。'}
+        receipt = json.loads(db.execute('select receipt from field_inputs where id=1').fetchone()[0])
+        assert receipt[0]['操作'] == '不写'

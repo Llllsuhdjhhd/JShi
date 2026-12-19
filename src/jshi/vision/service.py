@@ -6,7 +6,7 @@ from threading import Lock
 from time import monotonic, time
 from typing import NamedTuple
 
-from jshi.models.mlx_scheduler import BackgroundSuperseded, LocalQueueBusy
+from jshi.models.mlx_scheduler import BackgroundSuperseded, LocalQueueBusy, background_scope
 
 from .people import single_frame_tracks
 from .local import ChangeDetector, YoloDetector
@@ -119,7 +119,6 @@ class VisionService:
         self.person_delivery_lock = Lock()
         self.person_delivery = {}
         self._last_visual_change = {}
-        self._last_idle_brief = {}
         # (subject, stream, change frame, present): a return and a departure are separate.
         self._presence_sent = set()
         if self.people is not None:
@@ -310,7 +309,10 @@ class VisionService:
             if group in self.online_pending:
                 return self.online_pending[group].reason
             if timing is None:
-                return None if group == self.online_active else 'initial'
+                if group == self.online_active:
+                    return None
+                pending = [job for t, job in self.online_pending.items() if t[:3] == group]
+                return None if pending and all(job.reason == 'initial' for job in pending) else 'initial'
             if group == self.online_active:
                 return None
             started, elapsed = timing
@@ -372,21 +374,22 @@ class VisionService:
                 witness, local_change, pixel_change = (self._submitted_view_change(subject, source, capture_id, view, semantic)
                                                        if environment_due else (False, False, None))
                 now_mono = monotonic()
-                measured_stationary = (independent and view is not None and environment_due
-                                       and not (witness or pixel_change or local_change))
-                if not measured_stationary:
-                    self._last_visual_change[subject] = now_mono
-                    brief_allowed = True
-                else:
-                    last_change = self._last_visual_change.setdefault(subject, now_mono)
-                    if now_mono - last_change >= 30.0:
-                        brief_allowed = now_mono - self._last_idle_brief.get(subject, 0.0) >= 15.0
-                    else:
-                        brief_allowed = True
-                if brief_allowed and self.brief_worker and (not self.config.face_enabled or independent):
-                    if measured_stationary and now_mono - self._last_visual_change.get(subject, now_mono) >= 30.0:
-                        self._last_idle_brief[subject] = now_mono
-                    self.brief_worker.submit(subject, frame, captured, evidence=() if independent else None)
+                if self.brief_worker and (not self.config.face_enabled or independent):
+                    idle = False
+                    if independent and view is not None:
+                        # A camera tick between environment samples is not a change.
+                        last = self._last_visual_change.setdefault(subject, now_mono)
+                        idle = now_mono - last >= 30.0
+                        changed = witness or pixel_change or local_change
+                        if idle and not environment_due:
+                            # Catch brief gestures without advancing the slow observer's reference.
+                            previous = self.submitted_views.get(subject)
+                            changed = not previous or previous[:2] != scope or any(
+                                ChangeDetector.view_changes(previous[2], view))
+                        if changed:
+                            self._last_visual_change[subject] = now_mono
+                            idle = False
+                    self.brief_worker.submit(subject, frame, captured, evidence=() if independent else None, idle=idle)
                 item = _Sample(subject, normalized, captured, source, clock, witness, pixel_change, on_gaze, frame)
                 if person_due and (self.people or not self.config.face_enabled):
                     group = (subject, source, frame if source == 'photo' else capture_id)
@@ -722,10 +725,6 @@ class VisionService:
                 since = pages[0]['captured'] if len(pages) > 1 else None
                 if summary := trajectory.compact_summary(self.store, subject, frame, since=since):
                     current_view['trajectory_summary'] = summary
-            prior_env = ((recent.get('previous') or {}).get('field') or {}).get('spatial_observation') or (
-                (recent.get('previous') or {}).get('description') or '')
-            if prior_env:
-                current_view['prior_environment'] = prior_env[:120]
             if self.field_organizer:
                 current_view['field_summary'] = self.field_organizer.summary(subject,captured,view['capture_id'],recent.get('place_start',0))
             def still_current():
@@ -779,6 +778,9 @@ class VisionService:
             if compared and (relation == 'uncertain' or place_relation == 'unknown'):
                 field['comparison_anchor'] = compared
             field.update(slow_views.change_record(observed.get('changes',()), pages, self.config.field_text_chars, quick))
+            for review in ('visual_correction', 'visual_recheck'):
+                if review in observed:
+                    field[review] = observed[review]
             if brief_scope:
                 field['notes_revision'] = brief_scope['revision']
             if view['source'] != 'photo':
@@ -822,6 +824,13 @@ class VisionService:
                     material.update(urgent=True, trigger='突然换场')
                 material['evidence'] = list(dict.fromkeys([frame, *(r['frame'] for r in field.get('scene_account_sources', ()))]))
                 material['evidence_by_part'] = {PLACE:[frame], PEOPLE:[frame], EVENTS:material['evidence']}
+                if 'visual_recheck' in field:
+                    material['visual_recheck'] = field['visual_recheck']
+                if correction := field.get('visual_correction'):
+                    proof = [source['frame'] for source in correction['sources']]
+                    material.update(visual_correction=correction, urgent=True, trigger='归属纠正')
+                    material['evidence'] = list(dict.fromkeys([*material['evidence'], *proof]))
+                    material['evidence_by_part'].update({PLACE: proof, PEOPLE: proof})
                 material['observed_since'] = pages[0]['captured'] if group else captured
                 if field.get('scene_since') is not None:
                     material['observed_since'] = min(material['observed_since'],field['scene_since'])
@@ -838,8 +847,10 @@ class VisionService:
                     and not stale_refresh
                     and field.get('scene_relation') == 'same'
                     and field.get('change_degree') == 'none'
+                    and description == (recent.get('formed_through') or {}).get('description')
                     and field.get('place_relation') != 'changed'
                     and not field.get('scene_changes')
+                    and not field.get('visual_recheck')
                     and not field.get('contact')
                     and not material.get('urgent')
                 )
@@ -868,7 +879,11 @@ class VisionService:
                 self.store.protect(replaced.frame, False)
                 if replaced.reason == 'scene_change':
                     reason = 'scene_change'
-            ticket = (*group, frame) if independent else group
+            # Keep the opening frame even if a change arrives while it is
+            # waiting for a shared endpoint. Later refreshes still coalesce.
+            opening = (reason == 'initial' and self._shared_vision() and group != self.online_active
+                       and not any(t[:3] == group for t in self.online_pending))
+            ticket = (*group, frame) if independent or opening else group
             self.online_pending[ticket] = _Observation(subject, frame, detections, key, reason)
             self.store.set_observation_status(frame, 'queued')
             if self.online_future is None or self.online_future.done():
@@ -897,8 +912,17 @@ class VisionService:
                 return  # A deferred local request must not resume on a newly selected cloud route.
             if not self.local_model and not retrying and not self.store.claim_call(subject):
                 raise RuntimeError('视觉模型达到每小时调用上限')
-            result = self._observe_and_publish(subject, frame, detections, key, reason,
-                                               segmented=bool(shared))
+            def still_needed():
+                with self.lock:
+                    return not self.closed and not any(t[:3] == ticket for t in self.online_pending)
+
+            # Recheck replaceable work when MLX grants its slot, not after
+            # inference. A completed observation still belongs to its frame.
+            replaceable = (shared or self.local_model) and len(ticket) == 3 and reason in (
+                'periodic_refresh', 'change_or_refresh')
+            with background_scope(still_needed if replaceable else None):
+                result = self._observe_and_publish(subject, frame, detections, key, reason,
+                                                   segmented=bool(shared))
             if result and result['frame'] != frame:
                 result = self.store.prior_observation(subject, frame)
             if result:

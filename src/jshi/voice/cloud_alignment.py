@@ -285,6 +285,57 @@ class CloudSpeakerAlignment:
                         start_ms=row.start_ms, end_ms=row.end_ms, voiceprint_id='', confidence=None,
                         identity_note='', identity_tentative=False),), True
 
+    def _short_voice_match(self, row, segments):
+        """A short final can use wider evidence only for a confirmed voiceprint."""
+        context = getattr(self.segment_source, 'short_voice_context', None)
+        if (not context or getattr(self.analyzer, 'speakers', None) is None
+                or not segments or not row.words or row.overlap or row.identity_uncertain
+                or row.audio_kind != 'original' or row.end_ms - row.start_ms > 6000
+                or any(s.overlap or s.voiceprint_id or s.end_ms - s.start_ms >= 1500 for s in segments)
+                or len({s.track_id for s in segments}) != 1 or not segments[0].track_id):
+            return None
+        # Validate all words, including punctuation and any untranscribed prefix,
+        # before using a single voice to represent the whole sentence.
+        cursor, last = 0, row.start_ms
+        for word in row.words:
+            token = word.text.strip()
+            index = row.text.find(token, cursor) if token else -1
+            if (index < 0 or not _only_separators(row.text[cursor:index])
+                    or not last <= word.start_ms < word.end_ms <= row.end_ms):
+                return None
+            cursor, last = index + len(token), word.end_ms
+        if not _only_separators(row.text[cursor:]):
+            return None
+        first = row.words[0].start_ms
+        fragmented = len(segments) > 1 or first < segments[0].start_ms or last > segments[0].end_ms
+        if fragmented:
+            # A single provider grouping is only permission to check, never
+            # speaker evidence. Keep ambiguous splits and long pauses intact.
+            initial = align_words(row, segments)
+            if (row.end_ms - row.start_ms < 1500 or len(initial) != 1
+                    or attribution_scope(initial[0]) != 'scene_only'
+                    or sum(s.end_ms - s.start_ms for s in segments) < 1000
+                    or any(not 0 <= b.start_ms - a.end_ms <= 300 for a, b in zip(segments, segments[1:]))):
+                return None
+        with phase('short_voice_context_ms'):
+            sample = context(row.start_ms, row.end_ms, segments[0].track_id, fragmented=fragmented)
+        if sample is None or sample.start_ms > first or sample.end_ms < last:
+            return None
+        if any(min(sample.end_ms, s.end_ms) - max(sample.start_ms, s.start_ms)
+               < .65 * (s.end_ms - s.start_ms) for s in segments):
+            return None  # the new window must still support the original clear speech
+        match, = self.analyzer.identify_segments((sample,), exact_only=True)
+        # The rolling worker may have observed a switch while the voiceprint ran.
+        confirmed = bool(match.voiceprint_id and not match.identity_tentative and not match.overlap
+                         and self.segment_source.supports_single_track(
+                             min(row.start_ms, sample.start_ms), max(row.end_ms, sample.end_ms), sample.track_id))
+        report_safely(getattr(self.segment_source, 'report', None), 'voice_input_stage', {
+            'stage': 'short_voice_context', 'source_start_ms': row.start_ms, 'source_end_ms': row.end_ms,
+            'sample_start_ms': sample.start_ms, 'sample_end_ms': sample.end_ms,
+            'basis': 'contextual_segmentation' if fragmented else 'continuous_voice',
+            'status': 'confirmed' if confirmed else 'unconfirmed'})
+        return _attributed(row, match) if confirmed else None
+
     def process(self, row):
         if not row.final:
             return (row,)
@@ -293,6 +344,15 @@ class CloudSpeakerAlignment:
             return (unknown(replace(row, replaces=ranges), '云端整体修订，沿用原分段归属或保留跨人修订缺口'),)
         if self.segment_source is not None:
             segments = self.segment_source.for_range(row.start_ms, row.end_ms)
+            try:
+                match = self._short_voice_match(row, segments)
+                if match is not None:
+                    return (match,)
+            except Exception as exc:
+                # The optional check must never discard the original alignment.
+                report_safely(getattr(self.segment_source, 'report', None), 'voice_input_stage', {
+                    'stage': 'short_voice_context', 'source_start_ms': row.start_ms,
+                    'source_end_ms': row.end_ms, 'status': 'failed', 'error_type': type(exc).__name__})
             segments, padded = self._with_short_edges(row, segments)
             segments = self.analyzer.identify_segments(segments)
             with phase('word_alignment_ms'):

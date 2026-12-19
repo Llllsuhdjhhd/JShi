@@ -91,7 +91,7 @@ def test_rolling_selection_defers_removal_and_keeps_source_times(tmp_path, advan
         expected = [v for i, v in enumerate(ids) if i != removed] if removed is not None else [newest]
         assert [f for f, _ in members()] == expected
         if removed is not None:
-            assert any('已有单帧描述' in part.get('text','') for part in packets[-1]['messages'][0]['content'])
+            assert not any('已有单帧描述' in part.get('text','') for part in packets[-1]['messages'][0]['content'])
             assert snap['field']['scene_changes'][0]['sources'][0]['frame'] == expected[0]
             assert store.image(ids[removed], 'stone')
         assert observe(newest) is None
@@ -168,7 +168,7 @@ def test_quick_note_is_given_once_and_the_latest_jpeg_keeps_its_size():
     parts = calls[0]['messages'][0]['content']
     words = [p['text'] for p in parts if p['type'] == 'text']
     assert sum('人举起手。' in s for s in words) == 1 and '10:02:00' in words[1] and '10:02:02' in words[1]
-    assert '左侧玻璃门。' in words[2] and '左侧玻璃门。' not in words[-1]
+    assert not any('左侧玻璃门。' in word for word in words)
     pictures = [b64decode(p['image_url']['url'].split(',')[1]) for p in parts if p['type'] == 'image_url']
     assert len(pictures) == 2
     with Image.open(BytesIO(pictures[-1])) as latest_img:

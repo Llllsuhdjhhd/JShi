@@ -80,6 +80,153 @@ def test_people_pipeline_with_late_frame_and_crossing(tmp_path):
         service.close()
 
 
+def _person_camera(tmp_path, measure):
+    from types import SimpleNamespace
+    from jshi.vision.people import PeopleWorker
+
+    config = VisionConfig(processing_mode='five_frame', cloud_enabled=False,
+                          face_detector_model='yunet', face_recognizer_model='sface')
+    store = VisionStore(tmp_path / 'vision', config)
+    store.set_capture('stone', 'camera')
+    start = time() - 10
+    frames = {}
+
+    def analyze(image, *, subject, observed_at, compare_only):
+        return {'faces': measure(round((observed_at - start) * 2), compare_only)}
+
+    worker = PeopleWorker(store, SimpleNamespace(analyze=analyze), collect_unknown=lambda: True)
+
+    def submit(i, tracks=(1,), *, wait=True):
+        at = start + i * .5
+        image = picture((i * 20, 10, 80))
+        frames[i] = store.add_frame('stone', image, at, 'browser', capture_id='camera')
+        item = SimpleNamespace(subject='stone', source='browser', clock={'capture_id':'camera'},
+                               captured=at, image=image, frame=frames[i])
+        boxes = {1: [.1, .1, .4, .9], 2: [.6, .1, .9, .9]}
+        worker.tracked(item, [{'class':'person', 'track':t, 'box':boxes[t]} for t in tracks], len(tracks))
+        if wait:
+            worker.executor.submit(lambda: None).result(timeout=3)
+            assert not store.errors('stone')
+        return worker.snapshot('stone', 'browser', 'camera', at)['result']
+
+    return worker, submit, frames
+
+
+def test_face_occlusion_keeps_identity_but_reused_body_number_requires_new_face(tmp_path):
+    def measure(i, compare_only):
+        if i == 1:
+            return [{'track':1, 'face':'', 'object_id':'', 'reason':'low_detail'}]
+        if i in (2, 4):
+            return []
+        owner = 'a' if i == 0 else 'b'
+        return [{'track':1, 'face':owner, 'object_id':owner}]
+
+    worker, submit, frames = _person_camera(tmp_path, measure)
+    try:
+        original, = submit(0)
+        for i in (1, 2):
+            same, = submit(i)
+            assert same['object_id'] == 'a' and same['identity_at'] == original['identity_at']
+            assert same['identity_evidence'] == [frames[0]]
+        absent, = submit(3, ())
+        assert absent['presence'] == 'not_seen'
+        new, = submit(4)
+        assert new['first_frame'] == frames[4] and new['identity_status'] == 'unknown'
+        assert not new['object_id'] and not new['identity_evidence'] and new['identity_at'] is None
+        worker.review('stone', 'browser', 'camera', original['segment_start'], same['last_seen'], same['box'])
+        assert worker.snapshot('stone', 'browser', 'camera', new['last_seen'])['result'] == [new]
+        confirmed, = submit(5)
+        assert confirmed['object_id'] == 'b' and confirmed['identity_evidence'] == [frames[5]]
+    finally:
+        worker.close()
+
+
+def test_old_face_cannot_relabel_or_signal_a_new_segment(tmp_path):
+    blocked, release = Event(), Event()
+    callbacks, updates = [], []
+
+    def measure(i, compare_only):
+        if i == 0:
+            blocked.set()
+            assert release.wait(3)
+            return [{'track':1, 'face':'a', 'object_id':'a'}]
+        return []
+
+    worker, submit, frames = _person_camera(tmp_path, measure)
+    worker.on_face_evidence = lambda subject, frame: callbacks.append(frame)
+    worker.on_update = lambda item, snapshot, stage: updates.append(snapshot.get('face_frame'))
+    try:
+        submit(0, wait=False)
+        assert blocked.wait(2)
+        submit(1, (), wait=False)
+        submit(2, wait=False)
+        release.set()
+        worker.executor.submit(lambda: None).result(timeout=3)
+        assert not worker.store.errors('stone')
+        assert callbacks == [frames[2]] and frames[0] not in updates
+        assert worker.store.evidence(frames[0], 'stone')[0]['result']['faces'][0]['ambiguous']
+        current, = submit(3)
+        assert current['identity_status'] == 'unknown' and not current['identity_evidence']
+    finally:
+        release.set()
+        worker.close()
+
+
+def test_late_face_on_continuous_track_still_counts_when_other_number_was_reused(tmp_path):
+    blocked, release = Event(), Event()
+
+    def measure(i, compare_only):
+        if i == 0:
+            blocked.set()
+            assert release.wait(3)
+            return [{'track':1, 'face':'a', 'object_id':'a'}, {'track':2, 'face':'b', 'object_id':'b'}]
+        return []
+
+    worker, submit, frames = _person_camera(tmp_path, measure)
+    try:
+        submit(0, (1, 2), wait=False)
+        assert blocked.wait(2)
+        submit(1, (2,), wait=False)
+        submit(2, (1, 2), wait=False)
+        release.set()
+        worker.executor.submit(lambda: None).result(timeout=3)
+        returned, continuous = submit(3, (1, 2))
+        assert returned['identity_status'] == 'unknown' and not returned['identity_evidence']
+        assert continuous['object_id'] == 'b' and continuous['identity_evidence'] == [frames[0]]
+    finally:
+        release.set()
+        worker.close()
+
+
+def test_unknown_face_enrollment_needs_two_samples_from_one_segment(tmp_path):
+    blocked, release = Event(), Event()
+    enrollments = []
+
+    def measure(i, compare_only):
+        if i == 1:
+            blocked.set()
+            assert release.wait(3)
+        if not compare_only:
+            enrollments.append(i)
+        return [{'track':1, 'face':'', 'object_id':''}]
+
+    worker, submit, _ = _person_camera(tmp_path, measure)
+    try:
+        submit(0)
+        submit(1, wait=False)
+        assert blocked.wait(2)
+        submit(2, (), wait=False)
+        submit(3, wait=False)
+        release.set()
+        worker.executor.submit(lambda: None).result(timeout=3)
+        assert not enrollments
+        submit(4)
+        assert enrollments == [4]
+    finally:
+        release.set()
+        worker.close()
+
+
 def test_fixed_room_worker_compares_originals_and_reports_before_and_after(tmp_path):
     from jshi.vision.place_views import clear_reference
 

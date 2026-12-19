@@ -259,53 +259,43 @@ main:has(#voice-dock.active) .connection summary::before {
 .conversation:has(#avatar-stage:not([hidden])) .empty img,
 .conversation:has(#vision-dock:not([hidden])) #empty { display: none; }
 
-/* The closed editor is also the entry point. A draft survives folding. */
+/* Keep the toolbar available when the text editor is folded. */
 .input-dock, .turn-info, .flow-status, #live, #rename-ask {
   width: min(var(--reading), calc(100% - 48px));
 }
 .input-dock { flex: none; padding-top: 8px; }
 #composer {
-  position: relative;
-  padding: 16px;
+  padding: 10px 16px;
   background: white;
   border-radius: 24px;
   border: 1px solid #dfe4e1;
   box-shadow: 0 8px 26px #1c352c08, 0 2px 5px #1c352c04;
 }
 #composer:focus-within { border-color: #b6ccc5; box-shadow: 0 4px 24px #1f453913; }
-#typed, #mode-text {
+#typed {
+  display: block;
   width: 100%;
-  font: inherit;
   font-size: 16px;
   padding: 2px 6px;
   min-height: 56px;
+  max-height: min(160px, 22dvh);
+  field-sizing: content;
+  resize: none;
   border: 0;
+  outline: none;
   background: transparent;
-  text-align: left;
 }
-#typed { display: block; resize: none; max-height: min(160px, 22dvh); field-sizing: content; outline: none; padding-right: 36px; }
-#typed::placeholder, #mode-text { color: #7e8785; }
-#mode-text { display: flex; align-items: flex-start; cursor: text; }
-#draft-preview { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#composer:has(#typed:not(:placeholder-shown)) #draft-preview { color: var(--ink); }
-#mode-text[aria-pressed=false] .icon, #mode-text[aria-pressed=true] span { display: none; }
-#mode-text[aria-pressed=true] {
-  position: absolute;
-  right: 12px;
-  top: 10px;
-  width: 34px;
-  min-height: 34px;
-  cursor: pointer;
-  padding: 7px;
-}
-#mode-text[aria-pressed=true]:hover { color: var(--ink); background: var(--surface); }
+#typed::placeholder { color: #7e8785; }
+#mode-text[aria-expanded=false] .fold, #mode-text[aria-expanded=true] .keyboard { display: none; }
+#mode-text[aria-expanded=true], #mode-text.has-draft { color: var(--accent); background: #e3f3ed; }
 .composer-tools, .actions, .composer-tools button, .picker {
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 5px;
 }
-.composer-tools { margin-top: 12px; }
+#text-dock { margin: 6px 0 12px; }
+.composer-tools > button { flex: none; }
 .composer-tools button, .picker {
   padding: 8px;
   color: #505c59;
@@ -520,11 +510,14 @@ main:has(#voice-dock.active) .connection summary::before {
 .debug-open :is(.model-live,.model-toggle) { display: none; }
 
 /* Size to the available conversation, including split-panel layouts. */
+@container conversation (max-width: 740px) {
+  #text-toggle-label { display: none; }
+}
 @container conversation (max-width: 660px) {
   .empty h2 { font-size: 26px; }
   .message-scroll { padding: 12px 14px; }
   .input-dock, .turn-info, .flow-status, #live { width: calc(100% - 28px); }
-  #composer { padding: 12px; border-radius: 20px; }
+  #composer { padding: 10px 12px; border-radius: 20px; }
   .composer-tools { gap: 2px; }
   .composer-tools button, .picker { font-size: 13px; padding: 6px; }
   .actions { gap: 4px; }
@@ -558,12 +551,15 @@ main:has(#voice-dock.active) .connection summary::before {
   .turn-info { gap: 4px; }
   #text-status { font-size: 12px; }
 }
-@container conversation (max-width: 400px) {
+@container conversation (max-width: 440px) {
   .person-picker { gap: 0; }
   .person-picker .icon:first-child, #attach-photo::before { display: none; }
   #attach-photo { margin: 0; }
-  .composer-tools { flex-wrap: wrap; }
   .picker select { max-width: 7em; }
+}
+@container conversation (max-width: 375px) {
+  #text-dock:not([hidden]) + .composer-tools { flex-wrap: wrap; }
+  #start { width: 38px; padding: 0; font-size: 0; gap: 0; }
 }
 @media (max-height: 720px) {
   :root { --head: 54px; }
@@ -573,9 +569,9 @@ main:has(#voice-dock.active) .connection summary::before {
   .empty h2 { font-size: 24px; }
   .empty img { height: 40px; width: auto; margin-bottom: 8px; }
   .input-dock { padding-top: 5px; }
-  #typed, #mode-text { min-height: 30px; height: 34px; }
+  #typed { min-height: 30px; height: 34px; }
   #composer { padding: 8px 10px; }
-  .composer-tools { margin-top: 3px; }
+  #text-dock { margin: 0 0 3px; }
 }
 @media (max-height: 500px) {
   .conversation:has(#text-dock:not([hidden])) #empty { display: none; }
