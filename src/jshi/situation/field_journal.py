@@ -788,11 +788,11 @@ def _find_matching_person(db, subject, session, item, cited):
             continue
         # field_visual intentionally detaches an unverified new segment. Do not
         # reattach it just because only one named card happens to be visible.
-        if (not bound and track_binding.get('state') == '待核'
-                and (_binding_owner(old_tb) or _saved_visual_identity(dict(old_person)))):
+        if not bound and (_binding_owner(old_tb) or _saved_visual_identity(dict(old_person))):
             segment = track_binding.get('segment')
             previous = old_tb.get('segment') or {}
-            if segment and any(segment.get(k) != previous.get(k) for k in ('run', 'track', 'start')):
+            if (segment and (previous or track_binding.get('state') == '待核')
+                    and any(segment.get(k) != previous.get(k) for k in ('run', 'track', 'start'))):
                 continue
         old_cues = _identity_cues(old_details, old_tb, old_person['text'], old_person['owner'])
         compatible.append((old_person, old_details, old_group, old_cues & new_cues))
@@ -1053,6 +1053,20 @@ def _remember_identity_claim(db, subject, session, fact_id, item, cited=()):
         return
     if item.get('类别') not in ('人物现况', '地点识别'):
         return
+    # Keep the observed fact, but neither a visual identity nor our own reply
+    # can supply a self-report or introduction. The speaker may still be unknown.
+    speech = []
+    for row in cited:
+        if row['source'] != '交谈陈述':
+            continue
+        text = (row.get('text') or '').partition('匠石回复：')[0].strip(' ；;\n')
+        if not text or _AGENT_TURN.match(text):
+            continue
+        _, prefix, words = text.partition('说：')
+        if (words if prefix else text.removeprefix('自述：')).strip():
+            speech.append(row)
+    if not speech:
+        return
     existing = db.execute(
         "select id from field_identity_claims where subject=? and session=? and fact=? and name=? and status='pending'",
         (subject, session, fact_id, name),
@@ -1060,14 +1074,13 @@ def _remember_identity_claim(db, subject, session, fact_id, item, cited=()):
     if existing:
         return
     now = time()
-    # A visual owner is never evidence of who made a statement.
-    speech = [r for r in cited if r['source'] == '交谈陈述']
-    evidence = {}
     if len(speech) == 1:
         meta = json.loads(speech[0]['meta'])
-        evidence['input'] = speech[0]['id']
+        evidence = {'input': speech[0]['id']}
         if speaker := statement_speaker(meta):
             evidence.update(speaker_status=meta.get('speaker_status') or 'confirmed', speaker_object=speaker)
+    else:
+        evidence = {'inputs': [row['id'] for row in speech]}
     db.execute(
         '''insert into field_identity_claims(subject,session,kind,fact,name,name_kind,source,introducer,evidence,created,updated)
            values(?,?,?,?,?,?,?,?,?,?,?)''',
@@ -1135,6 +1148,15 @@ def _binding_owner(binding):
     return str(owner or '').strip()
 
 
+# An empty view is a state of the camera, not an event. Do not discard
+# transitions ("人走后画面中无人") or unrelated negatives ("无人应答").
+_EMPTY_VIEW = re.compile(
+    r'(?:(?:当前|此时|本次|本帧)?(?:画面|镜头|视野|场景)(?:中|内|里)?)?'
+    r'(?:无人|(?:未见|未检测到|没有|未发现)(?:可见的?|任何)?(?:人|人物|人员|人体|人影))'
+    r'(?:[，,。； ]*(?:画面|场景|环境)?(?:保持静止|无变化|仅有环境陈设|没有变化|静止|或仅含环境陈设))*[。！.! ]*'
+)
+
+
 def commit_field(db, subject, session, batch, targets, actions, base_version, *, labels=None):
     if version(db, subject) != base_version:
         return False
@@ -1167,6 +1189,12 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
             receipt.append({'操作': op, '目标': target['id'] if target else None, '依据': basis})
             if op == '不写':
                 continue
+            if (item['类别'] == '经过' and op in ('新增', '待核', '刷新', '修正', '补充')
+                    and all(r['source'] in ('人物', '快看', '慢看', '固定场景') for r in cited)):
+                text = target['text'] if target and op == '刷新' else item.get('内容', '')
+                if _EMPTY_VIEW.fullmatch(text.strip()):
+                    receipt[-1].update(操作='不写', 原因='静态空镜不作为人员变化经过')
+                    continue
             if item['依据性质'] == '自述' and all(
                 r['source'] in ('人物', '快看', '慢看', '固定场景') for r in cited
             ):
@@ -1261,16 +1289,40 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
             _check_statement_owner(item, target, cited, labels)
             if target:
                 current = db.execute('select * from field_facts where id=?', (target['id'],)).fetchone()
+                if op in ('刷新', '补充', '修正', '待核') and all(r['source'] == '快看' for r in cited):
+                    # One quick observation cannot reinstate a rejected attribution
+                    # on this same card inside the slow observer's comparison window.
+                    disputed = db.execute(
+                        '''select retracted from field_changes where fact=? and at between ? and ?
+                           and retracted<>'' order by at desc,id desc limit 1''',
+                        (target['id'], stamp - 90, stamp),
+                    ).fetchone()
+                    if disputed and disputed[0] not in current['text'] and any(
+                            disputed[0] in s for s in (item['内容'], item['对象'], *(r['text'] for r in cited))):
+                        receipt[-1].update(操作='不写', 原因='单次快看重复已纠正归属，留原观察待复核')
+                        continue
+                later_sighting = current['kind'] == '人物现况' and stamp < (current['last_seen'] or 0)
+                can_fill = False
                 if current['kind'] == item['类别'] == '人物现况' and op not in ('撤回', '已解决'):
-                    prior = _binding_owner(json.loads(current['track_binding'] or '{}'))
-                    incoming = _binding_owner(item.get('轨迹对应'))
+                    current_binding = json.loads(current['track_binding'] or 'null') or {}
+                    next_binding = item.get('轨迹对应') or {}
+                    prior = _binding_owner(current_binding)
+                    incoming = _binding_owner(next_binding)
+                    if (later_sighting and incoming and incoming == prior and item['实见人体']
+                            and all(r['source'] in ('快看', '慢看') for r in cited)):
+                        old_segment = current_binding.get('segment') or {}
+                        segment = next_binding.get('segment') or {}
+                        can_fill = (current_binding.get('state') == next_binding.get('state') == '本段对应'
+                                    and not old_segment.get('conflict') and not segment.get('conflict')
+                                    and all(k in segment and segment[k] == old_segment.get(k)
+                                            for k in ('run', 'track', 'start')))
                     if prior and incoming and prior != incoming:
                         raise ValueError('人物归属冲突，不能把另一已确认人物写入原卡')
                     if (prior and len(cited) == 1 and cited[0]['source'] in ('快看', '慢看')
                             and _appearance_conflict(current, item)):
                         receipt[-1].update(操作='不写', 原因='单次外观与已有归属冲突，保留观察待核')
                         continue
-                if not current['active'] or stamp < current['captured']:
+                if not current['active'] or stamp < current['captured'] or (later_sighting and not can_fill):
                     if (current['active'] and current['kind'] == '人物现况' and op in ('刷新', '修正', '补充')
                             and item.get('称呼来源') == '他人介绍'):
                         late_introductions.append((target['id'], item, cited))
@@ -1305,6 +1357,11 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
             seen = stamp if item['实见人体'] and item['类别'] == '人物现况' else None
             first_seen = min(r.get('start', r['captured']) for r in cited) if seen else None
             if target:
+                # A body still in view updates last_seen, not the time of an
+                # earlier gesture. A delayed description may still fill that gap.
+                presence_only = op == '刷新' and item.get('仅更新在场')
+                if seen and current['last_seen']:
+                    seen = max(seen, current['last_seen'])
                 updated = op not in ('刷新', '撤回', '已解决')
                 measurement = op == '刷新' and current['kind'] == TRACK_KIND
                 text = item['内容'] if updated or measurement else current['text']
@@ -1326,7 +1383,7 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                         owner,
                         text,
                         gap,
-                        stamp,
+                        current['captured'] if presence_only else stamp,
                         first_seen,
                         seen,
                         pack(merged[-32:]),
@@ -1372,7 +1429,7 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                 db.execute('update field_facts set selected_quotes=? where id=?',(pack(selected[-4:]),ident))
             if op not in ('撤回', '已解决', '不写'):
                 _remember_identity_claim(db, subject, session, ident, item, cited)
-            if binding := item.get('轨迹对应'):
+            if (binding := item.get('轨迹对应')) and not (target and later_sighting):
                 db.execute('update field_facts set track_binding=? where id=?', (pack(binding),ident))
             if item['类别'] == '人物现况':
                 stored = db.execute(
@@ -1470,7 +1527,7 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
             saved = dict(db.execute('select * from field_facts where id=?', (ident,)).fetchone())
             db.execute(
                 'insert or replace into field_fact_history values(?,?,?,?,?,?)',
-                (subject, session, ident, number, stamp, pack(saved)),
+                (subject, session, ident, number, max(stamp, seen or stamp), pack(saved)),
             )
             changes.append(
                 {
@@ -1483,6 +1540,7 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                     '依据': basis,
                     '时刻': stamp,
                     '快照': saved,
+                    **({'纠正旧词': item['纠正旧词']} if op in ('修正', '撤回') and item.get('纠正旧词') else {}),
                     '前段': item.get('前段'), '轨迹对应': item.get('轨迹对应'),
                 }
             )

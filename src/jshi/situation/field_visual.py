@@ -3,14 +3,19 @@ import re
 import json
 
 from .field import PEOPLE, PLACE
-from .field_journal import only_track_number
+from .field_journal import _saved_visual_identity, only_track_number
 from .field_protocol import KINDS, PRIOR_CONTEXT, array, checked, choices, contract, obj, string
+
+_UNRESOLVED_MENTION = '这条人物观察与所引原句是否指向同一人？'
 
 TASK = PRIOR_CONTEXT + (
     '把最近快看、最新慢看和同期人物轨迹一起对照旧场，维护唯一一份跨越近约30分钟、始终以当下为重心的当前环境场（以原地增删改为主，严禁流水账式叠建重复条）。旧轮待核保留可能遗漏的事实及其原时段，逐项核对。每栏只交有依据的变化或复见，无新变化可以留空。'
     '【静态环境·维护一份】同一房间或空间只维护1条当前环境主卡：把本轮看清的布局、门框、橱柜、吊灯、开关及常规物品全部整合进唯一的“所在与所见”主卡（已有则原地修正/补充/刷新）；“布局与地标”“物品与状况”直接留空[]，严禁在所处环境里写人物；没有明确具体地名时“地点识别”也必须留空[]。'
     '【动态换场·重心切新】严禁另起第二个环境场。同一大环境内切换子场所（如商场里从商店A到商店B、家里从客厅到厨房）时，保留大环境脉络，把当下“所在与所见”重心切到新子场所持续增删改，并在“经过”将前子场所压成简明背景交代；确认彻底离开旧大环境进入全新处所（如从教室进入体育馆）时，撤回旧场所的环境卡及过时旧场疑问，在“经过”留1条100至200字的前一处环境简要总结（写清从哪来、关键人与事及如何进入新处），再把重心切到新空间的唯一1条“所在与所见”主卡。'
     '每条选择直接支持它的引文，内容用一句完整的话。地名或楼层的判断留出不确定性。'
+    '“随身物复核”须先对上同一人物和连续轨迹。若慢看从两图看清物件固定在背景，用人物、环境各自的本轮引文分别修正，撤回失去前提的疑问。'
+    '若复核为无法判断，旧物件只留在原时段，当前不再肯定它随身，也不声称它不存在或归于背景。'
+    '完整写出仍成立的现况，改掉依赖旧物件的外观称呼，保留已确认姓名。勿只刷新或追加，勿编成穿脱经过。对应不清时不改原人。'
     '画面里未看清人不能说明店里无人。人经过门边与跨门分别判断。'
     '先从整段观察辨出可区分的人，再给每个人填一条（一人一条，已有旧人物直接刷新/补充/修正，绝不换说法新建第二条）。把同一人的行动、面孔看不清等多句合起来，'
     '选能单独指向他的主引文，其余句放补充引文。同一主引文里同一对象称呼的多项新增将归入一条。只有“该人”或一个姿态的句子不能单独建立人物。'
@@ -115,6 +120,36 @@ def joined(original, addition):
     return original.rstrip('。') + '。' + addition if original else addition
 
 
+def _corrections(batch, targets):
+    # Bind a slow observer's private fact reference to this settlement's aliases.
+    # Its two observations must still be paired, even after queue compaction.
+    by_id = {str(row['id']): key for key, row in targets.items() if 'id' in row}
+    result = {}
+    for ref, row in batch.items():
+        if row['source'] != '慢看' or row['part'] not in (PEOPLE, PLACE):
+            continue
+        meta = json.loads(row.get('meta') or '{}')
+        correction = meta.get('visual_correction') or meta.get('visual_recheck')
+        if not correction or correction['fact'] not in by_id:
+            continue
+        key = by_id[correction['fact']]
+        prior = targets[key]
+        sources = correction['sources']
+        confirmed = bool(correction['new'])
+        if (prior['kind'] != '人物现况' or prior.get('basis_type') == '自述'
+                or correction['old'] not in prior['text'] or prior['captured'] >= row['captured']
+                or len(sources) != (2 if confirmed else 1)
+                or (confirmed and sources[0]['captured'] >= row['captured'])
+                or sources[-1]['captured'] != row['captured'] or sources[-1]['frame'] != meta.get('sample_frame')
+                or [s['frame'] for s in sources] != meta.get('evidence')
+                or (row['part'] == PLACE and confirmed and correction['new'] not in row['text'])):
+            continue
+        group = result.setdefault((row['event'], key), {'旧项': key, '原随身物': correction['old'],
+                                '现物词': correction['new'], '依据': correction['reason']})
+        group[row['part']] = ref
+    return [item for item in result.values() if PEOPLE in item and PLACE in item]
+
+
 def settle(ask, material, batch, targets, *, segments=None, predecessors=None):
     segments = segments or {}
     predecessors = predecessors or {}
@@ -181,6 +216,9 @@ def settle(ask, material, batch, targets, *, segments=None, predecessors=None):
             if kind in ('关系','物品与状况'):
                 props['关联经过'] = array(choices((*batch,*old_events)),2)
             fields[kind] = array(obj(props), 1 if kind in ('所在与所见', '地点识别', '布局与地标', '物品与状况') else 3)
+    corrections = _corrections(batch, targets)
+    if corrections:
+        material['随身物复核'] = corrections
     result = checked(ask, TASK, material, contract('environment_visual_facts', fields))
     review_refreshes(ask, result['人物现况'], targets, quotes)
     # A reference names a person only if it resolves to one output individual.
@@ -332,7 +370,7 @@ def settle(ask, material, batch, targets, *, segments=None, predecessors=None):
                     owner = quote[:64]
                 else:
                     actions[ref].append({'操作':'待核','目标':'新','类别':'疑问','对象':owner or '画面人物',
-                        '内容':'这条人物观察与所引原句是否指向同一人？','依据':refs,
+                        '内容':_UNRESOLVED_MENTION,'依据':refs,
                         '选中原句':excerpts,'依据性质':'待核','缺口':'需核对人物与出处。待核原观察：'+item['内容'],
                         '细项':{},'实见人体':False,'关联经过':[]})
                     continue
@@ -347,6 +385,28 @@ def settle(ask, material, batch, targets, *, segments=None, predecessors=None):
                 action.update(内容='末次所见后的去向仍待核。', 依据性质='待核', 实见人体=False,
                               缺口=joined(action['缺口'], '确认离场还缺跨出现场的连续依据。'))
                 details.update(在场='未知',去向及依据='待核')
+            if (kind == '人物现况' and target and op in ('刷新', '补充', '修正') and grounded
+                    and binding['state'] == '本段对应' and same and details.get('在场') == '可见'):
+                for correction in corrections:
+                    if target != correction['旧项'] or ref != correction[PEOPLE]:
+                        continue
+                    old = correction['原随身物']
+                    # A refresh or append would keep the contradicted text and old quotes.
+                    # Never silently attribute an old or multi-person quote to this person.
+                    if (old in quote or old in action['内容'] or old in action['缺口']
+                            or any(old in value for value in details.values())
+                            or any(k != ref for k in refs)):
+                        continue
+                    if old in owner:
+                        if not phrase or old in phrase or phrase not in quote or only_track_number(phrase):
+                            continue
+                        action['对象'] = phrase
+                    if action['缺口'].strip() in ('[]', '无'):
+                        action['缺口'] = ''
+                    if not correction['现物词']:
+                        action['缺口'] = joined(action['缺口'], '先前观察的随身物当前无法核实。')
+                    action.update(操作='修正', 追加=False, 纠正旧词=old)
+                    break
             if previous:
                 action['前段'] = previous['id']
             if kind == '经过':
@@ -396,7 +456,38 @@ def settle(ask, material, batch, targets, *, segments=None, predecessors=None):
                     prior['依据'] = list(dict.fromkeys([*prior['依据'], *refs]))
                     continue
             actions[ref].append(action)
+    if corrections:
+        _check_reviewed_labels(actions, batch, targets)
     for ref, items in actions.items():
         if not items:
             items.append({'操作':'不写','依据':[ref]})
     return actions
+
+
+def _check_reviewed_labels(actions, batch, targets):
+    # Do not let an old alias reappear through an invented event or a new
+    # question in the same response. Leave other people and other samples alone.
+    reviews = [(ref, action) for ref, items in actions.items() for action in items if action.get('纠正旧词')]
+    for ref, review in reviews:
+        old = review['纠正旧词']
+        for other, items in actions.items():
+            if batch[other].get('event') != batch[ref]['event']:
+                continue
+            items[:] = [a for a in items if not (
+                a.get('类别') in ('经过', '疑问', '关系') and a.get('操作') in ('新增', '待核', '补充', '修正')
+                and old in (a['对象'] + a['内容'] + a['缺口'])
+                and not any(old in q['原句'] for q in a.get('选中原句', ()))
+            )]
+        # Only the program's own unresolved visual-link question can be retired
+        # this way. A question about a speaker, or a user's question, stands.
+        name = _saved_visual_identity(targets[review['目标']])
+        if not name:
+            continue
+        for key, question in targets.items():
+            if (question['kind'] == '疑问' and old in question['owner'] and name in question['owner']
+                    and question['text'] == _UNRESOLVED_MENTION
+                    and question['captured'] <= batch[ref]['captured']
+                    and not any(a.get('目标') == key for items in actions.values() for a in items)):
+                actions[ref].append({'操作': '撤回', '目标': key, '类别': '疑问', '对象': question['owner'],
+                                     '内容': question['text'], '依据': [ref], '依据性质': '待核', '缺口': '',
+                                     '细项': {}, '实见人体': False, '关联经过': [], '纠正旧词': old})

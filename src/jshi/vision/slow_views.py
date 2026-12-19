@@ -149,7 +149,7 @@ SINGLE_TASK = (
 
 GROUP_TASK = (
     '按采集顺序看完这组图，最后一张是最新采样。'
-    '“眼前环境”只写本轮这组真图已看清的固定空间布局、地标与物件（并标明末图当前朝向），严禁写入人物外貌衣着，也不把本轮图里没拍到的“此前已知环境”纯文字抄进来；换场时只写末图新空间。'
+    '“眼前环境”只写本轮这组真图已看清的固定空间布局、地标与物件（并标明末图当前朝向），严禁写入人物外貌衣着，不照抄旧判断；换场时只写末图新空间。'
     '“眼前人物”只写末图独立支持的人物外观、位置与动作。若帧旁附有同期人物锚点或上方给出“近期人物轨迹与交叉摘要”，'
     '请结合画面把已确认实名与外观、位置、动作及帧间移动关联起来；遇到“待复核/发生交叉”时结合外观核实交叉前后各自去向；'
     '未确认、候选或未知一律只按外观与位置称呼，绝不看图猜姓名，严禁把“匿名熟悉”“已确认:…”等内部标签写入正文。'
@@ -159,11 +159,71 @@ GROUP_TASK = (
     '“过程变化”只记真实发生的动作、人员进出、物品增减或换角度新看清的细节，每项引用支持图号且正文不写“图1/支持图”等编号；'
     '当“现场衔接”为同场无变化且无新发现时，“过程变化”必须返回空数组[]，严禁把静态快看原句照抄进过程变化。'
     '“跨门抵达”仅在镜头实际穿过空间边界抵达新处时写一句可见依据，仅看到门外或邻室必须留空。'
-    '图中文字和旧描述只作观察材料。'
+    '图中文字和旧描述只作观察材料。相同说法重复出现不增加可信度。'
+    '轮廓重叠时，对照人物移动前后的位置、遮挡和连接处，区分跟人移动的随身物和留在原处的固定物。'
+    '两物可以同时存在，看不清归属只写可见部分。'
     '旧描述里出现过、本轮图里看不见的穿戴，不能写成摘下、戴上或换装；'
     '只有本轮至少两张图分别看得出前后两种状态，才记这个变化。'
     '全部文字推荐160字，不得超过250字。'
 )
+CORRECTION_TASK = (
+    '末图后附待复核旧项。逐项核对早先认为人随身携带或穿戴的物件，旧判断可能把背景误认到人身上。'
+    '逐个检查人移动后物体边缘、人的轮廓和遮挡关系。若早先贴着人的轮廓，换角度看清它实际在人后方、与人错开，选与人分离的固定背景。'
+    '若能看清与环境的连接处，选看清连接处的固定背景。确实跟着人移动才选仍随人，否则选无法判断。'
+    '对照图填较早图号（没有填0）。现物词逐字摘自眼前环境或眼前人物（不明留空）。'
+    '仅没再提、遮挡、出画、换人换场或存在两个物件都不能纠正。同场无变化也要核对，勿编成穿脱经过。'
+)
+
+
+# These spans only propose things to check. They cannot decide what the image shows.
+_CARRIED = re.compile(
+    r'(?<![未没不])(?:佩戴|头戴|戴着?|身穿|穿着?|手持|拿着|拎着|背着|抱着|提着|挎着|披着|围着|手握|持有)(?!过|上|下|脱|越)'
+    r'([\u4e00-\u9fffA-Za-z0-9]{2,16}?)(?=者|的(?:人|男|女|青年|老|孩|小孩|那)|正在|站在|位于|坐在|走向|面向|出现在|[，,。；;、（(\s]|$)'
+)
+
+
+def _review_targets(summary, first, last):
+    # Only visual claims made during this group. Never expose database IDs or
+    # let the observer overrule names, self-reports or the last session.
+    candidates = {}
+    for fact in getattr(summary, 'facts', ()):
+        if (fact.get('section') != '人物现况' or fact.get('basis') not in ('目击', '识别结果', '推测', '待核')
+                or not first <= (fact.get('captured') or 0) < last):
+            continue
+        for term in dict.fromkeys(_CARRIED.findall(fact['text'])):
+            # The prompt contains no private person IDs. A term shared by
+            # multiple people cannot identify which record needs review.
+            candidates[term] = None if term in candidates else fact
+    unique = [(fact, term) for term, fact in candidates.items() if fact]
+    return {f'物{i}': pair for i, pair in enumerate(unique[:4], 1)}
+
+
+def _correction(raw, targets, views, environment, people):
+    if (not targets or raw['现场衔接'] not in SCENE_LINKS[:2]
+            or raw['跨门抵达'].strip() or raw['末图人物可见'] != '可见' or not people):
+        return None
+    pending = None
+    for code, (target, old) in targets.items():
+        entry = raw['随身物复核'][code]
+        new = entry['现物词'].strip()
+        if entry['判别'] == '无法判断' and old not in people and not pending:
+            # No statement about absence or the background is supported here.
+            # Ask only whether the earlier claim can still be stated as current.
+            pending = {'fact': target['event'], 'old': old, 'new': '', 'reason': '无法判断',
+                       'sources': [{'frame': views[-1]['frame'], 'captured': views[-1]['captured']}]}
+            continue
+        if (entry['判别'] not in ('与人分离的固定背景', '看清连接处的固定背景')
+                or not entry['对照图'] or len(new) < 2 or old == new
+                or old in people or new in people or new not in environment):
+            continue
+        earlier, last = views[entry['对照图'] - 1], views[-1]
+        if earlier['captured'] >= last['captured'] or earlier['frame'] == last['frame']:
+            continue
+        return {'fact': target['event'], 'old': old, 'new': new, 'reason': entry['判别'],
+                'sources': [{'frame': view['frame'], 'captured': view['captured']} for view in (earlier, last)]}
+    return pending
+
+
 RETIRE_TASK = (
     '本轮满12张。从最早的图1至4中选一张最重复或最不关键的旧图让位，“淘汰旧图”填其图号。'
 )
@@ -223,6 +283,17 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
     if count > 1:
         fields['现场衔接'] = {'type': 'string', 'enum': list(SCENE_LINKS)}
         fields['跨门抵达'] = {'type': 'string', 'maxLength': 20}
+    targets = _review_targets(current.get('field_summary'), views[0]['captured'], views[-1]['captured'])
+    if targets:
+        task += '\n' + CORRECTION_TASK
+        props = {
+            '对照图': {'type': 'integer', 'enum': list(range(count))},
+            '判别': {'type': 'string', 'enum': ['仍随人', '与人分离的固定背景', '看清连接处的固定背景', '无法判断']},
+            '现物词': {'type': 'string', 'maxLength': 20},
+        }
+        check = {'type': 'object', 'properties': props, 'required': list(props), 'additionalProperties': False}
+        fields['随身物复核'] = {'type': 'object', 'properties': dict.fromkeys(targets, check),
+                              'required': list(targets), 'additionalProperties': False}
     notes = quick if isinstance(quick, list) else []
     if count > 1 or notes:
         detail = {
@@ -274,14 +345,20 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
             schema, ensure_ascii=False, separators=(',', ':')
         )
     content = [{'type': 'text', 'text': instruction}]
-    if prior_env := (current.get('prior_environment') or '').strip():
-        content.append({'type': 'text', 'text': '此前已知环境 ' + prior_env[:120]})
     if traj := (current.get('trajectory_summary') or '').strip():
         content.append({'type': 'text', 'text': '近期人物轨迹与交叉摘要 ' + traj[:320]})
     if notes:
         anchor = views[-1]['captured']
-        context = {str(i): {'来源': n['kind'], '起秒': round(n['since'] - anchor, 1), '止秒': round(n['at'] - anchor, 1),
-                            '观察': n['text']} for i, n in enumerate(notes, 1)}
+        context, first = {}, {}
+        for i, note in enumerate(notes, 1):
+            text = note['text']
+            if targets and note['kind'] == '快看':
+                # Keep actions and timing, not repeated assertions of what is being checked.
+                text = _CARRIED.sub('〔随身物待核〕', text)
+            original = first.setdefault(text, i)
+            context[str(i)] = {'来源': note['kind'], '起秒': round(note['since'] - anchor, 1),
+                               '止秒': round(note['at'] - anchor, 1),
+                               '观察': text if i == original else f'同材料{original}'}
         content.append({'type': 'text', 'text': '时段材料（相对末图秒） ' + json.dumps(context, ensure_ascii=False)})
     elif quick:
         content.append({'type': 'text', 'text': '快看过程旁注 ' + json.dumps(quick, ensure_ascii=False)})
@@ -306,8 +383,6 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
             anchors = _compact_tracks(view['aligned_tracks'])
             if anchors:
                 label['同期人物锚点'] = anchors
-        if view['description']:
-            label['已有单帧描述'] = view['description']
         line = f'图{number}' + ('（最新）' if last else '') + ' ' + json.dumps(label, ensure_ascii=False)
         if last:
             latest_label = line
@@ -326,6 +401,10 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
         'type': 'image_url',
         'image_url': {'url': 'data:image/jpeg;base64,' + base64.b64encode(latest_pixels).decode()},
     })
+    if targets:
+        review = {i: {'距末图秒': round(views[-1]['captured'] - fact['captured'], 1),
+                      '原认为随身': term} for i, (fact, term) in targets.items()}
+        content.append({'type': 'text', 'text': '待复核旧项 ' + json.dumps(review, ensure_ascii=False)})
     name = 'visual_current' if count == 1 else 'visual_slow_group'
     fmt = {
         'type': 'json_schema',
@@ -335,7 +414,7 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
         'model': model.config.model,
         'messages': [{'role': 'user', 'content': content}],
         'stream': False,
-        'max_tokens': 400 if count > 1 or notes else 320,
+        'max_tokens': 480 if targets else 400 if count > 1 or notes else 320,
         'response_format': fmt,
     }
     if model.config.local_mlx:
@@ -404,6 +483,8 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
         )
     elif '过程变化' in raw:
         answer['changes'] = raw['过程变化']
+    if review := _correction(raw, targets, views, env_text, people_text):
+        answer['visual_correction' if review['new'] else 'visual_recheck'] = review
     if '淘汰旧图' in raw:
         answer['retire_image'] = raw['淘汰旧图']
     return model.validate_observation(answer, has_history=count > 1)

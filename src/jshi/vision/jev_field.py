@@ -123,6 +123,12 @@ def jev_field(vision, subject, anchor, *, label=None, include_familiarity=True):
                     material['最新本地检测'].pop('人脸状态', None)
                     material['最新本地检测'].pop('YOLO人体', None)
     brief = store.jev_background(subject, anchor)
+    def superseded(observation):
+        return any(observation['captured'] <= at and term in observation['text']
+                   for at, term in field.get('corrected_terms', ()))
+
+    if brief and superseded(brief):
+        brief = None
     if brief:
         current = brief['frame'] == anchor
         heading = BRIEF_HEADINGS.get(brief['kind'], '快看结果') if current else '较早采样的快看结果'
@@ -131,7 +137,7 @@ def jev_field(vision, subject, anchor, *, label=None, include_familiarity=True):
             slow_fresh = not boundary or (cutoff - boundary['captured']) <= 180.0
             if field['description'] and slow_fresh:
                 material['慢看结果'] = field['description'][:vision.config.field_text_chars]
-            if prior := brief.get('prior'):
+            if (prior := brief.get('prior')) and not superseded(prior):
                 material['此前的视觉观察'] = {'采样时间':sample_time(prior['captured']), '描述':prior['text']}
         material['背景依据'] = {'来源':'相同采样图核对' if brief['kind'] == 'same' else '快看', '起始采样时间':sample_time(brief['since']),
                              '截止采样时间':sample_time(brief['captured']), '实际采用采样数':len(brief['frames']),

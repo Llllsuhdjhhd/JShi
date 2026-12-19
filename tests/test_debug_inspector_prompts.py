@@ -10,7 +10,7 @@ from jshi.situation.field import FAST_FIELD_NOTE, SLOW_FIELD_NOTE
 from jshi.vision.brief_model import FIELD_COMPARISON, FIVE_FRAME_TASK, OBSERVATION
 from jshi.vision.fixed_room import ROOM_REVIEW_TASK
 from jshi.vision.look_result import LOOK_FORMAT, look_schema
-from jshi.vision.slow_views import GROUP_TASK, RETIRE_TASK, WINDOW_TASK
+from jshi.vision.slow_views import CORRECTION_TASK, GROUP_TASK, RETIRE_TASK, SINGLE_TASK, WINDOW_TASK
 
 INSPECTOR = Path(__file__).resolve().parents[1] / 'tools/debug_inspector'
 
@@ -107,13 +107,35 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     single, rolling, full = rows['P10-20.0']['current']
     for variant, size in ((single, 1), (rolling, 3), (full, 12)):
         prompt, contract = variant['parts']
-        assert prompt['text'].count('〔对应 JPEG〕') == size
+        body = prompt['text']
+        assert (SINGLE_TASK if size == 1 else GROUP_TASK) in body
+        assert '此前已知环境' not in body and '已有单帧描述' not in body
+        assert body.count('〔末图 JPEG〕') == 1
+        assert body.count('〔历史拼图 JPEG〕') == int(size > 1)
+        assert body.index(f'图{size}（最新）') < body.index('〔末图 JPEG〕')
         fields = json.loads(contract['text'])['json_schema']['schema']['properties']
         assert ('淘汰旧图' in fields) == (size == 12)
+        assert ('随身物复核' in fields) == (CORRECTION_TASK in body) == (variant is full)
         if size > 1:
-            assert GROUP_TASK in prompt['text'] and WINDOW_TASK in prompt['text']
+            assert WINDOW_TASK in body
+            assert body.index(f'图{size - 1} {{') < body.index('〔历史拼图 JPEG〕') < body.index(f'图{size}（最新）')
+            changes = fields['过程变化']['items']['anyOf'][1]['properties']
+            assert changes['images']['items']['enum'] == list(range(1, size + 1))
+            assert changes['notes']['items']['enum'] == ([1] if size == 3 else [1, 2, 3])
     assert RETIRE_TASK in full['parts'][0]['text']
-    assert json.loads(full['parts'][1]['text'])['json_schema']['schema']['properties']['淘汰旧图']['enum'] == [1,2,3,4]
+    full_body = full['parts'][0]['text']
+    assert '同材料1' in full_body and full_body.count('{快看原观察}') == 1
+    assert full_body.index('〔末图 JPEG〕') < full_body.index('待复核旧项 {"物1"')
+    assert '"原认为随身"' in full_body and '"旧判断"' not in full_body
+    full_fields = json.loads(full['parts'][1]['text'])['json_schema']['schema']['properties']
+    assert full_fields['淘汰旧图']['enum'] == [1,2,3,4]
+    review = full_fields['随身物复核']
+    assert review['required'] == list(review['properties']) == ['物1']
+    correction = review['properties']['物1']
+    assert correction['required'] == ['对照图', '判别', '现物词']
+    assert correction['properties']['对照图']['enum'] == list(range(12))
+    assert correction['properties']['判别']['enum'] == ['仍随人', '与人分离的固定背景', '看清连接处的固定背景', '无法判断']
+    assert correction['properties']['现物词']['maxLength'] == 20
     manual, = rows['P10-15.0']['current']
     assert '较早' in manual['parts'][0]['text']
     assert json.loads(manual['parts'][1]['text']) == {'type':'json_object'}

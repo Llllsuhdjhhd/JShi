@@ -45,7 +45,7 @@
           <strong>使用提示</strong>
           <p>使用 LARK A2 等电脑麦克风时选「本机」，用手机时选在线的 iPhone。收音、摄像和播报都使用所选设备。<span id="deployment-speaker"></span></p>
           <p>点「开始对话」开启语音。点「开始视频」会同时开启语音。再次点击相应按钮即可关闭，结束对话会同时停止视频。</p>
-          <p>点输入框，选定发言人物，按 Enter 发送，Shift + Enter 换行。收起输入框会保留草稿。添加或粘贴图片会开启语音并停止实时视频。</p>
+          <p>点键盘图标展开文字输入，选择发言人物。按 Enter 发送，Shift + Enter 换行。点向下箭头收起并保留草稿。添加或粘贴图片会开启语音并停止实时视频。</p>
           <p>说「我是小林」可以关联姓名。你也可以展开消息详情，选择声音并登记声纹。检测到声音后，匠石会结合内容和现场判断是否接话。</p>
           <p>翻看旧消息时，点向下箭头回到最新消息。点左上角的状态查看连接详情。</p>
         </div>
@@ -97,10 +97,6 @@
         <div id="live" aria-live="polite"></div>
         <div class="input-dock">
           <form id="composer" aria-label="文字与语音对话">
-            <button id="mode-text" type="button" aria-label="展开文字输入" aria-pressed="false" aria-controls="text-dock">
-              <span id="draft-preview">给匠石发消息…</span>
-              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-            </button>
             <div id="text-dock" hidden>
               <textarea id="typed" maxlength="2000" rows="2" aria-label="消息内容" placeholder="给匠石发消息…"></textarea>
             </div>
@@ -111,6 +107,18 @@
                 <select id="capture-source" aria-label="采集来源"><option disabled selected>正在读取来源…</option></select>
                 <svg class="icon chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
               </label>
+              <button id="attach-photo" type="button" hidden aria-label="添加图片" title="添加图片会开启语音并停止实时视频">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.7" cy="8.5" r="1.4"/><path d="m3 17 4-4 4 4 6-7 4 5"/></svg>
+              </button>
+              <input id="photo-file" type="file" accept="image/*" hidden>
+              <button id="mode-text" type="button" title="展开文字输入" aria-label="展开文字输入" aria-expanded="false" aria-controls="text-dock">
+                <svg class="icon keyboard" viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="1.5" y="4.5" width="21" height="15" rx="3"/>
+                  <path d="M5.5 9h.1m4.2 0h.1m4.2 0h.1m4.2 0h.1M5.5 12.5h.1m4.2 0h.1m4.2 0h.1m4.2 0h.1M8.5 16h7"/>
+                </svg>
+                <svg class="icon fold" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                <span id="text-toggle-label">文字</span>
+              </button>
               <label for="text-person" class="picker person-picker" title="文字发言人物">
                 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/></svg>
                 <select id="text-person" aria-label="选择文字输入人物"><option value="">选择人物</option></select>
@@ -119,10 +127,6 @@
               <button id="text-people-refresh" type="button" title="刷新人物列表" aria-label="刷新人物列表">
                 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 4v5h-5M4 20v-5h5M4.3 9A8.4 8.4 0 0 1 20 9M4 15a8.4 8.4 0 0 0 15.7 0"/></svg>
               </button>
-              <button id="attach-photo" type="button" hidden aria-label="添加图片" title="添加图片会开启语音并停止实时视频">
-                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.7" cy="8.5" r="1.4"/><path d="m3 17 4-4 4 4 6-7 4 5"/></svg>
-              </button>
-              <input id="photo-file" type="file" accept="image/*" hidden>
               <div class="actions">
                 <button id="camera-toggle" type="button" title="开启视频和语音" aria-pressed="false" hidden>开始视频</button>
                 <button id="start" type="button" title="开启语音对话" aria-pressed="false">开始对话</button>
@@ -699,20 +703,22 @@ $('open-personal').onclick=()=>{$('data-frame').src='/personal-speakers';debugTa
 let selectedMode='text', visualChat=null, connectionPromise=null, endingPromise=null, connectionEpoch=0, settlingVoice=false, cancelHandshake=null, textShown=false;
 function stopVision(){visualChat?.stop();}
 function inputMode(mode){
- selectedMode=mode; $('text-dock').hidden=!textShown; $('voice-dock').hidden=true;
- $('mode-text').ariaPressed=String(textShown);$('mode-voice').ariaPressed=String(mode==='voice');$('mode-vision').ariaPressed=String(mode==='vision');
+ selectedMode=mode; $('voice-dock').hidden=true;
+ $('mode-voice').ariaPressed=String(mode==='voice');$('mode-vision').ariaPressed=String(mode==='vision');
  if(mode!=='vision')stopVision();
- if(textShown)$('typed').focus();
 }
-function refreshDraftPreview(){
-  $('draft-preview').textContent=$('typed').value.trim() || '给匠石发消息…';
+function refreshTextToggle(){
+  const button=$('mode-text'), draft=!textShown && !!$('typed').value.trim();
+  $('text-dock').hidden=!textShown;
+  button.ariaExpanded=String(textShown);
+  button.title=button.ariaLabel=textShown?'收起文字输入':draft?'展开文字输入（有草稿）':'展开文字输入';
+  button.classList.toggle('has-draft',draft);
+  $('text-toggle-label').textContent=textShown?'收起':draft?'草稿':'文字';
 }
+refreshTextToggle();
 $('mode-text').onclick=()=>{
   textShown=!textShown;
-  $('text-dock').hidden=!textShown;
-  $('mode-text').ariaPressed=String(textShown);
-  $('mode-text').ariaLabel=textShown?'收起文字输入':'展开文字输入';
-  refreshDraftPreview();
+  refreshTextToggle();
   if(textShown)$('typed').focus();
   else if($('text-status').textContent===personRequired)$('text-status').textContent='';
 };
@@ -1383,7 +1389,7 @@ function message(m) {
     if(pendingTyped&&(pendingTyped.text===m.text||pendingTyped.text===m.original_text)){pendingTyped.badge.textContent='已接收';p=pendingTyped.row;p.author.textContent=m.label+' · 文字';p.body.textContent=m.text;pendingTyped=null;textSending=false;$('send-text').disabled=false;}
     else {p=log(m.text,'input',null,null,m.label+' · 文字');typedDetails(p,m.label);}
     bindPipelineRow(p,m.input_id,m.pipeline);$('text-status').textContent='已进入当前对话，等待主流程处理。';return;}
-  if(m.type==='typed_error'){if(pendingTyped){pendingTyped.badge.textContent='未发送：'+m.text;pendingTyped.badge.classList.add('failed');if(!$('typed').value)$('typed').value=pendingTyped.text;refreshDraftPreview();pendingTyped=null;}textSending=false;$('send-text').disabled=false;$('text-status').textContent=m.text;return;}
+  if(m.type==='typed_error'){if(pendingTyped){pendingTyped.badge.textContent='未发送：'+m.text;pendingTyped.badge.classList.add('failed');if(!$('typed').value)$('typed').value=pendingTyped.text;refreshTextToggle();pendingTyped=null;}textSending=false;$('send-text').disabled=false;$('text-status').textContent=m.text;return;}
   if(m.type==='voice_settings' || m.type==='voice_settings_error'){
     if(m.match_threshold!=null){$('match-threshold').value=m.single_confirmation_threshold ?? m.match_threshold;$('match-value').textContent=Number(m.single_confirmation_threshold ?? m.match_threshold).toFixed(2);}
     $('match-status').textContent=m.type==='voice_settings_error' ? '设置失败：'+m.text : '已生效并保存；与第二候选仍须相差 '+m.match_margin;return;
@@ -1731,7 +1737,7 @@ async function end() {
 async function closeVoice() {
   if(cancelHandshake){cancelHandshake(false);cancelHandshake=null;}
   captureToken='';captureId='';stopVision();inputMode('text');
-  if(pendingTyped){pendingTyped.badge.textContent='连接已关闭，接收状态待确认';if(!$('typed').value)$('typed').value=pendingTyped.text;refreshDraftPreview();pendingTyped=null;textSending=false;$('send-text').disabled=false;}
+  if(pendingTyped){pendingTyped.badge.textContent='连接已关闭，接收状态待确认';if(!$('typed').value)$('typed').value=pendingTyped.text;refreshTextToggle();pendingTyped=null;textSending=false;$('send-text').disabled=false;}
   $('voice-dock').classList.remove('active');$('voice-hint').textContent='语音已停止，点击「开始对话」重新连接';
   ready=false;voiceButton(false); mainBusy=false;clearTimeout(silenceTimer); clearPlayback();
   $('match-threshold').disabled=true;
@@ -1824,7 +1830,7 @@ $('text-person').onchange=()=>{
 refreshTextPeople();
 $('typed').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229){e.preventDefault();$('composer').onsubmit(e);}};
 $('composer').onsubmit=async event=>{
- event.preventDefault();if(textSending)return;const submitted=Date.now(),submitMono=performance.now();const text=$('typed').value.trim(),object_id=$('text-person').value;
+ event.preventDefault();if(!textShown||textSending)return;const submitted=Date.now(),submitMono=performance.now();const text=$('typed').value.trim(),object_id=$('text-person').value;
  if(!text){$('typed').focus();return;}if(!object_id){$('text-status').textContent=personRequired;$('text-person').focus();return;}
  const viaVoice=ready&&ws&&ws.readyState===WebSocket.OPEN;
  textSending=true;$('send-text').disabled=true;
@@ -1858,8 +1864,8 @@ $('composer').onsubmit=async event=>{
   if((r.headers.get('Content-Type')||'').includes('application/x-ndjson')){const reader=r.body.getReader(),decoder=new TextDecoder();let buffer='';while(true){const chunk=await reader.read();if(chunk.done)break;buffer+=decoder.decode(chunk.value,{stream:true});let end;while((end=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,end);buffer=buffer.slice(end+1);if(line.trim())eventReceived(JSON.parse(line));}}buffer+=decoder.decode();if(buffer.trim())eventReceived(JSON.parse(buffer));if(!complete)throw Error('连接中断，未收到处理完成确认');}
   else eventReceived({...(await r.json()),type:'complete'});
   $('text-status').textContent=phase;
- }catch(e){badge.hidden=false;modelProgress(row,'处理失败',true);detailLine(extra,'失败原因：'+e.message);modelHistory(row,'失败原因：'+e.message);updateModelPanel(row);badge.textContent=shown?'回复已显示，后续处理未完成':'发送或处理失败';badge.title=e.message;badge.classList.add('failed');log('处理失败：'+e.message);if(!shown&&!$('typed').value)$('typed').value=text;refreshDraftPreview();$('text-status').textContent=(shown?'后续保存异常：':'发送失败，输入仍保留在对话区：')+e.message;}
- finally{clearTimeout(timer);textSending=false;$('send-text').disabled=false;$('typed').focus();}
+ }catch(e){badge.hidden=false;modelProgress(row,'处理失败',true);detailLine(extra,'失败原因：'+e.message);modelHistory(row,'失败原因：'+e.message);updateModelPanel(row);badge.textContent=shown?'回复已显示，后续处理未完成':'发送或处理失败';badge.title=e.message;badge.classList.add('failed');log('处理失败：'+e.message);if(!shown&&!$('typed').value)$('typed').value=text;refreshTextToggle();$('text-status').textContent=(shown?'后续保存异常：':'发送失败，输入仍保留在对话区：')+e.message;}
+ finally{clearTimeout(timer);textSending=false;$('send-text').disabled=false;if(textShown)$('typed').focus();}
 };
 $('enroll-clear').onclick=()=>{for(const id of selectedInputs.keys()){const row=inputRows.get(id);if(row){row.p.classList.remove('selected');row.button.textContent='选择声音';}}selectedInputs.clear();selectionChanged();};
 $('enroll').onclick=()=>{

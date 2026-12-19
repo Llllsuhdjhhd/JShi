@@ -228,6 +228,34 @@ def test_incremental_experience_and_originals(tmp_path):
         assert not experience.due(db, time() + 601)
 
 
+def test_empty_archive_addition_cannot_rollback_or_rename_a_supported_peer(tmp_path):
+    import json
+    store = SituationStore(tmp_path / 'archive.db')
+    with store._transaction(write=True) as db:
+        journal.initialize(db)
+        source = db.execute(
+            """insert into field_inputs(subject,session,source,event,part,captured,received,text,meta,lane,urgent,done)
+               values('s','v','慢看','f','所处环境',10,10,'入口有衣架',?,'field',0,1)""",
+            (journal.pack({'place': 'mall', 'place_name': '商场', 'evidence': ['frame']}),),
+        ).lastrowid
+        db.execute("insert into field_versions values('s',1,'v',?,?,?)",
+                   (time(), journal.pack([{'处置': '新增', '内容': '入口有衣架', '依据': [source]}]),
+                    journal.pack([source])))
+
+    def ask(prompt, *, material, response_schema):
+        entry = dict(操作='新增', 档案='L1', 称呼='商场', 地点类型='商场', 上级='无', 位置关系='',
+                     替换地点='无', 肖像所见=[], 目标='新', 类别='典型陈设', 内容='入口有衣架', 依据=['V1'])
+        return {'V1': [entry, {**entry, '称呼': '不应写入', '内容': '   '}]}
+
+    experience.review(store, 's', ask)
+    with store._transaction() as db:
+        assert [r[0] for r in db.execute('select name from field_profiles')] == ['商场']
+        assert [r[0] for r in db.execute('select content from field_experiences')] == ['入口有衣架']
+        receipt = json.loads(db.execute('select result from field_review_receipts').fetchone()[0])['V1']
+        assert receipt[0]['操作'] == '新增'
+        assert receipt[1]['操作'] == '跳过' and receipt[1]['拒绝原因'] == '新增经验缺少事实'
+
+
 def test_individual_portrait_budget(tmp_path):
     from jshi.recognition.photos import PersonPhotos
 

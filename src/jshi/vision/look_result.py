@@ -37,6 +37,8 @@ class LookSummary(dict):
     def __init__(self, checks, facts, place_start=0):
         super().__init__(checks)
         self.place_start = place_start
+        # Keep capture times and database keys off the model-facing dict.
+        self.facts = tuple(facts)
         self.targets = {i:(row['event'],row['section']) for i,row in enumerate(facts,1)}
         if facts:
             self['已知发现'] = {i:row['text'] for i,row in enumerate(facts,1)}

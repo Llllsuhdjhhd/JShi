@@ -135,13 +135,16 @@ def test_pending_identity_is_shared_without_starting_a_second_tail_job():
     finally:release.set();service.close()
 
 
-@pytest.mark.parametrize('middle', ['overlap','other_voice','unobserved'])
+@pytest.mark.parametrize('middle', ['overlap','other_voice','unobserved','long_pause'])
 def test_reuse_never_bridges_missing_evidence_overlap_or_another_person(middle):
     service,cache,calls,_=continuity_fixture()
     try:
         first=cache.for_range(0,6000)[0];service.identify(first)
         tail=SpeechSegment(np.ones(25600,dtype='float32')/32768,first.track_id,6400,8000)
         if middle=='unobserved':cache.windows=[(0,6000,(first,)),(6400,8000,(tail,))]
+        elif middle=='long_pause':
+            tail=replace(tail, start_ms=7000, samples=tail.samples[-16000:])
+            cache.windows=[(0,8000,(first,tail))]
         else:
             parts=[first,tail]
             parts.insert(1,SpeechSegment(np.zeros(6400),

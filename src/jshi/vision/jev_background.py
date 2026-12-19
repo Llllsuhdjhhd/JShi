@@ -31,6 +31,7 @@ class BriefWorker:
         self.contacts = ContactContinuity()
         self.five_frame_schedules = {}
         self._last_submitted_text = {}
+        self._last_idle_brief = {}
 
     def _deadline(self, captured, *, window=False):
         budget = self.config.five_frame_deadline_seconds if window else self.config.brief_deadline_seconds
@@ -45,7 +46,7 @@ class BriefWorker:
             return self.model.capture_priority(until=deadline)
         return nullcontext()
 
-    def submit(self, subject, frame, captured, *, evidence=None):
+    def submit(self, subject, frame, captured, *, evidence=None, idle=False):
         window, scope_key = (), None
         if self.config.five_frame and evidence is not None:
             scope = self.store._brief_scope(subject, frame)
@@ -54,6 +55,8 @@ class BriefWorker:
             scope_key = (scope['field_stream'], scope['start_seq'])
             schedule = self.five_frame_schedules.setdefault(subject, FiveFrameSchedule())
             window = schedule.add(scope_key, Sample(frame, captured, tuple(evidence)))
+            if len(schedule.samples) == 1:
+                self._last_idle_brief.pop(subject, None)
             if not window:
                 return
         deadline = self._deadline(captured, window=bool(window))
@@ -62,7 +65,15 @@ class BriefWorker:
         with self.condition:
             if self.closed:
                 return
-            self.last_arrival = monotonic()
+            # Throttle completed windows only. Dropping individual samples would
+            # keep resetting the five-frame schedule throughout a quiet scene.
+            now = monotonic()
+            if idle:
+                last = self._last_idle_brief.get(subject)
+                if last is not None and now - last < 15.0:
+                    return
+                self._last_idle_brief[subject] = now
+            self.last_arrival = now
             # Reserve priority at capture time, including image preparation and
             # the interval while this sample waits for the preceding quick look.
             with ExitStack() as priority:

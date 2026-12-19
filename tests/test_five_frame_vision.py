@@ -144,7 +144,11 @@ def test_five_frame_service_marks_latest_detection_and_older_summary(tmp_path, m
         assert service.submit('stone',data,start+index*.5,'browser',clock={'capture_id':'camera'})
         return store.input_observation('stone')[1]
     try:
-        for index in range(4):
+        # Establish the first body measurement before the synthetic burst.
+        # The face result stays blocked until the entire quick look finishes.
+        submit(0)
+        assert face_started.wait(1)
+        for index in range(1, 4):
             submit(index)
         assert service.brief_worker.future is None
         anchor = submit(4)
@@ -152,7 +156,7 @@ def test_five_frame_service_marks_latest_detection_and_older_summary(tmp_path, m
         pages = model.material['images']
         assert len(pages) == 5
         assert [p['facts']['距末帧秒数'] for p in pages] == [-2,-1.5,-1,-.5,0]
-        assert face_started.wait(1)
+        assert not face_release.is_set()
         assert all(set(p['facts']) <= {'距末帧秒数','同期人物锚点'} for p in pages)
         assert any(p['facts'].get('同期人物锚点') for p in pages)
         for page in pages:

@@ -49,8 +49,7 @@ class SegmentationCache:
     def continuous_voice(self, track, start, end):
         """Prove continuity from accumulated acoustic evidence, not a label alone.
 
-        Missing analysis, a different voice or any overlap breaks reuse. Silence
-        inside fully analyzed audio is not itself evidence of a different person.
+        Allow a brief observed pause, never a new turn across a long silence.
         """
         with self.lock:
             parts, gaps = self._read(start, end)
@@ -58,10 +57,66 @@ class SegmentationCache:
                 return False
             cursor = start
             for part in parts:
-                if part.overlap or part.track_id != track:
+                if part.overlap or part.track_id != track or part.start_ms - cursor > 650:
                     return False
                 cursor = max(cursor, part.end_ms)
             return cursor >= end
+
+    def supports_single_track(self, start, end, track):
+        """Reject conflicts even in a window superseded by the preferred one."""
+        with self.lock:
+            observed = False
+            for left, right, parts in self.windows:
+                if left >= end or right <= start:
+                    continue
+                for part in parts:
+                    if part.start_ms < end and part.end_ms > start:
+                        if part.overlap or part.track_id != track:
+                            return False
+                        observed = True
+            return observed
+
+    def short_voice_context(self, start, end, track, *, fragmented):
+        """Find one real, uninterrupted sample for a clipped or fragmented final.
+
+        A contextual check must not rewrite the rolling timeline or move its
+        cadence. Never reconcile contradictory tracks by choosing a nicer window.
+        """
+        with timed_lock(self.lock, 'shared_acoustic_lock_ms'):
+            if not self.supports_single_track(start, end, track):
+                return None
+            if fragmented:
+                # Only a single contextual window may repair a split. No joining
+                # samples across unevidenced gaps, waiting for audio or padding.
+                with self.audio.lock:
+                    available_start = self.audio.offset // 32
+                    available_end = (self.audio.offset + len(self.audio.data)) // 32
+                right = min(available_end, end + 1500)
+                left = max(available_start, right - 8000)
+                if (left > start or right < end or
+                        any((a, b) == (left, right) for a, b, _ in self.windows)):
+                    return None
+                pcm = self.audio.segment(left, right)
+                if pcm is None or len(pcm) != (right-left)*32:
+                    return None
+                import numpy as np
+                parts = self.analyzer.analyze(np.frombuffer(pcm, dtype='<i2').astype('float32')/32768, left)
+                # Context informs segmentation, but use only this utterance's
+                # samples for a new match. Window-local label numbers mean nothing.
+                parts = tuple(p for s in parts if (p := self._clip(s, start, end)) is not None)
+            else:
+                # ASR may have trimmed the word boundaries inside a longer,
+                # already analysed run. Use only the enclosing segment.
+                nearby, _ = self._read(max(0, start - 1500), end + 1500)
+                parts = tuple(s for s in nearby if s.start_ms < end and s.end_ms > start)
+            if len(parts) != 1:
+                return None
+            part = parts[0]
+            if (part.overlap or part.end_ms - part.start_ms < 1500
+                    or len(part.samples) < 24000
+                    or not self.supports_single_track(part.start_ms, part.end_ms, track)):
+                return None
+            return replace(part, track_id=track, speaker_cluster_id=track)
 
     @staticmethod
     def _clip(part, start, end):

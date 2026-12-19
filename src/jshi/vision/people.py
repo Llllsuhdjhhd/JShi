@@ -84,6 +84,13 @@ class PeopleWorker:
                     self._dispute(row, now)
             for key, box in bodies.items():
                 row = self.tracks.setdefault(key, Track(box, now, now, tuple(center(box)), item.frame))
+                if key in absent:
+                    # A reused body number starts with no face evidence. Keep any
+                    # crossing dispute until a fresh measurement can resolve it.
+                    row.match.clear()
+                    row.checked = 0
+                    row.support.clear()
+                    row.unknown_image = b''
                 if key in absent or row.disputed == now or key in self.overlap - overlap:
                     row.segment_start, row.first_position, row.first_frame = now, tuple(center(box)), item.frame
                 row.box, row.seen, row.present = box, now, True
@@ -124,6 +131,11 @@ class PeopleWorker:
         with self.lock:
             self._reset()
 
+    def _track_at(self, key, at):
+        """Only apply a delayed result to the segment that supplied its frame."""
+        row = self.tracks.get(key)
+        return row if row and row.segment_start <= at else None
+
     @staticmethod
     def _dispute(row, at):
         row.disputed = max(row.disputed, at)
@@ -139,10 +151,10 @@ class PeopleWorker:
         with self.lock:
             if self.scope != scope or at > self.at or self.at - at > 4.5:
                 return
-            candidates = next((bodies for stamp,bodies in reversed(self.history) if first <= stamp <= at), {})
+            stamp, candidates = next(((t, bodies) for t, bodies in reversed(self.history) if first <= t <= at), (at, {}))
             changed = False
             for key, position in candidates.items():
-                row = self.tracks.get(key)
+                row = self._track_at(key, stamp)
                 if row and row.checked <= at and _face_overlap(position, box) >= .12:
                     self._dispute(row, at)
                     changed = True
@@ -181,22 +193,28 @@ class PeopleWorker:
                 return
             for finding in findings:
                 key=finding.get('track')
-                track=self.tracks.get(key)
+                track=self._track_at(key, now)
                 if track and track.disputed and track.disputed_frames and not finding.get('ambiguous'):
                     before[key]=track.disputed_frames
             if self.collect_unknown and self.collect_unknown() and len(findings)==1 and raw_count==1:
                 candidate=findings[0]
-                track=self.tracks.get(candidate.get('track'))
+                track=self._track_at(candidate.get('track'), now)
                 if (track and track.present and not track.disputed and not track.match and not self.overlap and
                         not candidate.get('face') and not candidate.get('ambiguous') and not candidate.get('reason')):
                     enroll=bool(track.unknown_image and fingerprint!=track.unknown_image)
                     track.unknown_image=fingerprint
         if enroll and self.store.frame_is_live(item.subject,item.frame,scope[2]):
-            rows=self.faces.analyze(item.image,item.frame,now,subject=item.subject,detections=detections,
-                                    track_view=scope[1:],raw_person_count=raw_count)
-            evidence=rows[0]
-            findings=(evidence.get('result') or {}).get('faces',())
-            counts=Counter(r.get('track') for r in findings)
+            with self.lock:
+                if self.closed or scope != self.scope or generation != self.generation:
+                    return
+                track = self._track_at(candidate.get('track'), now)
+                enroll = track and track.present and not track.disputed and not self.overlap
+            if enroll:
+                rows=self.faces.analyze(item.image,item.frame,now,subject=item.subject,detections=detections,
+                                        track_view=scope[1:],raw_person_count=raw_count)
+                evidence=rows[0]
+                findings=(evidence.get('result') or {}).get('faces',())
+                counts=Counter(r.get('track') for r in findings)
         prior={}
         for key,frames in before.items():
             for frame in reversed(frames):
@@ -209,12 +227,14 @@ class PeopleWorker:
                 if len(candidates)==1:
                     prior[key]={'frame':frame,'box':candidates[0]['box'],'object_id':candidates[0].get('object_id','')}
                     break
+        measured = tuple(counts) or tuple(p['track'] for p in detections
+                                         if p.get('class') == 'person' and p.get('track') is not None)
         with self.lock:
             if self.closed or scope != self.scope or generation != self.generation:
                 return
             for finding in findings:
                 key = finding.get('track')
-                row = self.tracks.get(key)
+                row = self._track_at(key, now)
                 if not row or key in self.overlap or counts[key] != 1 or now <= row.disputed or now < row.checked:
                     finding.update(face='', object_id='', ambiguous=True)
                     continue
@@ -230,6 +250,7 @@ class PeopleWorker:
                     finding.update(face='', object_id='', ambiguous=True, track_disagreement=True)
                     continue
                 duplicate = next((other for t,other in self.tracks.items() if t != key and other.present
+                                  and other.segment_start <= now
                                   and match and other.match.get('identity_status') == 'confirmed'
                                   and other.match.get('object_id') == match), None)
                 if duplicate:
@@ -249,19 +270,28 @@ class PeopleWorker:
                 row.match, row.checked, row.disputed = dict(finding), now, 0
                 row.disputed_owner = ''
                 row.disputed_frames = ()
-            self.completed = max(self.completed, evidence['completed_at'])
-            self.timeline.append((self.at, self._current()))
+            if any(self._track_at(key, now) for key in measured):
+                self.completed = max(self.completed, evidence['completed_at'])
+                self.timeline.append((self.at, self._current()))
         if self.store.frame_is_live(item.subject, item.frame, scope[2]):
             self.store.add_evidence(item.subject, item.frame, rows)
+            # Keep evidence on the original frame, but do not announce an old
+            # measurement as a presence or identity change in a newer segment.
+            with self.lock:
+                if (self.closed or scope != self.scope or generation != self.generation
+                        or not any(self._track_at(key, now) for key in measured)):
+                    return
             if self.on_face_evidence:
                 self.on_face_evidence(item.subject, item.frame)
-            self._notify(item, scope, 'identity', generation=generation)
+            self._notify(item, scope, 'identity', generation=generation, measured=measured)
 
-    def _notify(self, item, scope, stage, *, generation=None):
+    def _notify(self, item, scope, stage, *, generation=None, measured=()):
         if not self.on_update:
             return
         with self.lock:
             if self.scope != scope or self.closed or generation is not None and generation != self.generation:
+                return
+            if stage == 'identity' and not any(self._track_at(key, item.captured) for key in measured):
                 return
             # A face measured on an earlier frame can change the identity of a
             # track whose latest box is newer. Keep both capture references.

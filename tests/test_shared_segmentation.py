@@ -4,7 +4,7 @@ import pytest
 from jshi.voice.audio_buffer import SessionAudio
 from jshi.voice.contracts import SpeechSegment, Transcript, TimedWord
 from jshi.voice.segmentation_cache import SegmentationCache
-from jshi.voice.analysis import SpeakerAnalyzer
+from jshi.voice.analysis import ParallelIdentity, SpeakerAnalyzer
 from jshi.voice.cloud_alignment import CloudSpeakerAlignment
 
 
@@ -139,3 +139,116 @@ def test_final_before_first_rolling_tick_computes_immediately():
             assert not timeline.wake.is_set()
         finally:await timeline.close()
     asyncio.run(run())
+
+
+class VoiceBank:
+    """Synthetic recognizer with the regular 1.5 s minimum, no external models."""
+    def __init__(self, confirmed=True):
+        self.confirmed = confirmed
+        self.samples = []
+
+    def identify_timed(self, audio, **kwargs):
+        self.samples.append(audio)
+        if self.confirmed and len(audio) >= 24000:
+            return 'known', 'registered', .86
+        if len(audio) >= 24000:
+            self.last_match = {'candidates': [{'object_id': 'unconfirmed', 'score': .32}]}
+            return 'pending-voice', '', None
+        self.last_match = {}
+        return 'unidentified-short', '', None
+
+
+@pytest.mark.parametrize('mode', ['confirmed', 'unknown', 'changed', 'overlap', 'gap'])
+def test_short_final_requires_a_single_enclosing_clean_run(mode):
+    # ASR word times for the short greeting are inside the audio-only window.
+    source = Transcript('哈喽匠', '0', 7772, 8472, True, words=(
+        TimedWord('哈', 7772, 7852), TimedWord('喽', 7932, 8092), TimedWord('匠', 8252, 8332)))
+    audio = SessionAudio()
+    audio.append(b'\1\0' * 160000)
+    class Window:
+        calls = 0
+        def analyze(self, samples, start):
+            self.calls += 1
+            if mode in {'confirmed', 'unknown'}:
+                return (SpeechSegment(samples[:32000], 'a', 7000, 9000),)
+            end = 7544 if mode == 'gap' else 7772
+            return (SpeechSegment(samples[:(end-7000)*16], 'a' if mode != 'changed' else 'b',
+                                  7000, end, overlap=mode == 'overlap'),
+                    SpeechSegment(samples[772*16:2000*16], 'a', 7772, 9000))
+    cache, bank = SegmentationCache(audio, Window()), VoiceBank(mode != 'unknown')
+    cache.analyze(np.ones(48000, dtype='float32')/32768, 7000)
+    analyzer = SpeakerAnalyzer(None, bank)
+    analyzer.parallel_identity = ParallelIdentity(bank, None, segments=cache)
+    try:
+        result, = CloudSpeakerAlignment(audio, analyzer, segments=cache).process(source)
+        if mode == 'unknown':
+            assert result.track_id == 'unidentified-short' and 'candidates' not in result.identity_note
+    finally:
+        analyzer.parallel_identity.close()
+    assert result.voiceprint_id == ('registered' if mode == 'confirmed' else '')
+    assert (result.start_ms, result.end_ms, result.words) == (7772, 8472, source.words)
+    assert cache.analyzer.calls == 1  # no new acoustic pass or waiting for future audio
+    if mode in {'changed', 'overlap', 'gap'}:
+        assert all(len(sample) < 24000 for sample in bank.samples)
+
+
+@pytest.mark.parametrize('mode', [
+    'confirmed', 'unknown', 'changed', 'overlap', 'missing_prefix', 'not_yet_available',
+    'failed', 'initial_conflict', 'late_conflict', 'provider_overlap', 'bad_word_times', 'incomplete_text',
+])
+def test_fragmented_short_final_rechecks_only_available_audio_and_preserves_uncertainty(mode):
+    from jshi.voice.cloud_alignment import attribution_scope
+    observed = [(12983, 13422, 'a', False), (13500, 14410, 'a', False)]
+    if mode == 'initial_conflict':
+        observed[0] = (12983, 13422, 'other', False)
+    source = Transcript('呵呵，没钱。' + ('尾' if mode == 'incomplete_text' else ''),
+                        '0', 12042, 14582, True, overlap=mode == 'provider_overlap', words=(
+                            TimedWord('呵呵', 12482, 12482 if mode == 'bad_word_times' else 12562),
+                            TimedWord('没钱', 13662, 13742)))
+    pcm = np.arange(16000*16, dtype=np.int16)
+    audio = SessionAudio()
+    audio.append(pcm.tobytes())
+    class Window:
+        calls = 0
+        def analyze(self, samples, start):
+            self.calls += 1
+            spans = observed
+            if self.calls > 1:
+                assert start == 8000 and len(samples) == 8000*16
+                if mode == 'failed':
+                    raise RuntimeError('optional segmentation failed')
+                if mode in {'overlap', 'changed'}:
+                    spans = [(12314, 13200, 'x', mode == 'overlap'), (13200, 14339, 'y', False)]
+                elif mode != 'not_yet_available':
+                    spans = [(12600 if mode == 'missing_prefix' else 12314, 14339, 'x', False)]
+            return tuple(SpeechSegment(samples[(a-start)*16:(b-start)*16], label, a, b, overlap)
+                         for a, b, label, overlap in spans)
+    class Bank(VoiceBank):
+        def identify_timed(self, audio, **kwargs):
+            if mode == 'late_conflict' and len(audio) >= 24000:
+                with cache.lock:
+                    other = SpeechSegment(audio[:1600], 'other', 12400, 12500)
+                    cache.windows.append((12400, 12500, (other,)))
+            return super().identify_timed(audio, **kwargs)
+    cache, bank = SegmentationCache(audio, Window()), Bank(mode != 'unknown')
+    cache.analyze(pcm[12000*16:15000*16].astype('float32')/32768, 12000)
+    analyzer = SpeakerAnalyzer(None, bank)
+    analyzer.parallel_identity = ParallelIdentity(bank, None, segments=cache)
+    try:
+        result = CloudSpeakerAlignment(audio, analyzer, segments=cache).process(source)
+    finally:
+        analyzer.parallel_identity.close()
+    assert ''.join(r.text for r in result) == source.text
+    assert cache.computed_end_ms == 15000 and len(cache.windows) == (2 if mode == 'late_conflict' else 1)
+    if mode == 'confirmed':
+        matched, = result
+        assert matched.voiceprint_id == 'registered' and not matched.identity_uncertain
+        assert (matched.start_ms, matched.end_ms, matched.words) == (12042, 14582, source.words)
+        np.testing.assert_array_equal(bank.samples[0], pcm[12314*16:14339*16].astype('float32')/32768)
+    else:
+        assert all(not r.voiceprint_id for r in result)
+        if mode in {'initial_conflict', 'provider_overlap', 'bad_word_times', 'incomplete_text'}:
+            assert cache.analyzer.calls == 1
+        else:
+            assert len(result) == 1 and attribution_scope(result[0]) == 'scene_only'
+            assert result[0].identity_uncertain and cache.analyzer.calls == 2

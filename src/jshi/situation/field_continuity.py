@@ -12,6 +12,8 @@ def initialize(db):
     db.execute('''create table if not exists field_changes(
         id integer primary key, subject text, session text, version integer, fact integer, at real,
         kind text, op text, owner text, content text, gap text, previous integer, binding text)''')
+    if 'retracted' not in {row[1] for row in db.execute('pragma table_info(field_changes)')}:
+        db.execute("alter table field_changes add column retracted text not null default ''")
     db.execute('create index if not exists field_changes_time on field_changes(subject,session,at,id)')
     db.execute('create index if not exists field_changes_fact on field_changes(fact,at,id)')
     if migrate:
@@ -33,11 +35,11 @@ def save(db, subject, session, version, changes):
         gap = change.get('缺口','')
         if change.get('参与者待核'):
             gap = (gap + ' ' + PERSON_GAP).strip()
-        db.execute('''insert into field_changes(subject,session,version,fact,at,kind,op,owner,content,gap,previous,binding)
-                      values(?,?,?,?,?,?,?,?,?,?,?,?)''',
+        db.execute('''insert into field_changes(subject,session,version,fact,at,kind,op,owner,content,gap,previous,binding,retracted)
+                      values(?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                    (subject, session, version, change['事实'], change['时刻'], change['类别'], change['处置'],
                     change['对象'], change['内容'], gap, previous,
-                    json.dumps(change.get('轨迹对应'), ensure_ascii=False)))
+                    json.dumps(change.get('轨迹对应'), ensure_ascii=False), change.get('纠正旧词', '')))
 
 
 def _select_changes(rows, limit):
@@ -66,7 +68,18 @@ def recent(db, subject, session, at, targets=None):
     rows = list(db.execute('''select * from field_changes where subject=? and session=? and at between ? and ?
                               and kind!='人体轨迹取样' order by at,id''', (subject,session,at-WINDOW,at)))
     total = len(rows)
-    rows = _select_changes(rows, LIMIT)
+    # Apply only corrections already known at this cutoff. Historical reads
+    # before the correction and other facts mentioning the same object survive.
+    retracted = {}
+    visible = []
+    for row in reversed(rows):
+        if not (row['retracted'] and row['op'] == '撤回') and not any(
+                term in row['content'] or term in row['owner'] or term in row['gap']
+                for term in retracted.get(row['fact'], ())):
+            visible.append(row)
+        if row['retracted']:
+            retracted.setdefault(row['fact'], set()).add(row['retracted'])
+    rows = _select_changes(visible[::-1], LIMIT)
     refs = {f'H{i}':dict(row) for i,row in enumerate(rows,1)}
     codes = {row['id']:key for key,row in refs.items()}
     facts = {row['id']:key for key,row in (targets or {}).items()}

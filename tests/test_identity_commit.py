@@ -64,13 +64,60 @@ def test_voiceprint_match_only_adds_a_spelling(tmp_path):
     assert len(repo.list()) == 2
 
 
+@pytest.mark.parametrize('source', ['自述', '他人介绍'])
+def test_visual_identity_keeps_observation_without_creating_a_spoken_claim(tmp_path, source):
+    store = SituationStore(tmp_path / 'field.db')
+    with store._transaction(write=True) as db:
+        journal.initialize(db)
+        now = time()
+        db.execute(
+            'insert into field_inputs(subject,session,source,event,part,captured,received,text,meta,lane,urgent) '
+            'values(?,?,?,?,?,?,?,?,?,?,?)',
+            ('stone', 's1', '人物', 'frame', '现场人物与关系', now, now, '戴帽者在画面中部。',
+             journal.pack({'owners': {'OBJ-lux': 'lux'}}), 'field', 0),
+        )
+        row = dict(db.execute('select * from field_inputs').fetchone())
+        item = {
+            '操作': '新增', '目标': '新', '类别': '人物现况', '对象': 'lux',
+            '内容': '戴帽者在画面中部。', '缺口': '', '依据性质': '识别结果',
+            '实见人体': True, '依据': ['E1'], '细项': {'在场': '可见'}, '关联经过': [],
+            '称呼': 'lux', '称呼来源': source, '介绍人': '', '称呼性质': '正式名字',
+        }
+        journal.commit_field(db, 'stone', 's1', {'E1': row}, {}, {'E1': [item]}, 0)
+        fact, = journal.facts(db, 'stone', 's1')
+        assert fact['owner'] == 'lux'
+        assert not db.execute('select 1 from field_identity_claims').fetchone()
+
+
+def test_only_cited_human_statements_support_person_and_place_claims(tmp_path):
+    store = SituationStore(tmp_path / 'field.db')
+    with store._transaction(write=True) as db:
+        journal.initialize(db)
+        item = {'类别': '地点识别', '称呼': 'lux的家', '称呼来源': '自述'}
+        reply = {'id': 1, 'source': '交谈陈述', 'text': '匠石回复：这是lux的家。', 'meta': '{}'}
+        empty = dict(reply, id=2, text='对方说：；匠石回复：这是lux的家。')
+        visual = dict(reply, id=3, source='慢看', text='白墙室内。')
+        journal._remember_identity_claim(db, 'stone', 's', 1, item, [reply, empty, visual])
+        assert not db.execute('select 1 from field_identity_claims').fetchone()
+        speech = dict(reply, id=4, text='对方说：这里就是我家。')
+        journal._remember_identity_claim(db, 'stone', 's', 1, item, [reply, visual, speech])
+        place, = db.execute('select kind,evidence from field_identity_claims').fetchall()
+        assert place['kind'] == 'place' and json.loads(place['evidence']) == {'input': 4}
+        first = dict(reply, id=5, text='自述：我叫陆广。')
+        second = dict(reply, id=6, text='对方说：我是陆广。')
+        journal._remember_identity_claim(db, 'stone', 's', 2, {
+            '类别': '人物现况', '称呼': '陆广', '称呼来源': '自述'}, [first, second, visual])
+        person, = db.execute("select evidence from field_identity_claims where kind='person'").fetchall()
+        assert json.loads(person['evidence']) == {'inputs': [5, 6]}
+
+
 def test_introducer_is_never_treated_as_the_named_person(tmp_path):
     from jshi.situation import field_experience
     repo = _repo(tmp_path)
     store = SituationStore(tmp_path / 'intro.db')
     with store._transaction(write=True) as db:
         journal.initialize(db)
-        speech = {'id': 1, 'source': '交谈陈述', 'meta': json.dumps({
+        speech = {'id': 1, 'source': '交谈陈述', 'text': 'lux说：他叫陆广。', 'meta': json.dumps({
             'speaker_status': 'recognized', 'speaker_object': 'OBJ-lux'})}
         journal._remember_identity_claim(db, 'stone', 's', 1, {
             '称呼来源': '他人介绍', '介绍人': 'lux', '类别': '人物现况', '称呼': '陆广'}, [speech])

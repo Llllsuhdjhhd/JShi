@@ -6,9 +6,11 @@ from math import isfinite
 from threading import Condition, Thread
 from time import time
 
+from jshi.models.mlx_scheduler import LocalQueueBusy, background_scope
 from . import field_batch, field_experience, field_journal as journal, field_tracks, field_watches
 
 EXPERIENCE_IDLE_SECONDS = 25.0
+LOOK_LIFETIME = {'快看': 15.0, '慢看': 35.0}
 from .field import EVENTS, PEOPLE, PLACE, feedback_schema, open_refs
 from .field_protocol import (COLUMN, FIELD, FIRST_VIEW, SLOW, checked, choices, contract,
                              field_schema, slow_schema, visual_clauses)
@@ -357,7 +359,8 @@ class EnvironmentField(FieldInbox):
         facts = []
         for row in rows:
             item = json.loads(row['snapshot'])
-            facts.append({'event': str(item['id']), 'section': item['kind'], 'text': item['text']})
+            facts.append({'event': str(item['id']), 'section': item['kind'], 'text': item['text'],
+                          'captured': item['captured'], 'basis': item.get('basis_type')})
         return LookSummary({}, facts, place_start)
 
     def stale_for_refresh(self, subject, at, *, max_idle_s=60.0, min_dialogue_chars=120):
@@ -405,14 +408,17 @@ class EnvironmentField(FieldInbox):
             error = None
             try:
                 if kind == 'experience':
-                    field_experience.review(
-                        self.store,
-                        subject,
-                        self.ask,
-                        max_items=4 if getattr(self.ask, '_local_mlx', False) else None,
-                        profile_repo=self.profile_repo,
-                        bind_face=self.bind_face,
-                    )
+                    # A live request may have arrived since review selection.
+                    # Archive only in a free MLX slot; never queue ahead of it.
+                    with background_scope(None, queue_wait=0):
+                        field_experience.review(
+                            self.store,
+                            subject,
+                            self.ask,
+                            max_items=4 if getattr(self.ask, '_local_mlx', False) else None,
+                            profile_repo=self.profile_repo,
+                            bind_face=self.bind_face,
+                        )
                     self.experience_failures = 0
                 elif kind == 'portrait':
                     field_experience.deliver_portrait(self.store, rows[0])
@@ -426,11 +432,22 @@ class EnvironmentField(FieldInbox):
                             reason,trigger_input,inputs) values(?,?,?,?,?,?)''', (subject,head['session'],
                             time(),head['batch_reason'],head['trigger_id'],journal.pack(ids))).lastrowid
                     sources = {ref for row in rows for ref in json.loads(row['meta']).get('evidence', ())}
-                    with self.store.writers.writing(subject, '环境场整理', sources, rows[0]['text']):
+                    wait = None
+                    looks = [r for r in rows if r['source'] in LOOK_LIFETIME]
+                    if looks and head['batch_reason'] != '首轮建立现场' and all(
+                        not r['urgent'] and r['captured'] >= 1_000_000_000
+                        and (r['source'] in LOOK_LIFETIME or
+                             r['source'] == '人物' and field_tracks.anonymous(json.loads(r['meta'])))
+                        for r in rows
+                    ):
+                        # Avoid spending a full queue timeout on a batch whose
+                        # newest observation would already be expired by then.
+                        wait = max(r['captured'] + LOOK_LIFETIME[r['source']] for r in looks) - time()
+                    with self.store.writers.writing(subject, '环境场整理', sources, rows[0]['text']), \
+                            background_scope(None, queue_wait=wait):
                         self._settle(subject, rows)
             except Exception as exc:
                 error = str(exc)[:240]
-                from jshi.models.mlx_scheduler import LocalQueueBusy
                 if kind == 'experience':
                     if isinstance(exc, LocalQueueBusy):
                         self.review_retry = time() + 10
@@ -450,6 +467,16 @@ class EnvironmentField(FieldInbox):
                             self.experience_failures = 0
                 elif kind == 'portrait':
                     self.review_retry = time() + 30
+                elif isinstance(exc, LocalQueueBusy):
+                    # No inference failed. Back off only this batch, leaving
+                    # new urgent evidence and corrections immediately eligible.
+                    ids = [i for r in rows for i in r.get('members', [r['id']])]
+                    with self.store._transaction(write=True) as db:
+                        db.execute(
+                            """update field_inputs set retry=?,last_error=? where done=0 and id in
+                            (select value from json_each(?))""",
+                            (time() + 1, error, journal.pack(ids)),
+                        )
                 else:
                     ids = [i for r in rows for i in r.get('members', [r['id']])]
                     from jshi.skill.base import SkillError
@@ -461,12 +488,8 @@ class EnvironmentField(FieldInbox):
                             (select value from json_each(?))""",
                             (str(exc)[:240], int(isolate), time(), journal.pack(ids)),
                         )
-                        from jshi.models.mlx_scheduler import LocalQueueBusy
                         from jshi.models.routing import ProviderFailure
-                        if kind == 'field' and isinstance(exc, LocalQueueBusy):
-                            self.field_retry = db.execute('select max(retry) from field_inputs where id '
-                                'in (select value from json_each(?))', (journal.pack(ids),)).fetchone()[0]
-                        elif kind == 'field' and isinstance(exc, (ProviderFailure, OSError, TimeoutError)):
+                        if kind == 'field' and isinstance(exc, (ProviderFailure, OSError, TimeoutError)):
                             self.field_retry = time() + 30
                 if self.on_error:
                     self.on_error(subject, exc)
@@ -534,10 +557,9 @@ class EnvironmentField(FieldInbox):
                 ).fetchone())
             initialized = has_version[(subj, sess)]
             newest_vis = latest_visual.get((subj, sess), 0.0)
-            if src == '快看' and (now - cap) > 15.0 and (initialized or newest_vis > cap):
-                to_drop.append((journal.pack([{'操作': '过期跳过', '原因': '快看超过15秒'}]), rid))
-            elif src == '慢看' and (now - cap) > 35.0 and (initialized or newest_vis > cap):
-                to_drop.append((journal.pack([{'操作': '过期跳过', '原因': '慢看超过35秒'}]), rid))
+            if src in LOOK_LIFETIME and (now - cap) > LOOK_LIFETIME[src] and (initialized or newest_vis > cap):
+                reason = f'{src}超过{int(LOOK_LIFETIME[src])}秒'
+                to_drop.append((journal.pack([{'操作': '过期跳过', '原因': reason}]), rid))
             elif src == '人物' and (rid != latest_track.get((subj, sess)) or (now - cap) > 20.0 and initialized):
                 to_drop.append((journal.pack([{'操作': '过期跳过', '原因': '轨迹已过期或被新采样替代'}]), rid))
             elif src == '固定场景' and (rid != latest_room.get((subj, sess)) or (now - cap) > 30.0 and initialized):
@@ -580,23 +602,37 @@ class EnvironmentField(FieldInbox):
                     elif next_due is not None and next_due > now:
                         wait_due = max(0.2, float(next_due) - now)
                         delay = min(delay, wait_due) if delay is not None else wait_due
-            if lane == 'review' and now >= self.review_retry:
+            review_ready = lane == 'review' and now >= self.review_retry
+            if review_ready:
                 portrait = db.execute(
                     'select * from field_portrait_jobs where done=0 order by captured limit 1'
                 ).fetchone()
                 if portrait:
                     return ('portrait', portrait['subject'], [dict(portrait)]), None
-            if lane == 'review' and now >= self.review_retry:
+            # A pending identity claim uses the same archive request as a
+            # periodic review. Neither should take a local slot from live
+            # observations, including those still within their batching window.
+            local = getattr(getattr(self, 'ask', None), '_local_mlx', False)
+            if review_ready and local:
+                busy = db.execute(
+                    """select 1 from field_inputs where done=0 and lane='field'
+                       and (urgent=1 or source in ('快看','慢看','固定场景')) limit 1"""
+                ).fetchone()
+                if busy:
+                    review_ready = False
+                    delay = min(1.0, delay) if delay is not None else 1.0
+            if review_ready:
                 claim = db.execute(
                     "select subject from field_identity_claims where status='pending' and attempts<3 "
                     "order by id limit 1"
                 ).fetchone()
                 if claim:
                     return ('experience', claim['subject'], []), None
-            if lane == 'review' and now >= self.review_retry and (row := field_experience.due(db, now)):
+            if review_ready and (row := field_experience.due(db, now)):
                 latest_active = db.execute(
-                    "select max(received) from field_inputs where subject=? and (source='交谈陈述' or urgent=1)",
-                    (row['subject'],),
+                    """select max(received) from field_inputs where subject=?
+                       and (source='交谈陈述' or urgent=1 or (? and source in ('快看','慢看')))""",
+                    (row['subject'], bool(local)),
                 ).fetchone()[0]
                 if latest_active is not None and 0 <= now - latest_active < EXPERIENCE_IDLE_SECONDS:
                     wait_s = max(0.05, EXPERIENCE_IDLE_SECONDS - (now - latest_active))
@@ -907,7 +943,10 @@ class EnvironmentField(FieldInbox):
             material['历史经验'] = history
         if past:
             material['旧场参考（按原时段理解）'] = past
-        if all((row['source'] in ('快看','慢看') and 'observed_since' in metas[key])
+        presence = field_tracks.confirmed_presence(batch, metas, targets)
+        if presence:
+            answer = presence
+        elif all((row['source'] in ('快看','慢看') and 'observed_since' in metas[key])
                or (row['source'] == '人物' and field_tracks.anonymous(metas[key]))
                for key, row in batch.items()):
             from . import field_visual

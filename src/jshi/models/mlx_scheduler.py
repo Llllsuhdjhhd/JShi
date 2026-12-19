@@ -23,16 +23,29 @@ class BackgroundSuperseded(Exception):
 
 
 _still_current = ContextVar('mlx_background_still_current', default=None)
+_queue_deadline = ContextVar('mlx_background_queue_deadline', default=None)
 
 
 @contextmanager
-def background_scope(still_current):
-    token = _still_current.set(still_current)
+def background_scope(still_current, *, queue_wait=None):
+    # A replaceable refresh and its camera ownership check must both survive
+    # asynchronous admission. Only check these guards before sending.
+    outer = _still_current.get()
+    def current():
+        return (outer is None or outer()) and (still_current is None or still_current())
+    check = current if outer is not None else still_current
+    token = _still_current.set(check)
+    deadline = _queue_deadline.get()
+    if queue_wait is not None:
+        limit = monotonic() + max(0, queue_wait)
+        deadline = min(deadline, limit) if deadline is not None else limit
+    deadline_token = _queue_deadline.set(deadline)
     try:
-        if still_current is not None and not still_current():
+        if check is not None and not check():
             raise BackgroundSuperseded()
         yield
     finally:
+        _queue_deadline.reset(deadline_token)
         _still_current.reset(token)
 
 
@@ -93,6 +106,8 @@ def background_slot(endpoint, *, timeout=BACKGROUND_QUEUE_LIMIT_S, priority=10):
     ticket = object()
     started = monotonic()
     deadline = started + min(timeout, BACKGROUND_QUEUE_LIMIT_S)
+    if (limit := _queue_deadline.get()) is not None:
+        deadline = min(deadline, limit)
     with state.condition:
         state._seq += 1
         entry = [1, priority, state._seq, ticket]
