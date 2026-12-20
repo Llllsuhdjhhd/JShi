@@ -909,13 +909,67 @@ def statement_speaker(meta):
     return '' if owner.startswith('input:') else owner
 
 
+def speaker_words(row):
+    """Read the human side of a turn. Legacy rows combined both sides in one string."""
+    text = (row['text'] or '').strip()
+    if _AGENT_TURN.match(text):
+        return ''
+    meta = json.loads(row['meta'] or '{}')
+    if 'speaker_words' in meta:
+        words = meta['speaker_words']
+        return words if words and text.partition('说：')[2].startswith(words) else ''
+    text = re.split(r'[；;\n]\s*匠石回复：', text, maxsplit=1)[0].strip()
+    if text.startswith('自述：'):
+        return text[3:].strip()
+    who, separator, words = text.partition('说：')
+    return words.removeprefix(who + '：').strip() if separator else text
+
+
+def source_description(row):
+    return speaker_words(row) if row['source'] == '交谈陈述' else row['text']
+
+
+def _ground_dialogue_change(item, cited, origin):
+    """Bind an asserted change to words spoken by the cited person, before any write."""
+    statements = [row for row in cited if row['source'] == '交谈陈述']
+    if not statements:
+        return item
+    observed = any(row['source'] not in _DIALOGUE_SOURCES for row in cited)
+    if not observed and not any(speaker_words(row) for row in statements):
+        return None
+    if item['类别'] in ('人物现况', '关系'):
+        return item
+    quote = (item.get('对方原话') or '').strip()
+    role = item.get('原话作用')
+    if not quote and not role:
+        if ('原话作用' not in item and all('匠石回复：' not in row['text'] for row in statements)):
+            return item  # Older internal actions, with no assistant words in the evidence.
+        if observed and item['依据性质'] != '自述':
+            return item  # An independent observation can still carry a change.
+        # Internal handoffs and legacy callers may already supply an exact source quote.
+        if '原话作用' not in item and any(
+                q.get('input') == row['id'] and q.get('原句') and q['原句'] in speaker_words(row)
+                for q in item.get('选中原句', ()) for row in statements):
+            return item
+    if not quote or role not in ('说明或确认', '纠正或否认'):
+        return None
+    matches = [row for row in statements if quote in speaker_words(row)]
+    if origin['source'] == '交谈陈述':
+        matches = [row for row in matches if row['id'] == origin['id']]
+    if len(matches) != 1:
+        return None
+    row = matches[0]
+    proof = {'input': row['id'], '来源': row['source'], '采集': row['captured'], '原句': quote}
+    return {**item, '选中原句': [proof]}
+
+
 def _check_statement_owner(item, target, cited, labels):
     """Only enforce self-reports. A person merely mentioned need not be speaking."""
     if (item['类别'] not in ('人物现况', '经过') or item.get('称呼来源') == '他人介绍'
             or item['操作'] in ('撤回', '已解决')
             or item['依据性质'] != '自述' and item.get('称呼来源') != '自述'):
         return
-    spoken = [r for r in cited if r['source'] == '交谈陈述' and not r['text'].startswith('匠石回复：')]
+    spoken = [r for r in cited if r['source'] == '交谈陈述' and speaker_words(r)]
     owners = {statement_speaker(json.loads(r['meta'])) for r in spoken}
     if len(owners) != 1 or not (speaker := next(iter(owners))):
         return
@@ -982,13 +1036,11 @@ def _session_visual_labels(db, subject, session, labels):
 
 
 def _turn_sides(text):
-    others, agent = [], []
-    for part in re.split(r'[；;\n]', text or ''):
-        part = part.strip()
-        if not part:
-            continue
-        (agent if _AGENT_TURN.match(part) else others).append(part)
-    return others, agent
+    text = (text or '').strip()
+    if _AGENT_TURN.match(text):
+        return [], [text]
+    parts = re.split(r'[；;\n]\s*(?=匠石(?:回复|说|对))', text, maxsplit=1)
+    return [parts[0]] if parts[0] else [], parts[1:]
 
 
 def _quoted_in(snippet, parts):
@@ -1004,6 +1056,9 @@ def _agent_speech_only(cited, quotes):
     others, agent = [], []
     for row in dialogue:
         left, right = _turn_sides(row.get('text') or '')
+        if row.get('source') == '交谈陈述':
+            words = speaker_words(row)
+            left = [words] if words else []
         others.extend(left)
         agent.extend(right)
     if not agent:
@@ -1058,10 +1113,10 @@ def _place_gap_conflicts(db, subject, session, item):
     if any(tok in text for tok in _NOT_THIS_PLACE):
         return False
     for row in db.execute(
-        "select text from field_inputs where subject=? and session=? and source='交谈陈述'",
+        "select text,meta from field_inputs where subject=? and session=? and source='交谈陈述'",
         (subject, session),
     ):
-        spoken = row['text'] or ''
+        spoken = speaker_words(row)
         if any(tok in spoken for tok in _NOT_THIS_PLACE):
             continue
         if _PLACE_NOUN.search(spoken):
@@ -1082,11 +1137,7 @@ def _remember_identity_claim(db, subject, session, fact_id, item, cited=()):
     for row in cited:
         if row['source'] != '交谈陈述':
             continue
-        text = (row.get('text') or '').partition('匠石回复：')[0].strip(' ；;\n')
-        if not text or _AGENT_TURN.match(text):
-            continue
-        _, prefix, words = text.partition('说：')
-        if (words if prefix else text.removeprefix('自述：')).strip():
+        if speaker_words(row):
             speech.append(row)
     if not speech:
         return
@@ -1123,15 +1174,7 @@ def _remember_late_introduction(db, subject, session, fact, item, cited):
             continue
         # Only the original human statement counts. The speaker label and the
         # rest of the assistant's answer can also contain the proposed name.
-        text = row['text'].partition('匠石回复：')[0]
-        if _AGENT_TURN.match(text):
-            continue
-        who, _, words = text.partition('说：')
-        if text.startswith('自述：'):
-            words = text[3:]
-        elif who:
-            words = words.removeprefix(who + '：')  # legacy turns repeated the speaker prefix
-        if name in words:
+        if name in speaker_words(row):
             statements.append(row)
     if len(statements) != 1:
         return
@@ -1212,6 +1255,10 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
             receipt.append({'操作': op, '目标': target['id'] if target else None, '依据': basis})
             if op == '不写':
                 continue
+            item = _ground_dialogue_change(item, cited, origin)
+            if item is None:
+                receipt[-1].update(操作='不写', 原因='缺少与本项对应的对方陈述原话')
+                continue
             if (item['类别'] == '经过' and op in ('新增', '待核', '刷新', '修正', '补充')
                     and all(r['source'] in ('人物', '快看', '慢看', '固定场景') for r in cited)):
                 text = target['text'] if target and op == '刷新' else item.get('内容', '')
@@ -1232,6 +1279,9 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                 raise ValueError('他人介绍的介绍人不能是被介绍的这张卡本身。')
             if (not target and op in ('新增', '待核') and any(r['source'] in _DIALOGUE_SOURCES for r in cited)
                     and (used := _quote_already_used(db, subject, session, item.get('选中原句') or []))):
+                if item.get('原话作用'):
+                    receipt[-1].update(操作='不写', 原因='对方原话已有对应事实', 已有事实=used[0])
+                    continue
                 raise ValueError(f'这句原话已经记在“{used[1]}”（事实{used[0]}），请修改原条，不要新增。')
             if _place_gap_conflicts(db, subject, session, item):
                 raise ValueError('同一次会话里用户原话含有场所名词，不能把缺口写成未提供。请写成地名，或说明这句话不指当前场所。')

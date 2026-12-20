@@ -365,7 +365,7 @@ def combined_instruction():
 
 def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                   on_request=None, on_entry=None, is_current=None, on_spoken=None, retract_unplayed=None):
-    from .jev import BatchDecision
+    from .jev import BatchDecision, EarlyReplyReceipt
     cooldown_owner = getattr(gate, '_cooldown_owner', gate)
     gate = copy(gate)  # Streaming callbacks belong to one batch only.
     stages, raw = [], ''
@@ -1176,29 +1176,17 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         if early_stop is not None:
             accepted = replace(accepted, control_applied=type(early_stop) is int,
                                applied_epoch=early_stop if type(early_stop) is int else None)
-        if on_entry and early_stop is None:
-            if not current():
-                raise JEVStaleError('入口材料已失效，不执行旧控制')
-            state = on_entry(accepted)
-            if state is False:
-                raise JEVStaleError('JEV入口结果已失效')
-            if type(state) is int:
-                accepted = replace(accepted, control_applied=True, applied_epoch=state)
-        if route != 'prepare':
-            if preparation is not None:
-                raise ValueError('背景或等待不能附带回应准备')
-            return replace(accepted, stage_records=tuple(stages), model_raw=raw, entry_support=main_support)
         short, waiting = snapshot['short_chat'], snapshot['waiting']
         selected_items = [i for i in accepted.items if f'I{i.n}' in selected]
 
         floor_available = (bool(updates) and snapshot['state'].get('state') == 'thinking'
                            or work_playback in ('pause', 'stop'))
 
-        def direct_blockers(detail):
+        def direct_blockers(detail, *, own_playback=False):
             checks = {
                 'short_chat_permission': short.get('allowed') is True,
                 'direct_interaction': entry['interaction'] == 'direct',
-                'playback_control': work_playback != 'continue' and (control == 'redirect' or control == 'keep' and
+                'playback_control': work_playback != 'continue' and (own_playback or control == 'redirect' or control == 'keep' and
                     (floor_available or snapshot['state'].get('state') in {'completed', 'idle'})),
                 'no_overlap': not overlap, 'no_pending_inputs': not pending,
                 'not_visual_environment': all(r.get('source') != 'visual_environment' for r in batch),
@@ -1209,15 +1197,41 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             }
             return [key for key, passed in checks.items() if not passed]
 
+        # The entry reviewed an idle player. A stop cannot target its own answer
+        # which started later. Only settle that exact delivery, never start a new one.
+        delivered_front = False
+        if on_entry and early_stop is None:
+            if not current():
+                raise JEVStaleError('入口材料已失效，不执行旧控制')
+            candidate = (mode == 'split' and speech_claimed and control == 'stop' and route == 'prepare'
+                         and snapshot['state'].get('state') in {'completed', 'idle'}
+                         and entry['participation']['verdict'] in {'continue', 'idle'}
+                         and entry['utterance_complete'] == 'complete' and process == input_refs and len(process) == 1
+                         and not (target or updates or links or work_playback)
+                         and preparation and preparation['route'] == 'self_reply' and reviewed_expression
+                         and not preparation['waiting_reply'].strip() and preparation['main_image'] == 'omit'
+                         and not direct_blockers(preparation, own_playback=True))
+            state = on_entry(replace(accepted, early_reply_candidate=reviewed_expression) if candidate else accepted)
+            if state is False:
+                raise JEVStaleError('JEV入口结果已失效')
+            if candidate and isinstance(state, EarlyReplyReceipt):
+                accepted = replace(accepted, silent_operation=False, played_early_reply_id=state.reply_id)
+                delivered_front, state = True, state.epoch
+            if type(state) is int:
+                accepted = replace(accepted, control_applied=True, applied_epoch=state)
+        if route != 'prepare':
+            if preparation is not None:
+                raise ValueError('背景或等待不能附带回应准备')
+            return replace(accepted, stage_records=tuple(stages), model_raw=raw, entry_support=main_support)
         if uses_front and preparation is not None:
-            deferred = (control == 'stop' or entry['interaction'] != 'direct'
+            deferred = (control == 'stop' and not delivered_front or entry['interaction'] != 'direct'
                         or entry['utterance_complete'] != 'complete' or overlap or pending
                         or preparation['route'] == 'self_reply' and
                         snapshot['state'].get('state') in {'thinking', 'playing', 'paused', 'queued'}
                         and not (floor_available or yield_idle and accepted.control_applied))
             if mode == 'split' and not deferred:
                 if preparation['route'] == 'self_reply':
-                    blocked = direct_blockers(preparation)
+                    blocked = direct_blockers(preparation, own_playback=delivered_front)
                     deferred = bool(blocked or not preparation['reply'].strip() or preparation['waiting_reply'].strip()
                                     or preparation['main_image'] != 'omit')
                     if blocked:
@@ -1290,7 +1304,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             hint['main_image'] = 'omit'
         direct = ''
         if preparation['route'] == 'self_reply':
-            blocked = direct_blockers(preparation)
+            blocked = direct_blockers(preparation, own_playback=delivered_front)
             if blocked:
                 stages.append({'stage':'short_reply_permission','mode':mode,'status':'blocked','reasons':blocked})
             else:

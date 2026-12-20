@@ -179,7 +179,7 @@ def fast_thinking(text, docs):
                part('按需组包 · User 可用材料', last(split_user), optional=True), face,
                part('单句点名快答 · System 替换段', last(system) if len(system) > 1 else '', optional=True),
                *additions, retry,
-               condition=playback + '结合相邻原话区分补充与新请求。有在途事项时按原条件判断是否修订。许可范围内的简单约定可直接确认。已明确向匠石问当前地点但地点未确认时，先查地点经验。介绍第三人或要求记人时交主认知核对。已说完且明确要求停止旧播放并续修同一项时按续修处理。普通语音入口格式错误、尚未开口且材料与预算允许时只重试一次。仍未通过时不自动转主认知。'),
+               condition=playback + '结合相邻原话区分补充与新请求。有在途事项时按原条件判断是否修订。许可范围内的简单约定可直接确认。旧播放已结束时，按同一输入的开播回执核对早答，后续新输入仍可打断。已明确向匠石问当前地点但地点未确认时，先查地点经验。介绍第三人或要求记人时交主认知核对。已说完且明确要求停止旧播放并续修同一项时按续修处理。普通语音入口格式错误、尚未开口且材料与预算允许时只重试一次。仍未通过时不自动转主认知。'),
         choice('合并模式',
                part('System', first(fenced(text, r'P10-30\.1\.1 · .*'))),
                part('User', combined_user), face, *additions, retry,
@@ -275,6 +275,9 @@ def current_requests(repo, code, text, overview, docs):
             continue
         label = heading[2][len(prefix):]
         body, *schema = fenced(text, re.escape(heading[2]))
+        if code == 'P10-29.0' and label == '交谈陈述（在线）':
+            variants.append(pair(label, body, first(schema), condition=label))
+            continue
         variants.append(choice(label, part('User · 依次发送', body),
                                part('传输 Schema', first(schema), optional=True), condition=label))
     if variants:
@@ -288,6 +291,10 @@ def current_requests(repo, code, text, overview, docs):
             for branch in variants:
                 if '留心事项进展评估' in branch['label']:
                     branch['condition'] += '。匹配的留心事项每批最多六项，按条件版本复核。'
+                elif branch['label'].startswith('交谈陈述（'):
+                    branch['condition'] += ('。对方原话和发言归属按句提供。同一发言共用话号，图片另编号。'
+                                            '只有交谈依据时，普通事实须核对原话作用和逐字引文。提问及匠石回答不能证明对方确认。'
+                                            '人物现况、关系、简短“不写”和专门地点答复不加这两个字段。')
                 elif branch['label'] == '仅有匿名轨迹':
                     branch['condition'] += '。旧版请求。当前纯匿名轨迹由程序直接登记人体取样，不调用整理模型。'
                 elif any(key in branch['label'] for key in ('合批', '交谈或专项材料', '单条原话解答')):
@@ -297,7 +304,8 @@ def current_requests(repo, code, text, overview, docs):
                     else:
                         branch['condition'] += '交谈陈述逐句附发言归属，A 号只在本批有效。'
                     if branch['label'] == '交谈或专项材料':
-                        branch['condition'] += ('本批只有一条单人在场的人物采样，且同段有直接认脸证据、归属已确认且唯一无争议时，'
+                        branch['condition'] += ('此模板是“交谈”状态，有对方原话请看“交谈陈述”。'
+                                                '本批只有一条单人在场的人物采样，且同段有直接认脸证据、归属已确认且唯一无争议时，'
                                                 '程序按识别结果登记或刷新人物现况，不调用整理模型。纯匿名轨迹沿用程序取样。其余有争议、多轨迹或混合材料的批次仍按原分支整理。')
         return variants
     if code in ('P10-21.0', 'P10-23.0', 'P10-24.0'):
@@ -308,8 +316,15 @@ def current_requests(repo, code, text, overview, docs):
                 for label, task, schema in zip(('单独观察或比较', '附环境场摘要'),
                                                body[::2], body[1::2])]
     if code == 'P80-70.0':
+        condition = ('每项依据须含自身 V 号。旧交谈同时记录双方发言时，回顾只给对方原话和独立依据，'
+                     '清空旧修订的对象与内容。匠石回复和对方提问不能当作对方确认。')
+        online = fenced(text, '回顾旧交谈陈述（在线）')
+        local, schema = fenced(text, '回顾旧交谈陈述（本机）')
         return [choice('增量回顾', part('User · 任务', first(blocks(overview))),
-                       condition='本机忙于处理现场时让位。跳过已失效的旧随身物说法。待核命名可单独触发，介绍人与被介绍人分开。排除已确认的介绍人，迟到介绍不绑定当前面孔。定时或达到版本批量后按游标回顾。约 1000 字，可略超。本机预留 2400 token，完整 JSON 才进入校验。')]
+                       condition='本机忙于处理现场时让位。跳过已失效的旧随身物说法。待核命名可单独触发，介绍人与被介绍人分开。排除已确认的介绍人，迟到介绍不绑定当前面孔。定时或达到版本批量后按游标回顾。约 1000 字，可略超。本机预留 2400 token，完整 JSON 才进入校验。' + condition),
+                pair('回顾旧交谈陈述（在线）', *online, condition=condition),
+                choice('回顾旧交谈陈述（本机）', part('User · 依次发送', local),
+                       part('传输 Schema', schema, optional=True), condition=condition)]
     if code == 'P10-30.0':
         entries = fast_thinking(text, docs)
         for entry in entries:
@@ -334,6 +349,10 @@ def current_requests(repo, code, text, overview, docs):
             item['condition'] += '同轮修订、安排过渡语或抢播后转交时，按实际交付追加对应段落。'
             item['parts'].extend(part('User · ' + label, body, optional=True)
                                  for label, body in zip(('事项修订', '本轮过渡语', '抢播交接'), branches))
+    if code == 'P20-65.0':
+        for item in rendered:
+            item['condition'] = ('已有原项引文时按引文核对。缺少引文时回查原描述，'
+                                 '交谈陈述只给对方原话，单方回复不提供确认依据。')
     if rendered and code not in ('P10-27.0', 'P60-10.0'):
         return rendered
     if code == 'P10-10.0':
@@ -419,7 +438,7 @@ def current_requests(repo, code, text, overview, docs):
         return variants
     if code == 'P10-35.0':
         handoff = documented_pair(text, code)
-        handoff['condition'] = '第一步已选原话但还需补齐交接条件。沿用已播回执和受审表达，不重复带入中断列表。简单确认省去过渡语，后句只补充动作或速度时沿用原时机。当前地点依据不足时补上记忆检索意图。'
+        handoff['condition'] = '第一步已选原话但还需补齐交接条件。同一早答已开播且第一步复核通过时不重复交接。沿用已播回执和受审表达，不重复带入中断列表。简单确认省去过渡语，后句只补充动作或速度时沿用原时机。当前地点依据不足时补上记忆检索意图。'
         return [handoff]
     if code == 'P60-10.0':
         entries = rendered + [documented_pair(text, code)]

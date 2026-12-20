@@ -10,7 +10,7 @@ from uuid import uuid4
 from jshi.core import envelope_sources
 from jshi.core.envelope import InputEnvelope, SpeakerEvidence
 from jshi.core.inputpack import pack_input, packet
-from jshi.voice.jev import BatchDecision, InterruptDecision, VoiceJEV
+from jshi.voice.jev import BatchDecision, EarlyReplyReceipt, InterruptDecision, VoiceJEV
 from jshi.voice.cloud_alignment import attribution_scope
 from jshi.voice.timing import input_stage, stage, report_safely
 from jshi.fast.material import shared_material
@@ -289,7 +289,7 @@ class VoiceJudgmentMixin:
             self._update_jev_continuation(current, record)
         if control == 'redirect' and record.get('route') == 'wait':
             return False, stopped
-        if control == 'stop' and not record.get('silent_operation'):
+        if control == 'stop' and not record.get('silent_operation') and not record.get('accepted_early_key'):
             if origin == 'speech':
                 self.jev_pending_inputs.clear()
             return False, stopped
@@ -888,9 +888,21 @@ class VoiceJudgmentMixin:
                     playback_changed = True
                     return False
                 claim = getattr(self, '_early_claim', None)
-                if (result.control == 'redirect' and claim and claim.get('activity_id') == prompt_activity_id
+                if (claim and claim.get('activity_id') == prompt_activity_id and set(claim['ids']) == own_inputs
                         and not reviewed_reply and judgment.delivery.get('state') in {'idle', 'completed'}):
-                    # The newly streamed answer is not the old reply being redirected.
+                    # A control reviewed before this entry's own playback had no
+                    # previous player to stop. Report only an actual player receipt.
+                    if result.control == 'redirect':
+                        entry_result = replace(result, control_applied=True, applied_epoch=self.epoch)
+                        return self.epoch
+                    reply = self.reply_records.get(claim['turn_key'])
+                    if (result.early_reply_candidate == claim['text'] and reply and self._early_delivery_valid(claim)
+                            and (reply.started_at_ms is not None or reply.completed)):
+                        entry_result = replace(result, control_applied=True, applied_epoch=self.epoch)
+                        return EarlyReplyReceipt(self.epoch, reply.reply_id)
+                    # A rejected draft must yield immediately, without sending a
+                    # session-wide stop to a player this entry has never reviewed.
+                    await self._retract_early_speech()
                     entry_result = replace(result, control_applied=True, applied_epoch=self.epoch)
                     return self.epoch
                 self._note_interruption(self.delivery.snapshot(), '停止本次播放',
@@ -1103,7 +1115,7 @@ class VoiceJudgmentMixin:
 
     async def _judge_record(self, judgment: JudgeMaterial, attempt: JudgeRun, schedule_scope):
         result = VoiceJEV.enforce_completeness(attempt.result)
-        if result.direct_reply and not judgment.overlap and judgment.utterances:
+        if result.direct_reply and not result.played_early_reply_id and not judgment.overlap and judgment.utterances:
             from jshi.voice.situation import audio_owners
             from jshi.voice.name_spelling import finish_spelling_question
             owners = audio_owners(judgment.batch, self.code_owner, self.process.profiles, result.items)
@@ -1182,7 +1194,8 @@ class VoiceJudgmentMixin:
             and set(claim['ids']) == ids and self._early_permission(judgment)
             and not attempt.stale_causes and not attempt.timed_out and not record['failure_kind']
             and not result.model_error and not result.routing_error
-            and result.judged and result.route == 'self_reply' and result.control != 'stop'
+            and result.judged and result.route == 'self_reply'
+            and (result.control != 'stop' or result.played_early_reply_id == claim['reply_id'])
             and result.direct_reply == claim['text'] and self._early_delivery_valid(claim)
         )
         early_degraded = early_handled and any(
@@ -1192,9 +1205,7 @@ class VoiceJudgmentMixin:
             self._early_claim = None
             record.update(early_speech_degraded=early_degraded, direct_reply=result.direct_reply,
                           route='self_reply', fast_expression_handled=True, accepted_early_key=claim['turn_key'])
-            self.direct_replies.accept(self.subject_id, judgment.speaker.object_id,
-                '\n'.join(u.text for u in judgment.utterances), result.direct_reply,
-                include_reply=False, allow_general=judgment.delivery['short_chat'].get('scope') == 'general')
+            record['early_general'] = judgment.delivery['short_chat'].get('scope') == 'general'
         if judgment.early_speech or result.route == 'self_reply':
             early = dict(judgment.early_speech)
             if early_handled:

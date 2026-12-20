@@ -7,7 +7,7 @@ from . import place_recall
 from time import time
 from datetime import datetime
 
-from .field_journal import pack, statement_speaker
+from .field_journal import pack, speaker_words, statement_speaker
 from .field_protocol import EXPERIENCE, TRACK_KIND, checked, experience_schema
 
 PLACE_LIMIT = 100
@@ -129,7 +129,7 @@ def place_corrections(db, subject, unit, at):
         return []
     rows = db.execute("""
         with recent as (
-          select id, session, captured, text, receipt from field_inputs
+          select id, session, captured, text, meta, receipt from field_inputs
           where subject=? and source='交谈陈述' and done=1 and instr(receipt,'修正')>0 and captured<?
           order by captured desc limit 64
         )
@@ -143,18 +143,8 @@ def place_corrections(db, subject, unit, at):
     result = []
     for row in rows:
         # Never give an assistant's own answer the authority of a user correction.
-        human = row['text'].partition('；匠石回复：')[0].strip()
-        if (not human or human.startswith('匠石回复：') or 'JEV 初判' in human
-                or '程序说明' in human or 'OBJ-' in human):
-            continue
-        if human.startswith('自述：'):
-            human = human[3:].strip()
-        elif '说：' in human:
-            label, human = human.split('说：', 1)
-            human = human.removeprefix(label + '：').strip()
-        else:
-            continue
-        if not human or human in result:
+        human = speaker_words(row)
+        if not human or human in result or 'JEV 初判' in human or '程序说明' in human or 'OBJ-' in human:
             continue
         stamp = row['captured']
         views = db.execute("""
@@ -277,6 +267,30 @@ def _claim_codes(claims, repo):
     return packed, {'profiles': profiles, 'faces': faces, 'places': places, 'scope': scope}
 
 
+def _review_sources(versions, sources):
+    """Pending old versions can still contain a summary derived from both sides of a turn."""
+    human, mixed = {}, set()
+    for key, row in sources.items():
+        if row['source'] != '交谈陈述':
+            continue
+        human[key] = speaker_words(row)
+        if '匠石回复：' in row['text'] and 'speaker_words' not in json.loads(row['meta']):
+            mixed.add(key)
+    cleaned = {}
+    for change in versions.values():
+        refs = [i for i in change['依据'] if i not in human or human[i]]
+        if not refs:
+            continue
+        if mixed.intersection(refs) or len(refs) != len(change['依据']):
+            # Reassess the original human words and any independent observations.
+            # Neither a generated conclusion nor its inferred owner is evidence.
+            change = {**change, '对象': '', '内容': '', '依据': refs}
+        cleaned[f'V{len(cleaned)+1}'] = change
+    used = {i for change in cleaned.values() for i in change['依据']}
+    return cleaned, {i: {**row, 'text': human[i]} if i in human else row
+                     for i, row in sources.items() if i in used}
+
+
 def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=None):
     batch_limit = max_items if max_items is not None else REVIEW_BATCH_LIMIT
     per_version_limit = min(PER_VERSION_LIMIT, batch_limit)
@@ -319,10 +333,6 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
                 if len(versions) >= batch_limit:
                     break
                 versions['V' + str(len(versions) + 1)] = change
-        if not versions and not identity_claims:
-            with store._transaction(write=True) as wdb:
-                wdb.execute('insert or replace into field_review_cursor values(?,?)', (subject, through))
-            return
         ids = {n for c in versions.values() for n in c['依据']}
         sources = {
             r['id']: dict(r)
@@ -331,6 +341,11 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
                 (subject, pack(sorted(ids))),
             )
         }
+        versions, sources = _review_sources(versions, sources)
+        if not versions and not identity_claims:
+            with store._transaction(write=True) as wdb:
+                wdb.execute('insert or replace into field_review_cursor values(?,?)', (subject, through))
+            return
         meta = {i: json.loads(r['meta']) for i, r in sources.items()}
         linked = anchors(meta.values())
         profiles = active_profiles(db, subject)
@@ -389,7 +404,7 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
                 k: {
                     '来源': r['source'],
                     '采集月份': datetime.fromtimestamp(r['captured']).strftime('%Y-%m'),
-                    '内容': (r['text'] if r['source'] == '慢看' else
+                    '内容': (r['text'] if r['source'] in ('慢看', '交谈陈述') else
                            (meta[r['id']].get('原描述') or r['text']))[:200],
                     '已关联档案': [owner_ref(*a) for a in anchors([meta[r['id']]])],
                 }
@@ -485,22 +500,27 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
             if ready is None:
                 raise ValueError('新地点之间的上级关系缺失或成环')
             key, a = pending.pop(ready)
-            if key not in a['依据']:
-                raise ValueError('经验处置未对应当前修订')
             selected = a['档案']
-            if a['操作'] == '新增' and (a['目标'] != '新' or not a['内容'].strip()):
-                # Record a local rejection before touching a profile or enqueuing
-                # its portrait. Independent, grounded entries can still commit.
-                reason = '新增目标指向已有事实' if a['目标'] != '新' else '新增经验缺少事实'
-                a.update(原操作='新增', 操作='跳过', 拒绝原因=reason)
-                if selected.startswith('新地点') and selected not in new_places:
-                    rejected_places.add(selected)
-                continue
             p = owners.get(selected)
             cited = list(dict.fromkeys(i for code in a['依据'] for i in versions[code]['依据']))
             attached = anchors(meta[i] for i in cited)
-            if p and p['kind'] == 'person' and ('person', p['anchor']) not in attached:
-                raise ValueError('人物经验缺少归属依据')
+            # Never invent a missing citation or roll back independent revisions.
+            # Keep the rejected action in the same transaction as the review receipt.
+            reason = ''
+            if key not in a['依据']:
+                reason = '经验处置未对应当前修订'
+            elif a['操作'] == '新增' and (a['目标'] != '新' or not a['内容'].strip()):
+                reason = '新增目标指向已有事实' if a['目标'] != '新' else '新增经验缺少事实'
+            elif p and p['kind'] == 'person' and ('person', p['anchor']) not in attached:
+                reason = '人物经验缺少归属依据'
+            elif (p and p['kind'] == 'place' and a['操作'] not in ('跳过', '沿用')
+                  and ('place', p['anchor']) not in attached):
+                reason = '地点经验缺少本次回认或所在依据'
+            if reason:
+                a.update(原操作=a['操作'], 操作='跳过', 拒绝原因=reason)
+                if selected.startswith('新地点') and selected not in new_places:
+                    rejected_places.add(selected)
+                continue
             if a['肖像所见'] and p and p['kind'] == 'person':
                 for i in cited:
                     m = meta[i]
@@ -533,8 +553,6 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
                     )
             if a['操作'] in ('跳过', '沿用'):
                 continue
-            if p and p['kind'] == 'place' and ('place', p['anchor']) not in attached:
-                raise ValueError('地点经验缺少本次回认或所在依据')
             if selected.startswith('新地点'):
                 if not a['称呼'] or a['操作'] != '新增':
                     raise ValueError('新增地点缺少称呼或事实')

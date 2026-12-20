@@ -75,7 +75,8 @@ EXPERIENCE = (
     '【放·分层】地点记录布局、出入口、典型陈设与固定识别特征，区分临时状况与可复用认识；人物外显与在场习惯记入身份与肖像/活动与习惯（供环境场认人），相处与人际认识记入交往经验/关系（供主认知读取）。'
     '【更新·演化】重复观察或换种说法仅沿用；补充、修正给出原条目的完整新内容，失效认识明确撤回。人物有独立关联且当次原图呈现不同年代、表情、角度或活动时，可填肖像所见作为保留照片依据，其余填空数组。'
     '有身份认定时逐项判断，只引用本项候选。介绍人的声纹仅说明谁在介绍。区分被介绍者、面孔与称呼，名字相似不能单独证明是同一人。证据不足选暂缓。'
-    '每个V号单独交付操作，引用本批V号为依据。新增地点且名额已满时，比较新旧价值与最近依据，有在用下级的单位不能移除，值得替换才淘汰长期未见的叶子地点，否则跳过。本批可零改动。整份结果以约1000字为目标，把篇幅用在有改动的条目上。需要时可略超，写完整最后一条并闭合JSON。只输出JSON。'
+    '每个V号单独交付操作，每项依据必须包含它自己的V号，可另引本批相关V号。交谈陈述只看对方原话，提问和匠石的回答不能当作对方确认。修订内容留空时回看所引原描述，依据不足就跳过。'
+    '新增地点且名额已满时，比较新旧价值与最近依据，有在用下级的单位不能移除，值得替换才淘汰长期未见的叶子地点，否则跳过。本批可零改动。整份结果以约1000字为目标，把篇幅用在有改动的条目上。需要时可略超，写完整最后一条并闭合JSON。只输出JSON。'
 )
 
 
@@ -108,6 +109,15 @@ def frame_refs(rows):
     return {ref for row in rows for ref in json.loads(row['meta']).get('evidence', [row['event']])}
 
 
+DIALOGUE_PROOF = (
+    '交谈陈述只提供对方原话，发言归属限于该句。匠石的回答、旧场结论或历史经验不能当作对方确认。'
+    '交谈涉及地点、物品、经过或疑问时，先判断对方原话的作用，再决定是否改写。'
+    '对方只是询问时不能据此确认事实、解决疑问或把回答记作确认经过。'
+    '有“原话作用”和“对方原话”字段时，依据对方说明、确认、纠正或否认的，选择相应作用并逐字摘录所引交谈陈述中直接支持本项的连续原话，不含发言人标签。'
+    '纯提问等没有提供事实的选“提问或其他”，不能据此写入事实。未引用交谈陈述时两项填空字符串。缺少依据选不写。'
+)
+
+
 def field_schema(inputs, targets, predecessors=()):
     basis = ['目击', '识别结果', '推测', '历史经验', '待核']
     if not all(row['source'] in ('快看', '慢看', '人物', '固定场景') for row in inputs.values()):
@@ -136,10 +146,13 @@ def field_schema(inputs, targets, predecessors=()):
         '关系': {'一方':string(60),'另一方':string(60),'可观察的联系':string(100)},
     }
     event_refs = tuple(k for k,r in targets.items() if r['kind']=='经过')
+    dialogue = any(row['source'] == '交谈陈述' for row in inputs.values())
 
     def variant(kinds, refs, operations, detail):
         return obj({'目标':choices(refs), '操作':choices(operations), '类别':choices(kinds),
                     **{k:v for k,v in change['properties'].items() if k not in ('操作','目标','类别')},
+                    **({'原话作用': choices(('说明或确认', '纠正或否认', '提问或其他', '')), '对方原话': string(160)}
+                       if dialogue and not detail else {}),
                     **({'接续前段':choices(('无',*predecessors))} if predecessors else {}),
                     '细项':obj(detail), '关联经过':array(choices((*inputs,*event_refs)),4)})
 

@@ -170,6 +170,16 @@ class VoiceDialogue:
                 row['reply_id'] = reply_id
                 self._save()
 
+    def confirm_early_owner(self, subject, session, reply_id, owner):
+        """Publish any receipts that arrived before the entry resolved its speaker."""
+        with self.lock:
+            row = next((r for r in self.state['replies'] if r['subject'] == subject
+                        and r['session'] == session and r.get('reply_id') == reply_id), None)
+            if row and reply_id and owner and not row.get('owner'):
+                row['owner'] = owner
+                self._save()
+                self._record_reply(row)
+
     def played(self, reply_id, segment):
         with self.lock:
             row = next((r for r in self.state['replies'] if r['reply_id'] == reply_id), None)

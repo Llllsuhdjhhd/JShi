@@ -36,6 +36,8 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     fast = rows['P10-30.0']
     first, = fast['current']
     assert first['label'] == '分步模式 · 第一步判断'
+    assert '同一输入的开播回执' in first['condition']
+    assert '不重复交接' in rows['P10-35.0']['current'][0]['condition']
     assert '近期原话与事件' in first['materialGuide']
     assert all(code in first['materialGuide'] for code in ('P10-35.0', 'P60-10.0'))
     assert '按本轮原话核对环境场、信封和近期原话' in first['parts'][0]['text']
@@ -164,7 +166,7 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     assert ROOM_REVIEW_TASK in room['text']
     sequence = json.loads(schema['text'])['schema']['properties']['逐图']
     assert sequence['minItems'] == sequence['maxItems'] == 2
-    visual, history, refresh, general, place, first_view, watch_eval = rows['P10-29.0']['current']
+    visual, history, refresh, general, online_talk, local_talk, place, first_view, watch_eval = rows['P10-29.0']['current']
     repair, tracks = rows['P10-29.0']['otherModes']
     assert field_watches.WATCH_EVAL_INSTRUCTION in watch_eval['parts'][0]['text']
     assert '最多六项' in watch_eval['condition']
@@ -179,7 +181,28 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     assert field_protocol.FIELD in general['parts'][0]['text']
     assert field_protocol.FIRST_VIEW in first_view['parts'][0]['text']
     assert field_protocol.PLACE_ANSWER in place['parts'][0]['text']
-    assert field_protocol.SLOW in rows['P20-65.0']['current'][0]['parts'][0]['text']
+    for variant in (online_talk, local_talk):
+        assert (field_protocol.FIELD + field_protocol.DIALOGUE_PROOF) in variant['parts'][0]['text']
+        assert '话号' in variant['condition']
+    assert field_protocol.DIALOGUE_PROOF not in general['parts'][0]['text']
+    talk = json.loads(online_talk['parts'][1]['text'])
+    assert json.loads(local_talk['parts'][0]['text'].splitlines()[-1]) == talk
+    statement = talk['新材料']['E1']
+    assert statement['原描述'] == '{对方本句原话}' and statement['共同出处'] == ['话1']
+    assert statement['发言归属']['代号'] == 'A1'
+    assert json.loads(local_talk['parts'][1]['text'])['json_schema'] == field_protocol.field_schema(
+        {'E1': {'source': '交谈陈述'}}, {})
+    dispute, fallback = rows['P20-65.0']['current']
+    assert field_protocol.SLOW in dispute['parts'][0]['text']
+    assert json.loads(fallback['parts'][1]['text'])['当时依据'][0]['原描述'] == statement['原描述']
+    _, online_review, local_review = rows['P80-70.0']['current']
+    for variant in (online_review, local_review):
+        assert field_protocol.EXPERIENCE in variant['parts'][0]['text'] and '自身 V 号' in variant['condition']
+    review = json.loads(online_review['parts'][1]['text'])
+    assert json.loads(local_review['parts'][0]['text'].splitlines()[-1]) == review
+    assert review['原描述']['E1']['内容'] == statement['原描述']
+    change = review['待回顾']['V1']
+    assert change['对象'] == change['内容'] == '' and change['依据'] == ['E1']
     for code in ('P10-30.0', 'P20-10.0', 'P20-20.0', 'P20-50.0', 'P20-60.0'):
         current = rows[code]['current'][0]
         assert (FAST_FIELD_NOTE if code == 'P10-30.0' else SLOW_FIELD_NOTE) in current['parts'][0]['text']

@@ -12,7 +12,7 @@ from . import field_batch, field_experience, field_journal as journal, field_tra
 EXPERIENCE_IDLE_SECONDS = 25.0
 LOOK_LIFETIME = {'快看': 15.0, '慢看': 35.0}
 from .field import EVENTS, PEOPLE, PLACE, feedback_schema, open_refs
-from .field_protocol import (COLUMN, FIELD, FIRST_VIEW, SLOW, checked, choices, contract,
+from .field_protocol import (COLUMN, DIALOGUE_PROOF, FIELD, FIRST_VIEW, SLOW, checked, choices, contract,
                              field_schema, slow_schema, visual_clauses)
 from jshi.models.schema_check import validate
 
@@ -153,6 +153,7 @@ class FieldInbox:
             event,
             at,
             {EVENTS: text, 'evidence': [str(event_id)], 'owners': owners,
+             'speaker_words': u_clean[:100],
              'speaker_status': speaker_status, 'speaker_object': sid if owners else ''},
         )
 
@@ -221,6 +222,7 @@ class FieldInbox:
                         utterance.at,
                         {
                             EVENTS: (who or '对方') + '说：' + row['摘录'],
+                            'speaker_words': row['摘录'],
                             'evidence': [utterance.material_id],
                             'owners': owners,
                             'speaker_object': sid,
@@ -454,17 +456,8 @@ class EnvironmentField(FieldInbox):
                     else:
                         self.experience_failures += 1
                         self.review_retry = time() + min(300, 30 * self.experience_failures)
-                        if self.experience_failures >= 3:
-                            with self.store._transaction(write=True) as db:
-                                cur = db.execute('select version from field_review_cursor where subject=?', (subject,)).fetchone()
-                                cur_v = cur[0] if cur else 0
-                                nxt = db.execute(
-                                    'select min(version) from field_versions where subject=? and version>?',
-                                    (subject, cur_v),
-                                ).fetchone()[0]
-                                if nxt is not None:
-                                    db.execute('insert or replace into field_review_cursor values(?,?)', (subject, nxt))
-                            self.experience_failures = 0
+                        # A failed batch says nothing about the oldest revision. Only a
+                        # completed review (including explicit rejections) owns its cursor.
                 elif kind == 'portrait':
                     self.review_retry = time() + 30
                 elif isinstance(exc, LocalQueueBusy):
@@ -662,7 +655,7 @@ class EnvironmentField(FieldInbox):
         f = meta['feedback']
         with self.store._transaction() as db:
             old = db.execute(
-                'select text,source,captured from field_inputs where subject=? and id in (select value from json_each(?))',
+                'select text,source,captured,meta from field_inputs where subject=? and id in (select value from json_each(?))',
                 (row['subject'], journal.pack(f['sources'])),
             ).fetchall()
         material = {
@@ -672,7 +665,7 @@ class EnvironmentField(FieldInbox):
                          for q in f.get('原项引文', [])] or [
                 {
                     '来源': r['source'],
-                    '原描述': r['text'][:400],
+                    '原描述': journal.source_description(r)[:400],
                     '相对新证据秒': round(r['captured'] - row['captured'], 1),
                 }
                 for r in old
@@ -829,10 +822,17 @@ class EnvironmentField(FieldInbox):
                 aligned[k] = {'segments':[part for m in saved if m.get('capture_id') == metas[k]['capture_id']
                                           for part in m.get('segments', ()) if lower <= part['from'] <= part['to'] <= end]}
         segments, by_input = continuity.candidates(aligned)
-        pictures = {
-            ref: '图' + str(i)
-            for i, ref in enumerate(dict.fromkeys(ref for m in metas.values() for ref in (*m['evidence'], *m.get('aligned_path', {}).get('evidence', []))), 1)
-        }
+        pictures = {}
+        utterances = {}
+        for key, meta in metas.items():
+            if batch[key]['source'] == '交谈陈述':
+                for ref in meta['evidence']:
+                    utterances.setdefault(ref, f'话{len(utterances) + 1}')
+        for meta in metas.values():
+            for ref in (*meta['evidence'], *meta.get('aligned_path', {}).get('evidence', [])):
+                if ref not in utterances:
+                    pictures.setdefault(ref, f'图{len(pictures) + 1}')
+        pictures.update(utterances)
         evidence = {}
         path_refs = {}
         speakers = {}
@@ -841,11 +841,11 @@ class EnvironmentField(FieldInbox):
             item = {
                 '来源': row['source'],
                 '栏目': row['part'],
-                '原描述': row['text'][:600],
+                '原描述': journal.source_description(row)[:600],
                 '相对本批末条秒': round(row['captured'] - latest, 1),
                 '共同出处': [pictures[r] for r in meta['evidence']],
             }
-            if row['source'] == '交谈陈述' and not row['text'].startswith('匠石回复：'):
+            if row['source'] == '交谈陈述' and journal.speaker_words(row):
                 sid = journal.statement_speaker(meta)
                 if sid:
                     code = speakers.setdefault(sid, f'A{len(speakers) + 1}')
@@ -966,7 +966,9 @@ class EnvironmentField(FieldInbox):
                         and target['version'] <= feedback['所读版本']):
                     place_answers[key] = feedback
                     schema['schema']['properties'][key] = place_answer_schema(feedback, targets)
-            answer = checked(self.ask, FIELD + (PLACE_ANSWER if place_answers else ''), material, schema)
+            dialogue = any(row['source'] == '交谈陈述' for row in batch.values())
+            instruction = FIELD + (DIALOGUE_PROOF if dialogue else '') + (PLACE_ANSWER if place_answers else '')
+            answer = checked(self.ask, instruction, material, schema)
             for key, feedback in place_answers.items():
                 answer[key] = place_answer_actions(key, batch[key], feedback, answer[key], targets)
             for items in answer.values():

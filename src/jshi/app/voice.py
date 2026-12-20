@@ -2805,6 +2805,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
 
     async def _publish_attribution(self, utterances, items, record):
         """Update existing input rows after final entry attribution, including failures."""
+        self._settle_early_recipient(utterances, record)
         marks = {item.n: item for item in items}
         for n, u in enumerate(utterances, 1):
             item = marks.get(n)
@@ -3761,6 +3762,13 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         claim = getattr(self, '_early_claim', None)
         if not claim or claim.get('activity_id') != activity_id or claim.get('text') != text:
             return
+        # The incoming speaker may predate a score confirmation already present
+        # in the frozen entry. A general answer can use that same attribution.
+        if judgment.delivery['short_chat'].get('scope') == 'general':
+            from jshi.voice.situation import audio_owners
+            owners = audio_owners(judgment.batch, self.code_owner, self.process.profiles)
+            if owners.get('I1'):
+                object_id, = owners['I1']
         call = {
             'prompt_activity_id': claim['turn_key'], 'provisional': True,
             'input_ids': [u.input_id for u in judgment.utterances],
@@ -3770,6 +3778,46 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         }
         await self._direct_reply(text, object_id, epoch, judgment.envelope, tuple(judgment.utterances), call,
                                  still_current=can_start)
+
+    def _settle_early_recipient(self, current, record):
+        """Resolve a speculative delivery by its own turn and exact input set."""
+        key = (record.get('prompt_activity_id') or '') + '-early'
+        reply = self.reply_records.get(key)
+        if (not reply or not reply.recipient_pending or self.reply_epochs.get(reply.reply_id) != key or not current
+                or self.reply_input_ids.get(key) != [u.input_id for u in current]
+                or record.get('stale_causes') or any(u.overlap for u in current)):
+            return
+        owners = {self.annotations.get(u.input_id, u.speaker).object_id for u in current}
+        if len(owners) != 1 or not all(owners):
+            return
+        owner, = owners
+        previous = reply.object_id
+        with self.delivery.lock:
+            reply.recipient_pending = False
+            if owner != previous:
+                reply.object_id = owner
+                reply.targets = tuple((owner,) for _ in reply.texts)
+                if (self.delivery.previous or {}).get('reply_id') == reply.reply_id:
+                    self.delivery.previous = reply.snapshot()
+        if owner != previous:
+            for row in self.played_history:
+                if row.get('reply_id') == reply.reply_id:
+                    row['targets'] = [owner]
+            with self.interaction_feedback.lock:
+                for question in self.interaction_feedback.questions:
+                    if question['reply_id'] == reply.reply_id:
+                        question['target_ids'] = [owner]
+            for _, rid, facts in self.interruptions:
+                if rid == reply.reply_id:
+                    facts['受话人'] = [self.reply_target_name(owner)]
+            self.record('voice_delivery', reply.snapshot())
+        self.dialogue.confirm_early_owner(self.subject_id, self.session_id, reply.reply_id, owner)
+        for n in sorted(reply.completed):
+            self._note_name_question(reply, n, owner)
+        if record.get('accepted_early_key') == key:
+            self.direct_replies.accept(self.subject_id, owner, '\n'.join(u.text for u in current),
+                                       record['direct_reply'], include_reply=False,
+                                       allow_general=record.get('early_general', False))
 
     def _early_delivery_valid(self, claim):
         key = claim.get('turn_key')
@@ -3803,6 +3851,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         if self.tts_task and not self.tts_task.done():
             self.tts_task.cancel()
         if stopped:
+            self._mark_reply_stopped(stopped)
+            self.record('voice_delivery', self.delivery.snapshot())
             await self.emit('stop', reply_id=stopped, reason_id='early_reply_retracted')
 
     async def _direct_reply(self, text, object_id, epoch, envelope, current, call, *, channel='verbal', still_current=None):
@@ -4092,10 +4142,12 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 if rest != item.text:
                     items = (replace(item, text=rest),)
         # Wait for the acknowledgment receipt before fixing the formal segment numbers.
+        claim = getattr(self, '_early_claim', None)
+        provisional = bool(claim and claim.get('turn_key') == turn_key)
         if not (busy and prior):
             self.dialogue.plan(self.subject_id, key, self.session_id,
                                [segment for item in items for segment in sentences(item.text)],
-                               hide_until_played=hide, owner=object_id)
+                               hide_until_played=hide, owner='' if provisional else object_id)
         if busy:
             self.record('voice_answer_deferred', {'reason': 'player_busy', 'turn_key': turn_key,
                 'input_ids': self.reply_input_ids.get(turn_key, []),
@@ -4115,8 +4167,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         if self.voice_timings.get(turn_key, (None, {}))[1].get('route') in {'self_reply', 'waiting_ack'}:
             self.direct_reply_ids.add(d.reply_id)
         self.reply_records[turn_key] = d
-        claim = getattr(self, '_early_claim', None)
-        if claim and claim.get('turn_key') == turn_key:
+        if provisional:
+            d.recipient_pending = True
             claim['reply_id'] = d.reply_id
         main_claim = getattr(self, '_early_main_claim', None)
         if main_claim and main_claim['turn_key'] == turn_key:
@@ -4271,6 +4323,12 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         return (key in self.slow_ack_owners or isinstance(key, str) and key.startswith('ack-')
                 or self.voice_timings.get(key, (None, {}))[1].get('route') == 'waiting_ack')
 
+    def _note_name_question(self, reply, n, recipient):
+        from jshi.voice.name_spelling import note_spelling_question
+        self.identities.name_question_played(recipient, reply.texts[n])
+        note_spelling_question(self.identities.acquaintance, self.subject_id, recipient,
+                               f'{reply.reply_id}:{n}', reply.texts[n], 'audio')
+
     async def acknowledge(self, payload: dict, *, phone_echo=None) -> None:
         playback_ack_received_at_ms = time()*1000
         n = int(payload.get('segment', -1))
@@ -4330,11 +4388,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             targets = d.targets[n] if d.targets else (d.object_id,)
             audience = targets or (d.object_id,)
             self.interaction_feedback.played(d.reply_id, n, segment, audience, self.reply_input_ids.get(key, ()))
-            if len(audience) == 1:
-                self.identities.name_question_played(audience[0], segment)
-                from jshi.voice.name_spelling import note_spelling_question
-                note_spelling_question(self.identities.acquaintance, self.subject_id, audience[0],
-                                       f'{d.reply_id}:{n}', segment, 'audio')
+            if len(audience) == 1 and not d.recipient_pending:
+                self._note_name_question(d, n, audience[0])
             self.entry_scheduler.schedule.ack(d.reply_id, n, final=n == len(d.texts)-1, quick=direct)
             if self.face_question or self.unplayed_face_questions:
                 candidate = self.unplayed_face_questions.get(key)
@@ -4348,7 +4403,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     self.face_question = None
 
             event_id = f'played:{d.reply_id}:{n}'
-            self.played_history.append({'who': '匠石', 'basis': '已播出', 'text': segment,
+            self.played_history.append({'who': '匠石', 'basis': '已播出', 'text': segment, 'reply_id': d.reply_id,
                                         'targets': list(targets), 'at': playback_ack_received_at_ms})
             covered = direct and finished and key in self.covering_expressions
             if direct:

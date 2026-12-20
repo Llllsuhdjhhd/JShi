@@ -53,6 +53,7 @@ class Delivery:
     targets: tuple[tuple[str, ...], ...] = ()
     started_at_ms: float | None = None
     reviewed_pause: bool = False
+    recipient_pending: bool = False
 
     def segment_targets(self) -> tuple[str, ...]:
         segment = self.current if self.current is not None else len(self.completed)

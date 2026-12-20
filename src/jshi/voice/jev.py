@@ -141,6 +141,13 @@ def reviewed_face_binding(answer, source):
 
 
 @dataclass(frozen=True)
+class EarlyReplyReceipt:
+    """Playback observed by the host for this entry's own speculative reply."""
+    epoch: int
+    reply_id: str
+
+
+@dataclass(frozen=True)
 class BatchDecision:
     action: str = "respond"
     reason: str = ""
@@ -177,6 +184,8 @@ class BatchDecision:
     work_playback: str = ''
     work_links: dict[str, str] = field(default_factory=dict)
     work_coverage: dict[str, dict[str, str]] = field(default_factory=dict)
+    early_reply_candidate: str = ''
+    played_early_reply_id: str = ''
 
     def handoff_without_preparation(self):
         """Use the accepted speakers, control and scope without guessing further material."""

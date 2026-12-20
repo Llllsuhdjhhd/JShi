@@ -126,7 +126,7 @@ def test_confirmed_utterance_cannot_be_attributed_to_someone_else(tmp_path, kind
         if kind == '人物现况':
             item.update(操作='修正', 目标='F1')
         else:
-            item.update(类别=kind, 细项={})
+            item.update(类别=kind, 细项={}, 原话作用='说明或确认', 对方原话='2人也不好玩。')
         return {'E1': [item]}
 
     worker = engine(tmp_path, ask)
@@ -146,7 +146,8 @@ def test_mention_and_introduction_do_not_transfer_another_persons_speech(tmp_pat
         return {
             'E1': [person('luguang', 目标='新', 内容='lux介绍这位叫陆广', 称呼='陆广',
                           称呼来源='他人介绍', 介绍人='lux')],
-            'E2': [person('lux', 类别='经过', 细项={}, 内容='lux说陆广也爱下棋。')],
+            'E2': [person('lux', 类别='经过', 细项={}, 内容='lux说陆广也爱下棋。',
+                          原话作用='说明或确认', 对方原话='陆广也爱下棋。')],
         }
     worker = engine(tmp_path, ask)
     feedback(worker, spoken(1, 'lux', '这位就是陆广。'), spoken(2, 'lux', '陆广也爱下棋。'))
