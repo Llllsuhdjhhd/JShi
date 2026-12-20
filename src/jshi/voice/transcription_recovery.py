@@ -84,6 +84,9 @@ class RecoveryIntake:
         self.failed_attempts = {}
         self.interim = deque(maxlen=8)
         self.recognized_at = deque()
+        # Quota denials never used the provider, so they are not failed attempts.
+        self._quota_holds = {}  # acoustic bounds -> last trigger
+        self._quota_suppressed = 0
         self.pending = deque()
         self.pending_at = {}
         self.wake = asyncio.Event()
@@ -199,7 +202,14 @@ class RecoveryIntake:
     async def offer(self, segments, start, end):
         if self.closed:
             return
+        if self._quota_holds:
+            self._quota_holds = {k:v for k,v in self._quota_holds.items() if k[1] > start}
         for s in segments:
+            # Shared segmentation retains older windows for final alignment.
+            # Its moving left edge must not turn old audio into new requests.
+            # A long utterance ending in this window keeps its original onset.
+            if s.end_ms <= start or s.start_ms >= end:
+                continue
             # Overlap detection cannot recover a second transcript without separation.
             if s.overlap or s.end_ms-s.start_ms < 160:
                 continue
@@ -217,8 +227,26 @@ class RecoveryIntake:
             if cursor < s.end_ms:
                 gaps.append((cursor, s.end_ms))
             for a, b in gaps:
+                if b <= start:
+                    continue
                 await self._offer_uncovered(replace(s, start_ms=a, end_ms=b,
                     samples=s.samples[(a-s.start_ms)*16:(b-s.start_ms)*16]), end)
+
+    def _quota_full(self, now):
+        while self.recognized_at and now - self.recognized_at[0] > 60:
+            self.recognized_at.popleft()
+        return len(self.recognized_at) >= self.max_recognitions_per_minute
+
+    def _quota_scope(self, segment):
+        start, end = segment.start_ms, segment.end_ms
+        return next(((a,b) for a,b in self._quota_holds if a < end and b > start
+                     and abs(a-start) <= 300 and abs(b-end) <= 300), None)
+
+    def _report_suppressed(self):
+        if self._quota_suppressed:
+            report_safely(self.report, 'recovery_work_timing', {
+                'stage':'quota_suppressed', 'submitted':False, 'count':self._quota_suppressed})
+            self._quota_suppressed = 0
 
     async def _offer_uncovered(self, s, end, *, endpoint_check=None):
         if s.end_ms-s.start_ms < 160:
@@ -241,6 +269,14 @@ class RecoveryIntake:
         if failures and (sum(v[1] for v in failures) >= 2
                          or any(monotonic()-v[0] < (v[2] if len(v)>2 else 2) for v in failures)):
             return
+        if self._quota_holds and self._quota_full(monotonic()):
+            held = self._quota_scope(s)
+            # Always allow the first regular pass after an early endpoint and
+            # any newly available timed words, which need no provider quota.
+            if (held and (endpoint_check or self._quota_holds[held] == 'rolling')
+                    and (endpoint_check or not self.from_interim(s))):
+                self._quota_suppressed += 1
+                return
         if len(self.pending) >= 8:
             self.report('recovery_backlog', {'start_ms': s.start_ms, 'end_ms': s.end_ms})
             return
@@ -537,15 +573,27 @@ class RecoveryIntake:
                     # main-stream transcript to a completed answer.
                     rows = () if endpoint_check else self.from_interim(s)
                     source = 'recovery_interim'
+                    held = self._quota_scope(s)
+                    if not rows and self._quota_full(monotonic()):
+                        deferred = True
+                        trigger = 'local_endpoint' if endpoint_check else 'rolling'
+                        self._quota_holds[held or scope] = trigger
+                        if len(self._quota_holds) > 256:
+                            self._quota_holds.pop(next(iter(self._quota_holds)))
+                        if held:
+                            self._quota_suppressed += 1
+                        else:
+                            report_safely(self.report, 'recovery_rate_limited', {
+                                'start_ms':s.start_ms,'end_ms':s.end_ms, 'trigger':trigger, 'submitted':False})
+                        continue
+                    self._report_suppressed()
+                    if held:
+                        self._quota_holds.pop(held)
+                        report_safely(self.report, 'recovery_work_timing', {
+                            'stage':'quota_retry', 'start_ms':s.start_ms, 'end_ms':s.end_ms,
+                            'source':'interim' if rows else 'asr'})
                     if not rows:
-                        now = monotonic()
-                        while self.recognized_at and now - self.recognized_at[0] > 60:
-                            self.recognized_at.popleft()
-                        if len(self.recognized_at) >= self.max_recognitions_per_minute:
-                            deferred = endpoint_check is not None
-                            self.report('recovery_rate_limited', {'start_ms': s.start_ms, 'end_ms': s.end_ms})
-                            continue
-                        self.recognized_at.append(now)
+                        self.recognized_at.append(monotonic())
                         rows = await self.recognize(pcm,s.start_ms)
                         if endpoint_check and rows and (len(rows) != 1 or not rows[0].final
                                 or rows[0].overlap or rows[0].audio_kind != 'original'):
@@ -612,3 +660,5 @@ class RecoveryIntake:
         self.closed = True
         self.task.cancel()
         await asyncio.gather(self.task, return_exceptions=True)
+        self._report_suppressed()
+        self._quota_holds.clear()
