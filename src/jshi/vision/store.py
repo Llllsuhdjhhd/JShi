@@ -19,6 +19,10 @@ from jshi.core.data_space import DataSpaceError, offline_lock
 from jshi.core.media import VISUAL_CONTACT_SECONDS
 
 
+# Allow for an in-flight camera sample, but never renew a selection from its arrival time.
+QUICK_FACE_SECONDS = 6
+
+
 def observation_current(snapshot, now, field):
     """Description freshness uses its source time, never a newer frame time."""
     import os
@@ -942,6 +946,50 @@ class VisionStore:
         self.frame(frame, subject)
         with self.db() as c:
             return labels.frame_evidence(c, subject, frame)
+
+    def current_association(self, subject, *, frame=None, face=None):
+        """Offer only a recent live measurement. Recheck continuity up to a submitted frame."""
+        from jshi.recognition.face_register import read_face_register
+        empty = dict(faces=[], valid_for_ms=0, stream='')
+        if (frame is None) != (face is None):
+            return empty
+        now = time()
+        with self.db() as c:
+            rows = c.execute("""select f.id,f.captured,f.field_stream,e.data,a.id as asset
+                from sample_current u join frames latest on latest.id=u.frame and latest.subject=u.subject
+                join live_capture l on l.subject=u.subject and l.capture_id=latest.capture_id
+                join frames f on f.subject=u.subject and f.capture_id=l.capture_id
+                    and f.source=latest.source and f.field_stream=latest.field_stream
+                join evidence e on e.frame=f.id and e.module='face'
+                left join assets a on a.id=f.asset
+                where u.subject=? and latest.source!='photo' and latest.captured<=?
+                    and f.captured>? and f.captured<=latest.captured
+                order by f.captured desc,f.rowid desc""", (subject, now, now - QUICK_FACE_SECONDS))
+            for row in rows:
+                evidence = json.loads(row['data'])
+                measured = (evidence.get('result') or {}).get('faces', ())
+                if evidence.get('status') != 'completed' or len(measured) != 1:
+                    return empty
+                eligible = labels.associable_faces(measured)
+                if not eligible or (face is not None and face not in eligible):
+                    return empty
+                key, candidate = next(iter(eligible.items()))
+                if candidate.get('object_id') or candidate.get('candidate_object_id'):
+                    return empty
+                if frame is None or row['id'] == frame:
+                    break
+            else:
+                return empty
+        box = candidate.get('box') or ()
+        if not row['asset'] or len(box) != 4 or not (0 <= box[0] < box[2] <= 1 and 0 <= box[1] < box[3] <= 1):
+            return empty
+        if read_face_register(self.root.parent, subject, references=[key]).get(key) != '':
+            return empty
+        remaining = int((row['captured'] + QUICK_FACE_SECONDS - time()) * 1000)
+        if remaining <= 0:
+            return empty
+        choice = dict(face=key, frame=row['id'], captured=row['captured'], object_id='', box=box)
+        return dict(faces=[choice], valid_for_ms=remaining, stream=row['field_stream'])
 
     def association_frames(self, subject):
         """Latest retained, directly measured crop for each selectable face."""

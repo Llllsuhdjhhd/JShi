@@ -70,10 +70,10 @@
           </section>
           <div id="vision-dock" hidden aria-label="实时画面"></div>
         </div>
-        <div id="quick-face-bind" hidden class="quick-face-bind" aria-label="快速绑定当前人脸">
+        <div id="quick-face-bind" hidden class="quick-face-bind" aria-label="快速绑定最近采样的人脸">
           <span id="quick-face-info"></span>
           <select id="quick-face-person" aria-label="选择绑定人物"><option value="">选择人物</option></select>
-          <button id="quick-face-apply" type="button">绑定当前人脸</button>
+          <button id="quick-face-apply" type="button" disabled>绑定这张人脸</button>
           <span id="quick-face-status" class="tip" role="status"></span>
         </div>
         <div class="flow-status" aria-live="polite">
@@ -261,11 +261,11 @@
       </details>
       <label for="experience-person">查看人物</label><select id="experience-person"></select>
       <div id="experience-personal"></div>
-      <details id="face-bind-panel" open><summary>绑定当前画面人脸</summary>
+      <details id="face-bind-panel" open><summary>编辑最近留存的人脸归属</summary>
         <p id="face-bind-info" class="tip">正在检查最近识别到的人脸…</p>
         <label for="face-bind-person">绑定到人物</label><select id="face-bind-person"><option value="">请选择人物</option></select>
-        <button id="face-bind-refresh" type="button" class="secondary">刷新画面人脸</button>
-        <button id="face-bind-apply" type="button" disabled>绑定当前人脸</button>
+        <button id="face-bind-refresh" type="button" class="secondary">刷新留存人脸</button>
+        <button id="face-bind-apply" type="button" disabled>保存人脸归属</button>
         <p id="face-bind-status" class="tip" role="status"></p>
       </details>
       <button id="experience-refresh" class="secondary" type="button">刷新经验</button>
@@ -506,66 +506,109 @@ $('face-bind-apply').onclick=async()=>{
     const res=await fetch('/api/vision/associate-face',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({frame:faceBindCurrent.frame,face:faceBindCurrent.face,object_id:$('face-bind-person').value})});
     if(!res.ok)throw Error(await res.text());
-    await refreshFaceBind('已绑定当前画面人脸，后续对话与视觉档案将直接识别该人物。');
+    await refreshFaceBind('已更新这张留存人脸的归属。');
     await refreshExperiences('人脸已绑定。');
   }catch(e){$('face-bind-status').textContent=e.message||'绑定失败，请重试。';}
   finally{faceBindSaving=false;updateFaceBindButton();}
 };
-let quickFaceCurrent=null,quickFaceSaving=false,quickFaceLastPoll=0;
-function syncQuickFacePeople(){
-  const sel=$('quick-face-person'),people=experienceData?.people||[];
-  const prev=sel.value;
-  experienceOptions('quick-face-person',people,prev||experienceData?.person||'','选择人物');
-  $('quick-face-apply').disabled=quickFaceSaving||!quickFaceCurrent||!sel.value;
+const quickFaceDock=$('vision-dock'),quickFaceCamera=$('camera-toggle'),quickFacePerson=$('quick-face-person');
+let quickFaceCurrent=null,quickFaceRequest=null,quickFaceTimer=null;
+function quickFaceVisible(){
+  return !document.hidden&&!quickFaceDock.hidden&&quickFaceCamera.ariaPressed==='true'
+    &&quickFaceDock.firstElementChild?.dataset.display!=='hidden';
 }
-async function refreshQuickFaceBind(force=false){
-  const dock=$('vision-dock'),strip=$('quick-face-bind');
-  if(!dock||dock.hidden){if(strip)strip.hidden=true;return;}
-  const now=Date.now();
-  if(!force&&now-quickFaceLastPoll<4500)return;
-  quickFaceLastPoll=now;
+function clearQuickFace(){
+  clearTimeout(quickFaceTimer);
+  quickFaceCurrent=null;
+  $('quick-face-bind').hidden=true;
+  $('quick-face-info').textContent=$('quick-face-status').textContent='';
+  quickFacePerson.value='';
+  quickFacePerson.disabled=$('quick-face-apply').disabled=true;
+}
+function cancelQuickFacePoll(){
+  quickFaceRequest?.abort();
+  quickFaceRequest=null;
+}
+async function refreshQuickFaceBind(){
+  cancelQuickFacePoll();
+  if(!quickFaceVisible()){
+    if(quickFaceCurrent)clearQuickFace();
+    return;
+  }
+  if(quickFaceCurrent?.saving)return;
+  const request=quickFaceRequest=new AbortController(),started=performance.now();
+  const options={cache:'no-store',signal:request.signal};
   try{
-    const reqs=[fetch('/api/vision/association-frames',{cache:'no-store'})];
-    if(!experienceData?.people?.length)reqs.push(fetch('/api/experiences',{cache:'no-store'}));
-    const [res,expRes]=await Promise.all(reqs);
-    if(expRes&&expRes.ok)experienceData=await expRes.json();
+    const res=await fetch('/api/vision/association-frames?current=1',options);
     if(!res.ok)throw Error();
-    const data=await res.json();
-    const faces=Array.isArray(data.faces)?data.faces:[];
-    const unbound=faces.find(f=>!f.object_id)||null;
-    quickFaceCurrent=unbound;
-    if(!unbound){
-      if(!$('quick-face-status').textContent)strip.hidden=true;
-      return;
+    const {faces,stream,valid_for_ms}=await res.json();
+    if(request.signal.aborted)return;
+    const face=Array.isArray(faces)&&faces.length===1?faces[0]:null;
+    // The server owns the clock. Count even the time spent waiting for the response.
+    const expires=started+valid_for_ms;
+    if(!face?.face||!face.frame||face.object_id||!stream||!Number.isFinite(face.captured)||
+       !Number.isFinite(valid_for_ms)||expires<=performance.now())return clearQuickFace();
+    let people=experienceData?.people?.length?experienceData.people:quickFaceCurrent?.people;
+    if(!people?.length){
+      const profiles=await fetch('/api/experiences',options);
+      if(!profiles.ok)throw Error();
+      people=(await profiles.json()).people;
+      if(request.signal.aborted)return;
     }
-    const when=unbound.captured?new Date(unbound.captured*1000).toLocaleTimeString('zh-CN',{hour12:false}):'';
-    $('quick-face-info').textContent=`画面中检测到未认出人脸（${unbound.face}${when?' · '+when:''}）：`;
-    $('quick-face-status').textContent='';
-    syncQuickFacePeople();
-    strip.hidden=false;
-  }catch{}
+    const now=performance.now();
+    if(!quickFaceVisible()||expires<=now)return clearQuickFace();
+    const same=quickFaceCurrent?.stream===stream&&quickFaceCurrent.face===face.face&&quickFaceCurrent.expires>now;
+    if(!same||quickFaceCurrent.people!==people)
+      experienceOptions('quick-face-person',people,same?quickFacePerson.value:'','选择人物');
+    quickFaceCurrent={...face,stream,expires,people,saving:false};
+    clearTimeout(quickFaceTimer);
+    quickFaceTimer=setTimeout(clearQuickFace,expires-now);
+    const when=new Date(face.captured*1000).toLocaleTimeString('zh-CN',{hour12:false});
+    $('quick-face-info').textContent=`最近采样（${when}） · 未绑定人脸 ${face.face}`;
+    quickFacePerson.disabled=false;
+    $('quick-face-apply').disabled=!quickFacePerson.value;
+    $('quick-face-bind').hidden=false;
+  }catch{
+    if(!request.signal.aborted)clearQuickFace();
+  }finally{
+    if(quickFaceRequest===request)quickFaceRequest=null;
+  }
 }
-$('quick-face-person').onchange=syncQuickFacePeople;
+quickFacePerson.onchange=()=>{
+  $('quick-face-apply').disabled=!quickFacePerson.value||!quickFaceCurrent||quickFaceCurrent.saving;
+};
 $('quick-face-apply').onclick=async()=>{
-  const sel=$('quick-face-person');
-  if(quickFaceSaving||!quickFaceCurrent||!sel.value)return;
-  quickFaceSaving=true;syncQuickFacePeople();
+  const target=quickFaceCurrent;
+  if(!target||target.saving||!quickFacePerson.value)return;
+  if(!quickFaceVisible()||target.expires<=performance.now())return clearQuickFace();
+  cancelQuickFacePoll();
+  target.saving=true;
+  quickFacePerson.disabled=$('quick-face-apply').disabled=true;
   $('quick-face-status').textContent='绑定中…';
   try{
     const res=await fetch('/api/vision/associate-face',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({frame:quickFaceCurrent.frame,face:quickFaceCurrent.face,object_id:sel.value})});
+      body:JSON.stringify({current:true,frame:target.frame,face:target.face,object_id:quickFacePerson.value})});
     if(!res.ok)throw Error(await res.text());
-    quickFaceCurrent=null;
-    $('quick-face-status').textContent='已绑定，后续将直接认出该人物。';
-    setTimeout(()=>{if(!quickFaceCurrent&&!$('vision-dock').hidden)$('quick-face-bind').hidden=true;},3500);
+    if(quickFaceCurrent!==target)return;
+    clearQuickFace();
+    log('最近采样中的人脸已绑定。');
     if(!$('experience-view').hidden)await refreshExperiences('人脸已绑定。');
-  }catch(e){$('quick-face-status').textContent=e.message||'绑定失败';}
-  finally{quickFaceSaving=false;syncQuickFacePeople();}
+  }catch(e){
+    if(quickFaceCurrent!==target)return;
+    clearQuickFace();
+    log(e.message||'绑定失败，请等待下一次采样。');
+  }
 };
-if($('vision-dock')){
-  new MutationObserver(()=>{if($('vision-dock').hidden)$('quick-face-bind').hidden=true;else refreshQuickFaceBind(false);})
-    .observe($('vision-dock'),{attributes:true,childList:true,subtree:false});
-  setInterval(()=>{if(!$('vision-dock').hidden&&!document.hidden)refreshQuickFaceBind(false);},5000);
+if(quickFaceDock){
+  const visibility=new MutationObserver(changes=>{
+    if(changes.some(c=>c.target===quickFaceDock||c.target===quickFaceCamera))clearQuickFace();
+    else if(!changes.some(c=>c.attributeName==='data-display'))return;
+    refreshQuickFaceBind();
+  });
+  visibility.observe(quickFaceDock,{attributes:true,attributeFilter:['hidden','data-display'],subtree:true});
+  visibility.observe(quickFaceCamera,{attributes:true,attributeFilter:['aria-pressed']});
+  document.addEventListener('visibilitychange',refreshQuickFaceBind);
+  setInterval(refreshQuickFaceBind,2000);
 }
 $('experience-level').onchange=$('experience-place').onchange=$('experience-person').onchange=$('experience-refresh').onclick=()=>refreshExperiences();
 $('experience-set-place').onchange=$('experience-name').oninput=placeInput;

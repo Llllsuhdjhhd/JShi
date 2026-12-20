@@ -562,3 +562,104 @@ vm.runInContext("message({type:'utterance_updates',updates:[{utterance_id:'long'
 assert.equal(vm.runInContext("utteranceUpdates.get('long').parts.length",ctx),0);
 vm.runInContext("message({type:'ready',capture_id:'new-capture',stream:'new-stream'})",ctx);
 assert.equal(vm.runInContext('utteranceUpdates.size',ctx),0);
+
+// The quick binding strip must never offer the historical face editor's candidates.
+async function testQuickFaceBinding(){
+  const elements=new Map(),get=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id)};
+  const observers=new Map(),timers=new Map(),polls=new Map(),listeners=[];
+  let now=0;
+  const page=vm.createContext({
+    document:{getElementById:get,createElement:()=>new Element(),addEventListener(name,fn){
+      if(name==='visibilitychange')listeners.push(fn);
+    }},
+    MutationObserver:class{constructor(fn){this.fn=fn}observe(el){observers.set(el,this.fn)}},
+    navigator:{},performance:{now:()=>now},AbortController,console,
+    setInterval:(fn,ms)=>polls.set(fn,ms),setTimeout:(fn,ms)=>{timers.set(fn,now+ms);return fn},
+    clearTimeout:fn=>timers.delete(fn),fetch:async()=>({ok:true,json:async()=>({people:[]})}),
+    Option:class extends Element{constructor(text,value){super();this.textContent=text;this.value=value;}}
+  });
+  require('./helpers/browser_environment.cjs')(page);
+  vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1],page);
+  const dock=get('vision-dock'),camera=get('camera-toggle'),strip=get('quick-face-bind');
+  const sel=get('quick-face-person'),apply=get('quick-face-apply'),info=get('quick-face-info');
+  get('experience-view').hidden=get('situation-panel').hidden=true;
+  camera.ariaPressed='true';dock.hidden=false;dock.firstElementChild={dataset:{display:'compact'}};
+  const history='/api/vision/association-frames',current=history+'?current=1';
+  const f5={frame:'first',face:'F5',captured:1700000000,object_id:''};
+  const active={stream:'s1',faces:[f5],valid_for_ms:5000};
+  const people={person:'p1',people:[{id:'p1',name:'甲'},{id:'p2',name:'乙'}]};
+  const response=data=>({ok:true,json:async()=>data});
+  const calls=[],posts=[];
+  let result=response(active),save=response({});
+  page.fetch=async(url,options)=>{
+    calls.push(url);
+    if(options.method==='POST'){posts.push(JSON.parse(options.body));return save;}
+    if(url===history)return response({faces:[f5]});
+    if(url===current)return result;
+    return response(people);
+  };
+  const poll=page.refreshQuickFaceBind;
+  assert.equal(polls.get(poll),2000);
+  const choose=()=>{sel.value='p2';sel.onchange();assert.equal(apply.disabled,false)};
+  const cleared=()=>{
+    assert.equal(strip.hidden,true);assert.equal(info.textContent,'');
+    assert.equal(sel.value,'');assert.equal(apply.disabled,true);
+    assert.equal(get('quick-face-status').textContent,'');
+  };
+  await poll();
+  assert.deepEqual(calls.slice(0,2),[current,'/api/experiences']);
+  assert.match(info.textContent,/最近采样.*\d\d:\d\d:\d\d.*F5/);
+  assert.equal(sel.value,'');assert.equal(apply.disabled,true);
+  choose();
+  result=response({...active,faces:[{...f5,frame:'next'}]});await poll();
+  assert.equal(sel.value,'p2');
+  result=response({...active,stream:'s2'});await poll();
+  assert.equal(sel.value,'');choose();
+  result=response({...active,stream:'s2',faces:[{...f5,face:'F6'}]});await poll();
+  assert.equal(sel.value,'');assert.equal(apply.disabled,true);
+
+  // A known person or empty camera supersedes F5 even if its GET resolves late.
+  let release;
+  result=new Promise(resolve=>{release=resolve});const old=poll();
+  result=response({faces:[],valid_for_ms:0});await poll();
+  release(response(active));await old;cleared();
+  await page.refreshFaceBind();
+  assert.equal(calls.at(-1),history);
+  assert.match(get('face-bind-info').textContent,/F5/);
+  get('face-bind-person').value='p2';await get('face-bind-apply').onclick();
+  assert.deepEqual(posts.pop(),{frame:'first',face:'F5',object_id:'p2'});
+  for(const invalid of [{ok:false},response({...active,valid_for_ms:0}),
+    response({...active,faces:[{...f5,object_id:'p1'}]}),response({...active,faces:[f5,f5]})]){
+    result=response(active);await poll();choose();
+    result=invalid;await poll();cleared();
+  }
+  // Count time spent awaiting the network, and check the deadline even before timers run.
+  result={ok:true,json:async()=>{now+=4900;return active}};await poll();
+  assert.equal(timers.get(page.clearQuickFace),now+100);
+  now+=100;for(const [callback,at] of timers)if(at<=now)callback();cleared();
+  result={ok:true,json:async()=>{now+=5001;return active}};await poll();cleared();
+  result=response(active);await poll();choose();now+=5001;
+  await apply.onclick();cleared();assert.equal(posts.length,0);
+  await poll();choose();
+  dock.firstElementChild.dataset.display='hidden';
+  observers.get(dock)([{target:dock.firstElementChild,attributeName:'data-display'}]);cleared();
+  dock.firstElementChild.dataset.display='compact';await poll();
+  camera.ariaPressed='false';observers.get(camera)([{target:camera}]);cleared();
+  camera.ariaPressed='true';await poll();
+  page.document.hidden=true;listeners.forEach(fn=>fn());cleared();
+  page.document.hidden=false;await poll();choose();
+  save=new Promise(resolve=>{release=resolve});const pending=apply.onclick();
+  assert.deepEqual(posts.pop(),{frame:'first',face:'F5',object_id:'p2',current:true});
+  dock.hidden=true;observers.get(dock)([{target:dock}]);cleared();
+  dock.hidden=false;result=response({...active,faces:[{...f5,face:'F7'}]});await poll();
+  release(response({}));await pending;
+  assert.match(info.textContent,/F7/);assert.equal(sel.value,'');
+  choose();save={ok:false,text:async()=>'采样已过期'};
+  await apply.onclick();cleared();
+  await poll();choose();
+  result=new Promise(resolve=>{release=resolve});const beforeSave=poll();
+  save=response({associated:true});await apply.onclick();cleared();
+  release(response(active));await beforeSave;cleared();
+  console.log('Quick face binding: scoped sampling, expiry, late replies and historical editing passed');
+}
+testQuickFaceBinding().catch(error=>{console.error(error);process.exitCode=1;});

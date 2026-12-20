@@ -191,7 +191,7 @@ class FaceReferences:
             return dict(c.execute(f'select face,object_id from faces where subject=? and face in ({marks})',
                                   (subject, *faces)))
 
-    def bind(self, subject, face, object_id, *, basis, frame="", reason="", other_faces=()):
+    def bind(self, subject, face, object_id, *, basis, frame="", reason="", other_faces=(), require_unbound=False):
         if not object_id or basis not in (
             'main_visual_association', 'spoken_identity_confirmation', 'field_identity_confirmation', 'manual',
         ):
@@ -202,6 +202,8 @@ class FaceReferences:
             if row is None:
                 raise KeyError('face unavailable')
             old_owner, old_basis = row
+            if require_unbound and old_owner:
+                raise ValueError('该面孔已有归属，请刷新后核对')
             if other_faces and basis != 'manual':
                 marks = ','.join('?' for _ in other_faces)
                 conflict = c.execute(f'select 1 from faces where subject=? and object_id=? and face in ({marks})',
@@ -503,7 +505,7 @@ class LocalFaces:
                 self.references.collect_frame_samples(subject, pending, observed_at, frame, capture)
             return {'faces':result}
 
-    def bind(self, subject, face, object_id, *, basis, frame="", reason="", other_faces=()):
+    def bind(self, subject, face, object_id, *, basis, frame="", reason="", other_faces=(), require_unbound=False):
         with self.track_lock:
             if not self.config.portrait_enabled:
                 raise ValueError('面孔参考功能未开启')
@@ -511,6 +513,7 @@ class LocalFaces:
                 if not (self.root / 'face_references.sqlite3').is_file():
                     raise ValueError('本地还没有面孔参考库')
                 self.references = FaceReferences(self.root, self.config, self.important_person)
-            result = self.references.bind(subject, face, object_id, basis=basis, frame=frame, reason=reason, other_faces=other_faces)
+            result = self.references.bind(subject, face, object_id, basis=basis, frame=frame, reason=reason,
+                                          other_faces=other_faces, require_unbound=require_unbound)
             self.matches.clear()
             return result

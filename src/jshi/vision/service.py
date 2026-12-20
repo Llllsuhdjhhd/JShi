@@ -1042,7 +1042,7 @@ class VisionService:
             return self.faces.bind(subject, question.face, owner, basis='spoken_identity_confirmation',
                                    frame=question.frame, reason=reason)
 
-    def associate_face(self, subject, frame, face, object_id, *, basis='main_visual_association', reason=''):
+    def associate_face(self, subject, frame, face, object_id, *, basis='main_visual_association', reason='', current=False):
         from .labels import associable_faces
         evidence = self.store.evidence(frame, subject)
         measured = [f for r in evidence if r['module'] == 'face' and r['status'] == 'completed'
@@ -1053,7 +1053,11 @@ class VisionService:
                                      and not f.get('ambiguous') for f in measured):
             raise ValueError('another face in this frame already matches the specified person')
         other_faces = {f['face'] for f in measured if f.get('face') and f['face'] != face and not f.get('ambiguous')}
-        return self.faces.bind(subject, face, object_id, basis=basis, frame=frame, reason=reason, other_faces=other_faces)
+        if current and (basis != 'manual' or not self.config.face_enabled or not self.config.portrait_enabled
+                        or not self.store.current_association(subject, frame=frame, face=face)['faces']):
+            raise ValueError('画面或面孔归属已更新，请核对最新画面')
+        return self.faces.bind(subject, face, object_id, basis=basis, frame=frame, reason=reason,
+                               other_faces=other_faces, **({'require_unbound': True} if current else {}))
 
     @staticmethod
     def _place_speaker(lines):

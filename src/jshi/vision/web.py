@@ -272,9 +272,13 @@ def install_vision(app, process, subject_id, deliver, *, captures, record_presen
     async def association_frames(request):
         if request.headers.get('Sec-Fetch-Site') == 'cross-site':
             raise web.HTTPForbidden(text='人物关联需要同源请求')
-        rows = (await asyncio.to_thread(vision.store.association_frames, subject_id)
-                if vision.config.face_enabled and vision.config.portrait_enabled else [])
-        return web.json_response({'faces':rows}, headers={'Cache-Control':'no-store'})
+        enabled = vision.config.face_enabled and vision.config.portrait_enabled
+        if request.query.get('current') == '1':
+            data = (await asyncio.to_thread(vision.store.current_association, subject_id)
+                    if enabled else dict(faces=[], valid_for_ms=0, stream=''))
+        else:
+            data = dict(faces=await asyncio.to_thread(vision.store.association_frames, subject_id) if enabled else [])
+        return web.json_response(data, headers={'Cache-Control':'no-store'})
 
     async def associate_face(request):
         same_origin(request)
@@ -284,8 +288,11 @@ def install_vision(app, process, subject_id, deliver, *, captures, record_presen
             profile = process.profiles.get(object_id)
             if profile is None or getattr(profile, 'status', None) == 'rejected':
                 raise ValueError('人物不存在')
+            current = payload.get('current', False)
+            if not isinstance(current, bool):
+                raise ValueError('无效的面孔绑定方式')
             revision = await asyncio.to_thread(vision.associate_face, subject_id, str(payload['frame']),
-                                    str(payload['face']), object_id, basis='manual')
+                                    str(payload['face']), object_id, basis='manual', current=current)
             await asyncio.to_thread(publish_annotation, revision, 'face', str(payload['frame']),
                                     '画面中所选面孔关联到'+profile.label)
         except (KeyError, ValueError, TypeError) as exc:
