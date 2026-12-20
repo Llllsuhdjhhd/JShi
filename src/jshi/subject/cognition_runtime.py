@@ -4,6 +4,7 @@ from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
 from threading import Event, Lock
+import errno
 import hashlib
 import os
 import logging
@@ -48,9 +49,6 @@ class CognitionRuntime:
                 file.write(b"0"); file.flush()
             while not locked:
                 check()
-                if self.cancelled.wait(.025):
-                    from .cancellation import TurnCancelled
-                    raise TurnCancelled("认知已取消")
                 try:
                     file.seek(0)
                     if os.name == "nt":
@@ -60,13 +58,19 @@ class CognitionRuntime:
                         import fcntl
                         fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                     locked = True
-                except (OSError, BlockingIOError):
-                    continue
+                except OSError as exc:
+                    if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK) and not (
+                        os.name == "nt" and exc.errno == errno.EACCES
+                    ):
+                        raise
+                    if self.cancelled.wait(.025):
+                        from .cancellation import TurnCancelled
+                        raise TurnCancelled("认知已取消")
             self.state = "running"
             with generation_scope(lambda: not self.cancelled.is_set()):
                 yield
         finally:
-            if file:
+            try:
                 if locked:
                     file.seek(0)
                     if os.name == "nt":
@@ -75,9 +79,14 @@ class CognitionRuntime:
                     else:
                         import fcntl
                         fcntl.flock(file.fileno(), fcntl.LOCK_UN)
-                file.close()
-            self.state = "idle"
-            self.lock.release()
+            finally:
+                try:
+                    if file is not None:
+                        file.close()
+                finally:
+                    self.state = "idle"
+                    self.lock.release()
+
 
 def runtime_for(process, subject_id):
     repository = Path(process.repository.path).resolve()

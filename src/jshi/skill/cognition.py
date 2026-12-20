@@ -706,7 +706,7 @@ class CognitionSkill(Skill[ModelResponse]):
         """
         if request.light_finalize:
             return self.run(request)  # No partial candidate can escape before escalation is resolved.
-        from jshi.models.base import finish_stream, iter_top_level_json_values
+        from jshi.models.base import complete_stream_object, finish_stream, iter_top_level_json_values
 
         persona = bool(getattr(request, "persona_schema", None)) and not getattr(
             request, "boot", False
@@ -730,21 +730,21 @@ class CognitionSkill(Skill[ModelResponse]):
         mode = ""
         delivered = False
         stream = model.generate_stream(req)
-        try:
-            for key, value_json in iter_top_level_json_values(_capture(stream)):
-                value = json.loads(value_json)
-                data[key] = value
-                if key == "mode" and isinstance(value, str):
-                    mode = value.strip().lower()
-                reply = data.get("reply")
-                if not delivered and on_reply is not None and mode == "respond" and isinstance(reply, str) and reply.strip():
-                    delivered = True
-                    on_reply(reply)
-        except Exception:
-            text = "".join(raw)
-            return self._fallback(text)
+        for key, value_json in iter_top_level_json_values(_capture(stream)):
+            value = json.loads(value_json)
+            data[key] = value
+            if key == "mode" and isinstance(value, str):
+                mode = value.strip().lower()
+            reply = data.get("reply")
+            if not delivered and on_reply is not None and mode == "respond" and isinstance(reply, str) and reply.strip():
+                delivered = True
+                on_reply(reply)
         finish_stream(stream)
         text = "".join(raw)
+        try:
+            data = complete_stream_object(text)
+        except json.JSONDecodeError:
+            return self._fallback(text)
         try:
             if 'four_sections' in request.situation_refs:
                 data.pop('scene_updates',None)

@@ -1,5 +1,6 @@
 """Cancellable HTTP boundary. Worker owns only transport, never business state."""
 import multiprocessing
+from time import monotonic
 from email.message import Message
 from urllib.request import Request
 from urllib.error import HTTPError, URLError
@@ -10,12 +11,17 @@ def _worker(pipe, spec, timeout):
     response = None
     try:
         request = Request(spec[0], data=spec[1], headers=spec[2], method=spec[3])
+        request.retry_after_send = spec[4]
+        pipe.send(("ready", None))
         try:
             response = _urlopen_local(request, timeout=timeout)
         except HTTPError as exc:
             response = exc
+        transport = getattr(response, "transport", None) or getattr(
+            getattr(response, "fp", None), "transport", {}
+        )
         pipe.send(("opened", (response.status, list(response.headers.items()),
-                              getattr(response, "reason", ""), getattr(response, "transport", {}))))
+                              getattr(response, "reason", ""), transport)))
         while True:
             method, size = pipe.recv()
             if method == "close":
@@ -36,16 +42,27 @@ def _worker(pipe, spec, timeout):
 
 class CancellableResponse:
     def __init__(self, request, timeout):
+        self._started = monotonic()
+        self.transport = {}
         context = multiprocessing.get_context("spawn")
         self.pipe, child = context.Pipe()
         self.process = context.Process(target=_worker, args=(child,
-            (request.full_url, request.data, dict(request.header_items()), request.get_method()), timeout), daemon=True)
+            (request.full_url, request.data, dict(request.header_items()), request.get_method(),
+             getattr(request, "retry_after_send", None)), timeout), daemon=True)
         self.closed = False
         self.url = request.full_url
-        self.process.start()
-        child.close()
         try:
-            status, headers, self.reason, self.transport = self._receive()
+            self.process.start()
+        except BaseException:
+            self.pipe.close()
+            self.process.close()
+            raise
+        finally:
+            child.close()
+        try:
+            status, headers, self.reason, transport = self._receive()
+            self.transport.update(transport)
+            self.transport["headers_ready_ms"] = round((monotonic() - self._started) * 1000, 1)
             self.status = self.code = status
             self.headers = Message()
             for key, value in headers:
@@ -57,13 +74,18 @@ class CancellableResponse:
     def _receive(self):
         from jshi.subject.cancellation import check
         try:
-            while not self.pipe.poll(.025):
+            while True:
+                while not self.pipe.poll(.025):
+                    check()
+                    if not self.process.is_alive():
+                        raise URLError("模型请求进程意外退出")
                 check()
-                if not self.process.is_alive():
-                    raise URLError("模型请求进程意外退出")
-            check()
-            kind, value = self.pipe.recv()
+                kind, value = self.pipe.recv()
+                if kind != "ready":
+                    break
+                self.transport["worker_ready_ms"] = round((monotonic() - self._started) * 1000, 1)
             if kind == "error":
+                self.transport.update(value[2] or {})
                 if value[0] == "TransportTimeout":
                     from .http_pool import TransportTimeout
                     raise TransportTimeout(value[1], value[2])
@@ -71,8 +93,9 @@ class CancellableResponse:
                     raise TimeoutError(value[1])
                 raise URLError(value[1])
             return value
-        except BaseException:
+        except BaseException as exc:
             self.close()
+            exc.transport = self.transport
             raise
 
     def _read(self, method, size):
@@ -107,6 +130,7 @@ class CancellableResponse:
         if self.closed:
             return
         self.closed = True
+        started = monotonic()
         try:
             self.pipe.send(("close", None))
         except (OSError, EOFError):
@@ -117,6 +141,7 @@ class CancellableResponse:
             self.process.join()  # Do not release cognition ownership before actual exit.
         self.pipe.close()
         self.process.close()
+        self.transport["worker_close_ms"] = round((monotonic() - started) * 1000, 1)
 
     def __enter__(self):
         return self
@@ -127,6 +152,6 @@ class CancellableResponse:
 
 def open_cancellable(request, timeout):
     response = CancellableResponse(request, timeout)
-    if response.status >= 400:
+    if response.status is not None and response.status >= 400:
         raise HTTPError(request.full_url, response.status, response.reason, response.headers, response)
     return response

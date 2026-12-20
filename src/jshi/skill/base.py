@@ -282,7 +282,7 @@ class Skill(ABC, Generic[T]):
         返回值仍是完整 ``T``（主流程后续照常消费），只有"提前开口"这一疗效不同。
         任何解析失败走 ``_fallback``，不影响主流程。
         """
-        from jshi.models.base import _verbal_text, finish_stream, iter_top_level_json_values
+        from jshi.models.base import _verbal_text, complete_stream_object, finish_stream, iter_top_level_json_values
 
         model = self._model
         if not hasattr(model, "generate_stream"):
@@ -296,21 +296,19 @@ class Skill(ABC, Generic[T]):
                 raw.append(chunk)
                 yield chunk
 
-        data: dict[str, Any] = {}
         stream = model.generate_stream(req)
-        try:
-            for key, value_json in iter_top_level_json_values(_capture(stream)):
-                value = json.loads(value_json)
-                data[key] = value
-                if key == "response_plan" and on_reply is not None and isinstance(value, Mapping):
-                    text = _verbal_text(value)
-                    if text:
-                        on_reply(text)
-        except Exception:
-            text = "".join(raw)
-            return self._fallback(text)
+        for key, value_json in iter_top_level_json_values(_capture(stream)):
+            value = json.loads(value_json)
+            if key == "response_plan" and on_reply is not None and isinstance(value, Mapping):
+                text = _verbal_text(value)
+                if text:
+                    on_reply(text)
         finish_stream(stream)
         text = "".join(raw)
+        try:
+            data = complete_stream_object(text)
+        except json.JSONDecodeError:
+            return self._fallback(text)
         try:
             parsed = self.parse(data)
         except SkillError:

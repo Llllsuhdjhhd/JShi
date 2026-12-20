@@ -528,6 +528,13 @@ def iter_top_level_json_values(chunks: Iterator[str]) -> Iterator[tuple[str, str
                 _value, value_end = decoder.raw_decode(buffer, idx)
             except json.JSONDecodeError:
                 break  # value 尚未完整,等更多分片(stage 仍为 2)
+            if buffer[idx] in "-0123456789":
+                # raw_decode("1e-") succeeds with 1. Wait for a real member boundary.
+                end = value_end
+                while end < len(buffer) and buffer[end] in " \t\r\n":
+                    end += 1
+                if end == len(buffer) or buffer[end] not in ",}":
+                    break
             yield (pending_key, buffer[idx:value_end])
             pending_key = None
             stage = 0
@@ -536,11 +543,17 @@ def iter_top_level_json_values(chunks: Iterator[str]) -> Iterator[tuple[str, str
 
 def finish_stream(chunks: Iterator[str]) -> None:
     """Read past the closed JSON so the provider's final usage event is still recorded."""
-    try:
-        for _ in chunks:
-            pass
-    except Exception:
+    for _ in chunks:
         pass
+
+
+def complete_stream_object(raw: str) -> dict:
+    """Check the entire root, preserving support for a surrounding Markdown fence."""
+    start = raw.find("{")
+    if start < 0:
+        raise json.JSONDecodeError("missing JSON object", raw, 0)
+    value, _ = json.JSONDecoder().raw_decode(raw, start)
+    return value
 
 
 def _verbal_text(plan: Mapping[str, Any]) -> str:
@@ -772,11 +785,10 @@ class OpenAICompatibleModel:
                     continue
                 data = text[len("data:"):].strip()
                 if data == "[DONE]":
-                    break
-                try:
-                    event = json.loads(data)
-                except ValueError:
-                    continue
+                    return
+                event = json.loads(data)
+                if event.get("error"):
+                    raise RuntimeError("模型流返回错误事件")
                 choices = event.get("choices") or []
                 if not choices:
                     continue
@@ -784,3 +796,6 @@ class OpenAICompatibleModel:
                 content = delta.get("content")
                 if content:
                     yield content
+                if choices[0].get("finish_reason") not in (None, "", "stop"):
+                    raise RuntimeError("模型生成被截断或中止")
+            raise RuntimeError("模型流提前结束，未收到完成标记")

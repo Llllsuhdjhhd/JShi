@@ -171,6 +171,13 @@ def _urlopen_local(request: Request, timeout: float = 60):
                         ('User-Agent', 'Python-urllib/%d.%d' % sys.version_info[:2]),
                         ('Connection', 'keep-alive'), *request.header_items()]:
         headers[name.title()] = value  # urllib stores 'User-agent'; avoid sending two copies.
+    # Preserve the model endpoints' retry policy. Other POSTs must opt in
+    # explicitly before replaying a request whose outcome is unknown.
+    replay = getattr(request, "retry_after_send", None)
+    if replay is None:
+        replay = (request.get_method() in {"GET", "HEAD", "OPTIONS"}
+                  or urlsplit(request.full_url).path.endswith("/chat/completions"))
+    send_attempts = 0
     stale = False
     first_attempt = None
     for attempt in range(2):
@@ -185,11 +192,12 @@ def _urlopen_local(request: Request, timeout: float = 60):
                 connect_ms = round((monotonic() - phase_started) * 1000, 1)
             phase, sent = 'request_send', monotonic()
             phase_started = sent
+            send_attempts += 1
             conn.request(request.get_method(), path, body=request.data, headers=headers)
             phase, phase_started = 'response_headers', monotonic()
             # Only the first attempt is cut short. The fresh retry keeps the caller's timeout,
             # and local MLX never reaches this pool (it is plain HTTP).
-            if attempt == 0 and conn.sock is not None and timeout is not None and timeout > _HEADERS_DEADLINE_S:
+            if replay and attempt == 0 and conn.sock is not None and timeout is not None and timeout > _HEADERS_DEADLINE_S:
                 conn.sock.settimeout(_HEADERS_DEADLINE_S)
                 headers_limited = True
             response = conn.getresponse()
@@ -201,12 +209,12 @@ def _urlopen_local(request: Request, timeout: float = 60):
             failed_ms = round((monotonic() - phase_started) * 1000, 1)
             cut = headers_limited and isinstance(exc, TimeoutError)
             if isinstance(exc, TimeoutError) and not cut:
-                raise TransportTimeout(str(exc), {'error_phase':phase, 'reused':reused, 'connect_ms':connect_ms,
+                raise TransportTimeout(str(exc), {'send_attempts':send_attempts, 'error_phase':phase, 'reused':reused, 'connect_ms':connect_ms,
                     'failed_stage_ms':failed_ms, 'first_attempt':first_attempt,
                     'idle_s':round(idle_s, 1) if idle_s is not None else None, 'stale_retry':stale}) from exc
             # An idle kept-alive connection, a dead socket that never returns headers,
             # or a transient gateway drop (RemoteDisconnected, reset, TLS EOF).
-            if attempt == 0 and (cut or reused or isinstance(exc, http.client.RemoteDisconnected)):
+            if attempt == 0 and (replay or not send_attempts) and (cut or reused or isinstance(exc, http.client.RemoteDisconnected)):
                 stale = True
                 first_attempt = {
                     'error_type': type(exc).__name__,
@@ -217,8 +225,11 @@ def _urlopen_local(request: Request, timeout: float = 60):
                     'cut': 'headers_deadline' if cut else '',
                 }
                 continue
-            raise URLError(exc) from None
-        transport = {'reused': reused, 'connect_ms': connect_ms, 'headers_ms': headers_ms,
+            failure = URLError(exc)
+            failure.transport = {'send_attempts': send_attempts, 'error_phase': phase,
+                                 'first_attempt': first_attempt, 'stale_retry': stale}
+            raise failure from None
+        transport = {'send_attempts': send_attempts, 'reused': reused, 'connect_ms': connect_ms, 'headers_ms': headers_ms,
                      'idle_s': round(idle_s, 1) if idle_s is not None else None, 'stale_retry': stale}
         if first_attempt:
             transport['first_attempt'] = first_attempt

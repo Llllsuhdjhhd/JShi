@@ -875,11 +875,28 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             preparation_context=preparation_context, light_finalize=light_finalize,
             cognition_mode=cognition_mode, wake_context=wake_context, _tool_event_ids=_tool_event_ids,
         )
-        self._turn_open(turn)
-        self._turn_gather(turn)
-        self._turn_think(turn)
-        self._turn_deliver(turn)
-        return self._turn_close(turn)
+        stage = "open"
+        try:
+            self._turn_open(turn)
+            stage = "gather"
+            self._turn_gather(turn)
+            stage = "think"
+            self._turn_think(turn)
+            stage = "deliver"
+            self._turn_deliver(turn)
+            stage = "close"
+            return self._turn_close(turn)
+        except Exception as exc:
+            if hasattr(turn, "activity"):
+                try:
+                    self._mark_activity_interrupted(turn.activity.id, failure={
+                        "stage": stage, "error_type": type(exc).__name__,
+                        "verbal_callback_started": turn.verbal_delivered,
+                        "action_id": getattr(turn, "action_id", None),
+                    })
+                except Exception:
+                    logging.getLogger(__name__).exception("活动异常收尾失败 %s", turn.activity.id)
+            raise
 
     def _turn_close(self, turn: Turn):
         subject_id = turn.subject_id
@@ -1780,16 +1797,16 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
 
         planner.scene_loader = bind_scene_loader(self.active_zone, self.zone_store)
 
-    def _mark_activity_interrupted(self, activity_id):
+    def _mark_activity_interrupted(self, activity_id, *, failure=None):
         from .domain import ActivityStatus
         activity = self.repository.get_activity(activity_id)
         if activity.status != ActivityStatus.OPEN:
             return
-        self.repository.update_activity(activity_id, status=ActivityStatus.ABANDONED,
-                                        reason='turn_interrupted')
+        reason = 'turn_failed' if failure else 'turn_interrupted'
+        self.repository.update_activity(activity_id, status=ActivityStatus.ABANDONED, reason=reason)
         self.repository.add_history(HistoryRecord(subject_id=activity.subject_id,
             kind=HistoryKind.SUBJECT, event_type='activity_interrupted',
-            content={'activity_id': activity_id, 'reason': 'turn_interrupted',
+            content={'activity_id': activity_id, 'reason': reason, **(failure or {}),
                      'to': 'abandoned', 'tool_work_cancelled': False}, source_ids=(activity_id,)))
 
     def _intake_tool_if_requested(

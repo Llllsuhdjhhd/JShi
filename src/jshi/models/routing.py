@@ -102,7 +102,11 @@ class ProviderModel:
     def _log(self, started, response, *, purpose, stream, usage=None, timings=None, error=None, error_phase=None, first_text_ms=None, queue_ms=None, response_format=None, failed_transport=None, finish_reason=None, body_ready_ms=None):
         from .call_log import record, usage_fields
         transport = getattr(response, 'transport', None) or failed_transport or {}
-        stage_times = {}
+        stage_times = {key: transport[key] for key in (
+            "send_attempts", "worker_ready_ms", "headers_ready_ms", "worker_close_ms"
+        ) if key in transport}
+        if error == "cancelled" and "worker_close_ms" in transport:
+            stage_times["cancel_cleanup_ms"] = transport["worker_close_ms"]
         if 'failed_stage_ms' in transport:
             stage_times['failed_stage_ms'] = transport['failed_stage_ms']
         if queue_ms is not None:
@@ -230,10 +234,15 @@ class ProviderModel:
             'User-Agent':'JShi/1.0 (+Python HTTP client)', 'Accept':'text/event-stream' if stream else 'application/json'})
 
     def _open(self, request):
+        request.retry_after_send = self.service.get("retry_after_send", True)
         try:
             return urlopen(request, timeout=self.timeout)
         except HTTPError as exc:
-            detail = exc.read(8192).decode('utf8',errors='replace').lower()
+            transport = getattr(exc.fp, 'transport', None)
+            try:
+                detail = exc.read(8192).decode('utf8',errors='replace').lower()
+            finally:
+                exc.close()
             if rejects_image_input(request,exc.code,detail):
                 exc.close()
                 raise ImageInputUnsupported('当前模型不接受图片输入') from None
@@ -255,8 +264,10 @@ class ProviderModel:
                 'invalidapikey':'API Key无效，请核对地域及接口地址',
             }.get(code,reason)
             if code: reason+='（'+code+'）'
-            raise ProviderFailure(exc.code, exc.code in {408,429,500,502,503,504} or signature or (exc.code in {402,403} and quota),
-                self.service['label']+' · '+self.name, reason) from None
+            failure = ProviderFailure(exc.code, exc.code in {408,429,500,502,503,504} or signature or (exc.code in {402,403} and quota),
+                self.service['label']+' · '+self.name, reason)
+            failure.transport = transport
+            raise failure from None
         except URLError as exc:
             reason = exc.reason
             timed_out = isinstance(reason, TimeoutError) or 'timed out' in str(reason).lower()
@@ -342,7 +353,9 @@ class ProviderModel:
             phase = 'response_body' if response is not None else 'connection_or_headers'
             if isinstance(exc, LocalQueueBusy):
                 phase, queue_ms = 'local_queue', exc.elapsed_ms
-            self._log(started, response, purpose=purpose, stream=stream, error=type(exc).__name__, usage=usage, finish_reason=finish,
+            from jshi.subject.cancellation import TurnCancelled
+            error = 'cancelled' if isinstance(exc, TurnCancelled) else type(exc).__name__
+            self._log(started, response, purpose=purpose, stream=stream, error=error, usage=usage, finish_reason=finish,
                       error_phase=getattr(exc, 'phase', phase), queue_ms=queue_ms, response_format=response_format,
                       failed_transport=getattr(exc, 'transport', None), first_text_ms=first_text_ms, body_ready_ms=body_ready_ms)
             if isinstance(exc, TimeoutError):
@@ -398,6 +411,9 @@ class ProviderModel:
         started, response, usage, error, queue_ms = monotonic(), None, None, None, None
         phase = None
         failed_transport = None
+        finish = None
+        done = False
+        gemini = self.service['protocol'] == 'gemini'
         try:
             payload = self._payload(self._messages(request),stream=True, **options)
             with self._local_slot(request.purpose) as queue_ms, self._open(payload) as response:
@@ -405,18 +421,35 @@ class ProviderModel:
                     line = line.decode('utf8').strip()
                     if not line.startswith('data:'): continue
                     data = line[5:].strip()
-                    if data=='[DONE]': break
+                    if data == '[DONE]':
+                        done = True
+                        break
                     event = json.loads(data)
+                    if event.get('error'):
+                        raise RuntimeError('模型流返回错误事件')
                     timings = event.get('timings') or timings
                     usage = event.get('usageMetadata') or event.get('usage') or usage
-                    if self.service['protocol']=='gemini': text = self._text(event)
-                    else: text = (event.get('choices') or [{}])[0].get('delta',{}).get('content','')
+                    if gemini:
+                        choice = (event.get('candidates') or [{}])[0]
+                        finish = choice.get('finishReason') or finish
+                        text = self._text(event)
+                    else:
+                        choice = (event.get('choices') or [{}])[0]
+                        finish = choice.get('finish_reason') or finish
+                        text = (choice.get('delta') or {}).get('content', '')
                     if text:
                         if first_text_ms is None:
                             first_text_ms = round((monotonic()-started)*1000, 1)
                         yield text
+                    if finish and finish != ('STOP' if gemini else 'stop'):
+                        raise RuntimeError('模型生成被截断或中止')
+                if not done and not (gemini and finish == 'STOP'):
+                    raise RuntimeError('模型流提前结束，未收到完成标记')
+                if first_text_ms is None:
+                    raise RuntimeError('模型未返回正文')
         except BaseException as exc:
-            error = 'cancelled' if isinstance(exc, GeneratorExit) else type(exc).__name__
+            from jshi.subject.cancellation import TurnCancelled
+            error = 'cancelled' if isinstance(exc, (GeneratorExit, TurnCancelled)) else type(exc).__name__
             phase = getattr(exc, 'phase', 'response_body' if response is not None else 'connection_or_headers')
             failed_transport = getattr(exc, 'transport', None)
             if isinstance(exc, LocalQueueBusy):
@@ -426,7 +459,8 @@ class ProviderModel:
             raise
         finally:
             self._log(started, response, purpose=request.purpose, stream=True, usage=usage, timings=timings, error=error, first_text_ms=first_text_ms, queue_ms=queue_ms, response_format=options.get('response_format'),
-                      error_phase=phase if error != 'cancelled' else None, failed_transport=failed_transport)
+                      error_phase=phase if error != 'cancelled' else None, failed_transport=failed_transport,
+                      finish_reason=finish)
 
 
 def _model_name(model):
@@ -550,10 +584,11 @@ class RoutedModel:
                         'elapsed_ms': round((monotonic()-started)*1000)})
                 except Exception:
                     pass  # UI observation must not alter model execution.
+        from jshi.subject.cancellation import TurnCancelled
         emit('calling')
         try:
             yield
-        except GeneratorExit:
+        except (GeneratorExit, TurnCancelled):
             emit('cancelled')
             raise
         except BaseException:
