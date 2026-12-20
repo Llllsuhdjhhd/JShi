@@ -374,6 +374,56 @@ async function checkRobotMediaNotice(){
   assert.equal(ui('app').inert,false);
   ui('faceOptions').onclick();
   assert.equal(prompt.hidden,true,'returning through debug clears the previous interruption');
-  ui('faceDebug').onclick();
+  paired=false;
+  await vm.runInContext('face.socket.onclose()',scope);
+  assert.equal(ui('pair').hidden,false,'an expired display-only pairing returns to the gate');
+  assert.equal(ui('app').inert,false);
+  assert.equal(vm.runInContext('face.socket',scope),null);
 }
 checkRobotMediaNotice().catch(e=>{console.error(e);process.exitCode=1;});
+
+async function checkPairingAfterRestart(){
+  let paired=true,offline=false,reads=0;
+  const nodes=new Map();
+  const ui=id=>{
+    if(!nodes.has(id))nodes.set(id,{classList:{toggle(){}},options:[],setAttribute(){}});
+    return nodes.get(id);
+  };
+  class Context {
+    async resume() {}
+    async close() {}
+    audioWorklet={async addModule(){}};
+  }
+  const scope=vm.createContext({
+    WebSocket:class{close(){}},AudioContext:Context,setTimeout,clearTimeout,clearInterval,
+    location:{host:'phone.test'},navigator:{mediaDevices:{}},
+    document:{getElementById:ui,addEventListener(){}},window:{isSecureContext:true,addEventListener(){}},
+    DevicePreview:class{},PhoneCamera:class{render(){}close(){}},PhoneFace:class{status(){}},
+    fetch:async url=>{
+      assert.equal(url,'/api/device');reads++;
+      if(offline)throw Error('unreachable');
+      return {ok:true,json:async()=>({paired,min_interval:null,server_time:Date.now()/1000})};
+    }
+  });
+  vm.runInContext(src('phone.js'),scope);
+  try {
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(ui('pair').hidden,true);
+    offline=true;
+    ui('connect').onclick();
+    await vm.runInContext('device.ws.onclose()',scope);
+    assert.match(ui('notice').textContent,/暂不可达/);
+    assert.equal(ui('pair').hidden,true,'temporary failure preserves pairing');
+    offline=false;paired=false;
+    ui('connect').onclick();
+    await vm.runInContext('device.ws.onclose()',scope);
+    assert.equal(reads,3);
+    assert.equal(ui('pair').hidden,false);
+    assert.equal(ui('connect').hidden,true);
+    assert.match(ui('notice').textContent,/配对已失效/);
+    assert.equal(vm.runInContext('device',scope),null);
+  } finally {
+    vm.runInContext('closeDevice()',scope);
+  }
+}
+checkPairingAfterRestart().catch(error=>{console.error(error);process.exitCode=1;});

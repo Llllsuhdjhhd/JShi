@@ -1,9 +1,10 @@
 'use strict';
 
 class PhoneFace {
-  constructor(ui, {paired, goToPair, camera, activity, gazeSupported, mediaWarning}) {
+  constructor(ui, {paired, recheckPairing, goToPair, camera, activity, gazeSupported, mediaWarning}) {
     this.ui = ui;
     this.paired = paired;
+    this.recheckPairing = recheckPairing;
     this.camera = camera;
     this.gazeSupported = gazeSupported;
     this.activity = activity;
@@ -248,11 +249,14 @@ class PhoneFace {
       if (this.socket !== socket) return;
       try { this.apply(JSON.parse(event.data)); } catch {}
     };
-    socket.onclose = () => {
+    socket.onclose = async () => {
       if (this.socket !== socket) return;
       this.socket = this.gaze = null;
       this.ui('faceLink').textContent = '动作连接中断，正在重连…';
-      this.reconnect = setTimeout(() => this.link(), 3000);
+      await this.recheckPairing?.();
+      if (this.linked() && !document.hidden && !this.socket) {
+        this.reconnect = setTimeout(() => this.link(), 3000);
+      }
     };
   }
 

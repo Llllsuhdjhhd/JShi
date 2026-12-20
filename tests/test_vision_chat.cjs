@@ -124,3 +124,49 @@ async function main(){
   console.log('Vision chat: one camera card, cancellation, compact display, photo grouping and upload ordering passed');
 }
 main().catch(error=>{console.error(error);process.exitCode=1;});
+
+async function checkCaptureRequests() {
+  const pending=[], uploads=[];
+  const flush=()=>new Promise(resolve=>setImmediate(resolve));
+  const state={voice_active:true,server_time:Date.now()/1000};
+  let token='A',holdPoll=false;
+  const chat=new VisionChat({document,captureToken:()=>token,ensureVoice:async()=>true,
+    mediaDevices:{getUserMedia:async()=>({getTracks:()=>[{stop(){}}]})},
+    pin(){},state(){},request:async(url,options)=>{
+      if(!options.method && !holdPoll)return response(state);
+      if(options.method)uploads.push(options.headers['X-Device-Stream']);
+      // Deliberately ignore cancellation and deliver the old response late.
+      return new Promise(resolve=>pending.push({resolve,signal:options.signal}));
+    }});
+  const post=()=>chat.submit(new Blob(['image'],{type:'image/jpeg'}),Date.now()/1000,'browser',chat.card);
+  chat.tick=()=>{};
+  try {
+    assert.equal(await chat.start(),true);
+    const old=post();
+    chat.stop();
+    assert.equal(pending[0].signal.aborted,true);
+    token='B';
+    assert.equal(await chat.start(),true);
+    const current=post();
+    assert.deepEqual(uploads,['A','B']);
+    pending[0].resolve(response({accepted:true}));
+    assert.equal(await old,false);
+    assert.equal(chat.sending,true,'finishing A must leave B busy');
+    assert.equal(await post(),false);
+    holdPoll=true;
+    pending[1].resolve(response({accepted:true}));
+    await flush();
+    assert.equal(chat.sending,false,'a slow status request must not block frame uploads');
+    assert.equal(await current,true);
+    const next=post();
+    assert.deepEqual(uploads,['A','B','B']);
+    chat.stop();
+    assert.equal(await next,false);
+    assert.ok(pending.slice(2).every(row=>row.signal.aborted));
+    assert.equal(chat.requests.size,0);
+  } finally {
+    chat.dispose();
+    for(const {resolve} of pending)resolve(response(state));
+  }
+}
+checkCaptureRequests().catch(error=>{console.error(error);process.exitCode=1;});

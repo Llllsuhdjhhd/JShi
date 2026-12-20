@@ -430,7 +430,7 @@ class VisionService:
                     self._process_sample(item)
             elif superseded:
                 self.store.protect(superseded.frame, False)
-                self.store.cleanup()
+                self.store.cleanup(scheduled=True)
             return True
 
     def _process_sample(self, item):
@@ -450,7 +450,7 @@ class VisionService:
                 self.on_update(result)
         finally:
             self.store.protect(item.frame, False)
-            self.store.cleanup()
+            self.store.cleanup(scheduled=True)
 
     def _drain(self):
         while True:
@@ -653,10 +653,10 @@ class VisionService:
                 self._schedule_online(subject, frame, detections, key, reason, capture_id=capture_id,
                                       independent=module_changed or targets_changed or field_witness or source == 'photo')
                 if not accepted_frame:
-                    self.store.cleanup()
+                    self.store.cleanup(scheduled=True)
                 return None
             if not local and not self.store.claim_call(subject):
-                self.store.cleanup()
+                self.store.cleanup(scheduled=True)
                 self.store.error(subject, '视觉模型达到每小时调用上限，保留已有环境信息')
                 return None
             result = self._observe_and_publish(subject, frame, detections, key, reason)
@@ -668,7 +668,7 @@ class VisionService:
         if not accepted_frame and not archive and not result:
             self.store.discard_frame(subject, frame)
         if not accepted_frame:
-            self.store.cleanup()
+            self.store.cleanup(scheduled=True)
         return result
 
     def _clear_dirty(self, key, captured):
@@ -963,7 +963,7 @@ class VisionService:
                         self.store.protect(pending.frame, False)
                     self.online_pending.clear()
                     self.online_future = None
-            self.store.cleanup()
+            self.store.cleanup(scheduled=True)
 
     def recall_image(self, subject, frame, question):
         from .recall import focus_match
@@ -1285,3 +1285,4 @@ class VisionService:
             self.room_review.close()
         if self.field_organizer:
             self.field_organizer.close()
+        self.store.release_references()

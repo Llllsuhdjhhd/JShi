@@ -2,7 +2,7 @@
 class JShiVisionChat {
   constructor(options) {
     this.options=options;this.doc=options.document;this.stream=null;this.epoch=0;
-    this.starting=null;this.sending=false;this.card=null;this.photoCard=null;
+    this.starting=null;this.inFlight=null;this.requests=new Set();this.card=null;this.photoCard=null;
     this.timer=null;this.pollTimer=null;this.interval=2000;this.offset=0;this.uncertainty=0;
     this.latestURL='';this.urls=[];this.display='compact';
     try{this.display=localStorage.getItem('jshi.media.display')||'compact'}catch{}
@@ -84,6 +84,7 @@ class JShiVisionChat {
   start() {
     if(this.active)return Promise.resolve(true);
     if(this.starting)return this.starting;
+    this.retireRequests();
     const token=++this.epoch;
     const run=this.openCamera(token);this.starting=run;
     run.finally(()=>{if(this.starting===run)this.starting=null});
@@ -127,8 +128,15 @@ class JShiVisionChat {
       return true;
     }catch(e){if(token===this.epoch){this.stop();this.options.notice('摄像头未能开启：'+e.message);}return false;}
   }
+  retireRequests() {
+    clearInterval(this.pollTimer);this.pollTimer=null;
+    for(const controller of this.requests)controller.abort();
+    this.requests.clear();this.inFlight=null;this.refreshing=null;
+    this.cancelRetry?.();
+  }
   stop(reason='') {
-    ++this.epoch;this.starting=null;clearInterval(this.timer);clearInterval(this.pollTimer);this.timer=this.pollTimer=null;
+    ++this.epoch;this.starting=null;clearInterval(this.timer);this.timer=null;
+    this.retireRequests();
     const wasActive=this.active;
     this.recorder?.stop();this.recorder=null;
     if(this.remote){this.options.send({type:'device_camera',enabled:false});this.preview?.close();this.remote='';}
@@ -139,6 +147,24 @@ class JShiVisionChat {
       if(this.latestURL){const img=this.element('img','media-preview');img.src=this.latestURL;img.alt='最后一次采样画面';img.onclick=()=>this.viewCamera();this.card.body.insertBefore(img,this.card.video);}}
     const enlarged=this.doc.getElementById?.('media-video');if(enlarged){enlarged.srcObject=null;enlarged.hidden=true;}
     this.options.state(false);
+  }
+  get sending(){return !!this.inFlight;}
+  async request(timeout, run) {
+    // Include response body reads in the deadline. A stopped capture owns no pending requests.
+    const controller=new AbortController();
+    this.requests.add(controller);
+    const timer=setTimeout(()=>controller.abort(),timeout);
+    const {signal}=controller;
+    const cancelled=new Promise((_,reject)=>signal.onabort=()=>reject(signal.reason));
+    try {return await Promise.race([run(signal),cancelled]);}
+    finally {clearTimeout(timer);signal.onabort=null;this.requests.delete(controller);}
+  }
+  waitForRetry() {
+    return new Promise(resolve=>{
+      const finish=()=>{clearTimeout(timer);this.cancelRetry=null;resolve();};
+      const timer=setTimeout(finish,this.interval);
+      this.cancelRetry=finish;
+    });
   }
   tick() {
     if(!this.stream||this.sending||!this.card.video.videoWidth)return;
@@ -151,24 +177,29 @@ class JShiVisionChat {
   async submit(blob,captured,source,card,streamToken=this.options.captureToken()) {
     const epoch=this.epoch;
     const current=()=>epoch===this.epoch&&!!streamToken&&streamToken===this.options.captureToken();
-    while(this.sending){if(source==='browser')return false;await this.inFlight;}
+    while(this.inFlight){if(source==='browser'||!current())return false;await this.inFlight;}
     if(!current())return false;
-    let finish;this.inFlight=new Promise(resolve=>finish=resolve);this.sending=true;
+    let finish;
+    const pending=this.inFlight=new Promise(resolve=>finish=resolve);
     try {
-      const upload=()=>this.options.request('/api/vision/frame',{method:'POST',headers:{
-        'Content-Type':blob.type,'X-Device-Stream':streamToken,'X-Captured-At':String(captured),
-        'X-Clock-Offset':String(this.offset),'X-Clock-Uncertainty':String(this.uncertainty),
-        'X-Visual-Source':source,...(source==='browser'&&this.recorder?.active?{'X-Video-Run':this.recorder.run}:{})},body:blob});
+      const upload=()=>this.request(5000,async signal=>{
+        const response=await this.options.request('/api/vision/frame',{method:'POST',signal,headers:{
+          'Content-Type':blob.type,'X-Device-Stream':streamToken,'X-Captured-At':String(captured),
+          'X-Clock-Offset':String(this.offset),'X-Clock-Uncertainty':String(this.uncertainty),
+          'X-Visual-Source':source,...(source==='browser'&&this.recorder?.active?{'X-Video-Run':this.recorder.run}:{})},body:blob});
+        return {ok:response.ok,status:response.status,detail:response.ok||response.status===429?'':await response.text()};
+      });
       let r=await upload();
+      if(!current())return false;
       if(r.status===429&&source==='photo'){
-        await new Promise(resolve=>setTimeout(resolve,this.interval));
+        await this.waitForRetry();
         if(!current())return false;
         r=await upload();
       }
       if(!current())return false;
       if(!r.ok){
         if(r.status===429&&source==='browser')return false;
-        const detail=await r.text();
+        const detail=r.detail;
         // A rejected upload alone doesn't tell us whether the capture ended.
         if(r.status===409&&current())await this.poll(card);
         if(!current())return false;
@@ -180,7 +211,12 @@ class JShiVisionChat {
       }
       card.uploadStatus.hidden=true;
       card.lastCaptured=captured;card.meta.textContent=this.sampleLabel(captured);
-      await this.poll(card);return true;
+      // Status refresh must never occupy the next frame's upload slot.
+      if(!this.refreshing){
+        const refresh=this.refreshing=this.poll(card);
+        refresh.finally(()=>{if(this.refreshing===refresh)this.refreshing=null;});
+      }
+      return true;
     }catch(e){
       if(current()){
         card.uploadStatus.hidden=false;
@@ -189,7 +225,7 @@ class JShiVisionChat {
       }
       return false;
     }
-    finally{this.sending=false;finish();}
+    finally{if(this.inFlight===pending)this.inFlight=null;finish();}
   }
   async poll(card=this.card) {
     const token=this.options.captureToken(),epoch=this.epoch;
@@ -198,8 +234,12 @@ class JShiVisionChat {
     try {
       const start=Date.now()/1000;
       const url=card?.pinned?'/api/vision?include_field=1':'/api/vision';
-      const r=await this.options.request(url,{cache:'no-store'});
-      if(!r.ok)return;const data=await r.json(),end=Date.now()/1000;
+      const data=await this.request(3000,async signal=>{
+        const response=await this.options.request(url,{cache:'no-store',signal});
+        return response.ok ? response.json() : null;
+      });
+      if(!data)return;
+      const end=Date.now()/1000;
       if(token!==this.options.captureToken()||epoch!==this.epoch||(card&&number<card.renderedPoll))return;
       if(card)card.renderedPoll=number;
       this.videoReview=data.video_review?.supported;
@@ -259,8 +299,9 @@ class JShiVisionChat {
     }catch{}
   }
   async attachPhoto(file) {
-    this.stop();
-    if(!await this.options.ensureVoice())return false;
+    if(this.active||this.starting)this.stop();
+    const epoch=this.epoch;
+    if(!await this.options.ensureVoice()||epoch!==this.epoch)return false;
     if(!file.type.startsWith('image/'))return false;
     const card=this.photoCard&&Date.now()-this.photoCard.at<30000?this.photoCard:this.makeCard('图片');
     if(!card.photos){card.video.hidden=true;card.photos=this.element('div','media-photos');card.body.appendChild(card.photos);card.body.classList.add('photo-body');this.photoCard=card;}
@@ -268,9 +309,12 @@ class JShiVisionChat {
     const img=this.element('img','');img.src=url;img.alt=file.name||'聊天图片';img.onclick=()=>this.view(url);card.photos.appendChild(img);
     card.label.textContent='图片 · '+card.photos.children.length+'张';card.description.textContent='已选图片，可以继续输入文字';
     const streamToken=this.options.captureToken(),captured=Date.now()/1000;
-    await this.poll(card);const done=await this.submit(file,captured,'photo',card,streamToken);
+    await this.poll(card);
+    if(epoch!==this.epoch)return false;
+    const done=await this.submit(file,captured,'photo',card,streamToken);
+    if(epoch!==this.epoch)return false;
     // A cloud result may arrive later; update this same card rather than adding messages.
-    if(done)this.pollTimer=setInterval(()=>this.poll(card),3000);
+    if(done){clearInterval(this.pollTimer);this.pollTimer=setInterval(()=>this.poll(card),3000);}
     return done;
   }
   sampleLabel(at) {return '每 '+this.interval/1000+' 秒采样'+(at?' · 最近 '+new Date(at*1000).toLocaleTimeString('zh-CN',{hour12:false}):'');}

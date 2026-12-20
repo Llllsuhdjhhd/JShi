@@ -1,5 +1,5 @@
 """SQLite transactions keep snapshots and compressed media references atomic."""
-from contextlib import contextmanager, closing
+from contextlib import contextmanager, closing, ExitStack
 from collections import deque
 from . import labels, observed_places
 from .scene import retain_view, encoded_view, place_experience, layout_signature, feature_key, visual_details, view_pattern
@@ -12,8 +12,10 @@ import math
 from pathlib import Path
 import sqlite3
 from threading import Lock
-from time import time
+from time import monotonic, time
 from uuid import uuid4
+from weakref import finalize
+from jshi.core.data_space import DataSpaceError, offline_lock
 from jshi.core.media import VISUAL_CONTACT_SECONDS
 
 
@@ -44,6 +46,13 @@ class VisionStore:
         from .video_history import RecentVideo
         self.recent_video = RecentVideo(config)
         self._status_lock = Lock()
+        self._holder_mutex = Lock()
+        self._owner = None
+        self._lease = ExitStack()
+        finalize(self, self._lease.close)
+        self._sweep_lock = Lock()
+        self._sweep_at = self._reconcile_at = float("-inf")
+        self._pending_bytes = 0
         self._observation_states = {}
         self._briefs = {}
         self.profiles = None
@@ -121,10 +130,16 @@ class VisionStore:
                     primary key(subject,snapshot));
                 create table if not exists errors(at real not null, subject text not null, message text not null);
                 create table if not exists calls(at real not null, subject text not null);
-                create table if not exists inflight(frame text primary key);
+                create table if not exists inflight(frame text, owner integer, users integer not null default 1,
+                    primary key(frame,owner));
                 create table if not exists envelopes(frame text primary key, metadata text not null);
                 create index if not exists snapshot_by_frame on snapshots(subject,frame,completed desc);
                 create index if not exists frames_subject_time on frames(subject,captured);
+                create index if not exists frames_by_time on frames(captured);
+                create index if not exists frames_by_asset on frames(asset);
+                create index if not exists asset_sizes on assets(id,size);
+                create index if not exists views_by_asset on visual_views(asset);
+                create index if not exists views_by_frame on visual_views(frame);
                 create index if not exists idx_evidence_module_frame on evidence(module,frame);
             ''')
             c.execute('begin immediate')
@@ -230,8 +245,13 @@ class VisionStore:
             c.execute('create index if not exists idx_frames_stream_captured on frames(field_stream,captured)')
             if 'sample_ready' not in {r[1] for r in c.execute('pragma table_info(frames)')}:
                 c.execute('alter table frames add column sample_ready integer not null default 1')
-            if 'users' not in {r[1] for r in c.execute('pragma table_info(inflight)')}:
-                c.execute('alter table inflight add column users integer not null default 1')
+            if 'owner' not in {r[1] for r in c.execute('pragma table_info(inflight)')}:
+                # Older runs held process-local work only. The profile lease excludes
+                # a running legacy app on upgrade. Never discard the frames themselves.
+                c.execute('drop table inflight')
+                c.execute('''create table inflight(frame text, owner integer, users integer not null default 1,
+                             primary key(frame,owner))''')
+            self._reap_holders(c)
             if 'environment_sample' not in {r[1] for r in c.execute('pragma table_info(frames)')}:
                 c.execute('alter table frames add column environment_sample integer not null default 1')
             if 'person_sample' not in {r[1] for r in c.execute('pragma table_info(frames)')}:
@@ -547,8 +567,7 @@ class VisionStore:
         from jshi.core.media import MediaEnvelope
         envelope = MediaEnvelope(source, 'image', captured, time(), frame,
                                  captured if source_time is None else source_time, clock_offset, clock_uncertainty)
-        with self.db() as c:
-            c.execute('begin immediate')
+        with self._reference_write() as c:
             if not self._capture_matches(c, subject, capture_id):
                 return None
             previous = c.execute("""select f.source,f.capture_id,f.captured,f.field_stream from sample_current u
@@ -564,13 +583,15 @@ class VisionStore:
                       (frame,subject,source,captured,time(),asset,capture_id,asset,stream,int(not defer_current),
                        int(environment_sample),int(person_sample)))
             if live_sample or defer_current:
-                c.execute('insert into inflight(frame) values(?)', (frame,))
+                self._hold(c, frame)
             metadata = asdict(envelope)
             if video_run:
                 metadata['video_run'] = video_run
             c.execute('insert into envelopes values(?,?)', (frame,json.dumps(metadata)))
             if not defer_current:
                 self._select_sample(c,subject,frame)
+        with self._status_lock:
+            self._pending_bytes += len(encoded)
         return frame
 
     @staticmethod
@@ -1496,77 +1517,220 @@ class VisionStore:
             c.execute("insert into errors values(?,?,?)", (time(), subject, str(message)[:500]))
             c.execute("delete from errors where rowid not in (select rowid from errors order by rowid desc limit 100)")
 
-    def cleanup(self):
+    def cleanup(self, *, scheduled=False):
+        """Explicit maintenance drains the backlog. Live capture does at most one batch."""
+        if not self._sweep_lock.acquire(blocking=not scheduled):
+            return
+        try:
+            with self._status_lock:
+                if (scheduled and monotonic() - self._sweep_at < min(2, self.config.retention_seconds)
+                        and self._pending_bytes < min(8 << 20, self.config.rolling_bytes / 16)):
+                    return
+                self._pending_bytes = 0
+                self._sweep_at = float("-inf")
+            while True:
+                try:
+                    more = self._sweep()
+                except sqlite3.OperationalError as exc:
+                    if (getattr(exc, 'sqlite_errorcode', 0) & 255) != sqlite3.SQLITE_BUSY:
+                        raise
+                    # Another writer took a reference or changed the frame set
+                    # during planning. Never apply decisions from that snapshot.
+                    if scheduled:
+                        return
+                    more = self._sweep(immediate=True)
+                if not more:
+                    self._sweep_at = monotonic()
+                    return
+                if scheduled:
+                    return
+        finally:
+            self._sweep_lock.release()
+
+    def _sweep(self, *, immediate=False):
+        cutoff = time() - self.config.retention_seconds
         with self.db() as c:
-            c.execute('begin immediate')
-            protected = {r[0] for r in c.execute('''select frame from snapshots where id in
-                (select snapshot from current)''')}
-            protected.update(r[0] for r in c.execute('''select description_frame from snapshots where id in
-                (select snapshot from current union select snapshot from bindings where retain_photo=1 union select snapshot from events where retain_photo=1)'''))
-            protected.update(r[0] for r in c.execute('select frame from place_views union select frame from inflight'))
-            protected.update(r[0] for r in c.execute('select frame from sample_current'))
-            for row in c.execute("""select fs.members,
-                    (select json_extract(s.field_record,'$.comparison_anchor') from snapshots s
-                     where s.frame=fs.frame and s.frame=s.description_frame and s.field_record is not null
-                     order by s.completed desc,s.rowid desc limit 1) as comparison_anchor
-                from sample_current u join frames f on f.id=u.frame join field_selections fs on fs.frame=(
-                    select latest.frame from field_selections latest where latest.stream=f.field_stream
-                    order by latest.captured desc,latest.seq desc limit 1)"""):
-                protected.update(json.loads(row['members']))
-                if row['comparison_anchor']:
-                    protected.add(row['comparison_anchor'])
-            # Migrate a bounded number of older retained photos per sweep.
-            for old in c.execute("""select distinct f.subject,f.id from frames f join snapshots s
-                    on s.description_frame=f.id where f.captured<? and s.id in
-                    (select snapshot from bindings where retain_photo=1 union select snapshot from events where retain_photo=1)
-                    and not exists(select 1 from visual_views v where v.frame=f.id and v.target='') limit 4""",
-                    (time()-self.config.retention_seconds,)).fetchall():
-                retain_view(c,old['subject'],old['id'],'',None,self.config)
-            # Keep the frame metadata and its durable overview after rolling pixels expire.
-            c.execute("""update frames set asset=(select v.asset from visual_views v
-                where v.frame=frames.id and v.subject=frames.subject and v.target='')
-                where captured<? and id not in (select frame from inflight union select frame from sample_current)
-                and exists(select 1 from visual_views v where v.frame=frames.id and v.target='')""",
-                (time()-self.config.retention_seconds,))
-            rows = list(c.execute("select f.id,f.captured,f.sample_ready,a.size from frames f join assets a on a.id=f.asset order by f.captured desc"))
-            live = {r[0] for r in c.execute("select frame from inflight union select frame from sample_current")}
-            summaries = dict(c.execute("select frame,asset from visual_views where target=''"))
-            used = 0
-            keep = set(protected)
-            for r in rows:
-                if r['id'] in protected:
-                    if r['id'] not in live and r['id'] in summaries:
-                        if used + r['size'] > self.config.rolling_bytes:
-                            c.execute('update frames set asset=? where id=?',(summaries[r['id']],r['id']))
-                        else:
-                            used += r['size']
+            # In WAL mode an optimistic read upgrades only if its snapshot is
+            # still current. Keep the scan and sort outside the writer lease.
+            c.execute('begin immediate' if immediate else 'begin')
+            self._reap_holders(c)
+            remove, replace, assets, migrations = self._plan_evictions(c, cutoff)
+            more = len(remove) + len(replace) >= 64
+            # Offline withdrawals, detached derivatives and older databases
+            # can leave rows behind even when no rolling frame is expiring.
+            tables = ('visual_views', 'envelopes', 'archives', 'evidence', 'field_selections')
+            reconcile = monotonic() >= self._reconcile_at
+            if reconcile and not more:
+                sql = ' union all '.join(
+                    f'select frame from {table} where frame not in (select id from frames)' for table in tables)
+                remove.extend(r[0] for r in c.execute(sql + ' limit ?', (64 - len(remove),)))
+                orphan_assets = c.execute("""select id from assets
+                    where not exists(select 1 from frames where asset=assets.id)
+                    and not exists(select 1 from visual_views where asset=assets.id) limit 64""").fetchall()
+                assets.update(r[0] for r in orphan_assets)
+                more = len(remove) >= 64 or len(orphan_assets) >= 64
+            frames = json.dumps(remove)
+            snapshots = []
+            if remove or reconcile:
+                snapshots = c.execute("""select id from snapshots where
+                    (frame in (select value from json_each(?)) or frame not in (select id from frames))
+                    and id not in (select snapshot from current union select snapshot from bindings union select snapshot from events)
+                    and id not in (select feature_snapshot from place_facts where feature_snapshot!='' union select snapshot from place_view_features)
+                    and id not in (select id from (select id, row_number() over
+                        (partition by subject order by captured desc) as position
+                        from snapshots where field_record is not null) where position<=12) limit 64""", (frames,)).fetchall()
+                more |= len(snapshots) >= 64
+            for subject, frame in migrations:
+                if retain_view(c, subject, frame, '', None, self.config):
+                    asset, summary = c.execute("""select f.asset,v.asset from frames f join visual_views v
+                        on v.frame=f.id and v.target='' where f.id=?""", (frame,)).fetchone()
+                    replace.append((summary, frame))
+                    assets.add(asset)
+            c.executemany('update frames set asset=? where id=?', replace)
+            if remove:
+                assets.update(r[0] for r in c.execute(
+                    'select asset from visual_views where frame in (select value from json_each(?))', (frames,)))
+                for table in tables:
+                    c.execute(f'delete from {table} where frame in (select value from json_each(?))', (frames,))
+                c.execute('delete from frames where id in (select value from json_each(?))', (frames,))
+            c.executemany('delete from snapshots where id=?', snapshots)
+            c.executemany("""delete from assets where id=? and not exists(select 1 from frames where asset=assets.id)
+                and not exists(select 1 from visual_views where asset=assets.id)""", ((a,) for a in assets))
+        if more:
+            self._reconcile_at = float("-inf")
+        elif reconcile:
+            self._reconcile_at = monotonic() + 60
+        return more
+
+    def _plan_evictions(self, c, cutoff):
+        stats = c.execute("""select min(f.captured), min(f.sample_ready), sum(a.size)
+                             from frames f join assets a on a.id=f.asset""").fetchone()
+        if stats[0] is None or (stats[0] >= cutoff and stats[1] and stats[2] <= self.config.rolling_bytes):
+            return [], [], set(), []
+        protected = {r[0] for r in c.execute('''select frame from snapshots where id in
+            (select snapshot from current)''')}
+        protected.update(r[0] for r in c.execute('''select description_frame from snapshots where id in
+            (select snapshot from current union select snapshot from bindings where retain_photo=1 union select snapshot from events where retain_photo=1)'''))
+        protected.update(r[0] for r in c.execute('select frame from place_views union select frame from inflight'))
+        protected.update(r[0] for r in c.execute('select frame from sample_current'))
+        for row in c.execute("""select fs.members,
+                (select json_extract(s.field_record,'$.comparison_anchor') from snapshots s
+                 where s.frame=fs.frame and s.frame=s.description_frame and s.field_record is not null
+                 order by s.completed desc,s.rowid desc limit 1) as comparison_anchor
+            from sample_current u join frames f on f.id=u.frame join field_selections fs on fs.frame=(
+                select latest.frame from field_selections latest where latest.stream=f.field_stream
+                order by latest.captured desc,latest.seq desc limit 1)"""):
+            protected.update(json.loads(row['members']))
+            if row['comparison_anchor']:
+                protected.add(row['comparison_anchor'])
+        # Migrate only a few old retained photographs per pass.
+        migrations = c.execute("""select distinct f.subject,f.id from frames f join snapshots s
+                on s.description_frame=f.id where f.captured<? and s.id in
+                (select snapshot from bindings where retain_photo=1 union select snapshot from events where retain_photo=1)
+                and not exists(select 1 from visual_views v where v.frame=f.id and v.target='')
+                and f.id not in (select frame from inflight union select frame from sample_current) limit 4""",
+                (cutoff,)).fetchall()
+        live = {r[0] for r in c.execute("select frame from inflight union select frame from sample_current")}
+        summaries = dict(c.execute("select frame,asset from visual_views where target=''"))
+        used, remove, replace, assets = 0, [], [], set()
+        rows = c.execute("""select f.id,f.captured,f.sample_ready,f.asset,a.size
+            from frames f join assets a on a.id=f.asset order by f.captured desc""")
+        for frame, captured, ready, asset, size in rows:
+            if frame in protected:
+                if frame in live or frame not in summaries:
                     continue
-                if r['sample_ready'] and time() - r['captured'] <= self.config.retention_seconds and used + r['size'] <= self.config.rolling_bytes:
-                    used += r['size']
-                    keep.add(r['id'])
-            for r in rows:
-                if r['id'] not in keep:
-                    c.execute("delete from frames where id=?", (r['id'],))
-            c.execute('delete from visual_views where frame not in (select id from frames)')
-            c.execute("delete from assets where id not in (select asset from frames union select asset from visual_views)")
-            c.execute('delete from envelopes where frame not in (select id from frames)')
-            c.execute('delete from archives where frame not in (select id from frames)')
-            c.execute('delete from evidence where frame not in (select id from frames)')
-            c.execute('delete from field_selections where frame not in (select id from frames)')
-            c.execute('''delete from snapshots where frame not in (select id from frames) and
-                id not in (select snapshot from current union select snapshot from bindings union select snapshot from events)
-                and id not in (select feature_snapshot from place_facts where feature_snapshot!='' union select snapshot from place_view_features)
-                and id not in (select id from (select id, row_number() over
-                    (partition by subject order by captured desc) as position
-                    from snapshots where field_record is not null) where position<=12)''')
+                if captured < cutoff or used + size > self.config.rolling_bytes:
+                    if asset != summaries[frame]:
+                        replace.append((summaries[frame], frame))
+                        assets.add(asset)
+                else:
+                    used += size
+            elif ready and captured >= cutoff and used + size <= self.config.rolling_bytes:
+                used += size
+            else:
+                remove.append(frame)
+                assets.add(asset)
+            if len(remove) + len(replace) >= 64:
+                break
+        rows.close()
+        return remove, replace, assets, migrations
+
+    def _holder_lock(self, owner):
+        # The OS releases this lease on exit, including a crash. Reuse slots so
+        # lock files are bounded by concurrent holders, never by frame count.
+        return offline_lock(self.root / '.holders' / str(int(owner)))
+
+    def _reap_holders(self, c):
+        for (owner,) in c.execute('select distinct owner from inflight').fetchall():
+            if owner == self._owner:
+                continue
+            try:
+                with self._holder_lock(owner):
+                    c.execute('delete from inflight where owner=?', (owner,))
+            except (DataSpaceError, OSError):
+                # An unavailable lease does not establish that a holder died.
+                continue
+
+    @contextmanager
+    def _reference_write(self, *, releasing=False):
+        # Keep a new lease only after its first reference commits. Conversely,
+        # release the last lease only after its deletion commits.
+        with self._holder_mutex:
+            previous = self._owner
+            try:
+                with self.db() as c:
+                    c.execute('begin immediate')
+                    yield c
+                    empty = releasing and self._owner is not None and not c.execute(
+                        'select 1 from inflight where owner=? limit 1', (self._owner,)).fetchone()
+            except BaseException:
+                if previous is None:
+                    self._drop_lease()
+                raise
+            if empty:
+                self._drop_lease()
+
+    def _drop_lease(self):
+        self._owner = None
+        self._lease.close()
+
+    def _hold(self, c, frame):
+        if self._owner is None:
+            busy = {row[0] for row in c.execute('select distinct owner from inflight')}
+            # A different writer may have committed/rolled back but not yet
+            # unlocked its slot. Skip those leases too, plus one fresh slot.
+            slots = self.root / '.holders'
+            count = sum(1 for _ in slots.iterdir()) if slots.is_dir() else 0
+            for owner in range(count + len(busy) + 1):
+                if owner in busy:
+                    continue
+                try:
+                    self._lease.enter_context(self._holder_lock(owner))
+                except DataSpaceError as exc:
+                    if not isinstance(exc.__cause__, (BlockingIOError, PermissionError)):
+                        raise
+                    continue
+                self._owner = owner
+                break
+            if self._owner is None:
+                raise DataSpaceError('视觉帧引用无法取得独占锁')
+        c.execute("""insert into inflight(frame,owner) values(?,?)
+                     on conflict(frame,owner) do update set users=users+1""", (frame, self._owner))
 
     def protect(self, frame, active=True):
-        with self.db() as c:
+        with self._reference_write(releasing=not active) as c:
             if active:
-                c.execute('insert into inflight(frame) values(?) on conflict(frame) do update set users=users+1', (frame,))
-            else:
-                c.execute('update inflight set users=users-1 where frame=?', (frame,))
-                c.execute('delete from inflight where frame=? and users<=0', (frame,))
+                self._hold(c, frame)
+            elif self._owner is not None:
+                key = (frame, self._owner)
+                c.execute('update inflight set users=users-1 where frame=? and owner=?', key)
+                c.execute('delete from inflight where frame=? and owner=? and users<=0', key)
+
+    def release_references(self):
+        """Called only after the workers using this store have joined."""
+        with self._reference_write(releasing=True) as c:
+            if self._owner is not None:
+                c.execute('delete from inflight where owner=?', (self._owner,))
 
     def set_observation_status(self, frame, status):
         """Only a live worker may call a sampled image queued or observing."""
