@@ -309,7 +309,11 @@ def prepare_space(root: Path, *, run_purpose="live", entrypoint="runtime", subje
         if identities.is_file():
             ids = {item["subject_id"] for item in json.loads(identities.read_text(encoding="utf-8"))}
             if len(ids) > 1:
-                raise DataSpaceError("旧档包含多个主体，请先整体盘点，不能自动认领")
+                raise DataSpaceError(
+                    f"旧档包含多个主体（identities.json 有 {len(ids)} 个不同的主体编号），不能自动认领。"
+                    f'请停写后先运行 python -m jshi.data audit "{root}" 盘点，'
+                    "备份并按主体核对、分离资料后再启动。仅切换主体或删除身份不能分离资料。"
+                )
             if ids:
                 existing = next(iter(ids))
                 if manifest["subject_id"] and existing != manifest["subject_id"]:

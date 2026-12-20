@@ -1,6 +1,7 @@
 """Offline, non-overwriting transfer of one registered local data space."""
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import closing, contextmanager, ExitStack
 from datetime import datetime, timezone
 import hashlib
@@ -73,13 +74,49 @@ def _bound(root):
     return manifest
 
 
-def _checkpoint(path):
+@contextmanager
+def _audit_db(path):
+    """Keep SQLite's shared-memory files off the stopped profile during audit."""
+    wal, journal = (Path(str(path) + suffix) for suffix in ('-wal', '-journal'))
+
+    def stamp():
+        result = {}
+        for file in (path, wal, journal):
+            if file.exists():
+                info = file.stat()
+                result[file] = info.st_ino, info.st_size, info.st_mtime_ns
+        return result
+
+    before = stamp()
+    if journal.exists() and journal.stat().st_size:
+        raise ValueError(f'请先确认数据库已正常停写：{path}')
+    if wal.exists() and wal.stat().st_size:
+        # immutable=1 ignores WAL commits. Let SQLite reconstruct the WAL index privately.
+        with tempfile.TemporaryDirectory() as scratch:
+            copy = Path(scratch) / path.name
+            shutil.copyfile(path, copy)
+            shutil.copyfile(wal, Path(scratch) / wal.name)
+            with closing(_db(copy)) as db:
+                yield db
+    else:
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+            yield db
+    if stamp() != before:
+        raise ValueError(f'盘点期间数据库有变动，请停写后重试：{path}')
+
+
+def _checkpoint(path, *, audit_only=False, subject_counts=None):
     """Query only counters and cursor state, never private texts."""
     if not path.is_file():
         return {}
     result = {}
-    with closing(_db(path)) as db:
+    with (_audit_db(path) if audit_only else closing(_db(path))) as db:
         tables = {t[0] for t in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if subject_counts is not None:
+            for table in ('histories', 'activities', 'experience_segments', 'experience_ingest', 'experience_ledger'):
+                if table in tables:
+                    subject_counts[table] = dict(db.execute(
+                        f'SELECT subject_id, count(*) FROM {table} GROUP BY subject_id'))
         for name in ('experience_segments', 'experience_ingest', 'person_review_receipts',
                      'inner_scans', 'events', 'delivered', 'field_pixels', 'field_frames'):
             if name in tables:
@@ -113,6 +150,35 @@ def _checkpoint(path):
     return result
 
 
+def _subject_inventory(root, counts):
+    """Count ownership evidence without loading runtime stores or replaying tasks."""
+    identities = root / 'identities.json'
+    ids = [row['subject_id'] for row in _read(identities)] if identities.is_file() else []
+    # Each task can have multiple snapshots. Report rows, not unique or pending tasks.
+    logs = {}
+    for name in ('hang.jsonl', 'tool.jsonl', 'tool_work.jsonl'):
+        path = root / name
+        if not path.is_file():
+            continue
+        owners = Counter()
+        unknown = 0
+        with path.open(encoding='utf-8') as lines:
+            for line in lines:
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    row = None
+                owner = row.get('subject_id') if isinstance(row, dict) else None
+                if isinstance(owner, str) and owner.strip():
+                    owners[owner] += 1
+                else:
+                    unknown += 1
+        logs[name] = dict(by_subject=dict(owners), unattributed=unknown)
+    return dict(identity_ids=ids, database_rows=counts, tool_log_rows=logs)
+
+
 def audit(root):
     root = Path(root).resolve(strict=True)
     check_tree(root)
@@ -121,11 +187,17 @@ def audit(root):
     for rel in _files(root):
         sizes[rel.parts[0]] = sizes.get(rel.parts[0], 0) + (root / rel).stat().st_size
     from .diagnostics import summarize_runs
+    counts = {}
+    checkpoints = {
+        name: _checkpoint(root / name, audit_only=True,
+                          subject_counts=counts if name == 'subject.sqlite3' else None)
+        for name in ('subject.sqlite3', 'reflection_memory.sqlite3', 'vision/vision.sqlite3')
+    }
     return dict(space_id=manifest.get('space_id'), purpose=manifest.get('run_purpose','unknown'),
+                subject_inventory=_subject_inventory(root, counts),
                 retained_diagnostics=summarize_runs(root),
                 bytes_by_entry=sizes, bytes_total=sum(sizes.values()),
-                checkpoints={name:_checkpoint(root/name) for name in
-                             ('subject.sqlite3','reflection_memory.sqlite3','vision/vision.sqlite3')})
+                checkpoints=checkpoints)
 
 
 def _separate(root, destination):

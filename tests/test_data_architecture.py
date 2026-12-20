@@ -43,6 +43,58 @@ def test_snapshot_is_offline_and_does_not_replace_sources(tmp_path):
         archive.trial(root, root)
 
 
+def test_legacy_multi_subject_requires_inventory_before_registration(tmp_path):
+    root = tmp_path / 'legacy profile'
+    root.mkdir()
+    identities = [{'subject_id': sid, 'name': 'private name', 'origin': 'fixture'}
+                  for sid in ('stone', 'probe')]
+    (root / 'identities.json').write_text(json.dumps(identities))
+    ledger = SqliteExperienceLedger(root / 'subject.sqlite3')
+    ledger.append_external('stone', actor_object_id='a', text_raw='private experience')
+    (root / 'hang.jsonl').write_text(
+        '{"subject_id":"probe","status":"notified","need":"private task"}\n'
+        '{"subject_id":"stone"}\n{"subject_id":"stone"}\n{}\ntruncated\n'
+    )
+    before = {p: p.read_bytes() for p in root.iterdir()}
+    with pytest.raises(DataSpaceError, match='jshi.data audit'):
+        open_runtime_space(root, purpose='live', entrypoint='cli.vision', subject_id='stone',
+                           allow_legacy=True)
+    report = archive.audit(root)
+    inventory = report['subject_inventory']
+    assert inventory['identity_ids'] == ['stone', 'probe']
+    assert inventory['database_rows']['experience_segments'] == {'stone': 1}
+    assert inventory['tool_log_rows']['hang.jsonl'] == {
+        'by_subject': {'probe': 1, 'stone': 2}, 'unattributed': 2}
+    assert 'private' not in json.dumps(report)
+    assert not (root / MANIFEST).exists() and not (root / 'runs').exists()
+    assert not (root / '.jshi-store.json').exists()
+    assert all(p.read_bytes() == payload for p, payload in before.items())
+
+
+@pytest.mark.parametrize('pending_wal', [False, True])
+def test_offline_inventory_includes_committed_wal_without_creating_sidecars(tmp_path, pending_wal):
+    import shutil
+
+    root = tmp_path / 'stopped'
+    root.mkdir()
+    source = tmp_path / 'source.sqlite3'
+    with closing(sqlite3.connect(source)) as db:
+        db.execute('PRAGMA journal_mode=WAL')
+        db.execute('CREATE TABLE activities (subject_id TEXT)')
+        db.execute("INSERT INTO activities VALUES ('one')")
+        db.commit()
+        db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        if pending_wal:
+            db.execute("INSERT INTO activities VALUES ('two')")
+            db.commit()
+            shutil.copyfile(str(source) + '-wal', root / 'subject.sqlite3-wal')
+        shutil.copyfile(source, root / 'subject.sqlite3')
+    before = {p: p.read_bytes() for p in root.iterdir()}
+    result = archive.audit(root)['subject_inventory']['database_rows']
+    assert result['activities'] == ({'one': 1, 'two': 1} if pending_wal else {'one': 1})
+    assert {p: p.read_bytes() for p in root.iterdir()} == before
+
+
 def test_trial_has_distinct_identity_readable_history_and_no_devices(tmp_path):
     root, dest = tmp_path/'live', tmp_path/'copy'
     original, seg = _seed(root)
