@@ -38,7 +38,6 @@ packages = ["src/jshi"]
 testpaths = ["tests"]
 pythonpath = ["src"]
 cache_dir = ".tmp/pytest/cache"
-addopts = ["--basetemp=.tmp/pytest/tmp"]
 markers = [
     "rems: optional live Jshi_memory backend (set JSHI_TEST_REMS=1)",
 ]
