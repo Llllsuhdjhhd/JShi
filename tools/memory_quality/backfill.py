@@ -25,7 +25,7 @@ from jshi.situation.store import SituationStore
 from jshi.vision.memory import VisualMemory
 from jshi.vision.store import VisionStore
 
-from . import ledger, offline
+from . import ledger, managed, offline
 
 SUBJECT = "stone"
 POINTS = "qdrant/collection/recent/storage.sqlite"
@@ -287,9 +287,11 @@ def build_candidate(db, candidate, items, retry, resume, report):
 
 def stage(root, start, output):
     root, output = root.resolve(), output.resolve()
+    managed.require_legacy(root)
     entry = json.loads((root / "memory-modules.json").read_text())["modules"]["dual"]
     dual = (root / entry["data_dir"]).resolve()
     require(dual.parent == root and dual.name.startswith("rems-dual-"), "仅支持独立 dual 目录")
+    managed.require_legacy(root, dual)
     require(not output.is_relative_to(dual), "副本必须在正式库外")
     require(not output.exists(), "候选目录已存在")
     state = inventory(root, dual)

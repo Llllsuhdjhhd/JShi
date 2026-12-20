@@ -77,10 +77,12 @@ def replay_evidence(db, pending, points):
     return {"visual_conflicts": len(matches), "first_possible": min(matches, default=None)}
 
 
-def audit_ingests(db, subject):
+def audit_ingests(db, subject, namespace=None):
     reasons = Counter()
     for (payload,) in db.execute("SELECT payload FROM experience_ingest WHERE subject_id=?", (subject,)):
         rec = json.loads(payload)
+        if namespace is not None and rec.get("namespace") != namespace:
+            continue
         if rec["status"] == "failed":
             msg = rec["reason"]
             conflict = "Existing segment has different raw text" in msg
@@ -101,18 +103,24 @@ def coverage(rows):
     }
 
 
-def analyze(db, start, end, key, subject="stone"):
+def analyze(db, start, end, key, subject="stone", *, managed=False):
     s, d = db["subject"], db["events"]
     ledger = s.execute("SELECT payload FROM experience_ledger WHERE subject_id=?", (subject,)).fetchone()
     if ledger is None:
         raise ValueError("没有找到 stone 主体的经历台账")
     cursors = json.loads(ledger[0])["memory_cursors"]
     if key not in cursors:
-        raise ValueError("本机 dual 路径对应的消费游标缺失，不能改用共享游标")
+        raise ValueError("dual 对应的消费游标缺失，不能改用共享游标")
     cursor = cursors[key]
+    if type(cursor) is not int or cursor < 0:
+        raise ValueError("dual 消费游标无效")
+    if managed and any(k.startswith("dual:") for k in cursors):
+        raise ValueError("新旧 dual 游标并存，需核实迁移状态")
     items = {k: json.loads(p) for k, p in s.execute(
         "SELECT segment_id,payload FROM experience_segments WHERE subject_id=? ORDER BY sequence", (subject,))}
     times = {k: local(x["occurred_at"]) for k, x in items.items()}
+    if any((item.get("state_delta") or {}).get("withdrawn") for item in items.values()):
+        raise ValueError("台账含撤回或待复核记录，拒绝计算覆盖率")
     pending = [x for x in items.values() if x["sequence"] > cursor]
     points = point_map(db["points"])
     history = [local(t) for (t,) in db["history"].execute("SELECT created_at FROM history WHERE event='ADD'")]
@@ -174,7 +182,7 @@ def analyze(db, start, end, key, subject="stone"):
         "last_point_sequence": max((items[k]["sequence"] for k in points.keys() & items.keys()), default=None),
         "last_add": max(history).isoformat(timespec="seconds") if history else None,
         "adds": sum(start <= stamp < end for stamp in history),
-        "failures": audit_ingests(s, subject),
+        "failures": audit_ingests(s, subject, key if managed else None),
         **replay_evidence(db, pending, points),
     }
     return report, events, times, no_actions

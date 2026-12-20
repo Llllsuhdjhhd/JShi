@@ -179,3 +179,129 @@ def test_snapshot_rejects_concurrent_change(fixture_root, monkeypatch):
     with pytest.raises(ValueError, match="复制期间变化"):
         with offline.snapshot(fixture_root):
             pytest.fail("Concurrent edit must be detected")
+
+
+def _managed_cursors(root, cursors):
+    with closing(sqlite3.connect(root / "subject.sqlite3")) as db, db:
+        db.execute("UPDATE experience_ledger SET payload=? WHERE subject_id='stone'",
+                   (json.dumps({"memory_cursors": cursors}),))
+
+
+@pytest.fixture
+def managed_copy(fixture_root):
+    root = fixture_root
+    dual = root / "rems-dual-example"
+    binding = dict(storage_id="b" * 32, generation=2)
+    store = dict(**binding, backend="rems3", path=dual.name, initialized=True,
+                 cursor_namespace=binding["storage_id"] + ":2", recent_initialized=True,
+                 recent_path=dual.name + "/recent_memory")
+    manifest = dict(schema_version=1, space_id="a" * 32, owner_id="owner", subject_id="stone",
+                    root=str(root.parent / "original"), run_purpose="live", active_store="dual",
+                    stores={"dual": store})
+    (root / "space_manifest.json").write_text(json.dumps(manifest))
+    (dual / ".jshi-store.json").write_text(json.dumps(dict(**binding, space_id=manifest["space_id"])))
+    _managed_cursors(root, {store["cursor_namespace"]: 1, binding["storage_id"] + ":1": 3})
+    for stream in ("recall_traces", "memory_phase_timings", "write_timings", "activity_timings"):
+        (root / (stream + ".jsonl")).unlink()  # Only the empty placeholders from fixture_root.
+    return root
+
+
+def _managed_report(root):
+    return analyze(root, offline.local("2026-11-29"), offline.local("2026-11-30"))
+
+
+def test_managed_report_counts_only_retained_dual_samples_and_current_ratings(managed_copy):
+    root = managed_copy
+    stamp = "2026-11-29T00:03:00+08:00"
+
+    def rows(path, *items):
+        path.write_text("".join(json.dumps(row) + "\n" for row in items))
+
+    def emit(run_id, generation):
+        source = dict(space_id="a" * 32, run_id=run_id, run_purpose="live")
+        run = dict(**source, schema_version=1, subject_id="stone", status="completed", started_at=stamp,
+                   memory_store=dict(module="dual", storage_id="b" * 32, generation=generation))
+        path = root / "runs" / run_id / "run_manifest.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(run))
+        logs = root / "diagnostics" / run_id
+        logs.mkdir(parents=True)
+        trace = dict(subject_id="stone", created_at=stamp, status="completed", query="secret",
+                     candidate_ids=["EVT-secret"], recalled_event_ids=["EVT-secret"])
+        first, second = [dict(**trace, activity_id=f"{generation}-{n}",
+                              _diagnostic=dict(**source, stream="recall_traces", sequence=n)) for n in (1, 2)]
+        phase = dict(subject_id="stone", started_at=stamp, operation="ingest", status="succeeded",
+                     _diagnostic=dict(**source, stream="memory_phase_timings", sequence=3))
+        rows(logs / "recall_traces.jsonl", first)
+        rows(logs / "memory_phase_timings.jsonl", phase)
+        minute = int(offline.local(stamp).timestamp() // 60)
+        rows(logs / f"window-{minute}.jsonl", first, second, phase)
+        return source
+
+    source = emit("c" * 32, 2)
+    prior = emit("d" * 32, 1)
+    rating = dict(subject_id="stone", created_at=stamp, source=source, coverage="thin")
+    create(root / "memory_ratings.archive.sqlite3", """
+        CREATE TABLE ratings(subject_id, activity_id, created_at REAL, payload, PRIMARY KEY(subject_id,activity_id));
+    """, *(("ratings", ("stone", key, offline.local(stamp).timestamp(), json.dumps(dict(rating, activity_id=key))))
+           for key in ("2-1", "2-2")))
+    rows(root / "memory_ratings.jsonl", dict(rating, activity_id="2-1", coverage="sufficient"),
+         dict(rating, activity_id="1-1", source=prior), dict(rating, activity_id="old", source={}))
+    report_row = dict(subject_id="stone", created_at=stamp, analyzer="memory_quality")
+    rows(root / "effectiveness_reports.jsonl", report_row, dict(report_row, source=source))
+
+    def state():
+        return {p: offline.fingerprint(p) for p in root.rglob("*") if p.is_file()}
+
+    before = state()
+    report = _managed_report(root)
+    assert state() == before
+    assert report["module"]["managed"] is True and report["ledger"]["cursor"] == 1
+    recall = report["recall"]
+    assert recall["traces"] == recall["ratings_in_window"] == recall["rated_turns"] == 2
+    assert "recall_traces 同活动重复，取末行" not in recall["issues"]
+    assert recall["coverage"] == {"sufficient": 1, "thin": 1}
+    assert recall["policy"]["reports"] == 1
+    assert report["timing"]["all"]["ingest"]["n"] == 1
+    assert "留存明细" in render(report)
+    assert "secret" not in render(report) + json.dumps(report)
+
+
+@pytest.mark.parametrize("fault", ["marker", "cursor"])
+def test_managed_report_rejects_wrong_identity_or_missing_exact_cursor(managed_copy, fault):
+    if fault == "marker":
+        path = managed_copy / "rems-dual-example" / ".jshi-store.json"
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), generation=1)))
+    else:
+        _managed_cursors(managed_copy, {"b" * 32 + ":1": 3, "dual:stale": 1})
+    with pytest.raises(ValueError):
+        _managed_report(managed_copy)
+
+
+def test_managed_copy_does_not_enable_legacy_recovery_or_infer_missing_samples(managed_copy):
+    with pytest.raises(ValueError, match="受管"):
+        with offline.snapshot(managed_copy):
+            pytest.fail("The recovery snapshot must not open a registered space")
+    report = _managed_report(managed_copy)
+    assert report["module"]["coverage"] == "retained_details_only"
+    assert report["timing"]["files"]["memory_phase"]["missing"]
+    assert report["recall"]["traces"] == 0
+    assert not any(report["ledger"]["failures"].values())  # Unscoped historical failure.
+
+
+@pytest.mark.parametrize("fault", ["original", "withdrawal", "partial", "mixed", "link"])
+def test_managed_copy_fails_closed(managed_copy, fault):
+    root = managed_copy
+    path = root / "space_manifest.json"
+    if fault == "original":
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), root=str(root))))
+    elif fault == "withdrawal":
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), withdrawal_watermark={"count": 1})))
+    elif fault == "partial":
+        path.rename(root / "missing-manifest")
+    elif fault == "mixed":
+        _managed_cursors(root, {"b" * 32 + ":2": 1, "dual:old": 2})
+    else:
+        (root / "diagnostics").symlink_to(root / "vision", target_is_directory=True)
+    with pytest.raises(ValueError):
+        _managed_report(root)

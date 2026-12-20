@@ -11,6 +11,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from jshi.core.data_space import MANIFEST
+
+from . import managed
+
 BEIJING = timezone(timedelta(hours=8))
 LOGS = ("recall_traces", "memory_ratings", "effectiveness_reports", "tuning_suggestions",
         "memory_phase_timings", "write_timings", "activity_timings")
@@ -46,48 +50,76 @@ def fingerprint(path: Path):
 
 
 @contextmanager
-def snapshot(root: Path):
+def snapshot(root: Path, *, report_only=False):
     """Use file copies only. Fail closed on WAL, concurrent edits or missing evidence."""
+    if root.is_symlink():
+        raise ValueError("请使用不含符号链接的数据副本")
     root = root.resolve()
     registry = root / "memory-modules.json"
+    if registry.is_symlink():
+        raise ValueError("注册表不可为链接")
     original = fingerprint(registry)
     config = json.loads(registry.read_text(encoding="utf-8"))
     entry = config["modules"]["dual"]
-    dual = (root / entry["data_dir"]).resolve()
-    if dual.parent != root or not dual.name.startswith("rems-dual-"):
-        raise ValueError("仅支持数据目录中独立的 rems-dual-* 库")
+    profile = None
+    marker = root / MANIFEST
+    if report_only and marker.is_file() and not marker.is_symlink():
+        profile, dual, recent = managed.layout(root, entry)
+        key = profile["stores"]["dual"]["cursor_namespace"]
+    else:
+        dual = root / entry["data_dir"]
+        if dual.parent != root or not dual.name.startswith("rems-dual-") or dual.is_symlink():
+            raise ValueError("仅支持数据目录中独立的 rems-dual-* 库")
+        managed.require_legacy(root, dual)
+        recent = dual / "recent_memory"
+        key = cursor_key(root, entry)
     files = {
         "subject": root / "subject.sqlite3",
         "events": dual / "rems.db",
-        "history": dual / "recent_memory/history.db",
-        "points": dual / "recent_memory/qdrant/collection/recent/storage.sqlite",
+        "history": recent / "history.db",
+        "points": recent / "qdrant/collection/recent/storage.sqlite",
         "reflection": root / "reflection_memory.sqlite3",
         "vision": root / "vision/vision.sqlite3",
     }
-    logs = [root / (name + ".jsonl") for name in LOGS]
-    sources = [*files.values(), *logs]
-    if any(p.resolve() != p for p in sources):
-        raise ValueError("请使用不含符号链接的数据副本")
-    before = {p: fingerprint(p) for p in sources}
+
+    def inventory():
+        if profile:
+            logs = managed.inputs(root, profile, dual)
+        else:
+            managed.require_legacy(root, dual)
+            logs = {root / (name + ".jsonl") for name in LOGS}
+        paths = set(files.values()) | logs
+        if any(p.resolve() != p or not p.is_file() or p.stat().st_nlink != 1 for p in paths):
+            raise ValueError("请使用不含链接且文件完整的数据副本")
+        return {p: fingerprint(p) for p in paths}
+
+    before = inventory()
     with TemporaryDirectory(prefix="jshi-audit-") as tmp, ExitStack() as stack:
         dest = Path(tmp)
-        for path in sources:
-            shutil.copyfile(path, dest / path.name)
-        if fingerprint(registry) != original or any(fingerprint(p) != before[p] for p in sources):
+        for path in before:
+            target = dest / path.relative_to(root)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
+        if fingerprint(registry) != original or inventory() != before:
             raise ValueError("数据在复制期间变化，已放弃本次统计")
+        if profile and managed.layout(dest, entry)[0] != profile:
+            raise ValueError("复制的库身份与清单不符")
         db = {}
         for name, path in files.items():
-            uri = (dest / path.name).as_uri() + "?mode=ro&immutable=1"
+            uri = (dest / path.relative_to(root)).as_uri() + "?mode=ro&immutable=1"
             conn = stack.enter_context(closing(sqlite3.connect(uri, uri=True)))
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA trusted_schema=OFF")
             db[name] = conn
-        settings = entry["settings"]
+        settings = entry.get("settings", {})
         module = {
             "default_dual": config.get("default") == "dual",
-            "old_days": Path(entry["source_root"]).name == "JShi_memory_old_days",
+            "old_days": Path(entry.get("source_root") or "").name == "JShi_memory_old_days",
             "l1": settings.get("REMS_RECALL_EVENT_INDEX_LEVEL") == "L1",
             "recent": settings.get("REMS_RECENT_MEMORY__ENABLED") is True,
             "isolated": settings.get("REMS_RECENT_MEMORY__PROCESS_ISOLATION") is True,
         }
-        yield db, dest, cursor_key(root, entry), module
+        if profile:
+            module.update(managed=True, coverage="retained_details_only")
+            dest = managed.report_logs(dest, profile)
+        yield db, dest, key, module
