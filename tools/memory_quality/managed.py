@@ -99,7 +99,7 @@ def report_logs(copy, profile):
 
     def belongs(row, key):
         source = row.get(key)
-        return (row.get("subject_id", "stone") == "stone" and isinstance(source, dict)
+        return (row.get("subject_id") == "stone" and isinstance(source, dict)
                 and source.get("space_id") == profile["space_id"] and source.get("run_id") in runs
                 and source.get("run_purpose") == "live")
 

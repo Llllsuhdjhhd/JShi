@@ -129,3 +129,25 @@ def test_preservation_detects_mutation_even_when_size_is_unchanged(tmp_path):
             conn.commit()
         with pytest.raises(ValueError, match="原有记录发生变化"):
             backfill.verify_preserved({"points": old}, tmp_path, 0)
+
+
+def test_candidate_output_must_be_outside_all_archives(tmp_path):
+    source, other = tmp_path / "source", tmp_path / "other"
+    other.mkdir()
+    (other / "space_manifest.json").write_text("{}")
+    for destination in (source / "candidate", other / "nested" / "candidate"):
+        with pytest.raises(ValueError):
+            backfill.check_output(source, destination)
+        assert not destination.exists()
+    backfill.check_output(source, tmp_path / "separate")
+
+
+def test_plan_stops_before_materializing_withdrawn_segments(stores):
+    db, _, _ = stores
+    subject = db["subject"]
+    subject.execute("PRAGMA query_only=OFF")
+    subject.execute("UPDATE experience_segments SET payload=? WHERE sequence=1",
+                    (json.dumps(dict(row(1), state_delta={"withdrawn": True})),))
+    subject.execute("PRAGMA query_only=ON")
+    with pytest.raises(ValueError, match="撤回"):
+        backfill.plan(db, "dual:local", offline.local("2026-11-25"))

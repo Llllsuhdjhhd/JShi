@@ -114,8 +114,6 @@ def analyze(db, start, end, key, subject="stone", *, managed=False):
     cursor = cursors[key]
     if type(cursor) is not int or cursor < 0:
         raise ValueError("dual 消费游标无效")
-    if managed and any(k.startswith("dual:") for k in cursors):
-        raise ValueError("新旧 dual 游标并存，需核实迁移状态")
     items = {k: json.loads(p) for k, p in s.execute(
         "SELECT segment_id,payload FROM experience_segments WHERE subject_id=? ORDER BY sequence", (subject,))}
     times = {k: local(x["occurred_at"]) for k, x in items.items()}

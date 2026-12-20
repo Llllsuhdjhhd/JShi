@@ -33,11 +33,14 @@ def weeks(start, end):
         start = right
 
 
-def cursor_key(root: Path, entry: dict) -> str:
-    # Same identity as jshi.memory.modules.select_module, without mutating the environment.
-    identity = [entry.get("backend", "rems3"),
-                os.path.normcase(str((root / entry["data_dir"]).resolve())),
-                os.path.normcase(str((root / entry["source_root"]).resolve()))]
+def cursor_key(root: Path, entry: dict, *, offline_copy=False) -> str:
+    # For managed copies, normalize the recorded paths lexically. Never visit the original.
+    def identity_path(value):
+        path = root / value
+        return os.path.normcase(os.path.normpath(path) if offline_copy else str(path.resolve()))
+
+    identity = [entry.get("backend", "rems3"), identity_path(entry["data_dir"]),
+                identity_path(entry["source_root"]) if entry.get("source_root") else None]
     return "dual:" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
 
 
@@ -120,6 +123,13 @@ def snapshot(root: Path, *, report_only=False):
             "isolated": settings.get("REMS_RECENT_MEMORY__PROCESS_ISOLATION") is True,
         }
         if profile:
+            # As in _migrate_cursors, earlier stores may have unrelated path keys.
+            old = cursor_key(Path(profile["root"]), entry, offline_copy=True)
+            row = db["subject"].execute(
+                "SELECT payload FROM experience_ledger WHERE subject_id=?", ("stone",)).fetchone()
+            cursors = json.loads(row[0])["memory_cursors"] if row else {}
+            if old in cursors and key in cursors and cursors[old] != cursors[key]:
+                raise ValueError("同一 dual 库的新旧游标冲突，需核实迁移状态")
             module.update(managed=True, coverage="retained_details_only")
             dest = managed.report_logs(dest, profile)
         yield db, dest, key, module

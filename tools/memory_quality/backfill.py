@@ -122,6 +122,8 @@ def plan(db, key, start):
     now = datetime.now(offline.BEIJING)
     rows = [json.loads(p) for p, in s.execute(
         "SELECT payload FROM experience_segments WHERE subject_id=? ORDER BY sequence", (SUBJECT,))]
+    require(not any((r.get("state_delta") or {}).get("withdrawn") for r in rows),
+            "台账含撤回或待复核记录，拒绝建立候选库")
     points = ledger.point_map(db["points"])
     pending = [r for r in rows if r["sequence"] > cursor]
     require(all(start <= offline.local(r["occurred_at"]) <= now for r in pending), "游标后有窗口外经历")
@@ -285,6 +287,15 @@ def build_candidate(db, candidate, items, retry, resume, report):
     verify_preserved(db, candidate, len(missing))
 
 
+def check_output(root, output):
+    require(not output.is_relative_to(root), "候选目录必须位于输入档案之外")
+    for parent in output.parents:
+        for name in ("space_manifest.json", ".jshi-store.json", "subject.sqlite3", "rems.db"):
+            marker = parent / name
+            require(not marker.is_symlink() and not marker.exists(), "禁止在其他档案或记忆库内生成候选副本")
+    require(not output.exists(), "候选目录已存在")
+
+
 def stage(root, start, output):
     root, output = root.resolve(), output.resolve()
     managed.require_legacy(root)
@@ -292,8 +303,7 @@ def stage(root, start, output):
     dual = (root / entry["data_dir"]).resolve()
     require(dual.parent == root and dual.name.startswith("rems-dual-"), "仅支持独立 dual 目录")
     managed.require_legacy(root, dual)
-    require(not output.is_relative_to(dual), "副本必须在正式库外")
-    require(not output.exists(), "候选目录已存在")
+    check_output(root, output)
     state = inventory(root, dual)
     with offline.snapshot(root) as (db, _, key, module):
         require(all(module.values()), "模块配置与本次恢复方案不符")
@@ -302,6 +312,7 @@ def stage(root, start, output):
         if not report["missing"]:
             require(inventory(root, dual) == state, "核对期间源库发生变化")
             return report
+        check_output(root, output)
         output.mkdir(mode=0o700, parents=False, exist_ok=False)
         candidate = output / "candidate"
         shutil.copytree(dual / "recent_memory", candidate)

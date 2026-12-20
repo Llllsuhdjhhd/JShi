@@ -200,7 +200,7 @@ def managed_copy(fixture_root):
                     stores={"dual": store})
     (root / "space_manifest.json").write_text(json.dumps(manifest))
     (dual / ".jshi-store.json").write_text(json.dumps(dict(**binding, space_id=manifest["space_id"])))
-    _managed_cursors(root, {store["cursor_namespace"]: 1, binding["storage_id"] + ":1": 3})
+    _managed_cursors(root, {store["cursor_namespace"]: 1, binding["storage_id"] + ":1": 3, "dual:stale": 42})
     for stream in ("recall_traces", "memory_phase_timings", "write_timings", "activity_timings"):
         (root / (stream + ".jsonl")).unlink()  # Only the empty placeholders from fixture_root.
     return root
@@ -300,7 +300,9 @@ def test_managed_copy_fails_closed(managed_copy, fault):
     elif fault == "partial":
         path.rename(root / "missing-manifest")
     elif fault == "mixed":
-        _managed_cursors(root, {"b" * 32 + ":2": 1, "dual:old": 2})
+        entry = json.loads((root / "memory-modules.json").read_text())["modules"]["dual"]
+        old = offline.cursor_key(root.parent / "original", entry)
+        _managed_cursors(root, {"b" * 32 + ":2": 1, old: 2})
     else:
         (root / "diagnostics").symlink_to(root / "vision", target_is_directory=True)
     with pytest.raises(ValueError):
