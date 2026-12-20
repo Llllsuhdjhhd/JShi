@@ -78,21 +78,102 @@ class VoiceJudgmentMixin:
                 material['快思考片场尚待整理事件数'] = pending_fast
         return material
 
-    async def apply_reviewed_playback(self, reply_id, choice):
+    def _playback_work(self, snapshot):
+        key = self.reply_epochs.get(snapshot.get('reply_id'))
+        return self.slow_work.by_key.get(self._slow_key(key))
+
+    def _mark_playback_progress(self, snapshot, cards):
+        phase = {'queued': '已生成待播', 'playing': '已开始播放', 'paused': '播放已暂停'}.get(snapshot.get('state'))
+        work = self._playback_work(snapshot) if phase else None
+        if work and cards.get(work.ref, {}).get('版本') == work.version:
+            cards[work.ref]['进度'] = phase
+            return work.ref
+
+    def _expression_facts(self, snapshot):
+        work = self._playback_work(snapshot)
+        facts = {}
+        if work:
+            facts['对应事项'] = work.ref
+            facts['原问题'] = work.question[:100]
+        if current := self.delivery.current:
+            if current.reply_id == snapshot.get('reply_id'):
+                targets = current.segment_targets() or (current.object_id,)
+                facts['受话人'] = [self.reply_target_name(oid) for oid in targets]
+        if snapshot.get('played_text'):
+            facts['确认已播末尾'] = snapshot['played_text'][-120:]
+        if snapshot.get('partial_text'):
+            facts['已开播未确认播完'] = snapshot['partial_text'][:180]
+        if snapshot.get('pending_text'):
+            facts['尚未开播'] = snapshot['pending_text'][:120]
+        return facts
+
+    def _recent_interruptions(self):
+        return [facts for at, _, facts in self.interruptions if monotonic() - at <= 120]
+
+    def _interruption_context(self):
+        facts = self._recent_interruptions()
+        return ('【近期表达中断】' + json.dumps(facts, ensure_ascii=False, separators=(',', ':'))) if facts else ''
+
+    def _note_interruption(self, snapshot, action, ids, *, utterances=(), visual=None):
+        if not snapshot.get('reply_id') or snapshot.get('state') not in {'queued', 'playing', 'paused'}:
+            return
+        facts = self._expression_facts(snapshot)
+        # Keep unconfirmed plans out of subsequent dialogue and model history.
+        if facts.pop('已开播未确认播完', None):
+            facts['中断位置'] = f"第{len(snapshot['completed']) + 1}句已开播，句内进度未知"
+        if facts.pop('尚未开播', None):
+            facts['有待播内容'] = True
+        if visual:
+            facts['当时视觉依据'] = visual['quote']
+            facts['当时判断'] = visual['reason']
+        elif utterances:
+            facts['当时收到的输入'] = [f'{u.speaker.label or "身份待定"}：{u.text[:100]}' for u in utterances[-3:]]
+        elif self.interruptions and self.interruptions[-1][1] == snapshot['reply_id']:
+            # A main answer taking over from a pause completes the same event.
+            _, _, previous = self.interruptions.pop()
+            for key in ('当时收到的输入', '当时视觉依据', '当时判断'):
+                if key in previous:
+                    facts[key] = previous[key]
+        facts['当时处置'] = action
+        self.interruptions.append((monotonic(), snapshot['reply_id'], facts))
+        self.record('voice_interruption', {'reply_id': snapshot['reply_id'], 'input_ids': list(ids),
+                                          'before': snapshot, 'facts': facts})
+
+    def _mark_reply_stopped(self, reply_id):
+        try:
+            self.dialogue.stop(self.session_id, reply_id=reply_id)
+        except OSError as exc:
+            self.record('voice_dialogue_stop_failed', {'reply_id': reply_id, 'error_type': type(exc).__name__})
+
+    async def apply_reviewed_playback(self, reply_id, choice, *, ids=(), utterances=(), visual=None):
         if not reply_id or not self.delivery.accepts(reply_id):
             return
+        before = self.delivery.snapshot()
         if choice == 'pause':
-            if self.delivery.pause():
+            self.redirected_pause = None
+            changed = self.delivery.pause(reviewed=True)
+            if changed or utterances:
+                # The scheduler may have paused as soon as speech was detected.
+                # Its transcript becomes known only when this review completes.
+                self._note_interruption(before, '暂停让话', ids, utterances=utterances, visual=visual)
+            if changed:
+                self.record('voice_delivery', self.delivery.snapshot())
                 await self.emit('pause', reply_id=reply_id)
         elif choice == 'continue':
             if not self.speech_active() and not self.entry_scheduler.schedule.blocks_start() and self.delivery.resume():
+                self.redirected_pause = None
+                self.record('voice_delivery', self.delivery.snapshot())
                 await self.emit('resume', reply_id=reply_id)
         elif choice == 'stop':
             if self.tts_task and not self.tts_task.done():
                 self.tts_task.cancel()
             self.pending_voice = False
             self.delivery.stop('reviewed_playback')
-            self.slow_work.finish(self.reply_epochs.get(reply_id), calculation=False, failed=True)
+            self.redirected_pause = None
+            self._note_interruption(before, '停止本次播放', ids, utterances=utterances, visual=visual)
+            self._mark_reply_stopped(reply_id)
+            self.record('voice_delivery', self.delivery.snapshot())
+            self.slow_work.finish(self.reply_epochs.get(reply_id), calculation=False)
             await self.emit('stop', reply_id=reply_id, reason_id='reviewed_playback')
 
     async def _settle_judgment(self, current, decision, record, items, *, origin, explicit_stop=False):
@@ -107,7 +188,7 @@ class VoiceJudgmentMixin:
                               and not record.get('work_error'))
         if explicit_stop and self.slow_work.material(ids):
             await self.settle_slow_work(ids, {}, defer_flush=True)
-            await self.apply_reviewed_playback(self.delivery.snapshot().get('reply_id'), 'stop')
+            await self.apply_reviewed_playback(self.delivery.snapshot().get('reply_id'), 'stop', ids=ids, utterances=current)
             return False, False
         if (not record.get('reviewed_work') and not valid_judgment and not explicit_stop
                 and any(iid in self.waiter_rechecks for iid in ids)):
@@ -141,7 +222,14 @@ class VoiceJudgmentMixin:
             links = {ref_ids[ref]: w for ref, w in (record.get('work_links') or {}).items() if ref in ref_ids}
             coverage = record.get('work_coverage') if valid and (record.get('direct_reply') or record.get('waiting_reply')) else {}
             claim = (record.get('prompt_activity_id') or 'jev-' + ids[0]) if coverage else None
+            # An ungrounded request was explicitly reclassified as background.
+            # Its discarded updates must not turn into an implicit hold.
+            background = (valid and control == 'keep' and record.get('route') == 'background'
+                          and not record.get('work_updates') and any(
+                              s.get('stage') == 'interaction_grounding' and s.get('status') == 'background'
+                              for s in record.get('stages', ())))
             applied = await self.settle_slow_work(ids, record.get('work_updates', {}) if valid else {},
+                clear_missing=background,
                 reason=record.get('reason', ''), defer_flush=True, ticket=record.get('work_ticket'),
                 links=links if valid else {},
                 inputs={u.input_id:(u.speaker.label, u.text, u.speaker.object_id) for u in current},
@@ -151,15 +239,27 @@ class VoiceJudgmentMixin:
                 self._preserve_background(current)
                 return False, False
             if valid and applied:
+                # A stop or background decision can return before the regular
+                # enqueue path releases the temporary listening block.
+                if (origin == 'speech' and not self.judge_pending and not self.speech_active()
+                        and not self.entry_scheduler.schedule.blocks_start()):
+                    self.pending_voice = False
                 record['linked_input_ids'] = links
                 if claim:
                     record['expression_claim'] = claim
                 playback = record.get('work_playback') or ('stop' if control == 'stop' else '')
                 if playback == 'pause' and control == 'redirect' and (record.get('route') == 'self_reply' or record.get('direct_reply')):
                     playback = 'stop'
-                await self.apply_reviewed_playback(record.get('reviewed_reply_id'), playback)
+                reviewed = record.get('reviewed_reply_id')
+                if background and self.delivery.accepts(reviewed) and not self.speech_active():
+                    await self.noise()
+                await self.apply_reviewed_playback(reviewed, playback, ids=ids, utterances=current)
+                if (playback == 'pause' and control == 'redirect' and record.get('route') == 'main'
+                        and self.delivery.accepts(reviewed) and self.delivery.current.state == 'paused'):
+                    self.redirected_pause = (reviewed, frozenset(ids))
             stopped = False
         elif stopped:
+            self._note_interruption(self.delivery.snapshot(), '停止本次播放', ids, utterances=current)
             await self.stop('semantic_' + control)
         if record.get('judged') and not record.get('failure_kind'):
             for iid in ids:
@@ -228,6 +328,8 @@ class VoiceJudgmentMixin:
             (record.get('judged') and not record.get('timed_out') and not record.get('identity_only')))
         stopped = action == 'stop' or interrupt
         if stopped:
+            self._note_interruption(self.delivery.snapshot(), '停止本次播放',
+                                    [u.input_id for u in current], utterances=current)
             await self.stop(decision.reason)
         if action == 'stop' and not deferred:
             await self.emit('notice', text='已停止播放。')
@@ -298,6 +400,11 @@ class VoiceJudgmentMixin:
         if rechecks:
             judgment.delivery['field_handoff']['仍需重新判断的原话'] = rechecks
         judgment.delivery['slow_work'] = self.slow_work.begin_review(ids)
+        ref = self._mark_playback_progress(judgment.snapshot or {}, judgment.delivery['slow_work'])
+        if ref and 'expression_under_review' in judgment.delivery:
+            judgment.delivery['expression_under_review']['work'] = ref
+        if recent := self._recent_interruptions():
+            judgment.delivery['近期表达中断'] = recent
         judgment.work_ticket = self.slow_work.ticket(ids)
         from contextlib import nullcontext
         writers = getattr(self.process, 'field_writers', None)
@@ -353,9 +460,9 @@ class VoiceJudgmentMixin:
         judgment.state = (judgment.snapshot or {}).get("state") or "completed"
         # Terminal delivery failure does not mean the next turn is still busy.
         if judgment.state in {'failed', 'stopped'}:
-            judgment.state = 'completed'
+            judgment.state = 'idle'
         from jshi.subject.cognition_runtime import runtime_for
-        if runtime_for(self.process, self.subject_id).state != "idle" and judgment.state == "completed":
+        if runtime_for(self.process, self.subject_id).state != "idle" and judgment.state in {"idle", "completed"}:
             judgment.state = "thinking"
         playing = self.delivery.current if judgment.state in {'playing', 'paused', 'queued'} else None
         targets = [self.assign_code(oid, '') for oid in playing.segment_targets()
@@ -368,7 +475,7 @@ class VoiceJudgmentMixin:
                         short_chat=self.direct_replies.context(self.subject_id,
                             [u.speaker.object_id for u in judgment.utterances],
                             allow_general=getattr(self.jev, 'mode', 'legacy') != 'legacy'), now=time()*1000)}
-        if self.active_turn is not None and judgment.state == 'completed':
+        if self.active_turn is not None and judgment.state in {'idle', 'completed'}:
             judgment.delivery['state'] = 'thinking'
         judgment.cutoff = min((u.received_at_ms for u in judgment.utterances if u.received_at_ms is not None), default=time()*1000)
         from jshi.core.person_names import known_names
@@ -396,6 +503,8 @@ class VoiceJudgmentMixin:
                 'partial': str((judgment.snapshot or {}).get('partial_text') or '')[:300],
                 'pending': str((judgment.snapshot or {}).get('pending_text') or '')[:300]}
             if playing:
+                if confirmed := judgment.snapshot.get('played_text'):
+                    expression['confirmed'] = confirmed[-180:]
                 if targets:
                     expression['targets'] = targets
                 source_ids = self.reply_input_ids.get(self.reply_epochs.get(playing.reply_id), ())
@@ -790,6 +899,8 @@ class VoiceJudgmentMixin:
                     # The newly streamed answer is not the old reply being redirected.
                     entry_result = replace(result, control_applied=True, applied_epoch=self.epoch)
                     return self.epoch
+                self._note_interruption(self.delivery.snapshot(), '停止本次播放',
+                                        [u.input_id for u in judgment.utterances], utterances=judgment.utterances)
                 await self.stop('semantic_' + result.control)
                 validity['epoch'] = self.epoch
                 entry_result = replace(result, control_applied=True, applied_epoch=self.epoch)

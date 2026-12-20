@@ -247,6 +247,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self.retired_turns = {}
         self.answer_status = {}
         self.answer_handling = deque(maxlen=3)
+        self.interruptions = deque(maxlen=2)
+        self.redirected_pause = None
         self.answer_sound_codes = {}
         from jshi.voice.jev_scene import JEVSceneStore, JEVSceneWriter, scene_model_for
         self.jev_scene_store = JEVSceneStore(process.repository.path.parent / "jev_scenes" / hashlib.sha256(subject_id.encode()).hexdigest()[:16] / (self.session_id + ".json"))
@@ -1031,7 +1033,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         if self.entry_scheduler.schedule.blocks_start():
             return
         self.pending_voice = False
-        if self.delivery.resume():
+        if self.delivery.resume(automatic=True):
+            self.redirected_pause = None
             await self.emit("resume", reply_id=self.delivery.snapshot()["reply_id"])
 
     def _save_stopped_input(self, row):
@@ -1083,6 +1086,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             self.preparation.cancel()
         self.epoch += 1
         rid = self.delivery.stop(reason)
+        self.redirected_pause = None
         self.pending_voice = False
         if self.tts_task and not self.tts_task.done():
             self.tts_task.cancel()
@@ -3642,9 +3646,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                                 ready_at = max(ready_at or 0, timing[1].get('reply_ready_at_ms') or 0)
                 if ready_at and any(u.received_at_ms is not None and u.received_at_ms <= ready_at for u in current):
                     facts.append('有的话在匠石上一轮回应生成之前就已说出。')
-                if delivery.get('state') in {'playing', 'paused'} and (delivery.get('partial_text') or delivery.get('played_text')):
-                    heard = delivery.get('partial_text') or delivery.get('played_text')
-                    facts.append(f'匠石上一轮回应播到“{heard[:40]}”时还没说完。')
+                if delivery.get('state') in {'playing', 'paused'} and delivery.get('partial_text'):
+                    facts.append('匠石上一轮回应有一句已开播，未确认播完。')
                 self._capture_jev_inputs(current, items)
                 text = self.render_input(current, items, facts)
                 if any(p.kind == 'image' for p in envelope.parts) and envelope.source == 'visual_environment':
@@ -3940,7 +3943,11 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             await self.emit('clear_block', reply_id=reply_id, cleared=list(effect.cleared))
             if effect.resume:
                 self.pending_voice = False
-                self.delivery.resume()
+                if (self.delivery.current and self.delivery.current.state == 'paused'
+                        and self.delivery.current.reviewed_pause):
+                    return
+                self.redirected_pause = None
+                self.delivery.resume(automatic=True)
                 await self.emit('resume', reply_id=reply_id, cleared=list(effect.cleared))
                 await self._next_plan()
         elif effect.kind == 'unclear':
@@ -4010,6 +4017,16 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                                                    'wait_s': self.entry_scheduler.schedule.asr_wait_s})
             await self.apply_schedule_effect(effect)
 
+    def _redirected_player(self, turn_key):
+        if (not self.redirected_pause or self.pending_voice or self._is_waiting_ack(turn_key)
+                or turn_key not in self.slow_work.by_key):
+            return None
+        paused_id, sources = self.redirected_pause
+        if (self.delivery.accepts(paused_id) and self.delivery.current.state == 'paused'
+                and self.reply_epochs.get(paused_id) != turn_key
+                and sources.intersection(self.reply_input_ids.get(turn_key, ()))):
+            return paused_id
+
     async def _start_plan(self, items, object_id, epoch, turn_key) -> None:
         binding = self.covering_expressions.get(turn_key)
         metrics = self.voice_timings.get(turn_key, (None, {}))[1]
@@ -4058,6 +4075,12 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 return
             self.pending_plans.append((items, object_id, epoch, turn_key))
             return
+        # A redirected answer can only take the floor from the exact player
+        # it was asked to replace, after its own delivery checks have passed.
+        if paused_id := self._redirected_player(turn_key):
+            await self.apply_reviewed_playback(paused_id, 'stop', ids=self.reply_input_ids[turn_key])
+            # Sending stop yields to the socket. Recheck the epoch and all permits.
+            return await self._start_plan(items, object_id, epoch, turn_key)
         from jshi.voice.delivery import sentences
         key = self.session_id + ':' + str(turn_key)
         # Waiting acknowledgements are already scheduled by the host. Keep their wording
@@ -4094,6 +4117,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             return
         text = "\n".join(i.text for i in items)
         d = self.delivery.begin(text, object_id, items=items)
+        self.redirected_pause = None
         schedule = self.entry_scheduler.schedule
         schedule.add_answer(d.reply_id, schedule.capture().input_version)
         self.dialogue.bind(key, d.reply_id)
@@ -4150,6 +4174,12 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
     async def _next_plan(self):
         if self.entry_scheduler.schedule.blocks_start():
             return
+        if self.redirected_pause:
+            for index, plan in enumerate(self.pending_plans):
+                if self._redirected_player(plan[3]):
+                    del self.pending_plans[index]
+                    await self._start_plan(*plan)
+                    return
         while self.pending_plans and self.delivery.snapshot().get("state") in {None, "completed", "failed", "stopped"}:
             await self._start_plan(*self.pending_plans.popleft())
             if self.entry_scheduler.schedule.blocks_start():
@@ -4252,34 +4282,29 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
 
     async def acknowledge(self, payload: dict, *, phone_echo=None) -> None:
         playback_ack_received_at_ms = time()*1000
-        if self.delivery.acknowledge(str(payload.get("reply_id", "")), int(payload.get("segment", -1)), payload.get("phase", "")):
+        n = int(payload.get('segment', -1))
+        phase = payload.get('phase', '')
+        if self.delivery.acknowledge(str(payload.get('reply_id', '')), n, phase):
+            # The final ACK releases the player. Publish all playback facts for
+            # this reply before awaiting I/O that may let a new reply take over.
+            d = self.delivery.current
+            snap = d.snapshot()
+            key = self.reply_epochs.get(d.reply_id)
+            measured = self.voice_timings.get(key)
+            direct = d.reply_id in self.direct_reply_ids
+            finished = len(d.completed) == len(d.texts)
+            segment = d.texts[n]
             if phone_echo is not None:
-                d = self.delivery.current
-                index = int(payload['segment'])
-                phone_echo.played(d.reply_id, index, payload['phase'], d.texts[index],
-                                  self.sample_source.receipt_wall.samples // 16)
-            self.record('voice_playback_clock', {'reply_id':payload.get('reply_id'),
-                'segment':payload.get('segment'), 'phase':payload.get('phase'),
-                'browser_at_ms':payload.get('browser_at_ms'), 'received_at_ms':time()*1000,
+                phone_echo.played(d.reply_id, n, phase, segment, self.sample_source.receipt_wall.samples // 16)
+            self.record('voice_playback_clock', {'reply_id': d.reply_id, 'segment': n, 'phase': phase,
+                'browser_at_ms':payload.get('browser_at_ms'), 'received_at_ms': playback_ack_received_at_ms,
                 'audio_received_at_ms':payload.get('audio_received_at_ms'),
                 'audio_wait_ms':payload.get('audio_wait_ms')})
-            key = self.reply_epochs.get(str(payload.get('reply_id', '')))
-            self.answer_status[key] = ('completed' if len(self.delivery.current.completed) == len(self.delivery.current.texts) else 'playing')
-            d = self.delivery.current
-            if self.answer_status[key] == 'completed' and self._watch_turns.pop(key, None):
-                organizer = getattr(self.process.vision, 'field_organizer', None)
-                if organizer:
-                    try:
-                        await asyncio.to_thread(organizer.complete_watch_speech, self.subject_id, self.session_id,
-                                                d.reply_id, d.snapshot()['played_text'][:80])
-                    except Exception:
-                        logging.getLogger(__name__).exception('Failed to record completed watch speech')
-            if (self.answer_status[key] == 'completed' and key not in self.retired_turns
-                    and not self._is_waiting_ack(key)):
+            self.answer_status[key] = 'completed' if finished else 'playing'
+            if finished and key not in self.retired_turns and not self._is_waiting_ack(key):
                 for iid in self.reply_input_ids.get(key, ()):
                     if iid in self.input_records:
                         self.input_records[iid]['answered'] = True
-            snap = d.snapshot()
             targets_by_segment = [set(targets or (d.object_id,)) for targets in d.targets]
             recipients = set.intersection(*targets_by_segment) if targets_by_segment else {d.object_id}
             if binding := self.covering_expressions.get(key):
@@ -4295,113 +4320,95 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             if work:
                 work.note_playback(d.reply_id, snap['played_text'], snap['partial_text'], audience=self._playback_audience(d))
                 work.phase = '正在交付'
-                if self.answer_status[key] == 'completed':
+                if finished:
                     remainder = self.slow_work.finish(key, calculation=False, delivered=True, recipients=recipients,
                                                       receipt_key=d.reply_id)
                     self._queue_remaining_work(remainder)
                     self._schedule_waiter_reviews()
-            if payload.get('phase') == 'completed':
-                self.dialogue.played(str(payload['reply_id']), int(payload['segment']))
-                delivered = self.delivery.current
-                n = int(payload['segment'])
-                targets = (delivered.targets[n] if delivered.targets else ()) or (delivered.object_id,)
-                self.interaction_feedback.played(delivered.reply_id, n, delivered.texts[n], targets,
-                                                 self.reply_input_ids.get(key, ()))
-                if len(targets) == 1:
-                    self.identities.name_question_played(targets[0], delivered.texts[n])
-                    from jshi.voice.name_spelling import note_spelling_question
-                    note_spelling_question(self.identities.acquaintance, self.subject_id, targets[0],
-                                           f'{delivered.reply_id}:{n}', delivered.texts[n], 'audio')
-                self.entry_scheduler.schedule.ack(str(payload['reply_id']), int(payload['segment']),
-                    final=int(payload['segment']) == len(self.delivery.current.texts)-1,
-                    quick=str(payload['reply_id']) in self.direct_reply_ids)
-            measured = self.voice_timings.get(self.reply_epochs.get(str(payload.get('reply_id',''))))
-            d = self.delivery.current
-            if payload.get('phase') == 'completed' and len(d.completed) == len(d.texts):
-                # Main cognition can finish persisting its question after short audio has already played.
-                turn = self.reply_epochs.get(d.reply_id)
-                if turn is not None:
-                    words = ''.join(d.texts)
-                    ledger = getattr(self.process,'situation_questions',None)
-                    if ledger:
-                        if isinstance(turn,str):
-                            activity = turn
-                        else:
-                            activity = self.voice_timings.get(turn,(None,{}))[1].get('recall_activity_id')
-                        if activity:
-                            await asyncio.to_thread(ledger.acknowledge,self.subject_id,activity,words,
-                                                    medium='audio',receipt_id=d.reply_id)
-                        else:
-                            self.question_playback[turn] = (d.reply_id,words)
-                            if len(self.question_playback)>32:
-                                self.question_playback.pop(next(iter(self.question_playback)))
-            if (self.face_question or self.unplayed_face_questions) and payload.get('phase') == 'completed':
-                d = self.delivery.current
-                if d and d.reply_id == str(payload.get('reply_id')):
-                    segment = d.texts[int(payload['segment'])]
-                    turn = self.reply_epochs.get(d.reply_id)
-                    candidate = self.unplayed_face_questions.get(turn)
-                    if candidate:
-                        candidate.acknowledge(turn, segment, finished=len(d.completed) == len(d.texts))
-                        if candidate.played:
-                            self.face_question = self.unplayed_face_questions.pop(turn)
-                            if candidate.name_request():
-                                self.last_face_name_question = candidate
-                    elif self.face_question and turn != self.face_question.turn and ('？' in segment or '?' in segment):
-                        self.face_question = None
-            if measured and payload.get('phase') == 'started' and 'playback_start_ms' not in measured[1]:
+            if measured and phase == 'started' and 'playback_start_ms' not in measured[1]:
                 measured[1]['playback_start_ms'] = round((monotonic() - measured[0]) * 1000)
                 self.trace_voice_stage('browser_playback_started', reply_id=payload.get('reply_id'), turn_key=key,
                     input_ids=self.reply_input_ids.get(key, []), browser_at_ms=payload.get('browser_at_ms'),
                     browser_audio_received_at_ms=payload.get('audio_received_at_ms'),
                     browser_ack_received_at_ms=playback_ack_received_at_ms)
-            self.record("voice_delivery", self.delivery.snapshot())
-            if str(payload.get('reply_id', '')) in self.direct_reply_ids:
-                if payload.get('phase') == 'completed':
-                    d = self.delivery.current
-                    self.played_history.append({'who':'匠石', 'basis':'已播出',
-                        'text':d.texts[int(payload['segment'])], 'targets':list(d.targets[int(payload['segment'])]),
-                        'at':time()*1000})
-                    if measured:
-                        self.jev_scene_store.append(f"played:{d.reply_id}:{payload['segment']}",
-                            {'p':'匠石', 'text':d.texts[int(payload['segment'])],
-                             'basis':'等待接话已播出' if measured[1].get('route') == 'waiting_ack' else 'JEV回复已播出', 'at':time()*1000})
-                        self.process.note_scene_delivery(self.subject_id,
-                            f"played:{d.reply_id}:{payload['segment']}",
-                            '已播｜匠石：' + d.texts[int(payload['segment'])])
-                    if len(d.completed) == len(d.texts) and key in self.covering_expressions:
-                        self._expression_receipt(key, delivered=True, played=d.snapshot()['played_text'], recipients=recipients)
-                        await self.flush_slow_work()
-                    await self._next_plan()
+            self.record('voice_delivery', snap)
+            if phase != 'completed':
                 return
-            if payload.get("phase") == "completed":
-                d = self.delivery.current
-                key = self.reply_epochs.get(d.reply_id)
-                recall_metrics = self.voice_timings.get(key, (None, {}))[1]
+
+            self.dialogue.played(d.reply_id, n)
+            targets = d.targets[n] if d.targets else (d.object_id,)
+            audience = targets or (d.object_id,)
+            self.interaction_feedback.played(d.reply_id, n, segment, audience, self.reply_input_ids.get(key, ()))
+            if len(audience) == 1:
+                self.identities.name_question_played(audience[0], segment)
+                from jshi.voice.name_spelling import note_spelling_question
+                note_spelling_question(self.identities.acquaintance, self.subject_id, audience[0],
+                                       f'{d.reply_id}:{n}', segment, 'audio')
+            self.entry_scheduler.schedule.ack(d.reply_id, n, final=n == len(d.texts)-1, quick=direct)
+            if self.face_question or self.unplayed_face_questions:
+                candidate = self.unplayed_face_questions.get(key)
+                if candidate:
+                    candidate.acknowledge(key, segment, finished=finished)
+                    if candidate.played:
+                        self.face_question = self.unplayed_face_questions.pop(key)
+                        if candidate.name_request():
+                            self.last_face_name_question = candidate
+                elif self.face_question and key != self.face_question.turn and ('？' in segment or '?' in segment):
+                    self.face_question = None
+
+            event_id = f'played:{d.reply_id}:{n}'
+            self.played_history.append({'who': '匠石', 'basis': '已播出', 'text': segment,
+                                        'targets': list(targets), 'at': playback_ack_received_at_ms})
+            covered = direct and finished and key in self.covering_expressions
+            if direct:
+                if measured:
+                    self.jev_scene_store.append(event_id, {'p': '匠石', 'text': segment,
+                        'basis': '等待接话已播出' if measured[1].get('route') == 'waiting_ack' else 'JEV回复已播出',
+                        'at': playback_ack_received_at_ms})
+                    self.process.note_scene_delivery(self.subject_id, event_id, '已播｜匠石：' + segment)
+                if covered:
+                    self._expression_receipt(key, delivered=True, played=snap['played_text'], recipients=recipients)
+            else:
+                recall_metrics = measured[1] if measured else {}
                 status = 'played' if d.state == 'completed' else 'partially_played'
                 recall_metrics['recall_delivery_status'] = status
                 if recall_metrics.get('recall_activity_id'):
                     self.process.note_recall_delivery(recall_metrics['recall_activity_id'], status)
-                targets = d.targets[int(payload['segment'])] if d.targets else (d.object_id,)
-                self.process.note_scene_delivery(
-                    self.subject_id, f"played:{d.reply_id}:{payload['segment']}",
-                    "已播｜匠石：" + d.texts[int(payload['segment'])],
-                )
+                self.process.note_scene_delivery(self.subject_id, event_id, '已播｜匠石：' + segment)
                 self.write_queue.put_nowait(lambda: self.process._flush_pending_scene(self.subject_id))
-                self.jev_scene_store.append(f"played:{d.reply_id}:{payload['segment']}",
-                    {"p": "匠石", "text": d.texts[int(payload['segment'])], "basis": "已播出", "at": time()*1000,
-                     "targets": [self.assign_code(oid, self.code_labels.get(oid, "")) for oid in targets]})
-                self.played_history.append({"who": "匠石", "basis": "已播出", "text": d.texts[int(payload['segment'])],
-                                            "targets": list(targets), "at": time() * 1000})
-                ledger = getattr(self.process, "activity_ledger", None)
+                self.jev_scene_store.append(event_id,
+                    {'p': '匠石', 'text': segment, 'basis': '已播出', 'at': playback_ack_received_at_ms,
+                     'targets': [self.assign_code(oid, self.code_labels.get(oid, '')) for oid in targets]})
+                ledger = getattr(self.process, 'activity_ledger', None)
                 if ledger is not None:
-                    ledger.append_subject_reply(self.subject_id,
-                        text_raw=d.texts[int(payload["segment"])],
-                        mentioned_object_ids=d.targets[int(payload["segment"])] if d.targets else (d.object_id,),
-                        objects={t:t for t in (d.targets[int(payload["segment"])] if d.targets else (d.object_id,))},
-                        response_statuses=("verbal",), state_delta={"voice_reply_id": d.reply_id, "delivery": "played"})
-                self._confirm_tool_delivery(self.reply_epochs.get(d.reply_id))
-                await self._next_plan()
+                    ledger.append_subject_reply(self.subject_id, text_raw=segment,
+                        mentioned_object_ids=targets, objects={t: t for t in targets},
+                        response_statuses=('verbal',), state_delta={'voice_reply_id': d.reply_id, 'delivery': 'played'})
+                self._confirm_tool_delivery(key)
+
+            if finished and self._watch_turns.pop(key, None):
+                organizer = getattr(self.process.vision, 'field_organizer', None)
+                if organizer:
+                    try:
+                        await asyncio.to_thread(organizer.complete_watch_speech, self.subject_id, self.session_id,
+                                                d.reply_id, snap['played_text'][:80])
+                    except Exception:
+                        logging.getLogger(__name__).exception('Failed to record completed watch speech')
+            questions = getattr(self.process, 'situation_questions', None)
+            if finished and key is not None and questions:
+                # Main cognition can finish persisting its question after short audio has already played.
+                activity = key if isinstance(key, str) else (measured[1].get('recall_activity_id') if measured else None)
+                words = ''.join(d.texts)
+                if activity:
+                    await asyncio.to_thread(questions.acknowledge, self.subject_id, activity, words,
+                                            medium='audio', receipt_id=d.reply_id)
+                else:
+                    self.question_playback[key] = (d.reply_id, words)
+                    if len(self.question_playback) > 32:
+                        self.question_playback.pop(next(iter(self.question_playback)))
+            if covered:
+                await self.flush_slow_work()
+            await self._next_plan()
 
     def _confirm_tool_delivery(self, epoch) -> None:
         d = self.reply_records.get(epoch)

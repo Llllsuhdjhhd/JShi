@@ -359,7 +359,8 @@ def test_live_visual_arrival_notifies_waiting_conversation(process, tmp_path, mo
 
 
 @pytest.mark.parametrize('case', ['speak', 'revise', 'expired_handoff', 'missing_decision', 'departure',
-                                  'quiet_pause', 'stale_queued_greeting'])
+                                  'quiet_pause', 'gaze', 'unsupported_pause', 'stale_queued_greeting',
+                                  'older_gesture', 'already_paused', 'unrelated_hold', 'new_player'])
 def test_visual_review_while_main_worker_is_occupied(process, tmp_path, case):
     import json
     from types import SimpleNamespace
@@ -376,6 +377,7 @@ def test_visual_review_while_main_worker_is_occupied(process, tmp_path, case):
     calls = []
     writers_during_review = []
     to_main = case in ('revise', 'expired_handoff')
+    c = None
     class Gate:
         def generate(self, request):
             calls.append(json.loads(request.input_text))
@@ -388,13 +390,23 @@ def test_visual_review_while_main_worker_is_occupied(process, tmp_path, case):
                               work_coverage={'W1': {'scope': 'none'}})
                 if case == 'stale_queued_greeting':
                     result.update(work_playback='continue')
-            elif case == 'quiet_pause':
-                result.update(work_playback='pause')
+            elif case in ('quiet_pause', 'older_gesture', 'new_player'):
+                result.update(work_playback='pause', work_interrupt={
+                    'kind': 'gesture', 'quote': '举手示意暂停', 'reason': '对方明确要求先停一下'})
+                if case == 'new_player':
+                    c.delivery.begin('另一条新回复。', 'person')
+            elif case in ('already_paused', 'unrelated_hold'):
+                result.update(work_playback='continue', work_updates={'W1': 'keep'})
+            elif case in ('gaze', 'unsupported_pause'):
+                result.update(work_playback='pause', work_updates={'W1':'keep'})
+                if case == 'gaze':
+                    result['work_interrupt'] = {'kind':'gesture', 'quote':'直视镜头', 'reason':'等待对方接话'}
             elif case == 'missing_decision':
                 result.pop('work_updates')
             return ModelResponse(text=json.dumps(result), model='test')
 
     async def run():
+        nonlocal c
         send = AsyncMock()
         c = VoiceConversation(process, 'stone', FakeCloud(), send, jev=VoiceJEV(Gate(), fallback_models=[]))
         started, release, settled, consumed = (asyncio.Event() for _ in range(4))
@@ -425,12 +437,25 @@ def test_visual_review_while_main_worker_is_occupied(process, tmp_path, case):
             c.wake_batches[old.input_id] = ((), (), old.speaker.object_id)
             c.turn_queue.put_nowait((old, c.epoch))
             await asyncio.wait_for(started.wait(), 2)
-            if case in ('quiet_pause', 'stale_queued_greeting'):
+            if case in ('quiet_pause', 'gaze', 'unsupported_pause', 'stale_queued_greeting',
+                        'older_gesture', 'already_paused', 'unrelated_hold', 'new_player'):
                 playing = c.delivery.begin('前一句。', 'person')
                 c.delivery.generated(playing.reply_id)
                 c.delivery.acknowledge(playing.reply_id, 0, 'started')
+                if case != 'stale_queued_greeting':
+                    c.reply_epochs[playing.reply_id] = old_work.key
+                if case == 'older_gesture':
+                    playing.started_at_ms += 2000
+                if case in ('already_paused', 'unrelated_hold'):
+                    c.delivery.pause()
+                if case == 'unrelated_hold':
+                    old_work.disposition, old_work.reason = 'hold', '等他把话说完'
             frame = store.add_frame('stone', image(), time(), 'front', capture_id='phone')
             field = {'initiative':'有人朝镜头挥手', 'contact':'有人朝镜头挥手'}
+            if case in ('quiet_pause', 'older_gesture', 'new_player'):
+                field.update(initiative='对方举手示意暂停', contact='对方举手示意暂停')
+            if case in ('gaze', 'unsupported_pause', 'already_paused', 'unrelated_hold'):
+                field.update(initiative='人物直视镜头并停留', contact='人物直视镜头并停留')
             if case == 'departure':
                 field.update(initiative='', presence_change='not_detected', presence_since=time(),
                              contact='此前有人，随后连续两次未检测到人。')
@@ -441,10 +466,26 @@ def test_visual_review_while_main_worker_is_occupied(process, tmp_path, case):
             assert c.turn_busy and len(calls) == 1 and '门前的人是否还在' in str(calls[0]['在途慢思考']['W1'])
             assert '视觉快思考判断新画面' in str(writers_during_review[0])
             assert '视觉快思考判断新画面' not in str(process.field_writers.material('stone', c.session_id))
+            if case == 'new_player':
+                assert c.delivery.current.reply_id != playing.reply_id and c.delivery.current.state == 'queued'
+                assert old_work.disposition == 'keep' and not old_work.pending
+                return
+            if case in ('already_paused', 'unrelated_hold'):
+                assert c.delivery.current.state == 'paused' and not old_work.pending
+                if case == 'unrelated_hold':
+                    assert old_work.disposition == 'hold' and old_work.reason == '等他把话说完'
+                return
+            if case in ('gaze', 'unsupported_pause', 'older_gesture'):
+                assert c.delivery.current.state == 'playing' and not c.interruptions
+                assert old_work.disposition == 'keep' and not old_work.pending
+                assert calls[0]['当前表达']['已开播未确认播完'] == '前一句。'
+                assert calls[0]['在途慢思考']['W1']['进度'] == '已开始播放'
+                return
             assert old_work.disposition == ('revise' if to_main else 'hold') and not old_work.pending
             assert c._direct_reply.await_count == (case in ('speak','stale_queued_greeting'))
             if case == 'quiet_pause':
                 assert calls[0]['待判断的播放状态'] == '播放中' and c.delivery.snapshot()['state'] == 'paused'
+                assert c._recent_interruptions()[-1]['当时视觉依据'] == '举手示意暂停'
             elif case == 'stale_queued_greeting':
                 assert c.delivery.accepts(playing.reply_id) and len(c.pending_plans) == 1
                 store.set_capture('stone', 'switched')
@@ -1246,7 +1287,8 @@ def test_inconclusive_visual_review_spares_voice_work_unless_departure(process, 
     asyncio.run(run())
 
 
-def test_routine_visual_speak_without_cue_does_not_preempt_kept_voice_work(process, tmp_path):
+@pytest.mark.parametrize(('source', 'scope'), [('microphone', 'none'), ('web_text', 'full')])
+def test_routine_visual_speak_without_cue_does_not_preempt_kept_voice_work(process, tmp_path, source, scope):
     import json
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
@@ -1266,7 +1308,7 @@ def test_routine_visual_speak_without_cue_does_not_preempt_kept_voice_work(proce
                 'expression': '具体是谁把我建起来的，我自己也说不准。',
                 'work_updates': {'W1': 'keep'},
                 'work_target': '',
-                'work_coverage': {'W1': {'scope': 'none'}},
+                'work_coverage': {'W1': {'scope': scope}},
             }, ensure_ascii=False), model='test')
 
     async def run():
@@ -1277,7 +1319,7 @@ def test_routine_visual_speak_without_cue_does_not_preempt_kept_voice_work(proce
             env = InputEnvelope(
                 session_id=c.session_id,
                 input_id='voice-who',
-                source='microphone',
+                source=source,
                 parts=(InputPart('text', '你是谁帮你创建出来的？'),),
                 speaker=SpeakerEvidence('t1', 'OBJ-lux', 'lux', status='recognized', method='voiceprint_match'),
                 voice_delivery=True,
@@ -1285,7 +1327,8 @@ def test_routine_visual_speak_without_cue_does_not_preempt_kept_voice_work(proce
             work = c.slow_work.open((c.epoch, 1), env)
             frame = store.add_frame('stone', image(), time(), 'front', capture_id='phone')
             obs = store.publish('stone', frame, '同一男子仍在画面前说话。', reason='brief_contact',
-                                field={'contact': '同一男子仍在画面前说话。'}, model='local', make_current=False)
+                                field={'contact': '同一男子仍在画面前说话。', 'initiative': '待观察核对：他还在场吗？'},
+                                model='local', make_current=False)
             c.wakeups.offer('visual_contact', 'c2', '同一男子仍在画面前。', snapshot=obs['id'], ttl=30.0)
             batch = c.wakeups.claim(only_contact=True)
             await c._review_contact_during_work(batch)

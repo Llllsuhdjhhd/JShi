@@ -418,7 +418,8 @@ class VoiceJEV:
         self._unavailable_until = 0.0
         self._unavailable_error = ''
 
-    def visual_response(self, subject_id, material, *, input_parts=(), on_request=None, on_work=None, on_assignment=None):
+    def visual_response(self, subject_id, material, *, input_parts=(), on_request=None, on_work=None, on_assignment=None,
+                        on_interrupt=None):
         """Review the scene in the configured JEV; None delegates to main cognition."""
         from copy import copy, deepcopy
         from .jev_input import omit_field_attachments
@@ -489,6 +490,8 @@ class VoiceJEV:
             if on_request:
                 on_request(request)
             data = parse_json_object(gate._generate_gate(request).text)
+            if on_interrupt and '可核对的当前观察' in handoff:
+                on_interrupt(data.get('work_interrupt'))
             from .situation import optional_updates
             optional_updates(data, properties)
             route, expression = data.get('route'), data.get('expression')

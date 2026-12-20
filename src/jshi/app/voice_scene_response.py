@@ -9,8 +9,10 @@ from dataclasses import replace
 from time import monotonic, time
 from jshi.capabilities import available_screen_actions, face_observation
 from jshi.models import ResponsePlan
+from jshi.voice.interruptions import confirmed_event, current_observations, verified_interrupt
 
 SCENE_PREPARE_TIMEOUT_S = 5.0
+_CONVERSATION_SOURCES = {'microphone', 'voice', 'text', 'web_text'}
 
 
 class VoiceSceneResponseMixin:
@@ -459,7 +461,7 @@ class VoiceSceneResponseMixin:
                         hold_updates = {
                             ref: 'hold'
                             for ref in cards
-                            if not ((w := self.slow_work.current.get(ref)) and w.origin_source in ('microphone', 'voice', 'text'))
+                            if not ((w := self.slow_work.current.get(ref)) and w.origin_source in _CONVERSATION_SOURCES)
                         }
                         await settle(hold_updates, '本次画面未形成有效交割，待新材料核对' if hold_updates else '', clear_missing=True)
                 await self.flush_slow_work()
@@ -529,11 +531,6 @@ class VoiceSceneResponseMixin:
                 envelope = self.environment_scene.freeze(replace(envelope, visual_field_anchor=sample['frame'], environment_scene={}),
                                                          material.get('视觉观察与新采样'))
                 material['本轮信封现场材料'] = envelope.environment_inputs()
-                if cards:
-                    material['slow_work'] = cards
-                    playback = self.delivery.snapshot()
-                    if playback.get('reply_id') and playback.get('state') in {'playing', 'paused', 'queued'}:
-                        material['playback_state'] = playback['state']
                 from copy import copy
                 from jshi.voice.jev import VoiceJEV
                 from jshi.voice.situation import read, visual_ref
@@ -548,6 +545,27 @@ class VoiceSceneResponseMixin:
                 self.record('scene_review_prepare_timeout', {'envelope_id': envelope.input_id})
                 await _abort()
                 return True, None, envelope
+            # Material assembly can outlast the start of playback. Freeze the player
+            # and its associated work together, immediately before model dispatch.
+            playback = self.delivery.snapshot()
+            protected = set()
+            if cards:
+                live_cards = self.slow_work.material((envelope.input_id,))
+                if {k:v['版本'] for k,v in cards.items()} != {k:v['版本'] for k,v in live_cards.items()}:
+                    await _abort(stale=True)
+                    return True, None, envelope
+                material['slow_work'] = live_cards
+                protected = {ref for ref in cards if self.slow_work.current[ref].origin_source in _CONVERSATION_SOURCES}
+                if playback.get('state') in {'playing', 'paused', 'queued'}:
+                    material['playback_state'] = playback['state']
+                    material['当前表达'] = self._expression_facts(playback)
+                    if ref := self._mark_playback_progress(playback, live_cards):
+                        protected.add(ref)
+                if protected or 'playback_state' in material:
+                    material['可核对的当前观察'] = current_observations(
+                        observation, sample, material.get('视觉观察与新采样') or {})
+            if recent := self._recent_interruptions():
+                material['近期表达中断'] = recent
             handoff = self.field_handoff(reading=reading)
             if handoff:
                 material['field_handoff'] = handoff
@@ -573,8 +591,11 @@ class VoiceSceneResponseMixin:
                                                 activity_id='jev-'+envelope.input_id)
             decisions = []
             assignments = []
+            proofs = []
             options = {'on_work': lambda *decision: decisions.append(decision),
                        'on_assignment': lambda *value: assignments.append(value)} if isinstance(gate, VoiceJEV) else {}
+            if options and '可核对的当前观察' in material:
+                options['on_interrupt'] = proofs.append
             writers = getattr(self.process, 'field_writers', None)
             progress = nullcontext()
             if review and reading and writers:
@@ -588,12 +609,10 @@ class VoiceSceneResponseMixin:
                                                on_request=record_request, **options) if review else None
             model_ms = round((monotonic() - started) * 1000)
             reviewed_frame = anchor if has_current_observation(material.get('视觉观察与新采样')) else observation['frame']
-            valid = (
-                True
-                if (watch_id is not None and not delayed_anchor)
-                else await self._visual_review_live(vision, envelope.visual_snapshot_id, delayed_anchor, reviewed_frame)
-            )
-            if not valid:
+            watch_only = watch_id is not None and not delayed_anchor
+            live = (not watch_only or '可核对的当前观察' in material) and await self._visual_review_live(
+                vision, envelope.visual_snapshot_id, delayed_anchor, reviewed_frame)
+            if not live and not watch_only:
                 await _abort(stale=True)
                 return True, None, envelope
             current_revision = await asyncio.to_thread(vision.store.annotation_revision, self.subject_id)
@@ -612,25 +631,30 @@ class VoiceSceneResponseMixin:
                 return True, None, envelope
             if revision != current_revision:
                 continue
+            # A watch can legitimately review an older snapshot. It cannot use
+            # that observation to stop a player that started afterwards.
+            captured = sample.get('captured')
+            started_ms = self.delivery.current.started_at_ms if self.delivery.current else None
+            current = (live and captured is not None
+                       and (not started_ms or 'playback_state' not in material or captured * 1000 >= started_ms))
+            if current and protected and 'playback_state' not in material:
+                sampled_mono = monotonic() - (time() - captured)
+                current = all((work := self.slow_work.current.get(ref)) and sampled_mono >= work.created_at
+                              for ref in protected)
+            facts = material.get('可核对的当前观察', ()) if current else ()
+            same_frame = current and sample['frame'] == observation['frame']
+            field = (observation.get('field') or {}) if same_frame else {}
+            arrival = field.get('presence_change') in ('appeared', 'returned', 'entered', 'detected')
             if not decisions and (cards or isinstance(gate, VoiceJEV) and plan is None):
                 self.record('visual_review_inconclusive', {'input_id': envelope.input_id,
                             'reason': '本次未取得可以交付的有效判断'})
                 if cards:
-                    obs_field = (observation.get('field') or {}) if isinstance(observation, dict) else {}
-                    wake_text = str(getattr(envelope, 'wake_context', '') or '')
-                    has_departure = (
-                        obs_field.get('presence_change') == 'not_detected'
-                        or '未检测到人' in wake_text
-                        or '离场' in wake_text
-                    )
-                    if has_departure:
-                        hold_updates = {ref: 'hold' for ref in cards}
-                    else:
-                        hold_updates = {
-                            ref: 'hold'
-                            for ref in cards
-                            if not ((w := self.slow_work.current.get(ref)) and w.origin_source in ('microphone', 'voice', 'text'))
-                        }
+                    # A confirmed departure may defer the work, never stop audio
+                    # on an inconclusive model call. A wake description alone cannot.
+                    departure = (field.get('presence_change') == 'not_detected'
+                                 and self.delivery.snapshot() == playback
+                                 and confirmed_event('departure', '已离场', facts))
+                    hold_updates = {ref: 'hold' for ref in cards if ref not in protected or departure}
                     await settle(
                         hold_updates,
                         '本次画面未形成有效交割，待新材料核对' if hold_updates else '',
@@ -639,20 +663,40 @@ class VoiceSceneResponseMixin:
                 return True, ResponsePlan('wait'), envelope
             updates, target, playback_choice = decisions[-1] if decisions else ({}, '', '')
             links, coverage = assignments[-1] if assignments else ({}, {})
+            interrupt_proof = proofs[-1] if proofs else None
+            # A quiet visual check is not permission to resume interrupted speech.
+            # Clear just its review ticket, retaining the prior hold and its reason.
+            held = {ref for ref in protected if (w := self.slow_work.current.get(ref))
+                    and (w.disposition == 'hold' or w.revision_paused)}
+            if held and not arrival and any(updates.get(ref) == 'keep' for ref in held):
+                await _abort()
+                return True, ResponsePlan('wait'), envelope
+            if playback_choice == 'continue' and (playback.get('state') == 'paused'
+                                                   or self.delivery.snapshot() != playback):
+                playback_choice = ''
+            if playback_choice == 'pause' and playback.get('state') == 'paused':
+                playback_choice = ''
+            interrupt = (playback_choice in {'pause', 'stop'} or
+                         any(updates.get(ref) in {'hold', 'revise', 'end'} for ref in protected))
+            if interrupt:
+                # A pause for an earlier sentence must never apply to its successor.
+                if (self.delivery.snapshot() != playback
+                        or not verified_interrupt(interrupt_proof, facts)):
+                    self.record('visual_interrupt_rejected', {
+                        'input_id': envelope.input_id, 'reply_id': playback.get('reply_id'),
+                        'reason': '播放已变化' if self.delivery.snapshot() != playback else '本次采样缺少可核对的打断依据'})
+                    await _abort()
+                    return True, ResponsePlan('wait'), envelope
+            else:
+                interrupt_proof = None
             if (during_work and plan is not None and plan.items
                     and plan.items[0].channel == 'verbal' and watch_id is None):
-                obs_field = (observation.get('field') or {}) if isinstance(observation, dict) else {}
-                wake_text = str(getattr(envelope, 'wake_context', '') or '')
-                has_visual_cue = bool(
-                    (obs_field.get('initiative') or '').strip()
-                    or obs_field.get('presence_change') in ('appeared', 'returned', 'entered', 'detected')
-                    or any(k in wake_text for k in ('挥手', '招手', '进门', '进入', '进来', '新来', '留心', '重新入镜'))
-                )
+                has_visual_cue = arrival or bool(interrupt_proof) or any(
+                    token in fact for fact in facts for token in ('挥手', '招手', '进门', '新来', '重新入镜'))
                 has_kept_voice_work = any(
                     updates.get(ref) == 'keep'
-                    and ref not in coverage
                     and (w := self.slow_work.current.get(ref)) is not None
-                    and w.origin_source in ('microphone', 'voice', 'text')
+                    and w.origin_source in _CONVERSATION_SOURCES
                     for ref in cards
                 )
                 if has_kept_voice_work and not has_visual_cue:
@@ -662,10 +706,11 @@ class VoiceSceneResponseMixin:
             claim = 'jev-' + envelope.input_id if coverage and plan and plan.verbal_text() else None
             if not await settle(updates, reason, links={envelope.input_id: links['V1']} if 'V1' in links else {},
                                 inputs={envelope.input_id: ('现场', cue)}, coverage=coverage if claim else {},
-                                claim_id=claim, work_target=target):
+                                claim_id=claim, work_target=target, visual_interrupt=interrupt_proof):
                 return True, ResponsePlan('wait'), envelope
-            if cards and playback_choice:
-                await self.apply_reviewed_playback(playback.get('reply_id'), playback_choice)
+            if cards and playback_choice in {'pause', 'stop'}:
+                await self.apply_reviewed_playback(playback.get('reply_id'), playback_choice,
+                                                   ids=(envelope.input_id,), visual=interrupt_proof)
             if decisions:
                 envelope = replace(envelope, jev_calls=(*envelope.jev_calls, {
                     'source': 'visual_environment', 'work_updates': updates, 'work_target': target,

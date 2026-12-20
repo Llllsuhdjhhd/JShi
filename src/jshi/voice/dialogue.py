@@ -188,10 +188,11 @@ class VoiceDialogue:
                 self._save()
                 self._record_reply(row)
 
-    def stop(self, session):
+    def stop(self, session, *, reply_id=None):
         with self.lock:
             for row in self.state['replies']:
-                if row['session'] == session and len(row['played']) < len(row['texts']):
+                if (row['session'] == session and (reply_id is None or row.get('reply_id') == reply_id)
+                        and len(row['played']) < len(row['texts'])):
                     row['state'] = 'stopped'
             self._save()
 

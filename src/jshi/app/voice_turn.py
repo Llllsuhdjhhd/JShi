@@ -102,7 +102,7 @@ class VoiceTurnMixin:
                                           else [u.input_id for u in envelope.current_utterances])
         self.answer_status[turn_key] = 'running'
         envelope = replace(envelope, screen_avatar=self.screen_avatar, delivery_context='\n'.join(filter(None,
-            (envelope.delivery_context, self._answer_handling_context()))))
+            (envelope.delivery_context, self._answer_handling_context(), self._interruption_context()))))
         while len(self.reply_input_ids) > 32:
             old_key = next(iter(self.reply_input_ids))
             self.reply_input_ids.pop(old_key)
@@ -357,7 +357,7 @@ class VoiceTurnMixin:
 
     async def settle_slow_work(self, input_ids, updates, *, clear_missing=False, reason='', defer_flush=False,
                                ticket=None, links=None, inputs=None, coverage=None, claim_id=None, work_target=None,
-                               utterances=None):
+                               utterances=None, visual_interrupt=None):
         """Apply a decision to the versions actually reviewed, on the conversation event loop."""
         ids = tuple(input_ids)
         evidence = ' / '.join(f'{u.speaker.label}：{u.text}' for u in self.scene if u.input_id in ids)
@@ -380,11 +380,16 @@ class VoiceTurnMixin:
             self.unplayed_face_questions.pop(work.key, None)
             current = self.delivery.current
             if current and self._slow_key(self.reply_epochs.get(current.reply_id)) == work.key and self.delivery.accepts(current.reply_id):
+                before = current.snapshot()
                 self.delivery.stop('slow_work_' + work.disposition)
+                self.redirected_pause = None
                 if self.tts_task and not self.tts_task.done():
                     self.tts_task.cancel()
+                self._note_interruption(before, '撤下原播报，重新判断' if work.disposition == 'revise' else '结束旧事项',
+                                        ids, utterances=tuple((utterances or {}).values()), visual=visual_interrupt)
+                self._mark_reply_stopped(current.reply_id)
+                self.record('voice_delivery', current.snapshot())
                 await self.emit('stop', reply_id=current.reply_id, reason_id='slow_work_' + work.disposition)
-                self.record('voice_delivery', self.delivery.snapshot())
             self.answer_status[work.key] = work.disposition
             if (work.resume_after_review or fresh and work_target is not None and work.ref != work_target
                     and updates.get(work.ref) == 'revise'):
@@ -481,7 +486,7 @@ class VoiceTurnMixin:
             if self._slow_delivery_allowed(slot[0]) and slot in self.slow_candidates:
                 callback, args = self.slow_candidates.pop(slot)
                 await callback(*args)
-        if self.pending_plans and self.delivery.snapshot().get('state') in {None, 'completed', 'failed', 'stopped'}:
+        if self.pending_plans:
             await self._next_plan()
 
     async def _begin_early_main(self, turn, text):

@@ -52,6 +52,7 @@ class Delivery:
     reason: str = ""
     targets: tuple[tuple[str, ...], ...] = ()
     started_at_ms: float | None = None
+    reviewed_pause: bool = False
 
     def segment_targets(self) -> tuple[str, ...]:
         segment = self.current if self.current is not None else len(self.completed)
@@ -94,17 +95,24 @@ class DeliveryTracker:
         with self.lock:
             return bool(self.current and self.current.reply_id == reply_id and self.current.state not in {"stopped", "failed", "completed"})
 
-    def pause(self) -> bool:
+    def pause(self, *, reviewed=False) -> bool:
         with self.lock:
-            if not self.current or not self.accepts(self.current.reply_id) or self.current.state == "paused":
+            if not self.current or not self.accepts(self.current.reply_id):
+                return False
+            # Listening may have paused before the content of the speech was known.
+            self.current.reviewed_pause |= reviewed
+            if self.current.state == "paused":
                 return False
             self.current.state = "paused"
             return True
 
-    def resume(self) -> bool:
+    def resume(self, *, automatic=False) -> bool:
         with self.lock:
             if not self.current or self.current.state != "paused":
                 return False
+            if automatic and self.current.reviewed_pause:
+                return False
+            self.current.reviewed_pause = False
             self.current.state = "playing"
             return True
 

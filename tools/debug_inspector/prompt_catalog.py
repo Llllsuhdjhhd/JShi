@@ -163,9 +163,10 @@ def fast_thinking(text, docs):
     combined_user = last(fenced(text, r'P10-30\.2\.1 · .*'))
     face = part('按需追加 · User 面孔登记', first(split_user), optional=True)
     appendix = fenced(text, '默认分步模式 · 第一步提示词全文')
-    additions = [part(label, body, optional=True) for label, body in zip(
-        ('有在途事项 · System', '有待判断的播放 · System', '有写场记录 · System',
-         '收到仍需判断的原话 · System'), appendix[:4])]
+    labels = ('有在途事项', '有待判断的播放', '待判断播放或近期中断', '有写场记录', '收到仍需判断的原话')
+    additions = [part(label + ' · System', body, optional=True) for label, body in zip(labels, appendix)]
+    progress = 'W 号与版本都对应当前播放时，才更新在途卡的播放进度。'
+    playback = progress + '有待判断的播放状态或近 120 秒内的中断时，追加一次中断判断。旁聊只解除本次临时暂停。'
     split_system, split_material = fenced(text, '组包模板 · 环境场与待整理证据 · 常规入口')
     merged_system, merged_material = fenced(text, '组包模板 · 环境场与待整理证据 · 合并入口')
     prep = native_prepare(docs['P10-100.0'])
@@ -178,18 +179,19 @@ def fast_thinking(text, docs):
                part('按需组包 · User 可用材料', last(split_user), optional=True), face,
                part('单句点名快答 · System 替换段', last(system) if len(system) > 1 else '', optional=True),
                *additions, retry,
-               condition='结合相邻原话区分补充与新请求。有在途事项时按原条件判断是否修订。许可范围内的简单约定可直接确认。已明确向匠石问当前地点但地点未确认时，先查地点经验。介绍第三人或要求记人时交主认知核对。已说完且明确要求停止旧播放并续修同一项时按续修处理。普通语音入口格式错误、尚未开口且材料与预算允许时只重试一次。仍未通过时不自动转主认知。'),
+               condition=playback + '结合相邻原话区分补充与新请求。有在途事项时按原条件判断是否修订。许可范围内的简单约定可直接确认。已明确向匠石问当前地点但地点未确认时，先查地点经验。介绍第三人或要求记人时交主认知核对。已说完且明确要求停止旧播放并续修同一项时按续修处理。普通语音入口格式错误、尚未开口且材料与预算允许时只重试一次。仍未通过时不自动转主认知。'),
         choice('合并模式',
                part('System', first(fenced(text, r'P10-30\.1\.1 · .*'))),
                part('User', combined_user), face, *additions, retry,
                part('带环境场的完整组包 · System', merged_system, optional=True),
                part('带环境场的完整组包 · User', merged_material, optional=True),
-               condition='一次聊天请求完成入口判断与回应准备，使用 preparation 字段。介绍第三人或要求记人时交主认知核对。地点未确认时交主认知核对地点经验。'),
+               condition=playback + '一次聊天请求完成入口判断与回应准备，使用 preparation 字段。介绍第三人或要求记人时交主认知核对。地点未确认时交主认知核对地点经验。'),
         choice('原生决策模式', *native_entry(docs['P10-80.0']), *prep,
                part('原生入口未通过 · 兼容 System',
                     first(fenced(text, r'P10-30\.1\.2 · .*')), optional=True),
-               part('原生入口未通过 · 兼容 User', combined_user, optional=True), retry,
-               condition='先做原生入口。进入 prepare 才判断处理需求，获准短答时再生成文字。明确指认或记人请求不生成短答。'
+               part('原生入口未通过 · 兼容 User', combined_user, optional=True),
+               *(part('兼容入口 · ' + item['label'], item['text'], optional=True) for item in additions), retry,
+               condition=progress + '有在途慢思考或待重判原话时走兼容入口。原生入口可单独读取近期表达中断。进入 prepare 才判断处理需求，获准短答时再生成文字。明确指认或记人请求不生成短答。'
                          '入口不适用时走兼容判断，已有有效入口后续处理失败则交主认知。',
                links=(('P10-80.0', '原生入口'), ('P10-100.0', '处理需求与短答'))),
     ]
@@ -314,10 +316,14 @@ def current_requests(repo, code, text, overview, docs):
                                  condition='按标示配置离线展开，变量来自本次取材；模型实录见相关实录。'))
     if code in ('P20-10.0', 'P20-20.0', 'P20-50.0', 'P20-60.0'):
         branches = fenced(text, '同轮接话与修订')
+        interruptions = fenced(text, '语音会话中的近期中断')
         for item in rendered:
+            item['condition'] += '语音会话按需附最近 120 秒内最多两次中断，不推定对方听到。'
+            item['parts'].append(part('User · 近期表达中断', first(interruptions), optional=True))
             item['condition'] += '本轮支持留心操作时，答应视觉约定就同轮登记。区分介绍人和本人，没有保存回执不承诺已保存。'
             if '主动' in item['label']:
                 continue
+            item['parts'].append(part('User · 语音开播未确认', last(interruptions), optional=True))
             item['condition'] += '同轮修订、安排过渡语或抢播后转交时，按实际交付追加对应段落。'
             item['parts'].extend(part('User · ' + label, body, optional=True)
                                  for label, body in zip(('事项修订', '本轮过渡语', '抢播交接'), branches))
@@ -345,6 +351,12 @@ def current_requests(repo, code, text, overview, docs):
         return [choice('当前请求', part(label, user), part(schema_label, schema, optional=True),
                        condition='仅发 User。展开的 Schema 对应所列条件，实际约束随本批材料生成。')]
     if code == 'P10-27.0':
+        interrupt = ('有在办语音或文字回答，或在途事项有可控播放时，核对当前采样。'
+                     '按 W 号和版本对齐播放进度。视觉要求打断须给出 work_interrupt。'
+                     '留心采样已失效、早于起播或播放已变化时不打断。持续注视不恢复暂停。')
+        for item in rendered:
+            if '在途回答' in item['label']:
+                item['condition'] += interrupt
         return rendered + [choice('条件与可选材料', part('System', after(overview, 'P10-27.1 system 全文')),
                        part('User', after(overview, 'P10-27.2 user 是一份 JSON')),
                        part('User · 面孔登记', after(overview, '在 user 正文前核对现有关联'), optional=True),
@@ -354,7 +366,7 @@ def current_requests(repo, code, text, overview, docs):
                        part('User · 同一人重新入镜', first(fenced(text, '同一人重新入镜的快速审视')), optional=True),
                        part('System · 等待回应', first(fenced(text, '播完后等对方回应')), optional=True),
                        part('User · 等待回应', last(fenced(text, '播完后等对方回应')), optional=True),
-                       condition='近期原话逐句附发言人、声音归属和语音当时判断。邻近发言须同场且相差不超过两秒。正式回答播完才标已应答，处理中暂不抢答，等待语和撤回不算答完。留心提醒须复核条件版本、时序和身份。按需附本场已播完的约定回应。同一人连续未见后本帧重新确认，优先审视，无须全画面无人。请对方告知地点后，仍在等回答的前20秒内不重复问地点。')]
+                       condition=interrupt + '近期原话逐句附发言人、声音归属和语音当时判断。邻近发言须同场且相差不超过两秒。正式回答播完才标已应答，处理中暂不抢答，等待语和撤回不算答完。留心提醒须复核条件版本、时序和身份。按需附本场已播完的约定回应。同一人连续未见后本帧重新确认，优先审视，无须全画面无人。请对方告知地点后，仍在等回答的前20秒内不重复问地点。')]
     if code == 'P10-36.0':
         items = blocks(overview)[:4]
         return [pair('续修候选待交付', *items[:2]), pair('旧答已交付后核对原话', *items[2:])] if len(items) == 4 else []
@@ -363,7 +375,8 @@ def current_requests(repo, code, text, overview, docs):
         labels = ('新旧话语撞车',) if code == 'P10-50.0' else ('提前准备前', '完整输入到齐后')
         return [choice(name, part('原生请求体', body)) for name, body in zip(labels, found)]
     if code == 'P10-80.0':
-        return [choice('原生 v3', *native_entry(text))]
+        return [choice('原生 v3', *native_entry(text),
+                       condition='可单独读取近期表达中断。有在途慢思考或待重判原话时转兼容聊天入口。')]
     if code == 'P10-90.0':
         return [pair('旧原生入口 · 人物核对', first(fenced(text, r'P10-90\.0 · system')),
                      last(fenced(text, r'P10-90\.0 · user')))]
@@ -383,7 +396,7 @@ def current_requests(repo, code, text, overview, docs):
         return variants
     if code == 'P10-35.0':
         handoff = documented_pair(text, code)
-        handoff['condition'] = '第一步已选原话但还需补齐交接条件。简单确认省去过渡语，后句只补充动作或速度时沿用原时机。当前地点依据不足时补上记忆检索意图。'
+        handoff['condition'] = '第一步已选原话但还需补齐交接条件。沿用已播回执和受审表达，不重复带入中断列表。简单确认省去过渡语，后句只补充动作或速度时沿用原时机。当前地点依据不足时补上记忆检索意图。'
         return [handoff]
     if code == 'P60-10.0':
         entries = rendered + [documented_pair(text, code)]

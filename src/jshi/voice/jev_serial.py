@@ -13,7 +13,7 @@ from jshi.core import SubjectState
 from jshi.models import ModelRequest
 from jshi.skill.base import parse_json_object, SkillError
 from .jev_material import build_snapshot, entry_text, preparation_text, blocks, SHORT_REPLY_LEVELS, support_for_main
-from .jev_work import FIELD_TASK, THINKING_TURN, handoff_instruction, handoff_material, read_work
+from .jev_work import THINKING_TURN, handoff_instruction, handoff_material, read_work
 from .jev_prompts import ENTRY_INSTRUCTION, PREPARATION_INSTRUCTION, ENTRY_OUTPUT_RULES, PREPARATION_OUTPUT_RULES
 from .jev_errors import JEVStaleError, failure_details
 from .interaction import current_place_question, explicit_person_review
@@ -914,7 +914,8 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                 bridge.report('split', reason)
             return chat_entry()
         if handoff:
-            native_material += '\n\n' + FIELD_TASK + '\n' + blocks(handoff.items())
+            native_material += handoff_instruction(handoff, schema, input_refs=input_refs, speech=True)
+            native_material += '\n' + blocks(handoff.items())
         if any(line.get('face_name_exchange') for line in thin):
             # Closed-choice decision protocols cannot quote a name or its visual basis.
             stages.append({'stage': 'decision_fallback', 'mode': mode, 'status': 'fallback',

@@ -26,6 +26,18 @@ WORK_TASK = (
 )
 PLAYBACK_TASK = ('对这次列出的待播或正在交付的表达，work_playback单独选择continue继续或恢复、'
                  'pause暂停让话并保留接回机会、stop撤下尚未交付的部分。已说出的内容按播放回执保留。')
+INTERRUPTION_TASK = (
+    '把这次输入和被打断的表达放在一起判断。先看谁对谁说了什么、已经确认播完哪几句，再决定怎样回应。'
+    '对方嫌啰嗦、要求停下或换了话题，可以结束旧答。补充条件可以修订，暂时插话也可以让话后再接。'
+    '打断本身不产生补答义务。只开始播放的句子无法确定听到了哪几个字。'
+)
+VISUAL_INTERRUPT_TASK = (
+    'quiet只表示本次看图不另开口。慢思考仍在处理时也可能已经开播，当前表达与播放回执优先。'
+    '继续注视、停留、嘴唇微张、同场无变化、旧观察或仅想等对方说话，都不足以打断。'
+    '只有明确向你示停或要求让话、受话人明确离场、出现必须立即处理的危险，才可凭视觉暂停或停止播放、暂放或撤改正在处理的语音或文字回答。'
+    '这时填写work_interrupt，kind选gesture、departure或urgent，quote从“可核对的当前观察”逐字摘取能证明该变化的动作或事件，reason说明为何现在必须让话或停下。'
+    '依据不足时保持原事项和播放现状，不自行恢复先前暂停的表达。'
+)
 RECHECK_TASK = (
     '仍需重新判断的原话曾经等待旧答。按当时原意、实际交付的内容和眼下的交往，重新决定还需要如何接手。'
     '原话保留原来的发生时刻。已经答到的部分沿用回执，未办的问题继续处理，当时的开口机会也可能已经过去。'
@@ -38,6 +50,9 @@ FIELD_TASK = (
 
 def handoff_material(source):
     handoff = {}
+    for key in ('可核对的当前观察', '近期表达中断'):
+        if key in source:
+            handoff[key] = source[key]
     offered = source.get('slow_work')
     if isinstance(offered, dict):
         cards = {ref: card for ref, card in offered.items() if isinstance(card, dict)
@@ -84,6 +99,16 @@ def handoff_instruction(material, schema, *, input_refs, speech=False):
         notes.append(PLAYBACK_TASK)
         schema['properties']['work_playback'] = {'type':'string', 'enum':['continue','pause','stop']}
         schema['required'] = [*schema['required'], 'work_playback']
+    if '可核对的当前观察' in material:
+        notes.append(VISUAL_INTERRUPT_TASK)
+        schema['properties']['work_interrupt'] = {
+            'type': 'object', 'properties': {
+                'kind': {'type': 'string', 'enum': ['gesture', 'departure', 'urgent']},
+                'quote': {'type': 'string', 'minLength': 2, 'maxLength': 120},
+                'reason': {'type': 'string', 'minLength': 1, 'maxLength': 120}},
+            'required': ['kind', 'quote', 'reason'], 'additionalProperties': False}
+    if '待判断的播放状态' in material or '近期表达中断' in material:
+        notes.append(INTERRUPTION_TASK)
     if '写场交接记录' in material:
         notes.append(FIELD_TASK)
     if '仍需重新判断的原话' in material:
