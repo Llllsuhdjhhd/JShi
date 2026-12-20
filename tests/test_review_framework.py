@@ -112,6 +112,7 @@ def test_no_knowledge_calls_and_review_never_leaks_input(tmp_path, monkeypatch, 
     report = review(root, 'stone')
     assert not report['applied']
     assert report['cognition']['questions'][0]['reference_status'] == 'not_connected'
+    assert report['cognition']['questions'][0]['knowledge_status'] == 'waiting'
     assert report['cognition']['questions'][0]['waiting_for_evidence']
     sample = report['cognition']['samples'][0]
     assert sample['activity_id']

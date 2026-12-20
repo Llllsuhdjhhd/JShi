@@ -10,9 +10,9 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from hashlib import sha256
 from threading import Lock
-from time import monotonic
+from time import monotonic, time
 
-from .mlx_scheduler import LocalQueueBusy, background_slot, endpoint_key
+from .mlx_scheduler import LocalQueueBusy, background_slot, endpoint_key, queue_snapshot
 
 
 class ReviewDeferred(Exception):
@@ -29,6 +29,33 @@ class ReviewBudget:
 _budget = ContextVar('background_review_budget', default=None)
 _active = Counter()
 _guard = Lock()
+
+
+def resource_snapshot():
+    """Overlapping gauges, not total load. None means the gauge was busy."""
+    at = round(time() * 1000)
+    active = None
+    if _guard.acquire(blocking=False):
+        try:
+            active = sum(_active.values())
+        finally:
+            _guard.release()
+    return dict(scope='process', captured_at_ms=at, provider_active=active, mlx=queue_snapshot())
+
+
+def recorded_resources(value):
+    """Only expose known gauges from history, including for imported records."""
+    if not isinstance(value, dict) or value.get('scope') != 'process':
+        return None
+
+    def count(n):
+        return n if type(n) is int and n >= 0 else None
+
+    local = value.get('mlx')
+    return dict(scope='process', captured_at_ms=count(value.get('captured_at_ms')),
+                provider_active=count(value.get('provider_active')),
+                mlx={k: count(local.get(k)) for k in ('quick', 'preparing', 'running', 'waiting')}
+                if isinstance(local, dict) else None)
 
 
 @contextmanager

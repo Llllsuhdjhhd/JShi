@@ -46,6 +46,7 @@ def main(argv=None):
     review.add_argument('root', type=Path)
     review.add_argument('--subject', required=True)
     review.add_argument('--limit', type=int, default=50)
+    review.add_argument('--anchor-sequence', type=int, help='按周期样本的入口序号，在当前窗口重新核对该机会')
     review.add_argument('--record-id', help='本次抽样中的组装回执编号，配合 --expected 使用')
     review.add_argument('--expected', help='经独立核实本轮应出现的回忆或经验编号')
     for name in ('exchange', 'handoff'):

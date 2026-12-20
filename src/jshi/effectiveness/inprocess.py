@@ -115,17 +115,19 @@ class InProcessEffectiveness:
         with self._record_lock:
             return tuple(row for row in self._reports if subject_id is None or row.subject_id == subject_id)
 
-    def run_due(self, subject_id: str) -> None:
+    def run_due(self, subject_id: str) -> str:
         try:
             with self._record_lock:
-                self._run(subject_id)
+                return self._run(subject_id)
         except Exception:
             logger.exception("effectiveness run_due failed")
+            return "failed"
 
-    def _run(self, subject_id: str) -> None:
+    def _run(self, subject_id: str) -> str:
         pending = self.ratings.unanalyzed(subject_id) + self.ratings.revisions(subject_id)
         if not pending:
-            return
+            return "ok"
+        status = "ok"
         now = utc_now()
         fresh, settled = [], []
         corrections: dict[str, Batch] = {}
@@ -145,6 +147,7 @@ class InProcessEffectiveness:
             elif row.analyzed:
                 # 撤回后不拼凑原批次；没有清单的旧档只保留更正后的明细。
                 logger.warning("缺少可复核的原报告，补评仅更新评分明细")
+                status = "incomplete"
                 settled.append(row)
             else:
                 fresh.append(row)
@@ -162,9 +165,11 @@ class InProcessEffectiveness:
                 continue
             if len(rows) != len(prior.versions):
                 logger.warning("原报告缺少可用评分，停止该批修订")
+                status = "incomplete"
                 self.ratings.mark_analyzed(rows)
                 continue
             self._analyze(subject_id, rows, now, prior)
+        return status
 
     def _recover_suggestion(self, subject_id: str, prior: Batch) -> None:
         """报告、建议、标记三步之间被打断时，只恢复同一份尚未写出的建议。"""

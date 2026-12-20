@@ -62,6 +62,29 @@ _endpoints = WeakValueDictionary()
 _lock = Lock()
 
 
+def queue_snapshot():
+    """Process-local gauges. Never wait for a scheduler lock on the input path."""
+    if not _lock.acquire(blocking=False):
+        return None
+    try:
+        endpoints = list(_endpoints.values())
+    finally:
+        _lock.release()
+    quick = preparing = running = waiting = 0
+    for state in endpoints:
+        if not state.condition.acquire(blocking=False):
+            return None
+        try:
+            quick += state.quick_looks
+            now = monotonic()
+            preparing += sum(deadline > now for deadline in state.preparing.values())
+            waiting += sum(entry[0] == 1 for entry in state.background)
+            running += sum(entry[0] == 0 for entry in state.background)
+        finally:
+            state.condition.release()
+    return dict(quick=quick, preparing=preparing, running=running, waiting=waiting)
+
+
 def endpoint_key(url):
     address = urlsplit(url)
     host = '127.0.0.1' if address.hostname in {'localhost', '::1'} else address.hostname

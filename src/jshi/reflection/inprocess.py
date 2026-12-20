@@ -298,7 +298,7 @@ class InProcessReflection(IntrospectionPort):
         selected_ids = [request.entry_ref[8:]] if request.entry_ref.startswith('segment:') else ids
         segments = (lookup(request.subject_id, selected_ids) if lookup
                     else self.ledger.list_experiences(request.subject_id))
-        refs = scene_refs(request, segments, ids)
+        refs = scene_refs(request, segments, ids, scoped=True)
         frozen['historical_capabilities'] = historical(self._process, request.subject_id, refs)
         return frozen
 
@@ -314,7 +314,7 @@ class InProcessReflection(IntrospectionPort):
                                    historical_capabilities=collected.get("historical_capabilities", ""))
         counts = collected["counts"]
         recall_question = request.origin == "recall_reprocess"
-        insufficient = (recall_question and not counts["M"]) or (
+        insufficient = request.evidence.get("knowledge_rejected") or (recall_question and not counts["M"]) or (
             not refs and request.trigger != IntrospectionTrigger.MANUAL)
         if insufficient:
             answer = IntrospectionAnswer(what=NO_MATERIAL, mode="rule", waiting_for="可核对的原始材料")
@@ -353,6 +353,8 @@ class InProcessReflection(IntrospectionPort):
             "answer": asdict(answer), "proposals": proposals, "model_tag": self._model_tag(answer),
             "source_ids": list(scene.source_ids), "state": "waiting" if answer.open_question or answer.waiting_for else "done",
             "coverage": {"request_id": request.request_id, "segments": counts["E"],
+                         **{k: request.evidence[k] for k in ("knowledge_resolution", "knowledge_rejected")
+                            if k in request.evidence},
                          "recalled": counts["M"], "tool_results": counts["T"],
                          "references": {code: row[0] for code, row in refs.items()}, "missing": collected["missing"],
                          "partial": collected.get("partial", []),
@@ -410,7 +412,7 @@ class InProcessReflection(IntrospectionPort):
         from jshi.capabilities import bind, historical, scene_refs
         past = scene.historical_capabilities
         if past is None:
-            refs = scene_refs(request, scene.segments, scene.source_ids)
+            refs = scene_refs(request, scene.segments, scene.source_ids, scoped=True)
             past = historical(self._process, request.subject_id, refs)
         return bind(ModelRequest(
             purpose="introspection", historical_capabilities=past,

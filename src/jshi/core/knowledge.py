@@ -40,3 +40,16 @@ def reference_status(need: ReferenceNeed | None, provider: KnowledgePort | None 
     if provider is None:
         return ReferenceResult('not_connected', unresolved=(need.missing,))
     return provider.lookup(need)
+
+
+def knowledge_status(evidence: dict) -> str | None:
+    """Status of this version's manual gap, independent of provider availability."""
+    if evidence.get('knowledge_confirmation'):
+        return 'pending_confirmation'
+    if evidence.get('knowledge_rejected'):
+        return 'rejected'
+    if evidence.get('knowledge_gap'):
+        return 'waiting'
+    if evidence.get('knowledge_resolution'):
+        return 'resolved'
+    return None

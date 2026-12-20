@@ -9,6 +9,7 @@ from datetime import datetime
 from uuid import uuid4
 
 from jshi.core.params import introspection_max_queue, introspection_scene_max_segments
+from jshi.core.knowledge import knowledge_status
 from .runner import internal_result_id
 from .port import IntrospectionLevel, IntrospectionRequest, IntrospectionTrigger, IntrospectionUrgency, urgency_rank
 
@@ -66,6 +67,8 @@ def _source_keys(request):
 
 def _carry_sources(previous, request):
     evidence = dict(previous.evidence, **request.evidence)
+    # A failed check only concerns the exact revision on which it failed.
+    evidence.pop('knowledge_rejected', None)
     limit = max(2, introspection_scene_max_segments())
     for field in ('segment_ids', 'source_versions', 'tool_facts', 'recall_events'):
         old_items, new_items = previous.evidence.get(field, ()), request.evidence.get(field, ())
@@ -371,20 +374,23 @@ class QuestionStore:
 
     def lookup(self, subject, request_id):
         with self.store.connect() as db:
-            row = db.execute('SELECT j.payload FROM inner_requests i JOIN inner_runs origin ON origin.job_id=i.job_id '
+            row = db.execute('SELECT j.payload,latest.state FROM inner_requests i JOIN inner_runs origin ON origin.job_id=i.job_id '
                              'JOIN inner_runs latest ON latest.subject=origin.subject AND latest.topic=origin.topic '
                              'JOIN thought_jobs j ON j.id=latest.job_id WHERE i.subject=? AND i.request_id=? '
+                             "AND origin.state!='withdrawn' "
                              'ORDER BY latest.revision DESC LIMIT 1', (subject, request_id)).fetchone()
-        return _load_request(row['payload']) if row else None
+        return _load_request(row['payload']) if row and row['state'] != 'withdrawn' else None
 
     def suggestion_source(self, subject, request_id, *, connection=None):
         """Pin a suggestion to the completed revision the caller actually cited."""
         with self.store.connect(connection) as db:
-            row = db.execute('SELECT r.* FROM inner_requests i JOIN inner_runs r ON r.job_id=i.job_id '
+            row = db.execute('SELECT r.*,j.payload FROM inner_requests i JOIN inner_runs r ON r.job_id=i.job_id '
+                             'JOIN thought_jobs j ON j.id=r.job_id '
                              'WHERE i.subject=? AND i.request_id=?', (subject, request_id)).fetchone()
-        if row is None:
+        if row is None or row['state'] == 'withdrawn':
             raise ValueError("当前主体没有这道内在认知题")
         suggestions = {}
+        evidence = json.loads(row['payload']).get('evidence', {})
         if row['frozen'] and row['state'] in ('done', 'waiting'):
             frozen = json.loads(row['frozen'])
             answer = frozen.get('answer', {})
@@ -400,6 +406,7 @@ class QuestionStore:
                     suggestions['interaction'] = interaction
         job_key = f"inner:{row['topic']}:{row['revision']}"
         return dict(topic=row['topic'], job=row['job_id'], revision=row['revision'], suggestions=suggestions,
+                    knowledge_status=knowledge_status(evidence),
                     cognition_id=internal_result_id('cognition', subject, job_key))
 
     @staticmethod
@@ -426,20 +433,41 @@ class QuestionStore:
                               (subject, source['topic']))
             observations = []
             for row in rows:
+                if self.store.withdrawal_policy.intersects(subject, (row['segment'],)):
+                    continue
                 record = dict(row)
                 if row['suggestion_revision'] is not None:
                     key = f"inner:{source['topic']}:{row['suggestion_revision']}"
                     record['suggestion_cognition_id'] = internal_result_id('cognition', subject, key)
                 observations.append(record)
-            return {'revision': source['revision'], 'suggestions': source['suggestions'], 'observations': observations}
+            return {'revision': source['revision'], 'suggestions': source['suggestions'], 'observations': observations,
+                    **({'knowledge_status': source['knowledge_status']} if source['knowledge_status'] else {})}
 
-    def attach_followup(self, subject, source_id, request, segment, *, stage, suggestion):
+    def attach_followup(self, subject, source_id, request, segment, *, stage, suggestion,
+                        resolve_knowledge_gap=False, expected_id=None):
         """A stage is an annotation of real evidence, never a new fact version by itself."""
         with self.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             source = self.suggestion_source(subject, source_id, connection=db)
             suggestion = self.select_suggestion(source, stage, suggestion)
             proposal_job = source['job'] if suggestion else 0
+            if resolve_knowledge_gap or request.evidence.get('knowledge_gap'):
+                # The exact completed version the operator inspected must still
+                # be current. Recheck while holding the same lock as submission.
+                latest = db.execute('SELECT r.job_id,r.state,r.frozen,j.payload FROM inner_runs r JOIN thought_jobs j '
+                                    'ON j.id=r.job_id WHERE r.subject=? AND r.topic=? ORDER BY r.revision DESC LIMIT 1',
+                                    (subject, source['topic'])).fetchone()
+                if latest['state'] == 'withdrawn' or _load_request(latest['payload']).request_id != expected_id:
+                    raise ValueError("原题版本已变化，请重新核对")
+            if resolve_knowledge_gap:
+                if (source['topic'] != _question_key(request) or latest['job_id'] != source['job']
+                        or latest['state'] != 'waiting' or not latest['frozen']
+                        or not json.loads(latest['frozen']).get('knowledge_blocked')):
+                    raise ValueError("只能确认最新一版已完成复查的待证题")
+                if db.execute('SELECT 1 FROM inner_facts WHERE subject=? AND topic=? AND fact=?',
+                              (subject, source['topic'], _json('segment:' + segment.segment_id))).fetchone():
+                    raise ValueError("此原段已用于这道题，请提供新的核实依据")
+                stage, proposal_job = 'knowledge_confirmation', source['job']
             key = subject, source['topic'], proposal_job, suggestion, stage, segment.segment_id
             if db.execute('SELECT 1 FROM inner_followups WHERE subject=? AND topic=? AND proposal_job=? '
                           'AND suggestion=? AND stage=? AND segment=?', key).fetchone():
@@ -448,7 +476,7 @@ class QuestionStore:
             if job_id is None:
                 raise ValueError("这段材料无法交回原题")
             db.execute('INSERT INTO inner_followups VALUES(?,?,?,?,?,?,?,?)',
-                       (*key, segment.occurred_at.isoformat(), segment.text_raw[:500]))
+                       (*key, segment.occurred_at.isoformat(), '' if resolve_knowledge_gap else segment.text_raw[:500]))
 
     @staticmethod
     def _fill_slots(db, subject):
@@ -530,7 +558,8 @@ class QuestionStore:
                                    "AND subject=? AND token=? AND state='pending'",
                                    (job['id'], job['subject'], job['token'])).rowcount)
 
-    def complete(self, job, *, state='done', proposals=(), activity_id='', cognitive_content_id='', now=None):
+    def complete(self, job, *, state='done', proposals=(), activity_id='', cognitive_content_id='', now=None,
+                 reviewed=None):
         if state in ('pending', 'backlog', 'superseded') or not state:
             raise ValueError('invalid completion state')
         with self.store.connect() as db:
@@ -550,6 +579,13 @@ class QuestionStore:
                     return False
             db.execute('UPDATE inner_runs SET state=?,token=NULL,lease_until=NULL WHERE job_id=?',
                        (state, job['id']))
+            if reviewed is not None:
+                request, frozen = reviewed
+                if (not job['request'].evidence.get('knowledge_confirmation')
+                        or request.request_id != job['request'].request_id or request.subject_id != job['subject']):
+                    raise ValueError("核实记录不属于本题")
+                db.execute('UPDATE thought_jobs SET payload=? WHERE id=?', (_json(asdict(request)), job['id']))
+                db.execute('UPDATE inner_runs SET frozen=? WHERE job_id=?', (_json(frozen), job['id']))
             db.execute('UPDATE thought_jobs SET done=1 WHERE id=?', (job['id'],))
             if cognitive_content_id:
                 db.execute('INSERT OR IGNORE INTO inner_requests VALUES(?,?,?)',

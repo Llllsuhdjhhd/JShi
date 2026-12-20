@@ -9,6 +9,7 @@ from typing import Callable, Mapping, Sequence
 from jshi.core.envelope import InputEnvelope
 from jshi.experienceledger import ContextViewState
 from jshi.evaluation import EvaluationEvent, new_id
+from jshi.models.review_budget import resource_snapshot
 from jshi.models import ModelResponse, ResponsePlan, format_speech_with_action, format_unsaid_zone_block, STIMULUS_IDLE, STIMULUS_SPEECH
 from jshi.recognition import CarrierEntry, MIN_OBJECT_CONFIDENCE, SpeakerCandidate
 from .domain import Activity, ActivityKind, CognitiveContent, CognitiveKind, EpistemicStatus, EvidenceKind, HistoryKind, HistoryRecord, utc_now
@@ -280,6 +281,7 @@ class SubjectTurnMixin:
             event_type=source_event,
             source_ids=revision_sources,
             content={
+                **({'resources': resource_snapshot()} if source_event == 'external_input' and not turn.envelope else {}),
                 "text": turn.recorded_text,
                 **({"envelope": turn.envelope.to_dict()} if turn.envelope else {}),
                 "stimulus": "slow_revision" if turn.internal_revision else STIMULUS_IDLE if turn.idle else STIMULUS_SPEECH,
@@ -463,6 +465,7 @@ class SubjectTurnMixin:
                 kind=HistoryKind.SUBJECT,
                 event_type="current_state_assembled",
                 content={
+                    "resources": resource_snapshot(),
                     "activity_id": turn.activity_id,
                     "input": turn.text,
                     "segment_ids": list(turn.current.active_segment_ids),

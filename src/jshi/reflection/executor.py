@@ -55,6 +55,7 @@ class ReflectionExecutor:
         self._retry_after = {}
         self._resume_after = {}
         self._next_check = {}
+        self._ratings_due = set()
         if hasattr(self.legacy, 'should_yield'):
             self.legacy.should_yield = lambda: (self._active_stop or self._stop).is_set() or self._busy()
 
@@ -87,11 +88,25 @@ class ReflectionExecutor:
                 self._workers.add(self._thread)
         return token
 
-    def detach(self, token):
+    def schedule_ratings(self, subject_id):
+        """Let a resident host check the durable ratings once the turn is over."""
+        with self._host_lock:
+            if not any(subject_id == s for s, _ in self._hosts.values()):
+                return False
+            self._ratings_due.add(subject_id)
+            return True
+
+    def detach(self, token, *, wait=False):
+        workers = ()
         with self._host_lock:
             self._hosts.pop(token, None)
             if not self._hosts:
                 self._stop.set()
+                if wait:
+                    workers = tuple(self._workers)
+        for thread in workers:
+            if thread is not threading.current_thread():
+                thread.join()
 
     def close(self):
         """End the runtime, including workers still returning from an earlier attachment."""
@@ -108,6 +123,11 @@ class ReflectionExecutor:
         if (self._active_stop or self._stop).is_set() or self._busy():
             raise YieldToConversation()
 
+    def _host_busy(self, subject, stop):
+        with self._host_lock:
+            callbacks = [fn for s, fn in self._hosts.values() if s == subject]
+        return stop.is_set() or not callbacks or any(fn() for fn in callbacks)
+
     def _work(self, stop):
         while not stop.wait(float(param('REFLECTION_POLL_SECONDS'))):
             with self._host_lock:
@@ -115,29 +135,41 @@ class ReflectionExecutor:
             for subject in dict.fromkeys(s for s, _ in hosts):
                 if stop.is_set():
                     return
-                callbacks = [fn for s, fn in hosts if s == subject]
                 try:
-                    self.poll(subject, busy=lambda: stop.is_set() or any(fn() for fn in callbacks))
+                    self.poll(subject, busy=lambda: self._host_busy(subject, stop))
                 except Exception:
                     logger.exception('background reflection failed')
 
     def poll(self, subject_id, *, busy=lambda: False, now=None):
         """400 checks deadlines even with 300 disabled or no new conversation."""
         now = time.time() if now is None else now
-        if now >= self._next_check.get(subject_id, 0) and not self._stop.is_set():
+        periodic = now >= self._next_check.get(subject_id, 0)
+        with self._host_lock:
+            requested = subject_id in self._ratings_due
+            self._ratings_due.discard(subject_id)
+        if (periodic or requested) and not self._stop.is_set():
             from jshi.effectiveness.review import check_due
-            self._next_check[subject_id] = now + 60
+            if periodic:
+                self._next_check[subject_id] = now + 60
             try:
-                check_due(self.process, subject_id, busy=busy)
+                if requested and not periodic and busy():
+                    self.schedule_ratings(subject_id)
+                elif not check_due(self.process, subject_id, busy=busy, include_opportunities=periodic) and requested:
+                    self.schedule_ratings(subject_id)
             except Exception:
                 logger.exception('periodic effectiveness check failed')
         return False if self._stop.is_set() else self.tick(subject_id, busy=busy, now=now)
 
     def tick(self, subject_id, *, busy=lambda: False, now=None, force=False):
         now = time.time() if now is None else now
-        with reviewing(lambda: self._stop.is_set() or busy()) as budget:
+        input_at = self._last_input
+
+        def interrupted():
+            return busy() or self._last_input != input_at
+
+        with reviewing(lambda: self._stop.is_set() or interrupted()) as budget:
             try:
-                return self._tick(subject_id, busy=busy, now=now, force=force)
+                return self._tick(subject_id, busy=interrupted, now=now, force=force)
             except (YieldToConversation, ReviewDeferred) as exc:
                 budget.deferred = str(exc) or 'conversation_priority'
                 self.audit(subject_id, 'yield', {'reason': budget.deferred})
@@ -317,7 +349,7 @@ class ReflectionExecutor:
             state = SubjectState(subject_id=subject, identity_summary='', current_stance='',
                                  provenance=Provenance(source='introspection'))
         from jshi.capabilities import bind, historical
-        past = historical(self.process, subject, (getattr(self, '_record_activity_id', ''),))
+        past = historical(self.process, subject, (getattr(self, '_record_activity_id', ''),), activity_only=True)
         request = bind(ModelRequest(purpose='introspection', input_text=text, subject_state=state,
                                     cognition_mode='situation_review' if mode == 'situation' else 'conversation',
                                     historical_capabilities=past), self.process)

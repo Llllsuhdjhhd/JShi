@@ -924,6 +924,7 @@ class VoiceJudgmentMixin:
         gate_snapshot = copy(self.jev)
         gate_snapshot._cooldown_owner = self.jev
         gate_snapshot.capability_activity = prompt_activity_id
+        gate_snapshot.capability_session_id = self.session_id
         if judgment.situation and isinstance(gate_snapshot, VoiceJEV):
             gate_snapshot._situation_guard = judgment.situation.question_guard({oid:code for code,oid in self.code_owner.items()})
 
@@ -1256,6 +1257,7 @@ class VoiceJudgmentMixin:
         record['input_parts'] = [asdict(p) for p in judgment.envelope.parts]
         # Keep the original decision context separate from the next model request.
         snapshot = judgment.snapshot or {}
+        self._remember_reply_origin(attempt.prompt_activity_id, attempt.prompt_activity_id, judgment.source_versions)
         self.record('voice_jev_diagnostics', {**record, 'model_raw': result.model_raw,
             'model_error': result.model_error, 'source_versions': judgment.source_versions,
             'early_status': (record.get('early_speech') or {}).get('status'),

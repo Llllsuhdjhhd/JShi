@@ -148,6 +148,8 @@ class ModelRequest:
     current_place_note: str = ""
     question_refs: tuple[str, ...] | None = None
     situation_refs: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    # Host-only receipt scope. Never added to system/user messages.
+    capability_session_id: str = ""
 
 
 @dataclass(frozen=True)

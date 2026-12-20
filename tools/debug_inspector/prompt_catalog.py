@@ -353,6 +353,13 @@ def current_requests(repo, code, text, overview, docs):
         for item in rendered:
             item['condition'] = ('已有原项引文时按引文核对。缺少引文时回查原描述，'
                                  '交谈陈述只给对方原话，单方回复不提供确认依据。')
+    if code in ('P80-10.0', 'P80-20.0', 'P80-50.0', 'P80-60.0'):
+        for item in rendered:
+            item['condition'] += '历史能力只取能核对来源的原件，同号无法区分时保留未知。'
+            if code == 'P80-10.0' and '已冻结原件' in item['label']:
+                item['condition'] += '明确的人工待证题沿用六问。人工确认后先复核新增原话，普通补证保留知识缺口。'
+            if code == 'P80-20.0':
+                item['condition'] += '仅显式使用旧端口时取最近至多 20 条历史摘要，排除内部回执和资源快照。'
     if rendered and code not in ('P10-27.0', 'P60-10.0'):
         return rendered
     if code == 'P10-10.0':
@@ -496,7 +503,10 @@ def current_requests(repo, code, text, overview, docs):
         variants = optional_source(system, '{本次实际评审的材料 JSON}')
         if code == 'P80-30.0' and variants:
             variants[0]['condition'] = ('可评回忆收到主认知结果或等待期满后，在空闲时处理。'
-                                        '迟到回执改变结果时复查原观察，前台或端点忙时延期。')
+                                        '迟到回执改变结果时复查原观察，前台或端点忙时延期。'
+                                        '网页与语音共用调度，快答也重计空闲时间。历史能力按原活动核对。')
+        if code == 'P80-40.0' and variants:
+            variants[0]['condition'] = '仅处理留在旧路径的再加工任务。历史能力按原活动核对。'
         return variants
     if code == 'P90-10.0':
         return [choice('当前请求', part('User', 'Reply with OK only.'))]

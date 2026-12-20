@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter, deque
 from datetime import datetime, timezone
 import json
+import logging
 from pathlib import Path
 import sqlite3
 from time import monotonic
@@ -11,10 +12,13 @@ from time import monotonic
 from jshi.core.data_space import context_for
 from jshi.core.diagnostics import append_diagnostic
 from jshi.core.exchange import _open, exchange
-from jshi.core.knowledge import ReferenceNeed, reference_status
+from jshi.core.knowledge import ReferenceNeed, knowledge_status, reference_status
 from jshi.core.lineage import _purpose
 from jshi.core.withdrawal_records import checked_path, database, has
 from jshi.reflection.backlog import read_backlog
+from jshi.models.review_budget import recorded_resources
+
+logger = logging.getLogger(__name__)
 
 
 def _history(db, subject, space, policy, event, limit):
@@ -66,6 +70,7 @@ def _sample(record, observed, expected, traces):
     row, state, _ = record
     status = state.get('recall_status', 'unknown')
     sample = {'record_id': row['id'], 'activity_id': state.get('activity_id'),
+              'resources': recorded_resources(state.get('resources')),
               'at': row['created_at'], 'retrieval': status, 'observation': 'unconfirmed',
               'candidate_count': state.get('recall_candidates'), 'visible_count': None,
               'reviewed_count': None, 'visible_insights': None, 'claimed_used': None,
@@ -167,6 +172,7 @@ def cognition_review(root, subject, space, policy, limit, *, record_id=None, exp
             followups = _followups(db, subject, data.get('request_id'), policy)
             questions.append(dict(record_id=row['id'], at=row['created_at'],
                                   cognition_id=data.get('cognitive_content_id'),
+                                  knowledge_status=knowledge_status(data),
                                   reference_status=data.get('reference_status', 'unknown'),
                                   waiting_for_evidence=bool(data.get('waiting_for') or data.get('open_question')
                                                             or data.get('knowledge_gap')),
@@ -238,9 +244,9 @@ def _match_topics(root, subject, topics, opportunities, policy):
             for item in opportunities)
 
 
-def review(root, subject, *, limit=50, record_id=None, expected=None):
+def review(root, subject, *, limit=50, record_id=None, expected=None, anchor_sequence=None):
     """Read only. The gate and main-assembly windows have separate denominators."""
-    from .opportunities import _audit, summarize_opportunities
+    from .opportunities import _audit, select_opportunity, summarize_opportunities
     if not 1 <= limit <= 500:
         raise ValueError('查询条数应在 1 至 500 之间')
     root = Path(root).resolve(strict=True)
@@ -248,6 +254,8 @@ def review(root, subject, *, limit=50, record_id=None, expected=None):
     cognition = cognition_review(root, subject, space, policy, limit, record_id=record_id, expected=expected)
     scope, opportunities = _audit(root, subject, limit)
     gate = summarize_opportunities(scope, opportunities)
+    if anchor_sequence is not None:
+        gate['selected'] = select_opportunity(scope, opportunities, anchor_sequence)
     handoffs = exchange(root, subject, limit=limit) if (root / 'subject.sqlite3').is_file() else dict(
         objective_notes=[], topics=[], configuration_history=[])
     if handoffs['topics']:
@@ -272,33 +280,48 @@ def record_cycle(process, subject, row):
     append_diagnostic(Path(path).parent / 'review_cycles.jsonl', row, subject_id=subject)
 
 
-def check_due(process, subject, *, busy):
-    """Use the host's existing clock. Even a quiet period can end a reporting window."""
+def check_due(process, subject, *, busy, include_opportunities=True):
+    """Check independent windows. Return False only if ratings were postponed."""
     effectiveness = getattr(process, 'effectiveness', None)
     if effectiveness is None:
-        return
+        return True
     from .opportunities import audit_opportunities
     started = monotonic()
-    if busy():
-        record_cycle(process, subject, dict(module=400, status='deferred', reason='foreground_busy'))
-        return
-    effectiveness.run_due(subject)
     path = getattr(getattr(process, 'repository', None), 'path', None)
-    if not path:
-        return
-    bound = context_for(path)
+    bound = context_for(path) if path else None
+    ratings = 'deferred'
+    if not busy():
+        try:
+            ratings = effectiveness.run_due(subject) or 'ok'
+        except Exception:
+            logger.exception('ratings check failed')
+            ratings = 'failed'
     if not bound or bound.subject_id != subject:
-        return
-    if busy():
-        record_cycle(process, subject, dict(module=400, status='deferred', reason='foreground_busy'))
-        return
-    try:
-        opportunities = audit_opportunities(bound.root, subject, limit=100)
-    except sqlite3.OperationalError as exc:
-        if (getattr(exc, 'sqlite_errorcode', 0) & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-            raise
-        record_cycle(process, subject, dict(module=400, status='deferred', reason='history_busy'))
-        return
-    record_cycle(process, subject, dict(module=400, status='ok', level='L0',
-        counts=opportunities['counts'], scope=opportunities['scope'],
-        total_ms=round((monotonic()-started)*1000, 2)))
+        return ratings != 'deferred'
+    cycle = dict(module=400, level='L0', ratings_status=ratings,
+                 opportunities_status='not_due', reason='')
+    if ratings == 'deferred':
+        cycle['reason'] = 'foreground_busy'
+    if include_opportunities:
+        if ratings == 'deferred' or busy():
+            cycle.update(opportunities_status='deferred', reason='foreground_busy')
+        else:
+            try:
+                result = audit_opportunities(bound.root, subject, limit=100)
+                # Re-read details under the withdrawal policy when inspecting a sample.
+                samples = [{key: s[key] for key in ('anchor_sequence', 'category', 'channel', 'final_status')}
+                           for s in result['samples']]
+                cycle.update(opportunities_status='ok', counts=result['counts'], scope=result['scope'],
+                             final_counts=result['final_counts'], samples=samples, version=result['version'])
+            except Exception as exc:
+                if (isinstance(exc, sqlite3.OperationalError) and
+                        (getattr(exc, 'sqlite_errorcode', 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
+                    cycle.update(opportunities_status='deferred', reason='history_busy')
+                else:
+                    logger.exception('opportunity check failed')
+                    cycle.update(opportunities_status='failed', reason='history_check_failed')
+    statuses = (ratings, cycle['opportunities_status'])
+    cycle['status'] = next((s for s in ('failed', 'incomplete', 'deferred') if s in statuses), 'ok')
+    cycle['total_ms'] = round((monotonic()-started)*1000, 2)
+    record_cycle(process, subject, cycle)
+    return ratings != 'deferred'

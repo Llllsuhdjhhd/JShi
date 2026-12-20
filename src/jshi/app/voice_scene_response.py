@@ -585,6 +585,7 @@ class VoiceSceneResponseMixin:
                 gate._cooldown_owner = self.jev
                 gate.capability_activity = 'jev-'+envelope.input_id
                 gate.capability_refs = (envelope.input_id,)
+                gate.capability_session_id = envelope.session_id
             review = getattr(gate, 'visual_response', None)
             def record_request(request):
                 self.process._record_step_input(request, self.jev.model, subject_id=self.subject_id,

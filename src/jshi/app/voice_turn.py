@@ -141,6 +141,11 @@ class VoiceTurnMixin:
                    'asr_lag_ms': max((r['asr_lag_ms'] for r in turn.rows if r.get('asr_lag_ms') is not None), default=None),
                    'jev_ms': sum(call['ms'] for call in calls), 'jev_calls': calls}
         turn.current_ids = {u.input_id for u in turn.envelope.current_utterances}
+        prompts = {call['prompt_activity_id'] for call in turn.envelope.jev_calls
+                   if call.get('prompt_activity_id') and turn.current_ids.intersection(call.get('input_ids', ()))}
+        self._remember_reply_origin(turn.turn_key, next(iter(prompts)) if len(prompts) == 1 else None,
+            {iid: self.input_records[iid].get('revision_version', 0) for iid in turn.current_ids
+             if iid in self.input_records})
         turn.metrics['current_jev_ms'] = sum(call['ms'] for call in calls if turn.current_ids.intersection(call.get('input_ids', ())))
         turn.metrics['historical_jev_ms'] = turn.metrics['jev_ms'] - turn.metrics['current_jev_ms']
         if turn.rows:

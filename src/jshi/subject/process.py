@@ -917,7 +917,8 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         completed = self.repository.get_activity(close_result.activity_id)
         clock.mark("⑦收尾")
         try:
-            self.effectiveness.run_due(subject_id)
+            if not self.reflection_executor.schedule_ratings(subject_id):
+                self.effectiveness.run_due(subject_id)
         except Exception:
             logger.exception("effectiveness run_due failed")
         if close_result.handoff_to_memory_control:
@@ -1348,6 +1349,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                 user_text=build_user(rendered) if self.step_inputs.enabled else '',
                 capability=snapshot(request) if request.purpose != 'introspection' else None,
                 source_refs=request.capability_refs,
+                session_id=getattr(request, "capability_session_id", ""),
                 visibility=({
                     'recall_ids': (list(dict.fromkeys(request_visibility.values()))
                                    if request_visibility is not None else None),
@@ -1564,8 +1566,12 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         if 'tool' in sources or request.tool_input:
             facts.append('本轮工具材料')
         request = bind(request, self, facts=facts, observation=current.visual_snapshot)
-        request = replace(request, capability_refs=tuple(dict.fromkeys((
-            *current.media_source_ids, *(i['input_id'] for i in request.input_items if i.get('input_id'))))))
+        # A bare text turn has no envelope. Its recall input revision is the original fact ID.
+        fact_id = current.recall_batch.request.input_revision if current.recall_batch else ""
+        request = replace(request, capability_session_id=current.source_session_id,
+                          capability_refs=tuple(dict.fromkeys(filter(None, (
+                              *current.media_source_ids, fact_id,
+                              *(i['input_id'] for i in request.input_items if i.get('input_id')))))))
         if getattr(self, 'voice_dialogue', None) is not None:
             request = self.voice_dialogue.request(request)
         visible, reference_map = (), {}
@@ -2223,18 +2229,30 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
     # 反思（内部活动，委托给反思系统）
     # ------------------------------------------------------------------
 
-    def reflect(self, subject_id: str, prompt: str, *, knowledge_gap: str = '') -> CognitiveContent:
+    def reflect(self, subject_id: str, prompt: str, *, knowledge_gap: str = '',
+                object_id: str | None = None) -> CognitiveContent:
         inner = self.reflection_executor.inner
-        target = inner if inner.mode() == 2 else self.reflection
+        if object_id is not None and (not object_id.strip() or not knowledge_gap.strip()):
+            raise ValueError("指定人物需要明确的待证缺口和有效的人物编号")
         if knowledge_gap.strip():
-            return target.reflect(subject_id, prompt, knowledge_gap=knowledge_gap.strip())
+            # Explicit pending questions need the durable revision chain even in
+            # legacy or shadow mode. Automatic discovery keeps its existing mode.
+            if inner.enabled:
+                return inner.reflect(subject_id, prompt, knowledge_gap=knowledge_gap.strip(),
+                                     object_id=object_id.strip() if object_id is not None else None)
+            if object_id is not None:
+                raise ValueError("当前自省入口不支持按人物续办")
+            return self.reflection.reflect(subject_id, prompt, knowledge_gap=knowledge_gap.strip())
+        target = inner if inner.mode() == 2 else self.reflection
         return target.reflect(subject_id, prompt)
 
     def revisit_introspection(self, subject_id: str, request_id: str, segment_id: str, *,
-                              stage: str = 'evidence', suggestion: str | None = None) -> IntrospectionRequest:
+                              stage: str = 'evidence', suggestion: str | None = None,
+                              resolve_knowledge_gap: bool = False) -> IntrospectionRequest:
         """把实际经历交回原题，按需登记为某条建议的采用或观察结果。"""
         return self.reflection_executor.inner.revisit(subject_id, request_id, segment_id,
-                                                     stage=stage, suggestion=suggestion)
+                                                     stage=stage, suggestion=suggestion,
+                                                     resolve_knowledge_gap=resolve_knowledge_gap)
 
     # -- 300 自省的宿主接口 -------------------------------------------------
     # 钩子只入队；真正跑模型的动作（drain）由宿主在两拍之间调，不进本轮关键路径。
@@ -2333,16 +2351,24 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                 source_ids=(),
             )
         )
-        history_text = "\n".join(
-            f"{item.kind.value}:{item.event_type}:{dict(item.content)}"
-            for item in recent_history
-        )
+        # History now also contains per-input receipts, internal identifiers
+        # and confirmation evidence. Keep those out of the legacy prompt.
+        def history_line(item):
+            details = {k: v for k, v in item.content.items()
+                       if k in ('text', 'content', 'label', 'mode', 'status', 'state', 'channel',
+                                'medium', 'route', 'response_mode', 'recall_status', 'epistemic_status',
+                                'open_question', 'waiting_for') and isinstance(v, str) and v}
+            if item.event_type == 'external_input' and isinstance(item.content.get('source'), str):
+                details['source'] = item.content['source']
+            return f"{item.kind.value}:{item.event_type}:{details}"
+
+        history_text = "\n".join(map(history_line, recent_history))
         from jshi.capabilities import bind, historical
         refs = [row.content.get('activity_id') for row in recent_history]
         response = self.cognition.generate(
             bind(ModelRequest(
                 purpose="reflection",
-                historical_capabilities=historical(self, subject_id, refs),
+                historical_capabilities=historical(self, subject_id, refs, activity_only=True),
                 input_text=f"{prompt}\n近期历史：\n{history_text}",
                 subject_state=current.subject_state,
                 context=tuple(
