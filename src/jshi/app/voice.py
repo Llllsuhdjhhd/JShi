@@ -35,7 +35,7 @@ from jshi.voice.audio_buffer import SessionAudio, read_segment
 from jshi.voice.delivery import DeliveryTracker
 from jshi.voice.identity import VoiceIdentities, attach_voiceprint
 from jshi.voice.interaction import InteractionFeedback
-from jshi.voice.jev import BatchDecision, InterruptDecision, VoiceJEV
+from jshi.voice.jev import VoiceJEV
 from jshi.subject.cancellation import TurnCancelled
 from jshi.voice.timing import input_stage, stage, report_safely
 
@@ -3325,73 +3325,64 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     continue
                 evidence = current[-1].speaker
                 active = self.delivery.snapshot().get("state") in {"playing", "paused", "queued"} or self.active_turn is not None
-                explicit_stop = any(not u.overlap and VoiceJEV().decide(self.subject_id, u.text, {}, {}).action == 'stop' for u in current)
-                busy = self.active_turn is not None and not explicit_stop
-                jev_calls = ()
-                items = ()
-                if explicit_stop:
-                    decision = InterruptDecision('stop', 'explicit stop')
-                else:
-                    judged_sources = tuple(current)
-                    judged_versions = {u.input_id: self.input_records.get(u.input_id, {}).get('revision_version', 0)
-                                       for u in current}
-                    judged = await self.entry_scheduler.run(current,
-                        lambda: self._judge(current, evidence, any(u.overlap for u in current)))
-                    work_task = self.entry_scheduler.work_task
-                    if work_task and not work_task.done() and self.entry_scheduler.applies():
-                        # Its effect on old work must land before this batch is queued.
-                        await asyncio.shield(work_task)
-                    if self._epoch_current(input_epoch, {u.input_id for u in current}):
-                        input_epoch = self.epoch
-                    effect = self.entry_scheduler.take_effect()
-                    if generation != self.input_generation:
-                        continue
-                    if effect and effect.grade == 'restart':
-                        self.premise_changed = True
-                    elif effect and effect.kind == 'reapprove':
-                        self.premise_changed = False
-                    if effect and effect.kind == 'cancel':
-                        await self.apply_schedule_effect(effect)
-                        continue
-                    if effect and effect.kind == 'capped':
-                        self.entry_scheduler.deferred_group = {**group, 'queued': 0}
-                        continue
-                    if effect and effect.resume:
-                        await self.apply_schedule_effect(effect)
-                    if generation != self.input_generation:
-                        continue
-                    if judged is None:
-                        # Transfer queue accounting along with the original speech.
-                        # The latest input may supersede some rows; existing source checks remove those.
-                        self.judge_pending.appendleft(group)
-                        group = {**group, 'queued': 0}
-                        self.judge_ready.set()
-                        continue
-                    decision, record, items = judged
-                    if input_epoch != self.epoch and record.get("applied_epoch") != self.epoch:
-                        continue  # A newer control invalidated this batch.
-                    if record.get('judged') and not record.get('stale_causes') and not record.get('model_error'):
-                        for u in judged_sources:
-                            if u.input_id in self.input_records:
-                                self.input_records[u.input_id]['last_judged_revision_text'] = u.text
-                                self.input_records[u.input_id]['last_judged_revision_version'] = judged_versions[u.input_id]
-                    record['collection_complete'] = expression_complete
-                    record['collection_trigger'] = collection_trigger
-                    record['collected_chars'] = sum(ch.isalnum() for u in current for ch in u.text)
-                    current = self._apply_attribution(current, items, persist=not bool(record.get('direct_reply')))
-                    current = self._latest_utterances(current)
-                    if not current:
-                        continue
-                    await self._publish_attribution(current, items, record)
-                    jev_calls = (record,)
-                # Publish only after entry judgment/rule completion. Background
-                # snapshots must never race ahead of this batch's first JEV.
+                busy = self.active_turn is not None
+                judged_sources = tuple(current)
+                judged_versions = {u.input_id: self.input_records.get(u.input_id, {}).get('revision_version', 0)
+                                   for u in current}
+                judged = await self.entry_scheduler.run(current,
+                    lambda: self._judge(current, evidence, any(u.overlap for u in current)))
+                work_task = self.entry_scheduler.work_task
+                if work_task and not work_task.done() and self.entry_scheduler.applies():
+                    # Its effect on old work must land before this batch is queued.
+                    await asyncio.shield(work_task)
+                if self._epoch_current(input_epoch, {u.input_id for u in current}):
+                    input_epoch = self.epoch
+                effect = self.entry_scheduler.take_effect()
+                if generation != self.input_generation:
+                    continue
+                if effect and effect.grade == 'restart':
+                    self.premise_changed = True
+                elif effect and effect.kind == 'reapprove':
+                    self.premise_changed = False
+                if effect and effect.kind == 'cancel':
+                    await self.apply_schedule_effect(effect)
+                    continue
+                if effect and effect.kind == 'capped':
+                    self.entry_scheduler.deferred_group = {**group, 'queued': 0}
+                    continue
+                if effect and effect.resume:
+                    await self.apply_schedule_effect(effect)
+                if generation != self.input_generation:
+                    continue
+                if judged is None:
+                    # Transfer queue accounting along with the original speech.
+                    # The latest input may supersede some rows; existing source checks remove those.
+                    self.judge_pending.appendleft(group)
+                    group = {**group, 'queued': 0}
+                    self.judge_ready.set()
+                    continue
+                decision, record, items = judged
+                if input_epoch != self.epoch and record.get("applied_epoch") != self.epoch:
+                    continue  # A newer control invalidated this batch.
+                if record.get('judged') and not record.get('stale_causes') and not record.get('model_error'):
+                    for u in judged_sources:
+                        if u.input_id in self.input_records:
+                            self.input_records[u.input_id]['last_judged_revision_text'] = u.text
+                            self.input_records[u.input_id]['last_judged_revision_version'] = judged_versions[u.input_id]
+                record['collection_complete'] = expression_complete
+                record['collection_trigger'] = collection_trigger
+                record['collected_chars'] = sum(ch.isalnum() for u in current for ch in u.text)
+                current = self._apply_attribution(current, items, persist=not bool(record.get('direct_reply')))
+                current = self._latest_utterances(current)
+                if not current:
+                    continue
+                await self._publish_attribution(current, items, record)
+                jev_calls = (record,)
+                # Background snapshots must not race ahead of this batch's entry judgment.
                 await asyncio.to_thread(self.process.tool_service.observe_utterances, self.subject_id, current)
                 if generation != self.input_generation:
                     continue
-                record = jev_calls[-1] if jev_calls else {}
-                proceed, stopped = await self._settle_judgment(current, decision, record, items,
-                                                              origin='speech', explicit_stop=explicit_stop)
+                proceed, stopped = await self._settle_judgment(current, decision, record, items, origin='speech')
                 if generation != self.input_generation:
                     continue
                 if not proceed:

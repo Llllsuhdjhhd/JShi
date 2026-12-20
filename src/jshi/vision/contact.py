@@ -138,20 +138,23 @@ def visual_cue(environment):
     return ''
 
 
-def contact_context(cue):
+def contact_context(cue, *, presence_change='', initial=False, changed=False):
     raw = (cue or '').strip()
-    if '检测到人' in raw or '入镜' in raw:
+    if presence_change in ('detected', 'recognized_again'):
         trigger = '人物重新入镜'
         question = '刚有人重新回到镜头前，结合旧环境场与之前聊过的话，现在该如何自然打招呼或接上？'
-    elif '首次' in raw:
+    elif presence_change == 'not_detected':
+        trigger = '未检测到人'
+        question = '结合本次采样和交往经过，能确认什么变化，对当前交谈有什么影响？'
+    elif initial:
         trigger = '首次照面'
         question = '刚看清眼前现场，结合画面里是否有人在场，现在是否适合自然打招呼？'
-    elif '现场出现变化' in raw:
+    elif changed:
         trigger = '现场明显变化'
         question = '眼前画面刚发生明显变化，现在是否需要自然反应或确认一下？'
     else:
-        trigger = '面向匠石互动'
-        question = '对方刚才明显面向我做出了互动举动，我现在该如何得体回应？'
+        trigger = '现场观察'
+        question = '结合现场和此前交谈，谁在向谁表达，这次观察是否需要回应？'
     payload = {
         '触发': trigger,
         '眼前刚发生': raw,

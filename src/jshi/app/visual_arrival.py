@@ -606,10 +606,13 @@ class VisualArrival:
                 ttl = float(VISUAL_CONTACT_SECONDS)
             if ready_watch is not None and cue == w_cue:
                 ttl = max(ttl, float(VISUAL_CONTACT_SECONDS), 20.0)
-            context = cue if (spatial_turn or is_field_question) else contact_context(cue)
+            presence = (environment.get('field') or {}).get('presence_change')
+            context = cue if (spatial_turn or is_field_question) else contact_context(
+                cue, presence_change=presence, initial=environment.get('reason') == 'initial',
+                changed=environment.get('change_degree') == 'high')
             if ttl > 0:
                 wakes = conversation.wakeups if conversation else self.text_wakes
-                transition = {'presence_change': True} if (environment.get('field') or {}).get('presence_change') else {}
+                transition = {'presence_change': True} if presence else {}
                 watch_urgent = {'urgent': True} if returning or (ready_watch is not None and cue == context) else {}
                 wakes.offer('visual_contact', envelope.input_id, context,
                             fingerprint=field_q_fp or environment['frame'], snapshot=environment['id'], ttl=ttl,

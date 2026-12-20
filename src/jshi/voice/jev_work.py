@@ -28,15 +28,16 @@ PLAYBACK_TASK = ('对这次列出的待播或正在交付的表达，work_playba
                  'pause暂停让话并保留接回机会、stop撤下尚未交付的部分。已说出的内容按播放回执保留。')
 INTERRUPTION_TASK = (
     '把这次输入和被打断的表达放在一起判断。先看谁对谁说了什么、已经确认播完哪几句，再决定怎样回应。'
-    '对方嫌啰嗦、要求停下或换了话题，可以结束旧答。补充条件可以修订，暂时插话也可以让话后再接。'
+    '结合上下文辨明新输入的对象和用意，分别判断旧事项、播放和这次回应。同一句话可能有不同用意，不按字面套用处理方式。'
     '打断本身不产生补答义务。只开始播放的句子无法确定听到了哪几个字。'
 )
 VISUAL_INTERRUPT_TASK = (
     'quiet只表示本次看图不另开口。慢思考仍在处理时也可能已经开播，当前表达与播放回执优先。'
     '继续注视、停留、嘴唇微张、同场无变化、旧观察或仅想等对方说话，都不足以打断。'
-    '只有明确向你示停或要求让话、受话人明确离场、出现必须立即处理的危险，才可凭视觉暂停或停止播放、暂放或撤改正在处理的语音或文字回答。'
-    '这时填写work_interrupt，kind选gesture、departure或urgent，quote从“可核对的当前观察”逐字摘取能证明该变化的动作或事件，reason说明为何现在必须让话或停下。'
-    '依据不足时保持原事项和播放现状，不自行恢复先前暂停的表达。'
+    '结合受话人、当前表达和完整观察，判断这次变化是否必须立即打断。核对否定、推测、旁人动作与先后顺序，只有充分的新依据才可打断。'
+    '干预现有交谈时填写work_interrupt，evidence填“可核对的当前观察”中本次请求的O号，reason说明这条观察与交谈对象的关系和现在必须采取行动的理由。'
+    'effect选interrupt表示必须打断播放或暂放、撤改在办回答，respond表示保持原回答但有独立的新互动需要开口，resume表示先前暂放或暂停的条件已解除。'
+    '用work_updates和work_playback给出相应处置。依据不足时省略work_interrupt，保持原事项和播放现状，不自行恢复先前暂停的表达。'
 )
 RECHECK_TASK = (
     '仍需重新判断的原话曾经等待旧答。按当时原意、实际交付的内容和眼下的交往，重新决定还需要如何接手。'
@@ -103,10 +104,10 @@ def handoff_instruction(material, schema, *, input_refs, speech=False):
         notes.append(VISUAL_INTERRUPT_TASK)
         schema['properties']['work_interrupt'] = {
             'type': 'object', 'properties': {
-                'kind': {'type': 'string', 'enum': ['gesture', 'departure', 'urgent']},
-                'quote': {'type': 'string', 'minLength': 2, 'maxLength': 120},
+                'effect': {'type': 'string', 'enum': ['interrupt', 'respond', 'resume']},
+                'evidence': {'type': 'string', 'pattern': '^O[1-9][0-9]*$'},
                 'reason': {'type': 'string', 'minLength': 1, 'maxLength': 120}},
-            'required': ['kind', 'quote', 'reason'], 'additionalProperties': False}
+            'required': ['effect', 'evidence', 'reason'], 'additionalProperties': False}
     if '待判断的播放状态' in material or '近期表达中断' in material:
         notes.append(INTERRUPTION_TASK)
     if '写场交接记录' in material:

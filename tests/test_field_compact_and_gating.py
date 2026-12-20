@@ -803,8 +803,11 @@ def test_contact_context_and_event_driven_initial_greeting(tmp_path, monkeypatch
     assert msg.startswith('【即时视觉处境问题】')
     blob = msg.split('【即时视觉处境问题】', 1)[1].split('\n', 1)[0]
     data = json.loads(blob)
-    assert data['触发'] == '面向匠石互动'
+    assert data['触发'] == '现场观察'
     assert data['眼前刚发生'] == '朝镜头挥手示意'
+    assert '人物重新入镜' not in contact_context('未检测到人，未观察到重新入镜', presence_change='not_detected')
+    assert '人物重新入镜' not in contact_context('检测到人')
+    assert '人物重新入镜' in contact_context('本轮观测', presence_change='detected')
 
     now = [2000.0]
     monkeypatch.setattr('jshi.app.visual_arrival.time', lambda: now[0])

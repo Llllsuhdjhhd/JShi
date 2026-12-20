@@ -35,18 +35,6 @@ JEV_GATE_FALLBACK_RESERVE_S = 3.5
 _FALLBACK_EXECUTOR: ThreadPoolExecutor | None = None
 
 
-def promote_withheld_stop(record: dict, playing: bool) -> bool:
-    """The entry model heard a stop but kept playback only because the addressee was unknown."""
-    if not playing or record.get('control') != 'keep' or record.get('route') not in {'background', 'wait'}:
-        return False
-    text = str(record.get('decision_reason') or record.get('reason') or '')
-    if any(mark in text for mark in ('不是停', '并未要求停', '没有要求停', '不构成停', '未要求停', '引用')):
-        return False
-    heard = '停说' in text or '要求停止' in text or '停止当前' in text
-    withheld = any(mark in text for mark in ('不明', '未知', '拿不准'))
-    return heard and withheld
-
-
 def _jev_fallback_executor() -> ThreadPoolExecutor:
     """Lazily shared pool for hard-deadline Qwen fallback waits (sync gate, no asyncio)."""
     global _FALLBACK_EXECUTOR
@@ -871,10 +859,8 @@ class VoiceJEV:
         joined = "\n".join(texts)
         speaker = batch[-1].get("speaker") or {} if batch else {}
         rules = VoiceJEV().decide(subject_id, joined, speaker, delivery, overlap=overlap)
-        if batch and all(row.get('source') in {'web_text', 'visual_environment'} for row in batch) and rules.action != 'stop':
+        if batch and all(row.get('source') in {'web_text', 'visual_environment'} for row in batch):
             rules = InterruptDecision('respond', '已封装的文字或观察输入', rules.claimed_name)
-        if rules.action == "stop" and rules.reason == "explicit stop":
-            return BatchDecision("stop", rules.reason, self._items_for(batch, "no", "明确停止"), rules.claimed_name, True)
         if overlap:
             # Overlap weakens identity evidence; it does not make speech unrelated.
             batch = [{**row, 'who': 'unknown', 'candidates': [], 'overlap': True,

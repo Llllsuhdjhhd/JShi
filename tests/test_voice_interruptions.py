@@ -7,7 +7,7 @@ import pytest
 from jshi.app.voice import VoiceConversation
 from jshi.models import ResponseItem
 from jshi.models.prompt import build_user
-from jshi.voice.interruptions import current_observations, verified_interrupt
+from jshi.voice.interruptions import current_observations, reviewed_intervention
 from jshi.voice.jev import VoiceJEV
 from jshi.voice.volc import Transcript
 from tests.test_jev_split_modes import Model, entry, preparation, run as quick
@@ -15,20 +15,26 @@ from tests.test_slow_work_delivery import question
 from tests.test_voice import FakeCloud, process
 
 
-@pytest.mark.parametrize('end', [True, False], ids=['stop_without_finishing', 'redirect_to_main'])
+@pytest.mark.parametrize(('disposition', 'cause'), [
+    ('end', '太啰嗦了，别说了。'),
+    ('hold', '匠石，先说说明天怎么安排？'),
+    ('revise', '匠石，我刚才说的是另外一个意思。'),
+    ('hold', '匠石，我刚才说的是另外一个意思。'),
+])
 @pytest.mark.parametrize('audio', [True, False], ids=['speech', 'typed'])
-def test_interruption_keeps_original_question_cause_and_only_acknowledged_progress(process, end, audio):
+def test_interruption_keeps_original_question_cause_and_only_acknowledged_progress(process, disposition, cause, audio):
     async def run():
         events = []
-        cause = '太啰嗦了，别说了。' if end else '匠石，先说说明天怎么安排？'
+        end = disposition == 'end'
+        revise = disposition == 'revise'
 
         async def send(message):
             events.append(message)
 
         def judge(request):
             result = entry('background' if end else 'prepare', 'stop' if end else 'redirect',
-                           work_updates={'W1': 'end' if end else 'hold'}, work_target='',
-                           work_playback='stop' if end else 'pause', front=None if end else preparation())
+                           work_updates={'W1': disposition}, work_target='W1' if revise else '',
+                           work_playback='stop' if end or revise else 'pause', front=None if end else preparation())
             schema = json.loads(request.system_extra.split('JSON Schema：')[-1])['properties']['items']['items']['properties']
             if audio:
                 result['items'][0].update(person='unknown', certainty='unknown', why='声音来源待核对')
@@ -78,12 +84,17 @@ def test_interruption_keeps_original_question_cause_and_only_acknowledged_progre
                 assert work.closed and c.delivery.current.state == 'stopped'
                 assert not process.cognition.requests
             else:
-                assert work.disposition == 'hold' and not work.closed
+                assert work.disposition == disposition and work.closed == revise
+                if revise:
+                    assert c.slow_work.current['W1'].version == 2
+                else:
+                    assert c.slow_work.current['W1'] is work and 'W2' in c.slow_work.current
                 main = next(r for r in process.cognition.requests if r.purpose == 'subject_activity')
                 assert '近期表达中断' in build_user(main) and '句内进度未知' in build_user(main)
                 assert c.delivery.current.reply_id != rid
                 assert [e['type'] for e in events if e.get('reply_id') == rid
-                        and e['type'] in ('pause', 'stop', 'resume')] == ['pause', 'stop']
+                        and e['type'] in ('pause', 'stop', 'resume')] == (
+                            ['stop'] if revise and not audio else ['pause', 'stop'])
             for mode in ('split', 'combined'):
                 _, following = quick(mode, delivery={'state': 'idle', '近期表达中断': recent})
                 packet = following.requests[0]
@@ -95,21 +106,28 @@ def test_interruption_keeps_original_question_cause_and_only_acknowledged_progre
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(('kind', 'quote', 'observation', 'allowed'), [
-    ('gesture', '注视镜头', '他注视镜头', False),
-    ('gesture', '举手示意暂停', '他抬起手问好', False),
-    ('gesture', '手掌朝向镜头', '手掌朝向镜头挥手问候', False),
-    ('gesture', '举手示意暂停', '未见其他人，他举手示意暂停。', True),
-    ('departure', '离开', '他没离开。', False),
-    ('departure', '已离场', '不能确认已离场。', False),
-    ('departure', '离开', '旁人离开了。', False),
-    ('departure', '已离场', '交谈对象已离场。', True),
-    ('urgent', '摔倒', '对方突然摔倒。', True),
-    ('urgent', '摔倒', '看上去可能摔倒了。', False),
+@pytest.mark.parametrize('invalid', [
+    None, {}, {'effect': 'gesture'}, {'effect': ['interrupt']},
+    {'evidence': 'O2'}, {'evidence': '举手示意暂停'}, {'evidence': ['O1']},
+    {'reason': '  '}, {'reason': 'x' * 121}, {'quote': '示意暂停'},
 ])
-def test_visual_evidence_must_match_a_clear_current_event(kind, quote, observation, allowed):
-    proof = {'kind': kind, 'quote': quote, 'reason': '需要立即让话或停下'}
-    assert verified_interrupt(proof, [observation]) is allowed
+def test_visual_intervention_requires_a_structured_decision_with_a_current_reference(invalid):
+    observations = {'O1': '站在后面的人举手示意暂停。'}
+    valid = {'effect': 'interrupt', 'evidence': 'O1', 'reason': '当事人请求接过话轮。'}
+    if invalid:
+        invalid = {**valid, **invalid}
+    assert reviewed_intervention(invalid, observations) is None
+    assert reviewed_intervention({'reason': '已离场，要求暂停'}, observations) is None
+    assert reviewed_intervention(valid, {}) is None
+
+
+def test_visual_reference_identifies_the_entire_observation_without_keyword_filtering():
+    facts = current_observations({'frame': 'f', 'description': '他没离开。',
+                                  'field': {'contact': '他把指尖贴在唇边。'}}, {'frame': 'f'}, {})
+    assert facts == {'O1': '他没离开。', 'O2': '他把指尖贴在唇边。'}
+    proof = {'effect': 'interrupt', 'evidence': 'O2', 'reason': '对方按约定示意我先安静。'}
+    assert reviewed_intervention(proof, facts) == {
+        'effect': 'interrupt', 'quote': facts['O2'], 'reason': proof['reason']}
 
 
 @pytest.mark.parametrize('already_paused', [True, False])
@@ -182,5 +200,5 @@ def test_older_visual_description_cannot_authorize_interruption():
     old = {'frame': 'old', 'description': '举手示意暂停', 'field': {'contact': '举手示意暂停'}}
     field = {'本帧所见': '桌上有水杯', '背景依据': {'范围': '包含本次最新采样'},
              '发起审视时的较早观察': '举手示意暂停'}
-    assert current_observations(old, {'frame': 'new'}, field) == ['桌上有水杯']
+    assert current_observations(old, {'frame': 'new'}, field) == {'O1': '桌上有水杯'}
     assert not current_observations(dict(old, frame='new', description_frame='old'), {'frame': 'new'}, {})

@@ -30,7 +30,7 @@ def test_legacy_delivery_close_does_not_refresh_old_playback(tmp_path):
     assert state.recent('stone',cutoff=2000001,session='new')==[]
     assert state.recent('stone',cutoff=1002000,session='new')[0]['scope']=='previous_session'
 from jshi.voice.direct_reply import reply_state
-from jshi.voice.jev import VoiceJEV, promote_withheld_stop
+from jshi.voice.jev import VoiceJEV
 from jshi.voice.volc import Transcript
 from tests.test_voice import FakeCloud, Model, process
 
@@ -367,11 +367,54 @@ def test_reply_target_name_never_shows_the_internal_id():
     assert VoiceConversation.reply_target_name(talk, '') == '现场'
 
 
-def test_withheld_stop_is_promoted_only_while_playback_is_active():
-    reason = '两句均为插话，涉停说含义但对象与是否指向匠石不明，先保留背景。'
-    kept = {'control': 'keep', 'route': 'background', 'decision_reason': reason}
-    assert promote_withheld_stop(kept, True)
-    assert not promote_withheld_stop(kept, False)
-    assert not promote_withheld_stop({**kept, 'route': 'main'}, True)
-    quoted = {'control': 'keep', 'route': 'background', 'decision_reason': '这是引用别人的停说，对象不明'}
-    assert not promote_withheld_stop(quoted, True)
+@pytest.mark.parametrize('control, playback, expected', [
+    ('keep', None, 'playing'),
+    ('stop', None, 'stopped'),
+    ('keep', 'continue', 'playing'),
+    ('keep', 'pause', 'paused'),
+    ('stop', 'stop', 'stopped'),
+])
+def test_identical_speech_and_reason_follow_structured_playback_decision(process, control, playback, expected):
+    from tests.test_jev_split_modes import Model as EntryModel, entry
+    from tests.test_slow_work_delivery import question
+
+    async def run():
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        # Deliberately keep both the transcript and the explanation identical.
+        text = '你先等一下'
+        result = entry('background', control, interaction='none', front=None,
+                       decision_reason='话中有停说含义，具体对象不明。',
+                       items=[dict(i=1, person='unknown', certainty='unknown', why='来声不明')])
+        if playback:
+            result.update(work_updates={'W1': 'keep'}, work_target='', work_playback=playback)
+        model = EntryModel([result])
+        voice = VoiceConversation(process, 'stone', FakeCloud(), send,
+                                  jev=VoiceJEV(model, mode='split', fallback_models=[]))
+        try:
+            key = (voice.epoch, 1)
+            if playback:
+                voice.slow_work.open(key, question('今天怎么安排？', 'prior'))
+            await voice._start_plan((ResponseItem('verbal', '先去古镇。', ('lux-id',)),), 'lux-id', voice.epoch, key)
+            await asyncio.wait_for(asyncio.shield(voice.tts_task), 3)
+            reply = voice.delivery.current
+            await voice.acknowledge({'reply_id': reply.reply_id, 'segment': 0, 'phase': 'started'})
+            await voice.accept(Transcript(text, 'A', 0, 1000, True))
+            await asyncio.wait_for(voice.queue.join(), 3)
+            await asyncio.wait_for(voice.turn_queue.join(), 3)
+            requests = [r for r in model.requests if r.purpose == 'voice_jev_entry']
+            assert len(requests) == 1 and text in requests[0].input_text
+            verdict, = [m for m in sent if m['type'] == 'jev_completeness']
+            assert not verdict['failed'] and verdict['control'] == control
+            assert reply.state == expected
+            commands = [m['type'] for m in sent if m.get('reply_id') == reply.reply_id
+                        and m['type'] in {'stop', 'pause', 'resume'}]
+            assert commands == {'playing': [], 'stopped': ['stop'], 'paused': ['pause']}[expected]
+            assert not process.cognition.requests
+        finally:
+            await voice.close()
+
+    asyncio.run(run())

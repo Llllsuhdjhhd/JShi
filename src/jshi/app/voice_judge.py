@@ -176,7 +176,7 @@ class VoiceJudgmentMixin:
             self.slow_work.finish(self.reply_epochs.get(reply_id), calculation=False)
             await self.emit('stop', reply_id=reply_id, reason_id='reviewed_playback')
 
-    async def _settle_judgment(self, current, decision, record, items, *, origin, explicit_stop=False):
+    async def _settle_judgment(self, current, decision, record, items, *, origin):
         """Apply semantic control before the caller handles playback and queue ownership."""
         control = record.get('control')
         if origin == 'typed' and not control and decision.action == 'stop':
@@ -186,11 +186,7 @@ class VoiceJudgmentMixin:
         valid_judgment = bool(record.get('judged') and not record.get('stale_causes')
                               and not record.get('failure_kind') and not record.get('timed_out')
                               and not record.get('work_error'))
-        if explicit_stop and self.slow_work.material(ids):
-            await self.settle_slow_work(ids, {}, defer_flush=True)
-            await self.apply_reviewed_playback(self.delivery.snapshot().get('reply_id'), 'stop', ids=ids, utterances=current)
-            return False, False
-        if (not record.get('reviewed_work') and not valid_judgment and not explicit_stop
+        if (not record.get('reviewed_work') and not valid_judgment
                 and any(iid in self.waiter_rechecks for iid in ids)):
             # The old work has closed. A failed recheck still owns these inputs;
             # forwarding them through the ordinary fail-open path could answer twice.
@@ -268,12 +264,10 @@ class VoiceJudgmentMixin:
             rechecks = {iid: material[0] for iid in ids if (material := self.waiter_recheck_material((iid,)))}
             if rechecks:
                 record['waiter_handoff'] = rechecks
-        self._finish_waiter_rechecks(current, valid=valid_judgment or explicit_stop)
+        self._finish_waiter_rechecks(current, valid=valid_judgment)
         if origin == 'speech':
             self._remember_scene_participation(current, items, record, valid=valid_judgment)
-            self._capture_jev_inputs(current, items, entry_status='rule' if explicit_stop else None)
-        else:
-            self._capture_jev_inputs(current, items)
+        self._capture_jev_inputs(current, items)
         if origin == 'typed':
             await self._publish_attribution(current, items, record)
         elif record.get('judged') and not record.get('stale_causes') and not record.get('failure_kind'):
@@ -1181,15 +1175,6 @@ class VoiceJudgmentMixin:
                             'text':u.text,'source':u.speaker.method})
 
         record['reason'] = decision.reason
-        playing = self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'} or self.active_turn is not None
-        from jshi.voice.jev import promote_withheld_stop
-        if promote_withheld_stop(record, playing):
-            record['stop_promoted'] = True
-            record['control'] = 'stop'
-            record['route'] = 'background'
-            record['action'] = 'stop'
-            decision = InterruptDecision('stop', record['decision_reason'] or 'withheld stop')
-            result = replace(result, control='stop', action='stop', route='background', reason=decision.reason)
         ids = {u.input_id for u in judgment.utterances}
         claim = getattr(self, '_early_claim', None)
         early_handled = bool(
@@ -1438,7 +1423,7 @@ class VoiceJudgmentMixin:
         heard = recent_episode(list(self.played_history), cutoff)
         return context, "\n".join(f"{(cutoff-r['at'])/1000:.1f}秒前已播：{r['text']}" for r in heard)
 
-    def _capture_jev_inputs(self, current, items=(), *, entry_status=None):
+    def _capture_jev_inputs(self, current, items=()):
         marks = {r.n: r for r in items}
         evidence_rows = self._jev_batch(current)
         for n, u in enumerate(current, 1):
@@ -1461,7 +1446,7 @@ class VoiceJudgmentMixin:
             row = {"p": code, "text": u.text, "at": u.received_at_ms, "basis": u.speaker.method,
                    "status": u.speaker.status, "track": u.speaker.track_id, "input_id": u.input_id,
                    "recorded_end_at_ms":u.recorded_end_at_ms,
-                   "entry_status": entry_status or ('completed' if n in marks and marks[n].speaker_pick else 'failed'),
+                   "entry_status": 'completed' if n in marks and marks[n].speaker_pick else 'failed',
                    "voice": evidence_rows[n-1]['voice_evidence'],
                    "joint_evidence": evidence_rows[n-1].get('joint_evidence',{}),
                    "candidates": [{"p": c['who'],

@@ -166,7 +166,7 @@ def fast_thinking(text, docs):
     labels = ('有在途事项', '有待判断的播放', '待判断播放或近期中断', '有写场记录', '收到仍需判断的原话')
     additions = [part(label + ' · System', body, optional=True) for label, body in zip(labels, appendix)]
     progress = 'W 号与版本都对应当前播放时，才更新在途卡的播放进度。'
-    playback = progress + '有待判断的播放状态或近 120 秒内的中断时，追加一次中断判断。旁聊只解除本次临时暂停。'
+    playback = progress + '有待判断的播放状态或近 120 秒内的中断时，追加一次中断判断。旁聊只解除本次临时暂停。按结构化决定执行，不按理由用词改判。'
     split_system, split_material = fenced(text, '组包模板 · 环境场与待整理证据 · 常规入口')
     merged_system, merged_material = fenced(text, '组包模板 · 环境场与待整理证据 · 合并入口')
     prep = native_prepare(docs['P10-100.0'])
@@ -318,7 +318,7 @@ def current_requests(repo, code, text, overview, docs):
         branches = fenced(text, '同轮接话与修订')
         interruptions = fenced(text, '语音会话中的近期中断')
         for item in rendered:
-            item['condition'] += '语音会话按需附最近 120 秒内最多两次中断，不推定对方听到。'
+            item['condition'] += '语音会话按需附最近 120 秒内最多两次中断，视觉依据保留当时的观察原文，不推定对方听到。'
             item['parts'].append(part('User · 近期表达中断', first(interruptions), optional=True))
             item['condition'] += '本轮支持留心操作时，答应视觉约定就同轮登记。区分介绍人和本人，没有保存回执不承诺已保存。'
             if '主动' in item['label']:
@@ -352,14 +352,17 @@ def current_requests(repo, code, text, overview, docs):
                        condition='仅发 User。展开的 Schema 对应所列条件，实际约束随本批材料生成。')]
     if code == 'P10-27.0':
         interrupt = ('有在办语音或文字回答，或在途事项有可控播放时，核对当前采样。'
-                     '按 W 号和版本对齐播放进度。视觉要求打断须给出 work_interrupt。'
-                     '留心采样已失效、早于起播或播放已变化时不打断。持续注视不恢复暂停。')
+                     '按 W 号和版本对齐播放进度。模型用 work_interrupt 引用当次 O 号，选择 interrupt、respond 或 resume。'
+                     '采样已失效、早于起播或播放已变化时保留原状。视觉触发问题按采样状态选用。')
         for item in rendered:
             if '在途回答' in item['label']:
                 item['condition'] += interrupt
         return rendered + [choice('条件与可选材料', part('System', after(overview, 'P10-27.1 system 全文')),
                        part('User', after(overview, 'P10-27.2 user 是一份 JSON')),
                        part('User · 面孔登记', after(overview, '在 user 正文前核对现有关联'), optional=True),
+                       *(part('User · 关注线索 · ' + name, body, optional=True)
+                         for name, body in zip(('人物重新入镜', '未检测到人', '首次照面', '现场明显变化', '现场观察'),
+                                               fenced(text, '即时视觉处境问题'))),
                        part('User · 语音参与判断', first(fenced(text, '语音参与判断怎样进入这次视觉审视')), optional=True),
                        part('User · 同场邻近发言', first(fenced(text, '同场邻近发言的组包条件')), optional=True),
                        part('User · 留心提醒与人物变化', first(fenced(text, '留心提醒与人物变化')), optional=True),
