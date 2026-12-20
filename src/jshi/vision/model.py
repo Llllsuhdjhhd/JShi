@@ -193,7 +193,7 @@ class VisionModel:
     # Existing face-review integrations use this name.
     local_face_route = local_vision_route
 
-    def compare_face(self, live, reference):
+    def compare_face(self, live, reference, *, timeout=None):
         """Compare two aligned face crops on loopback without proxy, redirect or fallback."""
         from http.client import HTTPConnection, HTTPSConnection
         from jshi.simplified import LANGUAGE_RULE
@@ -217,7 +217,8 @@ class VisionModel:
                        'name':'face_comparison', 'strict':True, 'schema':schema}}}
         host = '127.0.0.1' if url.hostname == 'localhost' else url.hostname
         connection = HTTPSConnection if url.scheme == 'https' else HTTPConnection
-        client = connection(host, url.port, timeout=self.config.timeout_seconds)
+        limit = self.config.timeout_seconds if timeout is None else min(timeout, self.config.timeout_seconds)
+        client = connection(host, url.port, timeout=limit)
         path = url.path.rstrip('/')
         if not path.endswith('/chat/completions'):
             path += '/chat/completions'

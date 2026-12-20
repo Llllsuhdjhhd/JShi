@@ -6,6 +6,7 @@ import logging
 import sqlite3
 from contextlib import nullcontext
 from dataclasses import replace
+from functools import partial
 from time import monotonic, time
 from jshi.capabilities import available_screen_actions, face_observation
 from jshi.models import ResponsePlan
@@ -593,6 +594,13 @@ class VoiceSceneResponseMixin:
             proofs = []
             options = {'on_work': lambda *decision: decisions.append(decision),
                        'on_assignment': lambda *value: assignments.append(value)} if isinstance(gate, VoiceJEV) else {}
+            # Keep playback decisions on their existing low-latency path. The dedicated
+            # reviewer opens the two crops locally, never as general conversation media.
+            if (options and not cards and not during_work and watch_id is None
+                    and playback.get('state') not in {'playing', 'paused', 'queued'}
+                    and getattr(vision, 'people', None) and getattr(vision, 'face_review', None)):
+                options['face_review'] = partial(vision.face_review.for_scene, self.subject_id, sample['frame'],
+                                                 vision.people, self.process.profiles)
             if options and '可核对的当前观察' in material:
                 options['on_interrupt'] = proofs.append
             writers = getattr(self.process, 'field_writers', None)

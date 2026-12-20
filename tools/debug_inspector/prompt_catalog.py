@@ -260,6 +260,13 @@ def rems_prompt(repo, code):
     return []
 
 
+SCENE_FACE_CONDITION = (
+    '当前现场没有在途事项、排队、播放或暂停，也没有回看留心事项。单人同轨，缺少可靠归属，'
+    '最近实测距本帧不超过 2.5 秒，距复核不超过 6 秒。已确认库最高余弦相似度至少 0.30，有第二人时还须领先配置差值（默认 0.08）。'
+    '本机 MLX 视觉模型有空位且冷却已过时，至多比一次，最多等待 2 秒且不超过快思考预算的四分之一。'
+)
+
+
 def current_requests(repo, code, text, overview, docs):
     prefix = code + ' 请求 · '
     variants = []
@@ -339,10 +346,17 @@ def current_requests(repo, code, text, overview, docs):
         schema = first(fenced(text, '输出 Schema'))
         return [choice('手动比较', part('User · 指令', first(body)), part('本机输出 Schema', schema, optional=True),
                        condition='手动指定两张照片。文字后依次附当前图、较早图。')]
-    if code in ('P10-25.0', 'P10-26.0'):
-        content = blocks(overview)[1]
-        label = 'User · 文字，随后依次附当前脸和参考脸 JPEG' if code == 'P10-25.0' else 'User · 文字与逐图附件'
-        return [choice('当前请求', part(label, content))]
+    if code == 'P10-25.0':
+        request = part('User · 文字，随后依次附实测人脸和登记照 JPEG', blocks(overview)[1])
+        return [
+            choice('后台候选复核', request,
+                   condition='分数接近门槛或候选难分时，本机最多复核两人，每次各比一对图。仅一项支持且其余都不符时给原帧补入暂定候选。'),
+            choice('视觉快思考单次复核', request, condition=SCENE_FACE_CONDITION +
+                   '只比最相似的一张已确认登记照，返回支持、不符或看不清。登记照限本机使用，本次复核不写档。',
+                   links=[('P10-27.0', '查看视觉快思考收到的文字')]),
+        ]
+    if code == 'P10-26.0':
+        return [choice('当前请求', part('User · 文字与逐图附件', blocks(overview)[1]))]
     if code == 'P10-28.0':
         label = 'User · 文字与分组原图' if code == 'P10-28.0' else 'User · 指令与材料 JSON'
         user, schema = blocks(overview)[:2]
@@ -357,6 +371,12 @@ def current_requests(repo, code, text, overview, docs):
         for item in rendered:
             if '在途回答' in item['label']:
                 item['condition'] += interrupt
+            elif item['label'].startswith('本轮人脸复核'):
+                item['links'] = [('P10-25.0', '查看本机双图请求')]
+                item['condition'] = SCENE_FACE_CONDITION + (
+                    '支持时才列候选人物。受话依据和同期声音无冲突，才允许用“核对”提问，问句只用一次 {称呼}。不能据此认定发言人或写档。'
+                    if '支持并核对' in item['label'] else
+                    '看不清或不符都不列姓名。未复核、超时或结果失效时，整个字段和复核指令都省略。')
         return rendered + [choice('条件与可选材料', part('System', after(overview, 'P10-27.1 system 全文')),
                        part('User', after(overview, 'P10-27.2 user 是一份 JSON')),
                        part('User · 面孔登记', after(overview, '在 user 正文前核对现有关联'), optional=True),
@@ -369,7 +389,7 @@ def current_requests(repo, code, text, overview, docs):
                        part('User · 同一人重新入镜', first(fenced(text, '同一人重新入镜的快速审视')), optional=True),
                        part('System · 等待回应', first(fenced(text, '播完后等对方回应')), optional=True),
                        part('User · 等待回应', last(fenced(text, '播完后等对方回应')), optional=True),
-                       condition=interrupt + '近期原话逐句附发言人、声音归属和语音当时判断。邻近发言须同场且相差不超过两秒。正式回答播完才标已应答，处理中暂不抢答，等待语和撤回不算答完。留心提醒须复核条件版本、时序和身份。按需附本场已播完的约定回应。同一人连续未见后本帧重新确认，优先审视，无须全画面无人。请对方告知地点后，仍在等回答的前20秒内不重复问地点。')]
+                       condition='本轮人脸复核和在途处置分开使用。' + interrupt + '近期原话逐句附发言人、声音归属和语音当时判断。邻近发言须同场且相差不超过两秒。正式回答播完才标已应答，处理中暂不抢答，等待语和撤回不算答完。留心提醒须复核条件版本、时序和身份。按需附本场已播完的约定回应。同一人连续未见后本帧重新确认，优先审视，无须全画面无人。请对方告知地点后，仍在等回答的前20秒内不重复问地点。')]
     if code == 'P10-36.0':
         items = blocks(overview)[:4]
         return [pair('续修候选待交付', *items[:2]), pair('旧答已交付后核对原话', *items[2:])] if len(items) == 4 else []
@@ -468,9 +488,9 @@ USAGE = {
     'P10-15.0': '手动指定当前图和较早图，比较两张已保存的照片。',
     'P10-20.0': '看最近 90 秒内实际采到的图片，讲清现场经过，给末图另存一条图注。',
     'P10-22.0': '五帧快看讲清约两秒内的现场和眼前状态，常规快看按本轮实际取到的材料观察。',
-    'P10-25.0': '分数接近门槛或候选难分时，用本帧人脸与一张参考照做成对复核。',
+    'P10-25.0': '本机成对比较实测人脸和登记照，供后台复核候选或视觉快思考核对一人。',
     'P10-26.0': '读取档案时按拍摄顺序逐图描述，并给跨图认识保留来源。',
-    'P10-27.0': '独立视觉材料触发现场审视时，决定安静、表达、示意或交主认知。',
+    'P10-27.0': '审视当前观察与交往情况，按需参考本机人脸复核的文字结果，决定安静、表达、示意或交主认知。',
     'P10-30.0': '语音或键入进入快思考时，判断人物、交往方向、内容完整度和表达控制。分步先判断本句，交接条件尚需补齐时进入第二步。',
     'P10-35.0': '常规分步的第一步已选定原话、仍缺交接条件时使用。',
     'P10-36.0': '核对部分交付后的续修候选，或在旧答播完后逐句结算挂靠原话。',

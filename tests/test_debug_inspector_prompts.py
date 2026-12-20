@@ -62,8 +62,29 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
             handoff = [p for p in variant['parts'] if p['optional'] and '本轮抢播交接' in p['text']]
             assert bool(handoff) == ('主动' not in variant['label'])
     scene = rows['P10-27.0']['current'][-1]
-    from jshi.voice.jev import SCENE_REVIEW, WAITING_FOR_ANSWER
-    assert all(SCENE_REVIEW in row['parts'][0]['text'] for row in rows['P10-27.0']['current'])
+    from jshi.voice.jev import FACE_REVIEW_INSTRUCTION, SCENE_REVIEW, WAITING_FOR_ANSWER
+    local = rows['P10-25.0']['current']
+    assert len(local) == 2 and local[0]['parts'] == local[1]['parts']
+    assert '本机' in local[1]['condition'] and '不写档' in local[1]['condition']
+    visual = {item['label']: item for item in rows['P10-27.0']['current']}
+    assert {'本轮人脸复核 · 支持并核对', '本轮人脸复核 · 看不清'} <= visual.keys()
+    for label, variant in visual.items():
+        system, user = (p['text'] for p in variant['parts'][:2])
+        if not label.startswith('本轮人脸复核'):
+            assert SCENE_REVIEW in system
+            continue
+        confirm = '支持并核对' in label
+        base = SCENE_REVIEW.replace('向这位声音候选核实称呼', '向这位候选人核实称呼') if confirm else SCENE_REVIEW
+        assert system.startswith(base + '\n' + FACE_REVIEW_INSTRUCTION)
+        packet = json.loads(user)
+        review = packet['本轮人脸复核']
+        assert 0 <= review['距本帧秒数'] <= 2.5
+        if confirm:
+            assert review['本机双图比对'] == '支持'
+            assert packet['受话对象依据'] == {'核对': review['候选人物']}
+        else:
+            assert review['本机双图比对'] == '看不清' and '候选人物' not in review
+            assert '核对' not in packet.get('受话对象依据', {})
     assert '语音当时判断' in scene['condition']
     assert any('语音当时判断为' in p['text'] for p in scene['parts'])
     assert any(WAITING_FOR_ANSWER == part['text'] for part in scene['parts'])

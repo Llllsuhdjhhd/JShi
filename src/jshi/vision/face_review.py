@@ -8,8 +8,12 @@ import logging
 from threading import Lock
 from time import monotonic, time
 
+from jshi.core.person_names import known_names
 from jshi.recognition.face_register import profile_statuses
 from .evidence import VisualEvidence
+
+
+_SCENE_FACE_AGE = 2.5  # A face probe and an observation need not use the same camera sample.
 
 
 class FaceReview:
@@ -21,6 +25,92 @@ class FaceReview:
         self.future = None
         self.last_start = float('-inf')
         self.recent = deque(maxlen=128)
+
+    def for_scene(self, subject, frame, people, profiles, *, timeout):
+        """Run one local comparison within the visual JEV deadline. No evidence or labels are written."""
+        if (timeout <= 0 or not self.config.face_enabled or not self.config.portrait_enabled
+                or not self.config.cloud_enabled or not getattr(self.model, 'local_face_route', lambda: None)()):
+            return None
+        deadline = monotonic() + timeout
+        with self.lock:
+            if (self.closed or self.future is not None and not self.future.done()
+                    or monotonic() - self.last_start < self.config.cooldown_seconds):
+                return None
+            self.future = future = self.executor.submit(
+                self._scene_comparison, subject, frame, people, profiles, deadline)
+        try:
+            return future.result(timeout=max(0, deadline - monotonic()))
+        except TimeoutError:
+            future.cancel()
+        except Exception as exc:
+            logging.getLogger(__name__).info('Scene face comparison unavailable (%s)', type(exc).__name__)
+        return None
+
+    def _scene_pair(self, subject, frame, people):
+        # Select the last measurement as of the reviewed frame, including negative
+        # results. A newer empty or disputed observation must not revive an older face.
+        with self.store.db() as db:
+            db.execute('pragma busy_timeout=50')
+            row = db.execute("""select a.captured as anchor, a.source, a.capture_id, n.captured as latest,
+                       f.id, f.captured, e.data from frames a
+                join live_capture l on l.subject=a.subject and l.capture_id=a.capture_id
+                join sample_current u on u.subject=a.subject
+                join frames n on n.id=u.frame and n.field_stream=a.field_stream
+                join frames f on f.subject=a.subject and f.field_stream=a.field_stream
+                    and f.source=a.source and f.capture_id=a.capture_id
+                join evidence e on e.frame=f.id and e.module='face'
+                where a.subject=? and a.id=? and a.source!='photo' and a.sample_ready=1
+                    and a.captured<=n.captured and f.captured between a.captured-? and a.captured
+                order by f.captured desc,f.rowid desc limit 1""", (subject, frame, _SCENE_FACE_AGE)).fetchone()
+        if not row or not 0 <= time() - row['captured'] <= 6:
+            return None
+        evidence = json.loads(row['data'])
+        measured = (evidence.get('result') or {}).get('faces', ())
+        if evidence['status'] != 'completed' or len(measured) != 1:
+            return None
+        face = measured[0]
+        track = face.get('track')
+        if (track is None or face.get('track_disagreement') or face.get('candidate_object_id')
+                or face.get('basis') == '人体轨迹延续' or face.get('identity_status') == 'confirmed'
+                or (face.get('object_id') and not face.get('ambiguous'))):
+            return None
+        for stamp in dict.fromkeys((row['anchor'], row['latest'])):
+            snap = people.snapshot(subject, row['source'], row['capture_id'], stamp)
+            seen = [p for p in (snap or {}).get('result', ()) if p['presence'] == 'present']
+            if len(seen) != 1 or seen[0]['track'] != track:
+                return None
+            person = seen[0]
+            if (person['segment_start'] > row['captured'] or person['last_seen'] < row['captured']
+                    or person['identity_status'] in ('conflict', 'confirmed')):
+                return None
+        pair = self.faces.weak_review(subject, row['id'], track)
+        if pair and (not face.get('object_id') or face['object_id'] == pair['object_id']):
+            return row['id'], track, row['anchor'] - row['captured'], pair
+
+    def _scene_comparison(self, subject, frame, people, profiles, deadline):
+        chosen = self._scene_pair(subject, frame, people)
+        if not chosen:
+            return None
+        measured, track, age, pair = chosen
+        key = (subject, measured, track)
+        with self.lock:
+            remaining = deadline - monotonic()
+            if self.closed or remaining <= 0 or key in self.recent:
+                return None
+            self.recent.append(key)
+            self.last_start = monotonic()
+        verdict = self.model.compare_face(pair['live'], pair['reference'], timeout=remaining)
+        if (verdict not in ('支持', '不符', '看不清') or monotonic() >= deadline
+                or chosen != self._scene_pair(subject, frame, people)):
+            return None
+        result = {'本机双图比对': verdict, '距本帧秒数': round(age, 1)}
+        if verdict == '支持':
+            owner = pair['object_id']
+            name = known_names({owner: owner}, profiles).get(owner)
+            if not name:
+                return None
+            result['候选人物'] = name
+        return result
 
     def submit(self, subject, frame, observed_at, track_view, track, box, live, candidates):
         if (not self.config.cloud_enabled or not self.config.face_enabled or not candidates

@@ -260,7 +260,7 @@ def _scene_greeting(expression, material):
     return match['greeting'] + expression[match.end():]
 
 
-def _addressed_scene_speech(data, material, *, prior_names=()):
+def _addressed_scene_speech(data, material, *, prior_names=(), review_name=None):
     """Resolve an identity-dependent line against this sample before it can be delivered."""
     from jshi.core.environment_scene import ADDITIONS, HISTORY
     from jshi.vision.identity_question import asks_identity
@@ -269,6 +269,8 @@ def _addressed_scene_speech(data, material, *, prior_names=()):
     named = targets.get(recipient, '') if isinstance(recipient, str) else ''
     records = material.get('候选人物的相识记录', {})
     names = set(targets.values()) | set(records) | set(prior_names)
+    if review_name:
+        names.add(review_name)
     for record in records.values():
         names.update([record.get('confirmed_name_spelling'), record.get('reported_name')])
         names.update(record.get('possible_reported_names', ()))
@@ -345,7 +347,9 @@ def _addressed_scene_speech(data, material, *, prior_names=()):
         else:
             self_aliases = _aliases_for(named) if (named and confirmed_only) else ()
             spoken = render(data['expression'], named, allowed_self=self_aliases)
-        if spoken and (recipient != '核对' or asks_identity(spoken, named)):
+        # A valid question cannot license a second, unconfirmed use of the name.
+        if spoken and (recipient != '核对' or (
+                (named != review_name or data['expression'].count('{称呼}') == 1) and asks_identity(spoken, named))):
             return spoken, True
     return render(data.get('neutral_expression'), mentions=False), False
 
@@ -383,6 +387,45 @@ SCENE_REVIEW = (
     '证据还合不上，可以直接对眼前人接话；如果原话依赖身份，neutral_expression可另写一句即使换个人也成立的回应，无需开口就留空。'
 )
 
+FACE_REVIEW_INSTRUCTION = (
+    '本轮人脸复核比较了同一段连续画面中最近采样的人脸局部与一张登记照。支持只表示可能是候选人物，不符或看不清时保留不确定。'
+    '结合连续轨迹、环境和同期声音独立判断，熟悉的房间不能单独认人，参考照不代表此人在场。'
+    '需要问清时只能按受话对象依据核对，不能据此确认发言人或写入档案。'
+)
+
+
+def _scene_face_review(face_review, timeout):
+    """Accept only a timely local verdict. Pixels stay in the callback."""
+    if face_review is None or timeout <= 0:
+        return None
+    deadline = monotonic() + timeout
+    try:
+        result = face_review(timeout=timeout)
+    except Exception:
+        return None
+    if monotonic() >= deadline or not isinstance(result, dict):
+        return None
+    verdict, age = result.get('本机双图比对'), result.get('距本帧秒数')
+    if verdict not in ('支持', '不符', '看不清') or type(age) not in (int, float) or not 0 <= age <= 2.5:
+        return None
+    review = {'本机双图比对': verdict, '距本帧秒数': round(float(age), 1)}
+    if verdict == '支持':
+        name = result.get('候选人物')
+        if not isinstance(name, str) or not name.strip() or not name.isprintable():
+            return None
+        review['候选人物'] = name.strip()
+    return review
+
+
+def _can_check_face_name(material, name):
+    targets = material.get('受话对象依据') or {}
+    speech = material.get('同场邻近发言') or {}
+    voices = speech.get('声音候选', ())
+    return (targets in ({}, {'核对': name}) and not speech.get('重叠声音')
+            and isinstance(voices, (list, tuple)) and all(isinstance(row, dict) and row.get('人物') == name for row in voices)
+            and (speech.get('声音归属') not in ('确认', '暂定') or speech.get('发言人') == name))
+
+
 WAITING_FOR_ANSWER = (
     '你刚把话交给对方。旧片场里的“刚才”以编排时刻为准；上一次发问、对方早先没说完的话，都不能代替他此刻接话。'
     '请对方告诉你也算问过。未解疑问即使换了说法，仍在等同一个答案就别再问。'
@@ -406,8 +449,8 @@ class VoiceJEV:
         self._unavailable_until = 0.0
         self._unavailable_error = ''
 
-    def visual_response(self, subject_id, material, *, input_parts=(), on_request=None, on_work=None, on_assignment=None,
-                        on_interrupt=None):
+    def visual_response(self, subject_id, material, *, input_parts=(), face_review=None, on_request=None,
+                        on_work=None, on_assignment=None, on_interrupt=None):
         """Review the scene in the configured JEV; None delegates to main cognition."""
         from copy import copy, deepcopy
         from .jev_input import omit_field_attachments
@@ -433,9 +476,25 @@ class VoiceJEV:
         offered = material.get('可用屏幕动作') or ()
         supported = available_screen_actions(getattr(self, 'capability_process', None), bool(offered))
         material = {**material, '可用屏幕动作': [command for command in supported if command in offered]}
+        # Replayed scene text cannot supply a fresh comparison or grant a new address.
+        material.pop('本轮人脸复核', None)
+        gate = copy(self)
+        gate._entry_deadline = monotonic() + self.budget_s
+        review = _scene_face_review(face_review, min(2.0, self.budget_s / 4))
+        candidate = review.get('候选人物') if review else None
+        instruction = SCENE_REVIEW
+        if candidate and _can_check_face_name(material, candidate):
+            material['受话对象依据'] = {'核对': candidate}
+            instruction = instruction.replace('向这位声音候选核实称呼', '向这位候选人核实称呼')
+        elif candidate and (material.get('受话对象依据') or {}).get('核对') == candidate:
+            material['受话对象依据'] = {k: v for k, v in material['受话对象依据'].items() if k != '核对'}
+        if review:
+            instruction += '\n' + FACE_REVIEW_INSTRUCTION
         perception = ('现场观察文字', material.get('本帧识脸', ''))
         handoff = handoff_material(material)
         packet = {k:v for k,v in material.items() if k not in {'本帧识脸', 'slow_work', 'field_handoff', 'playback_state'}}
+        if review:
+            packet['本轮人脸复核'] = review
         packet.update(handoff)
         # Preserve the internal wake marker for routing. It is not evidence for the model.
         cue = packet.get('关注线索')
@@ -451,7 +510,7 @@ class VoiceJEV:
                       'recipient': {'type':'string', 'enum':['现场', *material.get('受话对象依据', {})]},
                       'neutral_expression': {'type':'string'}}
         schema = {'type':'object','properties':properties,'required':['route','expression'],'additionalProperties':False}
-        instruction = SCENE_REVIEW + handoff_instruction(handoff, schema, input_refs=('V1',))
+        instruction += handoff_instruction(handoff, schema, input_refs=('V1',))
         if '在途慢思考' in handoff:
             # JSON-mode providers receive these constraints through the message.
             work_fields = {key: value for key, value in properties.items() if key.startswith('work_')}
@@ -472,8 +531,6 @@ class VoiceJEV:
             request = replace(request, system_extra=instruction+'\n\n'+note)
         request = bind_gate(request, self, facts=perception)
         request = replace(request, screen_avatar=bool(material.get('可用屏幕动作')))
-        gate = copy(self)
-        gate._entry_deadline = monotonic() + self.budget_s
         try:
             if on_request:
                 on_request(request)
@@ -510,7 +567,7 @@ class VoiceJEV:
             grounded = True
             if route == 'speak':
                 spoken, grounded = _addressed_scene_speech(
-                    data, material, prior_names=getattr(self, '_scene_address_names', ()))
+                    data, material, prior_names=getattr(self, '_scene_address_names', ()), review_name=candidate)
                 if waiting:
                     from .interaction import repeats_pending_place_request
                     if repeats_pending_place_request(material, spoken):

@@ -1,6 +1,6 @@
 """Optional local face embeddings, anonymous enrollment and explicit identity links."""
 from pathlib import Path
-from collections import Counter
+from collections import Counter, OrderedDict
 from contextlib import closing
 from dataclasses import dataclass
 from hashlib import sha256
@@ -10,6 +10,20 @@ from threading import RLock
 from time import time
 
 from jshi.recognition.face_register import profile_statuses
+
+
+# A lower bound for offering a comparison, independent of identity confirmation.
+_WEAK_REVIEW_FLOOR = .30
+_WEAK_REVIEW_FRAMES = 64
+
+
+@dataclass(frozen=True, repr=False)
+class _WeakCandidate:
+    face: str
+    owner: str
+    sample_hash: str
+    score: float
+    live: bytes
 
 
 def cosine(a, b):
@@ -74,7 +88,7 @@ class FaceReferences:
         return sorted(best.values(), key=lambda item:item[0], reverse=True), by_sample
 
     def match_or_enroll(self, subject, feature, image, *, observed_at=None, frame='', capture='', collect=True,
-                        review_known=False, defer_matched_sample=False, allow_new=True):
+                        review_known=False, defer_matched_sample=False, allow_new=True, weak_candidates=None):
         with self.lock, closing(sqlite3.connect(self.path)) as c, c:
             c.execute('begin immediate' if collect else 'begin')
             identities = dict(c.execute('select face,object_id from faces where subject=?', (subject,)))
@@ -95,6 +109,14 @@ class FaceReferences:
             owner = confirmed.get(match, '')
             if owner and gap is None:
                 reliable = reliable and score >= min(1,threshold+min_gap)
+            # Keep the known-person ranking separate even when the direct
+            # measurement selected a familiar anonymous face. Nothing from this
+            # side channel belongs in serialized evidence or sample collection.
+            if weak_candidates is not None and known and not (known_hit and reliable):
+                value, face, sample_hash = known[0]
+                if (value >= _WEAK_REVIEW_FLOOR and image and
+                        (len(known) == 1 or (value > known[1][0] and value - known[1][0] >= min_gap))):
+                    weak_candidates.append(_WeakCandidate(face, confirmed[face], sample_hash, value, image))
             if not reliable:
                 familiar={}
                 if known_hit:
@@ -305,6 +327,32 @@ class LocalFaces:
         self.track_scope = None
         self.matches = {}
         self.review_candidates = None
+        self._weak_reviews = OrderedDict()
+
+    def weak_review(self, subject, frame, track):
+        """Return the original crop pair only while its enrollment is still valid."""
+        with self.track_lock:
+            entry = self._weak_reviews.get((subject, frame))
+            refs = self.references
+            if (not entry or entry[0] != track or refs is None
+                    or not self.config.face_enabled or not self.config.portrait_enabled):
+                return None
+            candidate = entry[1]
+            try:
+                path = refs.path.resolve().as_uri() + '?mode=ro'
+                with refs.lock, closing(sqlite3.connect(path, uri=True, timeout=.2)) as db:
+                    if profile_statuses(self.root, {candidate.owner}).get(candidate.owner) != 'confirmed':
+                        return None
+                    row = db.execute("""select s.image from samples s join faces f
+                        on f.subject=s.subject and f.face=s.face
+                        where s.subject=? and s.face=? and f.object_id=? and s.hash=?""",
+                        (subject, candidate.face, candidate.owner, candidate.sample_hash)).fetchone()
+            except sqlite3.Error:
+                return None
+            if not row or not row[0] or sha256(row[0]).hexdigest() != candidate.sample_hash:
+                return None
+            return dict(face=candidate.face, object_id=candidate.owner, score=candidate.score,
+                        live=candidate.live, reference=row[0])
 
     def bound_objects(self, subject, faces):
         from jshi.recognition.face_register import read_face_register
@@ -347,7 +395,7 @@ class LocalFaces:
         return decoded, []
 
     def _measure(self, decoded, face, subject, observed_at, frame, capture, *, defer_sample=False, allow_new=True,
-                 compare_only=False):
+                 compare_only=False, weak_candidates=None):
         if (compare_only or not self.config.portrait_enabled) and not (self.root/'face_references.sqlite3').is_file():
             return {'face':'', 'object_id':'', 'certainty':'unknown', 'reference_collection':'disabled'}
         if self.references is None:
@@ -367,7 +415,8 @@ class LocalFaces:
         match = self.references.match_or_enroll(subject, feature, sample, observed_at=observed_at,
                                                frame=frame, capture=capture, collect=self.config.portrait_enabled and not compare_only,
                                                review_known=not compare_only and self.review_candidates is not None and bool(frame),
-                                               defer_matched_sample=defer_sample, allow_new=allow_new)
+                                               defer_matched_sample=defer_sample, allow_new=allow_new,
+                                               weak_candidates=weak_candidates)
         if '_review_candidates' in match:
             match['_review_image'] = sample
         return match
@@ -380,6 +429,14 @@ class LocalFaces:
         if self.extractor is None and not all(p and Path(p).is_file() for p in models):
             return {'_status':'not_run', 'reason':'missing_models', 'faces':[]}
         with self.track_lock:
+            # Count every measured frame, including empty or rejected frames, so
+            # an old crop cannot linger through a long run of strong matches.
+            review_key = (subject, frame)
+            if compare_only and frame and self.config.portrait_enabled:
+                self._weak_reviews[review_key] = None
+                self._weak_reviews.move_to_end(review_key)
+                if len(self._weak_reviews) > _WEAK_REVIEW_FRAMES:
+                    self._weak_reviews.popitem(last=False)
             decoded, found = (None, self.extractor(image)) if self.extractor else self._detect(image)
             people = [p for p in detections if p.get('class') == 'person' and len(p.get('box', ())) == 4]
             if compare_only:
@@ -388,9 +445,13 @@ class LocalFaces:
                 capture = track_view[1] if track_view else ''
                 usable = [(face, track) for face, track in zip(found, tracks)
                           if track is not None and counts[track] == 1]
+                weak = [] if (frame and self.config.portrait_enabled and raw_person_count in (None, 1)
+                              and len(people) == len(found) == len(usable) == 1) else None
                 matches = [{**self._measure(decoded, face, subject, observed_at, frame, capture,
-                                            allow_new=False, compare_only=True),
+                                            allow_new=False, compare_only=True, weak_candidates=weak),
                             'track':track, 'box':face['box']} for face, track in usable]
+                if weak:
+                    self._weak_reviews[review_key] = (usable[0][1], weak[0])
                 from .evidence import conflicting_face_matches
                 for group in conflicting_face_matches(matches):
                     for candidate in group:
@@ -516,4 +577,5 @@ class LocalFaces:
             result = self.references.bind(subject, face, object_id, basis=basis, frame=frame, reason=reason,
                                           other_faces=other_faces, require_unbound=require_unbound)
             self.matches.clear()
+            self._weak_reviews.clear()
             return result
