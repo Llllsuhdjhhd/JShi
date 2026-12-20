@@ -4,6 +4,7 @@ Window-local anonymous labels are deliberately not treated as persistent people.
 Windows feed the independent recognition intake when on_window is attached; otherwise observational.
 """
 import asyncio
+from .audio_buffer import read_segment
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
@@ -53,7 +54,7 @@ class AudioTimeline:
             if start > self.covered_ms:
                 self.report('audio_timeline_gap', {'start_ms': self.covered_ms,
                     'end_ms': start, 'reason': 'analysis_backlog', 'shadow': self.on_window is None})
-            pcm = self.audio.segment(start, end)
+            pcm = await read_segment(self.audio, start, end)
             if pcm is None:
                 self.report('audio_timeline_gap', {'start_ms': start, 'end_ms': end,
                     'reason': 'audio_unavailable', 'shadow': self.on_window is None})

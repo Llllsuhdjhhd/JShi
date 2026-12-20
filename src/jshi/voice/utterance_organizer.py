@@ -15,15 +15,22 @@ class UtteranceRecord:
     def rows(self):
         return sorted(self.parts.values(), key=lambda r: (r.start_ms, r.end_ms))
 
-    def view(self):
+    def view(self, rows=None):
+        if rows is None:
+            rows = self.rows
         return {'utterance_id': self.utterance_id, 'version': self.version,
             'speaker': self.speaker, 'state': self.state,
             'interrupted_by': list(self.interrupted_by),
             'parts': [{'text': r.text, 'start_ms': r.start_ms, 'end_ms': r.end_ms,
-                       'final': r.final, 'overlap': r.overlap} for r in self.rows]}
+                       'final': r.final, 'overlap': r.overlap} for r in rows]}
 
 
 class UtteranceOrganizer:
+    # The last 268 parts alone span at least 801 separator characters, even
+    # for empty transcripts. Trimming older audio cannot change material()'s
+    # existing 800-character tail, and covers the 128-input revision window.
+    max_parts = 268
+
     def __init__(self, *, max_records=128, continuation_ms=4000):
         self.records = {}
         self.sources = {}
@@ -41,8 +48,10 @@ class UtteranceOrganizer:
             return ('cluster', row.speaker_cluster_id)
         return None  # provider/window ids alone do not prove persistent identity
 
-    def observe(self, rows):
+    def observe(self, rows, *, incremental=False):
         changed = {}
+        touched = {}
+        removed = {}
         for row in sorted(rows, key=lambda r: (r.start_ms, r.end_ms)):
             source = (row.start_ms, row.end_ms)
             target = self.sources.get(source)
@@ -64,9 +73,22 @@ class UtteranceOrganizer:
                 self.records[record.utterance_id] = record
             elif source in record.parts and record.parts[source] == row:
                 continue
+            uid = record.utterance_id
+            dirty = touched.setdefault(uid, set())
             for old in row.replaces:
-                record.parts.pop(tuple(old), None)
+                old = tuple(old)
+                if record.parts.pop(old, None) is not None:
+                    self.sources.pop(old, None)
+                    dirty.discard(old)
+                    removed.setdefault(uid, []).append(old)
             record.parts[source] = row
+            dirty.add(source)
+            while len(record.parts) > self.max_parts:
+                old = min(record.parts)
+                del record.parts[old]
+                self.sources.pop(old, None)
+                dirty.discard(old)
+                removed.setdefault(uid, []).append(old)
             record.version += 1
             if key is not None and record.speaker == key:
                 self.active[key] = record.utterance_id
@@ -82,14 +104,27 @@ class UtteranceOrganizer:
                     other.state = 'interrupted'
                     other.version += 1
                     changed[other.utterance_id] = other
-            self.sources[source] = record.utterance_id
+            if source in record.parts:
+                self.sources[source] = record.utterance_id
             changed[record.utterance_id] = record
         while len(self.records) > self.max_records:
             old = next(iter(self.records))
             self.records.pop(old)
             self.sources = {s: u for s,u in self.sources.items() if u != old}
             self.active = {k: u for k,u in self.active.items() if u != old}
-        return [r.view() for r in changed.values()]
+        if not incremental:
+            return [r.view() for r in changed.values()]
+        updates = []
+        for uid, record in changed.items():
+            if uid not in self.records:
+                continue
+            parts = [record.parts[span] for span in sorted(touched.get(uid, ()))]
+            update = record.view(parts)
+            update['delta'] = True
+            if uid in removed:
+                update['removed'] = removed[uid]
+            updates.append(update)
+        return updates
 
     def material(self, limit=12):
         people = {}

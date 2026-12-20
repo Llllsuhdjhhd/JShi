@@ -1,9 +1,20 @@
 """Bounded session-relative PCM for matching cloud utterances locally."""
+import asyncio
 from threading import RLock
 from time import time, monotonic
 from uuid import uuid4
 import sqlite3
 from .latency import AudioReceiptClock
+
+
+async def read_segment(audio, start_ms, end_ms):
+    """Keep the in-memory path synchronous. Only evicted samples need a disk worker."""
+    if not isinstance(audio, SessionAudio):
+        return audio.segment(start_ms, end_ms)
+    pcm, bounds, evicted = audio._buffered_segment(start_ms, end_ms)
+    if evicted and audio.archive is not None:
+        return await asyncio.to_thread(audio.archive.segment, audio.capture_id, start_ms, bounds['actual_end_ms'])
+    return pcm
 
 
 class SessionAudio:
@@ -66,13 +77,19 @@ class SessionAudio:
             }
 
     def _archive_failed(self, error):
-        # Runs on the archive writer thread; taking self.lock here could deadlock segment().
+        # Runs on the archive writer thread.
         self.archive_error = error
 
     def segment(self, start_ms, end_ms):
         return self.segment_with_bounds(start_ms, end_ms)[0]
 
     def segment_with_bounds(self, start_ms, end_ms):
+        pcm, bounds, evicted = self._buffered_segment(start_ms, end_ms)
+        if evicted and self.archive is not None:
+            pcm = self.archive.segment(self.capture_id, start_ms, bounds['actual_end_ms'])
+        return pcm, bounds
+
+    def _buffered_segment(self, start_ms, end_ms):
         """Allow a small provider endpoint mismatch beyond the received tail.
 
         Never pad missing audio, shift the start, or conceal an evicted interval.
@@ -87,10 +104,13 @@ class SessionAudio:
                       'actual_start_ms': start_ms, 'actual_end_ms': actual_end,
                       'tail_trim_ms': end_ms - actual_end}
             start, end = int(start_ms * 32) - self.offset, int(actual_end * 32) - self.offset
-            if start < 0 or end > len(self.data) or end <= start:
-                pcm = self.archive.segment(self.capture_id,start_ms,actual_end) if self.archive else None
-                return pcm, bounds
-            return bytes(self.data[start:end]), bounds
+            # A future tail cannot be present in the archive. Never wait for a
+            # pending disk flush while holding the microphone's append lock.
+            if start_ms < 0 or end > len(self.data) or end <= start:
+                return None, bounds, False
+            if start < 0:
+                return None, bounds, True
+            return bytes(self.data[start:end]), bounds, False
 
     def match(self, transcript, speakers, *, pcm=None):
         # Compatibility for callers predating the separate analysis stage.

@@ -1203,10 +1203,19 @@ function audioRowOrder(m){
   return Number.isFinite(absolute)?{axis:'recorded',start:absolute}:null;
 }
 const utteranceUpdates = new Map();
-function refreshUtteranceGroups(){
+function mergeUtteranceUpdate(update){
+  const previous=utteranceUpdates.get(update.utterance_id);
+  if(!update.delta||!previous)return update;  // a full snapshot replaces old state
+  const key=(a,b)=>a+':'+b;
+  const parts=new Map(previous.parts.map(p=>[key(p.start_ms,p.end_ms),p]));
+  for(const [a,b] of update.removed||[])parts.delete(key(a,b));
+  for(const p of update.parts)parts.set(key(p.start_ms,p.end_ms),p);
+  return {...update,parts:[...parts.values()].sort((a,b)=>a.start_ms-b.start_ms||a.end_ms-b.end_ms)};
+}
+function refreshUtteranceGroups(updates=utteranceUpdates.values()){
   const states={unknown:'表达状态待定',paused:'停顿待续',interrupted:'被插话',complete:'表达结束'};
   const displayUpdates=[];
-  for(const update of utteranceUpdates.values()){
+  for(const update of updates){
     let group=[];
     for(const part of update.parts||[]){
       const previous=group.at(-1);
@@ -1445,7 +1454,7 @@ function message(m) {
   if(m.type==='device_status'){if(m.text){$('status').textContent=m.text;connectionNote(m.text);}return;}
   if(m.type==='device_video'){visualChat?.deviceState(m);return;}
   if(m.type==='preview_signal'){visualChat?.handlePreview(m);return;}
-  if (m.type==='ready') { if(phoneOutput)connectionNote('收音和播报均使用所选 iPhone');captureToken=m.stream;captureId=m.capture_id; try{if(m.session_id)sessionStorage.setItem('jshi.voice.session',m.session_id);}catch{} savedReferences.clear();for(const row of m.saved_references || [])savedReferences.set(row.object_id,row);renderSavedReferences();ready=true;send({type:'avatar_display',visible:avatarVisible()});refreshTextPeople();if(window.refreshVisionAvailability)window.refreshVisionAvailability();voiceButton(true,'对话中'); $('voice-dock').classList.add('active');$('voice-hint').textContent='正在聆听，可以直接说话；也可切换文字补充。';$('status').textContent='已连接，可以说话'; $('backend').textContent=(m.asr || '')+' · '+(m.tts || '')+(m.speaker_split==='enabled'?' · 本地多人分段已启用':'');connectionNote($('backend').textContent);if(m.speaker_split_error)connectionNote(m.speaker_split_error);
+  if (m.type==='ready') { utteranceUpdates.clear();if(phoneOutput)connectionNote('收音和播报均使用所选 iPhone');captureToken=m.stream;captureId=m.capture_id; try{if(m.session_id)sessionStorage.setItem('jshi.voice.session',m.session_id);}catch{} savedReferences.clear();for(const row of m.saved_references || [])savedReferences.set(row.object_id,row);renderSavedReferences();ready=true;send({type:'avatar_display',visible:avatarVisible()});refreshTextPeople();if(window.refreshVisionAvailability)window.refreshVisionAvailability();voiceButton(true,'对话中'); $('voice-dock').classList.add('active');$('voice-hint').textContent='正在聆听，可以直接说话；也可切换文字补充。';$('status').textContent='已连接，可以说话'; $('backend').textContent=(m.asr || '')+' · '+(m.tts || '')+(m.speaker_split==='enabled'?' · 本地多人分段已启用':'');connectionNote($('backend').textContent);if(m.speaker_split_error)connectionNote(m.speaker_split_error);
     $('match-threshold').disabled=m.match_threshold==null;
     if(m.match_threshold!=null){$('match-threshold').value=m.single_confirmation_threshold ?? m.match_threshold;$('match-value').textContent=Number(m.single_confirmation_threshold ?? m.match_threshold).toFixed(2);$('match-status').textContent='单句确认至少 '+Number(m.single_confirmation_threshold ?? Math.max(.65,m.match_threshold)).toFixed(2)+'，与第二候选须相差 '+m.match_margin+'；较弱声音先收集多段核对，待定声音不参与姓名竞争。';}
     voiceprintAvailable=m.voiceprint_available!==false;selectionChanged();
@@ -1482,9 +1491,14 @@ function message(m) {
     // Final utterances appear once, with speaker and timestamps, in timeline.
   }
   else if(m.type==='utterance_updates') {
-    for(const update of m.updates||[])utteranceUpdates.set(update.utterance_id,update);
+    const changed=[];
+    for(const update of m.updates||[]){
+      const merged=mergeUtteranceUpdate(update);
+      utteranceUpdates.set(merged.utterance_id,merged);
+      changed.push(merged);
+    }
     while(utteranceUpdates.size>128)utteranceUpdates.delete(utteranceUpdates.keys().next().value);
-    refreshUtteranceGroups();
+    refreshUtteranceGroups(changed);
   }
   else if(m.type==='transcript_revision_pending') {
     const first=inputRows.get((m.input_ids||[])[0]);
@@ -1613,7 +1627,8 @@ function message(m) {
       applyPipeline(row,{audio_timing_expected:true,asr_returned_at_ms:m.received_at_ms,...(m.pipeline||{})});
     }
     p.appendChild(p.modelUi.panel);
-    refreshUtteranceGroups();
+    if(m.input_id)refreshUtteranceGroups([...utteranceUpdates.values()].filter(
+      update=>update.parts.some(p=>p.input_id===m.input_id)));
     if(m.input_id&&document.visibilityState==='visible')requestAnimationFrame(()=>requestAnimationFrame(()=>{
       if(document.visibilityState==='visible')send({type:'transcript_displayed',input_id:m.input_id,render_ms:performance.now()-renderingStarted});
     }));

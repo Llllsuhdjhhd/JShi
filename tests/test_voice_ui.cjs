@@ -547,3 +547,18 @@ vm.runInContext(`message({type:'tool_estimate',task_id:'estimate-confirm',text:'
 assert.equal(vm.runInContext(`$('log').lastChild.lastChild.textContent`,ctx),'确认执行');
 vm.runInContext(`$('log').lastChild.lastChild.onclick();`,ctx);
 assert.equal(vm.runInContext(`$('log').lastChild.lastChild.disabled`,ctx),true);
+
+// A revised span replaces the old one; unchanged parts need no repeat transmission.
+vm.runInContext(`
+message({type:'utterance_updates',updates:[{utterance_id:'long',delta:true,parts:[
+  {input_id:'a',start_ms:0,end_ms:100,text:'甲'}]}]});
+message({type:'utterance_updates',updates:[{utterance_id:'long',delta:true,parts:[
+  {input_id:'b',start_ms:100,end_ms:200,text:'乙'}]}]});
+message({type:'utterance_updates',updates:[{utterance_id:'long',delta:true,removed:[[0,100]],parts:[
+  {input_id:'a',start_ms:0,end_ms:90,text:'改'}]}]});
+`,ctx);
+assert.equal(vm.runInContext("utteranceUpdates.get('long').parts.map(p=>p.input_id+p.text).join('/')",ctx),'a改/b乙');
+vm.runInContext("message({type:'utterance_updates',updates:[{utterance_id:'long',parts:[]}]})",ctx);
+assert.equal(vm.runInContext("utteranceUpdates.get('long').parts.length",ctx),0);
+vm.runInContext("message({type:'ready',capture_id:'new-capture',stream:'new-stream'})",ctx);
+assert.equal(vm.runInContext('utteranceUpdates.size',ctx),0);

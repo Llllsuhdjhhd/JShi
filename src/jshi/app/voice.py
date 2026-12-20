@@ -31,7 +31,7 @@ from jshi.voice.cloud_alignment import attribution_scope
 from jshi.voice.config import VoiceConfig
 from jshi.voice.backends import ASR_BACKENDS, describe_asr
 from jshi.voice.attention import ConversationAttention
-from jshi.voice.audio_buffer import SessionAudio
+from jshi.voice.audio_buffer import SessionAudio, read_segment
 from jshi.voice.delivery import DeliveryTracker
 from jshi.voice.identity import VoiceIdentities, attach_voiceprint
 from jshi.voice.interaction import InteractionFeedback
@@ -101,7 +101,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self.phone_screen_available = None
         self.personal_speakers = personal_speakers
         from jshi.voice.sources import SpeakerAudioPreparer
-        self.audio_preparer = audio_preparer or SpeakerAudioPreparer()
+        # accept() already retained original PCM. Only separated sources need new samples.
+        self.audio_preparer = audio_preparer or SpeakerAudioPreparer(include_original_pcm=False)
         self.session_id = session_id or uuid4().hex
         if not isinstance(self.session_id, str) or not self.session_id.isalnum() or len(self.session_id) > 64:
             raise ValueError("invalid voice session identifier")
@@ -188,6 +189,11 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self.judging = 0  # Queued batches and directly started speech judgments both own the input.
         self.turn_queue = MainTurnQueue()
         self.epoch = 0
+        # Only explicit stop/close revokes incoming speech. A semantic redirect
+        # can change the playback epoch while the next input is being prepared.
+        self.input_generation = 0
+        self.last_input_stop = None
+        self._close_task = None
         self.work_epoch_inputs = {}
         self.closed = False
         self.output_disconnected = False
@@ -304,6 +310,20 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         service = getattr(process, 'tool_service', None)
         self.estimate_bridge = (EstimateBridge(self, service)
                                 if callable(getattr(service, 'subscribe_estimates', None)) else None)
+
+        for task in (self.worker, self.judge_worker, self.turn_worker, self.autonomous_worker,
+                     self.write_worker, self.person_review_worker):
+            task.add_done_callback(self._watch_worker)
+
+    def _watch_worker(self, task):
+        if task.cancelled() or self.closed:
+            return
+        error = task.exception()
+        if error is not None:
+            name = task.get_coro().__name__
+            logging.getLogger(__name__).error('Voice worker %s exited', name, exc_info=error)
+            self._background(self.emit('notice', device_notice=True,
+                                       text=f'语音处理任务 {name} 异常退出，请重新连接。'))
 
     @property
     def screen_avatar(self):
@@ -856,6 +876,9 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
 
     async def typed(self, text, object_id='', *, receipt=None) -> None:
         """Text from the voice page speaks as the current person, and can correct a name."""
+        if self.closed:
+            return
+        generation = self.input_generation
         typed_started, typed_wall = monotonic(), time()*1000
         receipt = receipt or {}
         self.feedback.changed()
@@ -914,6 +937,9 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 self.sample_bytes -= len(self.input_records.pop(old).get('pcm') or b'')
             await self.emit('typed_input', text=text, original_text=original_text, label=evidence.label, input_id=iid,
                             pipeline=dict(self.input_records[iid].get('pipeline') or {}))
+            if generation != self.input_generation:
+                self._save_stopped_input(utterance)
+                return
             if (self.slow_work.active() or self.unsettled_work_inputs or self.waiter_rechecks
                     or self.slow_work.waiter_reviews or getattr(self.jev, 'mode', '') == 'decision'
                     and self.decisions.config['mode'] == 'active' and self.decisions.config['collision']):
@@ -938,7 +964,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     envelope = replace(envelope, current_utterances=current, deferred_interrupt=False, jev_calls=(record,))
                 finally:
                     await self.flush_slow_work()
-            self.enqueue_turn(envelope)
+            if generation == self.input_generation:
+                self.enqueue_turn(envelope)
             return
         speaker = self.current_speaker()
         if speaker is None:
@@ -1007,6 +1034,41 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         if self.delivery.resume():
             await self.emit("resume", reply_id=self.delivery.snapshot()["reply_id"])
 
+    def _save_stopped_input(self, row):
+        try:
+            label = self.display_speaker(row.speaker) if isinstance(row, SceneUtterance) else '声音归属待定'
+            self.dialogue.input(self.subject_id, row.input_id, row.text, label, time()*1000, session=self.session_id)
+        except Exception:
+            logging.getLogger(__name__).exception('Stopped input could not be saved')
+
+    def _discard_pending_input(self):
+        # Drain synchronously before yielding to browser delivery or disk I/O.
+        # New speech received while stop() awaits delivery belongs to the next turn.
+        self.jev_pending_inputs.clear()
+        deferred = self.entry_scheduler.deferred_group
+        self.entry_scheduler.deferred_group = None
+        stopped = list(deferred['current']) if deferred else []
+        while not self.queue.empty():
+            stopped.append(self.queue.get_nowait())
+            self.queue.task_done()
+        if self.input_carry is not None:
+            stopped.append(self.input_carry)
+            self.input_carry = None
+            self.queue.task_done()
+        while self.judge_pending:
+            group = self.judge_pending.popleft()
+            stopped.extend(group['current'])
+            for _ in range(group['queued']):
+                self.queue.task_done()
+        self._refresh_input_idle()
+        while not self.turn_queue.empty():
+            discarded, _ = self.turn_queue.get_nowait()
+            try:
+                self._finish_wakeup(discarded.input_id, False)
+            finally:
+                self.turn_queue.task_done()
+        return stopped
+
     async def stop(self, reason="explicit stop") -> None:
         from jshi.subject.cognition_runtime import runtime_for
         runtime_for(self.process, self.subject_id).interrupt()
@@ -1047,7 +1109,14 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self.waiting_expressions.clear()
         self.slow_flush_held.clear()
         self._resume_waiting_revisions()
+        stopped = []
+        if reason in {'explicit stop', 'connection closed'}:
+            self.input_generation += 1
+            self.last_input_stop = monotonic()
+            stopped = self._discard_pending_input()
         await self.emit("stop", reply_id=rid, permit_seq=effect.seq if effect else 0, reason_id=effect.reason if effect else reason)
+        for row in stopped:
+            self._save_stopped_input(row)
         if effect:
             await self._persist_schedule(effect)
         if reason not in {'explicit stop', 'connection closed', 'semantic_stop'}:
@@ -1057,34 +1126,6 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             self.dialogue.stop(self.session_id)
         except OSError:
             logging.getLogger(__name__).exception('Playback stopped but shared dialogue could not be saved')
-        if reason in {'explicit stop', 'connection closed'}:
-            self.jev_pending_inputs.clear()
-            while not self.queue.empty():
-                discarded = self.queue.get_nowait()
-                try:
-                    self.dialogue.input(self.subject_id, discarded.input_id, discarded.text,
-                                        '声音归属待定', time()*1000, session=self.session_id)
-                except OSError:
-                    logging.getLogger(__name__).exception('Stopped input could not be saved')
-                self.queue.task_done()
-            if self.input_carry is not None:
-                self.input_carry = None
-                self.queue.task_done()
-            while self.judge_pending:
-                group = self.judge_pending.popleft()
-                for utterance in group['current']:
-                    try:
-                        self.dialogue.input(self.subject_id, utterance.input_id, utterance.text,
-                                            self.display_speaker(utterance.speaker), time()*1000, session=self.session_id)
-                    except OSError:
-                        logging.getLogger(__name__).exception('Stopped input could not be saved')
-                for _ in range(group['queued']):
-                    self.queue.task_done()
-            self._refresh_input_idle()
-            while not self.turn_queue.empty():
-                discarded, _ = self.turn_queue.get_nowait()
-                self._finish_wakeup(discarded.input_id, False)
-                self.turn_queue.task_done()
         self.record("voice_delivery", self.delivery.snapshot())
 
         snapshot = self.delivery.snapshot()
@@ -1100,12 +1141,23 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     self.dialogue.clean(snapshot, subject=self.subject_id), target=target))
 
     async def accept(self, transcript, *, asr_received_mono=None, asr_received_at_ms=None, online_identity_ms=0) -> None:
+        if self.closed:
+            return
+        generation = self.input_generation
         # Capture before any emit, queue backpressure or archive I/O.
         accepted_mono, accepted_wall = monotonic(), time() * 1000
         receipt = (self.sample_source.receipt_timing(transcript.start_ms, transcript.end_ms)
                    if transcript.final and self.sample_source and hasattr(self.sample_source, 'receipt_timing') else {})
         clock_drift = (self.sample_source.clock_drift_ms(now=accepted_mono)
                        if self.sample_source and hasattr(self.sample_source, 'clock_drift_ms') else None)
+        if (self.last_input_stop is not None and asr_received_mono is not None
+                and asr_received_mono < self.last_input_stop
+                and not (transcript.replaces or transcript.replaces_input_ids)):
+            # The cloud reader may already have received the old batch before
+            # local speaker alignment or acoustic analysis yielded to stop().
+            if transcript.final:
+                self._save_stopped_input(replace(transcript, input_id=transcript.input_id or uuid4().hex))
+            return
         self.feedback.changed()
         from jshi.simplified import simplify_text
         simplified = simplify_text(transcript.text)
@@ -1150,12 +1202,15 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         # Bound queue growth without discarding an already accepted input.
         # Waiting here only needs a free display slot; do not drop finished speech.
         noticed_backpressure = False
-        while self.queue.full():
+        while self.queue.full() and generation == self.input_generation:
             if not noticed_backpressure:
                 noticed_backpressure = True
                 await self.emit("notice", text="待处理的发言较多，正在赶上，请稍候。")
             await asyncio.sleep(0.05)
         iid = transcript.input_id or uuid4().hex
+        if generation != self.input_generation:
+            self._save_stopped_input(transcript)
+            return
         if iid in self.input_records:
             await self._revise_transcript(replace(transcript, replaces_input_ids=(iid,)))
             return
@@ -1164,13 +1219,17 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             'input_ids': [iid], 'source_start_ms': transcript.start_ms,
             'source_end_ms': transcript.end_ms, 'result_ready_at_ms': accepted_wall,
             'asr_received_at_ms': received_wall})
-        pcm = self.sample_source.segment(transcript.start_ms, transcript.end_ms) if self.sample_source else None
+        pcm = await read_segment(self.sample_source, transcript.start_ms, transcript.end_ms) if self.sample_source else None
+        if generation != self.input_generation:
+            self._save_stopped_input(transcript)
+            return
         if pcm and len(pcm) > 30 * 32000:
             pcm = None
         lag = None
         if self.sample_source:
             lag = max(0, (self.sample_source.offset + len(self.sample_source.data)) / 32 - transcript.end_ms)
         self.input_records[iid] = {'transcript': transcript, 'pcm': pcm, 'at': received,
+            'input_generation': generation,
             'online_identity_ms':online_identity_ms,
             'gap_before':gap_before, 'asr_lag_ms': lag,
             'received_at_ms':received_wall}
@@ -1214,25 +1273,31 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 logging.getLogger(__name__).exception('Recent input audio indexing failed')
                 await self.emit('notice',text='本句录音保存失败；当前对话继续。')
         with stage(self.record, 'input_queue_put', input_ids=[iid]):
-            await self.queue.put(transcript)
+            # Archive I/O can yield to stop() or another producer.
+            while self.queue.full() and generation == self.input_generation:
+                await asyncio.sleep(.05)
+            if generation != self.input_generation:
+                self._save_stopped_input(transcript)
+                return
+            self.input_idle.clear()
+            self.queue.put_nowait(transcript)
 
     @input_stage('input_batch_delivery')
     async def accept_batch(self, transcripts, **arrival):
         """Record one already-returned ASR batch before the worker drains it."""
         from jshi.voice.utterance_organizer import coalesce_rows
+        generation = getattr(self, 'input_generation', 0)
         states = arrival.pop('turn_states', {})
         transcripts = coalesce_rows(tuple(transcripts))
-        updates = self.utterance_organizer.observe(transcripts)
+        updates = self.utterance_organizer.observe(transcripts, incremental=True)
         for row in transcripts:
             uid = self.utterance_organizer.sources.get((row.start_ms,row.end_ms))
             record = self.utterance_organizer.records.get(uid)
             state = states.get((row.start_ms,row.end_ms))
             if record and state in {'complete','incomplete'}:
                 record.state = 'complete' if state == 'complete' else 'paused'
-        updates = [self.utterance_organizer.records[u['utterance_id']].view() for u in updates
-                   if u['utterance_id'] in self.utterance_organizer.records]
-        if updates:
-            self.record('utterance_organization', {'updates': updates})
+        for update in updates:
+            update['state'] = self.utterance_organizer.records[update['utterance_id']].state
         size = self.queue.maxsize or max(1,len(transcripts))
         for offset in range(0,len(transcripts),size):
             chunk = transcripts[offset:offset+size]
@@ -1241,18 +1306,23 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             # or deadlock the worker by waiting for space while holding it.
             # Wait only until the display worker frees slots. queue.join() also waits
             # for entry judgment, which blocked continuous speech for tens of seconds.
-            while self.queue.maxsize and self.queue.qsize()+len(chunk) > self.queue.maxsize:
+            while (self.queue.maxsize and self.queue.qsize()+len(chunk) > self.queue.maxsize
+                   and generation == self.input_generation):
                 await asyncio.sleep(0.05)
             async with self.accepting_batch:
                 for transcript in chunk:
+                    if generation != getattr(self, 'input_generation', 0):
+                        if transcript.final and not transcript.replaces and not transcript.replaces_input_ids:
+                            self._save_stopped_input(replace(transcript, input_id=transcript.input_id or uuid4().hex))
+                        continue
                     await self.accept(transcript, **arrival)
         if updates:
+            by_span = {(t.start_ms, t.end_ms): iid for iid, row in self.input_records.items()
+                       if (t := row.get('transcript')) is not None and not row.get('superseded_by')}
             for update in updates:
                 for part in update['parts']:
-                    part['input_id'] = next((iid for iid, record in self.input_records.items()
-                        if record.get('transcript') is not None and
-                        (record['transcript'].start_ms,record['transcript'].end_ms) ==
-                        (part['start_ms'],part['end_ms'])), '')
+                    part['input_id'] = by_span.get((part['start_ms'], part['end_ms']), '')
+            self.record('utterance_organization', {'updates': updates})
             await self.emit('utterance_updates', updates=updates)
 
     def note_asr_timings(self, transcripts, timings):
@@ -1406,6 +1476,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             await self.emit('transcript_revision_pending', input_ids=ids, text=transcript.text)
             return
         first_id, first = rows[0]
+        generation = first.get('input_generation', self.input_generation)
         from jshi.voice.transcripts import equivalent_input_revision
         cosmetic = equivalent_input_revision(''.join(old), transcript.text)
         if not cosmetic:
@@ -1428,7 +1499,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             first.setdefault('asr_timing', {}).update({k:v for k,v in receipt.items() if v is not None})
             self.stamp_pipeline(first_id, speech_audio_duration_ms=transcript.end_ms-transcript.start_ms,
                 **{k:v for k,v in receipt.items() if k in {'audio_start_received_at_ms','audio_end_received_at_ms'} and v is not None})
-        if not cosmetic:
+        if not cosmetic and generation == self.input_generation:
             self.slow_work.begin_review((first_id,), force=True)
         # Publish the merged text and retire its component rows before yielding to archive I/O.
         for _, row in rows[1:]:
@@ -1473,6 +1544,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         if changed:
             self.scene = deque((changed[0] if u.input_id == first_id else u
                 for u in self.scene if u.input_id not in ids[1:]), maxlen=self.scene.maxlen)
+            if generation != self.input_generation:
+                return
             replaced = self.entry_scheduler.replace_source(changed[0], ids[1:])
             if replaced and replaced.model_call is not None and not replaced.model_call.done():
                 self.replaced_jev_calls.add(replaced.model_call)
@@ -2835,7 +2908,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 'input_ids':[t.input_id for t in batch]})
             await self.emit('notice', text='声音分离未完成，保留原始发言：'+str(exc))
             from jshi.voice.sources import original_sources
-            prepared = original_sources(batch, self.sample_source)
+            prepared = original_sources(batch)
         if all(kind != 'separated' for _, _, kind in prepared):
             output = []
             for t, pcm, kind in prepared:
@@ -2891,7 +2964,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             transcript = self.input_carry if self.input_carry is not None else await self.queue.get()
             self.input_carry = None
             collect_at_ms = time()*1000
-            await self.emit('flow_phase', lane='input', stage='collect')
+            generation = self.input_generation
             if getattr(transcript, 'input_id', None):
                 self.stamp_pipeline(transcript.input_id, collect_at_ms=collect_at_ms)
             worker_started = monotonic()
@@ -2899,11 +2972,14 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             queued_count = None
             collection_trigger = 'capacity'
             try:
+                await self.emit('flow_phase', lane='input', stage='collect')
                 # Drain only material already available. Never wait for a later
                 # transcript, punctuation, character count or a text-idle timer.
                 # An in-flight accept_batch only finishes recording an ASR batch
                 # whose complete results have already arrived.
                 async with self.accepting_batch:
+                    if generation != self.input_generation:
+                        continue
                     while not self.queue.empty() and len(batch) < 64:
                         batch.append(self.queue.get_nowait())
                 active_control = self.active_turn is not None or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}
@@ -2920,6 +2996,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 current = []
                 from jshi.voice.jev import explicit_name
                 for transcript in batch:
+                    if generation != self.input_generation:
+                        break
                     input_record = self.input_records.get(transcript.input_id, {})
                     if input_record.get('superseded_by'):
                         continue
@@ -3111,13 +3189,15 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                             self.background_tasks.add(task)
                             task.add_done_callback(self.background_tasks.discard)
                     await self.emit("speaker", **asdict(evidence), jev_status="pending")
+                if generation != self.input_generation:
+                    continue
                 if current:
                     kept = self._retain_repeated_requests(current)
                     repeated = [u.input_id for u in current if u not in kept]
                     if repeated:
                         await self.settle_slow_work(repeated, {}, clear_missing=True)
                     current = kept
-                if current:
+                if current and generation == self.input_generation:
                     # Display never waits for the previous group's entry judgment.
                     # Queue unfinished-task accounting still completes after judgment
                     # so existing tests can await queue.join(); accept backpressure
@@ -3128,12 +3208,15 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     self.judge_pending.append({'current':current, 'track_id':transcript.track_id,
                         'expression_complete':expression_complete, 'collection_trigger':collection_trigger,
                         'queued':queued_count, 'queued_at':monotonic()})
+                    queued_count = 0
                     self.judge_ready.set()
                     self.entry_scheduler.notify(current)
-                    queued_count = 0
             except Exception as exc:
                 await self.emit("notice", input_ids=[t.input_id for t in batch], device_notice=True, text=f"语音轮次失败：{type(exc).__name__}：{exc}")
             finally:
+                if generation != self.input_generation and queued_count != 0:
+                    for row in batch:
+                        self._save_stopped_input(row)
                 for _ in range(queued_count if queued_count is not None else len(batch)):
                     self.queue.task_done()
                 self._refresh_input_idle()
@@ -3147,8 +3230,14 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         from jshi.voice.entry_queue import take_group
         names = ['匠石']
         if hasattr(self.process.profiles, 'all_terms'):
-            names.extend(self.process.profiles.all_terms('calls_subject'))
-        group = take_group(self.judge_pending, names=names)
+            try:
+                names.extend(self.process.profiles.all_terms('calls_subject'))
+            except (sqlite3.Error, OSError):
+                logging.getLogger(__name__).warning('Optional address lookup failed', exc_info=True)
+        # Commit the dequeue only after grouping succeeds. On failure the worker
+        # can still process the oldest original group without losing task counts.
+        pending = self.judge_pending.copy()
+        group = take_group(pending, names=names)
         # Keep a failed handoff with its words until fresh input gives the one
         # quick judge another opportunity. Respect the ordinary six-row batch.
         current_ids = {u.input_id for u in group['current']}
@@ -3159,13 +3248,15 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         if retry:
             self.slow_work.begin_review([u.input_id for u in retry], force=True)
             group['current'] = [*retry, *group['current']]
-        self.record('voice_entry_queue', {'input_ids': [u.input_id for u in group['current']],
-            'queued_groups': len(self.judge_pending), 'wait_ms': round((monotonic()-group.get('queued_at', monotonic()))*1000)})
+        report_safely(self.record, 'voice_entry_queue', {'input_ids': [u.input_id for u in group['current']],
+            'queued_groups': len(pending), 'wait_ms': round((monotonic()-group.get('queued_at', monotonic()))*1000)})
         for u in group['current']:
             queued = group['queued_at_by_input'].get(u.input_id)
             report_safely(self.record, 'voice_input_stage', {'stage': 'jev_input_dequeued',
                 'input_ids': [u.input_id],
                 'queue_wait_ms': round((monotonic()-queued)*1000, 3) if queued is not None else None})
+        self.judge_pending.clear()
+        self.judge_pending.extend(pending)
         return group
 
     def _requeue_unsettled_speech(self, current, group, record, input_epoch):
@@ -3187,6 +3278,12 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 'queued_at_by_input':{}, 'collection_trigger':'handoff_recheck'})
             self.judge_ready.set()
 
+    async def _flush_after_batch(self):
+        try:
+            await self.flush_slow_work()
+        except Exception:
+            logging.getLogger(__name__).exception('Could not flush pending voice work')
+
     async def _judge_work(self) -> None:
         while True:
             await self.judge_ready.wait()
@@ -3194,13 +3291,19 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 self.judge_ready.clear()
                 continue
             self.judging += 1
-            group = self._take_judge_group()
-            current = group['current']
-            expression_complete = group['expression_complete']
-            collection_trigger = group['collection_trigger']
-            feedback_revision = self.feedback.revision
-            input_epoch = self.epoch
+            generation = self.input_generation
+            group, current = None, ()
             try:
+                try:
+                    group = self._take_judge_group()
+                except Exception:
+                    logging.getLogger(__name__).exception('Voice grouping failed, processing oldest batch')
+                    group = self.judge_pending.popleft()
+                current = group['current']
+                expression_complete = group['expression_complete']
+                collection_trigger = group['collection_trigger']
+                feedback_revision = self.feedback.revision
+                input_epoch = self.epoch
                 current = self._latest_utterances(current)
                 if collection_trigger == 'revision':
                     from jshi.voice.transcripts import equivalent_input_revision
@@ -3237,6 +3340,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     if self._epoch_current(input_epoch, {u.input_id for u in current}):
                         input_epoch = self.epoch
                     effect = self.entry_scheduler.take_effect()
+                    if generation != self.input_generation:
+                        continue
                     if effect and effect.grade == 'restart':
                         self.premise_changed = True
                     elif effect and effect.kind == 'reapprove':
@@ -3249,6 +3354,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                         continue
                     if effect and effect.resume:
                         await self.apply_schedule_effect(effect)
+                    if generation != self.input_generation:
+                        continue
                     if judged is None:
                         # Transfer queue accounting along with the original speech.
                         # The latest input may supersede some rows; existing source checks remove those.
@@ -3276,9 +3383,13 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 # Publish only after entry judgment/rule completion. Background
                 # snapshots must never race ahead of this batch's first JEV.
                 await asyncio.to_thread(self.process.tool_service.observe_utterances, self.subject_id, current)
+                if generation != self.input_generation:
+                    continue
                 record = jev_calls[-1] if jev_calls else {}
                 proceed, stopped = await self._settle_judgment(current, decision, record, items,
                                                               origin='speech', explicit_stop=explicit_stop)
+                if generation != self.input_generation:
+                    continue
                 if not proceed:
                     self._requeue_unsettled_speech(current, group, record, input_epoch)
                     continue
@@ -3292,9 +3403,11 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     self.last_jev = asdict(decision)
                     self.record("voice_jev", {"input": self.render_input(current, items), "track_id": group['track_id'], **asdict(decision)})
                     await self.emit("jev", **asdict(decision))
+                if generation != self.input_generation:
+                    continue
                 proceed, _ = await self._settle_playback(current, items, decision, jev_calls,
                                                          active=active and not busy, deferred=False)
-                if not proceed:
+                if not proceed or generation != self.input_generation:
                     continue
                 text = self.render_input(current, items)
                 if len(text) > 8000:
@@ -3329,17 +3442,24 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 if (reviewed and not record.get('work_target') and
                         all(u.input_id in record.get('linked_input_ids', {}) for u in current)):
                     continue
-                self.enqueue_turn(envelope)
+                if generation == self.input_generation:
+                    self.enqueue_turn(envelope)
             except Exception as exc:
                 await self.emit("notice", input_ids=[u.input_id for u in current], device_notice=True, text=f"语音轮次失败：{type(exc).__name__}：{exc}")
             finally:
                 self.judging -= 1
-                await self.flush_slow_work()
-                if not self.judge_pending:
-                    self.judge_ready.clear()
-                for _ in range(group['queued']):
-                    self.queue.task_done()
-                self._refresh_input_idle()
+                try:
+                    await self._flush_after_batch()
+                finally:
+                    if generation != self.input_generation:
+                        for row in current:
+                            self._save_stopped_input(row)
+                    if not self.judge_pending:
+                        self.judge_ready.clear()
+                    if group is not None:
+                        for _ in range(group['queued']):
+                            self.queue.task_done()
+                    self._refresh_input_idle()
 
     async def _start_entry_ack(self, envelope, call, epoch, revision):
         brief = call['waiting_reply']
@@ -3610,29 +3730,35 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 outcome = 'failed'
                 await self.emit("notice", input_ids=[u.input_id for u in current], text=f"主流程调用失败：{exc}")
             finally:
-                queued = self.queued_work.pop(consumer_id, None)
-                if queued:
-                    self.slow_work.finish(queued.key, failed=True)
-                await self.flush_slow_work()
-                self._finish_wakeup(envelope.input_id, wake_success, quiet=wake_quiet)
-                self.turn_busy = False
-                self.active_turn = None
-                self.entry_scheduler.schedule.set_task('cognition', 'done')
-                self.last_settled_at_ms = time()*1000
-                complete_ids = [u.input_id for u in (current or ()) if getattr(u, 'input_id', None)]
-                for key, ids in self.reply_input_ids.items():
-                    if set(complete_ids).intersection(ids) and self.answer_status.get(key) == 'running':
-                        self.answer_status[key] = 'silent'
-                if outcome == 'completed':
-                    for iid in complete_ids:
-                        self.stamp_pipeline(iid, turn_complete_at_ms=self.last_settled_at_ms)
-                await self.publish_pipeline(complete_ids)
-                await self.emit('turn_complete', input_ids=complete_ids, outcome=outcome, at_ms=self.last_settled_at_ms)
-                self._trace_turn_consumer = None
-                self._resume_waiting_revisions()
-                self.trace_voice_stage('main_queue_release', input_ids=queued_inputs,
-                    envelope_id=consumer_id, outcome=outcome)
-                self.turn_queue.task_done()
+                try:
+                    queued = self.queued_work.pop(consumer_id, None)
+                    if queued:
+                        self.slow_work.finish(queued.key, failed=True)
+                    await self._flush_after_batch()
+                    self._finish_wakeup(envelope.input_id, wake_success, quiet=wake_quiet)
+                    self.turn_busy = False
+                    self.active_turn = None
+                    self.entry_scheduler.schedule.set_task('cognition', 'done')
+                    self.last_settled_at_ms = time()*1000
+                    complete_ids = [u.input_id for u in (current or ()) if getattr(u, 'input_id', None)]
+                    for key, ids in self.reply_input_ids.items():
+                        if set(complete_ids).intersection(ids) and self.answer_status.get(key) == 'running':
+                            self.answer_status[key] = 'silent'
+                    if outcome == 'completed':
+                        for iid in complete_ids:
+                            self.stamp_pipeline(iid, turn_complete_at_ms=self.last_settled_at_ms)
+                    await self.publish_pipeline(complete_ids)
+                    await self.emit('turn_complete', input_ids=complete_ids, outcome=outcome, at_ms=self.last_settled_at_ms)
+                    self._resume_waiting_revisions()
+                    self.trace_voice_stage('main_queue_release', input_ids=queued_inputs,
+                        envelope_id=consumer_id, outcome=outcome)
+                except Exception:
+                    logging.getLogger(__name__).exception('Voice turn finalization failed')
+                finally:
+                    self.turn_busy = False
+                    self.active_turn = None
+                    self._trace_turn_consumer = None
+                    self.turn_queue.task_done()
 
     async def _start_reply(self, text: str, object_id: str, epoch: int) -> None:
         await self._start_plan((ResponseItem("verbal", text, (object_id,)),), object_id, epoch, epoch)
@@ -4295,65 +4421,85 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self.tool_handling.pop(epoch, None)
 
     async def close(self, *, on_progress=None) -> None:
-        if self.closed:
+        if self._close_task is None:
+            self.closed = True
+            self._close_task = asyncio.create_task(self._close_session(on_progress))
+        elif self._close_task.done():
             return
-        def progress(stage):
+        try:
+            await asyncio.shield(self._close_task)
+        except asyncio.CancelledError:
+            # A cancelled request must not release the capture slot mid-cleanup.
+            await asyncio.shield(self._close_task)
+            raise
+
+    async def _close_session(self, on_progress):
+        from contextlib import contextmanager
+
+        failures = []
+
+        @contextmanager
+        def stage(name):
+            try:
+                yield
+            except Exception as exc:
+                failures.append(exc)
+                logging.getLogger(__name__).exception('Voice session cleanup failed: %s', name)
+
+        def progress(name):
             if on_progress is not None:
-                on_progress(stage)
-        bridge = getattr(self, 'estimate_bridge', None)
-        if bridge is not None:
-            await bridge.close()
+                with stage('报告关闭进度'):
+                    on_progress(name)
+
         progress('停止播放与入口')
-        await self.stop("connection closed")
-        self.closed = True
-        await self.preparation.close()
-        await self.entry_scheduler.close()
+        with stage('停止播放并保存中断记录'):
+            await self.stop('connection closed')
+        if self.estimate_bridge is not None:
+            with stage('撤回工具预估订阅'):
+                await self.estimate_bridge.close()
+        with stage('停止预处理'):
+            await self.preparation.close()
+        with stage('停止入口调度'):
+            await self.entry_scheduler.close()
         self.pending_environment = None
-        for input_id in tuple(self.wake_batches):
-            self._finish_wakeup(input_id, False)
-        if self.environment_task is not None:
-            self.environment_task.cancel()
-            await asyncio.gather(self.environment_task, return_exceptions=True)
         executor = getattr(self.process, 'reflection_executor', None)
         if executor and self._reflection_token:
-            executor.detach(self._reflection_token)
+            with stage('停止自省'):
+                executor.detach(self._reflection_token)
+
+        workers = [self.worker, self.judge_worker, self.autonomous_worker, self.turn_worker,
+                   self.person_review_worker, *self.personal_prediction_jobs.values()]
+        workers.extend(task for task in (self.environment_task, self.tts_task) if task is not None)
+        for task in workers:
+            task.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        self.personal_prediction_jobs.clear()
         if self.background_tasks:
             progress('等待登记或诊断任务结束')
             await asyncio.gather(*self.background_tasks, return_exceptions=True)
-        self.worker.cancel()
-        for job in self.personal_prediction_jobs.values():
-            job.cancel()
-        await asyncio.gather(*self.personal_prediction_jobs.values(), return_exceptions=True)
-        self.personal_prediction_jobs.clear()
+        # stop() may have failed before draining the queues. Producers have now exited.
+        with stage('结算待处理发言'):
+            for row in self._discard_pending_input():
+                self._save_stopped_input(row)
+        for input_id in tuple(self.wake_batches):
+            with stage('退还待处理事项'):
+                self._finish_wakeup(input_id, False)
         if self.parallel_identity is not None:
-            await asyncio.to_thread(self.parallel_identity.close)
+            with stage('结束声音身份处理'):
+                await asyncio.to_thread(self.parallel_identity.close)
         self.input_records.clear()
         self.annotations.clear()
-        self.worker.cancel()
-        self.judge_worker.cancel()
-        self.autonomous_worker.cancel()
-        await asyncio.gather(self.autonomous_worker, return_exceptions=True)
-        self.turn_worker.cancel()
-        self.person_review_worker.cancel()
-        await asyncio.gather(self.worker, self.judge_worker, self.turn_worker, self.person_review_worker, return_exceptions=True)
-        while not self.turn_queue.empty():
-            queued, _ = self.turn_queue.get_nowait()
-            if queued.source == 'tool_event':
-                self.process.tool_service.release_notices(queued.tool_event_ids)
-            self.turn_queue.task_done()
-        if self.input_carry is not None:
-            self.input_carry = None
-            self.queue.task_done()
-        self.person_review_executor.shutdown(wait=False, cancel_futures=True)
-        self.audio_preparer.close()
-        if self.tts_task:
-            await asyncio.gather(self.tts_task, return_exceptions=True)
-        # Wait for cancellation and any in-progress local commit to finish.
+        with stage('停止人物复核'):
+            self.person_review_executor.shutdown(wait=False, cancel_futures=True)
+        with stage('停止音源准备'):
+            self.audio_preparer.close()
         progress('等待已启动的主认知结束并保存')
-        await asyncio.to_thread(self.turn_executor.shutdown, wait=True, cancel_futures=True)
+        with stage('等待主认知'):
+            await asyncio.to_thread(self.turn_executor.shutdown, wait=True, cancel_futures=True)
         notices = tuple(tid for ids in self.tool_notice_deliveries.values() for tid in ids)
         if notices:
-            self.process.tool_service.work_index.retry_interrupted_notices(notices)
+            with stage('重新安排中断的工具通知'):
+                self.process.tool_service.work_index.retry_interrupted_notices(notices)
         self.tool_notice_deliveries.clear()
         progress('保存待写片场')
         try:
@@ -4362,15 +4508,20 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             logging.getLogger(__name__).warning("写场在关闭时尚未完成")
         self.write_worker.cancel()
         await asyncio.gather(self.write_worker, return_exceptions=True)
-        await asyncio.to_thread(self.write_executor.shutdown, wait=True, cancel_futures=True)
+        with stage('结束片场写入'):
+            await asyncio.to_thread(self.write_executor.shutdown, wait=True, cancel_futures=True)
         # A timed-out JEV request only produces a discarded judgment. It does
         # not commit cognition/scene state, so reconnection need not await it.
-        self.jev_executor.shutdown(wait=False, cancel_futures=True)
+        with stage('停止入口判断'):
+            self.jev_executor.shutdown(wait=False, cancel_futures=True)
         progress('等待声音参考任务结束')
-        await asyncio.to_thread(self.candidate_executor.shutdown, wait=True, cancel_futures=True)
-        await asyncio.to_thread(self.sample_executor.shutdown, wait=True, cancel_futures=True)
+        for pool in (self.candidate_executor, self.sample_executor):
+            with stage('结束声音参考任务'):
+                await asyncio.to_thread(pool.shutdown, wait=True, cancel_futures=True)
         if self.sample_jobs:
             await asyncio.gather(*self.sample_jobs, return_exceptions=True)
+        if failures:
+            raise failures[0]
 
 
 @dataclass
@@ -4666,10 +4817,15 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
 
     app.on_cleanup.append(finish_text_writes)
     async def close_memory(app):
-        backend = getattr(process.memory, '_backend', process.memory)
-        close = getattr(backend, 'close', None)
-        if callable(close):
-            await asyncio.to_thread(close)
+        settle = getattr(getattr(process, "memory_control", None), "close", None)
+        try:
+            if callable(settle):
+                await asyncio.to_thread(settle)
+        finally:
+            backend = getattr(process.memory, '_backend', process.memory)
+            close = getattr(backend, 'close', None)
+            if callable(close):
+                await asyncio.to_thread(close)
     app.on_cleanup.append(close_memory)
     self_tests = {}
     trial = None
@@ -5419,7 +5575,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                 preparer = SpeakerAudioPreparer(
                     PyannoteSeparator(device=config.separation_device) if config.separation_backend == 'pyannote' else None,
                     (use_local.refiner.transcribe_source if backend == 'qwen' else cloud.transcribe_source) if config.separation_backend == 'pyannote' else None,
-                    timeout_s=config.separation_timeout_s,
+                    timeout_s=config.separation_timeout_s, include_original_pcm=False,
                     transcribe_many=use_local.refiner.transcribe_sources if backend == 'qwen' and config.separation_backend == 'pyannote' else None)
                 speech = local_tts if tts_backend == 'local' else cloud
                 if tts_backend == 'mlx':
@@ -5531,7 +5687,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                         for row in rows:
                             if row.replaces or row.overlap:
                                 continue
-                            pcm = audio.segment(max(row.start_ms,row.end_ms-8000),row.end_ms)
+                            pcm = await read_segment(audio, max(row.start_ms, row.end_ms-8000), row.end_ms)
                             if pcm:
                                 samples_by_row.append((row, np.frombuffer(pcm,dtype='<i2').astype('float32')/32768))
                         def assess_batch():
@@ -5886,6 +6042,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             async def cleanup():
                 if loop_watch:
                     loop_watch.cancel()
+                    await asyncio.gather(loop_watch, return_exceptions=True)
                 if receiver:
                     receiver.cancel()
                     await asyncio.gather(receiver, return_exceptions=True)

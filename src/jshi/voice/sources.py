@@ -5,6 +5,7 @@ import asyncio
 from dataclasses import dataclass, replace
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
+from .audio_buffer import read_segment
 
 
 @dataclass(frozen=True)
@@ -13,7 +14,7 @@ class SpeakerSource:
     pcm: bytes  # mono 16kHz signed int16, aligned with the input window
 
 
-def original_sources(batch, audio):
+def original_sources(batch, audio=None):
     output = []
     for t in batch:
         mixed = t.overlap or any(t.track_id != other.track_id and t.start_ms < other.end_ms
@@ -22,7 +23,7 @@ def original_sources(batch, audio):
             t = replace(t, overlap=True, voiceprint_id='', confidence=None,
                 speaker_cluster_id='', identity_uncertain=True, identity_tentative=False,
                 identity_note='原始录音含重叠人声，仅供混合声音参考', audio_kind='mixed')
-        output.append((t, audio.segment(t.start_ms, t.end_ms), 'mixed' if mixed else 'original'))
+        output.append((t, audio.segment(t.start_ms, t.end_ms) if audio is not None else None, 'mixed' if mixed else 'original'))
     return output
 
 
@@ -62,26 +63,28 @@ class SpeakerAudioPreparer:
     Separation is transactional: all sources are transcribed or the original
     inputs remain. No source receives a copy of a mixed transcript.
     """
-    def __init__(self, separator=None, transcribe=None, *, timeout_s=30, transcribe_many=None):
+    def __init__(self, separator=None, transcribe=None, *, timeout_s=30, transcribe_many=None, include_original_pcm=True):
         self.separator, self.transcribe, self.timeout_s = separator, transcribe, timeout_s
         self.transcribe_many = transcribe_many
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='jshi-separation')
         self.pending = None
+        self.include_original_pcm = include_original_pcm
 
     async def prepare(self, batch, audio):
         mixed = any(t.overlap for t in batch) or any(
             a.track_id != b.track_id and a.start_ms < b.end_ms and b.start_ms < a.end_ms
             for i, a in enumerate(batch) for b in batch[i+1:])
-        if not mixed:
-            return original_sources(batch, audio)
-        if not self.separator:
-            return original_sources(batch, audio)
+        if not mixed or not self.separator:
+            rows = original_sources(batch)
+            if not self.include_original_pcm:
+                return rows
+            return [(t, await read_segment(audio, t.start_ms, t.end_ms), kind) for t, _, kind in rows]
         if not self.transcribe and not self.transcribe_many:
             raise ValueError('分离音轨缺少独立转写接口，保留原始混合输入')
         start, end = min(t.start_ms for t in batch), max(t.end_ms for t in batch)
         if end-start > 30000:
             raise ValueError('本批分离窗口超过30秒，保留原始输入')
-        pcm = audio.segment(start, end)
+        pcm = await read_segment(audio, start, end)
         if not pcm:
             raise ValueError('原始音频已不在缓存中，无法分离')
         if self.pending is not None and not self.pending.done():

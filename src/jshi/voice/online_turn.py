@@ -1,5 +1,6 @@
 """Acoustic completion of cloud transcripts; no second ASR or six-second wait."""
 import asyncio
+from .audio_buffer import read_segment
 from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 from .contracts import SpeechSegment
@@ -77,7 +78,7 @@ class OnlineTurnGate:
                 await self._deliver(ready, timings)
                 await self.accept(row, **arrival)
                 return
-            pcm = self.audio.segment(row.start_ms, row.end_ms)
+            pcm = await read_segment(self.audio, row.start_ms, row.end_ms)
             if row.replaces:
                 ready, timings = [], []
                 self.coordinator.poll(ready, timings, final=True)

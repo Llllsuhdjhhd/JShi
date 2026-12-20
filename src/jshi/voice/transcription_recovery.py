@@ -1,5 +1,6 @@
 """Bounded independent recognition after acoustic boundaries, never a duration cutoff."""
 import asyncio
+from .audio_buffer import read_segment
 from collections import deque
 from dataclasses import replace
 from time import monotonic
@@ -525,7 +526,7 @@ class RecoveryIntake:
                     continue
                 if self.covered_span(s.start_ms, s.end_ms) or self.final_owns(s.start_ms, s.end_ms):
                     continue
-                pcm = self.audio.segment(s.start_ms,s.end_ms)
+                pcm = await read_segment(self.audio, s.start_ms, s.end_ms)
                 if pcm is None:
                     if endpoint_check:
                         self.attempted.remove(scope)
