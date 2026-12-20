@@ -83,8 +83,10 @@ def test_build_system_renders_governing_rules():
     assert "[回应方式] 先承认再说明" in system
 
 
-def test_talk_session_login_gates_privileged_commands(tmp_path):
+def test_talk_session_login_gates_privileged_commands(tmp_path, request):
     process, _model, _object_id, super_permissions, prompt_rules = _runtime(tmp_path)
+    # This fixture builds a standalone host without the CLI data-space closer.
+    request.addfinalizer(process.reflection_executor.close)
     session = TalkSession(
         process,
         data_dir=tmp_path,

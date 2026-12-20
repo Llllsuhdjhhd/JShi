@@ -1,5 +1,6 @@
 """Provider adapters and per-request snapshots for live model routing."""
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from time import monotonic
 from uuid import uuid4
 import json
@@ -12,6 +13,7 @@ from urllib.request import Request
 
 from jshi.models.http_pool import urlopen
 from jshi.models.mlx_scheduler import LocalQueueBusy, background_slot, preempted
+from jshi.models.review_budget import ReviewDeferred, _budget as _review_budget, admission
 
 from .base import ModelResponse, deepseek_json_output, model_user_content, rejects_image_input, ImageInputUnsupported
 from .prompt import build_system, build_user
@@ -19,6 +21,7 @@ from .prompt import build_system, build_user
 
 MLX_FIELD_ROUTES = {'vision', 'voice_jev_scene', 'write_zone'}
 MLX_FIELD_THINKING_TOKENS = {'minimal': 128, 'low': 256}
+_review_notice = ContextVar('review_provider_notice', default=None)
 
 
 class ProviderFailure(RuntimeError):
@@ -282,7 +285,15 @@ class ProviderModel:
             return ''.join(p.get('text','') for p in (result.get('candidates') or [{}])[0].get('content',{}).get('parts',[]) if not p.get('thought'))
         return (result.get('choices') or [{}])[0].get('message',{}).get('content','')
 
+    @contextmanager
     def _local_slot(self, purpose):
+        with admission(self.service, self._ordinary_slot(purpose), self.timeout) as delay:
+            if notify := _review_notice.get():
+                _review_notice.set(None)
+                notify()
+            yield delay
+
+    def _ordinary_slot(self, purpose):
         # Vision subrequests identify their phase in the call log. All still
         # contend for the same local endpoint as the original field writer.
         if self.service['protocol'] == 'mlx' and (self.route == 'vision' or (purpose or self.route) in MLX_FIELD_ROUTES):
@@ -349,6 +360,8 @@ class ProviderModel:
                 text = self._text(result)
                 if not text:
                     raise RuntimeError('模型未返回正文，可能被拦截或输出被截断')
+        except ReviewDeferred:
+            raise
         except BaseException as exc:
             phase = 'response_body' if response is not None else 'connection_or_headers'
             if isinstance(exc, LocalQueueBusy):
@@ -413,6 +426,7 @@ class ProviderModel:
         failed_transport = None
         finish = None
         done = False
+        deferred = False
         gemini = self.service['protocol'] == 'gemini'
         try:
             payload = self._payload(self._messages(request),stream=True, **options)
@@ -447,6 +461,9 @@ class ProviderModel:
                     raise RuntimeError('模型流提前结束，未收到完成标记')
                 if first_text_ms is None:
                     raise RuntimeError('模型未返回正文')
+        except ReviewDeferred:
+            deferred = True
+            raise
         except BaseException as exc:
             from jshi.subject.cancellation import TurnCancelled
             error = 'cancelled' if isinstance(exc, (GeneratorExit, TurnCancelled)) else type(exc).__name__
@@ -458,9 +475,10 @@ class ProviderModel:
                 raise self._timeout('response_body' if response is not None else 'connection_or_headers') from exc
             raise
         finally:
-            self._log(started, response, purpose=request.purpose, stream=True, usage=usage, timings=timings, error=error, first_text_ms=first_text_ms, queue_ms=queue_ms, response_format=options.get('response_format'),
-                      error_phase=phase if error != 'cancelled' else None, failed_transport=failed_transport,
-                      finish_reason=finish)
+            if not deferred:
+                self._log(started, response, purpose=request.purpose, stream=True, usage=usage, timings=timings, error=error, first_text_ms=first_text_ms, queue_ms=queue_ms, response_format=options.get('response_format'),
+                          error_phase=phase if error != 'cancelled' else None, failed_transport=failed_transport,
+                          finish_reason=finish)
 
 
 def _model_name(model):
@@ -588,6 +606,9 @@ class RoutedModel:
         emit('calling')
         try:
             yield
+        except ReviewDeferred:
+            emit('deferred')
+            raise
         except (GeneratorExit, TurnCancelled):
             emit('cancelled')
             raise
@@ -601,6 +622,21 @@ class RoutedModel:
         name = getattr(model, 'name', type(model).__name__)
         if (getattr(model, 'service', {}).get('paid') or name.startswith('deepseek')) and self.on_paid:
             self.on_paid(name)
+
+    @contextmanager
+    def _attempt(self, model, request=None):
+        with self._observe(model, request):
+            if _review_budget.get() is None or not isinstance(model, ProviderModel):
+                self._notify_paid(model)
+                yield
+                return
+            # Route selection can still be deferred. Bind the notice to this
+            # attempt's dispatch, even when the provider copies itself for L3.
+            token = _review_notice.set(lambda: self._notify_paid(model))
+            try:
+                yield
+            finally:
+                _review_notice.reset(token)
 
     def _note(self, model, index, *, degraded=False, fallback_reason='', failed=()):
         name=getattr(model,'name',type(model).__name__)
@@ -622,13 +658,14 @@ class RoutedModel:
         failed = []
         for index, model in enumerate(chain):
             try:
-                with self._observe(model):
-                    self._notify_paid(model)
+                with self._attempt(model):
                     options = {'response_format': response_format} if response_format else {}
                     result = model.chat(messages,max_tokens=max_tokens, **options)
                 reason = failed[0]['reason'] if failed else ''
                 self._note(model, index, degraded=bool(failed), fallback_reason=reason, failed=failed)
                 return result
+            except ReviewDeferred:
+                raise
             except Exception as exc:
                 failed.append({'model': getattr(model,'name',type(model).__name__), 'reason': self._fallback_reason(exc)})
                 if index+1==len(chain) or not self._retryable(exc):
@@ -640,12 +677,13 @@ class RoutedModel:
         failed = []
         for index, model in enumerate(chain):
             try:
-                with self._observe(model, request):
-                    self._notify_paid(model)
+                with self._attempt(model, request):
                     result = model.generate(request)
                 reason = failed[0]['reason'] if failed else ''
                 self._note(model, index, degraded=bool(failed), fallback_reason=reason, failed=failed)
                 return result
+            except ReviewDeferred:
+                raise
             except Exception as exc:
                 failed.append({'model': getattr(model,'name',type(model).__name__), 'reason': self._fallback_reason(exc)})
                 if index+1==len(chain) or not self._retryable(exc):
@@ -658,8 +696,7 @@ class RoutedModel:
         for index, model in enumerate(chain):
             emitted = False
             try:
-                with self._observe(model, request):
-                    self._notify_paid(model)
+                with self._attempt(model, request):
                     if hasattr(model,'generate_stream'): chunks = model.generate_stream(request)
                     else: chunks = (model.generate(request).text,)
                     for chunk in chunks:
@@ -670,6 +707,8 @@ class RoutedModel:
                 reason = failed[0]['reason'] if failed else ''
                 self._note(model, index, degraded=bool(failed), fallback_reason=reason, failed=failed)
                 return
+            except ReviewDeferred:
+                raise
             except Exception as exc:
                 # Never splice two providers into the same partly delivered answer.
                 failed.append({'model': getattr(model,'name',type(model).__name__), 'reason': self._fallback_reason(exc)})

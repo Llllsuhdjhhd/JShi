@@ -26,6 +26,12 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
         assert all(row['review'][key].strip() for key in ('purpose', 'basis', 'advice')), code
         assert row['current'] or row['status'] == '已退役', code
 
+    from jshi.reflection.thoughts import RecallEvaluationThought
+    recall = rows['P80-30.0']
+    assert recall['current'][0]['parts'][0]['text'] == RecallEvaluationThought.instruction
+    assert '迟到回执' in recall['current'][0]['condition']
+    assert '同一例' in recall['review']['basis']
+    assert '知识缺口' in rows['P80-10.0']['review']['advice']
     archive = rows['P80-70.0']['current'][0]
     assert field_protocol.EXPERIENCE in archive['parts'][0]['text']
     assert '2400 token' in archive['condition']

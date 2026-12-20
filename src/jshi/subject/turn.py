@@ -463,6 +463,7 @@ class SubjectTurnMixin:
                 kind=HistoryKind.SUBJECT,
                 event_type="current_state_assembled",
                 content={
+                    "activity_id": turn.activity_id,
                     "input": turn.text,
                     "segment_ids": list(turn.current.active_segment_ids),
                     "version": turn.view.version,

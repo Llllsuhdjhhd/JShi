@@ -386,8 +386,9 @@ class QuestionStore:
             raise ValueError("当前主体没有这道内在认知题")
         suggestions = {}
         if row['frozen'] and row['state'] in ('done', 'waiting'):
-            answer = json.loads(row['frozen']).get('answer', {})
-            if answer.get('mode') == 'model' and not answer.get('degraded'):
+            frozen = json.loads(row['frozen'])
+            answer = frozen.get('answer', {})
+            if not frozen.get('knowledge_blocked') and answer.get('mode') == 'model' and not answer.get('degraded'):
                 next_time = (answer.get('next_time') or '').strip()
                 if next_time not in ('', '无', '否', '（未评）', '（材料不足）'):
                     suggestions['next_time'] = next_time

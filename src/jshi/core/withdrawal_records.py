@@ -90,6 +90,10 @@ class Withdrawal:
         self.bucket = sha256(subject_id.encode()).hexdigest()[:16]
         self.kind, self.target, self.level = kind, target_id, level
         self.files_to_filter = set()
+        # These edges only invalidate derived analysis. A withdrawn memory does
+        # not make the entire activity or its other original records disappear.
+        self.rating_activities = set()
+        self.rating_reports = set()
         self.refs = set(inherited)
         if kind in _CONTENT or level == 'derived':
             self.refs.add(target_id)
@@ -499,16 +503,27 @@ class Withdrawal:
                                        ((self.subject, row[0]) for row in ids))
                         db.executemany('DELETE FROM capability_receipts WHERE id=?1 AND NOT EXISTS '
                                        '(SELECT 1 FROM capability_refs WHERE record=?1)', ids)
+        reports = checked_path(self.root, 'effectiveness_reports.jsonl')
+        suggestions = checked_path(self.root, 'tuning_suggestions.jsonl')
+        if self.write:
+            # Remove dependents first so a restarted plan can still trace them.
+            self._rewrite_records(suggestions)
+            self._rewrite_records(reports)
         with self.db('memory_ratings.archive.sqlite3') as db:
             if has(db, 'ratings'):
                 rows = db.execute('SELECT activity_id,payload FROM ratings WHERE subject_id=?', (self.subject,))
-                affected = [key for key, raw in rows if key in self.refs or _references(json.loads(raw), self.refs)]
+                affected = [key for key, raw in rows if key in self.refs or key in self.rating_activities
+                            or _references(json.loads(raw), self.refs)]
+                self.rating_activities.update(affected)
                 self.counts['rating_archive'] += len(affected)
                 if self.write:
                     db.executemany('DELETE FROM ratings WHERE subject_id=? AND activity_id=?',
                                    ((self.subject, key) for key in affected))
         for name in ('memory_ratings.jsonl', 'step_inputs.jsonl', 'recall_traces.jsonl'):
             self._rewrite_records(checked_path(self.root, name))
+        if not self.write:
+            self._rewrite_records(reports)
+            self._rewrite_records(suggestions)
         diagnostics = checked_path(self.root, 'diagnostics')
         if diagnostics.is_dir():
             for run in diagnostics.iterdir():
@@ -519,6 +534,25 @@ class Withdrawal:
                     for path in folder.iterdir():
                         if path.name in _OWNED or _WINDOW.fullmatch(path.name):
                             self._rewrite_records(checked_path(folder, path.name))
+
+    def _affected_record(self, path, row):
+        if not isinstance(row, dict) or row.get('subject_id') != self.subject:
+            return False
+        affected = _references(row, self.refs)
+        if path.name == 'memory_ratings.jsonl':
+            activity = row.get('activity_id')
+            if activity and (affected or activity in self.rating_activities):
+                self.rating_activities.add(activity)
+                return True
+        if path.name in ('effectiveness_reports.jsonl', 'tuning_suggestions.jsonl'):
+            affected |= _references(row, self.rating_activities)
+            if path.name == 'effectiveness_reports.jsonl':
+                if affected and row.get('report_id'):
+                    self.rating_reports.add(row['report_id'])
+            else:
+                # Hit examples alone need not include the withdrawn denominator.
+                affected |= row.get('report_id') in self.rating_reports
+        return affected
 
     def _rewrite_records(self, path):
         if not path.is_file():
@@ -538,8 +572,7 @@ class Withdrawal:
                     except (ValueError, UnicodeError):
                         self.pending.add('unreadable_diagnostic_rows')
                         row = None
-                    if (isinstance(row, dict) and row.get('subject_id') == self.subject
-                            and _references(row, self.refs)):
+                    if self._affected_record(path, row):
                         removed += 1
                     elif temp:
                         temp.write(line)

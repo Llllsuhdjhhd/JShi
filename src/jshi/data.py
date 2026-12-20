@@ -42,6 +42,12 @@ def main(argv=None):
     rebuilt.add_argument('--seed', required=True, type=int, help='已核实的接管序号')
     rebuilt.add_argument('--apply', action='store_true')
     from .core.exchange import ISSUES, exchange, handoff
+    review = commands.add_parser('review', help='只读核对 300/400 回忆、待办、交付机会与工程题')
+    review.add_argument('root', type=Path)
+    review.add_argument('--subject', required=True)
+    review.add_argument('--limit', type=int, default=50)
+    review.add_argument('--record-id', help='本次抽样中的组装回执编号，配合 --expected 使用')
+    review.add_argument('--expected', help='经独立核实本轮应出现的回忆或经验编号')
     for name in ('exchange', 'handoff'):
         command = commands.add_parser(name)
         command.add_argument('root', type=Path)
@@ -57,12 +63,13 @@ def main(argv=None):
     try:
         from .memory.modules import register_rebuilt_store
         from .core.lineage import review_sources
+        from .effectiveness.review import review as review_status
         if action == 'experience-export':
             from .core.experience_export import export_experience
             result = export_experience(**options)
         else:
             result = {
-                'review-sources': review_sources, 'exchange': exchange, 'handoff': handoff,
+                'review-sources': review_sources, 'exchange': exchange, 'handoff': handoff, 'review': review_status,
                 'register-rebuilt': register_rebuilt_store, 'audit': archive.audit,
                 'keygen': archive.new_key, 'trial': archive.trial,
                 'backup': archive.backup, 'restore': archive.restore,

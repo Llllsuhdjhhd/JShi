@@ -12,6 +12,8 @@ _GATE_KEYS = ('session_id', 'input_id', 'input_ids', 'prompt_activity_id', 'acti
               'decision_refs', 'process_refs', 'pending_refs', 'route', 'entry_route', 'front_choice',
               'control', 'control_applied', 'silent_operation', 'interaction', 'gate_route',
               'fallback_to_main', 'timed_out', 'failure_kind', 'failure_stage', 'judged',
+              'stale_causes', 'source_versions', 'entry_playback', 'situation_read_version',
+              'early_status', 'entry_started_at_ms',
               'shared_scene_revision', 'visual_snapshot_id', 'visual_field_anchor',
               'direct_reply', 'waiting_reply', 'utterance_complete')
 
@@ -55,8 +57,9 @@ def split_record(root: Path, record):
     event = record.event_type
     if event == 'voice_turn_diagnostics':
         receipt = {key: row[key] for key in ('activity_id', 'session_id') if key in row}
-        delivery = row.get('delivery') or {}
-        receipt['reply_id'] = delivery.get('reply_id') if isinstance(delivery, dict) else None
+        # The player snapshot can belong to a waiting cue or the previous turn.
+        receipt['reply_id'] = row.get('turn_reply_id')
+        receipt['response_mode'] = row.get('response_mode')
         tool = row.get('tool') or {}
         receipt['task_ids'] = list(tool.get('selected_tool_ids') or ())
         envelope = row.get('input') or {}

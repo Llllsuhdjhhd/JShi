@@ -36,6 +36,7 @@ _STREAMS = frozenset({
     'voice_jev_diagnostics', 'voice_turn_diagnostics', 'text_jev_diagnostics',
     'audio_clock', 'voice_latency', 'voice_diagnostics', 'model_calls', 'decision_calls',
     'activity_timings', 'write_timings', 'memory_phase_timings', 'recall_traces', 'tool_timings',
+    'review_cycles',
 })
 # Only these files are owned by diagnostics. Never recursively remove a directory.
 _OWNED = {f'{name}{suffix}.jsonl' for name in _STREAMS | {'summary', 'errors', 'step_inputs'}

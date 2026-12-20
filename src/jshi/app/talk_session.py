@@ -695,6 +695,16 @@ class TalkSession:
                     del self._timings[:-TIMING_KEEP]
             spoken = result.action_text.strip() if result.action_text else ""
             embodied = result.response_plan.embodied_text().strip()
+            if stimulus != STIMULUS_IDLE and (perception := getattr(result, 'perception', None)):
+                from jshi.subject.domain import HistoryKind, HistoryRecord
+                # A returned TalkOutcome is only prepared. A callback returning is
+                # observable, but says nothing about display or human reception.
+                self.process.repository.add_history(HistoryRecord(
+                    subject_id=self.subject_id, kind=HistoryKind.FACT, event_type='response_delivery',
+                    source_ids=perception.source_ids,
+                    content={'input_ids': list(perception.source_ids), 'medium': 'cli',
+                             'kind': 'main', 'response_mode': result.response_plan.mode,
+                             'state': 'callback' if self._reply_streamed else 'queued' if spoken else 'no_text'}))
             if self._reply_streamed:
                 # 语言+动作已在写场前由 on_reply 合成打印，此处不再补动作行。
                 speech_text = ""

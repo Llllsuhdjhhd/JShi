@@ -2223,11 +2223,12 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
     # 反思（内部活动，委托给反思系统）
     # ------------------------------------------------------------------
 
-    def reflect(self, subject_id: str, prompt: str) -> CognitiveContent:
+    def reflect(self, subject_id: str, prompt: str, *, knowledge_gap: str = '') -> CognitiveContent:
         inner = self.reflection_executor.inner
-        if inner.mode() == 2:
-            return inner.reflect(subject_id, prompt)
-        return self.reflection.reflect(subject_id, prompt)
+        target = inner if inner.mode() == 2 else self.reflection
+        if knowledge_gap.strip():
+            return target.reflect(subject_id, prompt, knowledge_gap=knowledge_gap.strip())
+        return target.reflect(subject_id, prompt)
 
     def revisit_introspection(self, subject_id: str, request_id: str, segment_id: str, *,
                               stage: str = 'evidence', suggestion: str | None = None) -> IntrospectionRequest:

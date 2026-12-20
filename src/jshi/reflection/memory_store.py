@@ -5,16 +5,27 @@ import hashlib
 import json
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
 from jshi.core.params import reflection_param as param
+from jshi.core.data_space import MANIFEST, _read
+from jshi.core.evidence import origin
 from jshi.textutil import query_terms
 from .question_store import QuestionStore
-from . import experience_updates
+from . import backlog, experience_updates
+
+
+# A copied trial may contain live observations. Match the space and purpose,
+# allowing prior sessions in that same space to resume after a restart.
+_LOCAL = """(CASE WHEN NOT json_valid(details) THEN 0
+             WHEN json_extract(details,'$.origin.space_id') IS NULL THEN ?
+             ELSE json_extract(details,'$.origin.space_id')=?
+              AND json_extract(details,'$.origin.run_purpose')=?
+              AND length(json_extract(details,'$.origin.run_id'))>0 END)"""
 
 
 def dump(value):
@@ -38,11 +49,19 @@ class ReflectionMemoryStore:
         from jshi.core.withdrawal import WithdrawalPolicy
         self.path = Path(path)
         self.withdrawal_policy = WithdrawalPolicy(self.path.parent)
+        source = origin(self.path)
+        if not source and (self.path.parent / MANIFEST).is_file():
+            source = _read(self.path.parent)
+        scope = source.get('space_id'), source.get('run_purpose')
+        # Legacy local work may finish on its original host, but unmarked
+        # observations never become measured samples in a managed space.
+        self._local = (not source or scope[1] == 'live', *scope)
+        self._exportable = (not source, *scope)
         self.situation = None
         self.questions = QuestionStore(self)
         self.discovery_supported = True
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db:
             db.execute('PRAGMA journal_mode=WAL')
         with self.connect() as db:
             db.executescript("""
@@ -96,15 +115,30 @@ class ReflectionMemoryStore:
                                   ('scope', '[]'), ('details', '{}'), ('evaluation', '{}'), ('deep_owner', 'legacy')):
                 if name not in columns:
                     db.execute(f"ALTER TABLE observations ADD COLUMN {name} TEXT DEFAULT '{default}'")
+            for name in ('retry_count', 'retry_after', 'recheck'):
+                if name not in columns:
+                    db.execute(f'ALTER TABLE observations ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0')
+            if 'prefer_recent' not in {r['name'] for r in db.execute('PRAGMA table_info(schedules)')}:
+                db.execute('ALTER TABLE schedules ADD COLUMN prefer_recent INTEGER NOT NULL DEFAULT 0')
+            if 'failures' not in {r['name'] for r in db.execute('PRAGMA table_info(inner_rating_exports)')}:
+                db.execute('ALTER TABLE inner_rating_exports ADD COLUMN failures INTEGER NOT NULL DEFAULT 0')
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS recall_run_unique ON observations(run_id) WHERE run_id!=''")
+            db.execute("CREATE INDEX IF NOT EXISTS recall_activity ON observations(activity_id) WHERE run_id!=''")
             db.execute('CREATE TABLE IF NOT EXISTS recall_schema (version INTEGER PRIMARY KEY)')
             db.execute('INSERT OR IGNORE INTO recall_schema VALUES(1)')
             feedback_columns = {r['name'] for r in db.execute('PRAGMA table_info(feedback)')}
             if 'scope' not in feedback_columns:
                 db.execute("ALTER TABLE feedback ADD COLUMN scope TEXT DEFAULT ''")
+            if 'observed_at' not in feedback_columns:
+                db.execute('ALTER TABLE feedback ADD COLUMN observed_at REAL')
+                # A missing original cannot be dated by its later assessment.
+                db.execute('UPDATE feedback SET observed_at=(SELECT o.created FROM observations o '
+                           'WHERE o.subject=feedback.subject AND o.id=feedback.observation AND o.created<=feedback.created)')
             insight_columns = {r['name'] for r in db.execute('PRAGMA table_info(insights)')}
             if 'last_used' not in insight_columns:
                 db.execute('ALTER TABLE insights ADD COLUMN last_used REAL DEFAULT 0')
+            if 'origin' not in insight_columns:
+                db.execute("ALTER TABLE insights ADD COLUMN origin TEXT NOT NULL DEFAULT '{}'")
             if 'outlets' not in insight_columns:
                 db.execute("""ALTER TABLE insights ADD COLUMN outlets TEXT NOT NULL DEFAULT '["memory"]'""")
             db.execute('CREATE INDEX IF NOT EXISTS insights_recent ON insights(subject,created DESC,id)')
@@ -270,15 +304,27 @@ class ReflectionMemoryStore:
             value['visual_observations'] = []
             items.append(value)
         with self.connect() as db:
-            pending_count = db.execute("SELECT count(*) FROM observations WHERE subject=? AND stage!='done'", (subject,)).fetchone()[0]
-            if pending_count >= int(param('REFLECTION_OBSERVATIONS')):
-                return
-            db.execute("INSERT INTO observations(subject,query,object_id,payload,created) VALUES(?,?,?,?,?)",
-                       (subject, query, object_id or '', dump(items), time.time()))
-            db.execute("DELETE FROM observations WHERE subject=? AND stage='done' "
-                       "AND id NOT IN (SELECT observation FROM inner_rating_exports) AND id NOT IN "
-                       "(SELECT id FROM observations WHERE subject=? ORDER BY id DESC LIMIT ?)",
-                       (subject, subject, int(param('REFLECTION_OBSERVATIONS'))))
+            db.execute('BEGIN IMMEDIATE')
+            full = self._open_slots(db, subject) == 0
+            db.execute("INSERT INTO observations(subject,query,object_id,payload,created,stage,details,outcome) "
+                       "VALUES(?,?,?,?,?,?,?,?)",
+                       (subject, query if not full else '', object_id or '', dump(items) if not full else '[]',
+                        time.time(), 'done' if full else 'evaluate', dump({'origin': origin(self.path)}),
+                        dump({'evaluation_skipped': 'queue_capacity'} if full else {})))
+            self._prune(db, subject)
+
+    def _open_slots(self, db, subject):
+        active = db.execute("SELECT count(*) FROM observations WHERE subject=? "
+                            f"AND stage IN ('evaluate','reprocess','compare') AND retry_count<? AND {_LOCAL}",
+                            (subject, backlog.MAX_ATTEMPTS, *self._local)).fetchone()[0]
+        return max(0, int(param('REFLECTION_OBSERVATIONS')) - active)
+
+    def _prune(self, db, subject):
+        # Unfinished follow-through and undispatched ratings are still live.
+        db.execute(f"DELETE FROM observations WHERE subject=? AND stage='done' AND recheck=0 AND {_LOCAL} "
+                   "AND id NOT IN (SELECT observation FROM inner_rating_exports WHERE subject=?) AND id NOT IN "
+                   f"(SELECT id FROM observations WHERE subject=? AND {_LOCAL} ORDER BY id DESC LIMIT ?)",
+                   (subject, *self._local, subject, subject, *self._local, int(param('REFLECTION_OBSERVATIONS'))))
 
     def observe_run(self, batch, visible):
         """The single authoritative record for new recall runs, including empty runs."""
@@ -299,7 +345,7 @@ class ReflectionMemoryStore:
                    'reused_ids': batch.reused_ids, 'elapsed_ms': batch.elapsed_ms,
                    'truncated': batch.truncated, 'input_revision': request.input_revision,
                    'policy_version': request.policy_version, 'session_id': request.session_id,
-                   'mode': request.mode}
+                   'mode': request.mode, 'origin': origin(self.path)}
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             owner = 'discovery' if request.run_id and self.discovery_mode(db) == 2 else 'legacy'
@@ -308,55 +354,75 @@ class ReflectionMemoryStore:
                        (request.subject_id, request.query_text, request.interlocutor_object_id or '',
                         dump(items), request.created_at or time.time(), 'waiting', request.run_id,
                         request.activity_id, batch.status, dump(request.object_ids), dump(details), dump(outcome), owner))
-            # Bounded per subject; completed history is reclaimed before pending work.
-            keep = int(param('REFLECTION_OBSERVATIONS'))
-            db.execute("DELETE FROM observations WHERE subject=? AND stage='done' "
-                       "AND id NOT IN (SELECT observation FROM inner_rating_exports) AND id NOT IN "
-                       '(SELECT id FROM observations WHERE subject=? ORDER BY id DESC LIMIT ?)',
-                       (request.subject_id, request.subject_id, keep))
+            self._prune(db, request.subject_id)
+
+    def _record_outcome(self, db, row, outcome, *, response=False):
+        """Keep a late receipt on the original observation, even during a deeper review."""
+        if json.loads(dump(outcome)) == json.loads(row['outcome']):
+            return False
+        stage, recheck = row['stage'], row['recheck']
+        if stage == 'waiting' and response:
+            stage = 'evaluate' if evaluation_enabled(row) else 'done'
+            if stage == 'evaluate' and not self._open_slots(db, row['subject']):
+                stage = 'done'
+                outcome['evaluation_skipped'] = 'queue_capacity'
+        elif stage in ('done', 'reprocess', 'compare') and row['evaluation'] != '{}':
+            recheck = 1
+        db.execute("UPDATE observations SET outcome=?,stage=?,recheck=?,"
+                   "retry_after=CASE WHEN stage='evaluate' THEN 0 ELSE retry_after END,"
+                   "retry_count=CASE WHEN stage='evaluate' THEN 0 ELSE retry_count END WHERE id=?",
+                   (dump(outcome), stage, recheck, row['id']))
+        return True
 
     def link_run_outcome(self, run_id, plan, ratings):
+        if not run_id:
+            return
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT * FROM observations WHERE run_id=?', (run_id,)).fetchone()
+            row = db.execute(f'SELECT * FROM observations WHERE run_id=? AND {_LOCAL}', (run_id, *self._local)).fetchone()
             if row is None:
                 return
             outcome = json.loads(row['outcome'])
             outcome.update(planned_response=plan, main_ratings=ratings, response_status='planned',
                            note='回应计划不等于交付；模型使用声明不等于真实有效')
-            stage = 'evaluate' if evaluation_enabled(row) else 'done'
-            pending_count = db.execute("SELECT count(*) FROM observations WHERE subject=? AND stage IN ('evaluate','reprocess','compare')",
-                                       (row['subject'],)).fetchone()[0]
-            if stage == 'evaluate' and pending_count >= int(param('REFLECTION_OBSERVATIONS')):
-                stage = 'done'
-                outcome['evaluation_skipped'] = 'queue_capacity'
-            db.execute("UPDATE observations SET outcome=?,stage=CASE WHEN stage='waiting' THEN ? ELSE stage END "
-                       "WHERE run_id=?", (dump(outcome), stage, run_id))
+            if not self._record_outcome(db, row, outcome, response=True):
+                return
             for ident in outcome.get('model_visible_ids', ()):
                 if ident.startswith('insight:'):
                     db.execute('UPDATE insights SET last_used=? WHERE subject=? AND id=?',
                                (time.time(), row['subject'], ident.removeprefix('insight:')))
 
     def fail_run(self, run_id, status):
+        if not run_id:
+            return
         with self.connect() as db:
-            row = db.execute('SELECT * FROM observations WHERE run_id=?', (run_id,)).fetchone()
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute(f'SELECT * FROM observations WHERE run_id=? AND {_LOCAL}', (run_id, *self._local)).fetchone()
             if row:
                 outcome = json.loads(row['outcome'])
+                if outcome.get('response_status') == 'planned':
+                    return  # a late failure notification cannot erase a recorded plan
                 outcome['response_status'] = status
-                stage = 'evaluate' if evaluation_enabled(row) else 'done'
-                db.execute("UPDATE observations SET outcome=?,stage=CASE WHEN stage='waiting' THEN ? ELSE stage END "
-                           "WHERE run_id=?", (dump(outcome), stage, run_id))
+                self._record_outcome(db, row, outcome, response=True)
 
     def link_delivery(self, activity_id, status):
+        if not activity_id:
+            return
         with self.connect() as db:
-            for row in db.execute("SELECT id,outcome FROM observations WHERE activity_id=? AND run_id!=''", (activity_id,)).fetchall():
+            db.execute('BEGIN IMMEDIATE')
+            for row in db.execute(f"SELECT * FROM observations WHERE activity_id=? AND run_id!='' AND {_LOCAL}",
+                                  (activity_id, *self._local)).fetchall():
                 outcome = json.loads(row['outcome'])
                 outcome['delivery_status'] = status
-                db.execute('UPDATE observations SET outcome=? WHERE id=?', (dump(outcome), row['id']))
+                self._record_outcome(db, row, outcome)
 
     def note_working_result(self, run_id, committed):
+        if not run_id:
+            return
         with self.connect() as db:
-            row = db.execute('SELECT outcome FROM observations WHERE run_id=?', (run_id,)).fetchone()
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute(f'SELECT outcome FROM observations WHERE run_id=? AND {_LOCAL}',
+                             (run_id, *self._local)).fetchone()
             if row:
                 outcome = json.loads(row['outcome'])
                 outcome['working_set_committed'] = bool(committed)
@@ -365,32 +431,62 @@ class ReflectionMemoryStore:
     def save_evaluation(self, observation, evaluation, reviewed_ids, connection=None):
         value = dict(evaluation, reviewed_ids=sorted(reviewed_ids), evaluator_version='recall-evaluation-v2',
                      evaluated_at=time.time())
+        # A projection may still be waiting when new delivery evidence arrives.
+        # Keep just the inputs that affect scoring, never a second copy of the plan.
+        outcome = json.loads(observation.get('outcome') or '{}')
+        value['reviewed_outcome'] = {k: outcome[k] for k in ('response_status', 'delivery_status',
+                                     'main_ratings', 'model_visible_ids') if k in outcome}
         with self.connect(connection) as db:
+            if observation.get('recheck'):
+                previous = json.loads(observation['evaluation'])
+                value['revision'] = previous.get('revision', 1) + 1
+                value['previous'] = {k: v for k, v in previous.items() if k != 'previous'}
             db.execute('UPDATE observations SET evaluation=? WHERE subject=? AND id=?',
                        (dump(value), observation['subject'], observation['id']))
 
     def finish_discovery_evaluation(self, task, answer, reviewed_ids, question):
-        """Persist the feedback, six-question handoff and old observation close together."""
+        return self._finish_evaluation(task, answer, reviewed_ids, 'discovery', question=question)
+
+    def finish_legacy_evaluation(self, task, answer, reviewed_ids, reprocess):
+        return self._finish_evaluation(task, answer, reviewed_ids, 'legacy', reprocess=reprocess)
+
+    def _finish_evaluation(self, task, answer, reviewed_ids, owner, *, question=None, reprocess=False):
+        """Commit one version, its feedback and its existing downstream handoffs together."""
+        subject, ident = task['subject'], task['id']
+        if task.get('recheck') and json.loads(task['evaluation']).get('needs_reprocess'):
+            # A revised rating alone doesn't warrant a second deep review of the same originals.
+            reprocess = False
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            updated = db.execute("UPDATE observations SET stage='done' WHERE id=? AND subject=? AND stage='evaluate' "
-                                 "AND run_id!='' AND deep_owner='discovery'",
-                                 (task['id'], task['subject'])).rowcount
+            # A receipt can arrive during inference. Never commit a verdict on a stale snapshot.
+            updated = db.execute("UPDATE observations SET stage=?,retry_count=0,retry_after=0,recheck=0 "
+                                 "WHERE id=? AND subject=? AND stage='evaluate' AND deep_owner=? "
+                                 f"AND outcome=? AND evaluation=? AND run_id=? AND {_LOCAL}",
+                                 ('reprocess' if reprocess else 'done', ident, subject, owner,
+                                  task['outcome'], task['evaluation'], task['run_id'], *self._local)).rowcount
             if not updated:
                 return False
+            if task.get('recheck'):
+                db.execute('DELETE FROM feedback WHERE subject=? AND observation=?', (subject, ident))
             self.save_feedback(task, [r for r in answer['feedback'] if isinstance(r, dict)], reviewed_ids, connection=db)
             self.save_evaluation(task, answer, reviewed_ids, connection=db)
             if question is not None:
-                self.questions.submit_one(db, task['subject'], question)
-            db.execute('INSERT INTO inner_rating_exports(observation,subject) VALUES(?,?)',
-                       (task['id'], task['subject']))
+                self.questions.submit_one(db, subject, question)
+            if task['run_id'] or owner == 'discovery':
+                db.execute('INSERT INTO inner_rating_exports(observation,subject) '
+                           f'SELECT id,subject FROM observations WHERE id=? AND {_LOCAL}', (ident, *self._exportable))
+            # Advance only on a committed evaluation. Polling or foreground interruption
+            # must not consume either the oldest or the most recent observation's turn.
+            db.execute('INSERT INTO schedules(subject,last_run,prefer_recent) VALUES(?,0,1) '
+                       'ON CONFLICT(subject) DO UPDATE SET prefer_recent=1-prefer_recent', (subject,))
             return True
 
     def pending_projection(self, subject):
         with self.connect() as db:
-            row = db.execute('SELECT observation AS id FROM inner_rating_exports WHERE subject=? AND '
-                             '(token IS NULL OR lease_until<=?) ORDER BY observation LIMIT 1',
-                             (subject, time.time())).fetchone()
+            row = db.execute('SELECT observation AS id FROM inner_rating_exports e JOIN observations o '
+                             'ON e.observation=o.id AND e.subject=o.subject WHERE e.subject=? AND '
+                             f'(token IS NULL OR lease_until<=?) AND {_LOCAL} ORDER BY failures,observation LIMIT 1',
+                             (subject, time.time(), *self._exportable)).fetchone()
         return dict(row) if row else None
 
     def claim_projection(self, subject, observation):
@@ -398,42 +494,93 @@ class ReflectionMemoryStore:
         now = time.time()
         with self.connect() as db:
             taken = db.execute('UPDATE inner_rating_exports SET token=?,lease_until=? WHERE subject=? '
-                               'AND observation=? AND (token IS NULL OR lease_until<=?)',
-                               (token, now+300, subject, observation, now)).rowcount
+                               'AND observation=? AND (token IS NULL OR lease_until<=?) AND EXISTS '
+                               f'(SELECT 1 FROM observations WHERE id=? AND subject=? AND {_LOCAL})',
+                               (token, now+300, subject, observation, now, observation, subject, *self._exportable)).rowcount
             if not taken:
                 return None
             row = db.execute('SELECT id,activity_id,outcome,evaluation FROM observations WHERE subject=? AND id=?',
                              (subject, observation)).fetchone()
-            return dict(row, projection_token=token)
+            reviewed = json.loads(row['evaluation']).get('reviewed_outcome')
+            return dict(row, projection_token=token, outcome=dump(reviewed) if reviewed is not None else row['outcome'])
 
     def finish_projection(self, subject, task, *, success):
         with self.connect() as db:
             sql = ('DELETE FROM inner_rating_exports' if success else
-                   'UPDATE inner_rating_exports SET token=NULL, lease_until=NULL')
+                   'UPDATE inner_rating_exports SET token=NULL, lease_until=NULL, failures=failures+1')
             db.execute(sql + ' WHERE subject=? AND observation=? AND token=?',
                        (subject, task['id'], task['projection_token']))
 
     def pending(self, subject):
+        """Compatibility inspection, including jobs temporarily held for retry."""
+        return self.next_recall(subject, force=True)
+
+    def next_recall(self, subject, *, now=None, force=False):
+        """Resume work in progress, then alternate oldest and newest evaluations."""
+        now = time.time() if now is None else now
+        cutoff = now - float(param('RECALL_OUTCOME_WAIT_SECONDS'))
         with self.connect() as db:
-            # Also retire shadow jobs queued by older versions, at any stage.
-            for row in db.execute("SELECT * FROM observations WHERE subject=? AND stage!='done' AND run_id!=''",
-                                  (subject,)).fetchall():
-                if not evaluation_enabled(row):
-                    db.execute("UPDATE observations SET stage='done' WHERE id=?", (row['id'],))
-            # A crash/cancellation cannot strand a waiting run forever.
-            db.execute("UPDATE observations SET stage='evaluate' WHERE subject=? AND stage='waiting' AND created<?",
-                       (subject, time.time() - float(param('RECALL_OUTCOME_WAIT_SECONDS'))))
-            row = db.execute("SELECT * FROM observations WHERE subject=? AND stage NOT IN ('done','waiting') "
-                             "AND (? OR deep_owner!='discovery') ORDER BY id LIMIT 1",
-                             (subject, int(self.discovery_supported))).fetchone()
+            # No payload scan or write lock on a normal idle poll.
+            due = db.execute(f"""
+                SELECT id,stage,run_id,status,details FROM observations o WHERE subject=? AND {_LOCAL} AND (
+                   (stage!='done' AND run_id!='' AND (status IN ('disabled','empty_query')
+                       OR json_extract(details,'$.mode')=1))
+                   OR (stage='waiting' AND created<=?)
+                   OR (stage='done' AND recheck=1 AND NOT EXISTS (
+                       SELECT 1 FROM inner_rating_exports e WHERE e.observation=o.id)))
+                ORDER BY created,id
+            """, (subject, *self._local, cutoff)).fetchall()
+            slots = self._open_slots(db, subject) if due else 0
+            for item in due:
+                if not evaluation_enabled(item):
+                    db.execute("UPDATE observations SET stage='done',recheck=0 WHERE id=? AND subject=?",
+                               (item['id'], subject))
+                elif not slots:
+                    continue  # retain overdue originals, including those awaiting a recheck
+                elif item['stage'] == 'waiting':
+                    # The outcome wait has ended, not the usefulness of the experience.
+                    slots -= db.execute("UPDATE observations SET stage='evaluate',"
+                                        "details=json_set(details,'$.wait_expired',1) "
+                                        "WHERE id=? AND subject=? AND stage='waiting' AND created<=?",
+                                        (item['id'], subject, cutoff)).rowcount
+                else:
+                    slots -= db.execute("UPDATE observations SET stage='evaluate' WHERE id=? AND subject=? "
+                                        "AND stage='done' AND recheck=1 AND NOT EXISTS "
+                                        "(SELECT 1 FROM inner_rating_exports WHERE observation=?)",
+                                        (item['id'], subject, item['id'])).rowcount
+            recent = db.execute('SELECT prefer_recent FROM schedules WHERE subject=?', (subject,)).fetchone()
+            order = 'DESC' if recent and recent[0] else 'ASC'
+            row = db.execute("SELECT * FROM observations WHERE id=(SELECT id FROM observations "
+                             "WHERE subject=? AND stage IN ('evaluate','reprocess','compare') "
+                             f"AND {_LOCAL} AND (? OR deep_owner!='discovery') AND (? OR (retry_after<=? AND retry_count<?)) "
+                             "ORDER BY stage='evaluate', CASE WHEN stage!='evaluate' THEN id END, "
+                             f"created {order}, id {order} LIMIT 1)",
+                             (subject, *self._local, int(self.discovery_supported), int(force), now,
+                              backlog.MAX_ATTEMPTS)).fetchone()
         return dict(row) if row else None
+
+    @contextmanager
+    def recall_attempt(self, task, *, now=None, ignore=()):
+        """Defer this stage only. A pause or failure after its commit cannot penalize the next one."""
+        try:
+            yield
+        except ignore:
+            raise
+        except Exception:
+            now = time.time() if now is None else now
+            with self.connect() as db:
+                db.execute('UPDATE observations SET retry_count=retry_count+1,retry_after=? '
+                           'WHERE subject=? AND id=? AND stage=? AND outcome=? AND retry_count=?',
+                           (now + float(param('REFLECTION_INTERVAL_SECONDS')), task['subject'], task['id'],
+                            task['stage'], task['outcome'], task['retry_count']))
+            raise
 
     def link_outcome(self, subject, since, visible_ids, activity_id, plan):
         outcome = {'activity_id': activity_id, 'model_visible_ids': list(visible_ids),
                    'planned_response': plan, 'note': '回应计划不等于已经交付或解决问题'}
         with self.connect() as db:
-            db.execute("UPDATE observations SET outcome=? WHERE subject=? AND created>=? AND stage=? AND run_id=''",
-                       (dump(outcome), subject, since, 'evaluate'))
+            db.execute("UPDATE observations SET outcome=? WHERE subject=? AND created>=? AND stage=? AND run_id='' "
+                       f"AND {_LOCAL}", (dump(outcome), subject, since, 'evaluate', *self._local))
             for ident in visible_ids:
                 if ident.startswith('insight:'):
                     db.execute('UPDATE insights SET last_used=? WHERE subject=? AND id=?',
@@ -441,11 +588,12 @@ class ReflectionMemoryStore:
 
     def finish_stage(self, observation, stage):
         with self.connect() as db:
-            db.execute('UPDATE observations SET stage=? WHERE id=?', (stage, observation))
+            db.execute('UPDATE observations SET stage=?,retry_count=0,retry_after=0 WHERE id=?', (stage, observation))
 
     def set_proposals(self, observation, items):
         with self.connect() as db:
-            db.execute("UPDATE observations SET stage=?,proposals=?,candidate_ids=? WHERE id=? AND stage='reprocess'",
+            db.execute("UPDATE observations SET stage=?,proposals=?,candidate_ids=?,retry_count=0,retry_after=0 "
+                       "WHERE id=? AND stage='reprocess'",
                        ('compare' if items else 'done', dump(items), dump([v['id'] for v in items]), observation))
 
     def save_feedback(self, observation, feedback, visible_ids, connection=None):
@@ -457,20 +605,24 @@ class ReflectionMemoryStore:
                 reason = str(item.get('reason', '')).strip()[:int(param('REFLECTION_ITEM_CHARS'))]
                 if event_id not in visible_ids or effect is None or not reason:
                     continue
-                db.execute('INSERT OR REPLACE INTO feedback(subject,observation,event_id,query,object_id,effect,reason,created,scope) VALUES(?,?,?,?,?,?,?,?,?)',
+                db.execute('INSERT OR REPLACE INTO feedback(subject,observation,event_id,query,object_id,effect,'
+                           'reason,created,scope,observed_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
                            (observation['subject'], observation['id'], event_id, observation['query'],
-                            observation['object_id'], effect, reason, now, observation.get('scope', '') if observation.get('run_id') else ''))
+                            observation['object_id'], effect, reason, now,
+                            observation.get('scope', '') if observation.get('run_id') else '', observation.get('created')))
             db.execute('DELETE FROM feedback WHERE created<?',
                        (now - float(param('REFLECTION_FEEDBACK_DAYS')) * 86400,))
             db.execute('DELETE FROM feedback WHERE subject=? AND rowid NOT IN '
-                       '(SELECT rowid FROM feedback WHERE subject=? ORDER BY created DESC LIMIT ?)',
+                       '(SELECT rowid FROM feedback WHERE subject=? ORDER BY observed_at DESC,created DESC LIMIT ?)',
                        (observation['subject'], observation['subject'], int(param('REFLECTION_FEEDBACK_ROWS'))))
 
     def adjustments(self, subject, query, object_id, *, object_ids=()):
+        now = time.time()
+        lifetime = float(param('REFLECTION_FEEDBACK_DAYS')) * 86400
         with self.connect() as db:
-            rows = db.execute('SELECT * FROM feedback WHERE subject=? AND created>? ORDER BY created DESC LIMIT ?',
-                              (subject, time.time() - float(param('REFLECTION_FEEDBACK_DAYS')) * 86400,
-                               int(param('REFLECTION_FEEDBACK_ROWS')))).fetchall()
+            rows = db.execute('SELECT * FROM feedback WHERE subject=? AND observed_at>? AND observed_at<=created '
+                              'AND created<=? ORDER BY observed_at DESC LIMIT ?',
+                              (subject, now - lifetime, now, int(param('REFLECTION_FEEDBACK_ROWS')))).fetchall()
         signals = {}
         for row in rows:
             if not param('RECALL_FEEDBACK_ENABLED'):
@@ -485,7 +637,7 @@ class ReflectionMemoryStore:
             match = similarity(query, row['query'])
             if match < float(param('REFLECTION_FEEDBACK_SIMILARITY')):
                 continue
-            age = (time.time() - row['created']) / (float(param('REFLECTION_FEEDBACK_DAYS')) * 86400)
+            age = (now - row['observed_at']) / lifetime
             value = row['effect'] * match * max(0, 1 - age)
             signals.setdefault(row['event_id'], []).append(value)
         # 平均而非累加：重复召回不能无限强化主观评价。
@@ -665,8 +817,8 @@ class ReflectionMemoryStore:
                 if existing:
                     db.execute('UPDATE insights SET outlets=? WHERE subject=? AND id=?', (dump(merged), subject, ident))
                 else:
-                    db.execute('INSERT INTO insights(subject,id,payload,bytes,created,outlets) VALUES(?,?,?,?,?,?)',
-                               (subject, ident, row['payload'], row['bytes'], time.time(), dump(kinds)))
+                    db.execute('INSERT INTO insights(subject,id,payload,bytes,created,outlets,origin) VALUES(?,?,?,?,?,?,?)',
+                               (subject, ident, row['payload'], row['bytes'], time.time(), dump(kinds), dump(origin(self.path))))
                     used += row['bytes']
                 if 'memory' in kinds and 'memory' not in old:
                     memory_used += row['bytes']
@@ -704,7 +856,7 @@ class ReflectionMemoryStore:
                     'ordered_ids': list(decision.ordered), 'reasons': decision.reasons,
                     'previous_version': prev['id'] if prev else None}, db)
             if observation:
-                db.execute('UPDATE observations SET proposals=?,stage=? WHERE subject=? AND id=?',
+                db.execute('UPDATE observations SET proposals=?,stage=?,retry_count=0,retry_after=0 WHERE subject=? AND id=?',
                            (dump(remaining), 'compare' if remaining else 'done', subject, observation))
             if job:
                 db.execute('UPDATE thought_jobs SET payload=?,done=? WHERE subject=? AND id=?',
@@ -811,4 +963,5 @@ class ReflectionMemoryStore:
 
     def ran(self, subject, now):
         with self.connect() as db:
-            db.execute('INSERT OR REPLACE INTO schedules VALUES(?,?)', (subject, now))
+            db.execute('INSERT INTO schedules(subject,last_run) VALUES(?,?) ON CONFLICT(subject) '
+                       'DO UPDATE SET last_run=excluded.last_run', (subject, now))

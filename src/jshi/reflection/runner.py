@@ -98,6 +98,13 @@ def run_introspection(
     if job_key is not None:
         cognition = replace(cognition, id=internal_result_id("cognition", subject_id, job_key))
 
+    from jshi.core.knowledge import ReferenceNeed, reference_status
+    gap = request.evidence.get('knowledge_gap')
+    need = None
+    if isinstance(gap, str) and gap.strip():
+        need = ReferenceNeed(300, request.request_id, answer.open_question or request.entry_ref,
+                             gap.strip(), request.entry_at.isoformat())
+    reference = reference_status(need)
     duration_ms = round((time.perf_counter() - started) * 1000, 3)
     histories.append(
         HistoryRecord(
@@ -105,6 +112,7 @@ def run_introspection(
             kind=HistoryKind.SUBJECT,
             event_type="introspection_done",
             content={
+                "request_id": request.request_id,
                 "activity_id": activity.id,
                 "cognitive_content_id": cognition.id,
                 "trigger": request.trigger.value,
@@ -121,13 +129,17 @@ def run_introspection(
                 "interaction_need": _plain(answer.interaction_need),
                 "duration_ms": duration_ms,
                 "model_tag": model_tag,
+                "reference_status": reference.status,
+                "knowledge_gap": need.missing if need else "",
+                "open_question": answer.open_question,
+                "waiting_for": answer.waiting_for,
                 **(coverage or {}),
             },
             source_ids=(activity.id, cognition.id, *scene.source_ids),
         )
     )
 
-    candidate = candidate_payload(request, answer, scene, result_evaluator)
+    candidate = None if need else candidate_payload(request, answer, scene, result_evaluator)
     if candidate is not None:
         histories.append(
             HistoryRecord(

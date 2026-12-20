@@ -114,8 +114,15 @@ class ModelSettings:
                 skill._model=self.routes[name]
         reflection = getattr(process,'reflection_executor',None)
         if reflection is not None and getattr(reflection,'model',None) is not None:
-            self.routes['introspection'] = RoutedModel(reflection.model)
-            reflection.model = self.routes['introspection']
+            # The individual skills retain the model they were built with.
+            # Move only the shared default, leaving injected specialists intact.
+            original = reflection.model
+            route = self.routes['introspection'] = RoutedModel(original)
+            reflection.model = route
+            legacy = getattr(reflection, 'legacy', None)
+            for target in (legacy, getattr(legacy, '_skill', None), *getattr(reflection, 'skills', {}).values()):
+                if getattr(target, '_model', None) is original:
+                    target._model = route
         visual = getattr(process,'vision',None)
         self.vision_timeout = getattr(getattr(visual, 'config', None), 'timeout_seconds', 45)
         if visual and hasattr(visual.model,'transport'):

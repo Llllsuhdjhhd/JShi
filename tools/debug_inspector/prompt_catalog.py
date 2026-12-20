@@ -493,7 +493,11 @@ def current_requests(repo, code, text, overview, docs):
     thoughts = {'P80-30.0': 'RecallEvaluationThought', 'P80-40.0': 'RecallReprocessingThought'}
     if code in thoughts:
         system = literal(repo / 'src/jshi/reflection/thoughts.py', 'instruction', thoughts[code])
-        return optional_source(system, '{本次实际评审的材料 JSON}')
+        variants = optional_source(system, '{本次实际评审的材料 JSON}')
+        if code == 'P80-30.0' and variants:
+            variants[0]['condition'] = ('可评回忆收到主认知结果或等待期满后，在空闲时处理。'
+                                        '迟到回执改变结果时复查原观察，前台或端点忙时延期。')
+        return variants
     if code == 'P90-10.0':
         return [choice('当前请求', part('User', 'Reply with OK only.'))]
     if code.startswith(('P70-', 'P75-')):

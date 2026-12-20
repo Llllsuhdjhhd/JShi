@@ -903,6 +903,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 return
             at = receipt.get('received_at_ms', typed_wall)
             iid = uuid4().hex
+            self.record('response_input', {'input_id': iid, 'channel': 'typed', 'received_at_ms': at})
             self.slow_work.begin_review((iid,))
             self._schedule_waiter_reviews(retry=True)
             start = max((u.end_ms for u in self.scene), default=0)
@@ -986,7 +987,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         cluster = next((c for c, e in self.identities.clusters.items() if e.object_id == speaker.object_id), '')
         start = 10**12
         await self.accept(Transcript(text, speaker.track_id, start, start + 1, True,
-            speaker_cluster_id=cluster, identity_tentative=speaker.method == 'voice_continuity', identity_note='文字输入，没有对应音频'))
+            speaker_cluster_id=cluster, identity_tentative=speaker.method == 'voice_continuity', identity_note='文字输入，没有对应音频'),
+            typed_input=True)
 
     async def apply_rename(self, object_id, name, accept: bool) -> None:
         pending = self.pending_rename
@@ -1144,7 +1146,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 delivery_brief(
                     self.dialogue.clean(snapshot, subject=self.subject_id), target=target))
 
-    async def accept(self, transcript, *, asr_received_mono=None, asr_received_at_ms=None, online_identity_ms=0) -> None:
+    async def accept(self, transcript, *, asr_received_mono=None, asr_received_at_ms=None, online_identity_ms=0, typed_input=False) -> None:
         if self.closed:
             return
         generation = self.input_generation
@@ -1194,6 +1196,9 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         if transcript.final:
             iid = transcript.input_id or uuid4().hex
             if iid not in self.input_records:
+                self.record('response_input', {'input_id': iid,
+                    'channel': 'typed' if typed_input else 'voice', 'received_at_ms': received_wall,
+                    **({} if typed_input else {'start_ms': transcript.start_ms, 'end_ms': transcript.end_ms})})
                 self.slow_work.begin_review((iid,))
                 self._schedule_waiter_reviews(retry=True)
                 transcript = replace(transcript, input_id=iid)
@@ -1515,6 +1520,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self.dialogue.revise_input(self.subject_id, ids, transcript.text)
         correction = '【语音识别修订】此前转写“' + ' / '.join(old) + '”应为“' + transcript.text + '”；同一段声音的文字修正，不是新发言，不据此改变人物归属。'
         self.record('voice_asr_revision', {'input_ids': ids, 'previous': old,
+            'revision_version': first.get('revision_version', 0),
             'text': transcript.text, 'start_ms': transcript.start_ms, 'end_ms': transcript.end_ms})
         states = {self.answer_status.get(key) for key, owned in self.reply_input_ids.items()
                   if set(ids).intersection(owned) and key not in self.retired_turns}
@@ -4198,12 +4204,19 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             row = asdict(item)
             row['target_labels'] = [self.reply_target_name(target) for target in item.target_ids]
             reply_items.append(row)
-        await self.emit("reply", reply_id=d.reply_id, text=text, paused=self.pending_voice,
+        inputs = list(self.reply_input_ids.get(turn_key, ()))
+        sent = await self.emit("reply", reply_id=d.reply_id, text=text, paused=self.pending_voice,
                         reply_kind=reply_kind, sent_at_ms=reply_sent_at_ms,
-                        input_ids=list(self.reply_input_ids.get(turn_key, ())),
+                        input_ids=inputs,
                         turn_key=list(turn_key),
                         generated_at_ms=self.voice_timings.get(turn_key, (None, {}))[1].get('reply_ready_at_ms'),
                         items=reply_items)
+        if inputs:
+            self.record('response_delivery', {
+                'input_ids': inputs, 'reply_id': d.reply_id, 'medium': 'audio',
+                'segments': len(d.texts), 'state': 'sent' if sent else 'unsent',
+                'kind': ('early_reply' if provisional else 'waiting_ack' if reply_kind == 'waiting_ack'
+                         else 'self_reply' if metrics.get('route') == 'self_reply' else 'main')})
         if self.closed or self.output_disconnected or not self.delivery.accepts(d.reply_id):
             self._expression_receipt(turn_key)
             return
@@ -5335,6 +5348,15 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                 screen_avatar=payload.get('screen_avatar') is True or bool(phone_displays.target()),
                 entry_timing={'received_mono':received_mono, 'received_at_ms':received_at_ms,
                               'source':'web_text'})
+            process.repository.add_history(HistoryRecord(subject_id=subject_id, kind=HistoryKind.FACT,
+                event_type='response_input', content={'session_id': envelope.session_id,
+                    'input_id': envelope.input_id, 'channel': 'web_text', 'received_at_ms': received_at_ms}))
+            def delivery_receipt(state, *, ack=False, mode=''):
+                process.repository.add_history(HistoryRecord(subject_id=subject_id, kind=HistoryKind.FACT,
+                    event_type='response_delivery', source_ids=(envelope.input_id,),
+                    content={'session_id': envelope.session_id, 'input_ids': [envelope.input_id],
+                             'medium': 'text', 'state': state, 'response_mode': mode,
+                             'kind': 'waiting_ack' if ack else 'self_reply' if quick_reply else 'main'}))
             from jshi.voice.name_spelling import confirm_spelling
             ids = VoiceIdentities.for_process(process, subject_id, envelope.session_id)
             clarified = await asyncio.to_thread(confirm_spelling, state, subject_id, envelope.session_id,
@@ -5451,12 +5473,18 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             job = asyncio.create_task(run_turn())
             if streaming:
                 job.add_done_callback(lambda _: events.put_nowait({'type':'finished'}))
+                answer_sent = False
                 try:
                     while True:
                         event = await events.get()
                         if event['type']=='finished':
                             break
                         await response.write((json.dumps(event,ensure_ascii=False)+'\n').encode())
+                        if event['type'] == 'waiting_ack':
+                            delivery_receipt('sent', ack=True)
+                        elif event['type'] == 'reply' and event.get('reply'):
+                            delivery_receipt('sent', mode=event['mode'])
+                            answer_sent = True
                         if quick_reply and event['type'] == 'reply':
                             delivery = '服务端已写入响应流'
                     result = await asyncio.shield(job)
@@ -5472,6 +5500,8 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                         'activity_id':str(getattr(result,'activity_id','') or getattr(getattr(result,'activity',None),'id','')),
                         'timing':asdict(result.timing) if result.timing else None}
                     await response.write((json.dumps(event,ensure_ascii=False,default=str)+'\n').encode())
+                    if not answer_sent and getattr(result, 'route', '') != 'control':
+                        delivery_receipt('sent' if event['reply'] else 'no_text', mode=event['mode'])
                     delivery = '服务端已写入响应流'
                     await response.write_eof()
                 except (ConnectionError, asyncio.CancelledError):
@@ -5500,6 +5530,8 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                 'label': profile.label, 'activity_id': str(getattr(result,'activity_id','') or getattr(getattr(result,'activity',None),'id',''))},
                 headers={'Cache-Control': 'no-store'})
             delivery = '文字已安排随网页响应发送'
+            if getattr(result, 'route', '') != 'control':
+                delivery_receipt('queued' if reply else 'no_text', mode=result.response_plan.mode)
             return response
         finally:
             model_notice_sink = None

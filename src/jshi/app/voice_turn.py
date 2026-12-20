@@ -713,7 +713,10 @@ class VoiceTurnMixin:
         self.debug_history.append(self.last_debug)
         with stage(self.record, 'main_debug_persist', activity_id=result.activity.id,
                    input_ids=[u.input_id for u in turn.envelope.current_utterances]):
-            self.record('voice_turn_diagnostics', self.last_debug)
+            owned = self.reply_records.get(turn.turn_key)
+            self.record('voice_turn_diagnostics', {
+                **self.last_debug, 'turn_reply_id': owned.reply_id if owned else None,
+                'response_mode': result.response_plan.mode})
         await self.emit('debug_turn', activity_id=result.activity.id, input=turn.envelope.text[:100])
         handling = response.tool_handling
         if not handling and response.tool_consumed and not response.response_plan.unsaid_text():

@@ -1254,8 +1254,14 @@ class VoiceJudgmentMixin:
                 and record['route'] in {'main', 'self_reply'}):
             record['visual_contact_covered'] = self.wakeups.cover_contact(judgment.visual_contact)
         record['input_parts'] = [asdict(p) for p in judgment.envelope.parts]
+        # Keep the original decision context separate from the next model request.
+        snapshot = judgment.snapshot or {}
         self.record('voice_jev_diagnostics', {**record, 'model_raw': result.model_raw,
-            'model_error': result.model_error})
+            'model_error': result.model_error, 'source_versions': judgment.source_versions,
+            'early_status': (record.get('early_speech') or {}).get('status'),
+            'entry_playback': {key: snapshot[key] for key in ('state', 'reply_id', 'completed')
+                               if key in snapshot},
+            'entry_started_at_ms': judgment.preparation_wall})
         jev_finished_at_ms = time()*1000
         for u in judgment.utterances:
             if u.input_id in self.input_records:

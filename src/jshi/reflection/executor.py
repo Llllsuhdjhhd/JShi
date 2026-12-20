@@ -10,6 +10,7 @@ from dataclasses import replace
 
 from jshi.core.params import introspection_enabled, reflection_param as param
 from jshi.models import ModelRequest
+from jshi.models.review_budget import ReviewDeferred, reviewing
 from jshi.skill.base import SkillError
 from .memory_store import dump, similarity
 from .thoughts import RecallEvaluationThought, RecallReprocessingThought, SituationReviewThought
@@ -46,10 +47,14 @@ class ReflectionExecutor:
         self._host_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = None
+        self._workers = set()
+        self._closed = False
         self._last_input = time.time()
         self._busy = lambda: False
         self._active_stop = None
         self._retry_after = {}
+        self._resume_after = {}
+        self._next_check = {}
         if hasattr(self.legacy, 'should_yield'):
             self.legacy.should_yield = lambda: (self._active_stop or self._stop).is_set() or self._busy()
 
@@ -71,11 +76,15 @@ class ReflectionExecutor:
     def start(self, subject_id, busy):
         token = object()
         with self._host_lock:
+            if self._closed:
+                raise RuntimeError('自省执行器所属运行已结束')
             self._hosts[token] = (subject_id, busy)
             if self._stop.is_set() or self._thread is None or not self._thread.is_alive():
                 self._stop = threading.Event()
                 self._thread = threading.Thread(target=self._work, args=(self._stop,), name='jshi-introspection', daemon=True)
                 self._thread.start()
+                self._workers = {thread for thread in self._workers if thread.is_alive()}
+                self._workers.add(self._thread)
         return token
 
     def detach(self, token):
@@ -83,6 +92,17 @@ class ReflectionExecutor:
             self._hosts.pop(token, None)
             if not self._hosts:
                 self._stop.set()
+
+    def close(self):
+        """End the runtime, including workers still returning from an earlier attachment."""
+        with self._host_lock:
+            self._closed = True
+            self._hosts.clear()
+            self._stop.set()
+            workers = tuple(self._workers)
+        for thread in workers:
+            if thread is not threading.current_thread():
+                thread.join()
 
     def checkpoint(self):
         if (self._active_stop or self._stop).is_set() or self._busy():
@@ -93,29 +113,64 @@ class ReflectionExecutor:
             with self._host_lock:
                 hosts = list(self._hosts.values())
             for subject in dict.fromkeys(s for s, _ in hosts):
+                if stop.is_set():
+                    return
                 callbacks = [fn for s, fn in hosts if s == subject]
                 try:
-                    self.tick(subject, busy=lambda: any(fn() for fn in callbacks))
+                    self.poll(subject, busy=lambda: stop.is_set() or any(fn() for fn in callbacks))
                 except Exception:
                     logger.exception('background reflection failed')
 
+    def poll(self, subject_id, *, busy=lambda: False, now=None):
+        """400 checks deadlines even with 300 disabled or no new conversation."""
+        now = time.time() if now is None else now
+        if now >= self._next_check.get(subject_id, 0) and not self._stop.is_set():
+            from jshi.effectiveness.review import check_due
+            self._next_check[subject_id] = now + 60
+            try:
+                check_due(self.process, subject_id, busy=busy)
+            except Exception:
+                logger.exception('periodic effectiveness check failed')
+        return False if self._stop.is_set() else self.tick(subject_id, busy=busy, now=now)
+
     def tick(self, subject_id, *, busy=lambda: False, now=None, force=False):
         now = time.time() if now is None else now
+        with reviewing(lambda: self._stop.is_set() or busy()) as budget:
+            try:
+                return self._tick(subject_id, busy=busy, now=now, force=force)
+            except (YieldToConversation, ReviewDeferred) as exc:
+                budget.deferred = str(exc) or 'conversation_priority'
+                self.audit(subject_id, 'yield', {'reason': budget.deferred})
+                return False
+            finally:
+                if budget.deferred:
+                    # A pre-dispatch interruption isn't a failed model call. Retry
+                    # after one quiet period, without burning a full work interval.
+                    self._resume_after[subject_id] = now + float(param('REFLECTION_IDLE_SECONDS'))
+                if budget.attempts:
+                    from jshi.effectiveness.review import record_cycle
+                    record_cycle(self.process, subject_id, {'module': 300,
+                        'status': 'deferred' if budget.deferred else budget.attempts[-1]['status'],
+                        'reason': budget.deferred, 'attempts': budget.attempts})
+
+    def _tick(self, subject_id, *, busy, now, force):
         if not introspection_enabled() or busy():
             return False
         scene = getattr(self.process, 'situation', None)
         has_field_organizer = bool(getattr(getattr(self.process, 'vision', None), 'field_organizer', None))
         confirmation = (None if has_field_organizer else scene.pending_place_confirmation(subject_id, now=now)) if scene else None
-        if not force and not confirmation and now < self._retry_after.get(subject_id, 0):
+        if not force and not confirmation and now < max(self._retry_after.get(subject_id, 0),
+                                                        self._resume_after.get(subject_id, 0)):
             return False
-        pending = self.store.pending(subject_id)
-        continuing = (pending and pending['stage'] != 'evaluate') or (
+        pending = self.store.pending(subject_id) if force else self.store.next_recall(subject_id, now=now)
+        continuing = subject_id in self._resume_after or (pending and pending['stage'] != 'evaluate') or (
             self.inner.supported and self.inner.questions.has_pending(subject_id))
         if not force and not confirmation and (now - self._last_input < float(param('REFLECTION_IDLE_SECONDS'))
                           or (not continuing and now - self.store.last_run(subject_id) < float(param('REFLECTION_INTERVAL_SECONDS')))):
             return False
         if not self._lock.acquire(blocking=False):
             return False
+        self._resume_after.pop(subject_id, None)
         self._busy = busy
         self._active_stop = self._stop
         try:
@@ -129,7 +184,7 @@ class ReflectionExecutor:
                     scene.finish_place_confirmation(subject_id, place, through)
                 return True
             generic = self.store.pending_thought(subject_id)
-            task = self.store.pending(subject_id)
+            task = self.store.pending(subject_id) if force else self.store.next_recall(subject_id, now=now)
             projection = self.store.pending_projection(subject_id)
             route = self.inner.mode()
             # Accepted new-format work retains its owner during rollback.
@@ -164,11 +219,12 @@ class ReflectionExecutor:
                 mode, task = 'behavior', {}
             self.checkpoint()
             self.store.ran(subject_id, now)  # 失败也受定时间隔约束，避免不断重试。
+            if task.get('id') is not None:
+                return self._recall_stage(subject_id, task, now)
             self.handlers[mode](subject_id, task)
             return True
-        except YieldToConversation:
-            self.audit(subject_id, 'yield', {'reason': 'conversation_priority'})
-            return False
+        except (YieldToConversation, ReviewDeferred):
+            raise
         except Exception as exc:
             retry_after = now + float(param('REFLECTION_INTERVAL_SECONDS'))
             if confirmation:
@@ -182,6 +238,18 @@ class ReflectionExecutor:
             self._busy = lambda: False
             self._active_stop = None
             self._lock.release()
+
+    def _recall_stage(self, subject, task, now):
+        try:
+            with self.store.recall_attempt(task, now=now, ignore=(YieldToConversation, ReviewDeferred)):
+                self.handlers[task['stage']](subject, task)
+        except (YieldToConversation, ReviewDeferred):
+            raise
+        except Exception as exc:
+            self.audit(subject, 'failed', {'observation': task['id'], 'error': type(exc).__name__})
+            logger.exception('recall review failed; other work remains eligible')
+            return False
+        return True
 
     def _generic(self, subject, job):
         payload = json.loads(job['payload'])
@@ -207,7 +275,7 @@ class ReflectionExecutor:
             elif phase == 'projection' and projection:
                 action = lambda: self.retry_projection(subject, projection)
             elif phase == 'recall' and observation:
-                action = lambda: self.handlers[observation['stage']](subject, observation)
+                action = lambda: self._recall_stage(subject, observation, now)
             elif phase == 'six' and inner.questions.has_pending(subject):
                 action = lambda: inner.drain(subject, checkpoint=self.checkpoint)
             elif phase == 'signals' and inner.questions.has_signals(subject):
@@ -228,8 +296,8 @@ class ReflectionExecutor:
                 continue
             self._next_phase[subject] = (index + 1) % len(phases)
             self.store.ran(subject, now)
-            action()
-            return True
+            result = action()
+            return result if phase == 'recall' else True
         return False
 
     def _legacy_queued(self, subject):
@@ -308,14 +376,10 @@ class ReflectionExecutor:
             self.checkpoint()
             if not self.store.finish_discovery_evaluation(task, answer, visible, question):
                 return
-        else:
-            self.store.save_feedback(task, [r for r in answer['feedback'] if isinstance(r, dict)], visible)
-            self.store.save_evaluation(task, answer, visible)
-            self.store.finish_stage(task['id'], 'reprocess' if reprocess else 'done')
-        if task.get('deep_owner') == 'discovery':
+        elif not self.store.finish_legacy_evaluation(task, answer, visible, reprocess):
+            return
+        if task.get('run_id') or task.get('deep_owner') == 'discovery':
             self.retry_projection(subject, task)
-        elif task.get('run_id'):
-            self.export_ratings(subject, task, answer, visible)
         self.audit(subject, 'recall_evaluation', {'observation': task['id'], 'visible_ids': sorted(visible), **answer})
 
     def retry_projection(self, subject, pending):

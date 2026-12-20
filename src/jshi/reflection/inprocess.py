@@ -40,6 +40,7 @@ from .port import (
     utc_now,
 )
 from .queue import IntrospectionQueue
+from jshi.models.review_budget import ReviewDeferred
 from .runner import run_introspection
 from .scene import build_scene, freeze_question_materials, person_codes, render_scene
 from .sources import default_sources, detect
@@ -201,7 +202,7 @@ class InProcessReflection(IntrospectionPort):
             runs.append(self._run(request))
         return tuple(runs)
 
-    def reflect(self, subject_id: str, prompt: str) -> Any:
+    def reflect(self, subject_id: str, prompt: str, *, knowledge_gap: str = '') -> Any:
         """人工触发：同步跑完，返回 ``CognitiveContent``（CLI / 旧测试入口）。"""
         text = (prompt or "").strip()
         request = IntrospectionRequest(
@@ -213,6 +214,7 @@ class InProcessReflection(IntrospectionPort):
             level=IntrospectionLevel.HIGH,
             urgency=IntrospectionUrgency.URGENT,
             origin="cli",
+            evidence={'knowledge_gap': knowledge_gap} if knowledge_gap else {},
         )
         self._record_queued(request)
         run = self._run(request)
@@ -247,7 +249,10 @@ class InProcessReflection(IntrospectionPort):
 
         if self.should_yield():
             return self._defer(request, scene)
-        answer = self._answer(request, scene)
+        try:
+            answer = self._answer(request, scene)
+        except ReviewDeferred:
+            return self._defer(request, scene)
         if self.should_yield():
             return self._defer(request, scene)
         try:
@@ -338,10 +343,13 @@ class InProcessReflection(IntrospectionPort):
         evaluator = getattr(self._process, "reflection_result_evaluator", None)
         executor = getattr(self._process, "reflection_executor", None)
         proposals = []
-        if executor and evaluator and "learn" in evaluator.behavior_outlets(answer):
+        if request.evidence.get('knowledge_gap'):
+            answer = replace(answer, waiting_for=answer.waiting_for or "待补充背景知识")
+        elif executor and evaluator and "learn" in evaluator.behavior_outlets(answer):
             proposals = executor.behavior_proposals(request, answer, refs)
         return {
             "request_id": request.request_id, "subject": request.subject_id,
+            "knowledge_blocked": bool(request.evidence.get("knowledge_gap")),
             "answer": asdict(answer), "proposals": proposals, "model_tag": self._model_tag(answer),
             "source_ids": list(scene.source_ids), "state": "waiting" if answer.open_question or answer.waiting_for else "done",
             "coverage": {"request_id": request.request_id, "segments": counts["E"],
@@ -374,6 +382,8 @@ class InProcessReflection(IntrospectionPort):
         try:
             return self._model_answer(request, scene, person_codes(request, scene.segments, scene.recalled),
                                       accept_legacy_ids=True)
+        except ReviewDeferred:
+            raise
         except Exception:
             logger.exception("introspection skill failed")
             return IntrospectionAnswer(

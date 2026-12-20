@@ -293,6 +293,7 @@ def _drain_runtime(process):
         cleanup.callback(process.repository.flush_history)
         cleanup.callback(process.memory_control.close)
         cleanup.callback(process.tool_service.wait_until_idle)
+        process.reflection_executor.close()
         writer = process._scene_thread
         if writer:
             writer.join()
@@ -417,6 +418,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     reflect.add_argument("subject_id")
     reflect.add_argument("prompt")
+    reflect.add_argument("--knowledge-gap", help="本题尚缺的关键知识。只登记待证，不联网或接纳为经验")
 
     introspect_idle = commands.add_parser(
         "introspect-idle", help="300：闲时回顾（入队并立刻跑一次）"
@@ -872,7 +874,7 @@ def _dispatch(args):
         except (ValueError, ImportError) as exc:
             raise SystemExit(str(exc)) from exc
     elif args.command in {"reflect", "inner"}:
-        result = process.reflect(args.subject_id, args.prompt)
+        result = process.reflect(args.subject_id, args.prompt, knowledge_gap=args.knowledge_gap or '')
         print(result.content)
         print(f"[认知 {result.id}；状态 {result.epistemic_status.value}]")
     elif args.command == "introspect-idle":

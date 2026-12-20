@@ -252,7 +252,7 @@ class InnerActivityRuntime:
             runs.append(run)
         return tuple(runs)
 
-    def reflect(self, subject, prompt):
+    def reflect(self, subject, prompt, *, knowledge_gap=''):
         # Two identical explicit commands are separate user actions.
         request_id = new_id()
         ref = 'manual:' + request_id
@@ -260,7 +260,8 @@ class InnerActivityRuntime:
             subject_id=subject, trigger=IntrospectionTrigger.MANUAL, entry_ref=ref,
             entry_at=utc_now(), entry_text=(prompt or '').strip(), level=IntrospectionLevel.HIGH,
             urgency=IntrospectionUrgency.URGENT, origin='cli', request_id=request_id,
-            evidence={'reason': '人工指定回看主题', 'source_versions': [ref]})
+            evidence={'reason': '人工指定回看主题', 'source_versions': [ref],
+                      **({'knowledge_gap': knowledge_gap} if knowledge_gap else {})})
         job = self.questions.submit_and_claim(request)
         run = self.run(job)
         if run is None or not run.cognitive_content_id:

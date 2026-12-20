@@ -9,8 +9,12 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from jshi.core.data_space import context_for
 from jshi.core.evidence import origin
 from jshi.memory.strategy import RecallStrategyStore
+
+from .ratings import verified_source
+from .reporting import append_jsonl
 
 CODE_REF = "src/jshi/effectiveness/memory_analyzer.py"
 
@@ -42,6 +46,7 @@ class Suggestion:
     applied: bool = False
     reject_reason: str = ""
     subjects: dict[str, Any] | None = None
+    report_id: str = ""
 
     def __post_init__(self) -> None:
         if not self.id:
@@ -67,37 +72,60 @@ class Suggestion:
         }
         if self.subjects is not None:
             payload["subjects"] = self.subjects
+        if self.report_id:
+            payload["report_id"] = self.report_id
+            payload["approved"] = False
+            payload["improvement_verified"] = None
         return payload
 
 
 class SuggestionStore:
     def __init__(self, path: Path | str | None = None) -> None:
         self.path = Path(path) if path is not None else None
+        self._space = context_for(self.path) if self.path else None
+        self._checked_runs = {}
         self.rows: list[dict[str, Any]] = []
         if self.path is not None and self.path.exists():
-            for line in self.path.read_text(encoding="utf-8").splitlines():
-                text = line.strip()
-                if not text:
-                    continue
-                try:
-                    item = json.loads(text)
-                except ValueError:
-                    continue
-                if isinstance(item, dict):
-                    self.rows.append(item)
+            self._check()
+            with self.path.open("rb") as handle:
+                for line in handle:
+                    try:
+                        item = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(item, dict) and self._in_scope(item):
+                        self.rows.append(item)
+
+    def _check(self) -> None:
+        if self._space:
+            self._space.assert_writable(self.path)
+        if self.path.is_symlink() or (self.path.exists() and self.path.stat().st_nlink != 1):
+            raise ValueError("拒绝共享的建议文件")
+
+    def _in_scope(self, item) -> bool:
+        return verified_source(self._space, item.get("source") or {}, self._checked_runs)
+
+    def duplicate(self, suggestion: Suggestion) -> str:
+        """跨批次和重启，同一主体尚未应用的同一改法只登记一次。"""
+        for row in reversed(self.rows):
+            if (row.get("subject_id") == suggestion.subject_id
+                    and row.get("status") == suggestion.status and not row.get("applied")
+                    and row.get("counter_id") == suggestion.counter_id
+                    and row.get("proposed") == suggestion.proposed and row.get("id")):
+                return row["id"]
+        return ""
 
     def has_baseline(self) -> bool:
         return any(row.get("status") == "baseline" for row in self.rows)
 
     def append(self, suggestion: Suggestion) -> dict[str, Any]:
         payload = suggestion.to_json()
-        if self.path is not None and (source := origin(self.path)):
-            payload["source"] = source
-        self.rows.append(payload)
         if self.path is not None:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            self._check()
+            if source := origin(self.path):
+                payload["source"] = source
+            append_jsonl(self.path, payload)
+        self.rows.append(payload)
         return payload
 
 
