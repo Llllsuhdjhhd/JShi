@@ -67,12 +67,11 @@ def wait_memory(process, subject_id: str, timeout: float = 120.0):
     deadline = time.time() + timeout
     last_report = 0.0
     while time.time() < deadline:
-        inflight = control._inflight.get(subject_id)
-        if inflight is None:
-            return process.last_memory_control
-        future = inflight[2]
-        if future.done():
-            return control.drain(subject_id)
+        settled = control.drain(subject_id)
+        if settled is not None:
+            return settled
+        if control.monitor(subject_id).previous_status != "ingesting":
+            return control.drain(subject_id) or process.last_memory_control
         elapsed = timeout - (deadline - time.time())
         if elapsed - last_report >= 20:
             last_report = elapsed

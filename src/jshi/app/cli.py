@@ -281,21 +281,21 @@ def _build_runtime(data_dir, enable_vision):
     if vision:
         vision.store.profiles = process.profiles
     space.on_close(lambda: _drain_runtime(process))
+    for subject_id in identities.subject_ids():
+        process.memory_control.recover(subject_id)
     return process, identities, subjects
 
 
 def _drain_runtime(process):
     """Stop with the profile lease still held. Only consume already-started work."""
-    from concurrent.futures import wait
-    writer = process._scene_thread
-    if writer:
-        writer.join()
-    process.tool_service.wait_until_idle()
-    control = process.memory_control
-    for subject, (_, _, future, _) in tuple(control._inflight.items()):
-        wait((future,))
-        control.drain(subject)
-    process.repository.flush_history()
+    from contextlib import ExitStack
+    with ExitStack() as cleanup:
+        cleanup.callback(process.repository.flush_history)
+        cleanup.callback(process.memory_control.close)
+        cleanup.callback(process.tool_service.wait_until_idle)
+        writer = process._scene_thread
+        if writer:
+            writer.join()
 
 
 def _parser() -> argparse.ArgumentParser:

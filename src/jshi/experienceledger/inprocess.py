@@ -2,8 +2,10 @@
 
 from bisect import bisect_right
 from dataclasses import dataclass, field, replace
-from itertools import islice
 from datetime import datetime
+from functools import wraps
+from itertools import islice
+from threading import RLock
 from typing import Mapping, Sequence
 
 from jshi.core.params import active_zone_chars
@@ -23,6 +25,24 @@ from .port import (
     segment_view_text,
     utc_now,
 )
+
+
+def _locked(method):
+    @wraps(method)
+    def read(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return read
+
+
+def _writing(method):
+    """SQLite also reserves the writer before looking up the current state."""
+    @wraps(method)
+    def write(self, *args, **kwargs):
+        with self._write_scope():
+            return method(self, *args, **kwargs)
+    return write
+
 
 @dataclass
 class _SubjectLedgerState:
@@ -49,14 +69,18 @@ class InProcessExperienceLedger(ExperienceLedgerPort):
     ) -> None:
         if active_window_chars is None:
             active_window_chars = active_zone_chars()
+        self._lock = RLock()
         self.active_window_chars = active_window_chars
         self._states: dict[str, _SubjectLedgerState] = {}
         self.memory_namespace = memory_namespace
         self.memory_initial_cursors = memory_initial_cursors or {}
 
+    def _write_scope(self):
+        return self._lock
+
     def _ensure_memory_cursors(self, subject_id, state):
         if not self.memory_namespace:
-            return
+            return False
         pending={}
         current=state.cursors.get(ConsumerKind.MEMORY,0)
         for name,seed in {**self.memory_initial_cursors,
@@ -66,11 +90,10 @@ class InProcessExperienceLedger(ExperienceLedgerPort):
                 if not 0 <= value <= self.head_sequence(subject_id):
                     raise ValueError(f'Initial memory cursor for {name} is outside the ledger')
                 pending[name]=value
-        if pending:
-            state.memory_cursors.update(pending)
-            self._after_write(subject_id)
+        state.memory_cursors.update(pending)
+        return bool(pending)
 
-    def _state(self, subject_id: str) -> _SubjectLedgerState:
+    def _state(self, subject_id: str, *, for_assessment=False) -> _SubjectLedgerState:
         state = self._states.get(subject_id)
         if state is None:
             state = _SubjectLedgerState(
@@ -82,6 +105,9 @@ class InProcessExperienceLedger(ExperienceLedgerPort):
             )
             self._states[subject_id] = state
         return state
+
+    def _metadata(self, subject_id: str) -> _SubjectLedgerState:
+        return self._state(subject_id)
 
     def _after_write(self, subject_id: str) -> None:
         """落盘钩子。内存实现只清空改动记录。"""
@@ -236,14 +262,12 @@ class InProcessExperienceLedger(ExperienceLedgerPort):
         occurred_at: datetime | None,
         response_plan: Mapping[str, object] | None = None,
     ) -> ExperienceSegment:
-        state = self._state(subject_id)
-        sequence = self.head_sequence(subject_id) + 1
         space = getattr(self, '_space', None)
         source = {'space_id': space.space_id, 'run_id': space.run_id, 'run_purpose': space.run_purpose,
                   'observed_at': utc_now().isoformat()} if space else {}
         segment = ExperienceSegment(
             segment_id=new_id(),
-            sequence=sequence,
+            sequence=0,
             subject_id=subject_id,
             actor_kind=actor_kind,
             output_kind=output_kind,
@@ -258,15 +282,24 @@ class InProcessExperienceLedger(ExperienceLedgerPort):
             occurred_at=occurred_at or utc_now(),
             provenance=source,
         )
+        return self._append_segment(segment)
+
+    @_writing
+    def _append_segment(self, segment: ExperienceSegment) -> ExperienceSegment:
+        subject_id = segment.subject_id
+        state = self._state(subject_id)
+        segment = replace(segment, sequence=self.head_sequence(subject_id) + 1)
         state.segments.append(segment)
-        state.pending_sequences.append(sequence)
-        state.dirty_segments.add(sequence)
+        state.pending_sequences.append(segment.sequence)
+        state.dirty_segments.add(segment.sequence)
         self._after_write(subject_id)
         return segment
 
+    @_locked
     def current_context_view(self, subject_id: str) -> ContextViewState:
-        return self._state(subject_id).context
+        return self._metadata(subject_id).context
 
+    @_writing
     def apply_context_assessment(
         self,
         subject_id: str,
@@ -277,7 +310,7 @@ class InProcessExperienceLedger(ExperienceLedgerPort):
         speaker_object_id: str | None = None,
         protected_refs: Sequence[str] = (),
     ) -> ContextViewState:
-        state = self._state(subject_id)
+        state = self._state(subject_id, for_assessment=True)
         assessment = self._coerce_assessment(assessment)
         changed = False
         focused = list(state.context.focused_refs)
@@ -364,6 +397,7 @@ class InProcessExperienceLedger(ExperienceLedgerPort):
         self._after_write(subject_id)
         return state.context
 
+    @_writing
     def save_rewritten_context(
         self,
         subject_id: str,
@@ -418,18 +452,18 @@ class InProcessExperienceLedger(ExperienceLedgerPort):
             raise
         return state.context
 
+    @_locked
     def list_experiences(
         self,
         subject_id: str,
         *,
         after_sequence: int = 0,
     ) -> tuple[ExperienceSegment, ...]:
-        return tuple(
-            segment
-            for segment in self._state(subject_id).segments
-            if segment.sequence > after_sequence
-        )
+        rows = self._state(subject_id).segments
+        begin = bisect_right(rows, after_sequence, key=lambda row: row.sequence)
+        return tuple(rows[begin:])
 
+    @_locked
     def read_experience_page(
         self, subject_id: str, *, after_sequence: int = 0, limit: int = 8,
         start: datetime | None = None, end: datetime | None = None,
@@ -447,6 +481,7 @@ class InProcessExperienceLedger(ExperienceLedgerPort):
                     and (end is None or rows[i].occurred_at < end))
         return tuple(islice(eligible, max(0, limit)))
 
+    @_locked
     def experiences_by_ids(
         self, subject_id: str, segment_ids: Sequence[str],
     ) -> tuple[ExperienceSegment, ...]:
@@ -569,6 +604,7 @@ class InProcessExperienceLedger(ExperienceLedgerPort):
             dropped -= 1
         return kept, dropped > 0
 
+    @_locked
     def active_window(
         self,
         subject_id: str,
@@ -590,6 +626,7 @@ class InProcessExperienceLedger(ExperienceLedgerPort):
             used += size
         return tuple(selected)
 
+    @_writing
     def advance_consumer_cursor(
         self,
         subject_id: str,
@@ -597,46 +634,60 @@ class InProcessExperienceLedger(ExperienceLedgerPort):
         through_sequence: int,
     ) -> int:
         state = self._state(subject_id)
+        updated = self._advance(subject_id, state, consumer, through_sequence)
+        self._after_write(subject_id)
+        return updated
+
+    def _advance(self, subject_id, state, consumer, through_sequence):
         head = self.head_sequence(subject_id)
         if through_sequence > head:
             raise ValueError(
                 f"cursor {through_sequence} exceeds head sequence {head}"
             )
-        self._ensure_memory_cursors(subject_id,state)
+        self._ensure_memory_cursors(subject_id, state)
         if consumer == ConsumerKind.MEMORY and self.memory_namespace:
-            updated=max(state.memory_cursors[self.memory_namespace],through_sequence)
-            state.memory_cursors[self.memory_namespace]=updated
-            state.cursors[ConsumerKind.MEMORY]=min(state.memory_cursors.values())
-            self._after_write(subject_id)
+            updated = max(state.memory_cursors[self.memory_namespace], through_sequence)
+            state.memory_cursors[self.memory_namespace] = updated
+            state.cursors[ConsumerKind.MEMORY] = min(state.memory_cursors.values())
             return updated
-        current = state.cursors.get(consumer, 0)
-        updated = max(current, through_sequence)
+        updated = max(state.cursors.get(consumer, 0), through_sequence)
         state.cursors[consumer] = updated
-        self._after_write(subject_id)
         return updated
 
+    @_locked
     def consumer_cursor(
         self,
         subject_id: str,
         consumer: ConsumerKind,
     ) -> int:
-        state=self._state(subject_id)
-        self._ensure_memory_cursors(subject_id,state)
+        state = self._metadata(subject_id)
+        if self.memory_namespace and (
+            self.memory_namespace not in state.memory_cursors
+            or self.memory_initial_cursors.keys() - state.memory_cursors.keys()
+        ):
+            # Re-read under the write lock before bootstrapping a new generation.
+            with self._write_scope():
+                state = self._state(subject_id)
+                if self._ensure_memory_cursors(subject_id, state):
+                    self._after_write(subject_id)
         if consumer == ConsumerKind.MEMORY and self.memory_namespace:
             return state.memory_cursors[self.memory_namespace]
         return state.cursors.get(consumer, 0)
 
+    @_locked
     def head_sequence(self, subject_id: str) -> int:
         state = self._state(subject_id)
         if not state.segments:
             return 0
         return state.segments[-1].sequence
 
+    @_writing
     def safe_trim_point(self, subject_id: str) -> int:
         state = self._state(subject_id)
-        if not state.segments:
+        if not self.head_sequence(subject_id):
             return 0
-        self._ensure_memory_cursors(subject_id,state)
+        if self._ensure_memory_cursors(subject_id, state):
+            self._after_write(subject_id)
         return min(
             state.cursors.get(ConsumerKind.ACTIVE_ZONE, 0),
             state.cursors.get(ConsumerKind.MEMORY, 0),
@@ -644,6 +695,7 @@ class InProcessExperienceLedger(ExperienceLedgerPort):
             *state.memory_cursors.values(),
         )
 
+    @_writing
     def archive_before(self, subject_id: str, sequence: int) -> int:
         state = self._state(subject_id)
         archived = 0
@@ -661,6 +713,7 @@ class InProcessExperienceLedger(ExperienceLedgerPort):
             self._after_write(subject_id)
         return archived
 
+    @_writing
     def register_ingest(self, batch: MemoryBatch) -> MemoryIngestLedgerEntry:
         state = self._state(batch.subject_id)
         entry = MemoryIngestLedgerEntry(
@@ -674,32 +727,70 @@ class InProcessExperienceLedger(ExperienceLedgerPort):
         self._after_write(batch.subject_id)
         return entry
 
+    @_writing
     def mark_ingesting(self, ingest_id: str) -> MemoryIngestLedgerEntry:
         entry = self._ledger_entry(ingest_id)
+        if entry.status == "ingested":
+            return entry
         updated = replace(entry, status="ingesting", attempts=entry.attempts + 1)
         self._replace_ledger(updated)
         return updated
 
+    @_writing
     def mark_ingested(
         self,
         ingest_id: str,
         *,
         memory_event_ids: Sequence[str] = (),
-        stored_marks: Mapping[str, str] | None = None,
+        stored_marks: Mapping[str, Sequence[str]] | None = None,
     ) -> MemoryIngestLedgerEntry:
         entry = self._ledger_entry(ingest_id)
+        return self._complete(entry, memory_event_ids, stored_marks)
+
+    @_writing
+    def finish_ingest(
+        self,
+        subject_id: str,
+        ingest_id: str,
+        through_sequence: int,
+        *,
+        memory_event_ids: Sequence[str] = (),
+        stored_marks: Mapping[str, Sequence[str]] | None = None,
+        failure_reason: str = "",
+        warning: str = "",
+    ) -> MemoryIngestLedgerEntry:
+        """Advance this generation's cursor and save its receipt in one commit."""
+        entry = self._ledger_entry(ingest_id)
+        state = self._state(subject_id)
+        if entry not in state.ingest_entries or entry.namespace != (self.memory_namespace or ""):
+            raise ValueError("ingest belongs to a different subject or memory generation")
+        if entry.status == "ingested":
+            return entry
+        previous = state.cursors.copy(), state.memory_cursors.copy()
+        try:
+            self._advance(subject_id, state, ConsumerKind.MEMORY, through_sequence)
+            return self._complete(entry, memory_event_ids, stored_marks, failure_reason, through_sequence, warning)
+        except BaseException:
+            state.cursors, state.memory_cursors = previous
+            raise
+
+    def _complete(self, entry, memory_event_ids, stored_marks, failure_reason="", confirmed_through=0, warning=""):
+        if entry.status == "ingested":
+            return entry
         updated = replace(
             entry,
-            status="ingested",
-            attempts=entry.attempts + 1,
+            status="failed" if failure_reason else "ingested",
+            attempts=max(1, entry.attempts),
             memory_event_ids=tuple(dict.fromkeys(memory_event_ids)),
             stored_marks=dict(stored_marks or {}),
-            ingested_at=utc_now(),
-            reason="",
+            ingested_at=None if failure_reason else utc_now(),
+            reason=failure_reason or warning,
+            confirmed_through=confirmed_through,
         )
         self._replace_ledger(updated)
         return updated
 
+    @_writing
     def mark_failed(
         self,
         ingest_id: str,
@@ -707,15 +798,33 @@ class InProcessExperienceLedger(ExperienceLedgerPort):
         reason: str,
     ) -> MemoryIngestLedgerEntry:
         entry = self._ledger_entry(ingest_id)
+        if entry.status == "ingested":
+            return entry
         updated = replace(
             entry,
             status="failed",
-            attempts=entry.attempts + 1,
+            attempts=max(1, entry.attempts),
             reason=reason,
         )
         self._replace_ledger(updated)
         return updated
 
+    @_locked
+    def confirmed_after_failure(self, subject_id: str) -> set[str]:
+        return {
+            segment for entry in self._state(subject_id).ingest_entries
+            if entry.status == "failed" and entry.namespace == (self.memory_namespace or "")
+            for segment in entry.segments if entry.stored_marks.get(segment)
+        }
+
+    @_locked
+    def unfinished_ingests(self, subject_id: str) -> tuple[MemoryIngestLedgerEntry, ...]:
+        return tuple(
+            entry for entry in self._state(subject_id).ingest_entries
+            if entry.namespace == (self.memory_namespace or "") and entry.status in {"pending", "ingesting"}
+        )
+
+    @_locked
     def list_ingest_entries(
         self,
         subject_id: str,
@@ -735,6 +844,11 @@ class InProcessExperienceLedger(ExperienceLedgerPort):
                 if entry.ingest_id == updated.ingest_id:
                     state.ingest_entries[index] = updated
                     state.dirty_ingest.add(updated.ingest_id)
-                    self._after_write(subject_id)
+                    try:
+                        self._after_write(subject_id)
+                    except BaseException:
+                        state.ingest_entries[index] = entry
+                        state.dirty_ingest.discard(updated.ingest_id)
+                        raise
                     return
         raise KeyError(updated.ingest_id)

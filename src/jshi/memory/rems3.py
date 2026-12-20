@@ -431,13 +431,16 @@ class Rems3MemoryBackend:
         self._wait_experience_refresh_on_exit()
         worker = self._experience_refresh_worker
         if worker is not None and worker.is_alive():
-            raise RuntimeError("Memory refresh is still running; storage remains open")
+            # DataSpace releases its exclusive lease even if a callback fails.
+            # Do not let a still-running writer escape the lease on normal close.
+            worker.join()
         close = getattr(self._pipeline, 'close', None)
         if callable(close):
             close()
         if self._scratch is not None:
             self._scratch.cleanup()
         self._closed = True
+        atexit.unregister(self._wait_experience_refresh_on_exit)
         atexit.unregister(self.close)
 
     def runtime_info(self):
@@ -508,11 +511,40 @@ class Rems3MemoryBackend:
             experiences=experiences,
         )
 
+    def _retry_receipts(self, result: BackendIngestResult) -> BackendIngestResult:
+        """Retry only a confirmed event's secondary write, never process_input."""
+        remaining = []
+        for error in result.errors:
+            key, _, _ = str(error).partition(": ")
+            kind, _, reference = key.partition(" ")
+            try:
+                if kind == "index" and reference in result.sealed_event_ids:
+                    event = self._pipeline.event_repo.get(reference)
+                    if event is not None:
+                        self._pipeline.recall_pipeline.index_event(event)
+                        continue
+                elif kind == "stored_marks" and reference in result.stored_marks:
+                    self._pipeline.stored_marks_repo.save(
+                        result.subject_id, reference, list(result.stored_marks[reference])
+                    )
+                    continue
+            except Exception:
+                logging.getLogger(__name__).warning("记忆附属写入重试失败 %s", key)
+            remaining.append(error)
+        return replace(result, errors=tuple(remaining))
+
     def ingest_batch(self, batch: MemoryBatch) -> BackendIngestResult:
         payload = batch_payload(batch)
         engine_batch = self._to_engine_batch(payload)
         raw = self._pipeline.ingest_batch(engine_batch)
         result = from_ingest_result(raw)
+        if result.errors:
+            result = self._retry_receipts(result)
+        # REMS processes valid rows as one input. stored_marks describe only
+        # sealed events. The controller still checks every returned error.
+        result = replace(result, batch_accepted=not any(
+            str(error).startswith("batch ingest:") for error in result.errors
+        ))
         for object_id in result.role_ids:
             self._schedule_experience_refresh(batch.subject_id, object_id)
         return result
@@ -522,7 +554,7 @@ class Rems3MemoryBackend:
             return
         key = (subject_id, object_id)
         with self._experience_refresh_lock:
-            if key in self._experience_refresh_queued:
+            if self._experience_refresh_stopping or key in self._experience_refresh_queued:
                 return
             self._experience_refresh_queued.add(key)
             self._experience_refresh_queue.put(key)
@@ -542,8 +574,9 @@ class Rems3MemoryBackend:
                 worker.start()
 
     def _wait_experience_refresh_on_exit(self) -> None:
-        self._experience_refresh_stopping = True
-        worker = self._experience_refresh_worker
+        with self._experience_refresh_lock:
+            self._experience_refresh_stopping = True
+            worker = self._experience_refresh_worker
         if worker is None or not worker.is_alive():
             return
         worker.join(self._experience_exit_wait_s)

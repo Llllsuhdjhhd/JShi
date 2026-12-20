@@ -6,7 +6,7 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
-from contextlib import closing
+from contextlib import closing, contextmanager
 from itertools import islice
 
 from jshi.core.params import active_zone_chars
@@ -119,6 +119,7 @@ def _ingest_to_dict(entry: MemoryIngestLedgerEntry) -> dict[str, Any]:
         "ingest_id": entry.ingest_id,
         "namespace": entry.namespace, "segments": list(entry.segments),
         "batch_id": entry.batch_id,
+        "confirmed_through": entry.confirmed_through,
         "status": entry.status,
         "attempts": entry.attempts,
         "memory_event_ids": list(entry.memory_event_ids),
@@ -134,6 +135,7 @@ def _ingest_from_dict(data: dict[str, Any]) -> MemoryIngestLedgerEntry:
         ingest_id=str(data["ingest_id"]),
         namespace=data.get("namespace") or "", segments=tuple(data.get("segments") or ()),
         batch_id=str(data["batch_id"]),
+        confirmed_through=int(data.get("confirmed_through") or 0),
         status=str(data.get("status") or "pending"),
         attempts=int(data.get("attempts") or 0),
         memory_event_ids=tuple(data.get("memory_event_ids") or ()),
@@ -188,16 +190,31 @@ def unsettled_ingests(db):
             continue
         state = db.execute('SELECT payload FROM experience_ledger WHERE subject_id=?', (subject,)).fetchone()
         cursor = (json.loads(state[0]).get('memory_cursors') or {}).get(namespace) if state else None
-        if type(cursor) is not int or db.execute("""SELECT count(*) FROM experience_segments
-                WHERE subject_id=? AND sequence<=? AND segment_id IN (SELECT value FROM json_each(?))""",
-                (subject, cursor, json.dumps(list(missing)))).fetchone()[0] != len(missing):
+        if type(cursor) is not int:
             unresolved += 1
             continue
-        later = db.execute("""SELECT json_extract(payload,'$.segments') FROM experience_ingest
-            WHERE subject_id=? AND position>? AND json_extract(payload,'$.namespace')=?
-            AND json_extract(payload,'$.status')='ingested' ORDER BY position""", (subject,position,namespace))
-        for (ids,) in later:
-            missing.difference_update(json.loads(ids) if ids else ())
+        positions = dict(db.execute("""SELECT segment_id,sequence FROM experience_segments
+                WHERE subject_id=? AND sequence<=? AND segment_id IN (SELECT value FROM json_each(?))""",
+                (subject, cursor, json.dumps(list(missing)))))
+        if len(positions) != len(missing):
+            unresolved += 1
+            continue
+        # A retry omits previously confirmed rows. Check the prefix and
+        # individual receipts, including across a chain of sparse retries.
+        later = db.execute("""SELECT payload FROM experience_ingest
+            WHERE subject_id=? AND position>=? AND json_extract(payload,'$.namespace')=?
+            AND json_extract(payload,'$.status') IN ('failed','ingested') ORDER BY position""",
+            (subject, position, namespace))
+        for (payload,) in later:
+            receipt = json.loads(payload)
+            ids = receipt.get("segments") or ()
+            if receipt["status"] == "ingested":
+                missing.difference_update(ids)
+            else:
+                through = receipt.get("confirmed_through") or 0
+                marks = receipt.get("stored_marks") or {}
+                missing.difference_update(key for key in ids if key in positions
+                                          and (positions[key] <= through or marks.get(key)))
             if not missing:
                 break
         unresolved += bool(missing)
@@ -231,7 +248,10 @@ class SqliteExperienceLedger(InProcessExperienceLedger):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         from jshi.core.data_space import context_for
         self._space = context_for(self.path)
-        self._hydrated: set[str] = set()
+        # State is transaction-local. Only failed appends can survive a rollback
+        # in memory, and must be assigned fresh positions on the next write.
+        self._writer: sqlite3.Connection | None = None
+        self._retry_appends: dict[str, list[ExperienceSegment]] = {}
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
@@ -282,6 +302,16 @@ class SqliteExperienceLedger(InProcessExperienceLedger):
             """
         )
 
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS experience_unfinished_idx
+            ON experience_ingest(subject_id, coalesce(json_extract(payload,'$.namespace'),''), position)
+            WHERE coalesce(json_extract(payload,'$.status'),'pending') IN ('pending','ingesting')
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS experience_partial_idx
+            ON experience_ingest(subject_id, coalesce(json_extract(payload,'$.namespace'),''))
+            WHERE json_extract(payload,'$.status')='failed' AND json_extract(payload,'$.stored_marks')!='{}'
+        """)
         connection.execute("CREATE INDEX IF NOT EXISTS experience_ref_idx ON experience_segments(subject_id,segment_id)")
         connection.execute("""
             CREATE INDEX IF NOT EXISTS experience_day_idx ON experience_segments
@@ -339,15 +369,7 @@ class SqliteExperienceLedger(InProcessExperienceLedger):
                         found[segment.segment_id] = segment
         return tuple(found[key] for key in keys if key in found)
 
-    def _load(self, subject_id: str) -> _SubjectLedgerState | None:
-        connection = self._connect()
-        try:
-            with connection:
-                return self._load_rows(connection, subject_id)
-        finally:
-            connection.close()
-
-    def _load_rows(self, connection, subject_id: str) -> _SubjectLedgerState | None:
+    def _load_rows(self, connection, subject_id: str, *, details=True) -> _SubjectLedgerState | None:
         row = connection.execute(
             "SELECT payload FROM experience_ledger WHERE subject_id = ?",
             (subject_id,),
@@ -356,13 +378,21 @@ class SqliteExperienceLedger(InProcessExperienceLedger):
             return None
         data = json.loads(row["payload"])
         if "segments" in data or "ingest_entries" in data:
+            if not connection.in_transaction:
+                # A second reader may have migrated the payload since the SELECT.
+                connection.execute("BEGIN IMMEDIATE")
+                return self._load_rows(connection, subject_id, details=details)
             state = _state_from_rows(
                 data, data.get("segments") or [], data.get("ingest_entries") or []
             )
             # One transaction: the old payload is replaced only after every row is written.
             self._write(connection, subject_id, state,
                         segments=state.segments, ingest=state.ingest_entries)
-            return state
+            if details:
+                return state
+            data = _meta_to_dict(state)
+        if not details:
+            return _state_from_rows(data, [], [])
         # Bounded working set, plus anything the exact current context still references.
         # Historical ranges stay in SQLite, including completed memory receipts.
         hot = {}
@@ -375,7 +405,8 @@ class SqliteExperienceLedger(InProcessExperienceLedger):
         ):
             for item in connection.execute(query, (subject_id, arg)):
                 value = json.loads(item[0])
-                hot[value['sequence']] = value
+                if not (value.get("state_delta") or {}).get("withdrawn"):
+                    hot[value['sequence']] = value
         return _state_from_rows(data, [hot[key] for key in sorted(hot)], [])
 
     def list_experiences(self, subject_id, *, after_sequence=0):
@@ -422,29 +453,51 @@ class SqliteExperienceLedger(InProcessExperienceLedger):
             return tuple(_ingest_from_dict(json.loads(row[0])) for row in db.execute(
                 'SELECT payload FROM experience_ingest WHERE subject_id=? ORDER BY position', (subject_id,)))
 
+    def confirmed_after_failure(self, subject_id):
+        # Sparse partial receipts survive restart. The partial index excludes
+        # all completed entries and whole-batch failures with no receipts.
+        with closing(self._connect()) as db, db:
+            self._migrate_legacy_payload(db, subject_id)
+            rows = db.execute("""
+                SELECT payload FROM experience_ingest WHERE subject_id=?
+                AND coalesce(json_extract(payload,'$.namespace'),'')=?
+                AND json_extract(payload,'$.status')='failed' AND json_extract(payload,'$.stored_marks')!='{}'
+            """, (subject_id, self.memory_namespace or ""))
+            confirmed = set()
+            for (payload,) in rows:
+                entry = json.loads(payload)
+                confirmed.update(segment for segment in entry.get("segments", ())
+                                 if entry["stored_marks"].get(segment))
+            return confirmed
+
+    def unfinished_ingests(self, subject_id):
+        with closing(self._connect()) as db, db:
+            self._migrate_legacy_payload(db, subject_id)
+            rows = db.execute("""
+                SELECT payload FROM experience_ingest WHERE subject_id=?
+                AND coalesce(json_extract(payload,'$.namespace'),'')=?
+                AND coalesce(json_extract(payload,'$.status'),'pending') IN ('pending','ingesting')
+                ORDER BY position
+            """, (subject_id, self.memory_namespace or ""))
+            return tuple(_ingest_from_dict(json.loads(row[0])) for row in rows)
+
     def _ledger_entry(self, ingest_id):
-        try:
-            return super()._ledger_entry(ingest_id)
-        except KeyError:
-            with closing(self._connect()) as db:
-                row = db.execute("SELECT subject_id,payload FROM experience_ingest WHERE ingest_id=?",
-                                 (ingest_id,)).fetchone()
-            if not row:
-                raise
-            entry = _ingest_from_dict(json.loads(row[1]))
-            self._state(row[0]).ingest_entries.append(entry)
-            return entry
+        row = self._writer.execute("SELECT subject_id,payload FROM experience_ingest WHERE ingest_id=?",
+                                   (ingest_id,)).fetchone()
+        if not row:
+            raise KeyError(ingest_id)
+        entry = _ingest_from_dict(json.loads(row[1]))
+        self._state(row[0]).ingest_entries.append(entry)
+        return entry
 
     def archive_before(self, subject_id, sequence):
         # Archiving is distinct from withdrawing: the memory consumer can still need old rows.
-        state = self._state(subject_id)
         with closing(self._connect()) as db, db:
-            count = db.execute("""UPDATE experience_segments SET payload=json_set(payload,'$.status','archived')
+            db.execute("BEGIN IMMEDIATE")
+            self._migrate_legacy_payload(db, subject_id)
+            return db.execute("""UPDATE experience_segments SET payload=json_set(payload,'$.status','archived')
                 WHERE subject_id=? AND sequence<? AND json_extract(payload,'$.status') IS NOT 'archived'""",
                 (subject_id, sequence)).rowcount
-        state.segments[:] = [replace(s, status=SegmentStatus.ARCHIVED) if s.sequence < sequence else s
-                             for s in state.segments]
-        return count
 
     def active_window(self, subject_id, *, limit_chars=None):
         start = self.consumer_cursor(subject_id, ConsumerKind.ACTIVE_ZONE)
@@ -467,8 +520,6 @@ class SqliteExperienceLedger(InProcessExperienceLedger):
             """
             INSERT INTO experience_segments(subject_id, sequence, segment_id, payload)
             VALUES (?, ?, ?, ?)
-            ON CONFLICT(subject_id, sequence) DO UPDATE SET
-                segment_id = excluded.segment_id, payload = excluded.payload
             """,
             [
                 (subject_id, segment.sequence, segment.segment_id, _dump(_segment_to_dict(segment)))
@@ -495,31 +546,72 @@ class SqliteExperienceLedger(InProcessExperienceLedger):
             (subject_id, _dump(_meta_to_dict(state))),
         )
 
-    def _state(self, subject_id: str) -> _SubjectLedgerState:
-        if subject_id not in self._hydrated:
-            loaded = self._load(subject_id)
-            if loaded is not None:
-                self._states[subject_id] = loaded
-            self._hydrated.add(subject_id)
-        return super()._state(subject_id)
+    @contextmanager
+    def _write_scope(self):
+        """Serialize the whole read-modify-write, including across ledger instances."""
+        with self._lock, closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._writer = db
+            try:
+                with db:
+                    yield
+                for subject_id, state in self._states.items():
+                    if not state.dirty_segments:
+                        self._retry_appends.pop(subject_id, None)
+            finally:
+                self._writer = None
+                self._states.clear()
+
+    @staticmethod
+    def _head(db, subject_id):
+        return db.execute("SELECT coalesce(max(sequence),0) FROM experience_segments WHERE subject_id=?",
+                          (subject_id,)).fetchone()[0]
+
+    def head_sequence(self, subject_id: str) -> int:
+        with self._lock:
+            if self._writer is not None:
+                state = self._states.get(subject_id)
+                if state is not None and state.dirty_segments:
+                    return state.segments[-1].sequence
+                return self._head(self._writer, subject_id)
+        with closing(self._connect()) as db, db:
+            self._migrate_legacy_payload(db, subject_id)
+            return self._head(db, subject_id)
+
+    def _metadata(self, subject_id: str) -> _SubjectLedgerState:
+        with closing(self._connect()) as db, db:
+            return self._load_rows(db, subject_id, details=False) or _state_from_rows({}, [], [])
+
+    def _state(self, subject_id: str, *, for_assessment=False) -> _SubjectLedgerState:
+        with self._lock:
+            if self._writer is None:
+                with closing(self._connect()) as db, db:
+                    return self._load_rows(db, subject_id) or _state_from_rows({}, [], [])
+            if subject_id not in self._states:
+                state = self._load_rows(self._writer, subject_id, details=for_assessment)
+                self._states[subject_id] = state = state or _state_from_rows({}, [], [])
+                retry = self._retry_appends.get(subject_id)
+                if retry:
+                    first = self._head(self._writer, subject_id) + 1
+                    for sequence, segment in enumerate(retry, first):
+                        state.segments.append(replace(segment, sequence=sequence))
+                        state.pending_sequences.append(sequence)
+                        state.dirty_segments.add(sequence)
+            return self._states[subject_id]
 
     def _after_write(self, subject_id: str) -> None:
         state = self._states[subject_id]
-        segments = [s for s in state.segments if s.sequence in state.dirty_segments] \
-            if state.dirty_segments else []
-        ingest = [entry for entry in state.ingest_entries if entry.ingest_id in state.dirty_ingest] \
-            if state.dirty_ingest else []
-        connection = self._connect()
+        # This state contains only touched receipts and newly appended segments.
+        # Context assessment can also hold a bounded window of unchanged rows.
+        segments = state.segments[-len(state.dirty_segments):] if state.dirty_segments else []
+        ingest = [entry for entry in state.ingest_entries if entry.ingest_id in state.dirty_ingest]
         try:
-            with connection:
-                self._write(connection, subject_id, state, segments=segments, ingest=ingest)
-        finally:
-            connection.close()
-        state.dirty_segments.clear()
-        state.dirty_ingest.clear()
-        if len(state.segments) > 128:
-            pending = set(state.pending_sequences)
-            refs = set(state.context.segment_refs)
-            state.segments[:-128] = [s for s in state.segments[:-128]
-                                     if s.sequence in pending or s.segment_id in refs]
-        del state.ingest_entries[:-128]
+            self._write(self._writer, subject_id, state, segments=segments, ingest=ingest)
+        except (OSError, sqlite3.Error):
+            if segments:
+                self._retry_appends[subject_id] = segments
+            raise
+        # Keep appends through COMMIT too, since it can fail after all inserts succeed.
+        if segments:
+            self._retry_appends[subject_id] = segments
+        super()._after_write(subject_id)

@@ -113,6 +113,8 @@ class BackendIngestResult:
     errors: tuple[str, ...] = ()
     # None: retain media with accepted experiences. Explicit mapping selects media per segment.
     media_marks: Mapping[str, Sequence[str]] | None = None
+    # Explicit whole-batch acceptance covers both sealed and buffered segments.
+    batch_accepted: bool = False
 
 
 __all__ = [

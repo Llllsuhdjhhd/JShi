@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import threading
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ from jshi.core.params import memory_flush_chars
 from jshi.experienceledger import ConsumerKind, ExperienceLedgerPort, OutputKind
 from jshi.experienceledger.port import DELIVERY_PLANNED_AUDIO, segment_delivery
 from jshi.memory.contracts import (
+    BackendIngestResult,
     MemoryBatch,
     MemoryExperience,
     new_id,
@@ -22,6 +24,9 @@ from .port import (
     MemoryProcessStatus,
     MemoryTriggerDecision,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 def local_now() -> datetime:
@@ -162,9 +167,12 @@ class InProcessMemoryControl(MemoryControlPort):
         self._flush_night_window = flush_night_window
         self._now = now or local_now
         self._states: dict[str, _ControlState] = {}
-        # 异步投递：subject_id -> (batch, entry, future, decision)。
-        # 只由调用线程写入/读取；后台线程只 set future 结果，不碰账本与本状态。
-        self._inflight: dict[str, tuple[Any, Any, Future, Any]] = {}
+        # Reserve and settle under the same lock. Never hold it across backend I/O.
+        self._lock = threading.RLock()
+        self._inflight: dict[str, tuple[MemoryBatch, str, Future, MemoryTriggerDecision]] = {}
+        self._completed: dict[str, MemoryControlResult] = {}
+        self._workers: set[threading.Thread] = set()
+        self._closed = False
 
     # ------------------------------------------------------------------
 
@@ -194,6 +202,14 @@ class InProcessMemoryControl(MemoryControlPort):
         pending = self._pending(subject_id)
         if not pending:
             return None
+        # A later segment may already have a receipt even though an earlier
+        # failure stopped the cursor. Never send that segment a second time.
+        end = pending[-1].sequence
+        confirmed = self._ledger.confirmed_after_failure(subject_id)
+        if confirmed:
+            pending = tuple(row for row in pending if row.segment_id not in confirmed)
+            if not pending:
+                return None
         speaker = self._resolve_subject_name(subject_id)
         experiences = tuple(
             MemoryExperience(
@@ -220,7 +236,7 @@ class InProcessMemoryControl(MemoryControlPort):
             subject_id=subject_id,
             experiences=experiences,
             from_sequence=pending[0].sequence,
-            to_sequence=pending[-1].sequence,
+            to_sequence=end,
             sequences=tuple(segment.sequence for segment in pending),
             source_ids=source_ids,
         )
@@ -264,6 +280,12 @@ class InProcessMemoryControl(MemoryControlPort):
     # ------------------------------------------------------------------
 
     def evaluate(self, subject_id: str) -> MemoryTriggerDecision:
+        with self._lock:
+            return self._evaluate(subject_id)
+
+    def _evaluate(self, subject_id: str) -> MemoryTriggerDecision:
+        if self._closed:
+            return MemoryTriggerDecision(False, "memory_control_closed")
         state = self._state(subject_id)
         if state.previous_status in {"pending", "ingesting"}:
             return MemoryTriggerDecision(
@@ -294,128 +316,169 @@ class InProcessMemoryControl(MemoryControlPort):
             to_sequence=pending[-1].sequence,
         )
 
-    def run_once(self, subject_id: str) -> MemoryControlResult:
-        decision = self.evaluate(subject_id)
-        if not decision.should_trigger:
-            return MemoryControlResult(decision=decision, status="skipped")
-        batch = self.build_batch(subject_id)
-        if batch is None:
-            return MemoryControlResult(decision=decision, status="skipped")
+    def recover(self, subject_id: str) -> None:
+        """Called once after acquiring the exclusive profile lease, before accepting work."""
+        with self._lock:
+            if subject_id in self._inflight:
+                raise RuntimeError("当前主体仍有记忆投递任务")
+            for entry in self._ledger.unfinished_ingests(subject_id):
+                self._ledger.mark_failed(entry.ingest_id, reason="上次运行中断，未确认投递完成")
 
-        entry = self._ledger.register_ingest(batch)
-        self._ledger.mark_ingesting(entry.ingest_id)
-        state = self._state(subject_id)
-        state.previous_status = "ingesting"
-        try:
-            result = self._memory.ingest_batch(batch)
-            consumed = self._consumed_sequence(batch, result.stored_marks)
-            self._ledger.advance_consumer_cursor(
-                subject_id, ConsumerKind.MEMORY, through_sequence=consumed
-            )
-            self._ledger.mark_ingested(
-                entry.ingest_id,
-                memory_event_ids=result.sealed_event_ids,
-                stored_marks=result.stored_marks,
-            )
-            state.previous_status = "idle"
-            state.attempts = 0
-            state.last_error = ""
-            state.last_flush_at = self._now()
-            return MemoryControlResult(
-                decision=decision,
-                status="ingested",
-                ingest_id=entry.ingest_id,
-            )
-        except Exception as exc:  # 失败隔离：保留原文与批次，允许重试
-            state.previous_status = "failed"
-            state.attempts += 1
-            state.last_error = str(exc)
-            self._ledger.mark_failed(entry.ingest_id, reason=str(exc))
-            return MemoryControlResult(
-                decision=decision,
-                status="failed",
-                ingest_id=entry.ingest_id,
-                error=str(exc),
-            )
+    def run_once(self, subject_id: str) -> MemoryControlResult:
+        return self._start(subject_id, background=False)
 
     def run_async(self, subject_id: str) -> MemoryControlResult:
-        """异步投递：把重的 ingest_batch 移到后台线程，账本/游标/状态仍在当前线程收尾。"""
-        self.drain(subject_id)
-        decision = self.evaluate(subject_id)
-        if not decision.should_trigger:
-            return MemoryControlResult(decision=decision, status="skipped")
-        batch = self.build_batch(subject_id)
-        if batch is None:
-            return MemoryControlResult(decision=decision, status="skipped")
+        return self._start(subject_id, background=True)
 
-        entry = self._ledger.register_ingest(batch)
-        self._ledger.mark_ingesting(entry.ingest_id)
-        state = self._state(subject_id)
-        state.previous_status = "ingesting"
+    def _start(self, subject_id: str, *, background: bool) -> MemoryControlResult:
+        with self._lock:
+            if not self._closed:
+                prior = self.drain(subject_id)
+                if prior and subject_id in self._inflight:
+                    return prior
+            decision = self._evaluate(subject_id)
+            batch = self.build_batch(subject_id) if decision.should_trigger else None
+            if batch is None:
+                return MemoryControlResult(decision, "skipped")
+            entry = self._ledger.register_ingest(batch)
+            self._ledger.mark_ingesting(entry.ingest_id)
+            self._state(subject_id).previous_status = "ingesting"
+            future = Future()
+            self._inflight[subject_id] = (batch, entry.ingest_id, future, decision)
+            if background:
+                thread = threading.Thread(
+                    target=self._deliver, args=(batch, future, True),
+                    name=f"jshi-memory-{subject_id}", daemon=True,
+                )
+                self._workers.add(thread)
+                try:
+                    thread.start()
+                except Exception as exc:
+                    self._workers.discard(thread)
+                    future.set_exception(exc)
+                    return self._settle(subject_id)
+                return MemoryControlResult(decision, "ingesting", entry.ingest_id)
+        return self._deliver(batch, future, False)
 
-        future: Future = Future()
-        self._inflight[subject_id] = (batch, entry, future, decision)
-
-        def _work() -> None:
+    def _deliver(self, batch, future, background):
+        subject_id = batch.subject_id
+        error = None
+        try:
+            result = self._memory.ingest_batch(batch)
+            if result.subject_id != subject_id:
+                raise ValueError("记忆回执主体不匹配")
+            consumed, failure, warning = self._receipt(batch, result)
+        except BaseException as exc:
+            error = exc
+        with self._lock:
             try:
-                future.set_result(self._memory.ingest_batch(batch))
-            except Exception as exc:  # noqa: BLE001
-                future.set_exception(exc)
+                if error is not None:
+                    future.set_exception(error if isinstance(error, Exception) else RuntimeError(type(error).__name__))
+                else:
+                    future.set_result((result, consumed, failure, warning))
+                outcome = self._settle(subject_id)
+                if background:
+                    self._completed[subject_id] = outcome
+                if error is not None and not isinstance(error, Exception):
+                    raise error
+                return outcome
+            finally:
+                if background:
+                    self._workers.discard(threading.current_thread())
 
-        threading.Thread(
-            target=_work,
-            name=f"jshi-memory-{subject_id}",
-            daemon=True,
-        ).start()
-        return MemoryControlResult(
-            decision=decision,
-            status="ingesting",
-            ingest_id=entry.ingest_id,
-        )
-
-    def drain(self, subject_id: str) -> MemoryControlResult | None:
-        """把上一批后台 ingest 的结果落回账本/游标（仍在当前线程）。"""
-        inflight = self._inflight.get(subject_id)
-        if inflight is None:
-            return None
-        batch, entry, future, decision = inflight
-        if not future.done():
-            return None
-        del self._inflight[subject_id]
-
+    def _settle(self, subject_id: str) -> MemoryControlResult:
+        _, ingest_id, future, decision = self._inflight[subject_id]
+        warning = ""
         state = self._state(subject_id)
         try:
-            result = future.result()
-        except Exception as exc:  # noqa: BLE001
-            state.previous_status = "failed"
-            state.attempts += 1
+            try:
+                result, consumed, failure, warning = future.result()
+            except Exception as exc:
+                failure = str(exc) or type(exc).__name__
+                self._ledger.mark_failed(ingest_id, reason=failure)
+            else:
+                self._ledger.finish_ingest(
+                    subject_id, ingest_id, consumed,
+                    memory_event_ids=result.sealed_event_ids,
+                    stored_marks=result.stored_marks,
+                    failure_reason=failure, warning=warning,
+                )
+        except Exception as exc:
+            # The backend already ran. Keep its exact receipt for a local-only retry.
             state.last_error = str(exc)
-            self._ledger.mark_failed(entry.ingest_id, reason=str(exc))
-            return MemoryControlResult(
-                decision=decision,
-                status="failed",
-                ingest_id=entry.ingest_id,
-                error=str(exc),
-            )
+            logger.exception("记忆投递回执尚未提交 %s", ingest_id)
+            return MemoryControlResult(decision, "failed", ingest_id, str(exc))
+        del self._inflight[subject_id]
+        state.last_error = failure or warning
+        state.previous_status = "failed" if failure else "idle"
+        state.attempts = state.attempts + 1 if failure else 0
+        if not failure:
+            state.last_flush_at = self._now()
+        return MemoryControlResult(decision, "failed" if failure else "ingested", ingest_id, failure or warning)
 
-        consumed = self._consumed_sequence(batch, result.stored_marks)
-        self._ledger.advance_consumer_cursor(
-            subject_id, ConsumerKind.MEMORY, through_sequence=consumed
-        )
-        self._ledger.mark_ingested(
-            entry.ingest_id,
-            memory_event_ids=result.sealed_event_ids,
-            stored_marks=result.stored_marks,
-        )
-        state.previous_status = "idle"
-        state.attempts = 0
-        state.last_error = ""
-        state.last_flush_at = self._now()
-        return MemoryControlResult(
-            decision=decision,
-            status="ingested",
-            ingest_id=entry.ingest_id,
-        )
+    def drain(self, subject_id: str) -> MemoryControlResult | None:
+        """Nonblocking poll. A receipt stays pending until both local writes commit."""
+        with self._lock:
+            completed = self._completed.pop(subject_id, None)
+            current = self._inflight.get(subject_id)
+            if current and current[2].done():
+                return self._settle(subject_id)
+            return completed
+
+    def close(self) -> None:
+        """Stop admission before releasing the backend or the profile's writer lease."""
+        with self._lock:
+            self._closed = True
+            workers = tuple(self._workers)
+            pending = tuple(item[2] for item in self._inflight.values())
+        for worker in workers:
+            worker.join(timeout=30)
+            if worker.is_alive():
+                logger.warning("仍在等待记忆投递，保持档案独占锁直到任务退出")
+                worker.join()
+        for future in pending:
+            future.exception()
+        with self._lock:
+            for subject in tuple(self._inflight):
+                self._completed[subject] = self._settle(subject)
+            if self._inflight:
+                raise RuntimeError("记忆投递回执未能提交，已保留未完成批次")
+
+    def _receipt(self, batch: MemoryBatch, result: BackendIngestResult) -> tuple[int, str, str]:
+        errors, warnings = [], []
+        for raw in result.errors:
+            error = str(raw)
+            key = error.partition(": ")[0]
+            kind, _, reference = key.partition(" ")
+            if ((kind == "index" and reference in result.sealed_event_ids)
+                    or (kind == "stored_marks" and result.stored_marks.get(reference))):
+                logger.warning("记忆已接收，附属写入未完成 %s", key)
+                warnings.append(key)
+            elif error.startswith("segment ") and error.endswith(": empty text") and any(
+                not item.text.strip() and error == f"segment {item.segment_id}: empty text"
+                for item in batch.experiences
+            ):
+                continue  # An intentionally non-verbal row has no text to send.
+            else:
+                errors.append(error)
+        warning = " / ".join(warnings)
+        if not errors:
+            consumed = self._consumed_sequence(batch, result.stored_marks)
+            # The backend's unclosed count may include unrelated batches.
+            # Credit a trailing gap only if its exact rows were confirmed earlier.
+            if consumed == batch.sequences[-1] or getattr(result, "batch_accepted", False):
+                consumed = batch.to_sequence
+            return consumed, "", warning
+        reason = " / ".join(errors)
+        if any(error.startswith("batch ingest:") for error in errors):
+            raise RuntimeError(reason)
+        # Keep sparse receipts for the next attempt, advancing only over the prefix.
+        through = self._ledger.consumer_cursor(batch.subject_id, ConsumerKind.MEMORY)
+        for seq, item in zip(batch.sequences, batch.experiences):
+            if not result.stored_marks.get(item.segment_id):
+                break
+            through = seq
+        return through, reason, warning
 
     def _consumed_sequence(self, batch: MemoryBatch, stored_marks) -> int:
         """凭 stored_marks 推进游标：推进到后端已接管的最远段。
@@ -439,6 +502,10 @@ class InProcessMemoryControl(MemoryControlPort):
         return max(covered) if covered else batch.to_sequence
 
     def monitor(self, subject_id: str) -> MemoryProcessStatus:
+        with self._lock:
+            return self._monitor(subject_id)
+
+    def _monitor(self, subject_id: str) -> MemoryProcessStatus:
         state = self._state(subject_id)
         memory_start = self._ledger.consumer_cursor(subject_id, ConsumerKind.MEMORY)
         pending = self._ledger.list_experiences(

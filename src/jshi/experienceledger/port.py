@@ -115,12 +115,13 @@ class MemoryIngestLedgerEntry:
     status: str = "pending"
     attempts: int = 0
     memory_event_ids: tuple[str, ...] = ()
-    stored_marks: Mapping[str, str] = field(default_factory=dict)
+    stored_marks: Mapping[str, Sequence[str]] = field(default_factory=dict)
     reason: str = ""
     ingested_at: datetime | None = None
     archived_at: datetime | None = None
     namespace: str = ""
     segments: tuple[str, ...] = ()
+    confirmed_through: int = 0
 
 
 class ExperienceLedgerPort(Protocol):
@@ -252,6 +253,10 @@ class ExperienceLedgerPort(Protocol):
 
     def safe_trim_point(self, subject_id: str) -> int: ...
 
+    def confirmed_after_failure(self, subject_id: str) -> set[str]: ...
+
+    def unfinished_ingests(self, subject_id: str) -> tuple[MemoryIngestLedgerEntry, ...]: ...
+
     def register_ingest(self, batch: MemoryBatch) -> MemoryIngestLedgerEntry: ...
 
     def mark_ingesting(self, ingest_id: str) -> MemoryIngestLedgerEntry: ...
@@ -261,7 +266,19 @@ class ExperienceLedgerPort(Protocol):
         ingest_id: str,
         *,
         memory_event_ids: Sequence[str] = (),
-        stored_marks: Mapping[str, str] | None = None,
+        stored_marks: Mapping[str, Sequence[str]] | None = None,
+    ) -> MemoryIngestLedgerEntry: ...
+
+    def finish_ingest(
+        self,
+        subject_id: str,
+        ingest_id: str,
+        through_sequence: int,
+        *,
+        memory_event_ids: Sequence[str] = (),
+        stored_marks: Mapping[str, Sequence[str]] | None = None,
+        failure_reason: str = "",
+        warning: str = "",
     ) -> MemoryIngestLedgerEntry: ...
 
     def mark_failed(

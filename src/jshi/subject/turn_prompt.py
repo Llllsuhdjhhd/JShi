@@ -438,7 +438,7 @@ class TurnPromptMixin:
 
         actor_by_segment: dict[str, str | None] = {}
         time_by_segment: dict[str, datetime | None] = {}
-        if context_view is not None:
+        if context_view is not None and context_view.segment_texts:
             lookup = getattr(self.activity_ledger, 'source_segments', None)
             records = (lookup(subject_id, (ref for ref, _ in context_view.segment_texts))
                        if lookup else self.activity_ledger.list_experiences(subject_id))

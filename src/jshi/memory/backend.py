@@ -101,7 +101,7 @@ class InProcessMemoryBackend:
     def ingest_batch(self, batch: MemoryBatch) -> BackendIngestResult:
         from jshi.subject.domain import HistoryKind, HistoryRecord
 
-        memory_event_ids: list[str] = []
+        records: list[HistoryRecord] = []
         stored_marks: dict[str, list[str]] = {}
         role_ids: list[str] = []
         for experience in batch.experiences:
@@ -129,10 +129,12 @@ class InProcessMemoryBackend:
                     *experience.source_ids,
                 ),
             )
-            self._repository.add_history(record)
-            memory_event_ids.append(record.id)
+            records.append(record)
+
+        memory_event_ids = self._repository.commit_memory_facts(records)
+        for experience, receipt in zip(batch.experiences, memory_event_ids, strict=True):
             if experience.segment_id:
-                stored_marks[experience.segment_id] = [record.id]
+                stored_marks[experience.segment_id] = [receipt]
 
         return BackendIngestResult(
             subject_id=batch.subject_id,

@@ -6,6 +6,7 @@ import logging
 import queue
 import sqlite3
 import threading
+import weakref
 from contextlib import closing, nullcontext
 from dataclasses import replace
 from datetime import datetime
@@ -126,6 +127,10 @@ class SubjectRepository:
                 -- subject's entire history at every post-activity hook.
                 CREATE INDEX IF NOT EXISTS ix_history_subject_sequence
                     ON histories(subject_id, sequence);
+                CREATE INDEX IF NOT EXISTS ix_memory_segment
+                    ON histories(subject_id, json_extract(content, '$.segment_id'))
+                    WHERE event_type IN ('memory_external', 'memory_internal', 'memory_dream')
+                      AND json_valid(content);
                 """
             )
             history_columns = {r["name"] for r in connection.execute("PRAGMA table_info(histories)")}
@@ -491,6 +496,30 @@ class SubjectRepository:
         else:
             connection.execute(_HISTORY_INSERT, values)
 
+    def commit_memory_facts(self, records: list[HistoryRecord]) -> list[str]:
+        """One receipt per subject and segment within this memory store, including legacy rows."""
+        self.flush_history()
+        receipts = []
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            for record in records:
+                segment = record.content.get("segment_id")
+                existing = None
+                if segment:
+                    existing = db.execute(
+                        """SELECT id FROM histories WHERE subject_id=?
+                           AND event_type IN ('memory_external', 'memory_internal', 'memory_dream')
+                           AND json_valid(content) AND json_extract(content, '$.segment_id')=?
+                           ORDER BY sequence LIMIT 1""",
+                        (record.subject_id, segment),
+                    ).fetchone()
+                if existing is not None:
+                    receipts.append(existing["id"])
+                    continue
+                self.add_history(record, connection=db)
+                receipts.append(record.id)
+        return receipts
+
     def commit_internal_result(self, activity, cognition, histories, transition):
         """Publish one finished internal activity atomically; the stable activity id is its receipt."""
         with closing(self._connect()) as db, db:
@@ -584,13 +613,18 @@ class _HistoryWriter:
         self._gate = threading.Lock()
         self._closed = False
         self._failed = False
-        self.thread = threading.Thread(target=self._run, name="jshi-history-writer", daemon=True)
-        self.thread.start()
+        self._running = False
+        self.thread: threading.Thread | None = None
 
     def put(self, row: tuple) -> None:
         with self._gate:
             if self._closed:
                 raise RuntimeError("历史写入队列已关闭")
+            # Start before enqueueing so a failed start cannot strand a queue item.
+            if not self._running:
+                self.thread = threading.Thread(target=self._run, name="jshi-history-writer", daemon=True)
+                self.thread.start()
+                self._running = True
             self.queue.put(row)
 
     def close(self):
@@ -598,8 +632,10 @@ class _HistoryWriter:
             if self._closed:
                 return
             self._closed = True
-            self.queue.put(None)
-        self.thread.join()
+            if self._running:
+                self.queue.put(None)
+        if self.thread:
+            self.thread.join()
         self.flush()
 
     def flush(self) -> None:
@@ -610,7 +646,17 @@ class _HistoryWriter:
 
     def _run(self) -> None:
         while True:
-            rows = [self.queue.get()]
+            try:
+                rows = [self.queue.get(timeout=1.0)]
+            except queue.Empty:
+                if self._gate.acquire(blocking=False):
+                    try:
+                        if self.queue.empty():
+                            self._running = False
+                            return
+                    finally:
+                        self._gate.release()
+                continue
             while len(rows) < 256:
                 try:
                     rows.append(self.queue.get_nowait())
@@ -649,7 +695,7 @@ class _HistoryWriter:
                 logger.exception("history write failed: %s %s", row[3], row[0])
 
 
-_HISTORY_WRITERS: dict[str, _HistoryWriter] = {}
+_HISTORY_WRITERS: weakref.WeakValueDictionary[str, _HistoryWriter] = weakref.WeakValueDictionary()
 _HISTORY_WRITERS_LOCK = threading.Lock()
 
 
@@ -672,7 +718,7 @@ def _history_writer(path: Path, space=None) -> _HistoryWriter:
 @atexit.register
 def _flush_history_writers() -> None:
     for writer in list(_HISTORY_WRITERS.values()):
-        writer.flush()
+        writer.close()
 
 
 def _dump_ids(values: tuple[str, ...]) -> str:
