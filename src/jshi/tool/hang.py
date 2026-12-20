@@ -550,6 +550,12 @@ class HangStore:
         self._lines = len(ordered)
         self._bytes = total
 
+    def is_open(self, task_id: str) -> bool:
+        """Dispatch must see live cancellation even during a material snapshot."""
+        with self._lock:
+            record = self._records.get(task_id)
+            return record is not None and record.status == "open"
+
     def get(self, task_id: str) -> HangRecord | None:
         snapshot = self._read_snapshot.get()
         if snapshot is not None and task_id in snapshot[1]:

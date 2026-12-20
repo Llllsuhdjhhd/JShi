@@ -641,12 +641,13 @@ class ToolService:
         self._lock = threading.Lock()
         self._dedupe_lock = threading.Lock()
         self._intake_lock = threading.RLock()
-        self._planner_threads: list[threading.Thread] = []
+        self._dispatch_lock = threading.RLock()
+        self._planner_threads: set[threading.Thread] = set()
         self._wrap_slots = threading.Semaphore(max(1, wrap_concurrency))
         self._wrap_lock = threading.Lock()
         self._wrap_pending: dict[str, list] = {}
         self._wrap_workers: dict[str, threading.Thread] = {}
-        self._wrap_threads: list[threading.Thread] = []
+        self._wrap_threads: set[threading.Thread] = set()
         self.metrics = ToolMetricsStore(hang_store.path.parent / "tool_metrics.json")
         self._engine_tool_paths: dict[str, str] = {}
         # 这一次是「造」的记挂。造成功了要让 205 重读引擎目录，否则新工具检索不到。
@@ -953,16 +954,25 @@ class ToolService:
         if missing:
             self._wait_intake(record, missing, notify=False)
             return self.intake_store.get(record.intake_id)
-        thread = threading.Thread(
-            target=self._plan_and_launch,
-            args=(record.intake_id,),
-            name=f"tool-plan-{record.intake_id[:8]}",
-            daemon=True,
-        )
-        with self._lock:
-            self._planner_threads.append(thread)
-            thread.start()
+        self._start_planner(self._plan_and_launch, record.intake_id, "tool-plan")
         return record
+
+    def _start_planner(self, target, item_id, prefix):
+        def run():
+            try:
+                target(item_id)
+            finally:
+                with self._lock:
+                    self._planner_threads.discard(threading.current_thread())
+
+        thread = threading.Thread(target=run, name=f"{prefix}-{item_id[:8]}", daemon=True)
+        with self._lock:
+            self._planner_threads.add(thread)
+            try:
+                thread.start()
+            except BaseException:
+                self._planner_threads.discard(thread)
+                raise
 
     def _plan_and_launch(self, intake_id: str) -> None:
         record = self.intake_store.get(intake_id)
@@ -1039,14 +1049,17 @@ class ToolService:
             return False
         if not is_expired(row):
             return True
-        if record.status != 'expired':
+        if latest.status != 'expired':
             self.work_index.expire(work_id)
-            self.intake_store.update(record.intake_id, status='expired',
-                plan_error='任务的适用时段已过，本次未继续执行；如需新的时段请重新说明',
-                meta={**record.meta, 'work_id':work_id})
-            self.work_index.bind(work_id, record.intake_id)
-            self._publish_notice(record.intake_id)
+            self._report_expiry(latest, work_id)
         return False
+
+    def _report_expiry(self, record, work_id):
+        self.intake_store.update(record.intake_id, status='expired',
+            plan_error='任务的适用时段已过，本次未继续执行；如需新的时段请重新说明',
+            meta={**record.meta, 'work_id':work_id})
+        self.work_index.bind(work_id, record.intake_id)
+        self._publish_notice(record.intake_id)
 
     def expire_work(self, subject_id, object_id):
         for row in self.work_index.for_object(subject_id, object_id):
@@ -1067,9 +1080,7 @@ class ToolService:
             if candidates:
                 # Cancellation may update the paired intake; the expiry fact is
                 # distinct and reported once through the original work.
-                record = candidates[0]
-                record = self.intake_store.update(record.intake_id, status='received')
-                self._intake_current(record, work_id=row['work_id'])
+                self._report_expiry(candidates[0], row['work_id'])
 
     def _fail_intake(self, intake_id: str, message: str, tag: str = "") -> None:
         """策划（或计划归一化）失败：交接转 failed，失败句走可见路径，不建记挂。"""
@@ -1083,13 +1094,15 @@ class ToolService:
                 meta={"model_tag": tag},
             ),
         )
-        self.intake_store.update(
+        failed = self.intake_store.update(
             intake_id,
             status="failed",
             plan_error=message,
             meta={**dict(self.intake_store.get(intake_id).meta), **({"model_tag": tag} if tag else {})},
         )
 
+        if failed is None:
+            return
         self._publish_notice(intake_id)
         for work in self.work_index.for_task(intake_id):
             if not work.get('execution_budget', {}).get('stop_reason'):
@@ -1167,15 +1180,7 @@ class ToolService:
             or hang.meta.get("fulfill_after_create") != "1"
         ):
             return
-        thread = threading.Thread(
-            target=self._continue_after_create,
-            args=(task_id,),
-            name=f"tool-created-use-{task_id[:8]}",
-            daemon=True,
-        )
-        with self._lock:
-            self._planner_threads.append(thread)
-            thread.start()
+        self._start_planner(self._continue_after_create, task_id, "tool-created-use")
 
     def _continue_after_create(self, task_id: str) -> None:
         hang = self.hang_store.get(task_id)
@@ -1189,6 +1194,8 @@ class ToolService:
         name = (hang.command or "").strip()
         candidates = {name, f"skill:{name}"}
         catalog = engine_tools(self.runner.module.engine)
+        if not self._intake_current(original):
+            return
         tool = next(
             (entry for entry in catalog if str(entry.get("name") or "").strip() in candidates),
             None,
@@ -1407,13 +1414,16 @@ class ToolService:
                         launched_meta["model_tag"] = plan_tag
                     launched_meta["dedupe"] = "command"
                     launched_meta["dedupe_task_id"] = existing.task_id
-                    self.intake_store.update(
+                    claimed = self.intake_store.update(
                         intake.intake_id,
+                        expected_status="received",
                         status="launched",
                         request_id=existing.request_id,
                         task_id=existing.task_id,
                         meta=launched_meta,
                     )
+                    if claimed is None:
+                        return None
                     self.work_index.bind(work_id, existing.task_id, step_id)
                     self._register_plan_task(existing.task_id, ctx)
                     return existing.task_id
@@ -1454,10 +1464,10 @@ class ToolService:
             feedback = ToolFeedback(request_id=hang.request_id, kind=FeedbackKind.RESULT,
                                     result=result, at=source.at,
                                     meta={"reused_from": reused.task_id})
-            self.intake_store.update(intake.intake_id, status="launched",
-                                     task_id=hang.task_id, request_id=hang.request_id,
-                                     meta={**dict(intake.meta), "reused_from": reused.task_id})
-            self.hang_store.append_feedback(hang.task_id, (feedback,))
+            if not self._claim_task(intake, hang, {**dict(intake.meta), "reused_from": reused.task_id}):
+                return None
+            if self.hang_store.append_feedback(hang.task_id, (feedback,)) is None:
+                return None
             self.hang_store.set_wrap(hang.task_id, visible=True, summary=reused.summary,
                                      terminal=True, wrap_meta={"reused_from": reused.task_id})
             self._plan_on_result(hang.task_id, result.status if can_advance(result) else ToolStatus.PARTIAL)
@@ -1536,8 +1546,10 @@ class ToolService:
         launched_meta = dict(intake.meta)
         if plan_tag:
             launched_meta["model_tag"] = plan_tag
-        if bound.ask is AskMode.PROPOSE_ONLY:
-            self._proposed_requests[hang.task_id] = bound
+        proposal = bound if bound.ask is AskMode.PROPOSE_ONLY else None
+        if not self._claim_task(intake, hang, launched_meta, proposal):
+            return None
+        if proposal is not None:
             self.hang_store.set_wrap(
                 hang.task_id,
                 visible=True,
@@ -1545,24 +1557,8 @@ class ToolService:
                 wrap_meta={"source": "proposal"},
                 terminal=False,
             )
-            self.intake_store.update(
-                intake.intake_id,
-                status="proposed",
-                request_id=hang.request_id,
-                task_id=hang.task_id,
-                meta=launched_meta,
-            )
             self._announce_estimate(intake, hang.task_id, preflight)
             return hang.task_id
-        self.intake_store.update(
-            intake.intake_id,
-            status="launched",
-            request_id=hang.request_id,
-            task_id=hang.task_id,
-            meta=launched_meta,
-        )
-        if bound.create is not None:
-            self._create_tasks.add(hang.task_id)
         if not self._intake_current(intake, work_id=work_id):
             self.hang_store.cancel(hang.task_id)
             return None
@@ -1574,8 +1570,41 @@ class ToolService:
         if not self._intake_current(intake, work_id=work_id):
             self.hang_store.cancel(hang.task_id)
             return None
-        self.runner.start(bound, hang.task_id)
+        if not self._start_task(bound, hang.task_id):
+            return None
         return hang.task_id
+
+    def _claim_task(self, intake, hang, meta, proposal=None):
+        # Preview and estimate delivery can block. Only the transition itself
+        # shares the cancellation lock. No callback runs under this lock.
+        with self._dispatch_lock:
+            source_id = intake.meta.get("created_from")
+            source = self.hang_store.get(source_id) if source_id else None
+            if (not self.hang_store.is_open(hang.task_id)
+                    or (source_id and (source is None or source.status == "cancelled"))
+                    or self._plan_status.get(hang.plan_id) == PLAN_CANCELLED):
+                self.intake_store.cancel(intake.intake_id)
+                self.hang_store.cancel(hang.task_id)
+                return False
+            claimed = self.intake_store.update(
+                intake.intake_id, expected_status="received",
+                status="proposed" if proposal is not None else "launched",
+                request_id=hang.request_id, task_id=hang.task_id, meta=meta,
+            )
+            if claimed is None:
+                self.hang_store.cancel(hang.task_id)
+                return False
+            if proposal is not None:
+                self._proposed_requests[hang.task_id] = proposal
+            return True
+
+    def _start_task(self, request, task_id):
+        if request.create is not None:
+            self._create_tasks.add(task_id)
+        if self.runner.start(request, task_id) is False:
+            self._create_tasks.discard(task_id)
+            return False
+        return True
 
     def _register_plan_task(self, task_id: str, ctx: Mapping[str, Any]) -> None:
         """把任务挂回计划身份表。调用点必须在 runner.start 之前。"""
@@ -1597,14 +1626,17 @@ class ToolService:
         """启动一个多工具计划。依赖满足时逐步启动后续步骤。"""
         if intake.meta.get('work_id'):
             plan = replace(plan, plan_id=intake.meta['work_id'])
-        self._plans[plan.plan_id] = plan
-        self.work_index.create(plan.plan_id, intake.subject_id, intake.object_id,
-                               plan.need or intake.need, _plan_to_dict(plan))
-        self.work_index.set_plan(plan.plan_id, _plan_to_dict(plan))
-        self.intake_store.update(intake.intake_id, status="launched",
-                                 meta={**dict(intake.meta), "plan_id": plan.plan_id})
-        self._plan_intake_ids[plan.plan_id] = intake.intake_id
-        self._plan_status[plan.plan_id] = PLAN_RUNNING
+        with self._dispatch_lock:
+            claimed = self.intake_store.update(intake.intake_id, expected_status="received", status="launched",
+                                               meta={**dict(intake.meta), "plan_id": plan.plan_id})
+            if claimed is None:
+                return
+            self._plans[plan.plan_id] = plan
+            self.work_index.create(plan.plan_id, intake.subject_id, intake.object_id,
+                                   plan.need or intake.need, _plan_to_dict(plan))
+            self.work_index.set_plan(plan.plan_id, _plan_to_dict(plan))
+            self._plan_intake_ids[plan.plan_id] = intake.intake_id
+            self._plan_status[plan.plan_id] = PLAN_RUNNING
         if plan.mode == "agent_loop":
             self._launch_agent_loop(intake, plan, plan_tag=plan_tag)
             return
@@ -1663,15 +1695,18 @@ class ToolService:
         plan_tag: str = "",
     ) -> None:
         with self._plan_lock:
-            if not self._intake_current(intake, work_id=plan.plan_id):
-                self._plan_status[plan.plan_id] = PLAN_BLOCKED
-                return
             if self._plan_status.get(plan.plan_id) in PLAN_FROZEN:
                 return  # 计划已冻结 / 已取消：不再启动任何新步骤
+            if not self._intake_current(intake, work_id=plan.plan_id):
+                if self._plan_status.get(plan.plan_id) != PLAN_CANCELLED:
+                    self._plan_status[plan.plan_id] = PLAN_BLOCKED
+                return
             completed = self._plan_completed.get(plan.plan_id, set())
             task_map = self._plan_step_tasks.setdefault(plan.plan_id, {})
             total = len(plan.steps)
             for index, step in enumerate(plan.steps, start=1):
+                if self._plan_status.get(plan.plan_id) == PLAN_CANCELLED:
+                    return
                 if step.step_id in task_map or step.step_id in completed:
                     continue
                 if not set(step.depends_on).issubset(completed):
@@ -1766,7 +1801,8 @@ class ToolService:
 
     def approve(self, item_id: str) -> bool:
         """批准一个 propose_only 提案，改走 execute。只处理当前进程内的提案。"""
-        request = self._proposed_requests.pop(item_id, None)
+        with self._dispatch_lock:
+            request = self._proposed_requests.pop(item_id, None)
         if request is None:
             return False
         hang = self.hang_store.get(item_id)
@@ -1782,15 +1818,15 @@ class ToolService:
         if limits:
             approved = replace(approved, meta={**approved.meta, 'timeout_s': min(
                 float(approved.meta.get('timeout_s') or 60), max(0.01, (min(limits)-utc_now()).total_seconds()))})
-        if intake is not None and intake.status == "proposed":
-            self.intake_store.update(intake.intake_id, status="launched")
+        with self._dispatch_lock:
+            if not self.hang_store.is_open(item_id) or not self.intake_store.update(
+                intake.intake_id, expected_status="proposed", status="launched"
+            ):
+                return False
         self.hang_store.patch_meta(item_id, {**hang.meta, 'preflight_state': 'approved'})
         self.hang_store.set_wrap(item_id, visible=True, summary='预估已确认，开始执行；仍受原有预算限制。',
                                  wrap_meta={'source': 'approval'}, terminal=False)
-        if approved.create is not None:
-            self._create_tasks.add(item_id)
-        self.runner.start(approved, item_id)
-        return True
+        return self._start_task(approved, item_id)
 
     def cancel_plan(self, plan_id: str) -> bool:
         """取消整个计划：先标终止，再取消已启动的步骤。
@@ -1798,6 +1834,10 @@ class ToolService:
         标记必须在取消之前——否则某个步骤的 ABORTED 会先回到 `_plan_on_result`。
         已终止的再调一次仍返回 True（幂等），方便调用方当「已确保不再推进」用。
         """
+        with self._dispatch_lock:
+            return self._cancel_plan(plan_id)
+
+    def _cancel_plan(self, plan_id: str) -> bool:
         plan = self._plans.get(plan_id)
         if plan is None:
             row = self.work_index.get(plan_id)
@@ -1966,8 +2006,13 @@ class ToolService:
                 daemon=True,
             )
             self._wrap_workers[task_id] = thread
-            self._wrap_threads.append(thread)
-            thread.start()
+            self._wrap_threads.add(thread)
+            try:
+                thread.start()
+            except BaseException:
+                self._wrap_workers.pop(task_id, None)
+                self._wrap_threads.discard(thread)
+                raise
 
     def _record_tool_result(
         self, item: ToolFeedback, hang: Any | None
@@ -2043,6 +2088,16 @@ class ToolService:
             logger.exception("读取引擎工具路径失败")
 
     def _wrap_loop(self, task_id: str) -> None:
+        try:
+            self._wrap_batches(task_id)
+        finally:
+            with self._wrap_lock:
+                current = threading.current_thread()
+                self._wrap_threads.discard(current)
+                if self._wrap_workers.get(task_id) is current:
+                    self._wrap_workers.pop(task_id, None)
+
+    def _wrap_batches(self, task_id: str) -> None:
         while True:
             with self._wrap_lock:
                 batch = self._wrap_pending.pop(task_id, [])
@@ -2803,6 +2858,10 @@ class ToolService:
         self.intake_store.clear_delivered(item_id)
 
     def cancel(self, item_id: str) -> bool:
+        with self._dispatch_lock:
+            return self._cancel(item_id)
+
+    def _cancel(self, item_id: str) -> bool:
         found = False
         self._proposed_requests.pop(item_id, None)
         hang = self.hang_store.get(item_id)
@@ -2824,8 +2883,8 @@ class ToolService:
                     command=hang.command,
                 ),
             )
-            self.runner.cancel(item_id)
             self.hang_store.cancel(item_id)
+            self.runner.cancel(item_id)
             found = True
             twin = self.intake_store.get_by_task_id(item_id)
             if twin is not None:
@@ -2835,43 +2894,37 @@ class ToolService:
             self.intake_store.cancel(item_id)
             found = True
             if intake.task_id:
+                self._proposed_requests.pop(intake.task_id, None)
                 self._create_tasks.discard(intake.task_id)
-                self.runner.cancel(intake.task_id)
                 self.hang_store.cancel(intake.task_id)
+                self.runner.cancel(intake.task_id)
+            elif intake.meta.get("plan_id"):
+                self.cancel_plan(intake.meta["plan_id"])
         return found
+
+    def _active_threads(self):
+        # Follow-up work can move between stages while its parent exits. Take
+        # one snapshot, and keep the registry intact for other shutdown callers.
+        with self._lock, self._wrap_lock:
+            return [*self._planner_threads, *self._wrap_threads, *self.runner.take_threads()]
 
     def wait_until_idle(self) -> None:
         """Join in-flight planning, executions and wrapping, including their follow-up work."""
-        while True:
-            with self._lock:
-                pending, self._planner_threads = self._planner_threads, []
-            pending.extend(self.runner.take_threads())
-            with self._wrap_lock:
-                pending.extend(self._wrap_threads)
-                self._wrap_threads.clear()
-            if not pending:
-                return
+        while pending := self._active_threads():
             for thread in pending:
                 thread.join()
 
     def drain_planning_for_tests(self, timeout: float = 5.0) -> None:
         with self._lock:
             threads = list(self._planner_threads)
-            self._planner_threads.clear()
         for thread in threads:
             thread.join(timeout)
 
     def drain_for_tests(self, timeout: float = 5.0) -> None:
-        """等后台线程干净（测试用）。
-
-        计划调度会「一步完成 → 在线程里再起下一步」，单次快照会漏掉那些后起的
-        线程，所以收几轮：每轮把当时在册的线程都 join 干净。
-        """
-        for _ in range(4):
-            self.drain_planning_for_tests(timeout)
-            self.runner.drain_for_tests(timeout)
-            with self._wrap_lock:
-                threads = list(self._wrap_threads)
-                self._wrap_threads.clear()
-            for thread in threads:
-                thread.join(timeout)
+        end = monotonic() + timeout
+        while pending := self._active_threads():
+            for thread in pending:
+                remaining = end - monotonic()
+                if remaining <= 0:
+                    return
+                thread.join(remaining)

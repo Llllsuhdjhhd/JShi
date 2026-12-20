@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import threading
 from dataclasses import dataclass
@@ -101,19 +102,31 @@ class ToolModule:
 
     def iter_feedback(self, request: ToolRequest, cancel=None):
         from .recording import COMMAND
+        if cancel is not None and cancel.is_set():
+            return
         if request.command == COMMAND and self.local_execute is not None:
             yield from self.local_execute(request, cancel=cancel)
             return
         engine = self.engine
         iterator = getattr(engine, "iter_execute", None)
         if callable(iterator):
-            if cancel is None:
-                yield from iterator(request)
-                return
-            try:
-                yield from iterator(request, cancel=cancel)
-            except TypeError:
-                yield from iterator(request)
+            kwargs = {}
+            if cancel is not None:
+                # Adapt legacy engines before execution. A TypeError raised by
+                # the engine itself can follow irreversible work and must propagate.
+                try:
+                    signature = inspect.signature(iterator)
+                except (TypeError, ValueError):
+                    kwargs["cancel"] = cancel  # Opaque callable: attempt only once.
+                else:
+                    try:
+                        signature.bind(request, cancel=cancel)
+                    except TypeError:
+                        signature.bind(request)
+                    else:
+                        kwargs["cancel"] = cancel
+            if cancel is None or not cancel.is_set():
+                yield from iterator(request, **kwargs)
             return
         yield from engine.execute(request)
 
@@ -136,10 +149,10 @@ class ToolRunner:
         self.store = store
         self.on_feedback = on_feedback
         self._lock = threading.Lock()
-        self._threads: list[threading.Thread] = []
+        self._threads: set[threading.Thread] = set()
         self._cancels: dict[str, threading.Event] = {}
 
-    def start(self, request: ToolRequest, hang_id: str) -> None:
+    def start(self, request: ToolRequest, hang_id: str) -> bool:
         cancel = threading.Event()
         thread = threading.Thread(
             target=self._run,
@@ -148,15 +161,25 @@ class ToolRunner:
             daemon=True,
         )
         with self._lock:
-            self._threads.append(thread)
+            # A cancellation can arrive after approval but before registration.
+            # Register only while the live record is still open.
+            if hang_id in self._cancels or not self.store.is_open(hang_id):
+                return False
+            self._threads.add(thread)
             self._cancels[hang_id] = cancel
-            thread.start()
+            try:
+                thread.start()
+            except BaseException:
+                self._threads.discard(thread)
+                self._cancels.pop(hang_id, None)
+                raise
+            return True
 
     def cancel(self, hang_id: str) -> None:
         with self._lock:
             flag = self._cancels.get(hang_id)
-        if flag is not None:
-            flag.set()
+            if flag is not None:
+                flag.set()
 
     def _apply_item(self, hang_id: str, item: ToolFeedback) -> None:
         # 账本写被拒（未知 / 已注销 / 终态已锁）→ 这条反馈不再推进任何状态机。
@@ -182,6 +205,8 @@ class ToolRunner:
     ) -> None:
         wrote_result = False
         try:
+            if not self.store.is_open(hang_id):
+                return
             for item in self.module.iter_feedback(request, cancel=cancel):
                 self._apply_item(hang_id, item)
                 if item.kind is FeedbackKind.RESULT:
@@ -206,11 +231,11 @@ class ToolRunner:
         finally:
             with self._lock:
                 self._cancels.pop(hang_id, None)
+                self._threads.discard(threading.current_thread())
 
     def take_threads(self) -> list[threading.Thread]:
         with self._lock:
-            threads, self._threads = self._threads, []
-            return threads
+            return list(self._threads)
 
     def drain_for_tests(self, timeout: float = 5.0) -> None:
         for thread in self.take_threads():

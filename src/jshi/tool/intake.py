@@ -181,18 +181,24 @@ class IntakeStore:
             updated_at=utc_now(),
         )
         with self._lock:
-            self._records[record.intake_id] = record
+            existing = self._records.get(record.intake_id)
+            if existing is not None and existing.status == "cancelled":
+                return existing
             self._append(record)
+            self._records[record.intake_id] = record
         return record
 
-    def update(self, intake_id: str, **changes: Any) -> IntakeRecord | None:
+    def update(self, intake_id: str, *, expected_status: str | None = None,
+               **changes: Any) -> IntakeRecord | None:
         with self._lock:
             record = self._records.get(intake_id)
-            if record is None:
+            if record is None or (expected_status is not None and record.status != expected_status):
+                return None
+            if record.status == "cancelled" and changes.get("status", "cancelled") not in {"cancelled", "expired"}:
                 return None
             updated = replace(record, updated_at=utc_now(), **changes)
-            self._records[intake_id] = updated
             self._append(updated)
+            self._records[intake_id] = updated
             return updated
 
     def append_stage(
