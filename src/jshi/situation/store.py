@@ -296,7 +296,9 @@ class SituationStore:
         # Personal recollections are selected separately for their actual audience.
         items = self.place_experiences.situation_experiences(subject, 'place', key, limit=3,
             people=(), places=(key,), include_current_observation=False) if self.place_experiences else ()
-        recall = [item['content'] for item in items if item.get('content') and item['content'] not in row['value']]
+        # Topic-specific entries are selected at assembly, once the actual input is known.
+        recall = [item['content'] for item in items if not item.get('cues') and item.get('content')
+                  and item['content'] not in row['value']]
         # On a revisit the newest witnessed-place pointer soon points at this visit.
         # Bound the indexed lookup to observations made before this place was established here.
         if since := state.get('visit_revision'):

@@ -198,7 +198,14 @@ def test_main_path_records_actual_visibility_and_clean_query(tmp_path):
         recall_flow.RecallPrefetch.take = original_take
     assert taken == [True] and len(backend.calls) == 1
     assert backend.calls[0][0] == 'QF和小秦是什么关系？'
-    row = process.reflection_memory.pending('stone')
+    # Recording covers all runs. Only a sample is queued for expensive background investigation.
+    with process.reflection_memory.connect() as db:
+        row = db.execute('SELECT * FROM observations WHERE subject=? AND run_id=?',
+                         ('stone', result.current_state.recall_batch.request.run_id)).fetchone()
+    details = json.loads(row['details'])
+    assert details['input_text'] == 'QF和小秦是什么关系？'
+    assert details['assembly']['memory_chars'] > 0
+    assert details['lineage'][0]['returned_ids'] == ['old']
     assert row['activity_id'] == result.activity.id
     assert json.loads(row['outcome'])['model_visible_ids'] == ['old']
     assert result.current_state.recall_batch.request.activity_id == result.activity.id

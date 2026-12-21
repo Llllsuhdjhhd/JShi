@@ -341,11 +341,14 @@ def read(process, subject_id, session_id, refs, *, interaction_frame=None, visua
         if 'field_state' in snap:
             from jshi.situation.field_journal import pending_evidence
             refs.update(pending_evidence(snap['field_state']))
+        from jshi.reflection.experience_intake import for_turn
+        query = ' '.join(row.text for row in refs.values() if row.text and not row.visual)
         notes = []
         memory = getattr(process,'reflection_memory',None)
         if memory:
             for place in sorted(places):
-                for item in memory.situation_experiences(subject_id,'place',place,places=(place,)):
+                selected = memory.situation_experiences(subject_id, 'place', place, people=(), places=(place,))
+                for item in for_turn(selected, query):
                     if item.get('content'):
                         notes.append({'关联材料':[code for code,row in refs.items() if row.place==place],
                                       '以往经验':item.get('brief') or item['content']})
@@ -356,7 +359,7 @@ def read(process, subject_id, session_id, refs, *, interaction_frame=None, visua
             if len(people_notes) == 2:
                 break
             profile = profiles.get(owner) if profiles else None
-            if profile and profile.status != 'rejected' and (brief := stored_person_brief(process,subject_id,owner)):
+            if profile and profile.status != 'rejected' and (brief := stored_person_brief(process,subject_id,owner,query=query)):
                 words = [code for code,row in refs.items() if owner in row.people and not row.visual]
                 pictures = [code for code,row in refs.items() if owner in row.people and row.visual]
                 people_notes.append({'人物':profile.label,'相处经验':brief,**({'原话':words} if words else {}),
@@ -449,7 +452,8 @@ def read_entry(process, subject, envelope, utterances, environment, owners=None)
         candidate = environment.get('previous_place_candidate') or environment.get('place_scope_id')
         memory = getattr(process,'reflection_memory',None)
         if candidate and memory and candidate != observed['V1'].place:
-            matches = memory.situation_experiences(subject,'place',candidate,places=(candidate,),limit=1)
+            matches = [item for item in memory.situation_experiences(
+                subject, 'place', candidate, people=(), places=(candidate,)) if not item.get('cues')]
             if matches:
                 clue = {'关联材料':['V1'],'匹配':'候选地点，待确认','以往经验':matches[0].get('brief') or matches[0]['content']}
                 reading = replace(reading,place_experiences=(*reading.place_experiences,clue))

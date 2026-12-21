@@ -49,7 +49,24 @@ def database(root, write, *parts):
             db.execute('PRAGMA secure_delete=ON')
             db.execute('BEGIN IMMEDIATE')
             # Offline imports must not run arbitrary triggers supplied in a backup.
+            permitted = set()
+            if parts == ('reflection_memory.sqlite3',):
+                # Match the complete housekeeping statements. A familiar trigger
+                # name alone must not authorize an arbitrary deletion on an import.
+                expected = {
+                    'memory_DELETE': (sqlite3.SQLITE_INSERT, 'memory_changes',
+                        'CREATE TRIGGER memory_DELETE AFTER DELETE ON insights BEGIN '
+                        'INSERT INTO memory_changes(subject,id) VALUES(OLD.subject,OLD.id); END'),
+                    'pressure_removed': (sqlite3.SQLITE_DELETE, 'memory_deferred',
+                        'CREATE TRIGGER pressure_removed AFTER DELETE ON pressure BEGIN '
+                        'DELETE FROM memory_deferred WHERE subject=OLD.subject AND id=OLD.id; END'),
+                }
+                for name, sql in db.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger'"):
+                    if name in expected and ' '.join(sql.split()) == expected[name][2]:
+                        permitted.add((name,*expected[name][:2]))
             def guard(action, name, column, schema, source):
+                if schema == 'main' and (source, action, name) in permitted:
+                    return sqlite3.SQLITE_OK
                 if (source == 'field_pixel_removed' and action == sqlite3.SQLITE_UPDATE
                         and schema == 'main' and name == 'field_pixel_usage' and column == 'bytes'):
                     return sqlite3.SQLITE_OK
@@ -487,6 +504,20 @@ class Withdrawal:
                         db.execute("UPDATE experience_versions SET content='',disposition='withdrawn',record='{}' "
                                    "WHERE subject=? AND scope=? AND scope_key=? AND entry_id=? AND version=?",
                                    (subject, scope, owner, ident, version))
+            # Review decisions can quote prior and replacement content. Keep the
+            # source cursors even when a withdrawn decision must be redacted.
+            for table in ('person_review_receipts', 'experience_batches'):
+                if not has(db, table):
+                    continue
+                rows = db.execute(f'SELECT rowid,decisions FROM {table} WHERE subject=?', (subject,))
+                for number, raw in rows.fetchall():
+                    decisions = json.loads(raw)
+                    kept = [op for op in decisions if not _references(op, self.refs)]
+                    if len(kept) != len(decisions):
+                        self.counts[table] += len(decisions) - len(kept)
+                        if self.write:
+                            db.execute(f'UPDATE {table} SET decisions=? WHERE rowid=? AND subject=?',
+                                       (json.dumps(kept, ensure_ascii=False), number, subject))
             self.quarantine_jobs(db)
 
     def ratings_and_diagnostics(self):
@@ -596,7 +627,7 @@ class Withdrawal:
         targets = (
             ('recall_working_items', ('event_id', 'payload')),
             ('feedback', ('event_id',)),
-            ('observations', ('payload', 'outcome', 'proposals', 'details')),
+            ('observations', ('payload', 'outcome', 'proposals', 'details', 'inquiry', 'evaluation')),
             ('inner_signals', ('request',)),
             ('inner_legacy_work', ('request',)),
             ('thought_jobs', ('payload',)),

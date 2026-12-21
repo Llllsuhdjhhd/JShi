@@ -50,7 +50,7 @@ class PersonalWorldPort(Protocol):
 
 
 class InProcessPersonalWorld:
-    """08：不排序、不按 query 筛选；concern 丢弃。"""
+    """08 保留各模块顺序，只对已复核的自身经验按本轮输入选材。"""
 
     def __init__(
         self,
@@ -78,12 +78,18 @@ class InProcessPersonalWorld:
         *,
         load_level: str = DEFAULT_LEVEL,
     ) -> Sequence[PersonalItem]:
-        del query
+        return self.select_for_turn(subject_id, query, load_level=load_level,
+                                    experience_level={"高":"L0", "中":"L1", "低":"L2"}.get(load_level, "L1"))
+
+    def select_for_turn(self, subject_id, query, *, experience_level, load_level=DEFAULT_LEVEL):
         standing = self.standing_constraints(subject_id)
         seen = {item.id for item in standing}
         ordinary: list[PersonalItem] = []
         for module in self._modules:
-            for item in module.list_ordered(subject_id):
+            ordered = module.list_ordered(subject_id)
+            if isinstance(module, RemainderModule):
+                ordered = (*ordered, *module.experiences(subject_id, query, experience_level))
+            for item in ordered:
                 if item.id in seen:
                     continue
                 seen.add(item.id)
@@ -181,19 +187,36 @@ class RemainderModule:
             )
             if item.kind in _REMAINDER_KINDS
         ]
-        if self._reflection_store is not None:
-            from datetime import datetime, timezone
-            for row in self._reflection_store.experiences(subject_id, 'personal_experience'):
-                formed = datetime.fromtimestamp(row['created'], timezone.utc)
-                items.append(PersonalItem(
-                    subject_id=subject_id, id='reflection:' + row['id'], kind=PersonalKind.SELF_UNDERSTANDING,
-                    content='【自省形成的个人经验，可修订】' + row['content'], source_ids=tuple(row['source_ids']),
-                    entry_type='personal_experience', created_at=formed, updated_at=formed))
         items.sort(
             key=lambda item: (item_importance(item), item.id),
             reverse=True,
         )
         return tuple(items)
+
+    def experiences(self, subject, query, level):
+        if self._reflection_store is None or not query.strip():
+            return
+        from datetime import datetime, timezone
+        from jshi.longtermexperience.view import experience_text
+        from jshi.reflection.experience_intake import for_turn
+        from jshi.reflection.experience_updates import sources
+        rows = self._reflection_store.situation_experiences(subject, 'self', subject,
+                                                           people=(), places=(), limit=64)
+        remaining = {'L0':240, 'L1':150, 'L2':80}[level]
+        for row in for_turn(rows, query, require_match=True):
+            text = experience_text(row, level, remaining)
+            if not text or not row.get('entry_id') or row.get('valid_from') is None:
+                continue
+            formed = datetime.fromtimestamp(row['valid_from'], timezone.utc)
+            yield PersonalItem(subject_id=subject, id='reflection:' + row['entry_id'],
+                kind=PersonalKind.SELF_UNDERSTANDING, content=text,
+                source_ids=tuple(sorted(sources(row['source_refs']))),
+                entry_type='personal_experience', created_at=formed, updated_at=formed,
+                revision=row['version'], metadata={'alternatives':tuple(
+                    row[k] for k in ('brief','essence') if row.get(k) and len(row[k]) < len(text))})
+            remaining -= len(text)
+            if not remaining:
+                break
 
 
 def normalize_level(level: str) -> str:

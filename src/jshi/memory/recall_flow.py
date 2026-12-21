@@ -49,7 +49,7 @@ class RecallFlow:
     def load_candidates(self, request, extra_queries=(), legacy_excerpts=()):
         started = perf_counter()
         rows, reused, query_runs, errors = [], [], [], []
-        pools = []
+        pools, lineage = [], []
         version = 0
         check = getattr(self.memory, 'backend_quarantined', None)
         quarantined = callable(check) and check(request.subject_id)
@@ -73,10 +73,15 @@ class RecallFlow:
                 query_started = perf_counter()
                 try:
                     fn = getattr(self.memory, 'recall_candidates', None)
-                    result = tuple(fn(sub) if callable(fn) else self.memory.recall(
-                        sub.subject_id, sub.query_text, object_ids=sub.object_ids,
-                        interlocutor_object_id=sub.interlocutor_object_id,
-                        level=sub.level, limit=sub.candidate_limit))
+                    traced = getattr(self.memory, 'traced_candidates', None)
+                    if callable(traced):
+                        result, trace = traced(sub)
+                        lineage.append(dict(trace, query_index=len(query_runs)))
+                    else:
+                        result = tuple(fn(sub) if callable(fn) else self.memory.recall(
+                            sub.subject_id, sub.query_text, object_ids=sub.object_ids,
+                            interlocutor_object_id=sub.interlocutor_object_id,
+                            level=sub.level, limit=sub.candidate_limit))
                     rows.extend(result)
                     pools.append(result)
                     query_runs.append({'query': query, 'status': 'completed' if result else 'empty',
@@ -107,6 +112,17 @@ class RecallFlow:
         if policy and request.subject_id in policy.refs:
             merged = tuple(item for item in merged if policy.visible(request.subject_id, item))
             reused = tuple(item for item in reused if policy.visible(request.subject_id, item))
+        if self.store is not None and hasattr(self.store, 'current_fragments'):
+            merged = self.store.current_fragments(request.subject_id, merged)
+            reused = tuple(item for item in reused if item in merged)
+        # Supplemental queries may have an empty scope. Never widen a derived memory's audience.
+        owners = {request.interlocutor_object_id} if request.interlocutor_object_id else set(request.object_ids)
+        def permitted(item):
+            if item.kind != 'reflection_insight' and not item.event_id.startswith('insight:'):
+                return True
+            return item.object_id in owners if owners else not item.object_id
+        merged = tuple(item for item in merged if permitted(item))
+        reused = tuple(item for item in reused if permitted(item))
         invalidated = tuple(dict.fromkeys(
             ref for item in merged
             for ref in (*item.supersedes, *((item.event_id,) if item.validity == 'superseded' else ()))
@@ -117,7 +133,7 @@ class RecallFlow:
                   else 'partial_error' if errors and rows else 'error' if errors
                   else 'completed' if candidates else 'empty')
         return RecallCandidateBatch(request=request, candidates=candidates,
-            invalidated_ids=invalidated,
+            invalidated_ids=invalidated, lineage=tuple(lineage),
             reused_ids=tuple(item.event_id for item in reused),
             base_version=version, status=status, error=','.join(errors), query_runs=tuple(query_runs),
             skipped=skipped, truncated=any(reason == 'budget' for _, reason in skipped) or len(rows) >= request.candidate_limit,

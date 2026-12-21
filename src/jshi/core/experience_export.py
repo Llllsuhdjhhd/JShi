@@ -54,11 +54,16 @@ def _roots(db, situation, row, refs):
             if ref.get('named_visit'):
                 continue  # A place alias does not establish independent evidence.
             source, ident = ref.get('source'), ref.get('source_id')
-            if ref.get('revision') is None and source in ('portrait', 'reflection') and row['scope'] == 'person':
+            scope = row['scope']
+            if ref.get('revision') is None and ((source == 'portrait' and scope == 'person')
+                    or (source == 'reflection' and scope in ('self','place','person'))):
+                if scope == 'self' and row['scope_key'] != subject:
+                    raise ValueError('经验主体与来源不符')
+                origin = source if scope == 'person' else 'reflection:' + scope
                 linked = db.execute("""SELECT 1 FROM person_review_receipts
                     WHERE subject=? AND person=? AND source_key=?
                       AND (origin=? OR (?='portrait' AND origin GLOB 'portrait:*')) LIMIT 1""",
-                    (subject, row['scope_key'], ident, source, source)).fetchone()
+                    (subject, row['scope_key'], ident, origin, source)).fetchone()
             else:
                 linked = situation.db.execute("""SELECT 1 FROM situation_events
                     WHERE subject_id=? AND revision=? AND source=? AND source_id=? LIMIT 1""",
@@ -87,7 +92,7 @@ def _validate(payload):
     selected = []
     for row in payload['entries']:
         if (not isinstance(row, dict) or set(row) != _FIELDS
-                or row['scope'] not in ('journey', 'place', 'person')
+                or row['scope'] not in ('journey', 'place', 'person', 'self')
                 or not isinstance(row['content'], str) or not row['content'].strip()
                 or type(row['version']) is not int or row['version'] < 1
                 or not _timestamp(row['valid_from']) or row['valid_from'] > at

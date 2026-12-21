@@ -296,7 +296,18 @@ def test_review_routes_independently_of_free_space(system, outcome):
     source = PersonExperienceSource(None, reflection_store=store)
     speaker = SimpleNamespace(object_id='person', status='confirmed')
     ctx = SimpleNamespace(subject_id='stone', input_text='waiting condition', speaker=speaker)
-    assert bool(source.load(ctx).fragments) == (outcome in ('experiences', 'multiple'))
+    # Acceptance hands off to scoped revision. Unreviewed material stays out of cognition.
+    assert not source.load(ctx).fragments
+    if outcome in ('experiences', 'multiple'):
+        from jshi.reflection import person_review
+        def decide(mode, subject, packet):
+            return {'operations': [dict(op='add', target='', effect='none', value='reusable',
+                reason='留出表达时间', content='等他说完。', sources=['E1'])]}
+        executor.ask = decide
+        for _ in range(2):
+            task = person_review.pending(executor, 'stone')
+            person_review.review(executor, 'stone', task['external'])
+        assert source.load(ctx).fragments[0].content == '等他说完。'
     speaker.status = 'unknown'
     assert not source.load(ctx).fragments
 

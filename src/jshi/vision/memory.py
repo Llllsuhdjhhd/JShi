@@ -94,6 +94,11 @@ class VisualMemory:
             watcher.cancel()
             self._record_timings(timings, started)
 
+    def recall_with_lanes(self, subject_id, query, **kwargs):
+        lanes = {}
+        fragments = self.recall(subject_id, query, _lanes=lanes, **kwargs)
+        return fragments, lanes
+
     def _watch_slow_call(self, timings, started):
         thread_id = get_ident()
         def sample():
@@ -111,7 +116,13 @@ class VisualMemory:
 
     def _recall(self, subject_id, query, timings, **kwargs):
         backend_started = perf_counter()
-        fragments = self.backend.recall(subject_id, query, **kwargs)
+        lanes = kwargs.pop('_lanes', None)
+        trace = getattr(self.backend, 'recall_with_lanes', None)
+        if lanes is not None and callable(trace):
+            fragments, returned = trace(subject_id, query, **kwargs)
+            lanes.update(returned)
+        else:
+            fragments = self.backend.recall(subject_id, query, **kwargs)
         timings['backend_ms'] = round((perf_counter() - backend_started) * 1000, 3)
         timings['returned_count'] = len(fragments)
         # RAG returns only text. Media is attached after the working-set selection.

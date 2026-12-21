@@ -139,6 +139,7 @@ class InProcessHistoryMemory:
         interlocutor_object_id: str | None = None,
         level: int = 1,
         anchor_event_ids: tuple[str, ...] = (),
+        cutoff: float | None = None,
     ) -> Sequence[RecalledFragment]:
         from jshi.subject.domain import HistoryKind
 
@@ -149,6 +150,9 @@ class InProcessHistoryMemory:
         recent = self._repository.list_history(
             subject_id, kind=HistoryKind.FACT, limit=max(cap * 3, cap)
         )
+        if cutoff is not None:
+            recent = [r for r in recent if r.created_at.timestamp() <= cutoff and
+                      (_record_occurred_at(r) or r.created_at).timestamp() <= cutoff]
         wanted = tuple(dict.fromkeys((
             *((interlocutor_object_id,) if interlocutor_object_id else ()),
             *object_ids,

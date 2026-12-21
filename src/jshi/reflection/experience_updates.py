@@ -69,6 +69,8 @@ def invalid_situation(subject, item, situation):
     for ref in dependencies:
         if isinstance(ref, str):
             refs.extend(situation.for_sources(subject, [ref]))
+    if not refs:
+        return False
     disputed = situation.invalidated_fields(subject, [ref['revision'] for ref in refs])
     return any(disputed.get(ref['revision']) and
                (not ref.get('fields') or disputed[ref['revision']].intersection(ref['fields'])) for ref in refs)
@@ -80,13 +82,16 @@ def dependencies(item):
 
 
 def load_archive(db, owner):
-    rows = db.execute("""SELECT e.*,v.entry_id,v.version,v.valid_from FROM situation_experiences e
+    rows = db.execute("""SELECT e.*,v.entry_id,v.version,v.valid_from,
+        json_extract(v.record,'$.brief') AS brief,json_extract(v.record,'$.essence') AS essence,
+        json_extract(v.record,'$.cues') AS cues FROM situation_experiences e
         LEFT JOIN experience_versions v ON (v.subject,v.scope,v.scope_key,v.content) =
         (e.subject,e.scope,e.scope_key,e.content) AND v.disposition='active'
         WHERE (e.subject,e.scope,e.scope_key)=(?,?,?) ORDER BY e.revision DESC,e.rowid""", owner)
     archive = {}
     for raw in rows:
         row = dict(raw)
+        row['cues'] = json.loads(row.get('cues') or '[]')
         for k in ('source_refs','person_ids','place_ids'):
             row[k] = json.loads(row[k])
         archive[row['content']] = row
@@ -105,7 +110,7 @@ def version(db, owner, ident, number, item, disposition, start, end=None):
 
 
 def person_generation(db, owner):
-    if owner[1] != 'person':
+    if owner[1] not in ('person','place','self'):
         return 0
     return db.execute('SELECT count(*) FROM person_review_receipts WHERE subject=? AND person=?',
                       (owner[0],owner[2])).fetchone()[0]
@@ -118,6 +123,13 @@ def commit(store, owner, base, revision, operations, *, external=None, generatio
         if external and db.execute('SELECT 1 FROM person_review_receipts WHERE subject=? AND origin=? AND source_key=?',
                                    (owner[0], external.get('receipt_origin', external['origin']), external['key'])).fetchone():
             return current
+        if external and external['origin'] == 'reflection':
+            from .experience_intake import still_accepted
+            if not still_accepted(store, db, owner[0], external):
+                return current
+            if any(store.invalid_experience(owner[0], dict(scope=owner[1], person_ids=op['person_ids'],
+                    source_refs=op['source_refs'])) for op in operations):
+                operations = []
         if not external and current >= revision:
             return current
         if current != base or generation is not None and person_generation(db,owner) != generation:
@@ -172,6 +184,9 @@ def commit(store, owner, base, revision, operations, *, external=None, generatio
             if content in archive and old is not archive[content]:
                 raise SkillError('目标正文与另一条经验冲突')
             ident = (old and old['entry_id']) or uuid4().hex
+            change['entry_id'] = ident
+            if old:
+                change['prior_refs'] = old['source_refs']
             number = (old and old['version']) or 0
             at = change['at']
             start = old['valid_from'] if old and op == 'merge' else at
@@ -193,8 +208,12 @@ def commit(store, owner, base, revision, operations, *, external=None, generatio
                 archive.pop(old['content'],None)
             item = dict(content=content, source_refs=refs, revision=revision,
                         person_ids=change['person_ids'], place_ids=change['place_ids'],
-                        **{k:change[k] for k in ('brief','essence') if change.get(k)})
+                        **{k:change[k] for k in ('brief','essence','cues') if change.get(k)})
             if op == 'merge' and old:
+                if old['content'] == content:
+                    for k in ('brief','essence','cues'):
+                        if old.get(k):
+                            item.setdefault(k, old[k])
                 for k in ('person_ids','place_ids'):
                     item[k] = sorted(set(item[k]) | set(old[k]))
             if op == 'withdraw':

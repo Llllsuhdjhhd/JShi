@@ -16,7 +16,7 @@ from jshi.core.data_space import MANIFEST, _read
 from jshi.core.evidence import origin
 from jshi.textutil import query_terms
 from .question_store import QuestionStore
-from . import backlog, experience_updates
+from . import backlog, experience_updates, retention
 
 
 # A copied trial may contain live observations. Match the space and purpose,
@@ -69,6 +69,10 @@ class ReflectionMemoryStore:
                 id INTEGER PRIMARY KEY, subject TEXT, query TEXT, object_id TEXT,
                 payload TEXT, created REAL, stage TEXT DEFAULT 'evaluate');
             CREATE INDEX IF NOT EXISTS observation_subject ON observations(subject,stage,id);
+            CREATE TABLE IF NOT EXISTS inquiry_calls(subject TEXT, started REAL);
+            CREATE TABLE IF NOT EXISTS inquiry_sampling(
+                subject TEXT PRIMARY KEY, quiet INTEGER NOT NULL DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS inquiry_window ON inquiry_calls(subject,started);
             CREATE TABLE IF NOT EXISTS inner_rating_exports (
                 observation INTEGER PRIMARY KEY, subject TEXT NOT NULL, token TEXT, lease_until REAL);
             CREATE INDEX IF NOT EXISTS inner_rating_subject ON inner_rating_exports(subject, observation);
@@ -112,7 +116,7 @@ class ReflectionMemoryStore:
                 if name not in columns:
                     db.execute(f"ALTER TABLE observations ADD COLUMN {name} TEXT DEFAULT '{default}'")
             for name, default in (('run_id', ''), ('activity_id', ''), ('status', 'legacy'),
-                                  ('scope', '[]'), ('details', '{}'), ('evaluation', '{}'), ('deep_owner', 'legacy')):
+                                  ('scope', '[]'), ('details', '{}'), ('inquiry', '{}'), ('evaluation', '{}'), ('deep_owner', 'legacy')):
                 if name not in columns:
                     db.execute(f"ALTER TABLE observations ADD COLUMN {name} TEXT DEFAULT '{default}'")
             for name in ('retry_count', 'retry_after', 'recheck'):
@@ -142,6 +146,11 @@ class ReflectionMemoryStore:
             if 'outlets' not in insight_columns:
                 db.execute("""ALTER TABLE insights ADD COLUMN outlets TEXT NOT NULL DEFAULT '["memory"]'""")
             db.execute('CREATE INDEX IF NOT EXISTS insights_recent ON insights(subject,created DESC,id)')
+
+            retention.initialize(db)
+
+    def current_fragments(self, subject, items):
+        return retention.current_fragments(self, subject, items)
 
     @contextmanager
     def connect(self, existing=None):
@@ -189,13 +198,15 @@ class ReflectionMemoryStore:
             if limit <= 0:
                 return result
             for row in db.execute("""SELECT e.*,v.entry_id,v.version,v.valid_from,
-                    json_extract(v.record,'$.brief') as brief,json_extract(v.record,'$.essence') as essence
+                    json_extract(v.record,'$.brief') as brief,json_extract(v.record,'$.essence') as essence,
+                    json_extract(v.record,'$.cues') as cues
                     FROM situation_experiences e
                     LEFT JOIN experience_versions v ON (v.subject,v.scope,v.scope_key,v.content)=
                     (e.subject,e.scope,e.scope_key,e.content) AND v.disposition='active'
                     WHERE e.subject=? AND e.scope=? AND e.scope_key=? ORDER BY e.revision DESC,e.rowid DESC""",
                     (subject, scope, key)):
                 item = dict(row)
+                item['cues'] = json.loads(item.get('cues') or '[]')
                 for name in ("source_refs", "person_ids", "place_ids"):
                     item[name] = json.loads(item[name])
                 if item["source_refs"] and all(isinstance(ref, dict) and ref.get("kind") == "archived_observation"
@@ -340,14 +351,21 @@ class ReflectionMemoryStore:
                    'model_visible_ids': [item.event_id for item in visible],
                    'response_status': 'not_generated'}
         details = {'query_runs': batch.query_runs, 'skipped': batch.skipped,
+                   'assembly': getattr(batch, 'assembly', {}), 'lineage': getattr(batch, 'lineage', ()),
+                   'input_text': (getattr(batch, 'input_text', '') or '')[:int(param('REFLECTION_CONTEXT_CHARS')) // 3],
                    'invalidated_ids': batch.invalidated_ids,
                    'candidate_ids': [item.event_id for item in batch.candidates],
                    'reused_ids': batch.reused_ids, 'elapsed_ms': batch.elapsed_ms,
                    'truncated': batch.truncated, 'input_revision': request.input_revision,
+                   'candidate_limit': getattr(request, 'candidate_limit', None),
+                   'backend': next((q.get('backend') for q in getattr(batch, 'lineage', ()) if q.get('backend')), None),
+                   'feedback_enabled': bool(param('RECALL_FEEDBACK_ENABLED')),
                    'policy_version': request.policy_version, 'session_id': request.session_id,
                    'mode': request.mode, 'origin': origin(self.path)}
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
+            quiet = db.execute('SELECT quiet FROM inquiry_sampling WHERE subject=?', (request.subject_id,)).fetchone()
+            details['sample_percent'] = self.sample_rate(quiet[0] if quiet else 0)
             owner = 'discovery' if request.run_id and self.discovery_mode(db) == 2 else 'legacy'
             db.execute('INSERT OR IGNORE INTO observations(subject,query,object_id,payload,created,stage,run_id,activity_id,status,scope,details,outcome,deep_owner) '
                        'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
@@ -356,13 +374,57 @@ class ReflectionMemoryStore:
                         request.activity_id, batch.status, dump(request.object_ids), dump(details), dump(outcome), owner))
             self._prune(db, request.subject_id)
 
+    def reserve_inquiry(self, subject, now):
+        # Persist attempts across restarts. No query text or other personal material is needed here.
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('DELETE FROM inquiry_calls WHERE subject=? AND started<=?', (subject, now-3600))
+            count, since = db.execute('SELECT COUNT(*),MIN(started) FROM inquiry_calls WHERE subject=?',
+                                      (subject,)).fetchone()
+            if count >= int(param('REFLECTION_INQUIRY_HOURLY_CALLS')):
+                return since + 3600
+            db.execute('INSERT INTO inquiry_calls VALUES(?,?)', (subject, now))
+        return None
+
+    @staticmethod
+    def sample_rate(quiet):
+        normal = int(param('REFLECTION_SAMPLE_PERCENT'))
+        # Only ordinary sampling tapers. A small ongoing sample can reset the rate.
+        return max(1, normal // (2 ** min(3, quiet // 8))) if normal else 0
+
+    @staticmethod
+    def _directed(outcome):
+        ratings = outcome.get('main_ratings') or {}
+        return bool(ratings.get('coverage') in ('missing', 'thin') or ratings.get('gap_query')
+                    or any(i.get('misleading') for i in ratings.get('items', ()) if isinstance(i, dict)))
+
+    @staticmethod
+    def _sample(row, outcome):
+        # Keep the decision stable across restarts and replays. Older jobs keep their owner.
+        if not row['run_id'] or not json.loads(row['details']).get('assembly'):
+            return True
+        if ReflectionMemoryStore._directed(outcome):
+            return True
+        draw = hashlib.sha256(row['run_id'].encode()).digest()
+        percent = json.loads(row['details']).get('sample_percent', int(param('REFLECTION_SAMPLE_PERCENT')))
+        return int.from_bytes(draw[:4], 'big') % 100 < percent
+
     def _record_outcome(self, db, row, outcome, *, response=False):
         """Keep a late receipt on the original observation, even during a deeper review."""
         if json.loads(dump(outcome)) == json.loads(row['outcome']):
             return False
         stage, recheck = row['stage'], row['recheck']
+        if response and stage == 'done' and row['evaluation'] == '{}' and self._directed(outcome):
+            # Expiry of the outcome wait or a previous sampling skip cannot hide a late correction.
+            stage = 'waiting'
+            outcome.pop('evaluation_skipped', None)
         if stage == 'waiting' and response:
             stage = 'evaluate' if evaluation_enabled(row) else 'done'
+            if stage == 'evaluate' and json.loads(row['details']).get('assembly'):
+                outcome['sampling'] = 'directed' if self._directed(outcome) else 'ordinary'
+            if stage == 'evaluate' and not self._sample(row, outcome):
+                stage = 'done'
+                outcome['evaluation_skipped'] = 'not_sampled'
             if stage == 'evaluate' and not self._open_slots(db, row['subject']):
                 stage = 'done'
                 outcome['evaluation_skipped'] = 'queue_capacity'
@@ -532,7 +594,7 @@ class ReflectionMemoryStore:
             """, (subject, *self._local, cutoff)).fetchall()
             slots = self._open_slots(db, subject) if due else 0
             for item in due:
-                if not evaluation_enabled(item):
+                if not evaluation_enabled(item) or (item['stage'] == 'waiting' and not self._sample(item, {})):
                     db.execute("UPDATE observations SET stage='done',recheck=0 WHERE id=? AND subject=?",
                                (item['id'], subject))
                 elif not slots:
@@ -662,16 +724,28 @@ class ReflectionMemoryStore:
             all_refs = candidate.get('source_ids')
             if not isinstance(text, str) or not text.strip() or len(text) > max_chars or not isinstance(all_refs, list):
                 continue
-            if not all(isinstance(ref, str) and ref in sources for ref in all_refs) or not all_refs:
+            if not all(isinstance(ref, str) and ref and ref.strip() == ref
+                       and ref in sources and not ref.startswith('insight:')
+                       for ref in all_refs) or not all_refs:
                 continue
             text = text.strip()
-            # 同一句认识可以分别针对不同人物，试验比较不能合并其范围。
+            # 同一个人可以在两个地点说出同一句话。先核实范围再去重，未确认地点时沿用原主键。
             scope = candidate.get('person_scope')
             owner = object_id or scope or ''
-            ident = hashlib.sha256(dump([owner, text]).encode()).hexdigest()
-            item = {'id': ident, 'content': text, 'source_ids': list(dict.fromkeys(all_refs)),
+            if not isinstance(owner, str) or scope and not isinstance(scope, str):
+                continue
+            ids = list(dict.fromkeys(all_refs))
+            place = ''
+            if subject and self.situation is not None:
+                from .experience_intake import place_scope
+                place = place_scope(self, subject, ids, person=scope or '')
+            identity = [owner, text, place] if place else [owner, text]
+            ident = hashlib.sha256(dump(identity).encode()).hexdigest()
+            item = {'id': ident, 'content': text, 'source_ids': ids,
                     'object_id': owner, 'relation': str(candidate.get('relation', ''))[:max_chars],
                     'kind': 'reflection_insight'}
+            if place:
+                item['place_id'] = place
             if scope and scope == owner:
                 item['person_scope'] = scope
             if len(dump(item).encode()) <= int(param('REFLECTION_PRESSURE_BYTES')):
@@ -693,8 +767,11 @@ class ReflectionMemoryStore:
                     row = db.execute('SELECT payload FROM pressure WHERE subject=? AND id=? UNION ALL '
                                      'SELECT payload FROM insights WHERE subject=? AND id=? LIMIT 1',
                                      (subject, old, subject, old)).fetchone()
-                    if row and json.loads(row[0]).get('object_id', '') == item['object_id']:
-                        item['id'] = old
+                    if row:
+                        previous = json.loads(row[0])
+                        if (previous.get('object_id','') == item['object_id']
+                                and previous.get('place_id','') == item.get('place_id','')):
+                            item['id'] = old
         return list(items.values())
 
     def add_candidates(self, subject, candidates, sources, object_id):
@@ -786,44 +863,17 @@ class ReflectionMemoryStore:
             db.execute('INSERT INTO standards(subject,text,evidence,snapshot,created) VALUES(?,?,?,?,?)',
                        (subject, text, dump(evidence), dump(snapshot), time.time()))
 
-    def admit(self, subject, ids, base_bytes, *, outlets=None, connection=None):
-        """实际记忆独立于压力样本；淘汰压力样本不删除已沉淀记忆。"""
-        ratio = float(param('REFLECTION_MEMORY_RATIO'))
-        cap = min(int(param('REFLECTION_MEMORY_BYTES')),
-                  max(int(param('REFLECTION_MEMORY_BOOTSTRAP_BYTES')), int(base_bytes * ratio / (1 - ratio))))
-        stored = []
+    def admit(self, subject, ids, base_bytes, *, outlets=None, connection=None, choices=None):
+        # Pre-upgrade direct writers still respect their original, smaller allowance.
+        cap = None
+        if choices is None:
+            ratio = float(param('REFLECTION_MEMORY_RATIO'))
+            cap = max(int(param('REFLECTION_MEMORY_BOOTSTRAP_BYTES')), int(base_bytes * ratio / (1 - ratio)))
         with self.connect(connection) as db:
-            used = db.execute('SELECT COALESCE(SUM(bytes),0) FROM insights WHERE subject=?', (subject,)).fetchone()[0]
-            memory_used = db.execute("SELECT COALESCE(SUM(bytes),0) FROM insights WHERE subject=? AND EXISTS "
-                                     "(SELECT 1 FROM json_each(outlets) WHERE value='memory')", (subject,)).fetchone()[0]
-            for ident in ids:
-                row = db.execute('SELECT * FROM pressure WHERE subject=? AND id=?', (subject, ident)).fetchone()
-                if row is None:
-                    continue
-                kinds = list(outlets[ident]) if outlets is not None else ['memory']
-                if 'person_experience' in kinds:
-                    item = json.loads(row['payload'])
-                    if not item.get('person_scope') or item['person_scope'] != item.get('object_id'):
-                        kinds.remove('person_experience')
-                existing = db.execute('SELECT outlets FROM insights WHERE subject=? AND id=?', (subject, ident)).fetchone()
-                old = json.loads(existing[0]) if existing else []
-                if 'memory' in kinds and 'memory' not in old and memory_used + row['bytes'] > cap:
-                    kinds.remove('memory')
-                if not kinds or (not existing and used + row['bytes'] > int(param('REFLECTION_MEMORY_BYTES'))):
-                    continue
-                merged = list(dict.fromkeys([*old, *kinds]))
-                if merged == old:
-                    continue
-                if existing:
-                    db.execute('UPDATE insights SET outlets=? WHERE subject=? AND id=?', (dump(merged), subject, ident))
-                else:
-                    db.execute('INSERT INTO insights(subject,id,payload,bytes,created,outlets,origin) VALUES(?,?,?,?,?,?,?)',
-                               (subject, ident, row['payload'], row['bytes'], time.time(), dump(kinds), dump(origin(self.path))))
-                    used += row['bytes']
-                if 'memory' in kinds and 'memory' not in old:
-                    memory_used += row['bytes']
-                stored.append(ident)
-        return stored
+            if connection is None:
+                db.execute('BEGIN IMMEDIATE')
+            return retention.admit(self, db, subject, ids, outlets or {k: ['memory'] for k in ids},
+                                   choices or {}, cap=cap)
 
     def commit_review(self, subject, task, proposals, decision, base_bytes, *, update_standard):
         """去留、试验区限额和任务进度一并提交。中断时从原任务重试。"""
@@ -846,7 +896,8 @@ class ReflectionMemoryStore:
             db.executemany('DELETE FROM pressure WHERE subject=? AND id=?', [(subject, key) for key in discarded])
             kept = reviewed - discarded
             self._insert_samples(subject, [item for item in proposals if item['id'] in kept], db)
-            admitted = self.admit(subject, decision.admit, base_bytes, outlets=decision.outlets, connection=db)
+            admitted = self.admit(subject, decision.admit, base_bytes, outlets=decision.outlets, connection=db,
+                                  choices=decision.choices)
             self.order_and_trim(subject, decision.ordered, db)
             self.advance_comparison(subject, max(1, len(reviewed) // 2), db)
             updated = update_standard and self.standard_due(subject, db)
@@ -867,18 +918,25 @@ class ReflectionMemoryStore:
                 delivered[key] = [kind for kind in decision.outlets[key] if row and kind in json.loads(row[0])]
         return admitted, updated, delivered
 
-    def experiences(self, subject, outlet, *, object_id=None, limit=4):
-        """已接纳的自身经验或指定人物的相处经验。试验样本与普通记忆不在此视图中。"""
-        if outlet not in ('personal_experience', 'person_experience') or limit <= 0:
+    def experiences(self, subject, outlet, *, object_id=None, place_id=None, limit=4):
+        """按出口查看已接纳的交接凭证。认知只读 situation_experiences 中已复核的版本。"""
+        from .experience_intake import ROUTES, accepted_source
+        if (outlet not in ROUTES or limit <= 0 or outlet == 'person_experience' and not object_id
+                or outlet == 'place_experience' and not place_id):
             return []
-        if outlet == 'person_experience' and not object_id:
-            return []
+        result = []
         with self.connect() as db:
-            rows = db.execute('SELECT payload,created FROM insights WHERE subject=? AND EXISTS '
-                              '(SELECT 1 FROM json_each(outlets) WHERE value=?) '
-                              "AND (? IS NULL OR json_extract(payload,'$.object_id')=?) "
-                              'ORDER BY created DESC,id LIMIT ?', (subject, outlet, object_id, object_id, limit))
-            return [dict(json.loads(row['payload']), created=row['created']) for row in rows]
+            rows = db.execute("""SELECT i.id,i.created,i.payload,i.origin,o.value AS outlet
+                FROM insights i, json_each(i.outlets) o WHERE i.subject=? AND o.value=?
+                AND (? IS NULL OR json_extract(i.payload,'$.object_id')=?)
+                AND (? IS NULL OR json_extract(i.payload,'$.place_id')=?)
+                ORDER BY i.created DESC,i.id""", (subject, outlet, object_id, object_id, place_id, place_id))
+            for row in rows:
+                if accepted_source(self, subject, row):
+                    result.append(dict(json.loads(row['payload']), created=row['created']))
+                    if len(result) == limit:
+                        break
+        return result
 
     def person_review_state(self, subject, person):
         """Only the reconciled version is current after these source decisions have been consumed."""
@@ -888,7 +946,7 @@ class ReflectionMemoryStore:
             maintained = db.execute('''SELECT 1 FROM experience_versions
                 WHERE subject=? AND scope='person' AND scope_key=? LIMIT 1''', (subject,person)).fetchone()
             return (self.withdrawal_policy.quarantine_backend(subject) or bool(maintained)
-                    or any(origin == 'portrait' for origin, _ in receipts)), receipts
+                    or any(origin == 'portrait' or origin.startswith('portrait:') for origin, _ in receipts)), receipts
 
     def recall_insights(self, subject, query, object_id, limit, allowed_objects=()):
         from jshi.memory.port import RecalledFragment
@@ -904,8 +962,12 @@ class ReflectionMemoryStore:
                               (subject, *patterns, int(param('REFLECTION_INSIGHT_CANDIDATES')))).fetchall()
         result = []
         for row in rows:
-            item = json.loads(row['payload'])
+            item = retention.active(self, subject, row, time.time())
+            if not item:
+                continue
             if object_id and item['object_id'] != object_id:
+                continue
+            if not object_id and not allowed_objects and item.get('object_id'):
                 continue
             if allowed_objects and item['object_id'] not in allowed_objects:
                 continue
@@ -918,6 +980,7 @@ class ReflectionMemoryStore:
                 event_id='insight:' + row['id'], event_type='reflection_insight', kind='reflection_insight',
                 text=item['content'], content='【自省形成的认识，可修订】' + item['content'],
                 object_id=item['object_id'] or None, source_ids=tuple(item['source_ids']), score=score,
+                supersedes=tuple(item.get('supersedes', ())),
                 occurred_at=datetime.fromtimestamp(row['created']).astimezone()))
         return sorted(result, key=lambda r: r.score, reverse=True)[:limit]
 
@@ -940,7 +1003,7 @@ class ReflectionMemoryStore:
             # Review themes are immutable originating activity IDs. A consumed review
             # is still a delivery receipt if a producer restarts before acknowledging it.
             existing = db.execute("SELECT id FROM thought_jobs WHERE subject=? AND mode=? AND theme=? "
-                                  "AND (done=0 OR mode='review_behavior_result')", (subject, mode, theme)).fetchone()
+                                  "AND (done=0 OR mode IN ('review_behavior_result','inquiry'))", (subject, mode, theme)).fetchone()
             if existing:
                 return existing[0]
             count = db.execute("SELECT COUNT(*) FROM thought_jobs WHERE subject=? AND done=0 AND mode!='six_questions'",
@@ -951,10 +1014,10 @@ class ReflectionMemoryStore:
             return db.execute('INSERT INTO thought_jobs(subject,mode,payload,theme,created) VALUES(?,?,?,?,?)',
                               (subject, mode, dump(payload), theme, time.time())).lastrowid
 
-    def pending_thought(self, subject):
+    def pending_thought(self, subject, *, skip_inquiry=False):
         with self.connect() as db:
             row = db.execute("SELECT * FROM thought_jobs WHERE subject=? AND done=0 AND mode!='six_questions' "
-                             "ORDER BY id LIMIT 1", (subject,)).fetchone()
+                             "AND (?=0 OR mode!='inquiry') ORDER BY id LIMIT 1", (subject, int(skip_inquiry))).fetchone()
         return dict(row) if row else None
 
     def finish_thought(self, ident):

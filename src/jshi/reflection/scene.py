@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import json
-from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 from jshi.core.params import (
@@ -111,9 +110,11 @@ def build_scene(
         recalled = _observation_fragments(request.evidence.get("recall_events", ()))
     elif query and memory is not None and (not for_question or needs_examples):
         try:
-            with _internal_recall(memory):
-                recalled = tuple(memory.recall(request.subject_id, query, limit=recall_limit,
-                                               object_id=request.object_id, level=1) or ())
+            inspect = getattr(memory, 'investigate', None)
+            if callable(inspect):
+                result = inspect(request.subject_id, query, limit=recall_limit, object_id=request.object_id,
+                                 cutoff=max(centers).timestamp() if centers else None)
+                recalled = tuple(result.get('fragments', ()))
         except Exception:
             if for_question:
                 raise
@@ -141,20 +142,6 @@ def build_scene(
         text="" if for_question else render_scene(request, segments, recalled, window),
         source_ids=source_ids,
     )
-
-
-@contextmanager
-def _internal_recall(memory):
-    local = getattr(memory, "_reflection_local", None)
-    if local is None:
-        yield
-        return
-    previous = getattr(local, "internal", False)
-    local.internal = True
-    try:
-        yield
-    finally:
-        local.internal = previous
 
 
 def _observation_fragments(events):

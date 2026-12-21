@@ -341,6 +341,8 @@ def current_requests(repo, code, text, overview, docs):
         interruptions = fenced(text, '语音会话中的近期中断')
         for item in rendered:
             item['condition'] += '语音会话按需附最近 120 秒内最多两次中断，视觉依据保留当时的观察原文，不推定对方听到。'
+            item['condition'] += '此前反思的经验按对象、当轮输入和预算选择。'
+            item['parts'].append(part('User · 此前反思的经验', first(fenced(text, '已复核经验的情境取材')), optional=True))
             item['parts'].append(part('User · 近期表达中断', first(interruptions), optional=True))
             item['condition'] += '本轮支持留心操作时，答应视觉约定就同轮登记。区分介绍人和本人，没有保存回执不承诺已保存。'
             if '主动' in item['label']:
@@ -358,8 +360,17 @@ def current_requests(repo, code, text, overview, docs):
             item['condition'] += '历史能力只取能核对来源的原件，同号无法区分时保留未知。'
             if code == 'P80-10.0' and '已冻结原件' in item['label']:
                 item['condition'] += '明确的人工待证题沿用六问。人工确认后先复核新增原话，普通补证保留知识缺口。'
+            if code == 'P80-50.0':
+                item['condition'] += '逐项说明保留价值，替换仅限已展示且范围一致的有效版本。'
+            if code == 'P80-60.0':
+                item['condition'] += '已接纳的自省按人物、地点和自身复核。旧环境场扫描仅限无环境场整理器的兼容部署。'
             if code == 'P80-20.0':
                 item['condition'] += '仅显式使用旧端口时取最近至多 20 条历史摘要，排除内部回执和资源快照。'
+    if code == 'P80-80.0':
+        for item in rendered:
+            item['condition'] = ('对有候选的样本盲选，对没有检索记录的交谈抽查需求。'
+                                 '从已入库原段反查时，独立判断需求后才揭示目标。'
+                                 '每次只处理一步，无新证据或达到两次补查上限即停。')
     if rendered and code not in ('P10-27.0', 'P60-10.0'):
         return rendered
     if code == 'P10-10.0':
@@ -502,7 +513,7 @@ def current_requests(repo, code, text, overview, docs):
         system = literal(repo / 'src/jshi/reflection/thoughts.py', 'instruction', thoughts[code])
         variants = optional_source(system, '{本次实际评审的材料 JSON}')
         if code == 'P80-30.0' and variants:
-            variants[0]['condition'] = ('可评回忆收到主认知结果或等待期满后，在空闲时处理。'
+            variants[0]['condition'] = ('仅抽中或有明确缺口的回忆在空闲时核对，先独立调查再看主认知反馈。'
                                         '迟到回执改变结果时复查原观察，前台或端点忙时延期。'
                                         '网页与语音共用调度，快答也重计空闲时间。历史能力按原活动核对。')
         if code == 'P80-40.0' and variants:
@@ -560,10 +571,11 @@ USAGE = {
     'P75-30.0': '对子事件分组产生叙述、情绪及对象事实，保留各来源的范围。',
     'P75-40.0': '启用外部记忆装饰时，为已形成的事件生成简短文字片段。',
     'P80-10.0': '将一个自省问题、待证事项与相关证据交给六问流程。',
+    'P80-80.0': '在原预算下重新取舍，抽查当时需要什么及有无遗漏。',
     'P80-30.0': '评价一次回忆的实际可见、使用与交付结果。',
     'P80-40.0': '兼容旧经历再加工，从已有事件发现新关系或修正旧理解。',
-    'P80-50.0': '比较自省候选，给出去留、依据和可接纳的经验出口。',
-    'P80-60.0': '按地点、人物或行程回顾新修订和已有经验，决定保留或修订。',
+    'P80-50.0': '按来源、预算和有效旧版本比较整理候选，核对替换依据和各处的适用范围。',
+    'P80-60.0': '按地点、人物、行程或匠石自身复核经验，决定保留、修订、撤回或跳过。',
     'P90-10.0': '点测试首选连接时向所选模型发送固定短句。',
     'P90-20.0': '启动本机 MLX 时为实际启用的用途预热。同一脚本另起快看 4B，文字前缀只发给 35B。System 取对应用途的固定前缀，User 是一个句号。',
 }

@@ -613,6 +613,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         from jshi.reflection.memory_store import ReflectionMemoryStore
         self.reflection_memory = ReflectionMemoryStore(data_dir / 'reflection_memory.sqlite3')
         self.reflection_memory.situation = self.situation
+        self.reflection_memory.experience_process = self
         self.situation.place_experiences = self.reflection_memory
         if personal_world is None:
             from jshi.personalworld import InProcessPersonalWorld
@@ -2041,7 +2042,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         return RecallRequestContext(
             subject_id=subject_id, activity_id=activity_id,
             session_id=envelope.session_id if envelope and envelope.session_id else 'text',
-            query_text=profile.recall_query or raw_query, object_ids=scope,
+            query_text=profile.recall_query or raw_query, object_ids=scope, original_input=raw_query,
             interlocutor_object_id=speaker.object_id if known else None,
             level=strategy.default_level,
             candidate_limit=int(reflection_param('RECALL_CANDIDATE_LIMIT')),

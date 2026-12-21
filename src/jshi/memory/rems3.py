@@ -178,6 +178,8 @@ def from_recalled_fragments(raw: Sequence[Any] | None) -> tuple[RecalledFragment
     for item in raw or ():
         event_type = getattr(item, "event_type", None) or _DEFAULT_EVENT_TYPE
         kind = getattr(item, "kind", None) or "fact"
+        if kind == "reflection_insight":
+            event_type = kind
         occurred_at = getattr(item, "occurred_at", None)
         if isinstance(occurred_at, str):
             try:
@@ -305,6 +307,7 @@ def disable_local_embedding_if_needed(pipeline: Any) -> bool:
     recall_pipeline = getattr(pipeline, "recall_pipeline", None)
     if recall_pipeline is None:
         return False
+    recall_pipeline.semantic_enabled = False
     recall_pipeline._semantic_route = lambda *args, **kwargs: {}
     recall_pipeline.index_event = lambda event: None
     message = (
@@ -614,6 +617,37 @@ class Rems3MemoryBackend:
             finally:
                 self._experience_refresh_queue.task_done()
 
+    @property
+    def supports_derived(self) -> bool:
+        engine = getattr(self, "_pipeline", None)
+        return not getattr(self, "_semantic_disabled", False) and callable(
+            getattr(engine, "sync_derived", None)
+        )
+
+    def sync_derived(self, subject_id, records):
+        if not self.supports_derived:
+            raise RemsUnavailableError("记忆后端不支持派生记忆语义索引")
+        return self._pipeline.sync_derived(subject_id, records)
+
+    def apply_derived(self, subject_id, upserts, remove_ids):
+        if not self.supports_derived or not callable(getattr(self._pipeline, "apply_derived", None)):
+            raise RemsUnavailableError("记忆后端不支持增量同步")
+        return self._pipeline.apply_derived(subject_id, upserts, remove_ids)
+
+    def investigate(self, subject_id, query, *, object_id=None, cutoff=None, limit=20):
+        """Unavailable investigations must never fall back to an ordinary, reinforcing recall."""
+        investigate = getattr(self._pipeline, "investigate", None)
+        if not callable(investigate):
+            return {"fragments": (), "errors": {"backend": "unsupported"}, "lanes": {},
+                    "truncated": False, "historical": False, "cutoff": cutoff}
+        result = investigate(subject_id, query, object_id=object_id, cutoff=cutoff, limit=limit)
+        return dict(result, fragments=from_recalled_fragments(result["fragments"]))
+
+    def recall_with_lanes(self, subject_id, query, **kwargs):
+        lanes = {}
+        fragments = self.recall(subject_id, query, _lanes=lanes, **kwargs)
+        return fragments, lanes
+
     def recall(
         self,
         subject_id: str,
@@ -625,10 +659,10 @@ class Rems3MemoryBackend:
         interlocutor_object_id: str | None = None,
         level: int = 1,
         anchor_event_ids: tuple[str, ...] = (),
+        include_derived: bool = True,
+        _lanes: dict | None = None,
     ) -> Sequence[RecalledFragment]:
-        raw = self._pipeline.recall(
-            subject_id,
-            query,
+        options = dict(
             object_id=object_id,
             object_ids=tuple(dict.fromkeys((
                 *((interlocutor_object_id,) if interlocutor_object_id else ()),
@@ -639,6 +673,18 @@ class Rems3MemoryBackend:
             limit=limit,
             anchor_event_ids=anchor_event_ids,
         )
+        if self.supports_derived:
+            options["interlocutor_object_id"] = interlocutor_object_id
+            # Without an explicit speaker, several mentioned people are ambiguous.
+            options["include_derived"] = bool(include_derived and (
+                interlocutor_object_id or len(options["object_ids"]) <= 1
+            ))
+        traced = getattr(self._pipeline, "recall_with_lanes", None)
+        if _lanes is not None and callable(traced):
+            raw, lanes = traced(subject_id, query, **options)
+            _lanes.update(lanes)
+        else:
+            raw = self._pipeline.recall(subject_id, query, **options)
         fragments = from_recalled_fragments(raw)
         if interlocutor_object_id:
             # 只在相关度接近时把本轮对话人关联结果前移；明显更相关的其他对象不被压过。
@@ -667,7 +713,8 @@ class Rems3MemoryBackend:
         if pipeline is None:
             return (), {}
         raw = pipeline.recall(subject_id, query, object_ids=(object_id,),
-            interlocutor_object_id=object_id, limit=6, reinforce=False)
+            interlocutor_object_id=object_id, limit=6, reinforce=False,
+            **({"include_derived": False} if self.supports_derived else {}))
         rows = tuple(from_recalled_fragments(raw))
         versions = {}
         for row in rows:

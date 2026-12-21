@@ -231,20 +231,29 @@ def situation_material(process, current):
     if candidate and candidate != place:
         keys.append(('candidate',candidate))
     labels['candidate'] = '画面相似的旧地点，供核对'
+    from jshi.longtermexperience.view import experience_text
+    from jshi.reflection.experience_intake import for_turn
+    grade = {2:'L1', 3:'L2'}.get(getattr(current, 'prompt_level', 1), 'L0')
     groups, witnessed = [], []
-    delivered = '\n'.join(sections)
+    self_group = ['我自己的判断与行动：' + f.content for f in current.fragments
+                  if f.source == 'personal' and f.variant == 'personal_experience' and f.content]
+    if self_group:
+        groups.append(self_group)
+    delivered = '\n'.join((*sections, *text))
     supplied_text = {f.content for f in current.fragments if f.source == 'person_experience'}
     for scope, key in keys:
         checking = scope == 'candidate'
         allowed_places = (key,) if checking else tuple(filter(None, (place,)))
         items = process.reflection_memory.situation_experiences(current.subject_state.subject_id,
-            'place' if checking else scope, key, people=() if checking else people, places=allowed_places)
+            'place' if checking else scope, key, people=() if checking else people,
+            places=allowed_places, limit=12)
         group = []
-        for item in items:
+        for item in for_turn(items, current.input_text)[:3]:
             content = item['content'].strip()
             if scope == 'person' and any(item.get(k) in supplied_text for k in ('content','brief','essence')):
                 continue
-            if scope == 'place' and content and content in delivered:
+            if scope == 'place' and any(item.get(k) and item[k] in delivered
+                                        for k in ('content','brief','essence')):
                 continue
             if content and item.get('kind') in ('observation', 'historical_presence'):
                 details = []
@@ -254,7 +263,9 @@ def situation_material(process, current):
                 if details:
                     witnessed.append(f'{labels[scope]}：' + '；'.join(details))
             elif content:
-                group.append(f'{labels[scope]}：{content}')
+                value = experience_text(item, grade, 279 - len(labels[scope]))
+                if value:
+                    group.append(f'{labels[scope]}：{value}')
         if group:
             groups.append(group)
     # Give each grounded scope a first chance, then use the rest for other complete accounts.
@@ -280,7 +291,7 @@ def situation_material(process, current):
                 profile = process.profiles.get(owner)
                 if owner in supplied or not profile or profile.status == 'rejected':
                     continue
-                if brief := stored_person_brief(process, current.subject_state.subject_id, owner):
+                if brief := stored_person_brief(process, current.subject_state.subject_id, owner, query=current.input_text):
                     observed.append(profile.label + '：' + brief)
                     if len(observed) == 2:
                         break

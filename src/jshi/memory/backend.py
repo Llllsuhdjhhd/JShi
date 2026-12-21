@@ -98,6 +98,12 @@ class InProcessMemoryBackend:
             anchor_event_ids=anchor_event_ids,
         )
 
+    def investigate(self, subject_id, query, *, object_id=None, cutoff=None, limit=20):
+        rows = tuple(self._history.recall(subject_id, query, object_id=object_id, cutoff=cutoff, limit=limit))
+        # The in-process history reader examines a bounded recent window.
+        lane = {'ids': [r.event_id for r in rows], 'truncated': True, 'status': 'ok', 'stage': 'recent'}
+        return dict(fragments=rows, lanes={'recent': lane}, errors={}, historical=False, truncated=True, cutoff=cutoff)
+
     def ingest_batch(self, batch: MemoryBatch) -> BackendIngestResult:
         from jshi.subject.domain import HistoryKind, HistoryRecord
 

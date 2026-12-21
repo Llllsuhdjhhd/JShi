@@ -30,7 +30,7 @@ def _history(root):
 
 def _review(db, subject, record_id, space, policy):
     row = db.execute("""SELECT content,source_ids FROM histories
-        WHERE id=? AND subject_id=? AND event_type='introspection_done'
+        WHERE id=? AND subject_id=? AND event_type IN ('introspection_done','reflection_recall_inquiry')
           AND space_id=? AND run_purpose=?""",
         (record_id, subject, space['space_id'], space['run_purpose'])).fetchone()
     if row:

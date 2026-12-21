@@ -23,6 +23,8 @@ class MemoryShell:
         self.reflection_store = None
         self.situation = None
         self._reflection_local = threading.local()
+        self._indexed = set()
+        self._index_lock = threading.Lock()
 
     def backend_quarantined(self, subject_id):
         policy = getattr(self.reflection_store, 'withdrawal_policy', None)
@@ -61,6 +63,7 @@ class MemoryShell:
         level: int = 1,
         anchor_event_ids: tuple[str, ...] = (),
         _candidate_mode: bool = False,
+        _trace=None,
     ) -> Sequence[RecalledFragment]:
         context_object = interlocutor_object_id or object_id
         store = self.reflection_store
@@ -83,16 +86,30 @@ class MemoryShell:
         candidate_limit = expanded
         if added and expanded is not None:
             candidate_limit = expanded * (1 + len(added))
-        fragments = () if self.backend_quarantined(subject_id) else tuple(self._backend.recall(
-            subject_id,
-            query,
+        options = dict(
             limit=candidate_limit,
             object_id=object_id,
             object_ids=scope if added else object_ids,
             interlocutor_object_id=interlocutor_object_id,
             level=level,
             anchor_event_ids=tuple(dict.fromkeys((*anchor_event_ids, *positive))),
-        ))
+        )
+        if getattr(self._backend, 'supports_derived', False) and not self.supports_derived:
+            options['include_derived'] = False
+        trace = getattr(self._backend, 'recall_with_lanes', None)
+        if self.backend_quarantined(subject_id):
+            fragments = ()
+            if _trace is not None:
+                _trace['blocked'] = 'withdrawal'
+        elif _trace is not None and callable(trace):
+            fragments, _trace['lanes'] = trace(subject_id, query, **options)
+            fragments = tuple(fragments)
+        else:
+            fragments = tuple(self._backend.recall(subject_id, query, **options))
+        if hasattr(store, 'current_fragments'):
+            fragments = store.current_fragments(subject_id, fragments)
+        elif self.supports_derived:
+            fragments = tuple(x for x in fragments if not x.event_id.startswith('insight:'))
         policy = getattr(store, 'withdrawal_policy', None)
         if policy and subject_id in policy.refs:
             fragments = tuple(item for item in fragments if policy.visible(subject_id, item))
@@ -116,15 +133,20 @@ class MemoryShell:
             fragments=tuple(combined.values())
         cap = len(fragments) if limit is None else max(0, limit)
         # 保留后端相关度不变，以归一化排名为基线，有限的反馈只改最终顺序。
+        if _trace is not None:
+            _trace['backend'] = type(getattr(self._backend, 'backend', self._backend)).__name__
+            _trace['before_feedback'] = [item.event_id for item in fragments]
         if adjustments:
             count = max(1, len(fragments))
             fragments = tuple(item for _, item in sorted(enumerate(fragments),
                 key=lambda pair: -(1 - pair[0] / count + adjustments.get(pair[1].event_id, 0))))
         result = list(fragments[:cap])
+        if _trace is not None:
+            _trace['after_feedback'] = [item.event_id for item in fragments]
         if store is not None:
             try:
                 quota = min(cap, max(1, int(cap * float(param('REFLECTION_RECALL_RATIO'))))) if cap else 0
-                insights = store.recall_insights(subject_id, query, context_object, quota,
+                insights = () if self.supports_derived or self.backend_quarantined(subject_id) else store.recall_insights(subject_id, query, context_object, quota,
                                                allowed_objects=object_ids if not context_object else ())
                 if insights:
                     result = result[:max(0, cap - len(insights))]
@@ -135,7 +157,50 @@ class MemoryShell:
                     store.observe(subject_id, query, context_object, fragments)
             except Exception:
                 logging.getLogger(__name__).exception('reflection recall enrichment failed')
+        if _trace is not None:
+            _trace['returned_ids'] = [item.event_id for item in result]
         return tuple(result)
+
+    @property
+    def supports_derived(self):
+        return bool(getattr(self._backend, 'supports_derived', False) and param('REFLECTION_SEMANTIC_ENABLED'))
+
+    def sync_derived(self, subject_id, *, full=False):
+        """Index committed changes only. Failed acknowledgements remain pending."""
+        store = self.reflection_store
+        if not self.supports_derived or store is None or self.backend_quarantined(subject_id):
+            return {'status': 'unavailable'}
+        from jshi.reflection.retention import synchronize
+        with self._index_lock:
+            result = synchronize(store, self._backend, subject_id,
+                                 full=full or subject_id not in self._indexed)
+            self._indexed.add(subject_id)
+            return result
+
+    def investigate(self, subject_id, query, *, object_id=None, cutoff=None, limit=20):
+        """A missing read-only capability must never fall back to an ordinary query."""
+        fn = getattr(self._backend, 'investigate', None)
+        if not callable(fn) or self.backend_quarantined(subject_id):
+            return {'fragments': (), 'lanes': {}, 'errors': {'backend': 'unavailable'},
+                    'truncated': False, 'historical': False, 'cutoff': cutoff}
+        result = fn(subject_id, query, object_id=object_id, cutoff=cutoff, limit=min(60, max(1, limit)))
+        policy = getattr(self.reflection_store, 'withdrawal_policy', None)
+        safe = tuple(x for x in result['fragments'] if x.kind != 'reflection_insight'
+                     and not x.event_id.startswith('insight:')
+                     and (not policy or policy.visible(subject_id, x)))
+        if self.backend_quarantined(subject_id):
+            safe = ()
+        if len(safe) != len(result['fragments']):
+            return dict(result, fragments=safe, lanes={}, truncated=True)
+        return dict(result, fragments=safe)
+
+    def traced_candidates(self, request):
+        trace = {}
+        fragments = self.recall(request.subject_id, request.query_text, object_ids=request.object_ids,
+                                interlocutor_object_id=request.interlocutor_object_id,
+                                level=request.level, limit=request.candidate_limit,
+                                _candidate_mode=True, _trace=trace)
+        return fragments, trace
 
     def recall_candidates(self, request):
         """One bounded pool. Expansion belongs to the caller, never multiplies twice."""
