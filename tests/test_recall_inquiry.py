@@ -80,19 +80,40 @@ def test_actual_prompt_excludes_current_clock_commitments_and_feedback():
         skill.parse(answer('lookup'))
 
 
-@pytest.mark.parametrize('bad', ['unavailable', 'duplicated', 'oversized', 'count'])
+@pytest.mark.parametrize('bad', ['unavailable', 'duplicated'])
 def test_invalid_selections_are_never_accepted(tmp_path, bad):
     def ask(packet):
         refs = [e['ref'] for e in packet['events']]
         if bad == 'unavailable':
             return answer(refs=['private-base'])
-        if bad == 'duplicated':
-            return answer(refs=[refs[0]] * 2)
-        if bad == 'oversized':
-            return answer(alternative=[e['ref'] for e in packet['events'] if e['chars'] > 9])
-        return answer(refs=refs)
+        return answer(refs=[refs[0]] * 2)
     with pytest.raises(SkillError):
         replay(selection(), root=tmp_path, subject='stone', ask=ask)
+
+
+@pytest.mark.parametrize('over', ['selected', 'alternative'])
+@pytest.mark.parametrize('chars,limit', [(8, 2), (9, 1)])
+def test_one_excess_does_not_retry_or_corrupt_the_other_selection(tmp_path, over, chars, limit):
+    task = selection()
+    details = json.loads(task['details'])
+    details['assembly'].update(memory_chars=chars, selected_limit=limit)
+    task['details'] = dump(details)
+    def ask(packet):
+        refs = sorted((e['ref'] for e in packet['events'] if e['chars'] <= 5))
+        return answer(refs=refs if over == 'selected' else refs[:1],
+                      alternative=refs if over == 'alternative' else refs[:1],
+                      proposal=dict(content='改期仅限当周', relation='例外', refs=refs[:1]))
+    result = replay(task, root=tmp_path, subject='stone', ask=ask)
+    assert result['calls'] == 1 and result['done']
+    key = over + '_budget_exceeded'
+    assert result['comparison'][key] == compare(dict(task, inquiry=result))[key] == dict(chars=9, items=2)
+    assert not result['comparison'][over + '_ids']
+    if over == 'selected':
+        assert result['stop'] == 'budget_exceeded' and result['decision'] == 'unknown'
+        assert result['alternative_ids'] and not result['source_ids'] and not result['proposals']
+    else:
+        assert result['stop'] == 'enough' and not result['alternative_ids']
+        assert len(result['source_ids']) == len(result['proposals']) == 1
 
 
 def test_forward_hides_events_until_lookup_and_stops_on_repeated_direction(tmp_path):
@@ -376,3 +397,14 @@ def test_lookups_are_bounded_even_if_model_always_wants_more(tmp_path):
         return {'fragments':(fragment,)}
     result = replay(dict(selection(),payload='[]'),root=tmp_path,subject='stone',ask=ask,investigate=investigate)
     assert result['stop']=='search_budget' and len(attempts)==2 and result['calls']==3
+
+
+def test_discarded_alternative_cannot_seed_a_proposal(tmp_path):
+    def ask(packet):
+        refs = {i['chars']:i['ref'] for i in packet['events']}
+        large = refs[max(refs)]
+        return answer(refs=[refs[4]], alternative=[large],
+                      proposal=dict(content='不应保留', relation='超额材料', refs=[large]))
+    result = replay(selection(), root=tmp_path, subject='stone', ask=ask)
+    assert result['source_ids'] == ['private-base']
+    assert not result['proposals']

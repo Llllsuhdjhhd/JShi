@@ -88,7 +88,7 @@ MEDIUM = r"""【关于你】
 【文风】平实口语、语句连贯，不杜撰不加工，留意时间地点人物。
 
 【你的输出】
-只输出Schema允许的JSON（mode、reply、action、unsaid、reason、reply_targets）。
+只输出本次Schema允许的JSON。
 - action：写短意图，无动作写「无动作」。reply只写出口的话，不夹动作神态。unsaid按上文填，点名当前说话人，不加「（名字）」标签。
 【reply_targets】回应对象只填本轮入口提供的P代号，或入口明确作为可靠声音对象提供的S代号；可靠性由入口决定，不由你从轨迹号推断。单人填一个，多人按回应顺序去重；现场回应而对象无明确代号时填[]。respond之外填[]。不填姓名、内部ID、N编号、unknown或new，不改变入口人物归属。不要输出response_plan、items、verbal、edit、object_assessment、speaker_judgments或next_jev_note。
 
@@ -114,7 +114,7 @@ unsaid只保留影响后续交往、仍未说出口的明确事项，点明涉�
 【文风】平实口语、语句连贯，不杜撰不加工，留意时间地点人物。
 
 【你的输出】
-只输出Schema允许的JSON（mode、reply、action、unsaid、reason、reply_targets）。
+只输出本次Schema允许的JSON。
 - action：写短意图，无动作写「无动作」。reply只写出口的话，不夹动作神态。unsaid按上文填，点名当前说话人，不加「（名字）」标签。
 【reply_targets】回应对象只填本轮入口提供的P代号，或入口明确作为可靠声音对象提供的S代号；可靠性由入口决定，不由你从轨迹号推断。单人填一个，多人按回应顺序去重；现场回应而对象无明确代号时填[]。respond之外填[]。不填姓名、内部ID、N编号、unknown或new，不改变入口人物归属。不要输出response_plan、items、verbal、edit、object_assessment、speaker_judgments或next_jev_note。
 

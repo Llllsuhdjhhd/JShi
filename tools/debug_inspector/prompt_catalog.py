@@ -341,12 +341,13 @@ def current_requests(repo, code, text, overview, docs):
         interruptions = fenced(text, '语音会话中的近期中断')
         for item in rendered:
             item['condition'] += '语音会话按需附最近 120 秒内最多两次中断，视觉依据保留当时的观察原文，不推定对方听到。'
-            item['condition'] += '此前反思的经验按对象、当轮输入和预算选择。'
+            item['condition'] += '此前反思的经验按对象、当轮输入和预算选择。自身经验优先匹配情境短语，正文也可命中。'
             item['parts'].append(part('User · 此前反思的经验', first(fenced(text, '已复核经验的情境取材')), optional=True))
             item['parts'].append(part('User · 近期表达中断', first(interruptions), optional=True))
             item['condition'] += '本轮支持留心操作时，答应视觉约定就同轮登记。区分介绍人和本人，没有保存回执不承诺已保存。'
             if '主动' in item['label']:
                 continue
+            item['condition'] += '交谈回复可用 previous_correction 摘录明确纠正上轮回答的本轮原话。'
             item['parts'].append(part('User · 语音开播未确认', last(interruptions), optional=True))
             item['condition'] += '同轮修订、安排过渡语或抢播后转交时，按实际交付追加对应段落。'
             item['parts'].extend(part('User · ' + label, body, optional=True)
@@ -359,18 +360,18 @@ def current_requests(repo, code, text, overview, docs):
         for item in rendered:
             item['condition'] += '历史能力只取能核对来源的原件，同号无法区分时保留未知。'
             if code == 'P80-10.0' and '已冻结原件' in item['label']:
-                item['condition'] += '明确的人工待证题沿用六问。人工确认后先复核新增原话，普通补证保留知识缺口。'
+                item['condition'] += '明确的人工待证题沿用六问。人工确认后先复核新增原话，普通补证保留知识缺口。回忆复查的 M 为原先可见的原件，E 可另列已核实出处的后续原话。'
             if code == 'P80-50.0':
-                item['condition'] += '逐项说明保留价值，替换仅限已展示且范围一致的有效版本。'
+                item['condition'] += '逐项说明保留价值，替换仅限已展示且范围一致的有效版本。核实纠错可越过日额和收紧线，仍受年额与总量限制。'
             if code == 'P80-60.0':
-                item['condition'] += '已接纳的自省按人物、地点和自身复核。旧环境场扫描仅限无环境场整理器的兼容部署。'
+                item['condition'] += '已接纳的自省在后续空闲轮询按人物、地点和自身逐项复核。旧环境场扫描仅限无环境场整理器的兼容部署。'
             if code == 'P80-20.0':
                 item['condition'] += '仅显式使用旧端口时取最近至多 20 条历史摘要，排除内部回执和资源快照。'
     if code == 'P80-80.0':
         for item in rendered:
             item['condition'] = ('对有候选的样本盲选，对没有检索记录的交谈抽查需求。'
                                  '从已入库原段反查时，独立判断需求后才揭示目标。'
-                                 '每次只处理一步，无新证据或达到两次补查上限即停。')
+                                 '同题空闲时续办。备选超额只弃备选，主选超额标记后停。无新证据或达到两次补查上限即停。')
     if rendered and code not in ('P10-27.0', 'P60-10.0'):
         return rendered
     if code == 'P10-10.0':
@@ -513,11 +514,11 @@ def current_requests(repo, code, text, overview, docs):
         system = literal(repo / 'src/jshi/reflection/thoughts.py', 'instruction', thoughts[code])
         variants = optional_source(system, '{本次实际评审的材料 JSON}')
         if code == 'P80-30.0' and variants:
-            variants[0]['condition'] = ('仅抽中或有明确缺口的回忆在空闲时核对，先独立调查再看主认知反馈。'
+            variants[0]['condition'] = ('抽中或定向的回忆先独立调查。普通盲选与实际可见一致且无反证时跳过反馈。纠正原话仅在后续核对时提供。'
                                         '迟到回执改变结果时复查原观察，前台或端点忙时延期。'
                                         '网页与语音共用调度，快答也重计空闲时间。历史能力按原活动核对。')
         if code == 'P80-40.0' and variants:
-            variants[0]['condition'] = '仅处理留在旧路径的再加工任务。历史能力按原活动核对。'
+            variants[0]['condition'] = '仅处理留在旧路径的再加工任务。已提交整理候选且无新证据时跳过。同人后续纠正需同时引用新旧原件。历史能力按原活动核对。'
         return variants
     if code == 'P90-10.0':
         return [choice('当前请求', part('User', 'Reply with OK only.'))]

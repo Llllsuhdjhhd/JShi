@@ -62,6 +62,9 @@ def compare(task, expected=None):
                   cause='unknown', expected_evidence='unknown', adoption='unknown', effect='unknown',
                   method=progress.get('method'), stop=progress.get('stop'), calls=progress.get('calls'),
                   searches=len(progress.get('searches', [])), gaps=[])
+    for flag in ('selected_budget_exceeded', 'alternative_budget_exceeded'):
+        if exceeded := progress.get('comparison', {}).get(flag):
+            report[flag] = exceeded
     if actual is None:
         report['gaps'].append('final_request')
     if cap is None:

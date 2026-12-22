@@ -281,34 +281,22 @@ class MemorySource:
                 ) if oid
             )
         )
+        def load_query(text, **scope):
+            # The shadow route still shows the legacy result to the user.
+            # Its audience must match the foreground request on every query.
+            from jshi.memory.shell import MemoryShell, visible_to_request
+            audience = ctx.recall_request
+            if audience is not None and isinstance(self._memory, MemoryShell):
+                scope['_derived_request'] = audience
+            rows = self._memory.recall(ctx.subject_id, text, level=ctx.recall_level, limit=ctx.recall_limit, **scope)
+            self._absorb(fragments, seen, (item for item in rows
+                         if audience is None or visible_to_request(audience, item)))
+
         if involved_ids:
-            self._absorb(
-                fragments,
-                seen,
-                self._memory.recall(
-                    ctx.subject_id,
-                    ctx.input_text,
-                    object_ids=involved_ids,
-                    interlocutor_object_id=object_id,
-                    level=ctx.recall_level,
-                    limit=ctx.recall_limit,
-                ),
-            )
+            load_query(ctx.input_text, object_ids=involved_ids, interlocutor_object_id=object_id)
         for query in ctx.extra_queries:
-            text = (query or "").strip()
-            if not text:
-                continue
-            self._absorb(
-                fragments,
-                seen,
-                self._memory.recall(
-                    ctx.subject_id,
-                    text,
-                    object_id=None,
-                    level=ctx.recall_level,
-                    limit=ctx.recall_limit,
-                ),
-            )
+            if text := (query or "").strip():
+                load_query(text, object_id=None)
         return LoadResult(fragments=tuple(fragments))
 
     def _absorb(self, fragments, seen, recalled) -> None:

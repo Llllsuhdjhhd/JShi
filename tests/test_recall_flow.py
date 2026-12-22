@@ -165,6 +165,117 @@ def test_gap_query_is_not_restricted_to_current_speaker(flow):
     assert backend.calls[-1][1]['interlocutor_object_id'] is None
 
 
+def _gap_memories(store):
+    keys = {}
+    for owner in ('person', 'other', ''):
+        proposal = {'content': '咖啡约定改到周三', 'source_ids': ['source-' + (owner or 'unknown')]}
+        key, = store.add_candidates('stone', [proposal], set(proposal['source_ids']), owner)
+        assert store.admit('stone', [key], 0, choices={}) == [key]
+        keys[owner] = 'insight:' + key
+    return keys
+
+
+@pytest.mark.parametrize('legacy_semantic', [False, True])
+def test_gap_uses_local_owner_scope_if_backend_cannot_split_it(flow, legacy_semantic):
+    runner, backend, store = flow
+    backend.supports_derived = legacy_semantic
+    keys = _gap_memories(store)
+    speaker = replace(request(), object_ids=('person', 'other'))
+    batch = runner.load_candidates(speaker, ('咖啡约定',))
+    assert {item.event_id for item in batch.candidates} == {'old', keys['person']}
+    assert len(backend.calls) == 2
+    options = backend.calls[-1][1]
+    assert not options['object_ids'] and not options['interlocutor_object_id']
+    assert 'derived_object_id' not in options
+    if legacy_semantic:
+        assert options['include_derived'] is False
+    ambiguous = replace(speaker, interlocutor_object_id=None)
+    batch = runner.load_candidates(ambiguous, ('咖啡约定',))
+    assert [item.event_id for item in batch.candidates] == ['old']
+    if not legacy_semantic:
+        batch = runner.load_candidates(replace(ambiguous, object_ids=()), ('咖啡约定',))
+        assert {item.event_id for item in batch.candidates} == {'old', keys['']}
+
+
+@pytest.mark.parametrize('multiple_speakers', [False, True])
+def test_unconfirmed_or_mixed_speakers_never_load_private_derived_memory(flow, monkeypatch, multiple_speakers):
+    runner, backend, store = flow
+    keys = _gap_memories(store)
+    req = replace(request(), query_text='咖啡约定', interlocutor_object_id=None)
+    if multiple_speakers:
+        req = replace(req, interlocutor_object_id='person', object_ids=('person', 'other'),
+                      single_speaker_input=False)
+    direct = runner.memory.recall('stone', req.query_text, object_id='person', _candidate_mode=True)
+    private, = [row for row in direct if row.event_id == keys['person']]
+    assert runner.working_set.commit_visible(req, (private,), expected_version=0)
+    queries = []
+    monkeypatch.setattr(store, 'recall_insights', lambda *a, **kw: queries.append(a))
+    batch = runner.load_candidates(req, ('咖啡约定改到周三',))
+    assert [item.event_id for item in batch.candidates] == ['old']
+    assert not batch.reused_ids and not queries
+    assert backend.calls[-2][1]['object_ids'] == req.object_ids
+    assert backend.calls[-1][1]['object_ids'] == ()
+    # An older adapter can return unfiltered candidates and lack the split-scope API.
+    runner.memory = SimpleNamespace(traced_candidates=lambda sub: ((private, event('old')), {}))
+    batch = runner.load_candidates(req, ('咖啡约定改到周三',))
+    assert not batch.error and [item.event_id for item in batch.candidates] == ['old']
+
+
+def test_gap_rems_keeps_ordinary_events_broad_and_derived_scope_exact(tmp_path, monkeypatch):
+    from datetime import datetime
+    from test_rems3_derived import isolated_shell
+
+    with isolated_shell(tmp_path, monkeypatch) as shell:
+        if not shell._backend.supports_derived_scope:
+            pytest.skip('requires independent derived scope in JShi_memory_old_days')
+        from rems.models.event import Event
+        store = shell.reflection_store
+        keys = _gap_memories(store)
+        assert shell.sync_derived('stone')['active'] == 3
+        engine = shell._backend._pipeline
+        raw = Event(subject_id='stone', event_id='raw', source_ids=['raw-source'],
+                    create_time=datetime.now(), occurred_at=datetime.now(),
+                    content_raw='咖啡约定', summaries={'L1': '咖啡约定'})
+        engine.event_repo.save(raw)
+        engine.recall_pipeline.index_event(raw)
+        index = engine.recall_pipeline.derived_index
+        search = index.search
+        scopes = []
+        def traced_search(subject, scope, *args):
+            scopes.append(scope)
+            return search(subject, scope, *args)
+        monkeypatch.setattr(index, 'search', traced_search)
+        runner = RecallFlow(shell, store, RecallWorkingSetStore(store))
+        speaker = replace(request(), object_ids=('person', 'other'))
+        for req, expected in [(speaker, {keys['person']}),
+                              (replace(speaker, interlocutor_object_id='other'), {keys['other']}),
+                              (replace(speaker, single_speaker_input=False), set()),
+                              (replace(speaker, interlocutor_object_id=None), set()),
+                              (replace(speaker, interlocutor_object_id=None, object_ids=('person',)), set()),
+                              (replace(speaker, interlocutor_object_id=None, object_ids=()), {keys['']})]:
+            scopes.clear()
+            batch = runner.load_candidates(req, ('咖啡约定',))
+            assert not batch.error
+            assert len(batch.lineage) == 2
+            assert scopes == ([req.interlocutor_object_id] * 2 if expected else [])
+            assert set(batch.lineage[1]['lanes']['long_term']['ids']) == {'raw'} | expected
+            assert {item.event_id for item in batch.candidates} == {'raw'} | expected
+
+
+def test_shadow_assembly_honors_the_same_audience_for_extra_queries(flow):
+    from jshi.assembly import AssemblySpeaker
+    runner, _, store = flow
+    keys = _gap_memories(store)
+    source = MemorySource(None, memory=runner.memory)
+    source.recall_flow = runner
+    req = replace(request(), mode=1)
+    ctx = AssemblyContext('stone', req.query_text, speaker=AssemblySpeaker('person','甲',status='confirmed'),
+                          extra_queries=('咖啡约定',), recall_limit=5, recall_request=req)
+    assert {i.id for i in source.load(ctx).fragments} == {'memory:old', 'memory:'+keys['person']}
+    for unsafe in (replace(req, single_speaker_input=False), replace(req, interlocutor_object_id=None)):
+        assert [i.id for i in source.load(replace(ctx, recall_request=unsafe)).fragments] == ['memory:old']
+
+
 def test_working_set_survives_store_reopen(flow):
     runner, _, store = flow
     batch = runner.load_candidates(request())
@@ -471,6 +582,7 @@ def test_multi_speaker_query_keeps_attribution_and_known_scope(tmp_path):
     from jshi.recognition import ObjectProfile
     process, _, _ = runtime(tmp_path)
     backend = Backend()
+    backend.supports_derived = True
     backend.items = ()
     process.recall_flow.memory = MemoryShell(backend)
     process.profiles.create(ObjectProfile(object_id='qf', label='勤奋', source='test', status='confirmed'))
@@ -482,6 +594,7 @@ def test_multi_speaker_query_keeps_attribution_and_known_scope(tmp_path):
     process.experience('stone', envelope.text, object_ref='user', envelope=envelope)
     assert backend.calls[0][0] == 'user：我们是什么关系？\n勤奋：你说说看。'
     assert set(backend.calls[0][1]['object_ids']) == {'OBJ-USER', 'qf'}
+    assert backend.calls[0][1]['include_derived'] is False
 
 
 def test_literal_question_about_jev_is_not_removed_from_query(tmp_path):

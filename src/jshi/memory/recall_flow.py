@@ -10,6 +10,7 @@ from jshi.core.params import reflection_param as param
 from .contracts import RecallCandidateBatch
 from .selection import select_candidates, applicable
 from .port import RecalledFragment
+from .shell import visible_to_request
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +76,11 @@ class RecallFlow:
                     fn = getattr(self.memory, 'recall_candidates', None)
                     traced = getattr(self.memory, 'traced_candidates', None)
                     if callable(traced):
-                        result, trace = traced(sub)
+                        # A gap may be about anyone. Only ordinary events get a broader search.
+                        if query != request.query_text and getattr(self.memory, 'supports_derived_scope', False):
+                            result, trace = traced(sub, derived_request=request)
+                        else:
+                            result, trace = traced(sub)
                         lineage.append(dict(trace, query_index=len(query_runs)))
                     else:
                         result = tuple(fn(sub) if callable(fn) else self.memory.recall(
@@ -112,17 +117,11 @@ class RecallFlow:
         if policy and request.subject_id in policy.refs:
             merged = tuple(item for item in merged if policy.visible(request.subject_id, item))
             reused = tuple(item for item in reused if policy.visible(request.subject_id, item))
+        # Check legacy backends and cache entries before hydrating any derived records.
+        merged = tuple(item for item in merged if visible_to_request(request, item))
         if self.store is not None and hasattr(self.store, 'current_fragments'):
             merged = self.store.current_fragments(request.subject_id, merged)
-            reused = tuple(item for item in reused if item in merged)
-        # Supplemental queries may have an empty scope. Never widen a derived memory's audience.
-        owners = {request.interlocutor_object_id} if request.interlocutor_object_id else set(request.object_ids)
-        def permitted(item):
-            if item.kind != 'reflection_insight' and not item.event_id.startswith('insight:'):
-                return True
-            return item.object_id in owners if owners else not item.object_id
-        merged = tuple(item for item in merged if permitted(item))
-        reused = tuple(item for item in reused if permitted(item))
+        reused = tuple(item for item in reused if item in merged)
         invalidated = tuple(dict.fromkeys(
             ref for item in merged
             for ref in (*item.supersedes, *((item.event_id,) if item.validity == 'superseded' else ()))
@@ -157,11 +156,14 @@ class RecallFlow:
             valid.append(replace(item, ref=ident))
             if item.misleading:
                 invalid.add(ident)
-        normalized = replace(ratings, items=tuple(valid))
+        normalized = replace(ratings, items=tuple(valid), previous_correction='')
         plan = [{'channel': item.channel, 'text': item.text}
                 for item in response.response_plan.items]
-        self.store.link_run_outcome(batch.request.run_id, plan,
-                                    asdict(normalized) if normalized.has_content() else {})
+        feedback = asdict(normalized) if normalized.has_content() else {}
+        feedback.pop('previous_correction', None)
+        if ratings.previous_correction:
+            feedback['previous_correction'] = ratings.previous_correction
+        self.store.link_run_outcome(batch.request.run_id, plan, feedback)
         if batch.request.mode == 2 and param('RECALL_WORKING_ENABLED'):
             committed = self.working_set.commit_visible(batch.request, visible,
                 expected_version=batch.base_version, invalid_ids=invalid,

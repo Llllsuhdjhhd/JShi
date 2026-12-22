@@ -13,10 +13,23 @@ from .contracts import BackendIngestResult, MemoryBatch
 from .port import RecalledFragment
 
 
+def allows_derived(request):
+    """Mentioning someone does not identify the speaker or the audience."""
+    return (getattr(request, 'single_speaker_input', True)
+            and (bool(request.interlocutor_object_id) or not any(request.object_ids)))
+
+
+def visible_to_request(request, item):
+    if item.kind != 'reflection_insight' and not item.event_id.startswith('insight:'):
+        return True
+    return allows_derived(request) and (item.object_id or '') == (request.interlocutor_object_id or '')
+
+
 class MemoryShell:
     """09 薄壳：主流程只依赖此端口，内部适配可替换后端。"""
 
     name = "memory-shell"
+    supports_derived_scope = True
 
     def __init__(self, backend: MemoryBackendPort) -> None:
         self._backend = backend
@@ -64,6 +77,7 @@ class MemoryShell:
         anchor_event_ids: tuple[str, ...] = (),
         _candidate_mode: bool = False,
         _trace=None,
+        _derived_request=None,
     ) -> Sequence[RecalledFragment]:
         context_object = interlocutor_object_id or object_id
         store = self.reflection_store
@@ -94,8 +108,23 @@ class MemoryShell:
             level=level,
             anchor_event_ids=tuple(dict.fromkeys((*anchor_event_ids, *positive))),
         )
-        if getattr(self._backend, 'supports_derived', False) and not self.supports_derived:
-            options['include_derived'] = False
+        if _derived_request is not None:
+            allow_derived = allows_derived(_derived_request)
+            owner = _derived_request.interlocutor_object_id
+        else:
+            # A direct, explicitly targeted lookup is independent of conversation assembly.
+            allow_derived = bool(context_object) or len(requested) <= 1
+            owner = context_object or (requested[0] if requested else None)
+        separate_owner = owner if not requested else None
+        # Older engines cannot search a specific person's derived material
+        # independently. Keep the ordinary search broad and use the local fallback.
+        semantic_derived = self.supports_derived and (
+            not separate_owner or getattr(self._backend, 'supports_derived_scope', False))
+        if getattr(self._backend, 'supports_derived', False):
+            if not allow_derived or not semantic_derived:
+                options['include_derived'] = False
+            elif separate_owner:
+                options['derived_object_id'] = separate_owner
         trace = getattr(self._backend, 'recall_with_lanes', None)
         if self.backend_quarantined(subject_id):
             fragments = ()
@@ -106,6 +135,8 @@ class MemoryShell:
             fragments = tuple(fragments)
         else:
             fragments = tuple(self._backend.recall(subject_id, query, **options))
+        if _derived_request is not None:
+            fragments = tuple(x for x in fragments if visible_to_request(_derived_request, x))
         if hasattr(store, 'current_fragments'):
             fragments = store.current_fragments(subject_id, fragments)
         elif self.supports_derived:
@@ -146,8 +177,9 @@ class MemoryShell:
         if store is not None:
             try:
                 quota = min(cap, max(1, int(cap * float(param('REFLECTION_RECALL_RATIO'))))) if cap else 0
-                insights = () if self.supports_derived or self.backend_quarantined(subject_id) else store.recall_insights(subject_id, query, context_object, quota,
-                                               allowed_objects=object_ids if not context_object else ())
+                insights = ()
+                if allow_derived and not semantic_derived and not self.backend_quarantined(subject_id):
+                    insights = store.recall_insights(subject_id, query, owner, quota)
                 if insights:
                     result = result[:max(0, cap - len(insights))]
                     # 在旧经历之间留少量新认识的位置，避免全放尾部后被组装预算裁掉。
@@ -194,12 +226,12 @@ class MemoryShell:
             return dict(result, fragments=safe, lanes={}, truncated=True)
         return dict(result, fragments=safe)
 
-    def traced_candidates(self, request):
+    def traced_candidates(self, request, *, derived_request=None):
         trace = {}
         fragments = self.recall(request.subject_id, request.query_text, object_ids=request.object_ids,
                                 interlocutor_object_id=request.interlocutor_object_id,
                                 level=request.level, limit=request.candidate_limit,
-                                _candidate_mode=True, _trace=trace)
+                                _candidate_mode=True, _trace=trace, _derived_request=derived_request or request)
         return fragments, trace
 
     def recall_candidates(self, request):
@@ -208,7 +240,7 @@ class MemoryShell:
                            object_ids=request.object_ids,
                            interlocutor_object_id=request.interlocutor_object_id,
                            level=request.level, limit=request.candidate_limit,
-                           _candidate_mode=True)
+                           _candidate_mode=True, _derived_request=request)
 
     def prepare_recall(self, subject_id, query, object_id):
         """Explicit read-only backend capability; never falls back to reinforcing recall."""

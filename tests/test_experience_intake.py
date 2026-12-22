@@ -115,6 +115,10 @@ def test_self_and_people_select_matched_versions_without_forcing_full_text(host,
     world = InProcessPersonalWorld(SubjectRepository(tmp_path/'subject.sqlite3'), reflection_store=host.store)
     personal = PersonalWorldSource(world)
     person = PersonExperienceSource(None, reflection_store=host.store)
+    # Cues rank self experience first, but a body match still works for self.
+    other = AssemblyContext('s','改期定在哪天',speaker=AssemblySpeaker('p','甲',status='confirmed'))
+    assert [item.content for item in personal.load(other).fragments] == [full]
+    assert not person.load(other).fragments
     for grade, text in ((800,full),(400,brief),(200,essence)):
         speaker = AssemblySpeaker('p','甲',status='confirmed')
         ctx = AssemblyContext('s','推迟一小时',speaker=speaker,portrait_budget_chars=grade)

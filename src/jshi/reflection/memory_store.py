@@ -26,6 +26,7 @@ _LOCAL = """(CASE WHEN NOT json_valid(details) THEN 0
              ELSE json_extract(details,'$.origin.space_id')=?
               AND json_extract(details,'$.origin.run_purpose')=?
               AND length(json_extract(details,'$.origin.run_id'))>0 END)"""
+_DELIVERED = ('sent', 'text_dispatched', 'played')
 
 
 def dump(value):
@@ -331,11 +332,16 @@ class ReflectionMemoryStore:
         return max(0, int(param('REFLECTION_OBSERVATIONS')) - active)
 
     def _prune(self, db, subject):
-        # Unfinished follow-through and undispatched ratings are still live.
+        # Even with a single evaluation slot, retain the adjacent pair and any
+        # original correction still needed to verify a pending review.
         db.execute(f"DELETE FROM observations WHERE subject=? AND stage='done' AND recheck=0 AND {_LOCAL} "
-                   "AND id NOT IN (SELECT observation FROM inner_rating_exports WHERE subject=?) AND id NOT IN "
+                   "AND id NOT IN (SELECT observation FROM inner_rating_exports WHERE subject=?) "
+                   "AND run_id NOT IN (SELECT json_extract(outcome,'$.recall_followup.run_id') FROM observations "
+                   "WHERE subject=? AND (stage!='done' OR recheck=1) AND json_valid(outcome) "
+                   "AND json_extract(outcome,'$.recall_followup.run_id') IS NOT NULL) AND id NOT IN "
                    f"(SELECT id FROM observations WHERE subject=? AND {_LOCAL} ORDER BY id DESC LIMIT ?)",
-                   (subject, *self._local, subject, subject, *self._local, int(param('REFLECTION_OBSERVATIONS'))))
+                   (subject, *self._local, subject, subject, subject, *self._local,
+                    max(2, int(param('REFLECTION_OBSERVATIONS')))))
 
     def observe_run(self, batch, visible):
         """The single authoritative record for new recall runs, including empty runs."""
@@ -361,6 +367,7 @@ class ReflectionMemoryStore:
                    'backend': next((q.get('backend') for q in getattr(batch, 'lineage', ()) if q.get('backend')), None),
                    'feedback_enabled': bool(param('RECALL_FEEDBACK_ENABLED')),
                    'policy_version': request.policy_version, 'session_id': request.session_id,
+                   'single_speaker_input': getattr(request, 'single_speaker_input', False),
                    'mode': request.mode, 'origin': origin(self.path)}
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -395,8 +402,10 @@ class ReflectionMemoryStore:
     @staticmethod
     def _directed(outcome):
         ratings = outcome.get('main_ratings') or {}
-        return bool(ratings.get('coverage') in ('missing', 'thin') or ratings.get('gap_query')
-                    or any(i.get('misleading') for i in ratings.get('items', ()) if isinstance(i, dict)))
+        return bool(outcome.get('recall_followup') or outcome.get('delivery_conflict')
+                    or ratings.get('coverage') in ('missing', 'thin')
+                    or ratings.get('gap_query')
+                    or any(i.get('misleading') is True for i in ratings.get('items', ()) if isinstance(i, dict)))
 
     @staticmethod
     def _sample(row, outcome):
@@ -411,13 +420,34 @@ class ReflectionMemoryStore:
 
     def _record_outcome(self, db, row, outcome, *, response=False):
         """Keep a late receipt on the original observation, even during a deeper review."""
-        if json.loads(dump(outcome)) == json.loads(row['outcome']):
+        before = json.loads(row['outcome'])
+        if json.loads(dump(outcome)) == before:
             return False
         stage, recheck = row['stage'], row['recheck']
+        if outcome.get('recall_followup') and before.get('recall_followup') != outcome['recall_followup']:
+            # Supersede unfinished synthesis only for this observation. A blind
+            # result or an older reprocessing pass cannot commit over new evidence.
+            db.execute("""UPDATE thought_jobs SET done=1 WHERE subject=? AND done=0
+                          AND mode='review_behavior_result' AND theme=?""",
+                       (row['subject'], 'recall-selection-' + row['run_id']))
+            if stage in ('reprocess', 'compare'):
+                stage, recheck = 'done', 1
+                db.execute("UPDATE observations SET proposals='[]',candidate_ids='[]' WHERE id=?", (row['id'],))
+        delivery = outcome.get('delivery_status')
+        if delivery and delivery != before.get('delivery_status'):
+            if delivery in _DELIVERED or delivery == 'unknown':
+                outcome.pop('delivery_conflict', None)
+            elif stage == 'done' and json.loads(row['inquiry']).get('feedback_skipped') == 'selection_agrees':
+                outcome['delivery_conflict'] = True
+                response = True
         if response and stage == 'done' and row['evaluation'] == '{}' and self._directed(outcome):
             # Expiry of the outcome wait or a previous sampling skip cannot hide a late correction.
             stage = 'waiting'
             outcome.pop('evaluation_skipped', None)
+            inquiry = json.loads(row['inquiry'])
+            if 'feedback_skipped' in inquiry:
+                inquiry['previous_feedback_skip'] = inquiry.pop('feedback_skipped')
+                db.execute('UPDATE observations SET inquiry=? WHERE id=?', (dump(inquiry), row['id']))
         if stage == 'waiting' and response:
             stage = 'evaluate' if evaluation_enabled(row) else 'done'
             if stage == 'evaluate' and json.loads(row['details']).get('assembly'):
@@ -426,8 +456,11 @@ class ReflectionMemoryStore:
                 stage = 'done'
                 outcome['evaluation_skipped'] = 'not_sampled'
             if stage == 'evaluate' and not self._open_slots(db, row['subject']):
-                stage = 'done'
-                outcome['evaluation_skipped'] = 'queue_capacity'
+                if outcome.get('recall_followup') or outcome.get('delivery_conflict'):
+                    stage = 'waiting'  # 有定向补证的原轮留在原队列，等有空位再开始。
+                else:
+                    stage = 'done'
+                    outcome['evaluation_skipped'] = 'queue_capacity'
         elif stage in ('done', 'reprocess', 'compare') and row['evaluation'] != '{}':
             recheck = 1
         db.execute("UPDATE observations SET outcome=?,stage=?,recheck=?,"
@@ -435,6 +468,129 @@ class ReflectionMemoryStore:
                    "retry_count=CASE WHEN stage='evaluate' THEN 0 ELSE retry_count END WHERE id=?",
                    (dump(outcome), stage, recheck, row['id']))
         return True
+
+    def _reviewable(self, row, *, quote_source=False):
+        from .inquiry_sources import local_origin
+        details = json.loads(row['details'])
+        source = details.get('origin')
+        # 本轮不需要查记忆，仍可能有人明确纠正上一轮。只接受原话，禁用轮自身不能送评。
+        eligible = evaluation_enabled(row) or (quote_source and row['status'] == 'disabled')
+        return (row['activity_id'] and row['run_id'] and row['created'] > 0 and eligible
+                and details.get('mode') == 2 and isinstance(source, dict)
+                and local_origin(self.path.parent, row['subject'], source)
+                and not self.withdrawal_policy.intersects(row['subject'], (
+                    row['activity_id'], row['run_id'], details.get('input_revision'), details,
+                    json.loads(row['outcome']), json.loads(row['payload']))))
+
+    def _followup(self, db, current, outcome):
+        """仅用相邻两轮的可核对关联选题。纠正线索本身不能证明旧回忆有错。"""
+        ratings = outcome.get('main_ratings') or {}
+        quote = ratings.get('previous_correction')
+        conflicts = {i['ref'] for i in ratings.get('items', ()) if isinstance(i, dict) and current['status'] != 'disabled'
+                     and i.get('misleading') is True and i.get('ref') in outcome.get('model_visible_ids', ())}
+        if not (quote or conflicts):
+            return
+        details = json.loads(current['details'])
+        text = details.get('input_text') or ''
+        if not (isinstance(quote, str) and 2 <= len(quote) <= 100 and quote == quote.strip() and quote in text):
+            quote = ''
+        if (not (quote or conflicts) or not current['object_id'] or not details.get('session_id')
+                or not details.get('single_speaker_input') or not self._reviewable(current, quote_source=bool(quote))):
+            return
+        # 先取紧邻轮再核对人、会话和活动，绝不越过中间一轮找更早的同一人。
+        prior = db.execute("""SELECT * FROM observations WHERE subject=? AND id<? AND run_id!=''
+                              ORDER BY id DESC LIMIT 1""", (current['subject'], current['id'])).fetchone()
+        if (not prior or prior['object_id'] != current['object_id'] or not self._reviewable(prior)
+                or prior['activity_id'] == current['activity_id']
+                or not 0 < current['created'] - prior['created'] <= float(param('RECALL_EVALUATION_WINDOW_SECONDS'))
+                or current['created'] > time.time()):
+            return
+        previous = json.loads(prior['details'])
+        if (not previous.get('single_speaker_input') or previous.get('session_id') != details['session_id']
+                or previous['origin'] != details['origin']
+                or db.execute("""SELECT 1 FROM observations WHERE subject=? AND run_id!=''
+                    AND id NOT IN (?,?) AND (activity_id IN (?,?) OR created BETWEEN ? AND ?) LIMIT 1""",
+                    (current['subject'], prior['id'], current['id'], prior['activity_id'], current['activity_id'],
+                     prior['created'], current['created'])).fetchone()):
+            return
+        original = json.loads(prior['outcome'])
+        common = conflicts.intersection(original.get('model_visible_ids', ()))
+        if (not (quote or common) or original.get('delivery_status') not in _DELIVERED
+                or not any(i.get('channel') == 'verbal' and (i.get('text') or '').strip()
+                           for i in original.get('planned_response', ()) if isinstance(i, dict))):
+            return
+        ref = dict(kind='previous_correction' if quote else 'misleading', run_id=current['run_id'],
+                   activity_id=current['activity_id'], input_id=details.get('input_revision'))
+        if quote:
+            ref.update(start=text.index(quote), length=len(quote), created=current['created'])
+        else:
+            ref['event_ids'] = sorted(common)
+        return prior, ref
+
+    def _link_followup(self, db, current, outcome):
+        match = self._followup(db, current, outcome)
+        if match:
+            prior, ref = match
+            original = json.loads(prior['outcome'])
+            original.update(recall_followup=ref, sampling='directed')
+            self._record_outcome(db, prior, original, response=True)
+
+    def followup_quote(self, task):
+        """后续核对才按原件截取引文。来源失效、歧义、撤回或换轮时不提供。"""
+        ref = json.loads(task['outcome']).get('recall_followup') or {}
+        if ref.get('kind') != 'previous_correction':
+            return ''
+        with self.connect() as db:
+            db.execute('BEGIN')
+            current = db.execute('SELECT * FROM observations WHERE subject=? AND run_id=?',
+                                 (task['subject'], ref['run_id'])).fetchone()
+            match = current and self._followup(db, current, json.loads(current['outcome']))
+            if (not match or match[1] != ref or any(match[0][key] != task[key]
+                    for key in ('id', 'run_id', 'activity_id', 'outcome'))):
+                return ''
+            text = json.loads(current['details'])['input_text']
+            return text[ref['start']:ref['start'] + ref['length']]
+
+    def followup_event(self, task):
+        """Expose a verified later statement as a distinct original, never as a recalled hit."""
+        ref = json.loads(task['outcome']).get('recall_followup') or {}
+        ident = ref.get('input_id')
+        if not isinstance(ident, str) or not ident or not ref.get('created'):
+            return None
+        quote = self.followup_quote(task)
+        if quote:
+            return dict(event_id=ident, content=quote, kind='later_user_statement',
+                        object_id=task['object_id'], query_object_role='interlocutor',
+                        occurred_at=datetime.fromtimestamp(ref['created']).astimezone().isoformat())
+
+    def link_cognition_revision(self, record, cognition):
+        """人工修订只指向该认知的唯一原活动，不按时间猜测受影响的其他轮。"""
+        if (record.subject_id != cognition.subject_id or record.event_type != 'epistemic_transition'
+                or record.content.get('cognitive_content_id') != cognition.id
+                or record.content.get('to') not in ('revised', 'rejected')
+                or not cognition.activity_id or not record.id
+                or record.created_at.utcoffset() is None or cognition.created_at.utcoffset() is None
+                or not cognition.created_at <= record.created_at or record.created_at.timestamp() > time.time()
+                or self.withdrawal_policy.intersects(record.subject_id, (record.id, record.source_ids,
+                    record.content.get('segment_id'), cognition.id, cognition.source_ids))):
+            return
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            matches = db.execute("""SELECT * FROM observations WHERE subject=? AND activity_id=?
+                AND run_id!='' LIMIT 2""", (record.subject_id, cognition.activity_id)).fetchall()
+            if len(matches) != 1 or not self._reviewable(matches[0]):
+                return
+            prior = matches[0]
+            if (prior['created'] > cognition.created_at.timestamp()
+                    or record.created_at.timestamp() - prior['created'] > float(param('RECALL_EVALUATION_WINDOW_SECONDS'))):
+                return
+            original = json.loads(prior['outcome'])
+            if original.get('recall_followup'):
+                return
+            original.update(sampling='directed', recall_followup=dict(
+                kind='epistemic_revision', record_id=record.id, cognition_ref=cognition.id,
+                segment_id=record.content.get('segment_id')))
+            self._record_outcome(db, prior, original, response=True)
 
     def link_run_outcome(self, run_id, plan, ratings):
         if not run_id:
@@ -449,6 +605,7 @@ class ReflectionMemoryStore:
                            note='回应计划不等于交付；模型使用声明不等于真实有效')
             if not self._record_outcome(db, row, outcome, response=True):
                 return
+            self._link_followup(db, row, outcome)
             for ident in outcome.get('model_visible_ids', ()):
                 if ident.startswith('insight:'):
                     db.execute('UPDATE insights SET last_used=? WHERE subject=? AND id=?',
@@ -476,7 +633,12 @@ class ReflectionMemoryStore:
                                   (activity_id, *self._local)).fetchall():
                 outcome = json.loads(row['outcome'])
                 outcome['delivery_status'] = status
-                self._record_outcome(db, row, outcome)
+                if self._record_outcome(db, row, outcome) and status in _DELIVERED:
+                    # 播放回执可能比下一轮认知更晚到达。
+                    following = db.execute("""SELECT * FROM observations WHERE subject=? AND id>?
+                        AND run_id!='' ORDER BY id LIMIT 1""", (row['subject'], row['id'])).fetchone()
+                    if following:
+                        self._link_followup(db, following, json.loads(following['outcome']))
 
     def note_working_result(self, run_id, committed):
         if not run_id:
@@ -497,7 +659,7 @@ class ReflectionMemoryStore:
         # Keep just the inputs that affect scoring, never a second copy of the plan.
         outcome = json.loads(observation.get('outcome') or '{}')
         value['reviewed_outcome'] = {k: outcome[k] for k in ('response_status', 'delivery_status',
-                                     'main_ratings', 'model_visible_ids') if k in outcome}
+                                     'main_ratings', 'model_visible_ids', 'recall_followup') if k in outcome}
         with self.connect(connection) as db:
             if observation.get('recheck'):
                 previous = json.loads(observation['evaluation'])
@@ -515,9 +677,12 @@ class ReflectionMemoryStore:
     def _finish_evaluation(self, task, answer, reviewed_ids, owner, *, question=None, reprocess=False):
         """Commit one version, its feedback and its existing downstream handoffs together."""
         subject, ident = task['subject'], task['id']
-        if task.get('recheck') and json.loads(task['evaluation']).get('needs_reprocess'):
-            # A revised rating alone doesn't warrant a second deep review of the same originals.
-            reprocess = False
+        if task.get('recheck'):
+            previous = json.loads(task['evaluation'])
+            followup = json.loads(task['outcome']).get('recall_followup')
+            if previous.get('needs_reprocess') and followup == previous.get('reviewed_outcome', {}).get('recall_followup'):
+                # A revised rating alone doesn't warrant a second synthesis.
+                reprocess = False
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             # A receipt can arrive during inference. Never commit a verdict on a stale snapshot.
@@ -577,34 +742,39 @@ class ReflectionMemoryStore:
         """Compatibility inspection, including jobs temporarily held for retry."""
         return self.next_recall(subject, force=True)
 
-    def next_recall(self, subject, *, now=None, force=False):
+    def next_recall(self, subject, *, now=None, force=False, continuing=False, skip_inquiry=False):
         """Resume work in progress, then alternate oldest and newest evaluations."""
         now = time.time() if now is None else now
         cutoff = now - float(param('RECALL_OUTCOME_WAIT_SECONDS'))
         with self.connect() as db:
             # No payload scan or write lock on a normal idle poll.
             due = db.execute(f"""
-                SELECT id,stage,run_id,status,details FROM observations o WHERE subject=? AND {_LOCAL} AND (
+                SELECT id,stage,run_id,status,details,outcome FROM observations o WHERE subject=? AND {_LOCAL} AND (
                    (stage!='done' AND run_id!='' AND (status IN ('disabled','empty_query')
                        OR json_extract(details,'$.mode')=1))
-                   OR (stage='waiting' AND created<=?)
+                   OR (stage='waiting' AND (created<=? OR json_extract(outcome,'$.sampling')='directed'))
                    OR (stage='done' AND recheck=1 AND NOT EXISTS (
                        SELECT 1 FROM inner_rating_exports e WHERE e.observation=o.id)))
                 ORDER BY created,id
             """, (subject, *self._local, cutoff)).fetchall()
+            if due:
+                # Serialize admission with foreground outcomes, not with idle polling.
+                db.execute('BEGIN IMMEDIATE')
             slots = self._open_slots(db, subject) if due else 0
             for item in due:
-                if not evaluation_enabled(item) or (item['stage'] == 'waiting' and not self._sample(item, {})):
-                    db.execute("UPDATE observations SET stage='done',recheck=0 WHERE id=? AND subject=?",
-                               (item['id'], subject))
+                if not evaluation_enabled(item) or (item['stage'] == 'waiting'
+                        and not self._sample(item, json.loads(item['outcome']))):
+                    db.execute("UPDATE observations SET stage='done',recheck=0 WHERE id=? AND subject=? "
+                               "AND stage=? AND outcome=?", (item['id'], subject, item['stage'], item['outcome']))
                 elif not slots:
                     continue  # retain overdue originals, including those awaiting a recheck
                 elif item['stage'] == 'waiting':
                     # The outcome wait has ended, not the usefulness of the experience.
                     slots -= db.execute("UPDATE observations SET stage='evaluate',"
-                                        "details=json_set(details,'$.wait_expired',1) "
-                                        "WHERE id=? AND subject=? AND stage='waiting' AND created<=?",
-                                        (item['id'], subject, cutoff)).rowcount
+                                        "details=CASE WHEN created<=? AND json_extract(outcome,'$.sampling') IS NULL "
+                                        "THEN json_set(details,'$.wait_expired',1) ELSE details END "
+                                        "WHERE id=? AND subject=? AND stage='waiting' AND outcome=?",
+                                        (cutoff, item['id'], subject, item['outcome'])).rowcount
                 else:
                     slots -= db.execute("UPDATE observations SET stage='evaluate' WHERE id=? AND subject=? "
                                         "AND stage='done' AND recheck=1 AND NOT EXISTS "
@@ -615,10 +785,13 @@ class ReflectionMemoryStore:
             row = db.execute("SELECT * FROM observations WHERE id=(SELECT id FROM observations "
                              "WHERE subject=? AND stage IN ('evaluate','reprocess','compare') "
                              f"AND {_LOCAL} AND (? OR deep_owner!='discovery') AND (? OR (retry_after<=? AND retry_count<?)) "
+                             "AND (?=0 OR stage!='evaluate' OR recheck=1 OR inquiry!='{}') "
+                             "AND (?=0 OR stage!='evaluate' OR recheck=1 OR run_id='' "
+                             "OR coalesce(json_extract(details,'$.assembly'),'{}')='{}' OR json_extract(inquiry,'$.done')=1) "
                              "ORDER BY stage='evaluate', CASE WHEN stage!='evaluate' THEN id END, "
                              f"created {order}, id {order} LIMIT 1)",
                              (subject, *self._local, int(self.discovery_supported), int(force), now,
-                              backlog.MAX_ATTEMPTS)).fetchone()
+                              backlog.MAX_ATTEMPTS, int(continuing), int(skip_inquiry))).fetchone()
         return dict(row) if row else None
 
     @contextmanager
@@ -822,7 +995,10 @@ class ReflectionMemoryStore:
                     db.execute('UPDATE pressure SET rank=? WHERE subject=? AND id=?', (rank, subject, ident))
                 total = db.execute('SELECT COALESCE(SUM(bytes),0) FROM pressure WHERE subject=? AND bucket=?',
                                    (subject, bucket)).fetchone()[0]
-                for row in db.execute('SELECT id,bytes FROM pressure WHERE subject=? AND bucket=? ORDER BY rank DESC,created',
+                # 尚待补入的纠错优先留在原桶，不能突破硬上限或改变模型给出的相对名次。
+                for row in db.execute("""SELECT id,bytes FROM pressure WHERE subject=? AND bucket=?
+                        ORDER BY EXISTS(SELECT 1 FROM memory_deferred d WHERE d.subject=pressure.subject
+                            AND d.id=pressure.id AND json_extract(d.choice,'$.correction')=1), rank DESC,created""",
                                       (subject, bucket)).fetchall():
                     if total <= int(param('REFLECTION_PRESSURE_BYTES')):
                         break

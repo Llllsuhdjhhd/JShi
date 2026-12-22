@@ -618,6 +618,10 @@ class Rems3MemoryBackend:
                 self._experience_refresh_queue.task_done()
 
     @property
+    def supports_derived_scope(self) -> bool:
+        return bool(getattr(self._pipeline, "supports_derived_scope", False))
+
+    @property
     def supports_derived(self) -> bool:
         engine = getattr(self, "_pipeline", None)
         return not getattr(self, "_semantic_disabled", False) and callable(
@@ -660,6 +664,7 @@ class Rems3MemoryBackend:
         level: int = 1,
         anchor_event_ids: tuple[str, ...] = (),
         include_derived: bool = True,
+        derived_object_id: str | None = None,
         _lanes: dict | None = None,
     ) -> Sequence[RecalledFragment]:
         options = dict(
@@ -675,6 +680,11 @@ class Rems3MemoryBackend:
         )
         if self.supports_derived:
             options["interlocutor_object_id"] = interlocutor_object_id
+            if derived_object_id:
+                if self.supports_derived_scope:
+                    options["derived_object_id"] = derived_object_id
+                else:
+                    include_derived = False
             # Without an explicit speaker, several mentioned people are ambiguous.
             options["include_derived"] = bool(include_derived and (
                 interlocutor_object_id or len(options["object_ids"]) <= 1

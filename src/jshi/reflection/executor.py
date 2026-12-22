@@ -12,7 +12,7 @@ from jshi.core.params import introspection_enabled, reflection_param as param
 from jshi.models import ModelRequest
 from jshi.models.review_budget import ReviewDeferred, reviewing
 from jshi.skill.base import SkillError
-from .memory_store import dump, similarity
+from .memory_store import _DELIVERED, dump, similarity
 from .thoughts import RecallEvaluationThought, RecallReprocessingThought, SituationReviewThought
 from . import situation as situation_review, inquiry, retention
 from .result_evaluation import ReflectionResultEvaluator
@@ -59,6 +59,7 @@ class ReflectionExecutor:
         self._next_index = {}
         self._next_discovery = {}
         self._inquiry_resume = {}
+        self._handoffs = set()
         self._ratings_due = set()
         if hasattr(self.legacy, 'should_yield'):
             self.legacy.should_yield = lambda: (self._active_stop or self._stop).is_set() or self._busy()
@@ -179,7 +180,7 @@ class ReflectionExecutor:
                 self.audit(subject_id, 'yield', {'reason': budget.deferred})
                 return False
             finally:
-                if budget.deferred:
+                if budget.deferred and budget.deferred != 'inquiry_hourly_limit':
                     # A pre-dispatch interruption isn't a failed model call. Retry
                     # after one quiet period, without burning a full work interval.
                     self._resume_after[subject_id] = now + float(param('REFLECTION_IDLE_SECONDS'))
@@ -198,13 +199,10 @@ class ReflectionExecutor:
         if not force and not confirmation and now < max(self._retry_after.get(subject_id, 0),
                                                         self._resume_after.get(subject_id, 0)):
             return False
-        pending = self.store.pending(subject_id) if force else self.store.next_recall(subject_id, now=now)
-        continuing = subject_id in self._resume_after or (pending and (
-            pending['stage'] != 'evaluate' or pending.get('inquiry', '{}') != '{}')) or (
-            self.inner.supported and self.inner.questions.has_pending(subject_id))
-        if not force and not confirmation and (now - self._last_input < float(param('REFLECTION_IDLE_SECONDS'))
-                          or (not continuing and now - self.store.last_run(subject_id) < float(param('REFLECTION_INTERVAL_SECONDS')))):
+        if not force and not confirmation and now - self._last_input < float(param('REFLECTION_IDLE_SECONDS')):
             return False
+        early = (not force and not confirmation and subject_id not in self._resume_after
+                 and now - self.store.last_run(subject_id) < float(param('REFLECTION_INTERVAL_SECONDS')))
         if not self._lock.acquire(blocking=False):
             return False
         self._resume_after.pop(subject_id, None)
@@ -220,19 +218,42 @@ class ReflectionExecutor:
                 if through >= revision:
                     scene.finish_place_confirmation(subject_id, place, through)
                 return True
+            paused = self._inquiry_resume.get(subject_id, 0) > now
+            generic = self.store.pending_thought(subject_id, skip_inquiry=paused or not param('REFLECTION_INQUIRY_ENABLED'))
+            task = self.store.pending(subject_id) if force and not paused else self.store.next_recall(
+                subject_id, now=now, force=force, continuing=early, skip_inquiry=paused)
+            if early:
+                # A checkpoint admits only its own continuation, never a fresh topic
+                # or another source from the round-robin scheduler.
+                if generic and ((generic['mode'] == 'inquiry' and json.loads(generic['payload']).get('inquiry'))
+                                or (generic['mode'] == 'review_behavior_result' and generic['theme'].startswith('recall-'))):
+                    self.checkpoint()
+                    self.store.ran(subject_id, now)
+                    self._generic(subject_id, generic)
+                    return True
+                if task:
+                    self.checkpoint()
+                    self.store.ran(subject_id, now)
+                    return self._recall_stage(subject_id, task, now)
+                if subject_id in self._handoffs:
+                    from . import person_review
+                    review = person_review.pending(self, subject_id, reflection_only=True)
+                    if review:
+                        self.checkpoint()
+                        self.store.ran(subject_id, now)
+                        situation_review.review(self, subject_id, review)
+                        return True
+                    self._handoffs.discard(subject_id)
+                if self.inner.supported and self.inner.questions.has_pending(subject_id):
+                    self.checkpoint()
+                    self.store.ran(subject_id, now)
+                    self.inner.drain(subject_id, checkpoint=self.checkpoint)
+                    return True
+                return False
             if now >= self._next_index.get(subject_id, 0):
                 self._next_index[subject_id] = now + 60
                 retention.maintain(self.store, subject_id, now)
                 self._publish(subject_id)
-            generic = self.store.pending_thought(subject_id)
-            task = self.store.pending(subject_id) if force else self.store.next_recall(subject_id, now=now)
-            paused = self._inquiry_resume.get(subject_id, 0) > now
-            if paused and task and task['stage'] == 'evaluate' and not task['recheck'] and (
-                    json.loads(task['details']).get('assembly') and not json.loads(task['inquiry']).get('done')):
-                task = None
-            if paused or not param('REFLECTION_INQUIRY_ENABLED'):
-                if generic and generic['mode'] == 'inquiry':
-                    generic = self.store.pending_thought(subject_id, skip_inquiry=True)
             if (not paused and not generic and (not task or not force and task['stage'] == 'evaluate' and task['inquiry'] == '{}')
                     and param('REFLECTION_INQUIRY_ENABLED') and now >= self._next_discovery.get(subject_id, 0)):
                 self._next_discovery[subject_id] = now + 3 * float(param('REFLECTION_INTERVAL_SECONDS'))
@@ -435,9 +456,18 @@ class ReflectionExecutor:
                  if task['created'] <= s.occurred_at.timestamp() <= task['created'] + float(param('RECALL_EVALUATION_WINDOW_SECONDS'))
                  and (not task.get('run_id') or task.get('activity_id') in s.source_ids
                       or (s.actor_object_id in scope and similarity(task['query'], s.text_raw or '') >= 0.2))]
+        receipt = json.loads(task.get('outcome', '{}'))
+        followup = receipt.get('recall_followup') or {}
+        if followup.get('kind') == 'previous_correction':
+            if reprocess:
+                event = self.store.followup_event(task)
+                if event and selected and not any(e['event_id'] == event['event_id'] for e in selected):
+                    selected.append(event)
+            elif quote := self.store.followup_quote(task):
+                after.insert(0, '同一说话人的后续原话（待核对）' + quote)
         outcome = '\n'.join(after)[:budget // 2]
         return {'question': task['query'], 'events': selected, 'subsequent_exchange': outcome,
-                'main_cognition': json.loads(task.get('outcome', '{}')),
+                'main_cognition': receipt,
                 'note': '返回的候选不等于主认知真正使用；缺少结果证据时只评价相关性。'}
 
     def _publish(self, subject):
@@ -450,6 +480,62 @@ class ReflectionExecutor:
                 logger.exception('derived memory index pending, will resume from durable receipts')
                 return {'status': 'pending'}
         return {'status': 'unavailable'}
+
+    def _feedback_skip(self, state, outcome, task):
+        """A blind selection is not an outcome rating. Only close routine, resolved cases."""
+        if (self.store._directed(outcome) or task['recheck']
+                or outcome.get('delivery_status') and outcome['delivery_status'] not in _DELIVERED):
+            return ''
+        if state.get('stop') == 'budget_exceeded':
+            return 'budget_exceeded'
+        if not json.loads(task['payload']) and not state.get('proposals') and state.get('stop') in (
+                'irrelevant', 'forbidden', 'no_new_evidence', 'missing_input'):
+            return 'no_material'
+        selection = state.get('comparison')
+        if (selection and selection['budget'] is not None and selection['actual'] is not None
+                and state.get('stop') in ('enough', 'irrelevant') and not state.get('searches')):
+            actual = set(selection['actual'])
+            if actual == set(selection['selected_ids']) or (
+                    selection['alternative_ids'] and actual == set(selection['alternative_ids'])):
+                return 'selection_agrees'
+        return ''
+
+    def _save_blind_step(self, db, subject, task, state, items):
+        # Caller holds BEGIN IMMEDIATE. Receipts may advance during a model call.
+        # The original input, ownership, candidates, budget and checkpoint may not.
+        row = db.execute("SELECT * FROM observations WHERE subject=? AND id=? AND stage='evaluate'",
+                         (subject, task['id'])).fetchone()
+        if not row or any(row[key] != task[key] for key in (
+                'run_id', 'activity_id', 'created', 'object_id', 'scope', 'query', 'details', 'payload',
+                'status', 'deep_owner', 'inquiry', 'recheck')):
+            return False
+        outcome = json.loads(row['outcome'])
+        if 'comparison' in state:
+            state['comparison']['actual'] = (outcome.get('model_visible_ids')
+                                             if outcome.get('response_status') == 'planned' else None)
+        stage = 'evaluate'
+        if state['done']:
+            if reason := self._feedback_skip(state, outcome, task):
+                state['feedback_skipped'] = reason
+                stage = 'done'
+            if items and outcome.get('recall_followup'):
+                # Keep the blind finding, but let the review with newer evidence
+                # own synthesis. A pre-correction answer may already be obsolete.
+                state['proposal_held'] = 'later_evidence'
+                items.clear()
+            if items:
+                state['submitted_ids'] = [i['id'] for i in items]
+            if items or state.get('searches') or self.store._directed(outcome):
+                db.execute('DELETE FROM inquiry_sampling WHERE subject=?', (subject,))
+            elif state.get('decision') in ('irrelevant', 'enough'):
+                db.execute("""INSERT INTO inquiry_sampling VALUES(?,1)
+                    ON CONFLICT(subject) DO UPDATE SET quiet=min(24,quiet+1)""", (subject,))
+            if stage == 'done':
+                db.execute("""INSERT INTO schedules(subject,last_run,prefer_recent) VALUES(?,0,1)
+                    ON CONFLICT(subject) DO UPDATE SET prefer_recent=1-prefer_recent""", (subject,))
+        db.execute("UPDATE observations SET inquiry=?,stage=?,retry_count=0,retry_after=0 WHERE subject=? AND id=?",
+                   (dump(state), stage, subject, task['id']))
+        return True
 
     def _investigate(self, subject, task, job=None):
         self._record_activity_id = task.get('activity_id') or 'reflection-inquiry-' + str(task.get('id', ''))
@@ -471,25 +557,12 @@ class ReflectionExecutor:
                 saved = db.execute("""UPDATE thought_jobs SET payload=?,done=? WHERE subject=? AND id=?
                     AND done=0 AND payload=?""",
                     (dump(dict(task, inquiry=state, retries=0)), int(state['done']), subject, job['id'], job['payload']))
+                if not saved.rowcount:
+                    return
             else:
                 theme = 'selection-' + task['run_id']
-                saved = db.execute("""UPDATE observations SET inquiry=?,retry_count=0,retry_after=0
-                    WHERE subject=? AND id=? AND stage='evaluate' AND inquiry=? AND outcome=?""",
-                    (dump(state), subject, task['id'], task['inquiry'], task['outcome']))
-            if not saved.rowcount:
-                return
-            if state.get('done') and not job:
-                outcome = json.loads(task.get('outcome', '{}'))
-                if (not json.loads(task['payload']) and not items and not self.store._directed(outcome)
-                        and state.get('stop') in ('irrelevant', 'forbidden', 'no_new_evidence', 'missing_input')):
-                    # Nothing was shown and independent inquiry found nothing to verify.
-                    db.execute("UPDATE observations SET stage='done' WHERE subject=? AND id=?",
-                               (subject, task['id']))
-                if items or state.get('searches') or self.store._directed(outcome):
-                    db.execute('DELETE FROM inquiry_sampling WHERE subject=?', (subject,))
-                elif state.get('decision') in ('irrelevant', 'enough'):
-                    db.execute("""INSERT INTO inquiry_sampling VALUES(?,1)
-                        ON CONFLICT(subject) DO UPDATE SET quiet=min(24,quiet+1)""", (subject,))
+                if not self._save_blind_step(db, subject, task, state, items):
+                    return
             if items and self.store.enqueue_thought(subject, 'review_behavior_result', {'proposals': items},
                                                      'recall-' + theme, connection=db) is None:
                 raise SkillError('queue full for verified recall proposal')
@@ -497,6 +570,7 @@ class ReflectionExecutor:
             self.audit(subject, 'recall_inquiry', {
                 'observation': None if job else task['id'], 'theme': theme, 'method': state.get('method'),
                 'stop': state.get('stop'), 'finding': state.get('finding'), 'calls': state.get('calls'),
+                'feedback_skipped': state.get('feedback_skipped'),
                 'visible_ids': state.get('source_ids', []),
                 'evidence_ids': list(dict.fromkeys([*state.get('evidence', {}), *state.get('trace_ids', []),
                                                     *task.get('source_ids', [])])),
@@ -521,6 +595,11 @@ class ReflectionExecutor:
         visible = {item['event_id'] for item in materials['events']}
         reprocess = (answer.get('needs_reprocess') is True and bool(str(answer.get('reprocess_reason', '')).strip())
                      and bool(materials['events'])) if task.get('run_id') else True
+        progress = json.loads(task.get('inquiry', '{}'))
+        if reprocess and progress.get('submitted_ids') and not materials['main_cognition'].get('recall_followup'):
+            # The same opportunity has already produced a validated proposal. Keep
+            # the independent outcome feedback, without a second synthesis pass.
+            reprocess = False
         if task.get('deep_owner') == 'discovery':
             question = (self.inner.recall_question(subject, task, materials, answer['reprocess_reason'])
                         if reprocess else None)
@@ -624,6 +703,13 @@ class ReflectionExecutor:
                                     and item.get('source_ids') and all(ref in references for ref in item['source_ids'])]
         events = materials['events']
         candidates = self.result_evaluator.recall_proposals(answer['candidates'], events)
+        followup = materials['main_cognition'].get('recall_followup') or {}
+        if followup.get('kind') == 'previous_correction':
+            # Never synthesize an update from the old version alone, or from
+            # an uncorroborated new utterance after its source was withdrawn.
+            later = {e['event_id'] for e in events if e.get('kind') == 'later_user_statement'}
+            candidates = [c for c in candidates if later.intersection(c['source_ids'])
+                          and set(c['source_ids']).difference(later)]
         # 查询对象可能只是被提及的人。相处经验要求所引事件能归到同一交往对象。
         actors, evidence = {}, {}
         for event in events:
@@ -731,6 +817,9 @@ class ReflectionExecutor:
         committed = self.store.commit_review(subject, task, proposals, decision, base_bytes, update_standard=due)
         if committed is not None:
             admitted, updated, delivered = committed
+            from .experience_intake import ROUTES
+            if any(kind in ROUTES for outlets in delivered.values() for kind in outlets):
+                self._handoffs.add(subject)
             published = self._publish(subject)
             self.audit(subject, 'pressure_comparison', {
                 'index_status': published.get('status'), 'budget': limits, 'choices': decision.choices,

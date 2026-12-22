@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
+from hashlib import sha256
 
 from jshi.core.evidence import origin
 from jshi.core.params import reflection_param as param
@@ -117,6 +118,12 @@ def _expire(db, subject, now):
         AND json_valid(outlets) AND EXISTS (SELECT 1 FROM json_each(outlets) WHERE value='memory')""", (subject, now)).fetchall()
     for row in expired:
         _retire(db, row, '', 'expired', now)
+    # A pending memory can expire while another outlet still owns its receipt.
+    pending = db.execute("""SELECT d.subject,d.id,COALESCE(i.outlets,'[]') AS outlets
+        FROM memory_deferred d LEFT JOIN insights i USING(subject,id)
+        WHERE d.subject=? AND json_extract(d.choice,'$.valid_until')<=?""", (subject, now)).fetchall()
+    for row in pending:
+        _retire(db, row, '', 'expired', now)
 
 
 def synchronize(store, backend, subject, *, full=False):
@@ -199,15 +206,43 @@ def alternatives(store, subject, sample):
     return limits, found[:8]
 
 
+def _defer(db, subject, key, choice, now):
+    tomorrow = (datetime.fromtimestamp(now) + timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    db.execute('INSERT OR REPLACE INTO memory_deferred VALUES(?,?,?,?)',
+               (subject, key, encode(choice), tomorrow.timestamp()))
+
+
+def _sample_version(store, row):
+    # The candidate id alone does not bind its sources or data space.
+    return sha256(encode([store._local[1:], row['payload']]).encode()).hexdigest()
+
+
 def _memory(store, db, subject, row, choice, now, limits, *, cap=None):
     key = row['id']
     if db.execute('SELECT 1 FROM memory_retired WHERE subject=? AND id=?', (subject, key)).fetchone():
         return None
+    # Only a previously checked decision in this transaction's queue can resume
+    # a correction. A new comparison of the sample must not lose that decision.
+    pending = json.loads(row['deferred']) if row['deferred'] else {}
+    resuming = pending.get('correction') is True
+    if resuming:
+        if pending.get('sample_version') != _sample_version(store, row):
+            return None
+        choice = pending
     item = json.loads(row['payload'])
     replacing = choice.get('replace', [])
-    correction = choice.get('correction', False)
+    correction = choice.get('correction') is True
+    if (correction and not replacing) or len({target for target, _ in replacing}) != len(replacing):
+        return None
     old = []
     for target, version in replacing:
+        if resuming:
+            if not db.execute("""SELECT 1 FROM memory_retired WHERE subject=? AND id=?
+                    AND reason='corrected' AND successor='' AND created=?""",
+                    (subject, target, choice['retired_at'])).fetchone():
+                return None
+            continue  # Released earlier. This transaction must pay for the full new record.
         prior = db.execute('SELECT * FROM insights WHERE subject=? AND id=? AND created=?',
                            (subject, target, version)).fetchone()
         before = prior and active(store, subject, prior, now)
@@ -219,7 +254,7 @@ def _memory(store, db, subject, row, choice, now, limits, *, cap=None):
             return None
         old.append(prior)
     if replacing:
-        item['supersedes'] = ['insight:' + r['id'] for r in old]
+        item['supersedes'] = ['insight:' + target for target, _ in replacing]
     if choice.get('valid_until') is not None:
         if choice['valid_until'] <= now:
             return None
@@ -233,26 +268,32 @@ def _memory(store, db, subject, row, choice, now, limits, *, cap=None):
     change = size - released
     after = limits['used'] + change
     hard = limits['total'] if cap is None else min(cap, limits['total'])
-    blocked = (after > max(hard, limits['used']) or change > limits['year_left'] or
-               (change > 0 and not important and after > limits['tighten_at']))
-    defer = not blocked and not important and change > limits['day_left']
-    if correction or (not blocked and not defer):
-        for previous in old:
-            _retire(db, previous, key, 'corrected' if correction else 'merged', now)
-        limits['used'] -= released
-    if defer and not replacing:
-        from datetime import timedelta
-        tomorrow = (datetime.fromtimestamp(now) + timedelta(days=1)).replace(
-            hour=0, minute=0, second=0, microsecond=0)
-        db.execute('INSERT OR REPLACE INTO memory_deferred VALUES(?,?,?,?)',
-                   (subject, key, encode(choice), tomorrow.timestamp()))
-    if blocked or defer:
+    if after > max(hard, limits['used']) or change > limits['year_left']:
+        if correction:
+            for previous in old:
+                _retire(db, previous, '', 'corrected', now)
+            limits['used'] -= released
+            if not resuming:
+                choice = dict(choice, retired_at=now, sample_version=_sample_version(store, row), required=size)
+            _defer(db, subject, key, choice, now)
         return None
+    if change > 0 and not (important or correction):
+        if after > limits['tighten_at']:
+            return None
+        if change > limits['day_left']:
+            if not replacing:
+                _defer(db, subject, key, choice, now)
+            return None
+    for previous in old:
+        _retire(db, previous, key, 'corrected' if correction else 'merged', now)
+    if resuming:
+        db.executemany('UPDATE memory_retired SET successor=? WHERE subject=? AND id=?',
+                       [(key, subject, target) for target, _ in replacing])
     if change > 0:
         db.execute('INSERT INTO memory_growth VALUES(?,?,?,?)', (subject, key, change, now))
-        limits['day_left'] -= change
+        limits['day_left'] = max(0, limits['day_left'] - change)
         limits['year_left'] -= change
-    limits['used'] += size
+    limits['used'] = after
     return payload, size
 
 
@@ -262,12 +303,18 @@ def admit(store, db, subject, ids, outlets, choices, *, cap=None, now=None):
     limits = budget(db, subject, now)
     saved = []
     for ident in ids:
-        row = db.execute('SELECT * FROM pressure WHERE subject=? AND id=?', (subject, ident)).fetchone()
+        row = db.execute("""SELECT p.*,d.choice AS deferred FROM pressure p
+            LEFT JOIN memory_deferred d USING(subject,id) WHERE p.subject=? AND p.id=?""",
+            (subject, ident)).fetchone()
         if row is None:
             continue
         item = json.loads(row['payload'])
-        if not item.get('source_ids') or any(x.startswith('insight:') for x in item['source_ids']) or (
-                store.withdrawal_policy.intersects(subject, [ident, 'insight:' + ident, item['source_ids']])):
+        refs = item.get('source_ids')
+        if (item.get('id') != ident or not isinstance(refs, list) or not refs
+                or not all(isinstance(x, str) and x and x.strip() == x and not x.startswith('insight:') for x in refs)
+                or store.withdrawal_policy.intersects(subject, [ident, 'insight:' + ident, refs])):
+            if row['deferred']:
+                db.execute('DELETE FROM memory_deferred WHERE subject=? AND id=?', (subject, ident))
             continue
         prior = db.execute('SELECT * FROM insights WHERE subject=? AND id=?', (subject, ident)).fetchone()
         old = json.loads(prior['outlets']) if prior else []
@@ -304,8 +351,16 @@ def maintain(store, subject, now):
     with store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
         _expire(db, subject, now)
+        # Recover promptly after space is freed or growth rolls out of the year,
+        # without repeatedly attempting corrections that still cannot fit.
+        available = 0
+        if db.execute("""SELECT 1 FROM memory_deferred WHERE subject=? AND due>?
+                AND json_extract(choice,'$.correction')=1 LIMIT 1""", (subject, now)).fetchone():
+            limits = budget(db, subject, now)
+            available = min(limits['total'] - limits['used'], limits['year_left'])
         rows = db.execute("""SELECT d.* FROM memory_deferred d JOIN pressure p ON p.id=d.id AND p.subject=d.subject
-            WHERE d.subject=? AND d.due<=? ORDER BY p.rank,d.due,d.id LIMIT 24""", (subject, now)).fetchall()
+            WHERE d.subject=? AND (d.due<=? OR json_extract(d.choice,'$.required')<=?)
+            ORDER BY p.rank,d.due,d.id LIMIT 24""", (subject, now, available)).fetchall()
         if rows:
             keys = [r['id'] for r in rows]
             admit(store, db, subject, keys, {k:['memory'] for k in keys},

@@ -31,6 +31,10 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     assert recall['current'][0]['parts'][0]['text'] == RecallEvaluationThought.instruction
     assert '迟到回执' in recall['current'][0]['condition']
     assert '同一例' in recall['review']['basis']
+    assert '无反证' in recall['current'][0]['condition']
+    assert '新旧原件' in rows['P80-40.0']['current'][0]['condition']
+    assert '备选超额' in rows['P80-80.0']['current'][0]['condition']
+    assert '收紧线' in rows['P80-50.0']['current'][0]['condition']
     assert '知识缺口' in rows['P80-10.0']['review']['advice']
     assert '人工确认' in rows['P80-10.0']['current'][0]['condition']
     assert '快答也重计空闲时间' in recall['current'][0]['condition']
@@ -71,6 +75,8 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
         for variant in rows[code]['current']:
             handoff = [p for p in variant['parts'] if p['optional'] and '本轮抢播交接' in p['text']]
             assert bool(handoff) == ('主动' not in variant['label'])
+            assert ('previous_correction' in variant['parts'][0]['text']) == ('主动' not in variant['label'])
+            assert ('previous_correction' in variant['condition']) == ('主动' not in variant['label'])
     scene = rows['P10-27.0']['current'][-1]
     from jshi.voice.jev import FACE_REVIEW_INSTRUCTION, SCENE_REVIEW, WAITING_FOR_ANSWER
     local = rows['P10-25.0']['current']

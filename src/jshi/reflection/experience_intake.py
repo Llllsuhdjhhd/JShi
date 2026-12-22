@@ -104,7 +104,9 @@ def for_turn(rows, query, *, require_match=False):
         cues = row.get('cues') or ()
         matches = len(topic.intersection(set().union(*(terms(cue) for cue in cues))))
         overlap = len(topic.intersection(terms(row['content'])))
-        if matches or (not cues and (not require_match or overlap)):
+        # Self cues prioritize a match. A concrete phrase in the reviewed text also
+        # qualifies. Keep person and place restrictions for explicitly scoped cues.
+        if matches or (overlap if require_match else not cues):
             scored.append(((matches, overlap), row))
     return [row for _,row in sorted(scored, key=lambda pair:pair[0], reverse=True)]
 

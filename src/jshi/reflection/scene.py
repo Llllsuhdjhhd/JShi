@@ -264,7 +264,11 @@ def freeze_question_materials(request, ledger, memory, repository=None):
             continue
         people = item.interlocutor_object_ids or (
             (item.object_id,) if item.query_object_role == "interlocutor" and item.object_id else ())
-        add("M", item.event_id, observation_text(item.content or item.text), "原事件 " + _fmt(item.occurred_at), people)
+        if request.origin == 'recall_reprocess' and item.kind == 'later_user_statement':
+            add("E", item.event_id, observation_text(item.content or item.text),
+                "后续原话（待核对） " + _fmt(item.occurred_at), people)
+        else:
+            add("M", item.event_id, observation_text(item.content or item.text), "原事件 " + _fmt(item.occurred_at), people)
     for fact in tool_facts:
         fields = [f"{name}：{fact[key]}" for key, name in (
             ("need", "原要求"), ("status", "登记状态"), ("summary", "回报摘要"), ("ideal_note", "与预期的差异"))

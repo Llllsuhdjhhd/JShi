@@ -147,7 +147,26 @@ def test_cached_bge_paraphrases_in_temporary_index(tmp_path, monkeypatch):
             assert store.admit('stone', [key], 0, choices={}) == [key]
             targets[question] = 'insight:' + key
         assert shell.sync_derived('stone')['indexed'] == len(cases)
+        from jshi.assembly import AssemblyContext, AssemblyFragment, CurrentStateAssembler, MemorySource
+        from jshi.assembly.port import LoadResult
+        from jshi.memory.contracts import RecallRequestContext
+        from jshi.memory.recall_flow import RecallFlow
+        from jshi.memory.working_set import RecallWorkingSetStore
+        memory = MemorySource(None, memory=shell)
+        memory.recall_flow = RecallFlow(shell, store, RecallWorkingSetStore(store))
+        portrait = AssemblyFragment('person_portrait', 'portrait', '甲' * 800, 'person_portrait')
+        before = SimpleNamespace(name='person_portrait', status='implemented',
+                                 load=lambda ctx:LoadResult(fragments=(portrait,)))
+        assembler = CurrentStateAssembler((before, memory))
+        monkeypatch.setattr(store, 'recall_insights', lambda *a, **k:pytest.fail('legacy lookup'))
         for question, target in targets.items():
+            request = RecallRequestContext('stone', 'trial', 'session', question, object_ids=('A',),
+                                           interlocutor_object_id='A', selected_limit=5)
+            result = assembler.assemble(AssemblyContext('stone',question,working_set_limit=1500,
+                                                        recall_request=request))
+            assert result.recall_batch.assembly['memory_chars'] == 700
+            assert result.fragments[1].id == 'memory:' + target
+            assert sum(len(item.content) for item in result.fragments) <= 1500
             rows = shell.recall('stone', question, object_id='A', limit=6, _candidate_mode=True)
             assert rows and rows[0].event_id == target
             assert not shell.recall('stone', question, object_id='B', limit=6, _candidate_mode=True)

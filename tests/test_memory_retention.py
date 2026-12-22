@@ -80,15 +80,148 @@ def test_complete_replacement_keeps_original_and_independent_experience(store):
         assert db.execute('SELECT SUM(added) FROM memory_growth').fetchone()[0] == old_row['bytes']
 
 
-def test_correction_blocks_invalid_version_even_if_new_one_does_not_fit(store):
-    old = seed(store,'每周两点')
-    write(store, old)
-    version = snapshot(store)[old]['created']
-    new = seed(store, '取消原安排'*25, refs=('a','b'))
+def correction(store):
+    old = seed(store, '每周两点')
+    assert write(store, old)
+    new = seed(store, '改为每周三点', refs=('a', 'b'))
+    return old, new, dict(correction=True, replace=[(old, snapshot(store)[old]['created'])])
+
+
+@pytest.mark.parametrize('limit', [{'REFLECTION_DAY_BYTES':1}, {'REFLECTION_TIGHTEN_PERCENT':0}])
+def test_only_verified_correction_bypasses_soft_limits_and_charges_net_growth(store, limit):
+    old, new, choice = correction(store)
+    before = snapshot(store)[old]['bytes']
+    with override_snapshot(limit):
+        assert not write(store, new, correction=True)
+        assert not write(store, seed(store, '没有新依据'), **choice)
+        assert not write(store, new, correction=True, replace=choice['replace'] * 2)
+        assert set(snapshot(store)) == {old}
+        assert write(store, new, **choice)
+        assert not write(store, new, **choice)
+    current = snapshot(store)[new]
+    item = json.loads(current['payload'])
+    assert item['supersedes'] == ['insight:' + old] and not item.get('important')
+    with store.connect() as db:
+        assert db.execute('SELECT successor FROM memory_retired').fetchone()[0] == new
+        assert db.execute('SELECT added FROM memory_growth WHERE id=?', (new,)).fetchone()[0] == current['bytes'] - before
+        assert db.execute('SELECT COUNT(*) FROM memory_deferred').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('hard', ['REFLECTION_MEMORY_BYTES', 'REFLECTION_YEAR_BYTES'])
+def test_hard_limit_retires_now_then_recovers_verified_correction_once(store, hard):
+    old, new, choice = correction(store)
+    now = time.time()
+    with override_snapshot({hard:256, 'REFLECTION_DAY_BYTES':1, 'REFLECTION_TIGHTEN_PERCENT':0}):
+        assert not write(store, new, **choice)
+        assert not snapshot(store)
+        fragment = RecalledFragment('insight:'+old, 'event', '每周两点', kind='reflection_insight',
+                                    object_id='P', source_ids=('a',))
+        assert not store.current_fragments('s', (fragment,))
+        assert not write(store, new, **choice)
+        assert not write(store, new)  # A later sample comparison must not erase the verified decision.
+        reopened = ReflectionMemoryStore(store.path)
+        retention.maintain(reopened, 's', now+86401)
+        assert not snapshot(store)
+        with store.connect() as db:
+            assert db.execute('SELECT successor FROM memory_retired').fetchone()[0] == ''
+            assert db.execute('SELECT id FROM memory_deferred').fetchone()[0] == new
+            assert db.execute('SELECT COUNT(*) FROM memory_growth').fetchone()[0] == 1
+    # Hard capacity was restored before the next daily retry. No second soft gate
+    # and no credit for the bytes already released in an earlier transaction.
+    with override_snapshot({'REFLECTION_DAY_BYTES':1, 'REFLECTION_TIGHTEN_PERCENT':0}):
+        retention.maintain(reopened, 's', now+86402)
+        retention.maintain(store, 's', now+86402)
+    current = snapshot(store)[new]
+    assert json.loads(current['payload'])['supersedes'] == ['insight:' + old]
+    with store.connect() as db:
+        assert db.execute('SELECT successor FROM memory_retired').fetchone()[0] == new
+        assert db.execute('SELECT COUNT(*) FROM memory_deferred').fetchone()[0] == 0
+        assert [r[0] for r in db.execute('SELECT added FROM memory_growth WHERE id=?', (new,))] == [current['bytes']]
+
+
+@pytest.mark.parametrize('hard', ['REFLECTION_MEMORY_BYTES', 'REFLECTION_YEAR_BYTES'])
+def test_correction_recovers_as_occupancy_expires_or_growth_ages_out(store, hard):
+    _, new, choice = correction(store)
+    other = seed(store, '月底作废的其他事项')
+    now = time.time()
+    assert write(store, other, valid_until=now+120)
+    cap = sum(row['bytes'] for row in snapshot(store).values())
+    with override_snapshot({hard:cap}):
+        assert not write(store, new, **choice)
+        retention.maintain(store, 's', now+121)
+        if hard == 'REFLECTION_YEAR_BYTES':
+            assert not snapshot(store)  # Expiry alone does not refund annual growth.
+            retention.maintain(store, 's', now+365*86400+121)
+        assert set(snapshot(store)) == {new}
+
+
+def test_failed_publish_rolls_back_then_concurrent_maintenance_charges_once(store):
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+
+    old, new, choice = correction(store)
     with override_snapshot({'REFLECTION_MEMORY_BYTES':256}):
-        assert not write(store, new, correction=True, replace=[(old,version)])
+        assert not write(store, new, **choice)
+    with store.connect() as db:
+        db.execute("""CREATE TRIGGER failed_insert BEFORE INSERT ON insights
+            BEGIN SELECT RAISE(ABORT,'injected failure'); END""")
+    now = time.time()
+    with pytest.raises(sqlite3.IntegrityError, match='injected failure'):
+        retention.maintain(store, 's', now)
+    with store.connect() as db:
+        assert db.execute('SELECT successor FROM memory_retired WHERE id=?', (old,)).fetchone()[0] == ''
+        assert db.execute('SELECT id FROM memory_deferred').fetchone()[0] == new
+        db.execute('DROP TRIGGER failed_insert')
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tasks = [pool.submit(retention.maintain, store, 's', now) for _ in range(2)]
+        for task in tasks:
+            task.result()
+    assert set(snapshot(store)) == {new}
+    with store.connect() as db:
+        assert db.execute('SELECT COUNT(*) FROM memory_growth WHERE id=?', (new,)).fetchone()[0] == 1
+
+
+@pytest.mark.parametrize('reason', ['expiry', 'withdrawal', 'sample_changed', 'scope_changed'])
+def test_pending_correction_cannot_be_published_after_invalidation(store, reason):
+    old, new, choice = correction(store)
+    now = time.time()
+    with override_snapshot({'REFLECTION_MEMORY_BYTES':256}):
+        assert not write(store, new, valid_until=now+120, **choice)
+    if reason == 'withdrawal':
+        from jshi.core.withdrawal import apply_withdrawal
+        apply_withdrawal(store.path.parent, 's', 'insight', new, 'derived')
+    elif reason == 'sample_changed':
+        with store.connect() as db:
+            db.execute("UPDATE pressure SET payload=json_set(payload,'$.source_ids[1]','unrelated') WHERE id=?", (new,))
+    elif reason == 'scope_changed':
+        store._local = (False, 'copied-space', 'trial')
+    retention.maintain(store, 's', now+121 if reason == 'expiry' else now+1)
     assert not snapshot(store)
-    assert not store.current_fragments('s', (RecalledFragment('insight:'+old,'event','每周两点'),))
+    with store.connect() as db:
+        assert db.execute('SELECT successor FROM memory_retired WHERE id=?', (old,)).fetchone()[0] == ''
+        assert db.execute('SELECT COUNT(*) FROM memory_deferred').fetchone()[0] == 0
+
+
+def test_pressure_prefers_pending_corrections_but_trim_still_cancels_them(store):
+    _, new, choice = correction(store)
+    ordinary = seed(store, '普通项')
+    with override_snapshot({'REFLECTION_MEMORY_BYTES':256}):
+        assert not write(store, new, **choice)
+    with override_snapshot({'REFLECTION_PRESSURE_BYTES':300}):
+        store.order_and_trim('s', [ordinary, new])
+        assert [r['id'] for r in store.samples('s')] == [new]
+    other = seed(store, '原来周一', refs=('c',))
+    assert write(store, other)
+    next_item = seed(store, '改为周二', refs=('c', 'd'))
+    with override_snapshot({'REFLECTION_MEMORY_BYTES':256}):
+        assert not write(store, next_item, correction=True, replace=[(other, snapshot(store)[other]['created'])])
+    with override_snapshot({'REFLECTION_PRESSURE_BYTES':300}):
+        store.order_and_trim('s', [next_item, new])
+        assert [r['id'] for r in store.samples('s')] == [next_item]
+    retention.maintain(store, 's', time.time()+86401)
+    assert set(snapshot(store)) == {next_item}
+    with store.connect() as db:
+        assert db.execute('SELECT COUNT(*) FROM memory_deferred').fetchone()[0] == 0
 
 
 def test_expiry_does_not_wait_for_backend_reconciliation(store, monkeypatch):

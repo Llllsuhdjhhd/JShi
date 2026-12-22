@@ -116,7 +116,7 @@ def read_backlog(path, subject, *, now=None, space_id=None, run_purpose=None, ru
                 blocked['retry_backoff'] += 1
             elif stage == 'waiting' and not row['created']:
                 blocked['unknown_time'] += 1
-            elif stage == 'waiting' and row['created'] + wait > now:
+            elif stage == 'waiting' and outcome.get('sampling') != 'directed' and row['created'] + wait > now:
                 blocked['waiting_for_outcome'] += 1
             elif row['id'] in exports and stage == 'done':
                 blocked['waiting_for_projection'] += 1

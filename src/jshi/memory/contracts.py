@@ -36,6 +36,7 @@ class RecallRequestContext:
     mode: int = 2
     selected_limit: int | None = None
     original_input: str = ""
+    single_speaker_input: bool = True
 
 
 @dataclass(frozen=True)

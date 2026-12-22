@@ -72,6 +72,8 @@ class InnerActivityRuntime:
             if mode:
                 request = EpistemicRevisedSource.from_record(record, cognition)
                 self.questions.put_signals(record.subject_id, (request,), shadow=mode == 1)
+            # 人工修订有确定的原活动，回忆调查不依赖发现助手是否开启。
+            self.store.link_cognition_revision(record, cognition)
 
     def _original_segment(self, subject, segment_id):
         reader = getattr(self.process.activity_ledger, 'experiences_by_ids', None)
@@ -254,6 +256,12 @@ class InnerActivityRuntime:
                   and str(event.get('content') or event.get('text') or '').strip()]
         if not events:
             return None
+        followup = materials['main_cognition'].get('recall_followup') or {}
+        if followup.get('kind') == 'previous_correction':
+            later = self.store.followup_event(task)
+            if not later or later['event_id'] in visible:
+                return None
+            events.append(later)
         ref = 'recall:' + task['run_id']
         evidence = {'reason': reason, 'recall_events': events,
                     'source_versions': [ref, *(e['event_id'] for e in events)]}
