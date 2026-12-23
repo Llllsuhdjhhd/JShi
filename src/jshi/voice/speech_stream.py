@@ -1,4 +1,7 @@
-"""Pick a finished spoken sentence out of a JSON stream. Unfinished text stays silent."""
+"""Extract permitted speech from streamed JSON, retaining the original model response."""
+import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import re
 
@@ -24,7 +27,15 @@ def spoken_in(text):
     return _from_partial(text)
 
 
-def consume_spoken(chunks, on_spoken):
+def consume_spoken(chunks, on_spoken, feed=None):
+    try:
+        return _consume(chunks, on_spoken, feed)
+    finally:
+        if feed:
+            feed.close()
+
+
+def _consume(chunks, on_spoken, feed):
     """Read the stream. Call on_spoken once with a non-empty sentence, and return the full text."""
     parts = []
     fired = False
@@ -34,7 +45,14 @@ def consume_spoken(chunks, on_spoken):
         parts.append(piece)
         if fired or on_spoken is None:
             continue
-        spoken = spoken_in(''.join(parts))
+        raw = ''.join(parts)
+        if feed:
+            feed.read(raw, on_spoken)
+            # The entry feed reads only the actual top-level front. Do not let
+            # the legacy free-form extractor mistake nested metadata for speech.
+            fired = feed.closed
+            continue
+        spoken = spoken_in(raw)
         if spoken is None:
             continue
         fired = True
@@ -138,3 +156,143 @@ def _from_partial(text):
     if spoken is None:
         return None
     return spoken.strip() if route.group(1) == 'self_reply' else ''
+
+
+# Only the voice player opts in. Other callers still get one complete string.
+
+_main_speech = ContextVar('main_speech', default=None)
+
+
+@contextmanager
+def main_speech(feed):
+    token = _main_speech.set(feed)
+    try:
+        yield
+    finally:
+        _main_speech.reset(token)
+
+
+def current_main_speech():
+    return _main_speech.get()
+
+
+# Do not match quoted examples, other objects, or a reply before its permission.
+_END = re.compile(r'(?:[。！？!?\n]+|\.(?=\s))[”’」』）)》〉】"]*')
+_MEMBER = re.compile(r'\s*"([^"\\]+)"\s*:\s*')
+_DECODER = json.JSONDecoder()
+
+
+def _members(raw, pos):
+    """Yield a member's value position before its value has finished streaming."""
+    if raw[pos:pos+1] != '{':
+        return
+    pos += 1
+    while member := _MEMBER.match(raw, pos):
+        key, pos = member.group(1), member.end()
+        yield key, pos
+        try:
+            _, pos = _DECODER.raw_decode(raw, pos)
+        except json.JSONDecodeError:
+            return
+        while pos < len(raw) and raw[pos].isspace():
+            pos += 1
+        if raw[pos:pos+1] != ',':
+            return
+        pos += 1
+
+
+def _speech_offset(raw, quick):
+    """Locate front anywhere in the entry, without searching inside other fields."""
+    pos = len(raw) - len(raw.lstrip())
+    if quick:
+        for key, offset in _members(raw, pos):
+            if key == 'route' and not raw.startswith('"prepare"', offset):
+                return None
+            if key == 'front':
+                pos = offset
+                break
+        else:
+            return None
+        if raw[pos:pos+1] == '"':
+            return pos
+    gate, expected = ('route', '"self_reply"') if quick else ('mode', '"respond"')
+    permitted = False
+    reply = None
+    for key, offset in _members(raw, pos):
+        if key == gate:
+            if not raw.startswith(expected, offset):
+                return None
+            permitted = True
+        elif key == 'reply' and raw[offset:offset+1] == '"':
+            reply = offset
+        if permitted and reply is not None:
+            return reply
+    return None
+
+
+class SentenceFeed:
+    """Single producer (model thread), one delivery on the player loop."""
+
+    def __init__(self, loop, *, quick=False):
+        self.loop = loop
+        self.quick = quick
+        self.more = asyncio.Queue()
+        self.first = self.text = ''
+        self.closed = False
+        self._offset = None
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            if self.first and not self.loop.is_closed():
+                self.loop.call_soon_threadsafe(self.more.put_nowait, None)
+
+    def read(self, raw, start):
+        if self.closed or not start:
+            return
+        if self._offset is None:
+            self._offset = _speech_offset(raw, self.quick)
+            if self._offset is None:
+                return
+        # Decode only complete escapes. Never pass half a Unicode escape,
+        # the closing quote or the next JSON member to speech synthesis.
+        try:
+            value, _ = _DECODER.raw_decode(raw, self._offset)
+            final = True
+        except json.JSONDecodeError:
+            try:
+                value = json.loads(raw[self._offset:] + '"')
+            except json.JSONDecodeError:
+                return
+            final = False
+        if not isinstance(value, str):
+            return
+        value = value.strip() if final else value.lstrip()
+        if not value.startswith(self.text):
+            self.close()
+            return
+        tail = value[len(self.text):]
+        if not final:
+            ends = list(_END.finditer(tail))
+            if not ends:
+                return
+            tail = tail[:ends[-1].end()]
+            prefix = self.text + tail
+            if prefix.count('"') % 2 or any(prefix.count(a) > prefix.count(b)
+                    for a,b in [('“','”'),('「','」'),('（','）'),('『','』')]):
+                return
+        if self.quick and (len(value)>160 or re.search(r'(?<![A-Za-z0-9_])[PS]\d+(?![A-Za-z0-9_])', value)):
+            self.close()
+            return
+        if self.first and final and not re.search(r'\w', tail):
+            # A separately tokenized closing mark must not replay the whole reply.
+            self.text = value
+        elif tail and re.search(r'\w', tail):
+            self.text += tail
+            if not self.first:
+                self.first = self.text
+                start(self.first)
+            elif not self.loop.is_closed():
+                self.loop.call_soon_threadsafe(self.more.put_nowait, tail)
+        if final:
+            self.close()

@@ -94,6 +94,74 @@ def prepare_group(store, subject, view):
     return SlowGroup(scope, prior['frame'] if prior else '', members)
 
 
+MAX_WINDOW_NOTES = 10
+MAX_WINDOW_NOTES_CHARS = 900
+
+
+def _note_entries(notes, anchor, targets=None):
+    context, first = {}, {}
+    for i, note in enumerate(notes, 1):
+        text = note['text']
+        if targets and note['kind'] == '快看':
+            # Keep actions and timing, not repeated assertions of what is being checked.
+            text = _CARRIED.sub('〔随身物待核〕', text)
+        original = first.setdefault(text, i)
+        context[str(i)] = {
+            '来源': note['kind'],
+            '起秒': round(note['since'] - anchor, 1),
+            '止秒': round(note['at'] - anchor, 1),
+            '观察': text if i == original else f'同材料{original}',
+        }
+    return context
+
+
+def _cap_window_notes(notes, latest, *, max_notes=None, max_chars=None, targets=None):
+    """Collapse consecutive duplicate quick notes and cap window note count/chars."""
+    from jshi.core.params import slow_window_notes_chars, slow_window_notes_limit
+
+    limit = slow_window_notes_limit() if max_notes is None else max_notes
+    char_limit = slow_window_notes_chars() if max_chars is None else max_chars
+    if not notes:
+        return []
+    collapsed = []
+    for note in notes:
+        item = {**note, 'sources': list(note.get('sources', ()))}
+        if (
+            collapsed
+            and collapsed[-1]['kind'] == '快看'
+            and item['kind'] == '快看'
+            and collapsed[-1]['text'].strip() == item['text'].strip()
+        ):
+            prev = collapsed[-1]
+            prev['since'] = min(prev['since'], item['since'])
+            prev['at'] = max(prev['at'], item['at'])
+            seen = {}
+            for src in (*prev['sources'], *item['sources']):
+                key = src.get('frame') if isinstance(src, dict) else src
+                seen.setdefault(key, src)
+            prev['sources'] = list(seen.values())
+        else:
+            collapsed.append(item)
+    if len(collapsed) > limit:
+        slow = [n for n in collapsed if n['kind'] == '前轮慢看']
+        quick = [n for n in collapsed if n['kind'] != '前轮慢看']
+        kept_slow = slow[-limit:]
+        room = limit - len(kept_slow)
+        kept = kept_slow + (quick[-room:] if room > 0 else [])
+        collapsed = sorted(kept, key=lambda n: (n['at'], n['since']))
+    while len(collapsed) > 2:
+        rendered = json.dumps(
+            _note_entries(collapsed, latest, targets=targets),
+            ensure_ascii=False,
+            separators=(',', ':'),
+        )
+        if len(rendered) <= char_limit:
+            break
+        drop_idx = next((i for i, n in enumerate(collapsed) if n['kind'] != '前轮慢看'), 0)
+        collapsed.pop(drop_idx)
+    return collapsed
+
+
 def window_notes(store, subject, frame, previous, *, scope=None):
     """Recover each quick observation once and carry grounded changes from the last slow round."""
     scope = scope or store._brief_scope(subject, frame)
@@ -130,7 +198,7 @@ def window_notes(store, subject, frame, previous, *, scope=None):
                 if 'since' in change and at-WINDOW <= change['since'] <= change['at'] <= at:
                     notes.append({'kind':'前轮慢看','text':change['observation'],'since':change['since'],
                                   'at':change['at'],'sources':change['sources']})
-    return notes
+    return _cap_window_notes(notes, at)
 
 
 WINDOW_TASK = (
@@ -294,7 +362,7 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
         check = {'type': 'object', 'properties': props, 'required': list(props), 'additionalProperties': False}
         fields['随身物复核'] = {'type': 'object', 'properties': dict.fromkeys(targets, check),
                               'required': list(targets), 'additionalProperties': False}
-    notes = quick if isinstance(quick, list) else []
+    notes = _cap_window_notes(quick, views[-1]['captured'], targets=targets) if isinstance(quick, list) else []
     if count > 1 or notes:
         detail = {
             'observation': {'type': 'string', 'minLength': 1, 'maxLength': 20},
@@ -349,16 +417,7 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
         content.append({'type': 'text', 'text': '近期人物轨迹与交叉摘要 ' + traj[:320]})
     if notes:
         anchor = views[-1]['captured']
-        context, first = {}, {}
-        for i, note in enumerate(notes, 1):
-            text = note['text']
-            if targets and note['kind'] == '快看':
-                # Keep actions and timing, not repeated assertions of what is being checked.
-                text = _CARRIED.sub('〔随身物待核〕', text)
-            original = first.setdefault(text, i)
-            context[str(i)] = {'来源': note['kind'], '起秒': round(note['since'] - anchor, 1),
-                               '止秒': round(note['at'] - anchor, 1),
-                               '观察': text if i == original else f'同材料{original}'}
+        context = _note_entries(notes, anchor, targets=targets)
         content.append({'type': 'text', 'text': '时段材料（相对末图秒） ' + json.dumps(context, ensure_ascii=False)})
     elif quick:
         content.append({'type': 'text', 'text': '快看过程旁注 ' + json.dumps(quick, ensure_ascii=False)})

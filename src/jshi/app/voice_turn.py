@@ -109,6 +109,12 @@ class VoiceTurnMixin:
             self.answer_status.pop(old_key, None)
             self.slow_ack_owners.pop(old_key, None)
         turn = VoiceTurn(envelope, epoch, turn_key, loop, feedback_revision)
+        if self.active_turn is not None:
+            self.active_turn['turn_key'] = turn_key
+            if self.active_turn.get('yielded_to_user'):
+                self.retired_turns[turn_key] = 'user_turn_queued'
+                self.slow_work.finish(turn_key, failed=True)
+                return None
         if envelope.wake_context:
             from jshi.situation.field_watches import speech_actions
             _, refs = speech_actions((), None, envelope.wake_context)
@@ -513,7 +519,9 @@ class VoiceTurnMixin:
                 turn.verbal_claim = None
                 turn.verbal_started = False
             return
-        self._early_main_claim = {'turn_key': turn.turn_key, 'text': text, 'reply_id': ''}
+        feed = getattr(turn, 'speech_feed', None)
+        self._early_main_claim = {'turn_key': turn.turn_key, 'text': text, 'reply_id': '',
+                                  'feed':feed if feed and feed.first == text else None}
         speaker = turn.envelope.speaker
         targets = () if speaker.method in {'unassigned_audio', 'voice_scene'} else (speaker.object_id,)
         await self._start_main_verbal(turn, (ResponseItem('verbal', text, targets),))
@@ -536,6 +544,9 @@ class VoiceTurnMixin:
         claim = getattr(self, '_early_main_claim', None)
         if claim and claim['turn_key'] != turn.turn_key:
             claim = None
+        if claim and claim.get('feed') and claim['feed'].text == spoken and (
+                claim.get('reply_id') == 'pending' or self._early_delivery_valid(claim)):
+            return
         if claim and claim['text'] == spoken and self._early_delivery_valid(claim):
             return
         if getattr(turn, 'verbal_claim', None) not in (None, spoken):
@@ -641,11 +652,13 @@ class VoiceTurnMixin:
         def review_ready(response, incoming):
             reviewed, turn.envelope, speaker = self.apply_main_review(response, incoming, turn.epoch)
             return reviewed, turn.envelope, speaker
+        from jshi.voice.speech_stream import SentenceFeed, main_speech
+        turn.speech_feed = SentenceFeed(turn.loop)
         def experience():
             from jshi.models.call_log import voice_trace
             from jshi.subject.cancellation import generation_scope
             work = self.slow_work.by_key[turn.turn_key]
-            with self.process.field_writers.for_matter(self.session_id, work.ref, work.version), voice_trace(
+            with main_speech(turn.speech_feed), self.process.field_writers.for_matter(self.session_id, work.ref, work.version), voice_trace(
                     self.session_id, [u.input_id for u in turn.envelope.current_utterances if u.input_id],
                     turn_key=turn.turn_key), generation_scope(lambda: not self.closed and turn.epoch == self.epoch and turn.turn_key not in self.retired_turns):
                 call = self.process.experience
@@ -692,7 +705,8 @@ class VoiceTurnMixin:
             self.process.note_recall_delivery(result.activity.id, turn.metrics['recall_delivery_status'])
         with stage(self.record, 'main_reply_cache', activity_id=result.activity.id,
                    input_ids=[u.input_id for u in turn.envelope.current_utterances]):
-            self.direct_replies.prime(self.subject_id, result, include_reply=False)
+            self.direct_replies.prime(self.subject_id, result, include_reply=False,
+                                      non_person_ids=self._non_person_ids)
         job = self.process.take_deferred_write()
         if job is not None:
             # Queued requests are wakeups, not one immutable write per turn.

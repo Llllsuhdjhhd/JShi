@@ -832,7 +832,7 @@ def test_listener_takes_turn_mid_answer_or_keeps_listening(process, takes_turn):
 
 def test_wait_on_idle_keeps_pending_input_without_interrupting():
     first = entry(route='wait', control='redirect', utterance_complete='incomplete')
-    for state in ('idle', 'completed'):
+    for state in ('idle', 'completed', 'thinking'):
         controls = []
         result, _ = run('split', first, delivery={'state': state}, on_entry=lambda r: controls.append(r.control))
         assert not result.model_error and controls == ['keep']
@@ -841,7 +841,7 @@ def test_wait_on_idle_keeps_pending_input_without_interrupting():
 
 def test_obsolete_or_ungrounded_wait_cannot_yield_a_live_turn():
     for state, completeness in (({'state': 'playing', 'expression_under_review': {'before_playback': ['I1']}}, 'incomplete'),
-                                ({'state': 'completed'}, 'complete'), ({'state': 'thinking'}, 'incomplete')):
+                                ({'state': 'completed'}, 'complete')):
         first = entry(route='wait', control='redirect', utterance_complete=completeness)
         controls = []
         result, _ = run('split', first, delivery=state, on_entry=lambda r: controls.append(r.control))

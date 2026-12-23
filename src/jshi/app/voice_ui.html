@@ -1732,10 +1732,15 @@ function message(m) {
       lastRow=log(item.text,'reply',m.generated_at_ms,null,'匠石 → '+to);
       clockEntry.nodes.push(lastRow.querySelector('time'));
     } else {lastRow=log(m.text,'reply',m.generated_at_ms,null,'匠石');clockEntry.nodes.push(lastRow.querySelector('time'));}
+    clockEntry.row=lastRow;
     showPlaybackClock(replyId,'generated');
     const displayedReply=replyId;
     requestAnimationFrame(()=>send({type:'reply_displayed',reply_id:displayedReply,browser_at_ms:Date.now()}));
     if(m.turn_key){const key=actionKey(m.turn_key);replyRows.set(key,lastRow);const action=actionRows.get(key);if(action&&action.isConnected)lastRow.after(action);while(replyRows.size>64)replyRows.delete(replyRows.keys().next().value);}
+  }
+  else if(m.type==='reply_append' && m.reply_id===replyId && !invalidReplies.has(replyId)){
+    const row=playbackClocks.get(replyId)?.row;
+    if(row?.body)row.body.textContent+=m.text;
   }
   else if(m.type==='phone_listening' && phoneOutput) window.jshiAvatar?.listen(m.active);
   else if(m.type==='phone_viseme' && phoneOutput && m.reply_id===replyId && phoneSpeaking && !paused) {

@@ -382,3 +382,42 @@ def test_recent_scene_voice_marks_already_answered_utterance(process, tmp_path):
         finally:
             await c.close()
     asyncio.run(run())
+
+
+def test_per_row_unlisted_person_downgrades_without_dropping_direct_reply():
+    batch = [
+        {'n': 1, 'text': '嗯，匠石，我今天把你搬到另外一', 'who': 'unknown', 'source': 'voice',
+         'person_scope': 'unaligned_cloud_span', 'candidates': []},
+        {'n': 2, 'text': '个房间了。', 'who': 'unknown', 'source': 'voice',
+         'candidates': [{'who': 'P1', 'score': 0.8}]},
+    ]
+    resp = entry(
+        route='prepare', control='keep', interaction='direct', utterance_complete='complete',
+        process_refs=['I1', 'I2'], pending_refs=[], decision_refs=['I1', 'I2'],
+        items=[
+            {'i': 1, 'person': 'P1', 'certainty': 'tentative', 'why': '紧接上文暂定'},
+            {'i': 2, 'person': 'P1', 'certainty': 'tentative', 'why': '候选指向P1'},
+        ],
+    )
+    res = VoiceJEV(Model([resp]), mode='split', fallback_models=[]).decide_batch(
+        'stone', batch, [], {'state': 'completed', 'names': ['匠石']})
+    assert not res.model_error
+    assert res.route == 'main' and res.action == 'respond'
+    assert res.items[0].speaker_pick == 'unknown' and res.items[0].speaker_level == '不确定'
+    assert res.items[1].speaker_pick == 'P1' and res.items[1].speaker_level == '可能'
+    assert 'unlisted_person_unknown' in (res.stage_records[0].get('normalization') or '')
+
+
+def test_nested_empty_extra_field_is_stripped_while_nonempty_still_fails():
+    ok_resp = entry(route='background', control='keep', interaction='none')
+    ok_resp['participation'] = {**ok_resp['participation'], 'verdict_note': ''}
+    res_ok = VoiceJEV(Model([ok_resp]), mode='split', fallback_models=[]).decide_batch(
+        'stone', [{'n': 1, 'text': '还行吧？', 'who': 'P1'}], [], {'state': 'completed'})
+    assert not res_ok.model_error
+    assert 'empty_unknown_fields' in (res_ok.stage_records[0].get('normalization') or '')
+
+    bad_resp = entry(route='background', control='keep', interaction='none')
+    bad_resp['participation'] = {**bad_resp['participation'], 'verdict_note': 'extra'}
+    res_bad = VoiceJEV(Model([bad_resp]), mode='split', fallback_models=[]).decide_batch(
+        'stone', [{'n': 1, 'text': '还行吧？', 'who': 'P1'}], [], {'state': 'completed'})
+    assert res_bad.model_error and 'verdict_note' in res_bad.model_error

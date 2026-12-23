@@ -90,6 +90,20 @@ class VisionConfig:
     portrait_similarity_limit: float = .95
     cloud_enabled: bool = True
     fixed_room_review: bool = False
+    archive_text_instance: str = ''
+    archive_image_instance: str = ''
+
+    def archive_config(self, instance):
+        from dataclasses import replace
+        if instance == 'mlx':
+            model, endpoint = mlx_deployment()
+        elif instance in ('brief', 'slow'):
+            model = BRIEF_MLX_MODEL
+            endpoint = BRIEF_MLX_ENDPOINT if instance == 'brief' else 'http://127.0.0.1:18768/v1'
+        else:
+            raise ValueError('未知的本地归档实例')
+        return replace(self, model=model, endpoint=endpoint, api_key='',
+                       archive_text_instance='', archive_image_instance='')
 
     def __post_init__(self):
         if self.processing_mode not in {'standard', 'five_frame'}:
@@ -142,6 +156,11 @@ class VisionConfig:
         if not values.get("api_key"):
             values["api_key"] = os.getenv("JSHI_API_DEEPSEEK_API_KEY", "")
         # Preserve explicitly configured cloud deployments and their legacy defaults.
+        # A dedicated 4B is scoped to this launch, independent of the text deployment.
+        slow = os.getenv('JSHI_MLX_SLOW_ENDPOINT')
+        if slow:
+            values.update(model=BRIEF_MLX_MODEL, endpoint=_local_v1(
+                slow.rstrip('/'), '独立慢看须使用本机 /v1 地址'))
         if 'endpoint' not in values:
             values['endpoint'] = (local_endpoint if values.get('model', local_model) in {MLX_MODEL, local_model} else
                                   os.getenv('JSHI_API_DEEPSEEK_ENDPOINT') or 'https://api.deepseek.com/chat/completions')
@@ -162,5 +181,5 @@ class VisionConfig:
     def local_mlx(self):
         from .model import local_vision_endpoint
         # A loopback URL may also proxy a cloud model that needs its API key.
-        return (self.model in {MLX_MODEL, os.getenv('JSHI_MLX_MODEL') or MLX_MODEL}
+        return (self.model in {MLX_MODEL, BRIEF_MLX_MODEL, os.getenv('JSHI_MLX_MODEL') or MLX_MODEL}
                 and bool(local_vision_endpoint(self.model, self.endpoint)))

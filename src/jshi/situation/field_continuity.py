@@ -2,8 +2,12 @@
 from datetime import datetime
 import json
 
+from jshi.core.params import period_change_chars
+from .budget import cost
+
 WINDOW = 30 * 60
 LIMIT = 8
+CHAR_LIMIT = 900
 PERSON_GAP = '此处所见动作与所指人物的归属待核。回答某个特定的人是否完成此动作时，两者须分别说明。'
 
 
@@ -63,8 +67,13 @@ def _select_changes(rows, limit):
     return [r for r in rows if r['id'] in selected]
 
 
-def recent(db, subject, session, at, targets=None):
+def _trim_text(text, limit):
+    return text if len(text) <= limit else text[:limit - 1] + '…'
+
+
+def recent(db, subject, session, at, targets=None, *, char_limit=None):
     """Bound the chronological view while retaining all original changes in storage."""
+    cap = period_change_chars() if char_limit is None else char_limit
     rows = list(db.execute('''select * from field_changes where subject=? and session=? and at between ? and ?
                               and kind!='人体轨迹取样' order by at,id''', (subject,session,at-WINDOW,at)))
     total = len(rows)
@@ -79,24 +88,47 @@ def recent(db, subject, session, at, targets=None):
             visible.append(row)
         if row['retracted']:
             retracted.setdefault(row['fact'], set()).add(row['retracted'])
-    rows = _select_changes(visible[::-1], LIMIT)
-    refs = {f'H{i}':dict(row) for i,row in enumerate(rows,1)}
-    codes = {row['id']:key for key,row in refs.items()}
+    selected = _select_changes(visible[::-1], LIMIT)
     facts = {row['id']:key for key,row in (targets or {}).items()}
-    items = {}
-    for code, row in refs.items():
-        item = {'距批末秒':round(row['at']-at,1), '类别':row['kind'], '对象':row['owner'],
-                '变化':row['content'], '处置':row['op']}
-        if row['gap']:
-            item['缺口'] = row['gap']
-        if row['fact'] in facts:
-            item['旧项'] = facts[row['fact']]
-        if row['previous']:
-            item['前段'] = codes.get(row['previous'],'更早记录')
-        if binding := json.loads(row['binding'] or 'null'):
-            item['轨迹对应'] = describe_binding(binding)
-        items[code] = item
-    return {'窗口秒':WINDOW, '截至':datetime.fromtimestamp(at).strftime('%m-%d %H:%M:%S'), '变化':items, '另存变化数':total-len(rows)}, refs
+    cutoff = datetime.fromtimestamp(at).strftime('%m-%d %H:%M:%S')
+
+    def _pack_period(chosen):
+        refs = {f'H{i}':dict(row) for i,row in enumerate(chosen,1)}
+        codes = {row['id']:key for key,row in refs.items()}
+        items = {}
+        for code, row in refs.items():
+            item = {'距批末秒':round(row['at']-at,1), '类别':row['kind'], '对象':row['owner'],
+                    '变化':row['content'], '处置':row['op']}
+            if row['gap']:
+                item['缺口'] = row['gap']
+            if row['fact'] in facts:
+                item['旧项'] = facts[row['fact']]
+            if row['previous']:
+                item['前段'] = codes.get(row['previous'],'更早记录')
+            if binding := json.loads(row['binding'] or 'null'):
+                item['轨迹对应'] = describe_binding(binding)
+            items[code] = item
+        return {'窗口秒':WINDOW, '截至':cutoff, '变化':items, '另存变化数':total-len(chosen)}, refs
+
+    period, refs = _pack_period(selected)
+    if cap and cap > 0 and cost(period) > cap:
+        compacted = [
+            {
+                **dict(row),
+                'content': _trim_text(row['content'] or '', 60),
+                'gap': _trim_text(row['gap'] or '', 40),
+            }
+            for row in selected
+        ]
+        period, refs = _pack_period(compacted)
+        while len(compacted) > 1 and cost(period) > cap:
+            drop_idx = next(
+                (i for i, row in enumerate(compacted[:-1]) if row['op'] not in ('撤回', '已解决', '修正')),
+                0,
+            )
+            compacted.pop(drop_idx)
+            period, refs = _pack_period(compacted)
+    return period, refs
 
 
 def describe_binding(binding):

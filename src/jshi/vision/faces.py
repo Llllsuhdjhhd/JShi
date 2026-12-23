@@ -15,6 +15,7 @@ from jshi.recognition.face_register import profile_statuses
 # A lower bound for offering a comparison, independent of identity confirmation.
 _WEAK_REVIEW_FLOOR = .30
 _WEAK_REVIEW_FRAMES = 64
+_PARTIAL_DETECT_THRESHOLD = .6
 
 
 @dataclass(frozen=True, repr=False)
@@ -205,6 +206,25 @@ class FaceReferences:
                 if current and current[0] == owner:
                     self._save_sample(c, subject, ref, face.get('object_id',''), feature, image, score, observed_at, frame, capture)
 
+    def single_confirmed_reference(self, subject):
+        """Return (face, owner, sample_hash) when exactly one confirmed person is enrolled."""
+        try:
+            path = self.path.resolve().as_uri() + '?mode=ro'
+            with self.lock, closing(sqlite3.connect(path, uri=True, timeout=.2)) as db:
+                identities = dict(db.execute('select face,object_id from faces where subject=?', (subject,)))
+                states = profile_statuses(self.path.parent, set(filter(None, identities.values())))
+                confirmed = [(face, owner) for face, owner in identities.items() if states.get(owner) == 'confirmed']
+                if len(confirmed) != 1:
+                    return None
+                face, owner = confirmed[0]
+                row = db.execute(
+                    'select hash from samples where subject=? and face=? order by observed desc, rowid desc limit 1',
+                    (subject, face),
+                ).fetchone()
+                return (face, owner, row[0]) if row and row[0] else None
+        except sqlite3.Error:
+            return None
+
     def bound_objects(self, subject, faces):
         if not faces:
             return {}
@@ -308,6 +328,27 @@ def _face_overlap(a, b):
     return intersection / union if union > 0 else 0
 
 
+def _head_crop(decoded, box):
+    """Crop the upper 60% of a tracked person box if large and detailed enough for VLM review."""
+    if decoded is None or len(box) != 4:
+        return None
+    import cv2
+    height, width = decoded.shape[:2]
+    left, top, right, bottom = box
+    x1 = max(0, min(width, int(round(left * width))))
+    x2 = max(0, min(width, int(round(right * width))))
+    y1 = max(0, min(height, int(round(top * height))))
+    y2 = max(0, min(height, int(round((top + (bottom - top) * 0.6) * height))))
+    if min(x2 - x1, y2 - y1) < 64:
+        return None
+    crop = decoded[y1:y2, x1:x2]
+    detail = cv2.Laplacian(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), cv2.CV_64F)
+    if detail[8:-8, 8:-8].var() < 16:
+        return None
+    ok, encoded = cv2.imencode('.jpg', crop)
+    return encoded.tobytes() if ok else None
+
+
 def _person_track(face_box, people):
     x, y = (face_box[0]+face_box[2])/2, (face_box[1]+face_box[3])/2
     owners = [p.get('track') for p in people
@@ -363,13 +404,8 @@ class LocalFaces:
         with self.track_lock:
             return read_face_register(self.root, subject, references=faces)
 
-    def _detect(self, image):
+    def _scan(self, decoded, *, partial=False):
         import cv2
-        import numpy as np
-        if self.detector is None:
-            self.detector = cv2.FaceDetectorYN.create(self.config.face_detector_model, '', (320,320), .9)
-            self.recognizer = cv2.FaceRecognizerSF.create(self.config.face_recognizer_model, '')
-        decoded = cv2.imdecode(np.frombuffer(image, np.uint8), cv2.IMREAD_COLOR)
         # Some camera streams deliver landscape pixels with the face on its side.
         # Align the portrait in detector coordinates, but track it in camera coordinates.
         for rotation in (None, cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE):
@@ -378,9 +414,10 @@ class LocalFaces:
             self.detector.setInputSize((width, height))
             _, faces = self.detector.detect(view)
             found = []
+            min_size = min(self.config.face_min_size, 40) if partial else self.config.face_min_size
             for face in faces if faces is not None else ():
                 x, y, w, h = face[:4]
-                if min(w, h) < self.config.face_min_size:
+                if min(w, h) < min_size:
                     continue
                 left, top, right, bottom = x / width, y / height, (x+w) / width, (y+h) / height
                 if rotation == cv2.ROTATE_90_CLOCKWISE:
@@ -389,13 +426,32 @@ class LocalFaces:
                     box = (1-bottom, left, 1-top, right)
                 else:
                     box = (left, top, right, bottom)
-                found.append({'box': [round(float(max(0, min(1, v))), 3) for v in box], 'landmarks': face})
+                item = {'box': [round(float(max(0, min(1, v))), 3) for v in box], 'landmarks': face}
+                if partial:
+                    item['partial_detect'] = True
+                found.append(item)
             if found:
                 return view, found
         return decoded, []
 
+    def _detect(self, image):
+        import cv2
+        import numpy as np
+        if self.detector is None:
+            self.detector = cv2.FaceDetectorYN.create(self.config.face_detector_model, '', (320,320), .9)
+            self.recognizer = cv2.FaceRecognizerSF.create(self.config.face_recognizer_model, '')
+        decoded = cv2.imdecode(np.frombuffer(image, np.uint8), cv2.IMREAD_COLOR)
+        view, found = self._scan(decoded)
+        if not found and hasattr(self.detector, 'setScoreThreshold'):
+            self.detector.setScoreThreshold(_PARTIAL_DETECT_THRESHOLD)
+            try:
+                view, found = self._scan(decoded, partial=True)
+            finally:
+                self.detector.setScoreThreshold(.9)
+        return view, found
+
     def _measure(self, decoded, face, subject, observed_at, frame, capture, *, defer_sample=False, allow_new=True,
-                 compare_only=False, weak_candidates=None):
+                 compare_only=False, weak_candidates=None, allow_collect=True):
         if (compare_only or not self.config.portrait_enabled) and not (self.root/'face_references.sqlite3').is_file():
             return {'face':'', 'object_id':'', 'certainty':'unknown', 'reference_collection':'disabled'}
         if self.references is None:
@@ -413,9 +469,10 @@ class LocalFaces:
             _, encoded = cv2.imencode('.jpg', aligned)
             sample = encoded.tobytes()
         match = self.references.match_or_enroll(subject, feature, sample, observed_at=observed_at,
-                                               frame=frame, capture=capture, collect=self.config.portrait_enabled and not compare_only,
+                                               frame=frame, capture=capture,
+                                               collect=self.config.portrait_enabled and not compare_only and allow_collect,
                                                review_known=not compare_only and self.review_candidates is not None and bool(frame),
-                                               defer_matched_sample=defer_sample, allow_new=allow_new,
+                                               defer_matched_sample=defer_sample, allow_new=allow_new and allow_collect,
                                                weak_candidates=weak_candidates)
         if '_review_candidates' in match:
             match['_review_image'] = sample
@@ -448,10 +505,26 @@ class LocalFaces:
                 weak = [] if (frame and self.config.portrait_enabled and raw_person_count in (None, 1)
                               and len(people) == len(found) == len(usable) == 1) else None
                 matches = [{**self._measure(decoded, face, subject, observed_at, frame, capture,
-                                            allow_new=False, compare_only=True, weak_candidates=weak),
+                                            allow_new=False, compare_only=True, weak_candidates=weak,
+                                            **({'allow_collect': False} if face.get('partial_detect') else {})),
                             'track':track, 'box':face['box']} for face, track in usable]
                 if weak:
                     self._weak_reviews[review_key] = (usable[0][1], weak[0])
+                elif (not any(m.get('object_id') or m.get('reason') == 'low_detail' for m in matches)
+                      and frame and self.config.portrait_enabled
+                      and decoded is not None and raw_person_count in (None, 1) and len(people) == 1
+                      and people[0].get('track') is not None
+                      and (self.root / 'face_references.sqlite3').is_file()):
+                    if self.references is None:
+                        self.references = FaceReferences(self.root, self.config, self.important_person)
+                    single_ref = self.references.single_confirmed_reference(subject)
+                    if single_ref:
+                        crop = _head_crop(decoded, people[0]['box'])
+                        if crop:
+                            self._weak_reviews[review_key] = (
+                                people[0]['track'],
+                                _WeakCandidate(single_ref[0], single_ref[1], single_ref[2], 0.0, crop),
+                            )
                 from .evidence import conflicting_face_matches
                 for group in conflicting_face_matches(matches):
                     for candidate in group:
@@ -506,7 +579,9 @@ class LocalFaces:
                                   and (body_overlap >= .8 or _face_overlap(previous.box, box) >= .25
                                        or body_overlap >= .6 and _face_overlap(previous.box, box) >= .1))
                     match = self._measure(decoded, face, subject, observed_at, frame, capture,
-                                          defer_sample=len(found) > 1 or continuous, allow_new=not continuous)
+                                          defer_sample=len(found) > 1 or continuous,
+                                          allow_new=(not continuous) and not face.get('partial_detect'),
+                                          **({'allow_collect': False} if face.get('partial_detect') else {}))
                     pending_sample = match.pop('_pending_sample', None)
                     candidates = match.pop('_review_candidates', ())
                     if continuous and (match.get('ambiguous') or not same_face_identity(previous.match, match)):

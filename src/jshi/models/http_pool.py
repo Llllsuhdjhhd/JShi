@@ -243,7 +243,7 @@ def _urlopen_local(request: Request, timeout: float = 60):
 def urlopen(request: Request, timeout: float = 60):
     from jshi.subject.cancellation import scoped, check
     check()
-    if scoped():
+    if scoped() or getattr(request, "check_progress", None) is not None:
         from .cancellable_http import open_cancellable
         return open_cancellable(request, timeout)
     return _urlopen_local(request, timeout)

@@ -200,3 +200,198 @@ def test_review_is_bounded_and_cleared_by_binding(camera):
     assert faces.weak_review('stone', 'new', 7)
     faces.bind('stone', 'F2', 'bob', basis='manual')
     assert faces.weak_review('stone', 'new', 7) is None
+
+
+def test_partial_face_detect_fallback_restores_threshold_and_never_enrolls(tmp_path, confirm_people, monkeypatch):
+    np = pytest.importorskip('numpy')
+    confirm_people(tmp_path, 'alice')
+    config = VisionConfig(detector='yolo', face_enabled=True, portrait_enabled=True, cloud_enabled=False,
+                          face_detector_model='yunet', face_recognizer_model='sface')
+    refs = FaceReferences(tmp_path, config)
+    config = replace(config, face_detector_model=str(refs.path), face_recognizer_model=str(refs.path))
+    faces = LocalFaces(tmp_path, config)
+    faces.references = refs
+
+    thresholds = []
+    class FakeDetector:
+        def __init__(self):
+            self.threshold = .9
+        def setInputSize(self, size):
+            pass
+        def setScoreThreshold(self, value):
+            self.threshold = value
+            thresholds.append(value)
+        def detect(self, view):
+            if self.threshold >= .9:
+                return 0, None
+            return 1, np.array([[20, 20, 80, 80, 40, 40, 70, 40, 55, 60, 45, 75, 65, 75, .65]], dtype=np.float32)
+
+    textured = np.zeros((160, 160, 3), dtype=np.uint8)
+    textured[::4, ::4] = 255
+    textured[2::4, 2::4] = 180
+
+    live_feature = np.array([1.0, 0.0], dtype=np.float32)
+    class FakeRecognizer:
+        def alignCrop(self, decoded, landmarks):
+            return textured[:112, :112]
+        def feature(self, aligned):
+            return live_feature
+
+    fake_cv2 = SimpleNamespace(
+        IMREAD_COLOR=1,
+        ROTATE_90_CLOCKWISE=0,
+        ROTATE_90_COUNTERCLOCKWISE=2,
+        COLOR_BGR2GRAY=6,
+        CV_64F=6,
+        imdecode=lambda buf, flags: textured,
+        rotate=lambda img, code: img,
+        cvtColor=lambda img, code: img[:, :, 0],
+        Laplacian=lambda img, dtype: img.astype(np.float64),
+        imencode=lambda ext, img: (True, np.frombuffer(portrait('blue'), dtype=np.uint8)),
+    )
+    monkeypatch.setitem(sys.modules, 'cv2', fake_cv2)
+    faces.detector = FakeDetector()
+    faces.recognizer = FakeRecognizer()
+
+    # Unknown partial face in regular mode must NOT enroll a new anonymous face or save samples.
+    res_unknown = faces.analyze(b'frame', subject='stone', observed_at=100, frame='f-unknown',
+                                detections=(PERSON,), raw_person_count=1, compare_only=False)
+    assert res_unknown['faces'][0]['face'] == '' and res_unknown['faces'][0]['object_id'] == ''
+    assert thresholds == [.6, .9] and faces.detector.threshold == .9
+    with closing(sqlite3.connect(refs.path)) as db:
+        assert db.execute('select count(*) from faces').fetchone()[0] == 0
+        assert db.execute('select count(*) from samples').fetchone()[0] == 0
+
+    # Confirmed partial face at weak similarity yields weak_review without enrolling new samples.
+    best = seed(faces, 'F1', 'alice', .39, 'green')
+    thresholds.clear()
+    res_known = faces.analyze(b'frame', subject='stone', observed_at=101, frame='f-known',
+                              detections=(PERSON,), raw_person_count=1, compare_only=True)
+    assert res_known['faces'][0]['face'] == ''
+    assert thresholds == [.6, .9] and faces.detector.threshold == .9
+    pair = faces.weak_review('stone', 'f-known', 7)
+    assert pair and pair['object_id'] == 'alice' and pair['reference'] == best
+    with closing(sqlite3.connect(refs.path)) as db:
+        assert db.execute('select count(*) from faces').fetchone()[0] == 1
+        assert db.execute('select count(*) from samples').fetchone()[0] == 1
+
+
+def test_single_person_head_crop_fallback_requires_single_owner_and_detail(tmp_path, confirm_people, monkeypatch):
+    np = pytest.importorskip('numpy')
+    profiles = confirm_people(tmp_path, 'alice', 'bob')
+    config = VisionConfig(detector='yolo', face_enabled=True, portrait_enabled=True, cloud_enabled=False,
+                          face_detector_model='yunet', face_recognizer_model='sface')
+    refs = FaceReferences(tmp_path, config)
+    config = replace(config, face_detector_model=str(refs.path), face_recognizer_model=str(refs.path))
+    faces = LocalFaces(tmp_path, config)
+    faces.references = refs
+    ref_img = seed(faces, 'F1', 'alice', .40, 'green')
+
+    textured = np.zeros((200, 200, 3), dtype=np.uint8)
+    textured[::4, ::4] = 255
+    textured[2::4, 2::4] = 180
+    flat = np.zeros((200, 200, 3), dtype=np.uint8)
+    current = [textured]
+
+    class EmptyDetector:
+        def setInputSize(self, size):
+            pass
+        def setScoreThreshold(self, value):
+            pass
+        def detect(self, view):
+            return 0, None
+
+    fake_cv2 = SimpleNamespace(
+        IMREAD_COLOR=1,
+        ROTATE_90_CLOCKWISE=0,
+        ROTATE_90_COUNTERCLOCKWISE=2,
+        COLOR_BGR2GRAY=6,
+        CV_64F=6,
+        imdecode=lambda buf, flags: current[0],
+        rotate=lambda img, code: img,
+        cvtColor=lambda img, code: img[:, :, 0],
+        Laplacian=lambda img, dtype: img.astype(np.float64),
+        imencode=lambda ext, img: (True, np.frombuffer(portrait('blue'), dtype=np.uint8)),
+    )
+    monkeypatch.setitem(sys.modules, 'cv2', fake_cv2)
+    faces.detector = EmptyDetector()
+    faces.recognizer = object()
+
+    person = {'class': 'person', 'track': 7, 'box': [0.1, 0.0, 0.9, 1.0]}
+    out = faces.analyze(b'frame', subject='stone', observed_at=100, frame='f-head',
+                        detections=(person,), raw_person_count=1, compare_only=True)
+    assert out == {'faces': []}
+    pair = faces.weak_review('stone', 'f-head', 7)
+    assert pair and pair['object_id'] == 'alice' and pair['reference'] == ref_img and pair['score'] == 0.0
+
+    # Low-detail / flat crop must not seed weak_review.
+    current[0] = flat
+    faces.analyze(b'frame', subject='stone', observed_at=101, frame='f-flat',
+                  detections=(person,), raw_person_count=1, compare_only=True)
+    assert faces.weak_review('stone', 'f-flat', 7) is None
+
+    # Two confirmed owners must not seed a head-crop fallback.
+    current[0] = textured
+    seed(faces, 'F2', 'bob', .40, 'yellow')
+    faces.analyze(b'frame', subject='stone', observed_at=102, frame='f-two',
+                  detections=(person,), raw_person_count=1, compare_only=True)
+    assert faces.weak_review('stone', 'f-two', 7) is None
+    assert profiles is not None
+
+
+def test_partial_face_below_weak_floor_falls_back_to_single_person_head_crop(tmp_path, confirm_people, monkeypatch):
+    np = pytest.importorskip('numpy')
+    confirm_people(tmp_path, 'alice')
+    config = VisionConfig(detector='yolo', face_enabled=True, portrait_enabled=True, cloud_enabled=False,
+                          face_detector_model='yunet', face_recognizer_model='sface')
+    refs = FaceReferences(tmp_path, config)
+    config = replace(config, face_detector_model=str(refs.path), face_recognizer_model=str(refs.path))
+    faces = LocalFaces(tmp_path, config)
+    faces.references = refs
+    ref_img = seed(faces, 'F1', 'alice', .10, 'green')
+
+    textured = np.zeros((200, 200, 3), dtype=np.uint8)
+    textured[::4, ::4] = 255
+    textured[2::4, 2::4] = 180
+
+    class PartialDetector:
+        def __init__(self):
+            self.threshold = .9
+        def setInputSize(self, size):
+            pass
+        def setScoreThreshold(self, value):
+            self.threshold = value
+        def detect(self, view):
+            if self.threshold >= .9:
+                return 0, None
+            # Narrow 44px partial face (accepted only when partial=True lowers min_size to 40).
+            return 1, np.array([[20, 20, 44, 60, 30, 40, 50, 40, 40, 55, 32, 68, 48, 68, .65]], dtype=np.float32)
+
+    class FakeRecognizer:
+        def alignCrop(self, decoded, landmarks):
+            return textured[:112, :112]
+        def feature(self, aligned):
+            return np.array([1.0, 0.0], dtype=np.float32)
+
+    fake_cv2 = SimpleNamespace(
+        IMREAD_COLOR=1,
+        ROTATE_90_CLOCKWISE=0,
+        ROTATE_90_COUNTERCLOCKWISE=2,
+        COLOR_BGR2GRAY=6,
+        CV_64F=6,
+        imdecode=lambda buf, flags: textured,
+        rotate=lambda img, code: img,
+        cvtColor=lambda img, code: img[:, :, 0],
+        Laplacian=lambda img, dtype: img.astype(np.float64),
+        imencode=lambda ext, img: (True, np.frombuffer(portrait('blue'), dtype=np.uint8)),
+    )
+    monkeypatch.setitem(sys.modules, 'cv2', fake_cv2)
+    faces.detector = PartialDetector()
+    faces.recognizer = FakeRecognizer()
+
+    person = {'class': 'person', 'track': 7, 'box': [0.1, 0.0, 0.9, 1.0]}
+    out = faces.analyze(b'frame', subject='stone', observed_at=100, frame='f-partial-low',
+                        detections=(person,), raw_person_count=1, compare_only=True)
+    assert out['faces'][0]['object_id'] == ''
+    pair = faces.weak_review('stone', 'f-partial-low', 7)
+    assert pair and pair['object_id'] == 'alice' and pair['reference'] == ref_img and pair['score'] == 0.0

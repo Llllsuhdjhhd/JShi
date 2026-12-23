@@ -130,6 +130,11 @@ class VisionModel:
         self.config = config
         self.transport = transport or self._send
         self.response = local()
+        self.archive_workers = {}
+        for kind in ('text', 'image'):
+            instance = getattr(config, f'archive_{kind}_instance', '')
+            if instance:
+                self.archive_workers[kind] = VisionModel(config.archive_config(instance), data_dir=data_dir)
 
     def _send(self, payload):
         if not self.config.local_mlx and not self.config.api_key:
@@ -237,6 +242,8 @@ class VisionModel:
         return value['verdict']
 
     def review_archive(self, kind, photos):
+        if 'image' in self.archive_workers:
+            return self.archive_workers['image'].review_archive(kind, photos)
         from jshi.simplified import LANGUAGE_RULE
         from jshi.skill.base import parse_json_object
         content = [{'type':'text','text':ARCHIVE_REVIEW + '\n' + LANGUAGE_RULE +

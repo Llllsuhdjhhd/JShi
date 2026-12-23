@@ -314,3 +314,69 @@ def test_partial_disagreement_and_anonymous_face_reach_both_judgments(process):
         finally:
             await c.close()
     asyncio.run(run())
+
+
+def test_grounded_wait_redirect_during_thinking_with_empty_work_updates_normalizes_to_keep():
+    class Model:
+        def generate(self, request):
+            return ModelResponse(model='fixture', text=json.dumps({
+                'front': None,
+                'participation': {'basis': '对方正在接续提问', 'verdict': 'continue'},
+                'interaction': 'direct',
+                'items': [{'i': 1, 'person': 'P1', 'certainty': 'confirmed', 'why': '声纹匹配'}],
+                'utterance_complete': 'incomplete',
+                'control': 'redirect',
+                'route': 'wait',
+                'process_refs': [],
+                'pending_refs': ['I1'],
+                'decision_reason': '等对方把话说完再合并回应',
+                'decision_refs': ['I1'],
+            }, ensure_ascii=False))
+
+    gate = VoiceJEV(Model(), mode='split', fallback_models=[])
+    result = gate.decide_batch('stone', [{'n': 1, 'who': 'P1', 'text': '那你刚才不是'}], [], {'state': 'thinking'})
+    assert result.judged and not result.model_error and not result.routing_error
+    assert result.route == 'wait' and result.control == 'keep'
+    assert any(s.get('stage') == 'playback_control' and s.get('status') == 'normalized'
+               for s in result.stage_records)
+
+
+def test_autonomous_review_yields_when_human_turn_is_queued(tmp_path):
+    from types import SimpleNamespace
+    from jshi.app.voice import VoiceConversation
+    from jshi.subject.cognition_runtime import runtime_for
+
+    session = object.__new__(VoiceConversation)
+    session.subject_id = 'stone'
+    session.process = SimpleNamespace(repository=SimpleNamespace(path=tmp_path / 'subject.sqlite3'))
+    session.epoch = 3
+    session.retired_turns = {}
+    recorded = []
+    session.record = lambda kind, payload: recorded.append((kind, payload))
+    session.delivery = SimpleNamespace(snapshot=lambda: {'state': 'idle'})
+    runtime = runtime_for(session.process, 'stone')
+    runtime.state = 'running'
+    runtime.cancelled.clear()
+    session.active_turn = {
+        'state': 'thinking',
+        'autonomous_review': True,
+        'turn_key': (3, 7),
+        'visual_review': {'aborted': False},
+    }
+
+    assert session._yield_autonomous_review('user_turn_queued') is True
+    assert session.epoch == 3
+    assert session.active_turn['yielded_to_user'] is True
+    assert session.active_turn['visual_review']['yielded'] is True
+    assert session.active_turn['visual_review']['aborted'] is True
+    assert session.retired_turns[(3, 7)] == 'user_turn_queued'
+    assert runtime.cancelled.is_set()
+    assert recorded and recorded[0][0] == 'autonomous_review_yielded'
+
+    # Must not preempt when audio playback is already active.
+    runtime.cancelled.clear()
+    session.active_turn = {'state': 'thinking', 'autonomous_review': True, 'turn_key': (3, 8)}
+    session.delivery = SimpleNamespace(snapshot=lambda: {'state': 'playing'})
+    assert session._yield_autonomous_review('user_turn_queued') is False
+    assert (3, 8) not in session.retired_turns
+    assert not runtime.cancelled.is_set()

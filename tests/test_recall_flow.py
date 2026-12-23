@@ -161,8 +161,10 @@ def test_query_error_preserves_reuse_and_failed_gap_is_distinct(flow):
 def test_gap_query_is_not_restricted_to_current_speaker(flow):
     runner, backend, _ = flow
     runner.load_candidates(request(), ('lux住在云南',))
-    assert backend.calls[-1][1]['object_ids'] == ()
-    assert backend.calls[-1][1]['interlocutor_object_id'] is None
+    scopes = dict(backend.calls)
+    assert scopes['lux住在云南']['object_ids'] == ()
+    assert scopes['lux住在云南']['interlocutor_object_id'] is None
+    assert scopes[request().query_text]['object_ids'] == ('person',)
 
 
 def test_working_set_survives_store_reopen(flow):
@@ -524,4 +526,39 @@ def test_prefetch_is_used_only_when_assembly_inputs_match(flow):
     threads.clear()
     stale = RecallPrefetch(runner, req, ('old gap',))
     source.load(AssemblyContext('stone', 'q', recall_request=req, recall_prefetch=stale))
-    assert sum(not name.startswith('recall-prefetch') for name in threads) == 1
+    assert stale.take(req, ('old gap',)) is not None
+    assert threads.count(threading.current_thread().name) == 1
+    assert len(threads) == 3
+
+
+def test_two_queries_overlap_and_keep_primary_first(flow):
+    from threading import Barrier, Event
+    runner, backend, _ = flow
+    both = Barrier(2, timeout=2)
+    gap_done = Event()
+    req = request()
+
+    def lookup(subject, query, **kwargs):
+        both.wait()
+        if query == 'gap':
+            gap_done.set()
+            return (event('extra'),)
+        assert gap_done.wait(1)
+        return (event('primary'),)
+
+    backend.recall = lookup
+    batch = runner.load_candidates(req, ('gap', 'gap'))
+    assert [r['query'] for r in batch.query_runs] == [req.query_text, 'gap']
+    assert [c.event_id for c in batch.candidates] == ['primary', 'extra']
+
+
+def test_partial_recall_keeps_surviving_query(flow):
+    runner, backend, _ = flow
+    def lookup(subject, query, **kwargs):
+        if query == 'gap':
+            raise RuntimeError('offline')
+        return (event('primary'),)
+    backend.recall = lookup
+    batch = runner.load_candidates(request(), ('gap',))
+    assert [r['status'] for r in batch.query_runs] == ['completed', 'error']
+    assert [c.event_id for c in batch.candidates] == ['primary']

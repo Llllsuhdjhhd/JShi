@@ -187,3 +187,26 @@ def test_visual_initiative_opens_private_review_at_the_selected_sample(process, 
     packet, = packets
     assert packet['本轮人脸复核'] == {'本机双图比对': '支持', '距本帧秒数': .8, '候选人物': 'alice'}
     assert packet['受话对象依据'] == {'核对': 'alice'}
+
+
+def test_empty_face_measurement_with_head_crop_weak_review_runs_local_compare(scene):
+    from jshi.vision.faces import _WeakCandidate
+    with closing(sqlite3.connect(scene.service.faces.references.path)) as db:
+        sample_hash = db.execute("select hash from samples where subject='stone' and face='F1'").fetchone()[0]
+    scene.service.faces.extractor = lambda _: []
+    empty_frame = scene.sample(scene.now + .85, people=(PERSON,))
+    with scene.service.faces.track_lock:
+        scene.service.faces._weak_reviews[('stone', empty_frame)] = (
+            PERSON['track'], _WeakCandidate('F1', 'alice', sample_hash, 0.0, scene.live))
+    anchor = scene.sample(scene.now + .95, track=False)
+    calls = []
+    def compare(live, reference, *, timeout):
+        calls.append((live, reference, timeout))
+        return '支持'
+    scene.model.compare_face = compare
+    result = scene.service.face_review.for_scene('stone', anchor, scene.service.people, scene.profiles, timeout=1.0)
+    assert result == {'本机双图比对': '支持', '距本帧秒数': 0.1, '候选人物': 'alice'}
+    assert len(calls) == 1 and calls[0][0] == scene.live and calls[0][1] == scene.reference
+    with closing(sqlite3.connect(scene.service.faces.references.path)) as db:
+        assert db.execute("select object_id from faces where face='F5'").fetchone() == ('',)
+        assert db.execute("select count(*) from samples").fetchone() == (2,)

@@ -434,8 +434,15 @@ class VoiceJudgmentMixin:
 
     async def _judge_playback(self, judgment: JudgeMaterial):
         judgment.snapshot = self.delivery.snapshot()
-        if self.active_turn and (not judgment.snapshot or judgment.snapshot.get("state") in {"completed", "stopped", "failed"}):
-            judgment.snapshot = self.active_turn
+        active = self.active_turn
+        review = (active or {}).get('visual_review')
+        if review is not None and judgment.utterances and not self.slow_work.active():
+            # Remember the collision even if this judgment ends before the
+            # visual model returns. A real player is still reviewed below.
+            review['yielded'] = True
+            active = None
+        if active and (not judgment.snapshot or judgment.snapshot.get("state") in {"completed", "stopped", "failed"}):
+            judgment.snapshot = active
         judgment.context, spoken = self._jev_context(judgment.utterances)
         judgment.shared_revision = self._sync_scene_updates()
         judgment.material = self.jev_scene_store.material_view(
@@ -469,7 +476,7 @@ class VoiceJudgmentMixin:
                         short_chat=self.direct_replies.context(self.subject_id,
                             [u.speaker.object_id for u in judgment.utterances],
                             allow_general=getattr(self.jev, 'mode', 'legacy') != 'legacy'), now=time()*1000)}
-        if self.active_turn is not None and judgment.state in {'idle', 'completed'}:
+        if active is not None and judgment.state in {'idle', 'completed'}:
             judgment.delivery['state'] = 'thinking'
         judgment.cutoff = min((u.received_at_ms for u in judgment.utterances if u.received_at_ms is not None), default=time()*1000)
         from jshi.core.person_names import known_names
@@ -510,8 +517,12 @@ class VoiceJudgmentMixin:
                                    .get('audio_end_received_at_ms')) is not None and end < playing.started_at_ms]
                     if earlier:
                         expression['before_playback'] = earlier
+                        metrics = self.voice_timings.get(self.reply_epochs.get(playing.reply_id), (None, {}))[1]
+                        if (len(judgment.utterances) == 1 and not self.slow_work.active()
+                                and any(call.get('passive_visual') for call in metrics.get('jev_calls', ()))):
+                            judgment.delivery['_late_visual_playback'] = True
             else:
-                trigger = (self.active_turn or {}).get('input') or ''
+                trigger = (active or {}).get('input') or ''
             if trigger:
                 expression['trigger'] = trigger[:200]
         judgment.delivery['_idle_review'] = bool(judgment.state == 'thinking' and judgment.snapshot
@@ -896,7 +907,7 @@ class VoiceJudgmentMixin:
                         entry_result = replace(result, control_applied=True, applied_epoch=self.epoch)
                         return self.epoch
                     reply = self.reply_records.get(claim['turn_key'])
-                    if (result.early_reply_candidate == claim['text'] and reply and self._early_delivery_valid(claim)
+                    if (result.early_reply_candidate == (claim['feed'].text if claim.get('feed') else claim['text']) and reply and self._early_delivery_valid(claim)
                             and (reply.started_at_ms is not None or reply.completed)):
                         entry_result = replace(result, control_applied=True, applied_epoch=self.epoch)
                         return EarlyReplyReceipt(self.epoch, reply.reply_id)
@@ -921,7 +932,10 @@ class VoiceJudgmentMixin:
         delivery = {**delivery, '_decision_entry': entry_bridge(self.decisions),
                     'interaction_origin': getattr(self, 'jev_interaction_origin', None)}
         from copy import copy
+        from jshi.voice.speech_stream import SentenceFeed
+        feed = SentenceFeed(loop, quick=True)
         gate_snapshot = copy(self.jev)
+        gate_snapshot._sentence_feed = feed
         gate_snapshot._cooldown_owner = self.jev
         gate_snapshot.capability_activity = prompt_activity_id
         if judgment.situation and isinstance(gate_snapshot, VoiceJEV):
@@ -1001,7 +1015,7 @@ class VoiceJudgmentMixin:
                 diag['status'] = blocker
                 return False
             diag['status'] = 'scheduled'
-            claim = {'text': sentence, 'ids': [u.input_id for u in judgment.utterances],
+            claim = {'text': sentence, 'feed':feed if feed.first else None, 'ids': [u.input_id for u in judgment.utterances],
                      'activity_id': prompt_activity_id, 'turn_key': prompt_activity_id + '-early',
                      'drop': False, 'reply_id': ''}
             def start():
@@ -1196,7 +1210,7 @@ class VoiceJudgmentMixin:
             and not result.model_error and not result.routing_error
             and result.judged and result.route == 'self_reply'
             and (result.control != 'stop' or result.played_early_reply_id == claim['reply_id'])
-            and result.direct_reply == claim['text'] and self._early_delivery_valid(claim)
+            and result.direct_reply == (claim['feed'].text if claim.get('feed') else claim['text']) and self._early_delivery_valid(claim)
         )
         early_degraded = early_handled and any(
             stage.get('overlong_explanations') or stage.get('discarded_annotations')

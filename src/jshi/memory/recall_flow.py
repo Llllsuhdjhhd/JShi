@@ -1,6 +1,8 @@
 """Recall orchestration shared by assembly, cognition, and background evaluation."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import replace
 import logging
 from itertools import zip_longest
@@ -22,7 +24,6 @@ class RecallPrefetch:
     def __init__(self, flow, request, extra_queries=(), legacy_excerpts=()):
         global _PREFETCH_POOL
         if _PREFETCH_POOL is None:
-            from concurrent.futures import ThreadPoolExecutor
             _PREFETCH_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix='recall-prefetch')
         self.key = (request, tuple(extra_queries), tuple(legacy_excerpts))
         self.started = perf_counter()
@@ -64,9 +65,9 @@ class RecallFlow:
             reused = ()
         if request.enabled and request.query_text.strip():
             queries = tuple(dict.fromkeys((request.query_text, *extra_queries)))[:int(param('RECALL_QUERY_LIMIT'))]
-            for query in queries:
-                if not query.strip():
-                    continue
+            queries = [q for q in queries if q.strip()]
+
+            def lookup(query):
                 sub = replace(request, query_text=query,
                               object_ids=request.object_ids if query == request.query_text else (),
                               interlocutor_object_id=request.interlocutor_object_id if query == request.query_text else None)
@@ -77,17 +78,29 @@ class RecallFlow:
                         sub.subject_id, sub.query_text, object_ids=sub.object_ids,
                         interlocutor_object_id=sub.interlocutor_object_id,
                         level=sub.level, limit=sub.candidate_limit))
+                    outcome = dict(status='completed' if result else 'empty', returned=len(result))
+                except Exception as exc:
+                    logger.exception('recall candidate query failed')
+                    result = ()
+                    outcome = dict(status='error', error=type(exc).__name__, returned=0)
+                return result, dict(query=query, elapsed_ms=round((perf_counter()-query_started)*1000, 3), **outcome)
+
+            # Keep the primary query on the caller thread. The prefetch pool can
+            # itself be saturated by these callers, so never submit back to it.
+            if len(queries) > 1:
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix='recall-gap') as pool:
+                    extra = [pool.submit(copy_context().run, lookup, q) for q in queries[1:]]
+                    results = [lookup(queries[0]), *(job.result() for job in extra)]
+            else:
+                results = map(lookup, queries)
+            # Ranking, scope and diagnostics follow request order, not completion order.
+            for result, outcome in results:
+                query_runs.append(outcome)
+                if 'error' in outcome:
+                    errors.append(outcome['error'])
+                else:
                     rows.extend(result)
                     pools.append(result)
-                    query_runs.append({'query': query, 'status': 'completed' if result else 'empty',
-                                       'returned': len(result),
-                                       'elapsed_ms': round((perf_counter() - query_started) * 1000, 3)})
-                except Exception as exc:
-                    errors.append(type(exc).__name__)
-                    query_runs.append({'query': query, 'status': 'error', 'returned': 0,
-                                       'error': type(exc).__name__,
-                                       'elapsed_ms': round((perf_counter() - query_started) * 1000, 3)})
-                    logger.exception('recall candidate query failed')
         if request.enabled and request.object_ids and not quarantined:
             legacy = []
             for ref, text in legacy_excerpts:

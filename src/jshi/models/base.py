@@ -675,7 +675,7 @@ def _chat_payload(
     body: dict[str, Any] = {
         "model": model,
         "messages": [
-            {"role": "system", "content": build_system(request)},
+            {"role": "system", "content": build_system(request, model_name=model)},
             {"role": "user", "content": build_user(request)},
         ],
         **model_thinking_fields(thinking, reasoning_effort),

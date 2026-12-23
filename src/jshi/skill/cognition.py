@@ -721,10 +721,19 @@ class CognitionSkill(Skill[ModelResponse]):
                       output_schema=self.output_schema(request))
         raw: list[str] = []
 
+        from jshi.voice.speech_stream import current_main_speech
+        feed = current_main_speech() if on_reply else None
+
         def _capture(chunks: Any) -> Any:
-            for chunk in chunks:
-                raw.append(chunk)
-                yield chunk
+            try:
+                for chunk in chunks:
+                    raw.append(chunk)
+                    if feed and not feed.closed:
+                        feed.read("".join(raw), on_reply)
+                    yield chunk
+            finally:
+                if feed:
+                    feed.close()
 
         data: dict[str, Any] = {}
         mode = ""
@@ -736,7 +745,7 @@ class CognitionSkill(Skill[ModelResponse]):
             if key == "mode" and isinstance(value, str):
                 mode = value.strip().lower()
             reply = data.get("reply")
-            if not delivered and on_reply is not None and mode == "respond" and isinstance(reply, str) and reply.strip():
+            if not delivered and not (feed and feed.first) and on_reply is not None and mode == "respond" and isinstance(reply, str) and reply.strip():
                 delivered = True
                 on_reply(reply)
         finish_stream(stream)

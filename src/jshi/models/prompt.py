@@ -205,7 +205,7 @@ def format_turn_input(label: str, text: str, *, stimulus: str = STIMULUS_SPEECH)
     return f"{name}：{text}"
 
 
-def build_system(request: ModelRequest) -> str:
+def build_system(request: ModelRequest, *, model_name: str = "") -> str:
     from jshi.simplified import LANGUAGE_RULE
     language = LANGUAGE_RULE
     if request.purpose in {'subject_activity', 'voice_jev', 'voice_jev_entry', 'voice_jev_prepare', 'voice_jev_handoff', 'voice_jev_reply'}:
@@ -218,7 +218,12 @@ def build_system(request: ModelRequest) -> str:
         capability += '\n\n' + RESULT_EVIDENCE_RULE
     # The minute-level time changes every turn; keeping it last lets the fixed rules hit the prefix cache.
     now_label = _now_label(request.now) if _is_cognition(request) else ''
-    return (_build_system(request) + capability + '\n\n【文字规范】\n' + language
+    system = _build_system(request)
+    # Render for the selected provider so a fallback does not inherit another model's example.
+    if request.purpose == 'voice_jev_entry' and model_name.lower().split('/')[-1].startswith('deepseek-'):
+        from jshi.voice.jev_prompts import with_deepseek_front_example
+        system = with_deepseek_front_example(system)
+    return (system + capability + '\n\n【文字规范】\n' + language
             + ('\n\n' + now_label if now_label else ''))
 
 

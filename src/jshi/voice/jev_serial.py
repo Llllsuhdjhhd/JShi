@@ -207,7 +207,7 @@ def entry_schema(lines, refs, *, why_limit=120):
     return result
 
 
-def unlisted_people_unknown(data, schema):
+def unlisted_people_unknown(data, schema, batch=None):
     """An identity outside the shown candidates becomes unknown; other judgments stay."""
     try:
         allowed = set(schema['properties']['items']['items']['properties']['person']['enum'])
@@ -215,12 +215,34 @@ def unlisted_people_unknown(data, schema):
         return data, False
     if not isinstance(data, dict) or not isinstance(data.get('items'), list):
         return data, False
+    by_n = {}
+    if batch is not None:
+        by_n = {int(r['n']): r for r in batch if isinstance(r, dict) and 'n' in r}
     changed = False
     items = []
     for item in data['items']:
-        if isinstance(item, dict) and isinstance(item.get('person'), str) and item['person'] not in allowed:
-            item = {**item, 'person': 'unknown', 'certainty': 'unknown'}
-            changed = True
+        if isinstance(item, dict) and isinstance(item.get('person'), str):
+            source = by_n.get(item.get('i')) if (batch is not None and type(item.get('i')) is int) else None
+            if source is not None:
+                who = str(source.get('who') or '').split('（', 1)[0]
+                if (source.get('source') == 'web_text'
+                        and (source.get('speaker') or {}).get('method') == 'user_selected'
+                        and re.fullmatch(r'P\d+', who)):
+                    items.append(item)
+                    continue
+                row_allowed = {'unknown'} | {
+                    c['who'] for c in source.get('candidates', ()) if isinstance(c, dict) and c.get('who')
+                }
+                if re.fullmatch(r'P\d+', who):
+                    row_allowed.add(who)
+                    if source.get('who'):
+                        row_allowed.add(source['who'])
+            else:
+                row_allowed = allowed
+            if item['person'] not in row_allowed:
+                item = {k: v for k, v in item.items() if k not in {'score_override', 'independent_basis'}}
+                item.update(person='unknown', certainty='unknown')
+                changed = True
         items.append(item)
     return ({**data, 'items': items}, True) if changed else (data, False)
 
@@ -267,6 +289,44 @@ def check_identity_citations(data, lines):
             item.update(person='unknown', certainty='unknown', why='本句所引人物依据无法核对，暂不署名')
 
 
+def _strip_empty_unknown(value, subschema):
+    """Recursively drop undeclared keys whose values are empty (None, '', [], {})."""
+    if not isinstance(subschema, dict):
+        return value, False
+    if 'anyOf' in subschema and isinstance(value, dict):
+        for option in subschema['anyOf']:
+            if isinstance(option, dict) and option.get('type') == 'object':
+                return _strip_empty_unknown(value, option)
+        return value, False
+    kind = subschema.get('type')
+    if kind == 'object' and isinstance(value, dict) and isinstance(subschema.get('properties'), dict):
+        props = subschema['properties']
+        changed = False
+        cleaned = {}
+        for k, v in value.items():
+            if k not in props:
+                if v in (None, '', [], {}):
+                    changed = True
+                    continue
+                cleaned[k] = v
+                continue
+            nv, sub_changed = _strip_empty_unknown(v, props[k])
+            if sub_changed:
+                changed = True
+            cleaned[k] = nv
+        return (cleaned, True) if changed else (value, False)
+    if kind == 'array' and isinstance(value, list) and isinstance(subschema.get('items'), dict):
+        changed = False
+        cleaned = []
+        for elem in value:
+            ne, sub_changed = _strip_empty_unknown(elem, subschema['items'])
+            if sub_changed:
+                changed = True
+            cleaned.append(ne)
+        return (cleaned, True) if changed else (value, False)
+    return value, False
+
+
 def entry_route_conflicts(data, schema):
     """Remove a response-format echo and settle route conflicts that have one reading.
 
@@ -293,6 +353,16 @@ def entry_route_conflicts(data, schema):
     if extras and all(v in (None, '', [], {}) for v in extras.values()):
         data = {k: v for k, v in data.items() if k in declared}
         notes.append('empty_unknown_fields')
+    nested_updates = {}
+    for key, prop in declared.items():
+        if key in data:
+            cleaned, sub_changed = _strip_empty_unknown(data[key], prop)
+            if sub_changed:
+                nested_updates[key] = cleaned
+    if nested_updates:
+        data = {**data, **nested_updates}
+        if 'empty_unknown_fields' not in notes:
+            notes.append('empty_unknown_fields')
     if data.get('interaction') == 'none':
         if data.get('route') == 'wait':
             data = {**data, 'route': 'background'}
@@ -425,6 +495,12 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
     refs.discard(None)
     schema = entry_schema(thin, refs, why_limit=160 if mode == 'split' else 120)
     handoff = handoff_material(delivery)
+    # The user finished before this unsolicited visual remark started.
+    # Preserve a candidate for validation only; the host still has to confirm
+    # that it redirected the exact playback reviewed for this input.
+    late_visual = (mode == 'split' and on_entry is not None and delivery.get('_late_visual_playback')
+                   and delivery.get('state') in {'playing', 'paused'} and len(input_refs) == 1
+                   and not delivery.get('slow_work') and not overlap)
     # This only selects the wire format. The normal semantic and speaker gates
     # still decide if the utterance was addressed to the subject and may be answered.
     names_in_scene = snapshot['state'].get('names') or ()
@@ -523,7 +599,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                 data, repaired = exact_identity_duplicates(data)
                 if repaired:
                     record['normalization'] = 'identical_identity_rows'
-                data, unlisted = unlisted_people_unknown(data, output)
+                data, unlisted = unlisted_people_unknown(data, output, batch=batch)
                 if unlisted:
                     record['normalization'] = ','.join(filter(None, (record.get('normalization'), 'unlisted_person_unknown')))
             if stage == 'voice_jev_entry' and compact_reply and isinstance(data, dict) and isinstance(data.get('front'), str):
@@ -707,6 +783,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                     detail = data.get(field)
                     if (field == 'front' and isinstance(detail, dict) and detail.get('route') == 'self_reply'
                             and delivery.get('state') in {'playing', 'paused', 'queued'}
+                            and not (late_visual and data.get('control') == 'redirect')
                             and data.get('work_playback') not in ('pause', 'stop')):
                         detail = None
                         record['front_deferred'] = 'active_playback'
@@ -1121,7 +1198,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             grounded_wait = (entry['interaction'] == 'direct' and entry['utterance_complete'] != 'complete'
                              and not process and bool(set(pending) & current_refs & set(entry['decision_refs'])))
             if grounded_wait and (playback in {'completed', 'idle'}
-                                  or playback == 'thinking' and updates
+                                  or playback == 'thinking'
                                   and all(v in ('keep', 'hold') for v in updates.values())):
                 control = 'keep'
                 stages.append({'stage':'playback_control', 'status':'normalized', 'mode':mode,
@@ -1228,7 +1305,8 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                         or entry['utterance_complete'] != 'complete' or overlap or pending
                         or preparation['route'] == 'self_reply' and
                         snapshot['state'].get('state') in {'thinking', 'playing', 'paused', 'queued'}
-                        and not (floor_available or yield_idle and accepted.control_applied))
+                        and not (floor_available or yield_idle and accepted.control_applied
+                                 or late_visual and control == 'redirect' and accepted.control_applied))
             if mode == 'split' and not deferred:
                 if preparation['route'] == 'self_reply':
                     blocked = direct_blockers(preparation, own_playback=delivered_front)

@@ -11,6 +11,7 @@ from jshi.vision.brief_model import FIELD_COMPARISON, FIVE_FRAME_TASK, OBSERVATI
 from jshi.vision.fixed_room import ROOM_REVIEW_TASK
 from jshi.vision.look_result import LOOK_FORMAT, look_schema
 from jshi.vision.slow_views import CORRECTION_TASK, GROUP_TASK, RETIRE_TASK, SINGLE_TASK, WINDOW_TASK
+from jshi.voice.jev_prompts import DEEPSEEK_COMPACT_FRONT_EXAMPLE, DEEPSEEK_FRONT_EXAMPLE, FRONT_ORDER
 
 INSPECTOR = Path(__file__).resolve().parents[1] / 'tools/debug_inspector'
 
@@ -37,12 +38,23 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     first, = fast['current']
     assert first['label'] == '分步模式 · 第一步判断'
     assert '同一输入的开播回执' in first['condition']
+    assert '首句完整即可播' in first['condition']
+    assert '先写 front：没有要说的话写 null' in first['parts'][0]['text']
+    assert first['parts'][0]['text'].count(FRONT_ORDER + DEEPSEEK_FRONT_EXAMPLE) == 1
+    assert [p['text'] for p in first['parts'] if p['optional'] and '替换直答顺序示例' in p['label']] == [
+        DEEPSEEK_COMPACT_FRONT_EXAMPLE]
+    assert 'DeepSeek' in first['condition'] and 'DeepSeek' in fast['review']['purpose']
+    assert not any(item['optional'] and item['text'] == '{"front":' for item in first['parts'])
+    assert '后置的 front' in fast['review']['purpose']
     assert '不重复交接' in rows['P10-35.0']['current'][0]['condition']
+    assert '视觉主动提问已让位' in rows['P10-35.0']['current'][0]['condition']
+    assert '通用许可' in first['condition'] and 'redirect 已让位' in first['condition']
     assert '近期原话与事件' in first['materialGuide']
     assert all(code in first['materialGuide'] for code in ('P10-35.0', 'P60-10.0'))
     assert '按本轮原话核对环境场、信封和近期原话' in first['parts'][0]['text']
     assert [part['label'] for part in first['parts'] if not part['optional']] == ['第一步 · System', '第一步 · User']
     combined, native = fast['otherModes']
+    assert all(DEEPSEEK_FRONT_EXAMPLE not in part['text'] for mode in (combined, native) for part in mode['parts'])
     for mode in (first, combined, native):
         assert any('上次输出未通过校验' in item['text'] and item['optional'] for item in mode['parts'])
     for mode in (first, combined, native):
@@ -64,6 +76,7 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
             handoff = [p for p in variant['parts'] if p['optional'] and '本轮抢播交接' in p['text']]
             assert bool(handoff) == ('主动' not in variant['label'])
     scene = rows['P10-27.0']['current'][-1]
+    assert '用户发言进入判断后让路' in scene['condition']
     from jshi.voice.jev import FACE_REVIEW_INSTRUCTION, SCENE_REVIEW, WAITING_FOR_ANSWER
     local = rows['P10-25.0']['current']
     assert len(local) == 2 and local[0]['parts'] == local[1]['parts']

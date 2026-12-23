@@ -30,14 +30,22 @@ class ProviderFailure(RuntimeError):
 
 
 class ProviderTimeout(ProviderFailure):
-    """A local socket timeout, not an HTTP 408 returned by the provider."""
+    """A local wait limit, distinct from a provider's HTTP 408."""
     def __init__(self, timeout, context, phase, transport=None):
-        self.status, self.retryable = 408, True
+        self.status = 408
         self.transport = transport or {}
         self.phase = self.transport.get('error_phase', phase)
+        # A new attempt would restart the exhausted live turn's wait.
+        self.retryable = self.phase not in {'first_text', 'body_stall'}
         stage = {'connect':'连接模型服务', 'request_send':'发送模型请求', 'response_headers':'等待模型响应头'}
-        self.reason = (f'读取模型回答正文超时（连续{timeout:g}秒未收到数据）' if self.phase == 'response_body'
-                       else f'{stage.get(self.phase, "连接或等待模型响应头")}超时（网络等待上限{timeout:g}秒）')
+        if self.phase == 'first_text':
+            self.reason = f'等待语音主认知首段正文超时（总等待上限{timeout:g}秒）'
+        elif self.phase == 'body_stall':
+            self.reason = f'语音主认知正文流停滞超时（连续{timeout:g}秒未收到新正文）'
+        elif self.phase == 'response_body':
+            self.reason = f'读取模型回答正文超时（连续{timeout:g}秒未收到数据）'
+        else:
+            self.reason = f'{stage.get(self.phase, "连接或等待模型响应头")}超时（网络等待上限{timeout:g}秒）'
         RuntimeError.__init__(self, f'{context}：{self.reason}')
 
 
@@ -76,6 +84,7 @@ class ProviderModel:
     # Short-route socket inactivity limit. Main cognition and background routes
     # pass their own limits; this is not an end-to-end latency guarantee.
     DEFAULT_TIMEOUT_S = 7.0
+    LIVE_BODY_STALL_TIMEOUT_S = 15.0
 
     def __init__(self, service, model, effort=None, max_tokens=None, timeout=None, route=''):
         self.service, self.name = dict(service), model
@@ -141,8 +150,9 @@ class ProviderModel:
                    if isinstance(transport.get('first_attempt'), dict) else {}),
                 'total_ms': round((monotonic() - started) * 1000, 1), **usage_fields(usage), **stage_times})
 
-    def _timeout(self, phase, cause=None):
-        return ProviderTimeout(self.timeout, self.service['label']+' · '+self.name, phase,
+    def _timeout(self, phase, cause=None, *, timeout=None):
+        limit = self.timeout if timeout is None else timeout
+        return ProviderTimeout(limit, self.service['label']+' · '+self.name, phase,
                                getattr(cause, 'transport', None))
 
     def _field_thinking_budget(self, response_format):
@@ -287,7 +297,12 @@ class ProviderModel:
         # contend for the same local endpoint as the original field writer.
         if self.service['protocol'] == 'mlx' and (self.route == 'vision' or (purpose or self.route) in MLX_FIELD_ROUTES):
             key = purpose or self.route
-            priority = 0 if key in {'visual_slow_group', 'fixed_room'} else (20 if key == 'environment_experience' else 10)
+            priority = (
+                0 if key in {'vision', 'visual_slow_group', 'visual_current', 'visual_evidence', 'visual_relation', 'fixed_room'}
+                else 15 if key == 'place_unit_recognition'
+                else 20 if key == 'environment_experience'
+                else 10
+            )
             return background_slot(self.service['endpoint'], timeout=self.timeout, priority=priority)
         return nullcontext()
 
@@ -327,12 +342,14 @@ class ProviderModel:
             if first_text_ms is None:
                 first_text_ms = round((monotonic()-started)*1000, 1)
         # The managed vision route receives the schema, not VisionModel's
-        # internal scheduling flags. Recover the archive's priority here.
+        # internal scheduling flags. Recover the purpose and archive priority here.
+        schema_name = (response_format.get('json_schema', {}).get('name', '')
+                       if isinstance(response_format, dict) else '')
+        if not purpose and schema_name:
+            purpose = schema_name
         archive_endpoint = None
         if (self.route == 'vision' and self.service['protocol'] == 'mlx'
-                and isinstance(response_format, dict)
-                and response_format.get('json_schema', {}).get('name') == 'environment_experience'):
-            purpose = 'environment_experience'
+                and purpose == 'environment_experience'):
             archive_endpoint = self.service['endpoint']
         stream = bool(archive_endpoint) or bool((purpose or self.route) in {'voice_jev_scene', 'memory', 'write_zone'}
                       and self.service['protocol'] == 'chat' and self.service.get('thinking_supported')
@@ -371,7 +388,7 @@ class ProviderModel:
             'finish_reason': finish, 'response_format': response_format})
 
     def _messages(self, request):
-        system = build_system(request)
+        system = build_system(request, model_name=self.name)
         content = model_user_content(request, build_user(request))
         if (self.service or {}).get('protocol') != 'mlx':
             system, content = _relocate_dynamic_tail(system, content)
@@ -408,6 +425,7 @@ class ProviderModel:
         options = self._generation_options(request)
         timings = None
         first_text_ms = None
+        last_text_at = None
         started, response, usage, error, queue_ms = monotonic(), None, None, None, None
         phase = None
         failed_transport = None
@@ -416,6 +434,21 @@ class ProviderModel:
         gemini = self.service['protocol'] == 'gemini'
         try:
             payload = self._payload(self._messages(request),stream=True, **options)
+            from jshi.voice.speech_stream import current_main_speech
+            live = request.purpose == 'subject_activity' and current_main_speech() is not None
+            if live:
+                # The HTTP owner checks this even during a blocking read. SSE
+                # comments and reasoning deltas must not renew the first-text budget.
+                deadline = started + self.timeout
+                stall_timeout = getattr(self, 'body_stall_timeout', self.LIVE_BODY_STALL_TIMEOUT_S)
+                def check_progress():
+                    now = monotonic()
+                    if first_text_ms is None:
+                        if now >= deadline:
+                            raise self._timeout('first_text')
+                    elif last_text_at is not None and now - last_text_at >= stall_timeout:
+                        raise self._timeout('body_stall', timeout=stall_timeout)
+                payload.check_progress = check_progress
             with self._local_slot(request.purpose) as queue_ms, self._open(payload) as response:
                 for line in response:
                     line = line.decode('utf8').strip()
@@ -438,8 +471,12 @@ class ProviderModel:
                         finish = choice.get('finish_reason') or finish
                         text = (choice.get('delta') or {}).get('content', '')
                     if text:
-                        if first_text_ms is None:
-                            first_text_ms = round((monotonic()-started)*1000, 1)
+                        if first_text_ms is None and (not live or text.strip()):
+                            now = monotonic()
+                            first_text_ms = round((now-started)*1000, 1)
+                            last_text_at = now
+                        elif first_text_ms is not None and (not live or text.strip()):
+                            last_text_at = monotonic()
                         yield text
                     if finish and finish != ('STOP' if gemini else 'stop'):
                         raise RuntimeError('模型生成被截断或中止')

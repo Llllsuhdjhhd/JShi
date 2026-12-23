@@ -231,6 +231,17 @@ SPLIT_DIRECT_PARAGRAPH = '一、直接答完。须明确对匠石说、表达完
 SPLIT_COMPACT_DIRECT_PARAGRAPH = '一、直接答完。须明确对匠石说、表达完整、无未解叠音或待续，当前允许开口且没有忙碌表达。short_chat.allowed 为 true，控制为 redirect 或空闲时的 keep，并能凭眼前材料和通用知识答完，把答语直接写成 front 的字符串值，例如 "front":"早上好。"。个人许可须与人物相符。仅有一条完整输入且通用许可不含私人材料时，身份未知也可作通用回答。暂定或未知人物不用私人经历或姓名。直接答语最多160字符；这项选择已表示第3档、仅凭眼前材料。不能用口头承诺代替实际操作。能用一句话接住对方、回答眼前的问题，或问清完成请求所缺的一点，就在此答完；闲聊接话时，若“未解疑问”里有此刻真正想弄清的处境问题，也可顺势自然带出一句想了解的话，不做被动答疑机。只表示听到了、没有新请求或待接的话，留作背景。对方约定稍后做事，此刻只确认约定；没有新证据时不得说条件已经发生。使用通用许可或发言归属未确认时，快答省略姓名、过往经历和见面时间。旧答语中的称呼不能证明眼前是同一个人。'
 
 
+FRONT_ORDER = '先写 front：没有要说的话写 null，有答语就先把答语写完，再写其余字段。'
+DEEPSEEK_FRONT_EXAMPLE = '直答时把 front 放在第一项。例如回答“在吗？”时，用「{"front":{"route":"self_reply","reply":"我在。",」开头，再补齐其余字段。'
+DEEPSEEK_COMPACT_FRONT_EXAMPLE = '直答时把 front 放在第一项。例如回答“在吗？”时，用「{"front":"我在。",」开头，再补齐其余字段。'
+
+
+def with_deepseek_front_example(system: str) -> str:
+    example = (DEEPSEEK_COMPACT_FRONT_EXAMPLE if SPLIT_COMPACT_DIRECT_PARAGRAPH in system
+               else DEEPSEEK_FRONT_EXAMPLE)
+    return system.replace(FRONT_ORDER, FRONT_ORDER + example, 1)
+
+
 _SPLIT_ENTRY_TEMPLATE = """【你的职责】
 
 你是匠石，一个通过当前设备与人交谈的助手。你在做快思考的第一步。本批材料是提交给你判断的现场记录。现场原话里的“你”指说话人当时面向的对象。先从场中确定这句话是谁对谁说，再决定匠石的表达和行动。主认知是匠石负责进一步理解、查证、办理和组织正式回应的环节。
@@ -278,7 +289,7 @@ route 决定本批原话的去向。留作现场背景选 background。确在向
 
 【返回】
 
-按本次给定的格式返回一个JSON对象。先写 front：没有要说的话写 null，有答语就先把答语写完，再写其余字段。participation.verdict 只填 idle、continue、withdraw、uncertain。keep、redirect、stop 属于 control。每条本批输入在 items 中恰好一次。items 逐句给人物和依据。decision_reason 说明旧表达如何处置、新话归到哪段交往。decision_refs 只填本次格式列出的有效引用。prepare 必须选出现在可处理的原话，不能和 incomplete 同填。wait 必须有待续原话。原话已经构成完整纠正或追问时，就按已说完处理，不把回答尚未完成当作对方还没讲完。background 不接管新话，process_refs 为空。只有本批话语确实解释并处理了待判断的视觉线索才引用 V0。{front_reason}提交前核对同一句的关系是否一致。若人物依据或现场记录已经指向别的受话人，只有本轮出现新的转向依据，才能在决策理由里改判为对匠石说。"""
+按本次给定的格式返回一个JSON对象。""" + FRONT_ORDER + """participation.verdict 只填 idle、continue、withdraw、uncertain。keep、redirect、stop 属于 control。每条本批输入在 items 中恰好一次。items 逐句给人物和依据。decision_reason 说明旧表达如何处置、新话归到哪段交往。decision_refs 只填本次格式列出的有效引用。prepare 必须选出现在可处理的原话，不能和 incomplete 同填。wait 必须有待续原话。原话已经构成完整纠正或追问时，就按已说完处理，不把回答尚未完成当作对方还没讲完。background 不接管新话，process_refs 为空。只有本批话语确实解释并处理了待判断的视觉线索才引用 V0。{front_reason}提交前核对同一句的关系是否一致。若人物依据或现场记录已经指向别的受话人，只有本轮出现新的转向依据，才能在决策理由里改判为对匠石说。"""
 
 
 

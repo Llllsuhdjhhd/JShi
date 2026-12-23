@@ -44,6 +44,8 @@ class CancellableResponse:
     def __init__(self, request, timeout):
         self._started = monotonic()
         self.transport = {}
+        # Only the parent observes turn progress. The worker owns HTTP alone.
+        self._check_progress = getattr(request, "check_progress", None)
         context = multiprocessing.get_context("spawn")
         self.pipe, child = context.Pipe()
         self.process = context.Process(target=_worker, args=(child,
@@ -75,11 +77,15 @@ class CancellableResponse:
         from jshi.subject.cancellation import check
         try:
             while True:
-                while not self.pipe.poll(.025):
+                while True:
+                    ready = self.pipe.poll(.025)
                     check()
+                    if self._check_progress is not None:
+                        self._check_progress()
+                    if ready:
+                        break
                     if not self.process.is_alive():
                         raise URLError("模型请求进程意外退出")
-                check()
                 kind, value = self.pipe.recv()
                 if kind != "ready":
                     break

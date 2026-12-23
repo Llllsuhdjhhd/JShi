@@ -2,12 +2,14 @@
 
 import json
 import logging
+import re
 from math import isfinite
 from threading import Condition, Thread
 from time import time
 
+from jshi.core import params
 from jshi.models.mlx_scheduler import LocalQueueBusy, background_scope
-from . import field_batch, field_experience, field_journal as journal, field_tracks, field_watches
+from . import budget, field_batch, field_experience, field_journal as journal, field_tracks, field_watches
 
 EXPERIENCE_IDLE_SECONDS = 25.0
 LOOK_LIFETIME = {'快看': 15.0, '慢看': 35.0}
@@ -16,6 +18,17 @@ from .field_protocol import (COLUMN, DIALOGUE_PROOF, FIELD, FIRST_VIEW, SLOW, ch
                              field_schema, slow_schema, visual_clauses)
 from jshi.models.schema_check import validate
 
+
+
+def _compact_place_basis(meta: dict) -> str:
+    """Keep place-recall basis concise and strip L1/L2/L3 reference comparison essays."""
+    if not meta.get('recognized_unit'):
+        return '与已有地点参考图未吻合，暂未认出具体地点'
+    text = str(meta.get('unit_basis') or '').strip()
+    text = re.sub(r'L\d+\s*参考图\d*', '已有参考图', text)
+    text = re.sub(r'(?<![A-Za-z0-9])L\d+(?![A-Za-z0-9])', '候选地点', text)
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text if len(text) <= 80 else text[:79] + '…'
 
 
 def field_port(process, snapshot):
@@ -887,7 +900,7 @@ class EnvironmentField(FieldInbox):
             if meta.get('room_anchor') is not None:
                 item['已有房间关联'] = meta['room_anchor']
             if 'unit_basis' in meta:
-                item['地点复核'] = {'所在单位': meta.get('unit_name') or '待辨', '依据': meta['unit_basis']}
+                item['地点复核'] = {'所在单位': meta.get('unit_name') or '待辨', '依据': _compact_place_basis(meta)}
                 if earlier := corrections.pop(meta.get('recognized_unit'), None):
                     item['地点复核']['同处旧观察被修正时的原话'] = earlier
             if meta.get('tracks') and not (meta.get('trajectory') and field_tracks.anonymous(meta)):
@@ -931,7 +944,10 @@ class EnvironmentField(FieldInbox):
                 item['连续采样数'] = len(row['members'])
                 item['连续采样起点距批末秒'] = round(row['start'] - latest, 1)
             evidence[key] = item
-        material = {'旧场': {k: journal.describe_fact(r) for k, r in targets.items()}, '新材料': evidence}
+        old_field = {k: journal.describe_fact(r) for k, r in targets.items()}
+        field_limit = params.environment_field_budget_chars()
+        material = {'旧场': old_field, '新材料': evidence}
+        material['环境场字数'] = budget.field_budget_summary(old_field, field_limit)
         material['近半小时变化'] = period
         if fulfilled:
             material['本场已播完的约定回应'] = fulfilled
@@ -946,36 +962,70 @@ class EnvironmentField(FieldInbox):
         presence = field_tracks.confirmed_presence(batch, metas, targets)
         if presence:
             answer = presence
-        elif all((row['source'] in ('快看','慢看') and 'observed_since' in metas[key])
-               or (row['source'] == '人物' and field_tracks.anonymous(metas[key]))
-               for key, row in batch.items()):
-            from . import field_visual
-            answer = field_visual.settle(self.ask, material, batch, targets, segments=segments, predecessors=predecessors)
         else:
-            from .field_protocol import PLACE_ANSWER, place_answer_schema, place_answer_actions
+            is_visual = all((row['source'] in ('快看','慢看') and 'observed_since' in metas[key])
+                            or (row['source'] == '人物' and field_tracks.anonymous(metas[key]))
+                            for key, row in batch.items())
+            if is_visual:
+                from . import field_visual
 
-            schema = field_schema(batch, targets, predecessors)
-            place_answers = {}
-            for key, item in evidence.items():
-                feedback = item.get('反馈', {})
-                target = targets.get(feedback.get('对应项'))
-                if (feedback.get('类型') == '已解决' and feedback.get('记入') == PLACE
-                        and len(feedback.get('新证据原话', ())) == 1 and not feedback.get('新观察')
-                        and len(feedback['新证据原话'][0]) <= 260
-                        and target and target['kind'] == '疑问' and target['text'] == feedback['原认识']
-                        and target['version'] <= feedback['所读版本']):
-                    place_answers[key] = feedback
-                    schema['schema']['properties'][key] = place_answer_schema(feedback, targets)
-            dialogue = any(row['source'] == '交谈陈述' for row in batch.values())
-            instruction = FIELD + (DIALOGUE_PROOF if dialogue else '') + (PLACE_ANSWER if place_answers else '')
-            answer = checked(self.ask, instruction, material, schema)
-            for key, feedback in place_answers.items():
-                answer[key] = place_answer_actions(key, batch[key], feedback, answer[key], targets)
-            for items in answer.values():
-                for item in items:
-                    prior = predecessors.get(item.pop('接续前段', None))
-                    if prior and prior['at'] <= max(batch[k]['captured'] for k in item['依据']):
-                        item['前段'] = prior['id']
+                def _ask_once(mat):
+                    vis_mat = {**mat, '新材料': {k: dict(v) for k, v in mat['新材料'].items()}}
+                    return field_visual.settle(
+                        self.ask, vis_mat, batch, targets, segments=segments, predecessors=predecessors
+                    )
+            else:
+                from .field_protocol import PLACE_ANSWER, place_answer_schema, place_answer_actions
+
+                schema = field_schema(batch, targets, predecessors)
+                place_answers = {}
+                for key, item in evidence.items():
+                    feedback = item.get('反馈', {})
+                    target = targets.get(feedback.get('对应项'))
+                    if (feedback.get('类型') == '已解决' and feedback.get('记入') == PLACE
+                            and len(feedback.get('新证据原话', ())) == 1 and not feedback.get('新观察')
+                            and len(feedback['新证据原话'][0]) <= 260
+                            and target and target['kind'] == '疑问' and target['text'] == feedback['原认识']
+                            and target['version'] <= feedback['所读版本']):
+                        place_answers[key] = feedback
+                        schema['schema']['properties'][key] = place_answer_schema(feedback, targets)
+                dialogue = any(row['source'] == '交谈陈述' for row in batch.values())
+                instruction = FIELD + (DIALOGUE_PROOF if dialogue else '') + (PLACE_ANSWER if place_answers else '')
+
+                def _ask_once(mat):
+                    result = checked(self.ask, instruction, dict(mat), schema)
+                    for key, feedback in place_answers.items():
+                        result[key] = place_answer_actions(key, batch[key], feedback, result[key], targets)
+                    for items in result.values():
+                        for item in items:
+                            prior = predecessors.get(item.pop('接续前段', None))
+                            if prior and prior['at'] <= max(batch[k]['captured'] for k in item['依据']):
+                                item['前段'] = prior['id']
+                    return result
+
+            answer = _ask_once(material)
+            proj_total, _ = budget.projected_field_chars(old_field, answer)
+            if proj_total > field_limit:
+                retry_mat = {
+                    **material,
+                    '字数复核': {
+                        '预计总字数': proj_total,
+                        '总字数上限': field_limit,
+                        '超出字数': proj_total - field_limit,
+                        '要求': (
+                            f'按你刚提交的方案，当前环境场渲染后约{proj_total}字，超出上限{proj_total - field_limit}字。'
+                            f'请合并重复或过细条目、压缩冗长表述或撤回不再影响当下判断的旧项，把当前环境场总字数压回{field_limit}字以内；'
+                            '保留核心现状、身份、地点与有效疑问。'
+                        ),
+                    },
+                }
+                try:
+                    retry_answer = _ask_once(retry_mat)
+                    retry_total, _ = budget.projected_field_chars(old_field, retry_answer)
+                    if retry_total < proj_total:
+                        answer = retry_answer
+                except Exception:
+                    pass
         if not any(COLUMN[r['kind']] == PLACE for r in facts) and not any(
             item['操作'] in ('新增', '待核') and COLUMN.get(item.get('类别')) == PLACE
             for items in answer.values() for item in items

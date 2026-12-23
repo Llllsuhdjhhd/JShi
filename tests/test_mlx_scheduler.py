@@ -412,3 +412,103 @@ def test_managed_vision_archive_yields_to_live_work(monkeypatch, interrupt):
         response = provider.chat([], 2400, response_format=fmt)
         assert response.text == '{}' and response.metadata['finish_reason'] == 'length'
     assert stream.closed
+
+
+def test_write_zone_yields_to_cross_port_quick_look_and_live_vision():
+    writer_url = 'http://127.0.0.1:24691/v1'
+    brief_url = 'http://127.0.0.1:24692/v1'
+    slow_url = 'http://127.0.0.1:24693/v1'
+    started = Event()
+    entered = Event()
+
+    def run_writer():
+        started.set()
+        with mlx_scheduler.background_slot(writer_url, timeout=3, priority=10):
+            entered.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with mlx_scheduler.quick_look(brief_url):
+            fut = pool.submit(run_writer)
+            assert started.wait(2)
+            assert not entered.wait(0.08)
+        assert entered.wait(2)
+        fut.result(2)
+
+        started.clear()
+        entered.clear()
+        with mlx_scheduler.background_slot(slow_url, timeout=3, priority=0):
+            fut = pool.submit(run_writer)
+            assert started.wait(2)
+            assert not entered.wait(0.08)
+        assert entered.wait(2)
+        fut.result(2)
+
+
+def test_cross_port_write_zone_admits_after_yield_limit_while_archive_preempts(monkeypatch):
+    writer_url = 'http://127.0.0.1:24694/v1'
+    slow_url = 'http://127.0.0.1:24695/v1'
+    brief_url = 'http://127.0.0.1:24696/v1'
+    monkeypatch.setattr(mlx_scheduler, 'CROSS_PORT_YIELD_LIMIT_S', 0.05)
+
+    with mlx_scheduler.background_slot(slow_url, timeout=3, priority=0):
+        with mlx_scheduler.background_slot(writer_url, timeout=1, priority=10) as waited_ms:
+            assert waited_ms >= 40
+        with mlx_scheduler.background_scope(None, queue_wait=0), pytest.raises(mlx_scheduler.LocalQueueBusy):
+            with mlx_scheduler.background_slot(writer_url, timeout=1, priority=20):
+                pytest.fail('archive must not bypass active cross-port live vision')
+        assert mlx_scheduler.preempted(writer_url, my_priority=20) is True
+        assert mlx_scheduler.preempted(writer_url, my_priority=10) is True
+        assert mlx_scheduler.preempted(writer_url, my_priority=0) is False
+
+    with mlx_scheduler.quick_look(brief_url):
+        assert mlx_scheduler.preempted(writer_url, my_priority=20) is True
+        assert mlx_scheduler.preempted(writer_url, my_priority=10) is True
+    assert mlx_scheduler.preempted(writer_url, my_priority=20) is False
+
+
+def test_dedicated_vision_recovers_schema_purpose_and_orders_ahead_of_place_recall(monkeypatch):
+    url = 'http://127.0.0.1:24697/v1'
+    provider = ProviderModel({'protocol': 'mlx', 'endpoint': url, 'label': 'local'}, 'local', route='vision')
+    state = mlx_scheduler._endpoint(url)
+    holder_started, release_holder, both_queued = Event(), Event(), Event()
+    order = []
+    logged = []
+
+    wait = state.condition.wait
+
+    def inspect_wait(timeout=None):
+        if len(state.background) == 3:
+            both_queued.set()
+        return wait(timeout)
+
+    def fake_open(packet):
+        return io.BytesIO(b'{"choices":[{"message":{"content":"{}"},"finish_reason":"stop"}]}')
+
+    def fake_log(self, *args, **kwargs):
+        logged.append(kwargs.get('purpose'))
+
+    monkeypatch.setattr(state.condition, 'wait', inspect_wait)
+    monkeypatch.setattr(provider, '_open', fake_open)
+    monkeypatch.setattr(ProviderModel, '_log', fake_log)
+
+    def run_holder():
+        with mlx_scheduler.background_slot(url, timeout=5, priority=10):
+            holder_started.set()
+            assert release_holder.wait(3)
+
+    def call_schema(name):
+        fmt = {'type': 'json_schema', 'json_schema': {'name': name, 'schema': {'type': 'object'}}}
+        provider.chat([], 64, response_format=fmt)
+        order.append(name)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_holder = pool.submit(run_holder)
+        assert holder_started.wait(2)
+        f_recall = pool.submit(call_schema, 'place_unit_recognition')
+        f_live = pool.submit(call_schema, 'visual_slow_group')
+        assert both_queued.wait(2)
+        release_holder.set()
+        for f in (f_holder, f_recall, f_live):
+            f.result(timeout=3)
+    assert order == ['visual_slow_group', 'place_unit_recognition']
+    assert 'visual_slow_group' in logged and 'place_unit_recognition' in logged

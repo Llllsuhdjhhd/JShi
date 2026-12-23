@@ -748,7 +748,8 @@ class VoiceJEV:
                     and hasattr(inner, 'generate_stream')):
                 from jshi.models.base import ModelResponse
                 from jshi.voice.speech_stream import consume_spoken
-                text = consume_spoken(target.generate_stream(request), speak)
+                feed = getattr(self, '_sentence_feed', None) if request.purpose == 'voice_jev_entry' else None
+                text = consume_spoken(target.generate_stream(request), speak, feed)
                 if not text.strip():
                     raise RuntimeError('模型未返回正文')
                 return ModelResponse(text=text, model=getattr(target, 'name', ''), metadata={'stream': True})

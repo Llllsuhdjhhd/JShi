@@ -285,6 +285,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self.turn_sequence = 0
         self.last_debug = None
         self.scene_id = new_object_id()
+        # These IDs represent the whole scene or any unassigned voice in this session.
+        self._non_person_ids = (self.scene_id, self.identities.unassigned.object_id)
         self.attention = ConversationAttention()
         self.remembered_voices = set()
         self.pending_rename = None
@@ -2374,6 +2376,12 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             else:
                 pending.append(previous)
         self.turn_queue.put_nowait((self.merge_envelopes([*pending, envelope]), self.epoch))
+        if (
+            envelope.input_id not in self.wake_batches
+            and envelope.source not in ('visual_environment', 'tool_event')
+            and envelope.current_utterances
+        ):
+            self._yield_autonomous_review('user_turn_queued')
         queued_at_ms = time()*1000
         input_ids = [u.input_id for u in envelope.current_utterances if u.input_id]
         if input_ids:
@@ -2386,6 +2394,35 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         asyncio.create_task(self.publish_pipeline(u.input_id for u in envelope.current_utterances if u.input_id))
         for _ in range(drained):
             self.turn_queue.task_done()
+
+    def _yield_autonomous_review(self, reason: str) -> bool:
+        """Cancel a silent autonomous review immediately when a real human turn enters main_queue."""
+        active = self.active_turn
+        delivery_state = (self.delivery.snapshot() or {}).get('state')
+        if (
+            not active
+            or not active.get('autonomous_review')
+            or active.get('state') != 'thinking'
+            or delivery_state in {'playing', 'paused', 'queued'}
+        ):
+            return False
+        active['yielded_to_user'] = True
+        review = active.get('visual_review')
+        if isinstance(review, dict):
+            review['yielded'] = True
+            review['aborted'] = True
+        turn_key = active.get('turn_key')
+        if turn_key is not None and turn_key not in self.retired_turns:
+            self.retired_turns[turn_key] = reason
+            while len(self.retired_turns) > 64:
+                self.retired_turns.pop(next(iter(self.retired_turns)))
+        from jshi.subject.cognition_runtime import runtime_for
+        runtime_for(self.process, self.subject_id).interrupt()
+        self.record('autonomous_review_yielded', {
+            'reason': reason,
+            'turn_key': list(turn_key) if turn_key is not None else None,
+        })
+        return True
 
     def defer_environment(self, envelope):
         for observation in envelope.current_utterances:
@@ -3499,7 +3536,9 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     and set(call.get('input_ids', ())) == {u.input_id for u in current}
                     and (call.get('collection_complete') is not False
                          or call.get('utterance_complete') == 'complete' and not call.get('pending_refs'))
-                    and self.direct_replies.accept(self.subject_id, oid, '\n'.join(u.text for u in current), direct, include_reply=False, allow_general=getattr(self.jev, 'mode', 'legacy') != 'legacy')):
+                    and self.direct_replies.accept(self.subject_id, oid, '\n'.join(u.text for u in current), direct,
+                                                   include_reply=False, non_person_ids=self._non_person_ids,
+                                                   allow_general=getattr(self.jev, 'mode', 'legacy') != 'legacy')):
                 already = same_early and self._early_delivery_valid(claim)
                 if already:
                     self._early_claim = None
@@ -3562,8 +3601,16 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 if epoch != self.epoch:
                     continue
                 if envelope.input_id in self.wake_batches:
+                    autonomous_review = (
+                        envelope.source == 'initiative'
+                        and not envelope.current_utterances
+                        and not envelope.tool_event_ids
+                    )
                     self.active_turn = {"state": "thinking", "input": "自主审视或内部事项", "pending_text": "尚未生成回应",
-                                        "idle_review": envelope.source == 'initiative' and not envelope.visual_snapshot_id}
+                                        "idle_review": envelope.source == 'initiative' and not envelope.visual_snapshot_id,
+                                        "autonomous_review": autonomous_review}
+                    if envelope.source == 'initiative' and envelope.visual_snapshot_id:
+                        self.active_turn['visual_review_id'] = envelope.input_id
                     plan = await self._respond(envelope, epoch)
                     wake_success = plan is not None
                     outcome = 'completed' if wake_success else 'cancelled'
@@ -3720,7 +3767,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                                 replied=bool(plan.verbal_text()), reason=plan.reason[:200])
             except TurnCancelled:
                 outcome = 'cancelled'
-                await self.emit('notice', text='上一轮认知已中断，旧回复已作废。')
+                if not (self.active_turn or {}).get('yielded_to_user'):
+                    await self.emit('notice', text='上一轮认知已中断，旧回复已作废。')
             except Exception as exc:
                 outcome = 'failed'
                 await self.emit("notice", input_ids=[u.input_id for u in current], text=f"主流程调用失败：{exc}")
@@ -3816,7 +3864,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             self._note_name_question(reply, n, owner)
         if record.get('accepted_early_key') == key:
             self.direct_replies.accept(self.subject_id, owner, '\n'.join(u.text for u in current),
-                                       record['direct_reply'], include_reply=False,
+                                       record['direct_reply'], include_reply=False, non_person_ids=self._non_person_ids,
                                        allow_general=record.get('early_general', False))
 
     def _early_delivery_valid(self, claim):
@@ -4209,7 +4257,9 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             return
         # The player now knows the validated plan and its reply ID. Start TTS
         # while publishing timing data instead of waiting for diagnostic I/O.
-        self.tts_task = asyncio.create_task(self._synthesize(d))
+        owner = claim if provisional else main_claim
+        feed = owner.get('feed') if owner and owner['turn_key'] == turn_key else None
+        self.tts_task = asyncio.create_task(self._synthesize(d, feed) if feed else self._synthesize(d))
         self.attention.engage(t for item in items for t in item.target_ids)
         self.record("voice_delivery", self.delivery.snapshot())
         await self.publish_pipeline(self.reply_input_ids.get(turn_key, ()))
@@ -4228,14 +4278,18 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             if self.entry_scheduler.schedule.blocks_start():
                 break
 
-    async def _synthesize(self, d) -> None:
+    async def _synthesize(self, d, feed=None) -> None:
         synthesis_started = monotonic()
         key = self.reply_epochs.get(d.reply_id)
         refs = self._watch_turns.get(key)
         organizer = None
         audio_sent = False
         try:
-            for segment, text in enumerate(d.texts):
+            segment = 0
+            while segment < len(d.texts):
+                if self.closed or not self.delivery.accepts(d.reply_id):
+                    return
+                text = d.texts[segment]
                 check_watch = bool(refs)
                 from jshi.voice.tts_retry import sentence_audio
                 stream = sentence_audio(self.cloud, text,
@@ -4286,7 +4340,26 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     await stream.aclose()
                 if not self.delivery.accepts(d.reply_id):
                     return
+                # PCM is already playing. Publish the next segment before permitting
+                # a final ACK, so a pause in generation cannot complete this reply.
+                while feed and segment + 1 == len(d.texts):
+                    tail = await feed.more.get()
+                    if self.closed or not self.delivery.accepts(d.reply_id):
+                        return
+                    if tail is None:
+                        feed = None
+                        break
+                    from jshi.voice.delivery import sentences
+                    extra = sentences(self.restore_codes(tail))
+                    if extra:
+                        with self.delivery.lock:
+                            d.texts += extra
+                            if d.targets:
+                                d.targets += (d.targets[-1],) * len(extra)
+                        self.dialogue.extend_reply(d.reply_id, extra)
+                        await self.emit('reply_append', reply_id=d.reply_id, text=tail)
                 await self.emit("segment_end", reply_id=d.reply_id, segment=segment)
+                segment += 1
             self.delivery.generated(d.reply_id)
             self.record("voice_delivery", self.delivery.snapshot())
             self._confirm_tool_delivery(self.reply_epochs.get(d.reply_id))

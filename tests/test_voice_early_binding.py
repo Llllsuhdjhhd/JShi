@@ -15,10 +15,11 @@ from tests.test_voice import FakeCloud, process
 
 
 @pytest.mark.parametrize('case', [
-    'playing', 'completed', 'manual', 'not_started', 'withdraw', 'unfinished', 'uncertain', 'recall',
+    'playing', 'streaming', 'late_front', 'completed', 'manual', 'not_started', 'withdraw', 'unfinished', 'uncertain', 'recall',
 ])
 def test_stop_cannot_retarget_a_started_answer_from_its_own_entry(process, case):
     release = Event()
+    multi_sentence = case in {'streaming', 'late_front'}
     process.profiles.create(ObjectProfile('guest', '访客', status='provisional'))
     process.profiles.create(ObjectProfile('manual', '手工指定', status='confirmed'))
 
@@ -32,8 +33,6 @@ def test_stop_cannot_retarget_a_started_answer_from_its_own_entry(process, case)
             value = preparation(route='self_reply', reply='你想继续吗？', level=3)
             if case == 'recall':
                 value.update(recall_memory=True, recall_query='上周的约定')
-            yield json.dumps({'front': value}, ensure_ascii=False)[:-1] + ','
-            assert release.wait(4)
             decision = entry(control='stop', participation={
                 'verdict': 'withdraw' if case == 'withdraw' else 'continue', 'basis': '原交往判断'},
                 items=[dict(i=1, person=guest, certainty='tentative', why='人物待定')])
@@ -42,7 +41,18 @@ def test_stop_cannot_retarget_a_started_answer_from_its_own_entry(process, case)
                                 process_refs=[], pending_refs=['I1'])
             if case == 'uncertain':
                 decision.update(utterance_complete='uncertain')
-            yield json.dumps(decision, ensure_ascii=False)[1:]
+            if multi_sentence:
+                value = {'route':'self_reply', 'reply':'我在。你想继续吗？',
+                         **{k:v for k,v in value.items() if k not in ('route','reply')}}
+                result = {**decision, 'front':value} if case == 'late_front' else {'front':value, **decision}
+                before, after = json.dumps(result, ensure_ascii=False).split('你想继续吗？')
+                yield before
+                assert release.wait(4)
+                yield '你想继续吗？' + after
+            else:
+                yield json.dumps({'front': value}, ensure_ascii=False)[:-1] + ','
+                assert release.wait(4)
+                yield json.dumps(decision, ensure_ascii=False)[1:]
 
     async def run():
         nonlocal guest
@@ -92,8 +102,16 @@ def test_stop_cannot_retarget_a_started_answer_from_its_own_entry(process, case)
             if case == 'manual':
                 c.annotations['line'] = replace(c.source_speakers['line'], object_id='manual', label='手工指定',
                                                 method='manual_annotation', status='recognized')
+            if multi_sentence:
+                async with asyncio.timeout(2):
+                    while not any(e['type']=='audio' for e in events):
+                        await asyncio.sleep(.01)
+                assert reply.texts == ('我在。',)
             release.set()
             await asyncio.wait_for(c.queue.join(), 5)
+            if multi_sentence:
+                await asyncio.wait_for(c.tts_task, 2)
+                assert reply.texts == ('我在。','你想继续吗？')
             assert c.delivery.previous == old.snapshot()
             if case == 'unfinished':
                 assert reply.state == 'stopped' and not turns
@@ -112,10 +130,10 @@ def test_stop_cannot_retarget_a_started_answer_from_its_own_entry(process, case)
             assert c._early_claim is None and not c.interruptions
             expected = 'manual' if case == 'manual' else 'lux-id'
             assert c.annotations['line'].object_id == expected
-            assert reply.object_id == expected and reply.targets == ((expected,),)
+            assert reply.object_id == expected and reply.targets == ((expected,),) * len(reply.texts)
             assert c.dialogue.state['replies'][-1]['owner'] == expected
             assert c.direct_replies.recent[-1]['object_id'] == expected
-            if case == 'playing':
+            if case == 'playing' or multi_sentence:
                 assert reply.state == 'playing'
                 await c.accept(Transcript('匠石，停一下', 'A', 2300, 3200, True, input_id='later'))
                 await asyncio.wait_for(c.queue.join(), 5)

@@ -167,3 +167,31 @@ def test_refresh_with_changed_location_requires_semantic_decision():
         entry = args.copy()
         review_refreshes(decide,[entry],old,quotes)
         assert entry['处置']==disposition
+
+
+def test_continuity_caps_verbose_period_within_char_limit(tmp_path):
+    from jshi.situation import budget, field_journal
+
+    store = SituationStore(tmp_path / 'verbose.db')
+    with store._transaction(write=True) as db:
+        field_journal.initialize(db)
+        rows = [
+            {
+                '时刻': 100 + i * 20,
+                '事实': i + 1,
+                '处置': '补充',
+                '类别': '人物现况',
+                '对象': f'人物{i + 1}',
+                '内容': f'第{i + 1}条非常详细的现场变化记录，' + '说明位置与衣着细节以及移动过程。' * 5,
+                '缺口': '此处归属与连续性细节仍需进一步核对确认。' * 3,
+            }
+            for i in range(12)
+        ]
+        timeline.save(db, 'stone', 's', 1, rows)
+        period, refs = timeline.recent(db, 'stone', 's', 100 + 11 * 20)
+    assert budget.cost(period) <= timeline.CHAR_LIMIT
+    assert period['另存变化数'] == 12 - len(period['变化'])
+    assert list(refs.values())[-1]['at'] == 100 + 11 * 20
+    for item in period['变化'].values():
+        if '前段' in item:
+            assert item['前段'] == '更早记录' or item['前段'] in period['变化']

@@ -85,7 +85,7 @@
    const thought=el('select');thought.setAttribute('aria-label',row.label+'思考程度');
    for(const [v,t] of [['','跟随默认思考程度'],['off','直接回答'],['minimal','少量思考'],['low','适度思考'],['high','深入思考']])thought.append(new Option(t,v));
    const thoughtModel=choice||state.global_profile?.choices?.[0];
-   fillEfforts(thought,thoughtModel?.service,thoughtModel?.model,row.inherited?'':row.profile.effort,true,row);
+   fillEfforts(thought,thoughtModel?.service,thoughtModel?.model,row.inherited?'':(row.effective_effort??row.profile.effort),true,row);
    model.onchange=()=>{const parts=model.value.split('|'),base=state.global_profile?.choices?.[0];fillEfforts(thought,parts[0]||base?.service,parts[1]||base?.model,thought.value,true,row);};
    const actual=el('small',actualModelText(row));
    const button=el('button','保存');button.className='save-purpose';

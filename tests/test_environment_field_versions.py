@@ -519,3 +519,302 @@ def test_uncovered_caps_pending_backlog_and_prioritizes_current_frames():
                   'pending_refs': {'D_old': {'event': 'e_old', 'at': base - 300, 'frames': ['f_old'], 'text': 'old'}},
                   'captured_at': base}
     assert journal.uncovered(stale_only) == []
+
+
+def test_place_recall_caches_stationary_views_and_invalidates_on_change(tmp_path):
+    from io import BytesIO
+    from PIL import Image
+    from jshi.situation import place_recall
+
+    def patterned(mode):
+        img = Image.new('RGB', (16, 16))
+        for y in range(16):
+            for x in range(16):
+                if mode == 'left_right':
+                    v = 40 if x < 8 else 180
+                elif mode == 'left_right_shift':
+                    v = 45 if x < 8 else 178
+                else:
+                    v = 40 if y < 8 else 180
+                img.putpixel((x, y), (v, v, v))
+        buf = BytesIO()
+        img.save(buf, format='JPEG')
+        return buf.getvalue()
+
+    store = SituationStore(tmp_path / 'recall_cache.db')
+    with store._transaction() as db:
+        journal.initialize(db)
+    img_a = patterned('left_right')
+    img_a_near = patterned('left_right_shift')
+    img_b = patterned('top_bottom')
+    with store._transaction(write=True) as db:
+        ident = db.execute(
+            "insert into field_profiles(subject,kind,anchor,name,category) values('s','place','one','书房','房间')"
+        ).lastrowid
+        journal.save_pixels(db, 's', {'ref1': img_a, 'ref2': img_b, 'f1': img_a, 'f2': img_a_near, 'f3': img_b})
+        place_recall.remember(
+            db, ident, 's',
+            [{'source': '慢看', 'text': '左侧书柜', 'meta': journal.pack({'evidence': ['ref1']})}],
+        )
+
+    calls = 0
+
+    def decide(prompt, *, material, images, response_schema):
+        nonlocal calls
+        calls += 1
+        return {'所在': 'L1', '支持与反证': '书柜位置吻合'}
+
+    r1 = place_recall.recognize(
+        store, 's', {'source': '慢看', 'text': '书柜', 'captured': 100.0},
+        {'evidence': ['f1'], 'capture_id': 'cap1'}, decide,
+    )
+    assert calls == 1 and r1['recognized_unit'] == 'one'
+
+    # Stationary near-identical view within 30s reuses cache.
+    r2 = place_recall.recognize(
+        store, 's', {'source': '慢看', 'text': '书柜', 'captured': 108.0},
+        {'evidence': ['f2'], 'capture_id': 'cap1'}, decide,
+    )
+    assert calls == 1 and r2 == r1
+
+    # Changed view (dist >= 0.12) re-invokes ask.
+    place_recall.recognize(
+        store, 's', {'source': '慢看', 'text': '桌面', 'captured': 112.0},
+        {'evidence': ['f3'], 'capture_id': 'cap1'}, decide,
+    )
+    assert calls == 2
+
+    # Urgent / sudden scene change bypasses cache even with identical pixels.
+    place_recall.recognize(
+        store, 's', {'source': '慢看', 'text': '桌面', 'captured': 115.0},
+        {'evidence': ['f3'], 'capture_id': 'cap1', 'urgent': True}, decide,
+    )
+    assert calls == 3
+    place_recall.recognize(
+        store, 's', {'source': '慢看', 'text': '桌面', 'captured': 116.0},
+        {'evidence': ['f3'], 'capture_id': 'cap1', 'trigger': '突然换场'}, decide,
+    )
+    assert calls == 4
+
+    # Cooldown expired (>= 30s) re-invokes ask.
+    place_recall.recognize(
+        store, 's', {'source': '慢看', 'text': '桌面', 'captured': 146.0},
+        {'evidence': ['f3'], 'capture_id': 'cap1'}, decide,
+    )
+    assert calls == 5
+
+    # Adding a new reference view invalidates the cached signature.
+    with store._transaction(write=True) as db:
+        place_recall.remember(
+            db, ident, 's',
+            [{'source': '慢看', 'text': '另一角度', 'meta': journal.pack({'evidence': ['ref2']})}],
+        )
+    place_recall.recognize(
+        store, 's', {'source': '慢看', 'text': '桌面', 'captured': 150.0},
+        {'evidence': ['f3'], 'capture_id': 'cap1'}, decide,
+    )
+    assert calls == 6
+
+
+def test_environment_field_budget_retry_general_path(tmp_path, monkeypatch):
+    from jshi.core import params
+
+    monkeypatch.setattr(params, 'environment_field_budget_chars', lambda: 140)
+    store = SituationStore(tmp_path / 'budget_general.db')
+    seen = []
+
+    def ask(prompt, *, material, response_schema):
+        seen.append(dict(material))
+        assert '环境场字数' in material
+        assert material['环境场字数']['总字数上限'] == 140
+        key = next(iter(material['新材料']))
+        if len(seen) == 1:
+            return {
+                key: [
+                    {
+                        '操作': '新增', '目标': '新', '类别': '所在与所见',
+                        '对象': '书房场景',
+                        '内容': '这是一段很长的环境描述，用来触发渲染后的总字数预算超出限制，并检查程序会触发一次带字数复核的重试。' * 2,
+                        '依据': [key], '依据性质': '自述', '缺口': '',
+                        '原话作用': '说明或确认', '对方原话': '我们在书房里看书。',
+                        '细项': {}, '关联经过': [],
+                    }
+                ]
+            }
+        review = material['字数复核']
+        assert review['总字数上限'] == 140
+        assert review['预计总字数'] > 140
+        assert review['超出字数'] == review['预计总字数'] - 140
+        return {
+            key: [
+                {
+                    '操作': '新增', '目标': '新', '类别': '所在与所见',
+                    '对象': '书房', '内容': '书房内有书柜与桌椅。',
+                    '依据': [key], '依据性质': '自述', '缺口': '',
+                    '原话作用': '说明或确认', '对方原话': '我们在书房里看书。',
+                    '细项': {}, '关联经过': [],
+                }
+            ]
+        }
+
+    worker = EnvironmentField(store, ask, None)
+    worker.close()
+    worker.submit(
+        'stone', 'sess', '交谈陈述', 'u1', 10.0,
+        {PLACE: '我们在书房里看书。', 'speaker': 'lux', 'speaker_confirmed': True},
+    )
+    with store._transaction() as db:
+        pending = [dict(r) for r in db.execute('select * from field_inputs where done=0')]
+    worker._settle('stone', pending)
+    assert len(seen) == 2
+    assert '字数复核' not in seen[0]
+    assert '字数复核' in seen[1]
+    with store._transaction() as db:
+        facts = list(db.execute("select owner, text from field_facts where active=1"))
+    assert len(facts) == 1 and facts[0]['owner'] == '书房'
+
+
+def test_environment_field_budget_retry_general_never_loops_and_falls_back(tmp_path, monkeypatch):
+    from jshi.core import params
+
+    monkeypatch.setattr(params, 'environment_field_budget_chars', lambda: 100)
+    store = SituationStore(tmp_path / 'budget_fallback.db')
+    calls = 0
+
+    def ask_fail_retry(prompt, *, material, response_schema):
+        nonlocal calls
+        calls += 1
+        key = next(iter(material['新材料']))
+        if calls == 2:
+            raise RuntimeError('retry boom')
+        return {
+            key: [
+                {
+                    '操作': '新增', '目标': '新', '类别': '所在与所见',
+                    '对象': '客厅', '内容': '客厅有沙发茶几与落地窗，光线充足，地面整洁。' * 2,
+                    '依据': [key], '依据性质': '自述', '缺口': '',
+                    '原话作用': '说明或确认', '对方原话': '客厅沙发在这里。',
+                    '细项': {}, '关联经过': [],
+                }
+            ]
+        }
+
+    worker = EnvironmentField(store, ask_fail_retry, None)
+    worker.close()
+    worker.submit(
+        'stone', 'sess', '交谈陈述', 'u1', 10.0,
+        {PLACE: '客厅沙发在这里。', 'speaker': 'lux', 'speaker_confirmed': True},
+    )
+    with store._transaction() as db:
+        pending = [dict(r) for r in db.execute('select * from field_inputs where done=0')]
+    worker._settle('stone', pending)
+    assert calls == 2
+    with store._transaction() as db:
+        facts = list(db.execute("select owner from field_facts where active=1"))
+    assert len(facts) == 1 and facts[0]['owner'] == '客厅'
+
+    # Still over budget on retry -> never loops past 2 calls, keeps smaller answer.
+    calls = 0
+
+    def ask_still_over(prompt, *, material, response_schema):
+        nonlocal calls
+        calls += 1
+        key = next(iter(material['新材料']))
+        text = 'A' * 180 if calls == 1 else 'B' * 220
+        return {
+            key: [
+                {
+                    '操作': '新增', '目标': '新', '类别': '所在与所见',
+                    '对象': '餐厅', '内容': text,
+                    '依据': [key], '依据性质': '自述', '缺口': '',
+                    '原话作用': '说明或确认', '对方原话': '这里是餐厅。',
+                    '细项': {}, '关联经过': [],
+                }
+            ]
+        }
+
+    worker2 = EnvironmentField(store, ask_still_over, None)
+    worker2.close()
+    worker2.submit(
+        'stone', 'sess2', '交谈陈述', 'u2', 20.0,
+        {PLACE: '这里是餐厅。', 'speaker': 'lux', 'speaker_confirmed': True},
+    )
+    with store._transaction() as db:
+        pending = [dict(r) for r in db.execute('select * from field_inputs where done=0')]
+    worker2._settle('stone', pending)
+    assert calls == 2
+    with store._transaction() as db:
+        row = db.execute("select text from field_facts where session='sess2' and active=1").fetchone()
+    assert row['text'] == 'A' * 180
+
+
+def test_environment_field_budget_retry_visual_preserves_original_descriptions(tmp_path, monkeypatch):
+    from jshi.core import params
+    from jshi.situation.field_protocol import KINDS
+
+    monkeypatch.setattr(params, 'environment_field_budget_chars', lambda: 120)
+    store = SituationStore(tmp_path / 'budget_visual.db')
+    seen_quotes = []
+
+    def ask(prompt, *, material, response_schema):
+        assert response_schema['name'] == 'environment_visual_facts'
+        assert '环境场字数' in material
+        seen_quotes.append(dict(material['引文']))
+        quote = next(iter(material['引文']))
+        result = {k: [] for k in KINDS}
+        if len(seen_quotes) == 1:
+            result['所在与所见'] = [
+                {
+                    '处置': '新增', '引文': quote, '对象': '书房场景',
+                    '内容': '画面中是一间宽敞明亮的书房，靠墙摆着高层木质书架，桌上有台灯与电脑。' * 2,
+                    '性质': '目击', '缺口': '',
+                }
+            ]
+        else:
+            assert '字数复核' in material
+            result['所在与所见'] = [
+                {
+                    '处置': '新增', '引文': quote, '对象': '书房',
+                    '内容': '书房有书架和书桌。',
+                    '性质': '目击', '缺口': '',
+                }
+            ]
+        return result
+
+    worker = EnvironmentField(store, ask, None)
+    worker.close()
+    worker.submit(
+        'stone', 'vis', '快看', 'f1', 10.0,
+        {PLACE: '书房靠墙有书架，桌上有台灯。', 'evidence': ['f1'], 'observed_since': 10.0, 'sample_frame': 'f1'},
+    )
+    with store._transaction() as db:
+        pending = [dict(r) for r in db.execute('select * from field_inputs where done=0')]
+    worker._settle('stone', pending)
+    assert len(seen_quotes) == 2
+    assert seen_quotes[0] == seen_quotes[1] and seen_quotes[1]
+    with store._transaction() as db:
+        row = db.execute("select owner, text from field_facts where active=1").fetchone()
+    assert row['owner'] == '书房' and row['text'] == '书房有书架和书桌。'
+
+
+def test_place_recall_basis_is_compacted_before_entering_field_organizer():
+    from jshi.situation import place_recall
+    from jshi.situation.environment import _compact_place_basis
+
+    assert '最多80字' in place_recall.TASK
+    unmatched = {
+        'recognized_unit': '',
+        'unit_name': '',
+        'unit_basis': '当前原图显示门框与走廊，与L1参考图1、L2参考图1、L3参考图2均不吻合。' * 4,
+    }
+    assert _compact_place_basis(unmatched) == '与已有地点参考图未吻合，暂未认出具体地点'
+
+    matched = {
+        'recognized_unit': 'unit-1',
+        'unit_name': '书房',
+        'unit_basis': '与L1参考图1中的浅色书架及L2窗框位置高度吻合，' + '布局与灯具方向完全一致。' * 5,
+    }
+    compacted = _compact_place_basis(matched)
+    assert len(compacted) <= 80
+    assert 'L1' not in compacted and 'L2' not in compacted
+    assert '已有参考图' in compacted

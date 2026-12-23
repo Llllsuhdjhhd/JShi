@@ -215,3 +215,86 @@ def test_slow_views_receives_graded_person_anchors_with_confirmed_names_only():
         {'方位': '左侧', '身份': '已确认:lux', '轨迹': 'T1'},
         {'方位': '右侧', '身份': '待复核', '轨迹': 'T2'},
     ]
+
+
+def test_window_notes_collapses_consecutive_duplicates_and_caps_count_and_chars(tmp_path):
+    from time import monotonic
+    from jshi.vision.slow_views import _note_entries, window_notes
+
+    config = VisionConfig()
+    store = VisionStore(tmp_path / 'vision_cap', config)
+    store.set_capture('stone', 'run')
+    base = time() - 80
+    frames = [store.add_frame('stone', image(), base + i * 2, 'camera', capture_id='run') for i in range(36)]
+    for i, frame in enumerate(frames):
+        scope = store._brief_scope('stone', frame)
+        if i < 6:
+            text = '室内无人静止画面'
+        else:
+            text = f'第{i}段观察：人物在书桌前整理文件并移动椅子，画面光线稳定变化细节较长。'
+        store.save_jev_background(
+            'stone', frame, text, [frame], scope['captured'], scope['start_seq'],
+            monotonic() + 5, revision=scope['revision'],
+        )
+    notes = window_notes(store, 'stone', frames[-1], '')
+    assert len(notes) <= 10
+    serialized = json.dumps(_note_entries(notes, base + 70), ensure_ascii=False, separators=(',', ':'))
+    assert len(serialized) <= 900
+    assert notes[-1]['text'].startswith('第35段观察')
+
+
+def test_window_notes_collapses_consecutive_quick_and_keeps_prior_slow():
+    from jshi.vision.slow_views import _cap_window_notes
+
+    notes = [
+        {'kind': '前轮慢看', 'since': 1.0, 'at': 2.0, 'text': '前轮慢看确认有人进入', 'sources': [{'frame': 's1'}]},
+        {'kind': '快看', 'since': 3.0, 'at': 3.0, 'text': '画面稳定', 'sources': [{'frame': 'q1'}]},
+        {'kind': '快看', 'since': 4.0, 'at': 4.0, 'text': '画面稳定', 'sources': [{'frame': 'q2'}]},
+        {'kind': '快看', 'since': 5.0, 'at': 5.0, 'text': '画面稳定', 'sources': [{'frame': 'q3'}]},
+    ]
+    capped = _cap_window_notes(notes, 10.0, max_notes=10, max_chars=900)
+    assert len(capped) == 2
+    assert capped[0]['kind'] == '前轮慢看'
+    assert capped[1]['since'] == 3.0 and capped[1]['at'] == 5.0
+    assert [s['frame'] for s in capped[1]['sources']] == ['q1', 'q2', 'q3']
+
+
+def test_observe_group_caps_direct_notes_list_and_keeps_indices_aligned():
+    from jshi.vision.slow_views import change_record
+
+    at = 1000.0
+    jpeg = image()
+    samples = [
+        {'frame': 'first', 'captured': at - 5, 'description': '', 'image': jpeg},
+        {'frame': 'last', 'captured': at, 'description': '', 'image': jpeg},
+    ]
+    quick = [
+        {
+            'kind': '快看',
+            'since': at - 50 + i * 2,
+            'at': at - 50 + i * 2,
+            'text': f'观察{i}：画面里书房灯光明亮，人坐在椅子上翻看书本。',
+            'sources': [{'frame': f'f{i}', 'captured': at - 50 + i * 2}],
+        }
+        for i in range(25)
+    ]
+    seen_notes = {}
+
+    def transport(payload):
+        for part in payload['messages'][0]['content']:
+            if part['type'] == 'text' and part['text'].startswith('时段材料（相对末图秒） '):
+                seen_notes.update(json.loads(part['text'].split(' ', 1)[1]))
+        return model_reply(
+            payload, 眼前人物='人坐着看书。', 末图人物可见='可见', 现场衔接='同场无变化',
+            过程变化=[{'observation': '翻看书本', 'images': [], 'notes': [1]}],
+        )
+
+    model = VisionModel(VisionConfig(), transport)
+    result = model.observe_group(samples, {'source': 'camera', 'captured': at, 'field_summary': {}}, quick=quick)
+    assert 1 <= len(seen_notes) <= 10
+    assert len(json.dumps(seen_notes, ensure_ascii=False, separators=(',', ':'))) <= 900
+    assert result['changes'][0]['notes'] == [1]
+    from jshi.vision.slow_views import _cap_window_notes
+    capped = _cap_window_notes(quick, at)
+    saved = change_record(result['changes'], samples, 100, capped)
+    assert saved['scene_changes'][0]['sources'] == capped[0]['sources']

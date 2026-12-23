@@ -2,14 +2,19 @@
 
 from io import BytesIO
 import json
-from math import dist, sqrt
+from math import dist, isfinite, sqrt
 import re
+from weakref import WeakKeyDictionary
 from .field_protocol import choices, contract, string, checked
+
+RECALL_COOLDOWN_S = 30.0
+RECALL_VIEW_DIST = 0.12
+_RECENT_RECALLS = WeakKeyDictionary()
 
 TASK = (
     '辨认当前镜头所在的地点单位。逐一对照典型原图、当时原描述、固定陈设、入口和上级位置关系。'
     '区分所在和透过门看见的地点。相似、同名、向量靠近只能提出候选。只有独特参照及关系吻合才选代号；'
-    '仅确认上级或证据不足时选未知。说明支持与反证。只输出JSON。'
+    '仅确认上级或证据不足时选未知。支持与反证用一句话简要说明关键吻合点或差异（最多80字），不要逐条罗列L1/L2/L3参考图细节。只输出JSON。'
 )
 
 
@@ -75,10 +80,13 @@ def remember(db, profile, subject, records):
 
 
 def recognize(store, subject, row, meta, ask):
-    if row['source'] not in ('慢看', '固定场景'):
+    source = row['source']
+    if source not in ('慢看', '固定场景'):
         return None
     if not meta.get('evidence'):
         return {'place_recall': 'no_evidence'}
+    captured = row['captured'] if 'captured' in row.keys() else None
+    capture_id = str(meta.get('capture_id') or '').strip()
     with store._transaction() as db:
         candidates = db.execute(
             '''select v.profile,v.frame,v.vector,v.description,p.name,p.anchor,p.category,
@@ -94,6 +102,25 @@ def recognize(store, subject, row, meta, ask):
         pixels = image(db, subject, frame)
         if not pixels or not (values := vector(pixels)):
             return {'place_recall': 'no_pixels'}
+        candidate_sig = tuple(sorted((c['profile'], c['frame']) for c in candidates))
+        cacheable = (
+            source == '慢看'
+            and bool(capture_id)
+            and not meta.get('urgent')
+            and meta.get('trigger') != '突然换场'
+            and isinstance(captured, (int, float))
+            and isfinite(captured)
+        )
+        if cacheable:
+            prev = _RECENT_RECALLS.get(store, {}).get((subject, capture_id))
+            if (
+                prev
+                and prev['sig'] == candidate_sig
+                and 0 <= captured - prev['captured'] < RECALL_COOLDOWN_S
+                and len(values) == len(prev['values'])
+                and dist(values, prev['values']) < RECALL_VIEW_DIST
+            ):
+                return dict(prev['result'])
         cur_desc = meta.get('原描述') or row['text']
         cur_tokens = _text_tokens(cur_desc)
         known_place = str(meta.get('place_name') or '').strip()
@@ -136,7 +163,7 @@ def recognize(store, subject, row, meta, ask):
             for j, c in enumerate(group, 1):
                 images.append((f'{code} 参考图{j}', view(image(db, subject, c['frame']))))
     schema = contract(
-        'place_unit_recognition', {'所在': choices(('未知', *aliases)), '支持与反证': string(200)}
+        'place_unit_recognition', {'所在': choices(('未知', *aliases)), '支持与反证': string(80)}
     )
     material = {
         '当前原描述': meta.get('原描述') or row['text'],
@@ -146,9 +173,17 @@ def recognize(store, subject, row, meta, ask):
     answer = checked(lambda p, **k: ask(p, images=images, **k), TASK, material, schema)
     code = answer['所在']
     matched = aliases.get(code, '')
-    return {
+    result = {
         'recognized_unit': matched,
         'unit_name': prompts.get(code, {}).get('称呼', ''),
         'unit_basis': answer['支持与反证'],
         'place_recall': 'matched' if matched else 'unknown',
     }
+    if capture_id and isinstance(captured, (int, float)) and isfinite(captured):
+        _RECENT_RECALLS.setdefault(store, {})[(subject, capture_id)] = {
+            'captured': captured,
+            'values': values,
+            'sig': candidate_sig,
+            'result': dict(result),
+        }
+    return result

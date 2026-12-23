@@ -177,9 +177,10 @@ def fast_thinking(text, docs):
                part('第一步 · System', split_system), part('第一步 · User', split_material),
                part('按需组包 · System 基础模板', first(system), optional=True),
                part('按需组包 · User 可用材料', last(split_user), optional=True), face,
-               part('单句点名快答 · System 替换段', last(system) if len(system) > 1 else '', optional=True),
+               part('单句点名快答 · System 替换段', system[1] if len(system) > 1 else '', optional=True),
+               part('DeepSeek 单句点名快答 · 替换直答顺序示例', system[2] if len(system) > 2 else '', optional=True),
                *additions, retry,
-               condition=playback + '结合相邻原话区分补充与新请求。有在途事项时按原条件判断是否修订。许可范围内的简单约定可直接确认。旧播放已结束时，按同一输入的开播回执核对早答，后续新输入仍可打断。已明确向匠石问当前地点但地点未确认时，先查地点经验。介绍第三人或要求记人时交主认知核对。已说完且明确要求停止旧播放并续修同一项时按续修处理。普通语音入口格式错误、尚未开口且材料与预算允许时只重试一次。仍未通过时不自动转主认知。'),
+               condition=playback + '用户先说完、视觉主动提问后开播时，确认 redirect 已让位且通过快答复核后才直答。下列模板展示 DeepSeek。直答时把 front 放在第一项。常规版用对象示范 JSON 开头，单句点名快答版替换为字符串示例，其他模型省略示例。提示词要求先写 front，程序也支持它在其他字段之后出现。直答获准后首句完整即可播，后续逐句追加。结合相邻原话区分补充与新请求。有在途事项时按原条件判断是否修订。许可范围内的简单约定可直接确认。旧播放已结束时，按同一输入的开播回执核对早答，后续新输入仍可打断。已明确向匠石问当前地点但地点未确认时，先查地点经验。介绍第三人或要求记人时交主认知核对。已说完且明确要求停止旧播放并续修同一项时按续修处理。普通语音入口格式错误、尚未开口且材料与预算允许时只重试一次。仍未通过时不自动转主认知。'),
         choice('合并模式',
                part('System', first(fenced(text, r'P10-30\.1\.1 · .*'))),
                part('User', combined_user), face, *additions, retry,
@@ -328,7 +329,7 @@ def current_requests(repo, code, text, overview, docs):
     if code == 'P10-30.0':
         entries = fast_thinking(text, docs)
         for entry in entries:
-            entry['condition'] += '多人同批时逐句核对交谈指向。'
+            entry['condition'] += '多人同批时逐句核对交谈指向。声音归属待定和语音现场共用的临时身份只可按通用许可快答，不带个人材料或历史。'
         return entries
     rendered = []
     for heading in headings(text):
@@ -408,7 +409,7 @@ def current_requests(repo, code, text, overview, docs):
                        part('User · 同一人重新入镜', first(fenced(text, '同一人重新入镜的快速审视')), optional=True),
                        part('System · 等待回应', first(fenced(text, '播完后等对方回应')), optional=True),
                        part('User · 等待回应', last(fenced(text, '播完后等对方回应')), optional=True),
-                       condition='本轮人脸复核和在途处置分开使用。' + interrupt + '近期原话逐句附发言人、声音归属和语音当时判断。邻近发言须同场且相差不超过两秒。正式回答播完才标已应答，处理中暂不抢答，等待语和撤回不算答完。留心提醒须复核条件版本、时序和身份。按需附本场已播完的约定回应。同一人连续未见后本帧重新确认，优先审视，无须全画面无人。请对方告知地点后，仍在等回答的前20秒内不重复问地点。')]
+                       condition='普通视觉审视在用户发言进入判断后让路。在途事项和留心任务单独处理。本轮人脸复核和在途处置分开使用。' + interrupt + '近期原话逐句附发言人、声音归属和语音当时判断。邻近发言须同场且相差不超过两秒。正式回答播完才标已应答，处理中暂不抢答，等待语和撤回不算答完。留心提醒须复核条件版本、时序和身份。按需附本场已播完的约定回应。同一人连续未见后本帧重新确认，优先审视，无须全画面无人。请对方告知地点后，仍在等回答的前20秒内不重复问地点。')]
     if code == 'P10-36.0':
         items = blocks(overview)[:4]
         return [pair('续修候选待交付', *items[:2]), pair('旧答已交付后核对原话', *items[2:])] if len(items) == 4 else []
@@ -438,7 +439,7 @@ def current_requests(repo, code, text, overview, docs):
         return variants
     if code == 'P10-35.0':
         handoff = documented_pair(text, code)
-        handoff['condition'] = '第一步已选原话但还需补齐交接条件。同一早答已开播且第一步复核通过时不重复交接。沿用已播回执和受审表达，不重复带入中断列表。简单确认省去过渡语，后句只补充动作或速度时沿用原时机。当前地点依据不足时补上记忆检索意图。'
+        handoff['condition'] = '第一步已选原话但还需补齐交接条件。较晚开播的视觉主动提问已让位且快答获准时跳过本步。同一早答已开播且第一步复核通过时不重复交接。沿用已播回执和受审表达，不重复带入中断列表。简单确认省去过渡语，后句只补充动作或速度时沿用原时机。当前地点依据不足时补上记忆检索意图。'
         return [handoff]
     if code == 'P60-10.0':
         entries = rendered + [documented_pair(text, code)]

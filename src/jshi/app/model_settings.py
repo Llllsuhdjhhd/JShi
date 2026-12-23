@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from jshi.core.skillconfig import SkillConfigStore
 from jshi.models.base import ModelResponse
 from jshi.models.routing import MLX_FIELD_ROUTES, MLX_FIELD_THINKING_TOKENS, ProviderModel, RoutedModel
-from jshi.vision.config import MLX_MODEL, mlx_deployment
+from jshi.vision.config import BRIEF_MLX_MODEL, MLX_MODEL, mlx_deployment
 
 LABELS = {'cognition':'慢思考作答','voice_jev':'快思考作答','write_zone':'慢思考写场','voice_jev_scene':'快思考写场',
           'introspection':'自省','vision':'慢看','tool_plan':'工具规划','tool_wrap':'工具结果整理','memory':'记忆整理与人物经验'}
@@ -199,6 +199,8 @@ class ModelSettings:
         self.profiles = {}
         self.global_profile = None
         default_local_vision = 'vision' in self.routes and getattr(visual.config, 'local_mlx', False)
+        self.dedicated_vision = (default_local_vision and visual.config.model == BRIEF_MLX_MODEL
+                                 and visual.config.endpoint != mlx_endpoint)
         if self.path.exists():
             saved=load_model_settings(self.path, self.mlx_model)
             self.jev_mode = saved.get('jev_mode', self.jev_mode)
@@ -210,6 +212,8 @@ class ModelSettings:
             self.global_profile=saved.get('global_profile')
             self.profiles=saved_profiles(saved, self.routes, default_local_vision=default_local_vision)
             for name,profile in self.profiles.items():
+                if name == 'vision' and self.dedicated_vision:
+                    continue
                 if name in self.routes: self.routes[name].replace(self._chain(profile,self.services,name))
 
         if not self.global_profile and not self.profiles and self.services['deepseek'].get('api_key') and self.services['deepseek'].get('endpoint'):
@@ -233,11 +237,20 @@ class ModelSettings:
             for name,route in self.routes.items():
                 base=store.profile(name)
                 effort='off' if base.thinking=='disabled' else base.reasoning_effort
+                profile=self.profiles.get(name,{'choices':[], 'effort':effort})
+                choice=(profile.get('choices') or [None])[0]
+                if choice is None and self.global_profile:
+                    choice=(self.global_profile.get('choices') or [None])[0]
                 rows[name]={'label':LABELS[name],'current':route.name,'last':dict(route.last),
-                    'profile':self.profiles.get(name,{'choices':[], 'effort':effort}),
+                    'profile':profile,
                     'inherited':name not in self.profiles or self.profiles[name]==self.global_profile,
                     'effective_effort':getattr(route.chain[0], 'effort', effort),
                     'effective_timeout_s':getattr(route.chain[0], 'timeout', None)}
+                if choice:
+                    rows[name]['efforts'] = effort_options(choice['service'], choice['model'], name)
+                if name == 'vision' and self.dedicated_vision:
+                    rows[name].update(inherited=False, dedicated=True, profile={
+                        'choices':[{'service':'mlx','model':route.name}], 'effort':'off'})
                 if name in MLX_FIELD_ROUTES:
                     rows[name]['mlx_efforts'] = effort_options('mlx', self.mlx_model, name)
             models = {**MODELS, 'mlx': [self.mlx_model]}
@@ -332,6 +345,8 @@ class ModelSettings:
                 if url.scheme!='https' or not url.netloc or url.username or url.password or url.query or url.fragment: raise ValueError('服务地址须为不含密钥的HTTPS地址')
                 services[name]={**base,'endpoint':endpoint,'api_key':raw.get('api_key') or base.get('api_key','')}
             name=data.get('name')
+            if name == 'vision' and self.dedicated_vision:
+                raise ValueError('本次使用独立慢看，请在启动器的模型分工中切换。')
             profiles=dict(self.profiles)
             global_profile=self.global_profile
             chain=None
@@ -362,7 +377,14 @@ class ModelSettings:
                         else:
                             profiles.pop(name,None);chain=self.originals[name]
             # Changed credentials also replace affected chains for subsequent calls.
-            updates={n:self._chain(p,services,n) for n,p in profiles.items() if n in self.routes}
+            if self.dedicated_vision:
+                # Keep the user's normal vision profile intact across unrelated saves.
+                if 'vision' in self.profiles:
+                    profiles['vision'] = self.profiles['vision']
+                else:
+                    profiles.pop('vision', None)
+            updates={n:self._chain(p,services,n) for n,p in profiles.items() if n in self.routes
+                     and not (n == 'vision' and self.dedicated_vision)}
             if name=='all' and global_profile is None: updates=self.originals
             elif name and chain is not None: updates[name]=chain
             self.path.parent.mkdir(parents=True,exist_ok=True)

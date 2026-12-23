@@ -66,26 +66,42 @@ class FaceReview:
             return None
         evidence = json.loads(row['data'])
         measured = (evidence.get('result') or {}).get('faces', ())
-        if evidence['status'] != 'completed' or len(measured) != 1:
+        if evidence['status'] != 'completed' or len(measured) not in (0, 1):
             return None
-        face = measured[0]
-        track = face.get('track')
-        if (track is None or face.get('track_disagreement') or face.get('candidate_object_id')
-                or face.get('basis') == '人体轨迹延续' or face.get('identity_status') == 'confirmed'
-                or (face.get('object_id') and not face.get('ambiguous'))):
+        if len(measured) == 1:
+            face = measured[0]
+            track = face.get('track')
+            if (track is None or face.get('track_disagreement') or face.get('candidate_object_id')
+                    or face.get('basis') == '人体轨迹延续' or face.get('identity_status') == 'confirmed'
+                    or (face.get('object_id') and not face.get('ambiguous'))):
+                return None
+            for stamp in dict.fromkeys((row['anchor'], row['latest'])):
+                snap = people.snapshot(subject, row['source'], row['capture_id'], stamp)
+                seen = [p for p in (snap or {}).get('result', ()) if p['presence'] == 'present']
+                if len(seen) != 1 or seen[0]['track'] != track:
+                    return None
+                person = seen[0]
+                if (person['segment_start'] > row['captured'] or person['last_seen'] < row['captured']
+                        or person['identity_status'] in ('conflict', 'confirmed')):
+                    return None
+            pair = self.faces.weak_review(subject, row['id'], track)
+            if pair and (not face.get('object_id') or face['object_id'] == pair['object_id']):
+                return row['id'], track, row['anchor'] - row['captured'], pair
             return None
+        track = None
         for stamp in dict.fromkeys((row['anchor'], row['latest'])):
             snap = people.snapshot(subject, row['source'], row['capture_id'], stamp)
             seen = [p for p in (snap or {}).get('result', ()) if p['presence'] == 'present']
-            if len(seen) != 1 or seen[0]['track'] != track:
+            if len(seen) != 1:
                 return None
             person = seen[0]
-            if (person['segment_start'] > row['captured'] or person['last_seen'] < row['captured']
+            if (person['track'] is None or (track is not None and person['track'] != track)
+                    or person['segment_start'] > row['captured'] or person['last_seen'] < row['captured']
                     or person['identity_status'] in ('conflict', 'confirmed')):
                 return None
+            track = person['track']
         pair = self.faces.weak_review(subject, row['id'], track)
-        if pair and (not face.get('object_id') or face['object_id'] == pair['object_id']):
-            return row['id'], track, row['anchor'] - row['captured'], pair
+        return (row['id'], track, row['anchor'] - row['captured'], pair) if pair else None
 
     def _scene_comparison(self, subject, frame, people, profiles, deadline):
         chosen = self._scene_pair(subject, frame, people)

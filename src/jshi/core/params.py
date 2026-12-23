@@ -52,6 +52,14 @@ VALUE_NARRATION_CHARS: int = 300
 # 09 记忆按量投递：尚未存入记忆的原话累计到这个字数就投递。
 MEMORY_FLUSH_CHARS: int = 3000
 
+# 环境场总预算：按渲染后当前环境场 JSON 总字数计（默认 2000 字）。
+ENVIRONMENT_FIELD_BUDGET_CHARS: int = 2000
+# 近半小时变化传给环境场整理模型的渲染字数上限。
+PERIOD_CHANGE_CHARS: int = 900
+# 慢看窗口时段材料的条数上限与渲染字数上限。
+SLOW_WINDOW_NOTES_LIMIT: int = 10
+SLOW_WINDOW_NOTES_CHARS: int = 900
+
 
 def _current(name: str, default: int | float | bool) -> int | float | bool:
     """读进程里的当前快照。未安装时用登记的默认值。"""
@@ -96,6 +104,26 @@ def value_narration_chars(context_window: int | None = None) -> int:
 def memory_flush_chars() -> int:
     """09 按量投递的字数阈值，默认 3000 字。"""
     return max(1, int(_current("MEMORY_FLUSH_CHARS", MEMORY_FLUSH_CHARS)))
+
+
+def environment_field_budget_chars() -> int:
+    """环境场渲染总字数预算，默认 2000 字。"""
+    return max(1, int(_current("ENVIRONMENT_FIELD_BUDGET_CHARS", ENVIRONMENT_FIELD_BUDGET_CHARS)))
+
+
+def period_change_chars() -> int:
+    """近半小时变化渲染字数上限，默认 900 字。"""
+    return max(1, int(_current("PERIOD_CHANGE_CHARS", PERIOD_CHANGE_CHARS)))
+
+
+def slow_window_notes_limit() -> int:
+    """慢看时段材料条数上限，默认 10 条。"""
+    return max(1, int(_current("SLOW_WINDOW_NOTES_LIMIT", SLOW_WINDOW_NOTES_LIMIT)))
+
+
+def slow_window_notes_chars() -> int:
+    """慢看时段材料渲染字数上限，默认 900 字。"""
+    return max(1, int(_current("SLOW_WINDOW_NOTES_CHARS", SLOW_WINDOW_NOTES_CHARS)))
 
 
 def value_catalog_refresh_seconds() -> float:
@@ -395,6 +423,42 @@ REGISTRY: dict[str, ParamSpec] = {
             kind="int",
         ),
         ParamSpec(
+            "ENVIRONMENT_FIELD_BUDGET_CHARS",
+            ENVIRONMENT_FIELD_BUDGET_CHARS,
+            600,
+            6_000,
+            "review",
+            ("上下文效率", "费用"),
+            kind="int",
+        ),
+        ParamSpec(
+            "PERIOD_CHANGE_CHARS",
+            PERIOD_CHANGE_CHARS,
+            200,
+            3_000,
+            "review",
+            ("上下文效率", "费用"),
+            kind="int",
+        ),
+        ParamSpec(
+            "SLOW_WINDOW_NOTES_LIMIT",
+            SLOW_WINDOW_NOTES_LIMIT,
+            2,
+            40,
+            "review",
+            ("上下文效率", "视觉"),
+            kind="int",
+        ),
+        ParamSpec(
+            "SLOW_WINDOW_NOTES_CHARS",
+            SLOW_WINDOW_NOTES_CHARS,
+            200,
+            4_000,
+            "review",
+            ("上下文效率", "视觉"),
+            kind="int",
+        ),
+        ParamSpec(
             "recall.default_level",
             1,
             1,
@@ -486,6 +550,7 @@ def lookup(name: str) -> ParamSpec:
 __all__ = [
     "ACTIVE_ZONE_RATIO",
     "DEFAULT_MODEL_CONTEXT_WINDOW",
+    "ENVIRONMENT_FIELD_BUDGET_CHARS",
     "INTROSPECTION_COOLDOWN_SECONDS",
     "INTROSPECTION_ENABLED",
     "INTROSPECTION_IDLE_WINDOW",
@@ -498,9 +563,12 @@ __all__ = [
     "INTROSPECTION_SCENE_WINDOW_SECONDS",
     "INTROSPECTION_TIMEOUT_SECONDS",
     "MEMORY_FLUSH_CHARS",
+    "PERIOD_CHANGE_CHARS",
     "ParamConstraint",
     "ParamSpec",
     "REGISTRY",
+    "SLOW_WINDOW_NOTES_CHARS",
+    "SLOW_WINDOW_NOTES_LIMIT",
     "STEP_INPUTS_MAX_BYTES",
     "SUXIPO_ZONE_CHARS",
     "VALUE_CATALOG_REFRESH_SECONDS",
@@ -510,6 +578,7 @@ __all__ = [
     "ZONE_FLUSH_CONSTRAINT",
     "ZONE_FLUSH_RATIO",
     "active_zone_chars",
+    "environment_field_budget_chars",
     "introspection_cooldown_seconds",
     "introspection_enabled",
     "introspection_idle_window",
@@ -519,6 +588,9 @@ __all__ = [
     "introspection_scene_window_seconds",
     "lookup",
     "memory_flush_chars",
+    "period_change_chars",
+    "slow_window_notes_chars",
+    "slow_window_notes_limit",
     "step_inputs_max_bytes",
     "suxipo_zone_chars",
     "value_catalog_refresh_seconds",

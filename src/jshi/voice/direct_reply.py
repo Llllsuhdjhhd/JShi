@@ -11,7 +11,7 @@ class DirectReplyState:
         self.portrait_cache = {}
         self.recent = deque(maxlen=8)
 
-    def prime(self, subject, result, *, include_reply=True):
+    def prime(self, subject, result, *, include_reply=True, non_person_ids=()):
         current = result.current_state
         if not current.speaker or not current.speaker.object_id:
             return
@@ -22,7 +22,7 @@ class DirectReplyState:
             with self.lock:
                 for fragment in current.fragments:
                     oid = fragment.object_id or current.speaker.object_id
-                    if fragment.source == 'person_portrait' and oid and fragment.content.strip():
+                    if fragment.source == 'person_portrait' and oid and oid not in non_person_ids and fragment.content.strip():
                         l3 = dict(getattr(fragment, 'portrait_levels', ()) or ()).get('L3')
                         if isinstance(l3, str) and l3.strip() and len(l3.strip()) <= 200:
                             text = l3.strip()
@@ -38,6 +38,8 @@ class DirectReplyState:
                for name in ('person_portrait', 'person_experience') if name in reports)):
             return
         oid = current.speaker.object_id
+        if oid in non_person_ids:
+            return
         material = [f.content[:400] for f in current.fragments
                     if f.source in ('person_portrait', 'person_experience') and f.object_id in (None, oid)]
         with self.lock:
@@ -61,9 +63,11 @@ class DirectReplyState:
                 'person': self.people.get((subject, ids[0])) if ready else None,
                 'recent':[r for r in self.recent if ready and r['subject']==subject and r['object_id']==ids[0]][-4:]}
 
-    def accept(self, subject, oid, text, reply, *, include_reply=True, allow_general=False):
+    def accept(self, subject, oid, text, reply, *, include_reply=True, allow_general=False, non_person_ids=()):
         if not self.context(subject, [oid], allow_general=allow_general)['allowed']:
             return False
+        if oid in non_person_ids:
+            return allow_general
         with self.lock:
             self.recent.append({'subject':subject,'object_id':oid,'input':text[:200],
                                 'reply':reply[:200] if include_reply else ''})

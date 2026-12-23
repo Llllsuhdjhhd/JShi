@@ -402,7 +402,13 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                     }
                     return json.dumps(compact, ensure_ascii=False, separators=(',', ':'))
 
+                archive_workers = getattr(vision.model, 'archive_workers', {})
+
                 def field_ask(instruction, *, material, response_schema, images=()):
+                    worker = archive_workers.get('image' if images else 'text')
+                    if worker is not None:
+                        return worker.background_json(instruction, material=material,
+                                                      response_schema=response_schema, images=images)
                     # Pure-text field organization (P10-29.0) runs on the configured online model
                     # with thinking disabled (effort='off') to free the local MLX GPU for vision;
                     # image-bearing calls (place_recall / portrait review) and provider/network
@@ -507,7 +513,8 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                     return vision.model.background_json(instruction, material=material,
                                                         response_schema=response_schema, images=images)
 
-                field_ask._local_mlx = bool(getattr(getattr(vision.model, 'config', None), 'local_mlx', False))
+                field_ask._local_mlx = 'text' in archive_workers or bool(
+                    getattr(getattr(vision.model, 'config', None), 'local_mlx', False))
                 def bind_identified_face(person_subject, frame, face, object_id):
                     vision.associate_face(
                         person_subject, frame, face, object_id,
@@ -1339,12 +1346,13 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             from jshi.models.prompt import build_system, build_user
 
             from jshi.capabilities import snapshot
+            model_name = str(getattr(model, "name", "") or "")
             self.step_inputs.append_call(
                 subject_id=subject_id,
                 activity_id=activity_id,
                 purpose=request.purpose,
-                model=str(getattr(model, "name", "") or ""),
-                system_text=build_system(rendered) if self.step_inputs.enabled else '',
+                model=model_name,
+                system_text=build_system(rendered, model_name=model_name) if self.step_inputs.enabled else '',
                 user_text=build_user(rendered) if self.step_inputs.enabled else '',
                 capability=snapshot(request) if request.purpose != 'introspection' else None,
                 source_refs=request.capability_refs,

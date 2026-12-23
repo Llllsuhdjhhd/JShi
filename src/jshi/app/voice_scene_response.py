@@ -444,8 +444,14 @@ class VoiceSceneResponseMixin:
                 return applied
             return True
         try:
-            return await self._review_new_scene(envelope, epoch, cards, settle, during_work, review_state=review_state)
+            result = await self._review_new_scene(envelope, epoch, cards, settle, during_work, review_state=review_state)
+            # A late visual handoff must not become a main task after speech took over.
+            if review_state.get('yielded'):
+                return True, None, envelope
+            return result
         finally:
+            if self.active_turn and self.active_turn.get('visual_review') is review_state:
+                self.active_turn.pop('visual_review')
             if review_state['stale']:
                 stale_set = getattr(self, '_stale_visual_reviews', None)
                 if stale_set is None:
@@ -479,6 +485,11 @@ class VoiceSceneResponseMixin:
         deadline = monotonic() + min(getattr(self.jev, 'budget_s', JEV_GATE_BUDGET_S), JEV_GATE_BUDGET_S)
         delayed_anchor = envelope.visual_field_anchor
         watch_id = extract_watch_id(getattr(envelope, 'wake_context', '') or '')
+        # Keep ownership of the worker, but an observation alone does not own
+        # the player's turn. Work reviews and promised follow-ups still do.
+        passive = not cards and not during_work and watch_id is None and not self.slow_work.active()
+        if passive and self.active_turn and self.active_turn.get('visual_review_id') == envelope.input_id:
+            self.active_turn['visual_review'] = review_state
         while True:
             vision = getattr(self.process, 'vision', None)
             if not vision:
@@ -611,6 +622,8 @@ class VoiceSceneResponseMixin:
                                            material.get('观察到的互动') or material.get('关注线索') or '正在复核新画面',
                                            base=reading.snap['revision'])
             started = monotonic()
+            if review_state.get('yielded'):
+                return True, None, envelope
             with progress:
                 plan = await asyncio.to_thread(review, self.subject_id, material, input_parts=image_parts,
                                                on_request=record_request, **options) if review else None
@@ -626,7 +639,7 @@ class VoiceSceneResponseMixin:
             proof = envelope.visual_snapshot_id, delayed_anchor, reviewed_frame, current_revision
             speech_revised = any(self.input_records.get(iid, {}).get('scene_voice_revision', 0) != version
                                  for iid, version in voice_versions.items())
-            if (epoch != self.epoch or speech_revised or self.closed or self.speech_active() or self.judging
+            if (review_state.get('yielded') or epoch != self.epoch or speech_revised or self.closed or self.speech_active() or self.judging
                     or not self.input_idle.is_set() or self.pending_voice
                     or (not cards and (self.entry_scheduler.schedule.blocks_start()
                         or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}))
@@ -755,8 +768,12 @@ class VoiceSceneResponseMixin:
                         names = {c['人物'] for c in speech.get('声音候选', ())}
                         self._stage_face_question(await self._ground_face_utterance(vision, observation['frame'],
                             sample['frame'], item.text, 'jev-'+envelope.input_id, voice_names=names))
+                    if review_state.get('yielded'):
+                        return True, None, envelope
                     call = {'route': 'self_reply', 'source': 'visual_environment', 'basis': cue,
                             'prompt_activity_id':'jev-' + envelope.input_id, 'expression_claim': claim}
+                    if passive:
+                        call['passive_visual'] = True
                     if cards and item.channel == 'verbal':
                         call['visual_delivery_check'] = proof
                     if speech_refs:

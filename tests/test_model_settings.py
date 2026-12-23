@@ -618,6 +618,7 @@ def test_limited_local_thinking_is_saved_per_field_and_only_applies_to_its_task(
         for name in ('vision', 'write_zone', 'voice_jev_scene'):
             row = settings.save({'name':name, 'profile':profile})['rows'][name]
             assert row['effective_effort'] == 'low' and '256' in row['mlx_efforts']['low']
+            assert row['efforts'] == row['mlx_efforts']
         with pytest.raises(ValueError, match='不支持'):
             settings.save({'name':'cognition', 'profile':profile})
         restored = ModelSettings(tmp_path, runtime, None)
@@ -639,5 +640,87 @@ def test_limited_local_thinking_is_saved_per_field_and_only_applies_to_its_task(
             assert packet['enable_thinking'] and packet['thinking_budget'] == 256
             previous = restored._chain({k:v for k,v in profile.items() if k!='effort_explicit'}, restored.services, name)[0]
             assert previous.effort == 'off'
+        off_profile = {**profile, 'effort': 'off'}
+        off_row = restored.save({'name': 'write_zone', 'profile': off_profile})['rows']['write_zone']
+        assert off_row['effective_effort'] == 'off'
+        assert off_row['efforts']['off'] == '关闭思考'
     finally:
         runtime.vision.close()
+
+
+def test_two_independent_4b_views_with_qwen4_thinking(tmp_path, monkeypatch):
+    from jshi.vision import VisionConfig, VisionService, VisionStore
+    from jshi.vision.config import MLX_ENDPOINT, BRIEF_MLX_MODEL, BRIEF_MLX_ENDPOINT
+
+    qwen4 = 'mlx-community/Qwen4-35B-A3B-4bit'
+    slow = 'http://127.0.0.1:18768/v1'
+    monkeypatch.setenv('JSHI_MLX_MODEL', qwen4)
+    monkeypatch.setenv('JSHI_MLX_SLOW_ENDPOINT', slow)
+    monkeypatch.setenv('JSHI_VISION_BRIEF_MODEL', BRIEF_MLX_MODEL)
+    monkeypatch.setenv('JSHI_VISION_BRIEF_ENDPOINT', BRIEF_MLX_ENDPOINT)
+    profile = {'choices':[{'service':'mlx','model':qwen4}], 'effort':'off'}
+    path = tmp_path/'model_settings.local.json'
+    path.write_text(json.dumps({'profiles':{'vision':profile}}))
+    cfg = VisionConfig.from_env()
+    assert cfg.local_mlx and cfg.endpoint == slow
+    runtime = process(tmp_path)
+    runtime.vision = VisionService(VisionStore(tmp_path/'vision', cfg), cfg)
+    try:
+        jev = SimpleNamespace(model=EchoModel(), mode='split')
+        settings = ModelSettings(tmp_path, runtime, jev)
+        settings.save({'name':'voice_jev','profile':profile})
+        fast = settings.routes['voice_jev'].chain[0]
+        assert (fast.name, fast.service['endpoint']) == (qwen4, MLX_ENDPOINT)
+        brief = runtime.vision.brief_worker.model
+        assert brief._route()[1].geturl() == BRIEF_MLX_ENDPOINT
+        assert not brief.shares_field_endpoint
+        settings.save({'name':'all','profile':profile})
+        assert settings.public()['rows']['vision']['current'] == BRIEF_MLX_MODEL
+        assert runtime.vision.model.local_vision_route()[1].geturl() == slow
+        assert json.loads(path.read_text())['profiles']['vision'] == profile
+    finally:
+        runtime.vision.close()
+
+
+def test_independent_slow_view_rejects_remote_endpoint(monkeypatch):
+    from jshi.vision import VisionConfig
+    monkeypatch.setenv('JSHI_MLX_SLOW_ENDPOINT', 'https://example.test:18768/v1')
+    with pytest.raises(ValueError, match='独立慢看'):
+        VisionConfig.from_env()
+
+
+def test_archive_instances_send_to_selected_local_services(tmp_path, monkeypatch):
+    from io import BytesIO
+    from jshi.subject import SubjectProcess
+    from jshi.vision import VisionConfig, VisionService, VisionStore
+    from jshi.vision.config import BRIEF_MLX_MODEL
+    from tests.test_write_zone_split import ReplyModel, runtime
+
+    large = 'mlx-community/Qwen4-35B-A3B-4bit'
+    monkeypatch.setenv('JSHI_MLX_MODEL', large)
+    monkeypatch.setenv('JSHI_VISION_ARCHIVE_TEXT_INSTANCE', 'mlx')
+    monkeypatch.setenv('JSHI_VISION_ARCHIVE_IMAGE_INSTANCE', 'slow')
+    monkeypatch.setenv('JSHI_MLX_SLOW_ENDPOINT', 'http://127.0.0.1:18767/v1')
+    calls = []
+
+    def send(request, **kwargs):
+        assert not request.has_header('Authorization')
+        calls.append((request.full_url, json.loads(request.data)['model']))
+        return BytesIO(b'{"choices":[{"message":{"content":"{}"}}]}')
+
+    monkeypatch.setattr('jshi.vision.model.urlopen', send)
+    thinking = ReplyModel()
+    initial, repo = runtime(tmp_path, thinking, None)
+    cfg = VisionConfig.from_env()
+    camera = VisionService(VisionStore(tmp_path / 'vision', cfg), cfg)
+    try:
+        SubjectProcess(repo, initial.identities, thinking, vision=camera)
+        for images in ((), [('图', b'image')]):
+            camera.field_organizer.ask('整理', material={}, response_schema=None, images=images)
+        camera.model.review_archive('place', [('图', '', '', b'image')])
+        assert calls == [('http://127.0.0.1:18765/v1/chat/completions', large),
+                         ('http://127.0.0.1:18768/v1/chat/completions', BRIEF_MLX_MODEL),
+                         ('http://127.0.0.1:18768/v1/chat/completions', BRIEF_MLX_MODEL)]
+        assert camera.model.config.endpoint == 'http://127.0.0.1:18767/v1'
+    finally:
+        camera.close()

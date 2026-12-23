@@ -1,7 +1,7 @@
 """Admission to one local MLX server, shared by vision and scene writers."""
 from contextlib import contextmanager
 from contextvars import ContextVar
-from threading import Condition, Lock
+from threading import Condition, Lock, RLock
 from time import monotonic
 from urllib.parse import urlsplit
 from weakref import WeakValueDictionary
@@ -9,6 +9,9 @@ from weakref import WeakValueDictionary
 
 # Allow background writers (slow look / field organizer) to wait past a quick look or peer slow look.
 BACKGROUND_QUEUE_LIMIT_S = 12.0
+# Bound how long an interactive deferred writer (10 <= priority < 20) yields to
+# another loopback port so continuous camera traffic cannot starve it forever.
+CROSS_PORT_YIELD_LIMIT_S = 6.0
 
 
 class LocalQueueBusy(RuntimeError):
@@ -50,8 +53,8 @@ def background_scope(still_current, *, queue_wait=None):
 
 
 class _Endpoint:
-    def __init__(self):
-        self.condition = Condition()
+    def __init__(self, lock=None):
+        self.condition = Condition(lock)
         self.quick_looks = 0
         self.preparing = {}
         self.background = []
@@ -60,6 +63,9 @@ class _Endpoint:
 
 _endpoints = WeakValueDictionary()
 _lock = Lock()
+# Shared lock for all loopback endpoints (127.0.0.1 / localhost / ::1) on this GPU.
+# Lock order is strictly _loopback_lock -> _lock.
+_loopback_lock = RLock()
 
 
 def endpoint_key(url):
@@ -73,13 +79,46 @@ def _endpoint(url):
     with _lock:
         state = _endpoints.get(key)
         if state is None:
-            state = _endpoints[key] = _Endpoint()
+            lock = _loopback_lock if key[1] == '127.0.0.1' else None
+            state = _endpoints[key] = _Endpoint(lock)
         return state
+
+
+def _loopback_peers(key, state):
+    """Return other active loopback endpoints; caller must hold state.condition."""
+    if key[1] != '127.0.0.1':
+        return ()
+    with _lock:
+        return [peer for peer_key, peer in _endpoints.items()
+                if peer_key[1] == '127.0.0.1' and peer is not state]
+
+
+def _notify_peers(key, state):
+    state.condition.notify_all()
+    for peer in _loopback_peers(key, state):
+        peer.condition.notify_all()
+
+
+def _peer_blocking(key, state, priority, now):
+    """Return (blocked, wake_at) if another loopback port has higher-priority work."""
+    if key[1] != '127.0.0.1' or priority < 10:
+        return False, 0.0
+    blocked = False
+    wake_at = 0.0
+    for peer in _loopback_peers(key, state):
+        if peer.quick_looks > 0 or any(item[1] < priority for item in peer.background):
+            return True, 0.0
+        peer_prep = max(peer.preparing.values(), default=0)
+        if peer_prep > now:
+            blocked = True
+            wake_at = peer_prep if wake_at == 0.0 else min(wake_at, peer_prep)
+    return blocked, wake_at
 
 
 @contextmanager
 def quick_look(endpoint, *, until=None):
     """A new capture can start immediately, including while a prior write is in flight."""
+    key = endpoint_key(endpoint)
     state = _endpoint(endpoint)
     ticket = object()
     with state.condition:
@@ -87,7 +126,7 @@ def quick_look(endpoint, *, until=None):
             state.quick_looks += 1
         else:
             state.preparing[ticket] = until
-            state.condition.notify_all()
+            _notify_peers(key, state)
     try:
         yield
     finally:
@@ -96,18 +135,21 @@ def quick_look(endpoint, *, until=None):
                 state.quick_looks -= 1
             else:
                 del state.preparing[ticket]
-            state.condition.notify_all()
+            _notify_peers(key, state)
 
 
 @contextmanager
 def background_slot(endpoint, *, timeout=BACKGROUND_QUEUE_LIMIT_S, priority=10):
     """Serve writers by priority (lower first, FIFO tie-break) while quick looks preempt."""
+    key = endpoint_key(endpoint)
     state = _endpoint(endpoint)
     ticket = object()
     started = monotonic()
     deadline = started + min(timeout, BACKGROUND_QUEUE_LIMIT_S)
     if (limit := _queue_deadline.get()) is not None:
         deadline = min(deadline, limit)
+    yield_limit = (min(deadline, started + CROSS_PORT_YIELD_LIMIT_S)
+                   if (key[1] == '127.0.0.1' and 10 <= priority < 20) else None)
     with state.condition:
         state._seq += 1
         entry = [1, priority, state._seq, ticket]
@@ -119,12 +161,23 @@ def background_slot(endpoint, *, timeout=BACKGROUND_QUEUE_LIMIT_S, priority=10):
             with state.condition:
                 now = monotonic()
                 preparing_until = max(state.preparing.values(), default=0)
-                if state.background[0][3] is not ticket or state.quick_looks or preparing_until > now:
+                own_blocked = state.background[0][3] is not ticket or state.quick_looks or preparing_until > now
+                if key[1] == '127.0.0.1' and priority >= 10 and (yield_limit is None or now < yield_limit):
+                    peer_blocked, peer_wake = _peer_blocking(key, state, priority, now)
+                else:
+                    peer_blocked, peer_wake = False, 0.0
+                if own_blocked or peer_blocked:
                     if now >= deadline:
                         raise LocalQueueBusy(round((now - started) * 1000, 3))
                     # Wake on a face preparation's original deadline even if its worker is still busy.
-                    wake = min(preparing_until, deadline) if preparing_until > now else deadline
-                    state.condition.wait(wake - now)
+                    wake = deadline
+                    if preparing_until > now:
+                        wake = min(wake, preparing_until)
+                    if peer_blocked and peer_wake > now:
+                        wake = min(wake, peer_wake)
+                    if peer_blocked and yield_limit is not None and yield_limit > now:
+                        wake = min(wake, yield_limit)
+                    state.condition.wait(max(0.0, wake - now))
                     continue
                 if check is None:
                     entry[0] = 0
@@ -134,22 +187,32 @@ def background_slot(endpoint, *, timeout=BACKGROUND_QUEUE_LIMIT_S, priority=10):
             if not check():
                 raise BackgroundSuperseded()
             with state.condition:
-                if (state.background[0][3] is ticket and not state.quick_looks
-                        and max(state.preparing.values(), default=0) <= monotonic()):
+                now = monotonic()
+                own_ready = (state.background[0][3] is ticket and not state.quick_looks
+                             and max(state.preparing.values(), default=0) <= now)
+                peer_blocked = (key[1] == '127.0.0.1' and priority >= 10
+                                and (yield_limit is None or now < yield_limit)
+                                and _peer_blocking(key, state, priority, now)[0])
+                if own_ready and not peer_blocked:
                     entry[0] = 0
                     break
         yield round((monotonic() - started) * 1000, 3)
     finally:
         with state.condition:
             state.background = [item for item in state.background if item[3] is not ticket]
-            state.condition.notify_all()
+            _notify_peers(key, state)
 
 
 def preempted(endpoint, *, my_priority=20):
     """Return True when a live quick look or higher-priority background task needs this endpoint."""
+    key = endpoint_key(endpoint)
     state = _endpoint(endpoint)
     with state.condition:
         now = monotonic()
         if state.quick_looks > 0 or max(state.preparing.values(), default=0) > now:
             return True
-        return any(item[0] == 1 and item[1] < my_priority for item in state.background)
+        if any(item[0] == 1 and item[1] < my_priority for item in state.background):
+            return True
+        if key[1] == '127.0.0.1' and my_priority >= 10:
+            return _peer_blocking(key, state, my_priority, now)[0]
+        return False

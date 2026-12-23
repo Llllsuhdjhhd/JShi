@@ -163,6 +163,13 @@ class VoiceDialogue:
                     if not (r['subject'] == subject and r['id'] in removed)]
                 self._save()
 
+    def extend_reply(self, reply_id, segments):
+        with self.lock:
+            row = next((r for r in self.state['replies'] if r['reply_id'] == reply_id), None)
+            if row:
+                row['texts'].extend(segments)
+                self._save()
+
     def bind(self, key, reply_id):
         with self.lock:
             row = next((r for r in self.state['replies'] if r['key'] == key), None)
