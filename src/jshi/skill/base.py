@@ -79,7 +79,7 @@ def _first_json_object(text: str) -> str:
 
 
 def _repair_json_syntax(text: str) -> str:
-    """Losslessly fix trailing commas and missing closing brackets outside strings."""
+    """Losslessly fix trailing commas, dangling/smart quotes, and missing closing brackets."""
     start = text.find("{")
     if start < 0:
         return text
@@ -89,8 +89,23 @@ def _repair_json_syntax(text: str) -> str:
     in_string = False
     escaped = False
     closing = {"{": "}", "[": "]"}
-    for ch in src:
+    for idx, ch in enumerate(src):
         if in_string:
+            if not escaped and ch == "”":
+                rest = src[idx + 1:]
+                line_end = rest.find("\n")
+                same_line = rest if line_end < 0 else rest[:line_end]
+                after_ws = rest.lstrip(" \t\r\n")
+                if '"' not in same_line and (
+                    after_ws.startswith(("}", "]"))
+                    or (
+                        after_ws.startswith(",")
+                        and after_ws[1:].lstrip(" \t\r\n").startswith(('"', "}", "]"))
+                    )
+                ):
+                    chars.append('"')
+                    in_string = False
+                    continue
             chars.append(ch)
             if escaped:
                 escaped = False
@@ -100,6 +115,12 @@ def _repair_json_syntax(text: str) -> str:
                 in_string = False
             continue
         if ch == '"':
+            if src[idx + 1:].lstrip(" \t\r\n").startswith(("}", "]")):
+                j = len(chars) - 1
+                while j >= 0 and chars[j].isspace():
+                    j -= 1
+                if j >= 0 and chars[j] == ",":
+                    continue
             in_string = True
             chars.append(ch)
         elif ch in closing:
@@ -131,7 +152,8 @@ def parse_json_object(text: str) -> Mapping[str, Any]:
     raw = (text or "").strip()
     stripped = _strip_markdown_fences(raw)
     first_obj = _first_json_object(stripped)
-    for idx, candidate in enumerate((raw, stripped, first_obj, _repair_json_syntax(first_obj))):
+    candidates = (raw, stripped, first_obj, _repair_json_syntax(first_obj), _repair_json_syntax(stripped))
+    for idx, candidate in enumerate(candidates):
         candidate = (candidate or "").strip()
         if not candidate:
             continue

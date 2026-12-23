@@ -421,3 +421,110 @@ def test_nested_empty_extra_field_is_stripped_while_nonempty_still_fails():
     res_bad = VoiceJEV(Model([bad_resp]), mode='split', fallback_models=[]).decide_batch(
         'stone', [{'n': 1, 'text': '还行吧？', 'who': 'P1'}], [], {'state': 'completed'})
     assert res_bad.model_error and 'verdict_note' in res_bad.model_error
+
+
+def test_parse_json_object_repairs_dangling_and_smart_closing_quotes():
+    from jshi.skill.base import parse_json_object
+
+    dangling = (
+        '{"front":{"route":"self_reply","reply":"原来是另一个房间。"},'
+        '"participation":{"verdict":"idle","basis":"旧表达已播完。","},'
+        '"interaction":"direct"}'
+    )
+    parsed_dangling = parse_json_object(dangling)
+    assert parsed_dangling['front']['reply'] == '原来是另一个房间。'
+    assert parsed_dangling['participation']['basis'] == '旧表达已播完。'
+    assert parsed_dangling['interaction'] == 'direct'
+
+    smart_quote = (
+        '{"front":{"route":"self_reply","reply":"哈哈，逗我玩呢。"},'
+        '"items":[{"i":1,"why":"声纹与联合确认均指向lux，可确认。”\n  }],'
+        '"interaction":"direct"}'
+    )
+    parsed_smart = parse_json_object(smart_quote)
+    assert parsed_smart['items'][0]['why'] == '声纹与联合确认均指向lux，可确认。'
+    assert parsed_smart['interaction'] == 'direct'
+
+    valid_chinese = '{"text":"他说“你好”，然后走了","comma":",","empty":""}'
+    assert parse_json_object(valid_chinese) == {
+        'text': '他说“你好”，然后走了',
+        'comma': ',',
+        'empty': '',
+    }
+
+
+def test_judge_record_offloads_acquaintances_record_off_event_loop():
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+    from jshi.app.voice_judge import VoiceJudgmentMixin
+    from jshi.core.envelope import SpeakerEvidence
+    from jshi.voice.jev import BatchDecision, BatchItem
+
+    threads = []
+    loop_thread = {}
+
+    class Host(VoiceJudgmentMixin):
+        subject_id = 'stone'
+        session_id = 's1'
+        jev_interaction_origin = None
+        _early_claim = None
+        reply_records = {}
+        input_records = {}
+        async def emit(self, *a, **kw): pass
+        async def publish_pipeline(self, *a, **kw): pass
+        def trace_voice_stage(self, *a, **kw): pass
+        def _remember_reply_origin(self, *a, **kw): pass
+        def _early_permission(self, *a, **kw): return False
+        def _early_delivery_valid(self, *a, **kw): return False
+        def record(self, *a, **kw): pass
+
+    host = Host()
+    host.entry_scheduler = SimpleNamespace(schedule=SimpleNamespace(current=lambda: None))
+    host.decisions = SimpleNamespace(config={'mode': 'off'})
+    host.jev_scene_store = SimpleNamespace(state={'generation': 0})
+    host.slow_work = SimpleNamespace(by_key={})
+    host.process = SimpleNamespace(
+        vision=None,
+        situation=None,
+        pending_scene=SimpleNamespace(input_ids=lambda *a: set()),
+    )
+    host.dialogue = SimpleNamespace(note=lambda *a, **kw: '')
+    host.delivery = SimpleNamespace(snapshot=lambda: {'state': 'idle'})
+    host.acquaintances = SimpleNamespace(record=lambda *a, **kw: threads.append(threading.get_ident()))
+    host.jev = SimpleNamespace(mode='split')
+
+    u = SimpleNamespace(
+        input_id='u1',
+        text='哈喽',
+        speaker=SpeakerEvidence('recognized', 'OBJ-lux', 'lux', 'recognized', 'score_confirmation'),
+        received_at_ms=1000.0,
+    )
+    item = BatchItem(1, 'yes', 0.9, 'ok', 'P1', '确定', 'ok', 'relevant')
+    result = BatchDecision(items=(item,), action='ignore', reason='ok', judged=True, interaction='direct')
+    judgment = SimpleNamespace(
+        utterances=(u,), names={}, batch=[{'n': 1, 'text': '哈喽'}], cutoff=1000.0, started=0.0,
+        input_prepare_ms=1, situation=None, overlap=False, visual_contact=None,
+        shared_revision=(0, 0), source_versions={}, revision=None,
+        acquaintances=host.acquaintances,
+        delivery={'short_chat': {'allowed': False}, 'environment': {}},
+        early_speech={}, snapshot={'state': 'idle'}, state='idle',
+        preparation_wall=0.0,
+        envelope=SimpleNamespace(
+            visual_snapshot_id='', visual_field_anchor='', environment_scene='',
+            visual_frames=(), parts=(),
+        ),
+    )
+    attempt = SimpleNamespace(
+        result=result, decision=result, items=(item,),
+        delivery={'envelope': {}, 'environment': {}},
+        prompt_activity_id='a1', stale_causes=[], timed_out=False,
+        text_fallback=False, path='split', sent_requests=1,
+    )
+
+    async def run():
+        loop_thread['id'] = threading.get_ident()
+        await host._judge_record(judgment, attempt, None)
+
+    asyncio.run(run())
+    assert threads and all(tid != loop_thread['id'] for tid in threads)

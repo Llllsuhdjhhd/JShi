@@ -1195,11 +1195,23 @@ class VoiceJudgmentMixin:
                     set(result.process_refs + result.pending_refs).intersection(result.decision_refs)))
             if origin and result.control != 'stop':
                 self.jev_interaction_origin = {**origin, 'at_ms': judgment.cutoff}
-            for u in judgment.utterances:
-                if u.speaker.method not in {'unassigned_audio','visual_scene','voice_scene'}:
-                    judgment.acquaintances.record(self.subject_id, 'encounter:'+self.session_id+':'+u.speaker.object_id,
-                        u.speaker.object_id, 'encounter', {'session':self.session_id,'input_id':u.input_id,
-                            'text':u.text,'source':u.speaker.method})
+            encounters = [
+                (
+                    self.subject_id,
+                    'encounter:' + self.session_id + ':' + u.speaker.object_id,
+                    u.speaker.object_id,
+                    'encounter',
+                    {'session': self.session_id, 'input_id': u.input_id,
+                     'text': u.text, 'source': u.speaker.method},
+                )
+                for u in judgment.utterances
+                if u.speaker.method not in {'unassigned_audio', 'visual_scene', 'voice_scene'}
+            ]
+            if encounters:
+                def _record_encounters(rows=encounters, store=judgment.acquaintances):
+                    for args in rows:
+                        store.record(*args)
+                await asyncio.to_thread(_record_encounters)
 
         record['reason'] = decision.reason
         ids = {u.input_id for u in judgment.utterances}
