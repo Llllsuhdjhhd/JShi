@@ -1,5 +1,6 @@
 """Provider adapters and per-request snapshots for live model routing."""
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from time import monotonic
 from uuid import uuid4
 import json
@@ -12,6 +13,7 @@ from urllib.request import Request
 
 from jshi.models.http_pool import urlopen
 from jshi.models.mlx_scheduler import LocalQueueBusy, background_slot, preempted
+from jshi.models.review_budget import ReviewDeferred, _budget as _review_budget, admission
 
 from .base import ModelResponse, deepseek_json_output, model_user_content, rejects_image_input, ImageInputUnsupported
 from .prompt import build_system, build_user
@@ -19,6 +21,14 @@ from .prompt import build_system, build_user
 
 MLX_FIELD_ROUTES = {'vision', 'voice_jev_scene', 'write_zone'}
 MLX_FIELD_THINKING_TOKENS = {'minimal': 128, 'low': 256}
+# Saved "low" is the 256-token budget. Keep it separate from Qwen4's
+# template-level "low", which does not impose a fixed thinking budget.
+MLX_QWEN4_EFFORTS = {'native_low': 'low', 'high': 'high', 'xhigh': 'xhigh'}
+_review_notice = ContextVar('review_provider_notice', default=None)
+
+
+def is_qwen4(model):
+    return bool(re.match(r'^qwen4(?:$|[-_])', str(model).rsplit('/', 1)[-1], re.I))
 
 
 class ProviderFailure(RuntimeError):
@@ -127,10 +137,11 @@ class ProviderModel:
                     stage_times[field] = round(value, 1)
         effort = self.effort
         if self.service['protocol'] == 'mlx':
-            budget = self._field_thinking_budget(response_format)
-            effort = self.effort if budget else 'off'
-            if budget:
-                stage_times['thinking_budget'] = budget
+            thinking = self._mlx_thinking(response_format)
+            effort = self.effort if thinking['enable_thinking'] else 'off'
+            for key in ('thinking_budget', 'reasoning_effort'):
+                if key in thinking:
+                    stage_times[key] = thinking[key]
         record({'route': self.route, 'purpose': purpose, 'service': self.service.get('label', ''),
                 'model': self.name, 'effort': effort, 'stream': stream, 'status': 'error' if error else 'ok',
                 **({'error_type': error} if error else {}),
@@ -155,15 +166,17 @@ class ProviderModel:
         return ProviderTimeout(limit, self.service['label']+' · '+self.name, phase,
                                getattr(cause, 'transport', None))
 
-    def _field_thinking_budget(self, response_format):
-        if self.route not in MLX_FIELD_ROUTES:
-            return 0
+    def _mlx_thinking(self, response_format):
         # The vision route also serves foreground photo review. Only its structured
         # observation writes the environment field.
         if self.route == 'vision' and response_format != 'json_object':
             if not isinstance(response_format, dict) or response_format.get('json_schema', {}).get('name') != 'visual_observation':
-                return 0
-        return MLX_FIELD_THINKING_TOKENS.get(self.effort, 0)
+                return {'enable_thinking': False}
+        if budget := MLX_FIELD_THINKING_TOKENS.get(self.effort):
+            return {'enable_thinking': True, 'thinking_budget': budget}
+        if is_qwen4(self.name) and self.effort in MLX_QWEN4_EFFORTS:
+            return {'enable_thinking': True, 'reasoning_effort': MLX_QWEN4_EFFORTS[self.effort]}
+        return {'enable_thinking': False}
 
     def _payload(self, messages, stream=False, max_tokens=None, response_format=None):
         # MLX accepts the explicit schema for this call; other backends use JSON mode.
@@ -215,14 +228,11 @@ class ProviderModel:
             if response_format:
                 body['response_format'] = {'type': response_format}
             if service['protocol'] == 'mlx':
-                budget = self._field_thinking_budget(schema or response_format)
-                body['enable_thinking'] = bool(budget)
-                if budget:
-                    body['thinking_budget'] = budget
-                    # Keep the original allowance for the final JSON when the caller
-                    # supplies one. Text writers usually use the server's default.
-                    if output_limit:
-                        output_limit += budget
+                body.update(self._mlx_thinking(schema or response_format))
+                # Reserve space for a fixed budget without guessing how many
+                # tokens Qwen4 will spend at one of its native effort levels.
+                if output_limit:
+                    output_limit += body.get('thinking_budget', 0)
                 if schema:
                     body['response_format'] = schema
                 elif self.route == 'vision' and response_format == 'json_object':
@@ -292,7 +302,15 @@ class ProviderModel:
             return ''.join(p.get('text','') for p in (result.get('candidates') or [{}])[0].get('content',{}).get('parts',[]) if not p.get('thought'))
         return (result.get('choices') or [{}])[0].get('message',{}).get('content','')
 
+    @contextmanager
     def _local_slot(self, purpose):
+        with admission(self.service, self._ordinary_slot(purpose), self.timeout) as delay:
+            if notify := _review_notice.get():
+                _review_notice.set(None)
+                notify()
+            yield delay
+
+    def _ordinary_slot(self, purpose):
         # Vision subrequests identify their phase in the call log. All still
         # contend for the same local endpoint as the original field writer.
         if self.service['protocol'] == 'mlx' and (self.route == 'vision' or (purpose or self.route) in MLX_FIELD_ROUTES):
@@ -363,9 +381,15 @@ class ProviderModel:
                 usage = result.get('usageMetadata') or result.get('usage') or {}
                 finish = ((result.get('candidates') or [{}])[0].get('finishReason') if self.service['protocol']=='gemini'
                           else (result.get('choices') or [{}])[0].get('finish_reason'))
+                # JSON repair could turn the first few edits into a valid but incomplete scene update.
+                if (finish == 'length' and self.service['protocol'] == 'mlx'
+                        and (purpose or self.route) in {'write_zone', 'voice_jev_scene'}):
+                    raise RuntimeError('写场输出达到长度上限，内容被截断')
                 text = self._text(result)
                 if not text:
                     raise RuntimeError('模型未返回正文，可能被拦截或输出被截断')
+        except ReviewDeferred:
+            raise
         except BaseException as exc:
             phase = 'response_body' if response is not None else 'connection_or_headers'
             if isinstance(exc, LocalQueueBusy):
@@ -431,6 +455,7 @@ class ProviderModel:
         failed_transport = None
         finish = None
         done = False
+        deferred = False
         gemini = self.service['protocol'] == 'gemini'
         try:
             payload = self._payload(self._messages(request),stream=True, **options)
@@ -484,6 +509,9 @@ class ProviderModel:
                     raise RuntimeError('模型流提前结束，未收到完成标记')
                 if first_text_ms is None:
                     raise RuntimeError('模型未返回正文')
+        except ReviewDeferred:
+            deferred = True
+            raise
         except BaseException as exc:
             from jshi.subject.cancellation import TurnCancelled
             error = 'cancelled' if isinstance(exc, (GeneratorExit, TurnCancelled)) else type(exc).__name__
@@ -495,9 +523,10 @@ class ProviderModel:
                 raise self._timeout('response_body' if response is not None else 'connection_or_headers') from exc
             raise
         finally:
-            self._log(started, response, purpose=request.purpose, stream=True, usage=usage, timings=timings, error=error, first_text_ms=first_text_ms, queue_ms=queue_ms, response_format=options.get('response_format'),
-                      error_phase=phase if error != 'cancelled' else None, failed_transport=failed_transport,
-                      finish_reason=finish)
+            if not deferred:
+                self._log(started, response, purpose=request.purpose, stream=True, usage=usage, timings=timings, error=error, first_text_ms=first_text_ms, queue_ms=queue_ms, response_format=options.get('response_format'),
+                          error_phase=phase if error != 'cancelled' else None, failed_transport=failed_transport,
+                          finish_reason=finish)
 
 
 def _model_name(model):
@@ -625,6 +654,9 @@ class RoutedModel:
         emit('calling')
         try:
             yield
+        except ReviewDeferred:
+            emit('deferred')
+            raise
         except (GeneratorExit, TurnCancelled):
             emit('cancelled')
             raise
@@ -638,6 +670,21 @@ class RoutedModel:
         name = getattr(model, 'name', type(model).__name__)
         if (getattr(model, 'service', {}).get('paid') or name.startswith('deepseek')) and self.on_paid:
             self.on_paid(name)
+
+    @contextmanager
+    def _attempt(self, model, request=None):
+        with self._observe(model, request):
+            if _review_budget.get() is None or not isinstance(model, ProviderModel):
+                self._notify_paid(model)
+                yield
+                return
+            # Route selection can still be deferred. Bind the notice to this
+            # attempt's dispatch, even when the provider copies itself for L3.
+            token = _review_notice.set(lambda: self._notify_paid(model))
+            try:
+                yield
+            finally:
+                _review_notice.reset(token)
 
     def _note(self, model, index, *, degraded=False, fallback_reason='', failed=()):
         name=getattr(model,'name',type(model).__name__)
@@ -659,13 +706,14 @@ class RoutedModel:
         failed = []
         for index, model in enumerate(chain):
             try:
-                with self._observe(model):
-                    self._notify_paid(model)
+                with self._attempt(model):
                     options = {'response_format': response_format} if response_format else {}
                     result = model.chat(messages,max_tokens=max_tokens, **options)
                 reason = failed[0]['reason'] if failed else ''
                 self._note(model, index, degraded=bool(failed), fallback_reason=reason, failed=failed)
                 return result
+            except ReviewDeferred:
+                raise
             except Exception as exc:
                 failed.append({'model': getattr(model,'name',type(model).__name__), 'reason': self._fallback_reason(exc)})
                 if index+1==len(chain) or not self._retryable(exc):
@@ -677,12 +725,13 @@ class RoutedModel:
         failed = []
         for index, model in enumerate(chain):
             try:
-                with self._observe(model, request):
-                    self._notify_paid(model)
+                with self._attempt(model, request):
                     result = model.generate(request)
                 reason = failed[0]['reason'] if failed else ''
                 self._note(model, index, degraded=bool(failed), fallback_reason=reason, failed=failed)
                 return result
+            except ReviewDeferred:
+                raise
             except Exception as exc:
                 failed.append({'model': getattr(model,'name',type(model).__name__), 'reason': self._fallback_reason(exc)})
                 if index+1==len(chain) or not self._retryable(exc):
@@ -695,8 +744,7 @@ class RoutedModel:
         for index, model in enumerate(chain):
             emitted = False
             try:
-                with self._observe(model, request):
-                    self._notify_paid(model)
+                with self._attempt(model, request):
                     if hasattr(model,'generate_stream'): chunks = model.generate_stream(request)
                     else: chunks = (model.generate(request).text,)
                     for chunk in chunks:
@@ -707,6 +755,8 @@ class RoutedModel:
                 reason = failed[0]['reason'] if failed else ''
                 self._note(model, index, degraded=bool(failed), fallback_reason=reason, failed=failed)
                 return
+            except ReviewDeferred:
+                raise
             except Exception as exc:
                 # Never splice two providers into the same partly delivered answer.
                 failed.append({'model': getattr(model,'name',type(model).__name__), 'reason': self._fallback_reason(exc)})

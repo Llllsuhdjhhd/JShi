@@ -207,6 +207,9 @@ def format_turn_input(label: str, text: str, *, stimulus: str = STIMULUS_SPEECH)
 
 def build_system(request: ModelRequest, *, model_name: str = "") -> str:
     from jshi.simplified import LANGUAGE_RULE
+    if request.purpose == 'introspection' and request.cognition_mode == 'recall_inquiry':
+        # 独立调查只使用事发时的材料，当前日期、承诺与能力不参加判断。
+        return request.system_extra.strip() + '\n\n【文字规范】\n' + LANGUAGE_RULE
     language = LANGUAGE_RULE
     if request.purpose in {'subject_activity', 'voice_jev', 'voice_jev_entry', 'voice_jev_prepare', 'voice_jev_handoff', 'voice_jev_reply'}:
         language += '\n' + REPLY_LANGUAGE_RULE
@@ -269,6 +272,10 @@ def _build_system(request: ModelRequest) -> str:
 
 
 def build_user(request: ModelRequest) -> str:
+    if request.purpose == 'introspection' and request.cognition_mode == 'recall_inquiry':
+        import json
+        from jshi.reflection.inquiry_prompt import render
+        return render(json.loads(request.input_text))
     body = _build_user_body(request)
     if request.wake_context:
         body = "【本轮唤起·不是人物原话】\n" + request.wake_context + "\n\n" + body

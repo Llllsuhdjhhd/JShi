@@ -160,6 +160,10 @@ class ActivityWindowSource:
                 )
             )
         for ref, excerpt in view.recall_excerpts if ctx.recall_request is None or ctx.recall_request.mode == 1 else ():
+            from jshi.memory.prose import recalled_text
+            excerpt = recalled_text(excerpt)
+            if not excerpt:
+                continue
             fragments.append(
                 AssemblyFragment(
                     source="activity",
@@ -187,7 +191,10 @@ class PersonalWorldSource:
     def load(self, ctx: AssemblyContext) -> LoadResult:
         from jshi.personalworld.values import is_binding, is_boundary
 
-        selected = tuple(self._personal_world.select(ctx.subject_id))
+        from jshi.reflection.experience_intake import view_level
+        select = getattr(self._personal_world, 'select_for_turn', None)
+        selected = tuple(select(ctx.subject_id, ctx.input_text, experience_level=view_level(ctx.portrait_budget_chars))
+                         if select else self._personal_world.select(ctx.subject_id))
         fragments = tuple(
             AssemblyFragment(
                 source="personal",
@@ -197,6 +204,8 @@ class PersonalWorldSource:
                 status=item.status.value,
                 importance=float(item.metadata.get("importance", 1.0)),
                 source_ids=item.source_ids,
+                variant='personal_experience' if item.entry_type == 'personal_experience' else '',
+                alternatives=item.metadata.get('alternatives', ()) if item.entry_type == 'personal_experience' else (),
                 always=item.kind.value == "commitment"
                 or (is_boundary(item) and is_binding(item)),
             )
@@ -276,34 +285,22 @@ class MemorySource:
                 ) if oid
             )
         )
+        def load_query(text, **scope):
+            # The shadow route still shows the legacy result to the user.
+            # Its audience must match the foreground request on every query.
+            from jshi.memory.shell import MemoryShell, visible_to_request
+            audience = ctx.recall_request
+            if audience is not None and isinstance(self._memory, MemoryShell):
+                scope['_derived_request'] = audience
+            rows = self._memory.recall(ctx.subject_id, text, level=ctx.recall_level, limit=ctx.recall_limit, **scope)
+            self._absorb(fragments, seen, (item for item in rows
+                         if audience is None or visible_to_request(audience, item)))
+
         if involved_ids:
-            self._absorb(
-                fragments,
-                seen,
-                self._memory.recall(
-                    ctx.subject_id,
-                    ctx.input_text,
-                    object_ids=involved_ids,
-                    interlocutor_object_id=object_id,
-                    level=ctx.recall_level,
-                    limit=ctx.recall_limit,
-                ),
-            )
+            load_query(ctx.input_text, object_ids=involved_ids, interlocutor_object_id=object_id)
         for query in ctx.extra_queries:
-            text = (query or "").strip()
-            if not text:
-                continue
-            self._absorb(
-                fragments,
-                seen,
-                self._memory.recall(
-                    ctx.subject_id,
-                    text,
-                    object_id=None,
-                    level=ctx.recall_level,
-                    limit=ctx.recall_limit,
-                ),
-            )
+            if text := (query or "").strip():
+                load_query(text, object_id=None)
         return LoadResult(fragments=tuple(fragments))
 
     def _absorb(self, fragments, seen, recalled) -> None:
@@ -375,25 +372,27 @@ class PersonExperienceSource:
         ):
             return LoadResult()
         owner = speaker.object_id
-        remaining = self._budget_chars
+        from jshi.longtermexperience.view import experience_text
+        from jshi.reflection.experience_intake import for_turn, view_level
+        grade = getattr(ctx, 'portrait_budget_chars', 800)
+        remaining = min(self._budget_chars, grade)
         fragments = []
         seen = set()
-        handled = set()
         maintained = False
         rows = []
         if self._reflection_store is not None:
             from jshi.reflection.experience_updates import sources
-            maintained, handled = self._reflection_store.person_review_state(ctx.subject_id, owner)
+            maintained, _ = self._reflection_store.person_review_state(ctx.subject_id, owner)
             rows = self._reflection_store.situation_experiences(ctx.subject_id, 'person', owner,
-                                                                people=(owner,), places=(), limit=12)
-            for row in rows:
-                content = next((v for k in ('content','brief','essence') if (v := row.get(k))
-                                and len(v) <= remaining), '')
+                                                                people=(owner,), places=(), limit=64)
+            for row in for_turn(rows, ctx.input_text):
+                content = experience_text(row, view_level(grade), remaining)
                 if not content or content in seen:
                     continue
                 fragments.append(AssemblyFragment(source=self.name, id='experience:'+str(row['entry_id'] or row['revision']),
                     content=content, kind=self.name, object_id=owner, query_object_role='interlocutor',
-                    status='active', importance=0.7, variant='reviewed', source_ids=tuple(sorted(sources(row['source_refs'])))))
+                    status='active', importance=0.7, variant='reviewed', source_ids=tuple(sorted(sources(row['source_refs']))),
+                    alternatives=tuple(row[k] for k in ('brief','essence') if row.get(k) and len(row[k]) < len(content))))
                 seen.update((row['content'], content))
                 remaining -= len(content)
         if self._experience and remaining and not rows and not maintained:
@@ -408,18 +407,6 @@ class PersonExperienceSource:
                     occurred_at=item.updated_at, variant=item.variant))
                 seen.add(item.content)
                 remaining -= len(item.content)
-        if self._reflection_store and remaining and not rows and not maintained:
-            for row in self._reflection_store.experiences(ctx.subject_id, 'person_experience', object_id=owner):
-                if ('reflection',row['id']) in handled or row['content'] in seen:
-                    continue
-                content = '【自省形成的相处经验，可修订】' + row['content']
-                if len(content) <= remaining:
-                    fragments.append(AssemblyFragment(source=self.name, id='reflection-person:'+row['id'],
-                        content=content, kind=self.name, object_id=owner, query_object_role='interlocutor',
-                        source_ids=tuple(row['source_ids']), occurred_at=datetime.fromtimestamp(row['created']).astimezone(),
-                        variant='reflection', status='active', importance=0.7))
-                    seen.add(row['content'])
-                    remaining -= len(content)
         return LoadResult(fragments=tuple(fragments))
 
 

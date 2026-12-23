@@ -320,19 +320,34 @@ def bind(request, process=None, *, facts=(), observation=None):
                    perception_facts=tuple(x for x in (*facts, face) if x))
 
 
-def scene_refs(request, segments, source_ids):
+def scene_refs(request, segments, source_ids, *, scoped=False):
+    from jshi.core.evidence import CapabilitySource
     if request.entry_ref.startswith('activity:'):
-        return (request.entry_ref.removeprefix('activity:'),)
-    if request.evidence.get('activity_id'):
-        return (request.evidence['activity_id'],)
+        activity = request.entry_ref.removeprefix('activity:')
+    else:
+        activity = request.evidence.get('activity_id')
+    if activity:
+        return (CapabilitySource(activity, activity_only=True) if scoped else activity,)
     if request.entry_ref.startswith('segment:'):
         source_ids = (request.entry_ref.removeprefix('segment:'),)
     ids = set(source_ids)
+    if scoped:
+        # Memory event IDs and transport input IDs belong to different domains.
+        # Only an actual segment may introduce its original source references.
+        return tuple(CapabilitySource(ref, provenance=dict(getattr(segment, 'provenance', {})),
+                                      originals=(segment.segment_id, *segment.source_ids))
+                     for segment in segments if segment.segment_id in ids
+                     and getattr(segment, 'subject_id', request.subject_id) == request.subject_id
+                     and not (getattr(segment, 'state_delta', None) or {}).get('withdrawn')
+                     for ref in segment.source_ids if ref)
     return (*ids, *(ref for segment in segments if segment.segment_id in ids for ref in segment.source_ids))
 
 
-def historical(process, subject, refs):
+def historical(process, subject, refs, *, activity_only=False):
+    from jshi.core.evidence import CapabilitySource
     store = getattr(process, 'step_inputs', None)
+    if activity_only:
+        refs = tuple(CapabilitySource(ref, activity_only=True) for ref in refs if ref)
     return store.capabilities_for(subject, refs) if store else ''
 
 
@@ -362,7 +377,8 @@ def bind_gate(request, gate, batch=(), delivery=None, *, facts=()):
             from jshi.recognition.face_register import ground_face_names
             bound = ground_face_names(process, request.subject_state.subject_id, bound)
     refs = tuple(r['input_id'] for r in batch if r.get('input_id')) or getattr(gate, 'capability_refs', ())
-    return replace(bound, capability_refs=refs)
+    return replace(bound, capability_refs=refs,
+                   capability_session_id=getattr(gate, 'capability_session_id', ''))
 
 
 def snapshot(request):
@@ -378,6 +394,7 @@ def confirm(process, request, activity_id):
     if store is not None and activity_id and request.deployment_profile:
         try:
             store.confirm_capabilities(request.subject_state.subject_id, activity_id, request.purpose,
-                                       snapshot(request), request.capability_refs)
+                                       snapshot(request), request.capability_refs,
+                                       session_id=getattr(request, 'capability_session_id', ''))
         except OSError:
             logging.getLogger(__name__).exception('Could not retain capability evidence')

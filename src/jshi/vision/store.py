@@ -111,6 +111,15 @@ class VisionStore:
                     primary key(frame,module));
                 create table if not exists media_sources(subject text not null, source_id text not null,
                     snapshot text not null, primary key(subject,source_id,snapshot));
+                create table if not exists cognition_images(
+                    subject text not null,activity_id text not null,attempt integer not null,ordinal integer not null,
+                    source_ids text not null,ref text not null,role text not null,frame text not null,captured real,
+                    target text not null,region text not null,status text not null,retention text not null,
+                    reason text not null,recorded real not null,sent_asset text not null,
+                    primary key(subject,activity_id,attempt,ordinal));
+                create index if not exists cognition_frame on cognition_images(subject,frame);
+                create table if not exists cognition_withdrawals(
+                    subject text not null,kind text not null,id text not null,primary key(subject,kind,id));
                 create table if not exists frames(id text primary key, subject text not null, source text not null,
                     captured real not null, received real not null, asset text not null);
                 create table if not exists snapshots(id text primary key, subject text not null, frame text not null,
@@ -675,7 +684,10 @@ class VisionStore:
     def was_presented(self, subject, sources, frame):
         with self.db() as c:
             return any(c.execute("""select 1 from media_sources m join snapshots s on s.id=m.snapshot
-                where m.subject=? and m.source_id=? and s.frame=? and s.reason='main_image'""",
+                where m.subject=?1 and m.source_id=?2 and s.frame=?3 and s.reason='main_image'
+                union all select 1 from cognition_images i where i.subject=?1 and i.frame=?3
+                and i.role in ('current','recent','video_frame') and i.status='accepted'
+                and i.reason='capacity' and exists(select 1 from json_each(i.source_ids) where value=?2)""",
                 (subject,source,frame)).fetchone() for source in sources)
 
     def save_focus(self, subject, snapshot, target, box, source_id):
@@ -1416,6 +1428,17 @@ class VisionStore:
             c.execute("insert or ignore into bindings values(?,?,?,?)", (subject, source_id, sid, int(retained)))
         return retained
 
+    def record_cognition_images(self, subject, source_ids, activity_id, attempt, pictures, *, status='accepted'):
+        """Record one invocation, including images rejected or of uncertain delivery."""
+        from .cognition_images import record
+        return record(self, subject, source_ids, activity_id, attempt, pictures, status)
+
+    def cognition_images(self, subject, activity_id):
+        """Per-attempt receipts with current readability, never pixel data."""
+        from .cognition_images import receipts
+        with self.db() as db:
+            return receipts(db, subject, activity_id)
+
     def record_main_images(self, subject, source_ids, frames):
         for frame in dict.fromkeys(frames):
             with self.db() as c:
@@ -1497,6 +1520,14 @@ class VisionStore:
                     if accepted:
                         continue
                     release = retained_sources if keys is None else retained_sources.intersection(keys)
+                    # An accepted cognition request is an independent owner. A text-only
+                    # memory backend may omit this segment from its sealed events.
+                    if s.get('reason') == 'main_image' and release:
+                        release -= {src + ':photo:' + s['frame'] for (src,) in c.execute("""
+                            select j.value from cognition_images i, json_each(i.source_ids) j
+                            where i.subject=? and i.frame=? and i.status='accepted'
+                            and i.role not in ('memory_overview','memory_crop')
+                            and i.retention in ('saved','reused')""", (subject, s['frame']))}
                     c.executemany('update bindings set retain_photo=0 where subject=? and source_id=? and snapshot=?',
                                   ((subject, key, s['id']) for key in release))
                     candidate_assets = c.execute('select asset from visual_views where subject=? and frame=?',

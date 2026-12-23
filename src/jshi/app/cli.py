@@ -293,6 +293,7 @@ def _drain_runtime(process):
         cleanup.callback(process.repository.flush_history)
         cleanup.callback(process.memory_control.close)
         cleanup.callback(process.tool_service.wait_until_idle)
+        process.reflection_executor.close()
         writer = process._scene_thread
         if writer:
             writer.join()
@@ -417,6 +418,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     reflect.add_argument("subject_id")
     reflect.add_argument("prompt")
+    reflect.add_argument("--knowledge-gap", help="本题尚缺的关键知识。只登记待证，不联网或接纳为经验")
+    reflect.add_argument("--object-id", help="限定待证题所涉及的人物。解除缺口须引用此人的原话")
 
     introspect_idle = commands.add_parser(
         "introspect-idle", help="300：闲时回顾（入队并立刻跑一次）"
@@ -440,6 +443,8 @@ def _parser() -> argparse.ArgumentParser:
                           help="普通补证、实际采用或观察到的结果")
     followup.add_argument("--suggestion", choices=("next_time", "tool", "interaction"),
                           help="本次事实关联哪条原建议")
+    followup.add_argument("--resolve-knowledge-gap", action="store_true",
+                          help="确认已人工核实新原话足以补全本版缺口，仅提交新版复查")
 
     introspect_candidates = commands.add_parser(
         "introspect-candidates", help="300：列出自省候选（只读）"
@@ -872,7 +877,11 @@ def _dispatch(args):
         except (ValueError, ImportError) as exc:
             raise SystemExit(str(exc)) from exc
     elif args.command in {"reflect", "inner"}:
-        result = process.reflect(args.subject_id, args.prompt)
+        try:
+            result = process.reflect(args.subject_id, args.prompt, knowledge_gap=args.knowledge_gap or '',
+                                     **({'object_id': args.object_id} if args.object_id is not None else {}))
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
         print(result.content)
         print(f"[认知 {result.id}；状态 {result.epistemic_status.value}]")
     elif args.command == "introspect-idle":
@@ -880,16 +889,19 @@ def _dispatch(args):
     elif args.command == "introspect-followup":
         try:
             if args.segment_id is None:
-                if args.stage != "evidence" or args.suggestion is not None:
+                if args.stage != "evidence" or args.suggestion is not None or args.resolve_knowledge_gap:
                     raise ValueError("登记阶段或建议需要提供实际经历原段")
                 report = process.reflection_executor.inner.questions.followups(args.subject_id, args.question_id)
                 print(json.dumps(report, ensure_ascii=False, indent=2))
                 return
             question = process.revisit_introspection(args.subject_id, args.question_id, args.segment_id,
-                                                     stage=args.stage, suggestion=args.suggestion)
+                                                     stage=args.stage, suggestion=args.suggestion,
+                                                     resolve_knowledge_gap=args.resolve_knowledge_gap)
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
         stage = {"evidence": "补充材料", "adopted": "实际采用", "outcome": "观察结果"}[args.stage]
+        if args.resolve_knowledge_gap:
+            stage = "人工确认的补证，待核对原件后复查"
         print(f"已关联原段。登记为{stage}，所指原题 {args.question_id}，复核问题编号 {question.request_id}。")
     elif args.command == "introspect-candidates":
         _run_introspect_candidates(process, args.subject_id, args.limit)

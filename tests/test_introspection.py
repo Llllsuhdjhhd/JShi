@@ -606,8 +606,11 @@ class _Memory:
         self.queries: list[str] = []
 
     def recall(self, subject_id, query, **kwargs):
+        raise AssertionError("a background review must not reinforce recalled memories")
+
+    def investigate(self, subject_id, query, **kwargs):
         self.queries.append(query)
-        return (SimpleNamespace(event_id="M-1", content="以前也这样", text="以前也这样"),)
+        return dict(fragments=(SimpleNamespace(event_id="M-1", content="以前也这样", text="以前也这样"),))
 
 
 def test_scene_takes_window_by_time_and_recalls_once():
@@ -691,6 +694,12 @@ def test_reflect_degrades_on_bad_json(tmp_path):
 def test_behavior_learning_can_reach_personal_world_without_event_memory(tmp_path):
     class Model(IntrospectionModel):
         def generate(self, request):
+            if request.purpose == 'introspection' and request.cognition_mode == 'situation_review':
+                packet = json.loads(request.input_text)
+                assert packet['回顾范围'] == '匠石自身' and '先估时再承诺' in request.input_text
+                return ModelResponse(model=self.name, text=json.dumps({'operations': [{
+                    'op':'add', 'target':'', 'effect':'none', 'value':'reusable', 'reason':'估时',
+                    'content':'先估时再承诺', 'cues':['承诺'], 'sources':['E1']}]}))
             if request.purpose == 'introspection' and request.input_text.startswith('{"samples":'):
                 packet = json.loads(request.input_text)
                 key, = [sample['id'] for sample in packet['samples']]
@@ -707,7 +716,12 @@ def test_behavior_learning_can_reach_personal_world_without_event_memory(tmp_pat
     assert not store.experiences('stone', 'personal_experience')
     assert process.reflection_executor.tick('stone', force=True)
     assert store.pending_thought('stone') is None
-    current = process.assemble_current_state('stone', '继续')
+    assert not any(item.entry_type == 'personal_experience' for item in
+                   process.assemble_current_state('stone', '现在能承诺吗').personal_items)
+    assert process.reflection_executor.tick('stone', force=True)
+    assert not any(item.entry_type == 'personal_experience' for item in
+                   process.assemble_current_state('stone', '继续').personal_items)
+    current = process.assemble_current_state('stone', '现在能承诺吗')
     personal = [item for item in current.personal_items if item.entry_type == 'personal_experience']
     assert len(personal) == 1 and personal[0].source_ids
     assert '先估时再承诺' in personal[0].content

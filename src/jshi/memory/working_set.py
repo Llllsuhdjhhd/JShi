@@ -7,6 +7,7 @@ import json
 import time
 
 from .port import RecalledFragment
+from .prose import readable_fragments
 from .selection import applicable, is_continuation, representation_version
 
 
@@ -20,6 +21,7 @@ def scope_key(request):
 
 def encode(item):
     value = asdict(item)
+    value.pop('visual_observations', None)
     if item.occurred_at is not None:
         value['occurred_at'] = item.occurred_at.isoformat()
     return json.dumps(value, ensure_ascii=False, default=str)
@@ -89,7 +91,7 @@ class RecallWorkingSetStore:
                 continue
             if applicable(request.query_text, row['query'], '', similarity):
                 result.append(decode(row['payload']))
-        return (int(state['version']) if state else 0), tuple(result)
+        return (int(state['version']) if state else 0), tuple(readable_fragments(result))
 
     def commit_visible(self, request, items, *, expected_version: int, invalid_ids=(), max_items=24, ttl=1800):
         if not request.object_ids:

@@ -210,6 +210,14 @@ article { padding-block: 28px }
   color: var(--label);
 }
 .settings-sheet label,.settings-sheet input,.settings-sheet select { margin: 0 }
+.launch-route { display: grid; grid-template-columns: minmax(0,1.2fr) minmax(0,1fr); gap: 10px }
+.launch-route label { display: grid; min-width: 0; gap: 5px; color: var(--label) }
+.launch-route label+label { color: var(--muted); font-size: 13px; align-content: end }
+.launch-route select:disabled { color: var(--muted); background-color: var(--canvas); cursor: default }
+@media(max-width:470px) {
+  .launch-route { grid-template-columns: minmax(0,1fr); gap: 6px }
+  .launch-route label+label { grid-template-columns: 65px minmax(0,1fr); align-items: center }
+}
 .help-button,.copy,#close {
   border: 0;
   min-height: 28px;

@@ -365,3 +365,34 @@ def test_atomic_scene_save_retries_transient_windows_sharing_denial(tmp_path, mo
     assert len(attempts) == 2
     assert json.loads(path.read_text(encoding='utf-8'))['events'][0]['payload']['text'] == '前半句'
 
+
+
+def test_scene_writer_widens_previous_context_without_covering_it_again(tmp_path):
+    from jshi.voice.scene_material import encoded_size, recent_scene_blocks
+
+    class Model:
+        def generate(self, request):
+            self.data = read_material(request.input_text)
+            return ModelResponse(model='fake', text='{"scene":"仍在谈行程。"}')
+
+    store = JEVSceneStore(tmp_path / 'scene.json')
+    for n in range(7):
+        store.append(str(n), {'text': f'问{n}' + '甲' * 155, 'at': 10 + n})
+    assert store.commit(store.snapshot(), '先前在谈行程。')
+    store.append('new', {'text': '那明天呢？', 'at': 20})
+    snapshot = store.snapshot()
+    model = Model()
+    main = 'B1[2分钟前] 旧话' + '乙' * 310 + '\nB2[刚才] 讨论行程' + '甲' * 980
+    JEVSceneWriter(model).run('stone', snapshot, main)
+    previous = snapshot['recent_context']
+    assert 800 < encoded_size(previous) <= 1500
+    assert [row['text'][:2] for row in model.data['recent_context']] == [f'问{i}' for i in range(1, 7)]
+    assert snapshot['material_window']['model_input_ids'] == ['new']
+    assert model.data['window']['reference_limit'] == 1200
+    assert model.data['main_scene'] == main.split('B2')[1]
+    # A pair that would only fit without the newline must keep the newer whole block.
+    assert recent_scene_blocks('B1[刚才]甲\nB2[刚才]乙', 10) == ('[刚才]乙', 1)
+    snapshot['revisions'][-1]['events'][-2]['payload']['text'] = '长' * 1501
+    recent_material(snapshot, main)
+    assert all('长' not in r['text'] for r in snapshot['recent_context'])
+    assert snapshot['recent_context'][-1] == previous[-1]

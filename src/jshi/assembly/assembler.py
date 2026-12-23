@@ -119,7 +119,11 @@ class CurrentStateAssembler:
         kept: list[AssemblyFragment] = list(protected_frags)
         budget_left = limit or 0
         selected_memory_count = 0
+        spent = {}
+        memory_chars = None
         for fragment in (*memory_frags, *ordinary_frags):
+            if fragment.source == 'memory' and memory_chars is None:
+                memory_chars = budget_left
             if (fragment.source == 'memory' and ctx.recall_request is not None
                     and ctx.recall_request.selected_limit is not None
                     and selected_memory_count >= max(0, ctx.recall_request.selected_limit)):
@@ -145,7 +149,16 @@ class CurrentStateAssembler:
             kept.append(fragment)
             if fragment.source == 'memory':
                 selected_memory_count += 1
-            budget_left -= max(len(fragment.content), 1)
+            cost = max(len(fragment.content), 1)
+            budget_left -= cost
+            spent[fragment.source] = spent.get(fragment.source, 0) + cost
+        if recall_batch is not None:
+            available = memory_chars if memory_chars is not None else max(0, (limit or 0) - sum(
+                spent.get(key, 0) for key in ('person_experience', 'person_portrait', 'manual_history')))
+            recall_batch = replace(recall_batch, input_text=recall_batch.request.original_input or ctx.input_text, assembly={
+                'limit': limit or 0, 'memory_chars': available, 'spent': spent,
+                'selected_limit': recall_batch.request.selected_limit,
+                'skipped': reasons.get('memory', [])})
         kept_fragments = tuple(kept)
         tool_input = "\n".join(
             fragment.content.strip()

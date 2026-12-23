@@ -49,7 +49,24 @@ def database(root, write, *parts):
             db.execute('PRAGMA secure_delete=ON')
             db.execute('BEGIN IMMEDIATE')
             # Offline imports must not run arbitrary triggers supplied in a backup.
+            permitted = set()
+            if parts == ('reflection_memory.sqlite3',):
+                # Match the complete housekeeping statements. A familiar trigger
+                # name alone must not authorize an arbitrary deletion on an import.
+                expected = {
+                    'memory_DELETE': (sqlite3.SQLITE_INSERT, 'memory_changes',
+                        'CREATE TRIGGER memory_DELETE AFTER DELETE ON insights BEGIN '
+                        'INSERT INTO memory_changes(subject,id) VALUES(OLD.subject,OLD.id); END'),
+                    'pressure_removed': (sqlite3.SQLITE_DELETE, 'memory_deferred',
+                        'CREATE TRIGGER pressure_removed AFTER DELETE ON pressure BEGIN '
+                        'DELETE FROM memory_deferred WHERE subject=OLD.subject AND id=OLD.id; END'),
+                }
+                for name, sql in db.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger'"):
+                    if name in expected and ' '.join(sql.split()) == expected[name][2]:
+                        permitted.add((name,*expected[name][:2]))
             def guard(action, name, column, schema, source):
+                if schema == 'main' and (source, action, name) in permitted:
+                    return sqlite3.SQLITE_OK
                 if (source == 'field_pixel_removed' and action == sqlite3.SQLITE_UPDATE
                         and schema == 'main' and name == 'field_pixel_usage' and column == 'bytes'):
                     return sqlite3.SQLITE_OK
@@ -90,6 +107,10 @@ class Withdrawal:
         self.bucket = sha256(subject_id.encode()).hexdigest()[:16]
         self.kind, self.target, self.level = kind, target_id, level
         self.files_to_filter = set()
+        # These edges only invalidate derived analysis. A withdrawn memory does
+        # not make the entire activity or its other original records disappear.
+        self.rating_activities = set()
+        self.rating_reports = set()
         self.refs = set(inherited)
         if kind in _CONTENT or level == 'derived':
             self.refs.add(target_id)
@@ -111,6 +132,8 @@ class Withdrawal:
             self.samples()
         if self.kind in _CONTENT or self.level == 'derived':
             self.content()
+            if self.kind == 'history':
+                self.cognition_sources()
             self.reflection()
             self.ratings_and_diagnostics()
             if self.kind in ('memory', 'segment', 'history') or self.level == 'derived':
@@ -143,6 +166,16 @@ class Withdrawal:
                     if has(db, 'field_portrait_jobs'):
                         db.execute('DELETE FROM field_portrait_jobs WHERE subject=? AND frame=?', key)
         with self.db('vision', 'vision.sqlite3') as db:
+            if has(db, 'cognition_images'):
+                self.counts['cognition_images'] += db.execute(
+                    'SELECT count(*) FROM cognition_images WHERE subject=? AND frame=?', key).fetchone()[0]
+                if self.write:
+                    db.execute("INSERT OR IGNORE INTO cognition_withdrawals VALUES(?,'frame',?)", key)
+                    db.execute('DELETE FROM cognition_images WHERE subject=? AND frame=?', key)
+                    db.execute('DELETE FROM focus_bindings WHERE subject=? AND frame=?', key)
+                    db.execute("""DELETE FROM media_sources WHERE subject=? AND snapshot IN
+                        (SELECT id FROM snapshots WHERE subject=? AND frame=? AND reason='main_image')""",
+                               (self.subject, *key))
             if has(db, 'frames'):
                 assets = db.execute('SELECT asset FROM frames WHERE subject=? AND id=? UNION '
                                     'SELECT asset FROM visual_views WHERE subject=? AND frame=?', key + key).fetchall()
@@ -173,6 +206,70 @@ class Withdrawal:
                             if has(db, table):
                                 db.execute(f'DELETE FROM {table} WHERE subject=? AND frame=?', key)
                     self.pending.add('legacy_face_references')
+
+    def cognition_sources(self):
+        """Detach an input's image links without withdrawing a referenced older event."""
+        key = (self.subject, self.target)
+        with self.db('vision', 'vision.sqlite3') as db:
+            if not has(db, 'cognition_images'):
+                return
+            rows = db.execute("""SELECT rowid,source_ids,role,frame,retention FROM cognition_images
+                WHERE subject=? AND EXISTS (SELECT 1 FROM json_each(source_ids) WHERE value=?)""", key).fetchall()
+            self.counts['cognition_images'] += len(rows)
+            if not self.write:
+                return
+            db.execute("INSERT OR IGNORE INTO cognition_withdrawals VALUES(?,'source',?)", key)
+            frames = set()
+            for rowid, raw, role, frame, retention in rows:
+                remaining = [s for s in json.loads(raw) if s != self.target]
+                if remaining:
+                    db.execute('UPDATE cognition_images SET source_ids=? WHERE rowid=?', (json.dumps(remaining), rowid))
+                else:
+                    db.execute('DELETE FROM cognition_images WHERE rowid=?', (rowid,))
+                if role not in ('memory_overview', 'memory_crop') and retention in ('saved', 'reused'):
+                    frames.add(frame)
+            for frame in frames:
+                self._detach_cognition_frame(db, frame)
+
+    def _detach_cognition_frame(self, db, frame):
+        subject = self.subject
+        binding = self.target + ':photo:' + frame
+        item = db.execute("""SELECT s.id FROM snapshots s JOIN bindings b ON b.snapshot=s.id AND b.subject=s.subject
+            WHERE s.subject=? AND s.frame=? AND s.reason='main_image' AND b.source_id=?""",
+                          (subject, frame, binding)).fetchone()
+        if not item:
+            return
+        sid = item[0]
+        db.execute('DELETE FROM bindings WHERE subject=? AND source_id=? AND snapshot=?', (subject, binding, sid))
+        db.execute('DELETE FROM media_sources WHERE subject=? AND source_id=? AND snapshot=?', (subject, self.target, sid))
+        crops = db.execute('SELECT target,region FROM focus_bindings WHERE subject=? AND frame=? AND binding=?',
+                           (subject, frame, binding)).fetchall()
+        db.execute('DELETE FROM focus_bindings WHERE subject=? AND frame=? AND binding=?', (subject, frame, binding))
+        assets = {r[0] for r in db.execute('SELECT asset FROM visual_views WHERE subject=? AND frame=?', (subject, frame))}
+        for target, region in crops:
+            db.execute("""DELETE FROM visual_views WHERE subject=?1 AND frame=?2 AND target=?3 AND region=?4
+                AND NOT EXISTS(SELECT 1 FROM focus_bindings WHERE subject=?1 AND frame=?2 AND target=?3 AND region=?4)""",
+                       (subject, frame, target, region))
+        if not db.execute('SELECT 1 FROM media_sources WHERE subject=? AND snapshot=?', (subject,sid)).fetchone():
+            for table in ('events', 'encounter_photos', 'delivered'):
+                db.execute(f'DELETE FROM {table} WHERE subject=? AND snapshot=?', (subject, sid))
+        # A place, a second exposure, or a separately retained event may own the same pixels.
+        owners = db.execute("""SELECT 1 FROM place_views WHERE subject=?1 AND frame=?2 UNION ALL
+            SELECT 1 FROM snapshots s WHERE subject=?1 AND description_frame=?2 AND (
+                EXISTS(SELECT 1 FROM bindings b WHERE b.subject=s.subject AND b.snapshot=s.id AND b.retain_photo=1)
+                OR EXISTS(SELECT 1 FROM events e WHERE e.subject=s.subject AND e.snapshot=s.id AND e.retain_photo=1))""",
+                            (subject, frame)).fetchone()
+        if not owners:
+            db.execute('DELETE FROM visual_views WHERE subject=? AND frame=?', (subject, frame))
+            # Imported video stills have no independent live-camera owner.
+            still = db.execute("SELECT asset FROM frames WHERE subject=? AND id=? AND source='cognition_still'",
+                               (subject, frame)).fetchone()
+            if still:
+                assets.add(still[0])
+                db.execute('DELETE FROM frames WHERE subject=? AND id=?', (subject, frame))
+        db.executemany("""DELETE FROM assets WHERE id=?1 AND NOT EXISTS
+            (SELECT 1 FROM frames WHERE asset=?1 UNION SELECT 1 FROM visual_views WHERE asset=?1)""",
+                       ((asset,) for asset in assets))
 
     def photos(self, by_frame=False):
         with self.db('person_photos.sqlite3') as db:
@@ -483,6 +580,20 @@ class Withdrawal:
                         db.execute("UPDATE experience_versions SET content='',disposition='withdrawn',record='{}' "
                                    "WHERE subject=? AND scope=? AND scope_key=? AND entry_id=? AND version=?",
                                    (subject, scope, owner, ident, version))
+            # Review decisions can quote prior and replacement content. Keep the
+            # source cursors even when a withdrawn decision must be redacted.
+            for table in ('person_review_receipts', 'experience_batches'):
+                if not has(db, table):
+                    continue
+                rows = db.execute(f'SELECT rowid,decisions FROM {table} WHERE subject=?', (subject,))
+                for number, raw in rows.fetchall():
+                    decisions = json.loads(raw)
+                    kept = [op for op in decisions if not _references(op, self.refs)]
+                    if len(kept) != len(decisions):
+                        self.counts[table] += len(decisions) - len(kept)
+                        if self.write:
+                            db.execute(f'UPDATE {table} SET decisions=? WHERE rowid=? AND subject=?',
+                                       (json.dumps(kept, ensure_ascii=False), number, subject))
             self.quarantine_jobs(db)
 
     def ratings_and_diagnostics(self):
@@ -499,16 +610,27 @@ class Withdrawal:
                                        ((self.subject, row[0]) for row in ids))
                         db.executemany('DELETE FROM capability_receipts WHERE id=?1 AND NOT EXISTS '
                                        '(SELECT 1 FROM capability_refs WHERE record=?1)', ids)
+        reports = checked_path(self.root, 'effectiveness_reports.jsonl')
+        suggestions = checked_path(self.root, 'tuning_suggestions.jsonl')
+        if self.write:
+            # Remove dependents first so a restarted plan can still trace them.
+            self._rewrite_records(suggestions)
+            self._rewrite_records(reports)
         with self.db('memory_ratings.archive.sqlite3') as db:
             if has(db, 'ratings'):
                 rows = db.execute('SELECT activity_id,payload FROM ratings WHERE subject_id=?', (self.subject,))
-                affected = [key for key, raw in rows if key in self.refs or _references(json.loads(raw), self.refs)]
+                affected = [key for key, raw in rows if key in self.refs or key in self.rating_activities
+                            or _references(json.loads(raw), self.refs)]
+                self.rating_activities.update(affected)
                 self.counts['rating_archive'] += len(affected)
                 if self.write:
                     db.executemany('DELETE FROM ratings WHERE subject_id=? AND activity_id=?',
                                    ((self.subject, key) for key in affected))
         for name in ('memory_ratings.jsonl', 'step_inputs.jsonl', 'recall_traces.jsonl'):
             self._rewrite_records(checked_path(self.root, name))
+        if not self.write:
+            self._rewrite_records(reports)
+            self._rewrite_records(suggestions)
         diagnostics = checked_path(self.root, 'diagnostics')
         if diagnostics.is_dir():
             for run in diagnostics.iterdir():
@@ -519,6 +641,25 @@ class Withdrawal:
                     for path in folder.iterdir():
                         if path.name in _OWNED or _WINDOW.fullmatch(path.name):
                             self._rewrite_records(checked_path(folder, path.name))
+
+    def _affected_record(self, path, row):
+        if not isinstance(row, dict) or row.get('subject_id') != self.subject:
+            return False
+        affected = _references(row, self.refs)
+        if path.name == 'memory_ratings.jsonl':
+            activity = row.get('activity_id')
+            if activity and (affected or activity in self.rating_activities):
+                self.rating_activities.add(activity)
+                return True
+        if path.name in ('effectiveness_reports.jsonl', 'tuning_suggestions.jsonl'):
+            affected |= _references(row, self.rating_activities)
+            if path.name == 'effectiveness_reports.jsonl':
+                if affected and row.get('report_id'):
+                    self.rating_reports.add(row['report_id'])
+            else:
+                # Hit examples alone need not include the withdrawn denominator.
+                affected |= row.get('report_id') in self.rating_reports
+        return affected
 
     def _rewrite_records(self, path):
         if not path.is_file():
@@ -538,8 +679,7 @@ class Withdrawal:
                     except (ValueError, UnicodeError):
                         self.pending.add('unreadable_diagnostic_rows')
                         row = None
-                    if (isinstance(row, dict) and row.get('subject_id') == self.subject
-                            and _references(row, self.refs)):
+                    if self._affected_record(path, row):
                         removed += 1
                     elif temp:
                         temp.write(line)
@@ -563,7 +703,7 @@ class Withdrawal:
         targets = (
             ('recall_working_items', ('event_id', 'payload')),
             ('feedback', ('event_id',)),
-            ('observations', ('payload', 'outcome', 'proposals', 'details')),
+            ('observations', ('payload', 'outcome', 'proposals', 'details', 'inquiry', 'evaluation')),
             ('inner_signals', ('request',)),
             ('inner_legacy_work', ('request',)),
             ('thought_jobs', ('payload',)),

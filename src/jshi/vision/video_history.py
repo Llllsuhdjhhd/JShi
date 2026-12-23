@@ -103,7 +103,9 @@ class VideoWindow:
                 '动作细节重要时，可单独给一个 embodied 动作“回看近期视频 秒数 [第二个秒数]”，'
                 '按指定时刻取一或两帧后再回答。'}
 
-    def feedback(self, command, parts, budget, *, describe=None):
+    def feedback(self, command, parts, budget, *, describe=None, pictures=None):
+        from .main_media import map_picture
+
         # A review replaces the old media attachments for this follow-up request.
         result = [p for p in parts if p.get('kind') not in ('image', 'media_status')]
         args = command.split()[1:]
@@ -126,7 +128,9 @@ class VideoWindow:
                 budget -= len(data)
                 label = f'本轮原视频取帧 · 距锚帧前 {self.anchor-at:.2f} 秒'
                 if describe is None:
-                    result.append({'kind':'image', 'role':'video_detail', 'label':label,
+                    ref = f'M{len(seen)}'
+                    map_picture(pictures, ref, 'video_frame', captured=at)
+                    result.append({'kind':'image', 'role':'video_detail', 'label':label, 'reference':ref,
                                    'image_url':'data:image/jpeg;base64,' + base64.b64encode(data).decode()})
                 else:
                     try:

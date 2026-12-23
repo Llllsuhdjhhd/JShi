@@ -259,6 +259,23 @@ class CognitionMedia:
     delivered_recent: list
     focus_frames: dict
     video_window: object = None
+    pictures: dict = field(default_factory=dict)
+
+    def record_attempt(self, store, current, activity_id, attempt, request, status):
+        """Attach receipts to individual attempts, even if a later call fails or drops the pixels."""
+        if not self.pictures:
+            return
+        try:
+            record = getattr(store, 'record_cognition_images', None)
+            if callable(record):
+                from jshi.vision.main_media import sent_pictures
+                pictures = list(sent_pictures(request.input_parts, self.pictures))
+                if pictures:
+                    record(current.subject_state.subject_id, current.media_source_ids,
+                           activity_id, attempt, pictures, status=status)
+        except Exception:
+            # Keep the original model outcome (including its exception) authoritative.
+            logger.exception('Could not record cognition images for attempt %s', attempt)
 
 
 class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
@@ -620,6 +637,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         from jshi.reflection.memory_store import ReflectionMemoryStore
         self.reflection_memory = ReflectionMemoryStore(data_dir / 'reflection_memory.sqlite3')
         self.reflection_memory.situation = self.situation
+        self.reflection_memory.experience_process = self
         self.situation.place_experiences = self.reflection_memory
         if personal_world is None:
             from jshi.personalworld import InProcessPersonalWorld
@@ -924,7 +942,8 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         completed = self.repository.get_activity(close_result.activity_id)
         clock.mark("⑦收尾")
         try:
-            self.effectiveness.run_due(subject_id)
+            if not self.reflection_executor.schedule_ratings(subject_id):
+                self.effectiveness.run_due(subject_id)
         except Exception:
             logger.exception("effectiveness run_due failed")
         if close_result.handoff_to_memory_control:
@@ -1356,6 +1375,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                 user_text=build_user(rendered) if self.step_inputs.enabled else '',
                 capability=snapshot(request) if request.purpose != 'introspection' else None,
                 source_refs=request.capability_refs,
+                session_id=getattr(request, "capability_session_id", ""),
                 visibility=({
                     'recall_ids': (list(dict.fromkeys(request_visibility.values()))
                                    if request_visibility is not None else None),
@@ -1429,6 +1449,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
 
     def _prepare_media(self, current):
         photo_refs = {}
+        pictures = {}
         current = self._recall_media(current, photo_refs)
         media_context = current.media_context or self._media_context
         media_tokens, media_references = (), ()
@@ -1451,13 +1472,15 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                 now = time()
                 parts = [p for p in parts if 'handoff_at' not in p or image_current({'captured': p['handoff_at']}, now)]
             if not handoff and current.visual_snapshot and not any(p.get('kind') == 'image' and p.get('reference') == current.visual_snapshot['frame'] and p.get('role','current')=='current' for p in parts):
-                parts.insert(0, {'kind':'image', 'reference':current.visual_snapshot['frame']})
+                parts.insert(0, {'kind':'image', 'reference':current.visual_snapshot['frame'],
+                                 'captured':current.visual_snapshot.get('captured')})
             parts, media_tokens, media_references = self._main_images.prepare(
                 parts, subject=current.subject_state.subject_id, context=media_context,
                 allowed=current.main_image == 'include' and self.vision.config.cognition_images,
                 store=self.vision.store, force=current.force_image_review, recalled_allowed=self.vision.config.cognition_images,
                 max_images=2 if handoff else None,
-                delivered_overviews=delivered_overviews, delivered_recent=delivered_recent)
+                delivered_overviews=delivered_overviews, delivered_recent=delivered_recent,
+                pictures=pictures)
             if (current.visual_snapshot and current.visual_snapshot['frame'] in media_references
                     and sum(part.get('role') == 'current' for part in parts) == 1):
                 focus_frames['细看视觉焦点'] = current.visual_snapshot['frame']
@@ -1473,7 +1496,8 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             if video_window:
                 parts = (*parts, video_window.hint())
             current = replace(current, input_parts=parts)
-        return current, CognitionMedia(photo_refs, media_context, media_tokens, media_references, delivered_overviews, delivered_recent, focus_frames, video_window)
+        return current, CognitionMedia(photo_refs, media_context, media_tokens, media_references,
+                                       delivered_overviews, delivered_recent, focus_frames, video_window, pictures)
 
     def _build_request(self, current, working_recalled, activity_id):
         speaker = None
@@ -1572,8 +1596,12 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         if 'tool' in sources or request.tool_input:
             facts.append('本轮工具材料')
         request = bind(request, self, facts=facts, observation=current.visual_snapshot)
-        request = replace(request, capability_refs=tuple(dict.fromkeys((
-            *current.media_source_ids, *(i['input_id'] for i in request.input_items if i.get('input_id'))))))
+        # A bare text turn has no envelope. Its recall input revision is the original fact ID.
+        fact_id = current.recall_batch.request.input_revision if current.recall_batch else ""
+        request = replace(request, capability_session_id=current.source_session_id,
+                          capability_refs=tuple(dict.fromkeys(filter(None, (
+                              *current.media_source_ids, fact_id,
+                              *(i['input_id'] for i in request.input_items if i.get('input_id')))))))
         if getattr(self, 'voice_dialogue', None) is not None:
             request = self.voice_dialogue.request(request)
         visible, reference_map = (), {}
@@ -1631,7 +1659,11 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
 
     def _invoke_cognition(self, current, request, media, activity_id, on_reply):
         from .cancellation import invoke
+        from .preparation import NeedDeep
+        from jshi.models.base import ImageInputUnsupported
         streamed = False
+        store = self.vision.store if self.vision else None
+        attempt = 0
 
         def stream_reply(value):
             nonlocal streamed
@@ -1639,12 +1671,28 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                 streamed = True
             on_reply(value)
 
+        def invoke_once():
+            nonlocal attempt
+            attempt += 1
+            status = 'unknown'
+            try:
+                response = invoke(self.cognition, request, on_reply=stream_reply if on_reply else None)
+                status = 'accepted'
+                return response
+            except NeedDeep:
+                # The model responded to the lightweight request and asked for a full pass.
+                status = 'accepted'
+                raise
+            except ImageInputUnsupported:
+                status = 'rejected'
+                raise
+            finally:
+                media.record_attempt(store, current, activity_id, attempt, request, status)
+
         try:
-            from .preparation import NeedDeep
-            from jshi.models.base import ImageInputUnsupported
             while True:
                 try:
-                    response = invoke(self.cognition, request, on_reply=stream_reply if on_reply else None)
+                    response = invoke_once()
                     if streamed or not (media.focus_frames or media.video_window):
                         break
                     items = response.response_plan.items
@@ -1654,12 +1702,15 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                         if not self.vision.config.cognition_images:
                             def describe(data):
                                 return self.vision.describe_pixels(current.subject_state.subject_id, data, current.input_text)
+                        # Video frames replace previous images and restart their short numbers.
+                        media.pictures = {}
                         feedback = media.video_window.feedback(items[0].text, request.input_parts, self.vision.config.main_image_bytes,
-                                                               describe=describe)
+                                                               describe=describe, pictures=media.pictures)
                     else:
                         from jshi.vision.main_media import focus_feedback
                         feedback = focus_feedback(request.input_parts, response, media.focus_frames,
-                                                  self.vision.store, current.subject_state.subject_id)
+                                                  self.vision.store, current.subject_state.subject_id,
+                                                  pictures=media.pictures)
                     if feedback is None:
                         break
                     # A second inspection request cannot trigger another invocation.
@@ -1681,6 +1732,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                     request = replace(request, input_parts=(*text_parts, {
                         'kind':'media_status','text':'当前主认知模型不支持图片，本轮只有文字材料。'}))
                     media.media_references,media.media_tokens = (),()
+                    media.pictures.clear()
                     media.delivered_overviews.clear()
                     media.delivered_recent.clear()
                 self._record_step_input(request, self.cognition,
@@ -1709,11 +1761,12 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             self._main_images.remember_recall(key, media.delivered_overviews)
         if self.vision and media.media_tokens:
             self._main_images.commit(current.subject_state.subject_id, media.media_context, media.media_tokens)
-            try:
-                self.vision.store.record_main_images(current.subject_state.subject_id, current.media_source_ids,
-                                                     media.media_references)
-            except Exception:
-                logger.exception('Cognition succeeded but visual memory association failed')
+            if not callable(getattr(self.vision.store, 'record_cognition_images', None)):
+                try:
+                    self.vision.store.record_main_images(current.subject_state.subject_id, current.media_source_ids,
+                                                         media.media_references)
+                except Exception:
+                    logger.exception('Cognition succeeded but visual memory association failed')
         if self._prompt_profile(current).level != 1:
             if response.tool_intent or response.tool_handling or response.tool_consumed:
                 self.repository.add_history(HistoryRecord(subject_id=current.subject_state.subject_id,
@@ -2043,7 +2096,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         return RecallRequestContext(
             subject_id=subject_id, activity_id=activity_id,
             session_id=envelope.session_id if envelope and envelope.session_id else 'text',
-            query_text=profile.recall_query or raw_query, object_ids=scope,
+            query_text=profile.recall_query or raw_query, object_ids=scope, original_input=raw_query,
             interlocutor_object_id=speaker.object_id if known else None,
             level=strategy.default_level,
             candidate_limit=int(reflection_param('RECALL_CANDIDATE_LIMIT')),
@@ -2231,17 +2284,30 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
     # 反思（内部活动，委托给反思系统）
     # ------------------------------------------------------------------
 
-    def reflect(self, subject_id: str, prompt: str) -> CognitiveContent:
+    def reflect(self, subject_id: str, prompt: str, *, knowledge_gap: str = '',
+                object_id: str | None = None) -> CognitiveContent:
         inner = self.reflection_executor.inner
-        if inner.mode() == 2:
-            return inner.reflect(subject_id, prompt)
-        return self.reflection.reflect(subject_id, prompt)
+        if object_id is not None and (not object_id.strip() or not knowledge_gap.strip()):
+            raise ValueError("指定人物需要明确的待证缺口和有效的人物编号")
+        if knowledge_gap.strip():
+            # Explicit pending questions need the durable revision chain even in
+            # legacy or shadow mode. Automatic discovery keeps its existing mode.
+            if inner.enabled:
+                return inner.reflect(subject_id, prompt, knowledge_gap=knowledge_gap.strip(),
+                                     object_id=object_id.strip() if object_id is not None else None)
+            if object_id is not None:
+                raise ValueError("当前自省入口不支持按人物续办")
+            return self.reflection.reflect(subject_id, prompt, knowledge_gap=knowledge_gap.strip())
+        target = inner if inner.mode() == 2 else self.reflection
+        return target.reflect(subject_id, prompt)
 
     def revisit_introspection(self, subject_id: str, request_id: str, segment_id: str, *,
-                              stage: str = 'evidence', suggestion: str | None = None) -> IntrospectionRequest:
+                              stage: str = 'evidence', suggestion: str | None = None,
+                              resolve_knowledge_gap: bool = False) -> IntrospectionRequest:
         """把实际经历交回原题，按需登记为某条建议的采用或观察结果。"""
         return self.reflection_executor.inner.revisit(subject_id, request_id, segment_id,
-                                                     stage=stage, suggestion=suggestion)
+                                                     stage=stage, suggestion=suggestion,
+                                                     resolve_knowledge_gap=resolve_knowledge_gap)
 
     # -- 300 自省的宿主接口 -------------------------------------------------
     # 钩子只入队；真正跑模型的动作（drain）由宿主在两拍之间调，不进本轮关键路径。
@@ -2340,16 +2406,24 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                 source_ids=(),
             )
         )
-        history_text = "\n".join(
-            f"{item.kind.value}:{item.event_type}:{dict(item.content)}"
-            for item in recent_history
-        )
+        # History now also contains per-input receipts, internal identifiers
+        # and confirmation evidence. Keep those out of the legacy prompt.
+        def history_line(item):
+            details = {k: v for k, v in item.content.items()
+                       if k in ('text', 'content', 'label', 'mode', 'status', 'state', 'channel',
+                                'medium', 'route', 'response_mode', 'recall_status', 'epistemic_status',
+                                'open_question', 'waiting_for') and isinstance(v, str) and v}
+            if item.event_type == 'external_input' and isinstance(item.content.get('source'), str):
+                details['source'] = item.content['source']
+            return f"{item.kind.value}:{item.event_type}:{details}"
+
+        history_text = "\n".join(map(history_line, recent_history))
         from jshi.capabilities import bind, historical
         refs = [row.content.get('activity_id') for row in recent_history]
         response = self.cognition.generate(
             bind(ModelRequest(
                 purpose="reflection",
-                historical_capabilities=historical(self, subject_id, refs),
+                historical_capabilities=historical(self, subject_id, refs, activity_only=True),
                 input_text=f"{prompt}\n近期历史：\n{history_text}",
                 subject_state=current.subject_state,
                 context=tuple(

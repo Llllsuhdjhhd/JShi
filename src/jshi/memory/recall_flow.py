@@ -12,6 +12,7 @@ from jshi.core.params import reflection_param as param
 from .contracts import RecallCandidateBatch
 from .selection import select_candidates, applicable
 from .port import RecalledFragment
+from .shell import visible_to_request
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +51,7 @@ class RecallFlow:
     def load_candidates(self, request, extra_queries=(), legacy_excerpts=()):
         started = perf_counter()
         rows, reused, query_runs, errors = [], [], [], []
-        pools = []
+        pools, lineage = [], []
         version = 0
         check = getattr(self.memory, 'backend_quarantined', None)
         quarantined = callable(check) and check(request.subject_id)
@@ -74,16 +75,25 @@ class RecallFlow:
                 query_started = perf_counter()
                 try:
                     fn = getattr(self.memory, 'recall_candidates', None)
-                    result = tuple(fn(sub) if callable(fn) else self.memory.recall(
-                        sub.subject_id, sub.query_text, object_ids=sub.object_ids,
-                        interlocutor_object_id=sub.interlocutor_object_id,
-                        level=sub.level, limit=sub.candidate_limit))
+                    traced = getattr(self.memory, 'traced_candidates', None)
+                    trace = None
+                    if callable(traced):
+                        # A gap may be about anyone. Only ordinary events get a broader search.
+                        if query != request.query_text and getattr(self.memory, 'supports_derived_scope', False):
+                            result, trace = traced(sub, derived_request=request)
+                        else:
+                            result, trace = traced(sub)
+                    else:
+                        result = tuple(fn(sub) if callable(fn) else self.memory.recall(
+                            sub.subject_id, sub.query_text, object_ids=sub.object_ids,
+                            interlocutor_object_id=sub.interlocutor_object_id,
+                            level=sub.level, limit=sub.candidate_limit))
                     outcome = dict(status='completed' if result else 'empty', returned=len(result))
                 except Exception as exc:
                     logger.exception('recall candidate query failed')
-                    result = ()
+                    result, trace = (), None
                     outcome = dict(status='error', error=type(exc).__name__, returned=0)
-                return result, dict(query=query, elapsed_ms=round((perf_counter()-query_started)*1000, 3), **outcome)
+                return result, trace, dict(query=query, elapsed_ms=round((perf_counter()-query_started)*1000, 3), **outcome)
 
             # Keep the primary query on the caller thread. The prefetch pool can
             # itself be saturated by these callers, so never submit back to it.
@@ -94,7 +104,9 @@ class RecallFlow:
             else:
                 results = map(lookup, queries)
             # Ranking, scope and diagnostics follow request order, not completion order.
-            for result, outcome in results:
+            for result, trace, outcome in results:
+                if trace is not None:
+                    lineage.append(dict(trace, query_index=len(query_runs)))
                 query_runs.append(outcome)
                 if 'error' in outcome:
                     errors.append(outcome['error'])
@@ -102,8 +114,10 @@ class RecallFlow:
                     rows.extend(result)
                     pools.append(result)
         if request.enabled and request.object_ids and not quarantined:
+            from .prose import recalled_text
             legacy = []
             for ref, text in legacy_excerpts:
+                text = recalled_text(text) or ''
                 if (ref.startswith('memory:') and text.strip()
                         and applicable(request.query_text, text, '', float(param('RECALL_REUSE_SIMILARITY')))):
                     legacy.append(RecalledFragment(ref.removeprefix('memory:'), 'legacy_excerpt', text,
@@ -120,6 +134,11 @@ class RecallFlow:
         if policy and request.subject_id in policy.refs:
             merged = tuple(item for item in merged if policy.visible(request.subject_id, item))
             reused = tuple(item for item in reused if policy.visible(request.subject_id, item))
+        # Check legacy backends and cache entries before hydrating any derived records.
+        merged = tuple(item for item in merged if visible_to_request(request, item))
+        if self.store is not None and hasattr(self.store, 'current_fragments'):
+            merged = self.store.current_fragments(request.subject_id, merged)
+        reused = tuple(item for item in reused if item in merged)
         invalidated = tuple(dict.fromkeys(
             ref for item in merged
             for ref in (*item.supersedes, *((item.event_id,) if item.validity == 'superseded' else ()))
@@ -130,7 +149,7 @@ class RecallFlow:
                   else 'partial_error' if errors and rows else 'error' if errors
                   else 'completed' if candidates else 'empty')
         return RecallCandidateBatch(request=request, candidates=candidates,
-            invalidated_ids=invalidated,
+            invalidated_ids=invalidated, lineage=tuple(lineage),
             reused_ids=tuple(item.event_id for item in reused),
             base_version=version, status=status, error=','.join(errors), query_runs=tuple(query_runs),
             skipped=skipped, truncated=any(reason == 'budget' for _, reason in skipped) or len(rows) >= request.candidate_limit,
@@ -154,11 +173,14 @@ class RecallFlow:
             valid.append(replace(item, ref=ident))
             if item.misleading:
                 invalid.add(ident)
-        normalized = replace(ratings, items=tuple(valid))
+        normalized = replace(ratings, items=tuple(valid), previous_correction='')
         plan = [{'channel': item.channel, 'text': item.text}
                 for item in response.response_plan.items]
-        self.store.link_run_outcome(batch.request.run_id, plan,
-                                    asdict(normalized) if normalized.has_content() else {})
+        feedback = asdict(normalized) if normalized.has_content() else {}
+        feedback.pop('previous_correction', None)
+        if ratings.previous_correction:
+            feedback['previous_correction'] = ratings.previous_correction
+        self.store.link_run_outcome(batch.request.run_id, plan, feedback)
         if batch.request.mode == 2 and param('RECALL_WORKING_ENABLED'):
             committed = self.working_set.commit_visible(batch.request, visible,
                 expected_version=batch.base_version, invalid_ids=invalid,

@@ -42,6 +42,7 @@ class RecallEvaluationThought(MemoryThought):
 目标任务：
 候选相关性、进入上下文、实际使用、确实帮助了结果是不同的事情。没有后续证据时只评相关性，
 不要宣称解决了问题。只能评价材料里有 event_id 的事件，不对没看过的事件评分。
+对方后来的原话只作核对线索，区分纠正旧误和后来改主意，不能倒推当时已知。
 零结果不自动表示失败；旁聊可能无需回忆，询问旧约定却缺证据才可能有缺口。计划不等于已交付，未引用不等于无用，未知不当成否定。
 只有材料支持纠正旧认识、出现冲突或新的关系线索时才建议再加工；仅仅被召回或不相关不构成新认识。
 输出：
@@ -66,6 +67,7 @@ class RecallReprocessingThought(MemoryThought):
     instruction = """你在回顾几段旧经历，发现新关系或修正原来的理解。
 输出 candidates 数组，每项 content(新认识)、source_ids(所引用的 event_id)、relation(关系与依据)。
 保留‘我现在认为’的认识性质，区分事实、解释与联想；不能把推测改写成当年的事实。
+有 later_user_statement 时，它是当时回应之后的原话。能核实确有修订才提候选，同时引用旧原件和新原话，区分纠正旧误和后来变化。
 不复制原事件，不因为被召回就生成新认识；没有新内容返回空数组。
 如果材料都是自省产生的认识，不对它们递归生成另一层回忆事件。"""
     schema = {'type': 'object', 'properties': {'candidates': {'type': 'array', 'items': {
@@ -77,10 +79,10 @@ class RecallReprocessingThought(MemoryThought):
 class SituationReviewThought(MemoryThought):
     name = 'situation_review'
     required = ('operations',)
-    instruction = """先读这个人、地点或行程已有的经验，再逐项比较新材料改变了哪句话。没有旧经验时可以建立第一条；已有相同意思就沿用。补充、存疑、修正和撤回都要指出对应旧项和依据。每份 E 都须处置；sources 只引支持该项的 E。先判断这次多知道了什么，哪些下次仍能帮助我理解处境、熟悉关系或自然行动。已有认识能说明的细节和普通流水账可合并为一个 skip。
-人物材料也可来自白描形成的经验修订或已接纳的自省，注意其来源和适用条件。给出的同源提示表示有重叠，换种说法不增加独立见证。新解释可以质疑旧判断，只有独立依据才可增强把握；若同一事件还支持一条内容确实不同的新经验，在 add 的 distinct_from 列出同源旧项 A，reason 写明新学到了哪一点。矛盾暂未解开时可将原项修为有条件、待核实的认识。
+    instruction = """先读这个人、地点或行程已有的经验。回顾自身时只读我自己的行为经验。再逐项比较新材料改变了哪句话。没有旧经验时可以建立第一条；已有相同意思就沿用。补充、存疑、修正和撤回都要指出对应旧项和依据。每份 E 都须处置；sources 只引支持该项的 E。先判断这次多知道了什么，哪些下次仍能帮助我理解处境、熟悉关系或自然行动。已有认识能说明的细节和普通流水账可合并为一个 skip。
+人物材料也可来自白描修订。人物、地点和自身经验都可由已接纳的自省提出修订，整理时间不能代替事发时间。给出的同源提示表示有重叠，换种说法不增加独立见证。新解释可以质疑旧判断，只有独立依据才可增强把握；若同一事件还支持一条内容确实不同的新经验，在 add 的 distinct_from 列出同源旧项 A，reason 写明新学到了哪一点。矛盾暂未解开时可将原项修为有条件、待核实的认识。
 op 选 add 新增、merge 合并独立依据、revise 修正、withdraw 撤回、skip 不写。旧条目用本轮 A 代号，merge、revise、withdraw 必须指定 target；add、skip 的 target 为空。
-effect 在 revise、withdraw 时区分 changed（后来才改变）与 mistaken（原判断当时就错了），其他填 none。content 是独立可读的完整新经验，撤回或不写时说明原因。要留存时，可给 brief（90字内）和 essence（40字内）供不同容量的视图选择；保留时间、适用条件、例外和不确定性，压缩会失真就省略。
+effect 在 revise、withdraw 时区分 changed（后来才改变）与 mistaken（原判断当时就错了），其他填 none。content 是独立可读的完整新经验，撤回或不写时说明原因。要留存时，可给 brief（90字内）和 essence（40字内）供不同容量的视图选择；保留时间、适用条件、例外和不确定性，压缩会失真就省略。可用 cues 写至多六个下次适用时可能听到的说法，每个不超过24字，尤其是自身经验。省略无关的名字和隐私，不把本轮代号写进经验或 cues。
 value 选 temporary、impact 或 reusable，reason 说明只对当时有用、对我的具体影响或下次如何使用。普通路过只在行程保留；连续见证的无名停留有明确影响或可复用价值时可保留独立地点经验。
 保留人物与地点归属、适用条件和时间。一次性物品、偶然举动不写成长期特征。进入商店可以是同一行程中的一次停留。品牌、相似装潢和后来知道的商场名不能确定具体门店或回填其他停留，只使用能连回本次观察的归属。"""
     schema = {'type':'object','properties':{'operations':{'type':'array','items':{
@@ -89,6 +91,7 @@ value 选 temporary、impact 或 reusable，reason 说明只对当时有用、�
             'target':{'type':'string'},'effect':{'enum':['none','changed','mistaken']},
             'value':{'enum':['temporary','impact','reusable']},'reason':{'type':'string'},
             'distinct_from':{'type':'array','uniqueItems':True,'items':{'type':'string'}},
+            'cues':{'type':'array','maxItems':6,'items':{'type':'string','maxLength':24}},
             'content':{'type':'string'},'brief':{'type':'string','maxLength':90},
             'essence':{'type':'string','maxLength':40},'sources':{'type':'array','items':{'type':'string'}}},
         'required':['op','target','effect','value','reason','content','sources']}}},'required':['operations']}
@@ -97,9 +100,11 @@ value 选 temporary、impact 或 reusable，reason 说明只对当时有用、�
 class PressureComparisonThought(MemoryThought):
     name = 'pressure_comparison'
     required = ('ordered_ids', 'standard', 'admit_ids', 'discard_ids', 'outlets', 'reasons')
-    instruction = """评价匠石这次看到的自省候选。S 是认识，P 是人物范围，E 是来源。代号仅在本次有效。来源相同不等于独立佐证。
+    instruction = """评价匠石这次看到的自省候选。S 是待选整理，P 是人物范围，L 是地点，E 是来源，R 是仍有效的整理记忆。代号仅在本次有效。来源相同不等于独立佐证。
 逐条看它比原经历多认识了什么，给出的依据支持到哪里，今后在哪种情境值得记住。个人经历本身的意义也可以构成理由。
-有具体用途且依据足够的放进 admit_ids，并在 outlets 为每条选一个或多个去处。memory 保存值得再想起的认识；personal_experience 保存匠石自身可借鉴的经验；person_experience 保存与该 P 相处的经验，仅有明确人物范围时可选。仅选经验也可以。不要把一次交往概括为对方一贯如此。
+有具体用途且依据足够的放进 admit_ids，并在 outlets 为每条选一个或多个去处。memory 保存值得再想起的认识；personal_experience 保存匠石自身可借鉴的经验；person_experience 保存与该 P 相处的经验，仅有明确人物范围时可选；place_experience 仅用于有 L 依据的地点经验。仅选经验也可以。不要把一次交往概括为对方一贯如此。
+先看已有记录。budget 按字节列出现有占用、总额、日和年余额与收紧起点。宽松时有独立用途即可收，收紧后普通项只能等量或减量替换。关键例外、明确约定或难以重建的联系才标 important，说明独立增加的理由。热度和近期未用均不能证明价值。
+memory 可在 replace 列出同一事项的 R。只有新内容完整保留整组独有条件、原件和例外且优于维持原状才合并。仅在有直接纠错原件且旧说法确已失效时设 correction 为真。纠错替换可超日额和收紧线，仍受年额与总额限制，无需为此标 important。临时例外不可撤销长期约定，明确失效时间才填带时区的 valid_until，其余填空字符串。证据不足、范围不符或没看全就不替换。
 只有复述、重复或缺乏保留理由的放进 discard_ids。其余留在试验区观察，说明还缺什么。两份名单都允许为空，二者不能重叠。容量有余也可以全部放弃。
 ordered_ids 列出本次所有 S 各一次，按相对保留偏好排列。reasons 对每个 S 写 id 和 reason，交代该项去留的依据。推测要写明不确定性，不能声称见过未提供的原文或后续效果。
 要求更新时，standard 用跨批可理解的文字总结取舍条件、与旧标准的变化及仍有疑问的地方，不写请求内代号。其余时候沿用旧标准。"""
@@ -109,7 +114,9 @@ ordered_ids 列出本次所有 S 各一次，按相对保留偏好排列。reaso
         'discard_ids': {'type': 'array', 'items': {'type': 'string'}},
         'outlets': {'type': 'array', 'items': {'type': 'object', 'properties': {
             'id': {'type': 'string'}, 'kinds': {'type': 'array', 'items': {
-                'enum': ['memory', 'personal_experience', 'person_experience']}}},
+                'enum': ['memory', 'personal_experience', 'person_experience', 'place_experience']}},
+            'important': {'type': 'boolean'}, 'replace': {'type': 'array', 'items': {'type': 'string'}},
+            'correction': {'type': 'boolean'}, 'valid_until': {'type': 'string'}},
             'required': ['id', 'kinds']}},
         'reasons': {'type': 'array', 'items': {'type': 'object', 'properties': {
             'id': {'type': 'string'}, 'reason': {'type': 'string'}}, 'required': ['id', 'reason']}}},

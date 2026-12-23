@@ -366,6 +366,8 @@ SCENE_SCHEMA = {"type": "object", "properties": {"scene": {"type": "string", "mi
                 "required": ["scene"], "additionalProperties": False}
 
 RECENT_MATERIAL_CHARS = 3000
+PREVIOUS_EVENT_COUNT = 6
+PREVIOUS_EVENT_CHARS = 1500
 
 
 def scene_refresh_reason(snapshot, *, idle_seconds, pending_seconds, idle_threshold=15,
@@ -421,11 +423,11 @@ def recent_material(snapshot, main_scene, cap=RECENT_MATERIAL_CHARS):
                     or pack(event)['ref'] in {r['ref'] for r in context}):
                 continue
             row = pack(event)
-            if encoded_size(context + [row]) <= 800:
+            if encoded_size(context + [row]) <= PREVIOUS_EVENT_CHARS:
                 context.insert(0, row)
-            if len(context) >= 4:
+            if len(context) >= PREVIOUS_EVENT_COUNT:
                 break
-        if len(context) >= 4:
+        if len(context) >= PREVIOUS_EVENT_COUNT:
             break
     snapshot['identity_evidence'] = evidence
     snapshot['recent_context'] = context
@@ -456,6 +458,7 @@ class JEVSceneWriter:
             from .jev_errors import JEVCooldownError
             raise JEVCooldownError('JEV片场接口计费或认证失败；60秒冷却期间保留待办')
         # Internal long IDs and progress belong to the store, never to the prompt.
+        from .scene_material import MAIN_SCENE_REFERENCE_CHARS
         events, reference = recent_material(snapshot, main_scene)
         tasks = task_lookup(events) if task_lookup is not None else []
         now_ms = time()*1000
@@ -467,7 +470,7 @@ class JEVSceneWriter:
             "recent_context": snapshot.get('recent_context', []),
             "window": {"limit": RECENT_MATERIAL_CHARS, "omitted_events": len(snapshot["material_window"]["archived_input_ids"]),
                        "deferred_events": len(snapshot["material_window"].get("deferred_input_ids", [])),
-                       "evidence_limit": 1800, "reference_limit": 800,
+                       "evidence_limit": 1800, "reference_limit": MAIN_SCENE_REFERENCE_CHARS,
                        "omitted_main_blocks": snapshot["material_window"]["omitted_main_scene_blocks"]},
             "people": {code: snapshot["labels"].get(oid, code) for code, oid in snapshot["codes"].items()}}
         if snapshot.get('history_candidates'):

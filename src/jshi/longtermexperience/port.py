@@ -42,14 +42,15 @@ class LongTermExperiencePort(Protocol):
         self, subject_id: str, object_id: str
     ) -> PersonExperienceRefresh: ...
 
-def stored_person_brief(process, subject, owner):
+def stored_person_brief(process, subject, owner, *, query=''):
     """A short, previously written experience for a grounded participant."""
     reader = getattr(getattr(process, 'long_term_experience', None), 'stored_portrait', None)
     try:
         memory = getattr(process, 'reflection_memory', None)
         if memory is not None:
             rows = memory.situation_experiences(subject, 'person', owner, people=(owner,), places=(), limit=8)
-            for row in rows:
+            from jshi.reflection.experience_intake import for_turn
+            for row in for_turn(rows, query):
                 for key in ('brief', 'content', 'essence'):
                     text = row.get(key)
                     if text and len(text) <= 160:

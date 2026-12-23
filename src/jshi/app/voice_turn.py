@@ -147,6 +147,11 @@ class VoiceTurnMixin:
                    'asr_lag_ms': max((r['asr_lag_ms'] for r in turn.rows if r.get('asr_lag_ms') is not None), default=None),
                    'jev_ms': sum(call['ms'] for call in calls), 'jev_calls': calls}
         turn.current_ids = {u.input_id for u in turn.envelope.current_utterances}
+        prompts = {call['prompt_activity_id'] for call in turn.envelope.jev_calls
+                   if call.get('prompt_activity_id') and turn.current_ids.intersection(call.get('input_ids', ()))}
+        self._remember_reply_origin(turn.turn_key, next(iter(prompts)) if len(prompts) == 1 else None,
+            {iid: self.input_records[iid].get('revision_version', 0) for iid in turn.current_ids
+             if iid in self.input_records})
         turn.metrics['current_jev_ms'] = sum(call['ms'] for call in calls if turn.current_ids.intersection(call.get('input_ids', ())))
         turn.metrics['historical_jev_ms'] = turn.metrics['jev_ms'] - turn.metrics['current_jev_ms']
         if turn.rows:
@@ -727,7 +732,10 @@ class VoiceTurnMixin:
         self.debug_history.append(self.last_debug)
         with stage(self.record, 'main_debug_persist', activity_id=result.activity.id,
                    input_ids=[u.input_id for u in turn.envelope.current_utterances]):
-            self.record('voice_turn_diagnostics', self.last_debug)
+            owned = self.reply_records.get(turn.turn_key)
+            self.record('voice_turn_diagnostics', {
+                **self.last_debug, 'turn_reply_id': owned.reply_id if owned else None,
+                'response_mode': result.response_plan.mode})
         await self.emit('debug_turn', activity_id=result.activity.id, input=turn.envelope.text[:100])
         handling = response.tool_handling
         if not handling and response.tool_consumed and not response.response_plan.unsaid_text():

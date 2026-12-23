@@ -148,6 +148,8 @@ class ModelRequest:
     current_place_note: str = ""
     question_refs: tuple[str, ...] | None = None
     situation_refs: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    # Host-only receipt scope. Never added to system/user messages.
+    capability_session_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -271,11 +273,12 @@ class MemoryRating:
 
 @dataclass(frozen=True)
 class MemoryRatings:
-    """本轮对已在场回忆的整轮打分；无在场回忆则为空。"""
+    """本轮回忆反馈。上一轮纠正的原话仅供定位，单独出现时不计评分。"""
 
     items: tuple[MemoryRating, ...] = ()
     coverage: str = ""
     gap_query: str = ""
+    previous_correction: str = ""
 
     def has_content(self) -> bool:
         return bool(self.items or self.coverage or (self.gap_query or "").strip())

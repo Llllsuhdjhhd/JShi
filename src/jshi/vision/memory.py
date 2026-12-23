@@ -3,10 +3,11 @@ from dataclasses import replace
 from threading import Lock, Timer, get_ident
 from time import perf_counter
 from datetime import datetime, timezone
-import json
 import logging
 import sys
 import traceback
+
+from jshi.memory.prose import description, visual_sentence
 
 
 class VisualMemory:
@@ -40,21 +41,19 @@ class VisualMemory:
             for s in ss:
                 # Same semantic description is included once across local updates.
                 key = s['description']
-                if key not in seen and not self.store.description_delivered(batch.subject_id, key, s['described_at']):
-                    additions.append(self.store.render(s))
-                    seen.add(key)
-                elif s['reason'] == 'local_detection' and not self.store.delivered(batch.subject_id, s['id']):
-                    change = '【本地画面位置观察，时间 ' + str(s['captured']) + '】' + json.dumps(s['detections'], ensure_ascii=False)
-                    if change not in seen:
-                        additions.append(change)
-                        seen.add(change)
+                sentence = visual_sentence(s)
+                if not sentence or key in seen or self.store.description_delivered(batch.subject_id, key, s['described_at']):
+                    continue
+                seen.add(key)
+                # The ledger can itself be a visual observation. Keep its source only once.
+                if description(key) not in e.text.splitlines():
+                    additions.append(sentence)
             media = tuple({'reference':s['description_frame'], 'snapshot':s['id'],
                            'captured_at':s['captured'] if s['frame']==s['description_frame'] else s['described_at'],
-                           'description':s['description'] if s['described_at'] else '',
-                           'description_at':s['described_at'], 'kind':'image',
-                           'analysis':s.get('analysis', ()) if s['frame']==s['description_frame'] else ()}
+                           'description':description(s['description']) if s['described_at'] else '',
+                           'description_at':s['described_at'], 'kind':'image'}
                           for s in ss if s['image_available'])
-            experiences.append(replace(e, text=e.text + ('\n' + '\n'.join(additions) if additions else ''),
+            experiences.append(replace(e, text='\n'.join(filter(None, (e.text, *additions))),
                                        media=tuple(getattr(e, 'media', ())) + media))
         return replace(batch, experiences=tuple(experiences)), associations
 
@@ -94,6 +93,11 @@ class VisualMemory:
             watcher.cancel()
             self._record_timings(timings, started)
 
+    def recall_with_lanes(self, subject_id, query, **kwargs):
+        lanes = {}
+        fragments = self.recall(subject_id, query, _lanes=lanes, **kwargs)
+        return fragments, lanes
+
     def _watch_slow_call(self, timings, started):
         thread_id = get_ident()
         def sample():
@@ -111,7 +115,13 @@ class VisualMemory:
 
     def _recall(self, subject_id, query, timings, **kwargs):
         backend_started = perf_counter()
-        fragments = self.backend.recall(subject_id, query, **kwargs)
+        lanes = kwargs.pop('_lanes', None)
+        trace = getattr(self.backend, 'recall_with_lanes', None)
+        if lanes is not None and callable(trace):
+            fragments, returned = trace(subject_id, query, **kwargs)
+            lanes.update(returned)
+        else:
+            fragments = self.backend.recall(subject_id, query, **kwargs)
         timings['backend_ms'] = round((perf_counter() - backend_started) * 1000, 3)
         timings['returned_count'] = len(fragments)
         # RAG returns only text. Media is attached after the working-set selection.

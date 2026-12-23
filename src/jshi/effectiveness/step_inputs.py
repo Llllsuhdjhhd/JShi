@@ -31,6 +31,7 @@ class StepInputStore:
         from jshi.core.data_space import context_for
         source = Path(path)
         self._space = context_for(source)
+        self._root = self._space.root if self._space else source.parent.resolve()
         self.path = diagnostic_path(source)
         self._receipts = (source.parent / 'evidence.sqlite3'
                           if source.name == 'step_inputs.jsonl' else None)
@@ -62,11 +63,12 @@ class StepInputStore:
         capability: dict | None = None,
         source_refs=(),
         visibility=None,
+        session_id: str = "",
     ) -> None:
         if purpose not in {"subject_activity", "write_zone", "voice_jev", "voice_jev_entry", "voice_jev_identity", "voice_jev_prepare", "voice_jev_handoff", "voice_person_review", "voice_jev_scene", "voice_jev_reply", "voice_jev_work_review", "voice_preparation", "introspection"}:
             return
         self._save_receipt(subject_id, activity_id, purpose, capability, source_refs,
-                           'call', visibility)
+                           'call', visibility, session_id=session_id)
         if not self.enabled:
             return
         self._prepare(self.path)
@@ -86,6 +88,7 @@ class StepInputStore:
                 "purpose": purpose,
                 "model": model,
                 "system_hash": digest,
+                **({"session_id": session_id} if session_id else {}),
                 **({"capability": capability, "source_refs": list(source_refs)} if capability else {}),
                 "user_text": user_text,
                 "at": _now(),
@@ -103,7 +106,8 @@ class StepInputStore:
         _checked(self._space, path)
         path.parent.mkdir(parents=True, exist_ok=True)
 
-    def _save_receipt(self, subject, activity_id, purpose, capability, refs, kind, visibility=None):
+    def _save_receipt(self, subject, activity_id, purpose, capability, refs, kind,
+                      visibility=None, *, session_id=""):
         if not self._receipts or not (capability or visibility):
             return
         from jshi.core.evidence import origin, save_capability
@@ -112,53 +116,76 @@ class StepInputStore:
                    **origin(self._receipts)}
         if visibility:
             payload['visibility'] = visibility
+        if session_id:
+            payload['session_id'] = session_id
         self._prepare(self._receipts)
         with closing(sqlite3.connect(self._receipts, timeout=3)) as db, db:
             save_capability(db, payload)
 
     def _receipt_rows(self, subject, refs):
+        from jshi.core.diagnostics import _checked
+        if self._receipts:
+            _checked(self._space, self._receipts)
         if not self._receipts or not self._receipts.is_file():
-            return []
+            _checked(self._space, self.path)
+            return reversed(self._read())
         from jshi.core.evidence import capability_rows
         with closing(sqlite3.connect(self._receipts.resolve().as_uri() + '?mode=ro', uri=True)) as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='capability_receipts'").fetchone():
                 return capability_rows(db, subject, refs)
         return []
 
-    def confirm_capabilities(self, subject, activity_id, purpose, capability, refs):
+    def confirm_capabilities(self, subject, activity_id, purpose, capability, refs, *, session_id=""):
         if capability:
             with self._lock:
-                self._save_receipt(subject, activity_id, purpose, capability, refs, 'capability_receipt')
+                self._save_receipt(subject, activity_id, purpose, capability, refs, 'capability_receipt',
+                                   session_id=session_id)
                 if not self.enabled:
                     return
                 self._append({'kind':'capability_receipt', 'subject_id':subject, 'activity_id':activity_id,
+                              **({'session_id': session_id} if session_id else {}),
                               'purpose':purpose, 'source_refs':list(refs), 'at':_now(), 'capability':capability})
                 if self.path.stat().st_size > self._limit():
                     self._compact()
 
-    def capabilities_for(self, subject, refs):
-        wanted = {ref for ref in refs if ref}
-        if not wanted:
+    def capabilities_for(self, subject, refs, *, run_id=None, session_id=None, summary=None):
+        """Return model-facing text. Optional summary contains only host-side lookup status."""
+        from jshi.core.evidence import resolve_capabilities
+        try:
+            rows, ambiguous = resolve_capabilities(
+                self._root, subject, refs, lambda keys: self._receipt_rows(subject, keys),
+                run_id=run_id, session_id=session_id)
+        except (OSError, sqlite3.Error, TypeError, ValueError, KeyError, AttributeError):
+            # A missing or unverifiable original must not supply present-day facts.
+            if summary is not None:
+                summary.update(status='unavailable', confirmed=0, unconfirmed=0)
             return ''
+        # A later assembly (e.g. an interrupted retry) cannot supersede a
+        # confirmed return for this same run, session, activity and purpose.
+        confirmed = {(r.get('run_id'), r.get('session_id'), r['activity_id'], r['purpose'])
+                     for r in rows if r['kind'] == 'capability_receipt'}
         selected = {}
-        for row in self._receipt_rows(subject, wanted) or reversed(self._read()):
-            if row.get('subject_id') != subject or not row.get('capability'):
-                continue
-            if row.get('activity_id') not in wanted and not wanted.intersection(row.get('source_refs', ())):
-                continue
-            key = row['activity_id'], row['purpose']
-            if key in selected:
+        for row in rows:
+            key = row.get('run_id'), row.get('session_id'), row['activity_id'], row['purpose']
+            if key in selected or (key in confirmed and row['kind'] != 'capability_receipt'):
                 continue
             facts = row['capability']
             stage = {'subject_activity': '主认知', 'voice_jev_entry': '入口判断',
                      'voice_jev_prepare': '回应准备', 'voice_jev_handoff': '快思考交接', 'voice_jev_identity': '人物核对',
                      'voice_jev_reply': '快答', 'voice_jev_work_review': '续办交付核对', 'voice_jev_scene': '交往写场'}.get(row['purpose'], '快思考')
             status = '模型已返回' if row['kind'] == 'capability_receipt' else '请求已组装，返回未确认'
-            moment = datetime.fromisoformat(row['at']).astimezone().strftime('%Y-%m-%d %H:%M')
+            try:
+                moment = datetime.fromisoformat(row['at']).astimezone().strftime('%Y-%m-%d %H:%M')
+            except (TypeError, KeyError, ValueError, OverflowError):
+                continue
             selected[key] = (f'{moment} {stage}（{status}）：' +
                              '；'.join(f'{k}：{v}' for k, v in facts.items()))
             if len(selected) == 3:
                 break
+        if summary is not None:
+            returned = len(confirmed.intersection(selected))
+            outcome = ('partial' if selected else 'ambiguous') if ambiguous else ('matched' if selected else 'missing')
+            summary.update(status=outcome, confirmed=returned, unconfirmed=len(selected) - returned)
         return '\n'.join(reversed(selected.values()))
 
     def _append(self, payload: dict) -> None:

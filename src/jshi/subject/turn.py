@@ -9,6 +9,7 @@ from typing import Callable, Mapping, Sequence
 from jshi.core.envelope import InputEnvelope
 from jshi.experienceledger import ContextViewState
 from jshi.evaluation import EvaluationEvent, new_id
+from jshi.models.review_budget import resource_snapshot
 from jshi.models import ModelResponse, ResponsePlan, format_speech_with_action, format_unsaid_zone_block, STIMULUS_IDLE, STIMULUS_SPEECH
 from jshi.recognition import CarrierEntry, MIN_OBJECT_CONFIDENCE, SpeakerCandidate
 from .domain import Activity, ActivityKind, CognitiveContent, CognitiveKind, EpistemicStatus, EvidenceKind, HistoryKind, HistoryRecord, utc_now
@@ -280,6 +281,7 @@ class SubjectTurnMixin:
             event_type=source_event,
             source_ids=revision_sources,
             content={
+                **({'resources': resource_snapshot()} if source_event == 'external_input' and not turn.envelope else {}),
                 "text": turn.recorded_text,
                 **({"envelope": turn.envelope.to_dict()} if turn.envelope else {}),
                 "stimulus": "slow_revision" if turn.internal_revision else STIMULUS_IDLE if turn.idle else STIMULUS_SPEECH,
@@ -307,6 +309,11 @@ class SubjectTurnMixin:
             turn.profile = PromptProfile(level=1, recall_memory=False)
         turn.activity_id = new_id()
         turn.recall_request = self._recall_request(subject_id, turn.text, turn.speaker, turn.envelope, turn.profile, turn.activity_id, turn.fact.id)
+        if turn.recall_request is not None:
+            utterances = turn.envelope.current_utterances if turn.envelope else ()
+            turn.recall_request = replace(turn.recall_request, single_speaker_input=(
+                source_event == 'external_input' and all(u.speaker.object_id == turn.speaker.object_id
+                                                        for u in utterances)))
         turn.recall_prefetch = self._start_recall_prefetch(subject_id, turn.speaker, turn.profile, turn.recall_request)
         if turn.envelope is not None and not turn.internal_tool and not turn.internal_revision:
             from jshi.recognition.acquaintance import acquaintance_store
@@ -463,6 +470,8 @@ class SubjectTurnMixin:
                 kind=HistoryKind.SUBJECT,
                 event_type="current_state_assembled",
                 content={
+                    "resources": resource_snapshot(),
+                    "activity_id": turn.activity_id,
                     "input": turn.text,
                     "segment_ids": list(turn.current.active_segment_ids),
                     "version": turn.view.version,
@@ -727,6 +736,9 @@ class SubjectTurnMixin:
                 response_plan=plan_payload,
                 response_statuses=turn.final_statuses,
             )
+            if turn.action_id and not current.audio_delivery and turn.recall_request is not None:
+                # 文字已经分发。语音另等播放回执，生成答语本身不算交付。
+                self.note_recall_delivery(turn.activity.id, 'text_dispatched')
         else:
             self.activity_ledger.append_subject_state(
                 subject_id,

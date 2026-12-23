@@ -3,18 +3,45 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
 from jshi.core.params import reflection_param as param
+from jshi.core.data_space import MANIFEST, _read
+from jshi.core.evidence import origin
 from jshi.textutil import query_terms
 from .question_store import QuestionStore
-from . import experience_updates
+from . import backlog, experience_updates, retention
+
+
+# A copied trial may contain live observations. Match the space and purpose,
+# allowing prior sessions in that same space to resume after a restart.
+_LOCAL = """(CASE WHEN NOT json_valid(details) THEN 0
+             WHEN json_extract(details,'$.origin.space_id') IS NULL THEN ?
+             ELSE json_extract(details,'$.origin.space_id')=?
+              AND json_extract(details,'$.origin.run_purpose')=?
+              AND length(json_extract(details,'$.origin.run_id'))>0 END)"""
+_DELIVERED = ('sent', 'text_dispatched', 'played')
+_HOST_MARKER = re.compile(
+    r'OBJ-[A-Fa-f0-9]{24,}|对象\s*=\s*OBJ-[A-Za-z0-9_-]+|轨迹\s*=\s*\d+\s*[;；]\s*\d+[–-]\d+ms')
+_CONTROL_HEADERS = ('【回应处理】', '【共享近期对话·原话与实际交付】', '【输入信封】', '【视觉观察条目】',
+                    '【本批新发言】', '【发言接续记录】', '【快思考交回的未答事项】', '【环境观察 ',
+                    '【匠石当时已有的现场认识】', '【匠石稍后对这份材料的理解】', '匠石内部记录')
+
+
+def _structured_record(text):
+    if text.startswith(('{', '[')):
+        try:
+            return isinstance(json.loads(text), (dict, list))
+        except (ValueError, RecursionError):
+            pass
+    return False
 
 
 def dump(value):
@@ -38,11 +65,19 @@ class ReflectionMemoryStore:
         from jshi.core.withdrawal import WithdrawalPolicy
         self.path = Path(path)
         self.withdrawal_policy = WithdrawalPolicy(self.path.parent)
+        source = origin(self.path)
+        if not source and (self.path.parent / MANIFEST).is_file():
+            source = _read(self.path.parent)
+        scope = source.get('space_id'), source.get('run_purpose')
+        # Legacy local work may finish on its original host, but unmarked
+        # observations never become measured samples in a managed space.
+        self._local = (not source or scope[1] == 'live', *scope)
+        self._exportable = (not source, *scope)
         self.situation = None
         self.questions = QuestionStore(self)
         self.discovery_supported = True
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db:
             db.execute('PRAGMA journal_mode=WAL')
         with self.connect() as db:
             db.executescript("""
@@ -50,6 +85,10 @@ class ReflectionMemoryStore:
                 id INTEGER PRIMARY KEY, subject TEXT, query TEXT, object_id TEXT,
                 payload TEXT, created REAL, stage TEXT DEFAULT 'evaluate');
             CREATE INDEX IF NOT EXISTS observation_subject ON observations(subject,stage,id);
+            CREATE TABLE IF NOT EXISTS inquiry_calls(subject TEXT, started REAL);
+            CREATE TABLE IF NOT EXISTS inquiry_sampling(
+                subject TEXT PRIMARY KEY, quiet INTEGER NOT NULL DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS inquiry_window ON inquiry_calls(subject,started);
             CREATE TABLE IF NOT EXISTS inner_rating_exports (
                 observation INTEGER PRIMARY KEY, subject TEXT NOT NULL, token TEXT, lease_until REAL);
             CREATE INDEX IF NOT EXISTS inner_rating_subject ON inner_rating_exports(subject, observation);
@@ -93,21 +132,41 @@ class ReflectionMemoryStore:
                 if name not in columns:
                     db.execute(f"ALTER TABLE observations ADD COLUMN {name} TEXT DEFAULT '{default}'")
             for name, default in (('run_id', ''), ('activity_id', ''), ('status', 'legacy'),
-                                  ('scope', '[]'), ('details', '{}'), ('evaluation', '{}'), ('deep_owner', 'legacy')):
+                                  ('scope', '[]'), ('details', '{}'), ('inquiry', '{}'), ('evaluation', '{}'), ('deep_owner', 'legacy')):
                 if name not in columns:
                     db.execute(f"ALTER TABLE observations ADD COLUMN {name} TEXT DEFAULT '{default}'")
+            for name in ('retry_count', 'retry_after', 'recheck'):
+                if name not in columns:
+                    db.execute(f'ALTER TABLE observations ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0')
+            if 'prefer_recent' not in {r['name'] for r in db.execute('PRAGMA table_info(schedules)')}:
+                db.execute('ALTER TABLE schedules ADD COLUMN prefer_recent INTEGER NOT NULL DEFAULT 0')
+            if 'failures' not in {r['name'] for r in db.execute('PRAGMA table_info(inner_rating_exports)')}:
+                db.execute('ALTER TABLE inner_rating_exports ADD COLUMN failures INTEGER NOT NULL DEFAULT 0')
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS recall_run_unique ON observations(run_id) WHERE run_id!=''")
+            db.execute("CREATE INDEX IF NOT EXISTS recall_activity ON observations(activity_id) WHERE run_id!=''")
             db.execute('CREATE TABLE IF NOT EXISTS recall_schema (version INTEGER PRIMARY KEY)')
             db.execute('INSERT OR IGNORE INTO recall_schema VALUES(1)')
             feedback_columns = {r['name'] for r in db.execute('PRAGMA table_info(feedback)')}
             if 'scope' not in feedback_columns:
                 db.execute("ALTER TABLE feedback ADD COLUMN scope TEXT DEFAULT ''")
+            if 'observed_at' not in feedback_columns:
+                db.execute('ALTER TABLE feedback ADD COLUMN observed_at REAL')
+                # A missing original cannot be dated by its later assessment.
+                db.execute('UPDATE feedback SET observed_at=(SELECT o.created FROM observations o '
+                           'WHERE o.subject=feedback.subject AND o.id=feedback.observation AND o.created<=feedback.created)')
             insight_columns = {r['name'] for r in db.execute('PRAGMA table_info(insights)')}
             if 'last_used' not in insight_columns:
                 db.execute('ALTER TABLE insights ADD COLUMN last_used REAL DEFAULT 0')
+            if 'origin' not in insight_columns:
+                db.execute("ALTER TABLE insights ADD COLUMN origin TEXT NOT NULL DEFAULT '{}'")
             if 'outlets' not in insight_columns:
                 db.execute("""ALTER TABLE insights ADD COLUMN outlets TEXT NOT NULL DEFAULT '["memory"]'""")
             db.execute('CREATE INDEX IF NOT EXISTS insights_recent ON insights(subject,created DESC,id)')
+
+            retention.initialize(db)
+
+    def current_fragments(self, subject, items):
+        return retention.current_fragments(self, subject, items)
 
     @contextmanager
     def connect(self, existing=None):
@@ -155,13 +214,15 @@ class ReflectionMemoryStore:
             if limit <= 0:
                 return result
             for row in db.execute("""SELECT e.*,v.entry_id,v.version,v.valid_from,
-                    json_extract(v.record,'$.brief') as brief,json_extract(v.record,'$.essence') as essence
+                    json_extract(v.record,'$.brief') as brief,json_extract(v.record,'$.essence') as essence,
+                    json_extract(v.record,'$.cues') as cues
                     FROM situation_experiences e
                     LEFT JOIN experience_versions v ON (v.subject,v.scope,v.scope_key,v.content)=
                     (e.subject,e.scope,e.scope_key,e.content) AND v.disposition='active'
                     WHERE e.subject=? AND e.scope=? AND e.scope_key=? ORDER BY e.revision DESC,e.rowid DESC""",
                     (subject, scope, key)):
                 item = dict(row)
+                item['cues'] = json.loads(item.get('cues') or '[]')
                 for name in ("source_refs", "person_ids", "place_ids"):
                     item[name] = json.loads(item[name])
                 if item["source_refs"] and all(isinstance(ref, dict) and ref.get("kind") == "archived_observation"
@@ -270,15 +331,32 @@ class ReflectionMemoryStore:
             value['visual_observations'] = []
             items.append(value)
         with self.connect() as db:
-            pending_count = db.execute("SELECT count(*) FROM observations WHERE subject=? AND stage!='done'", (subject,)).fetchone()[0]
-            if pending_count >= int(param('REFLECTION_OBSERVATIONS')):
-                return
-            db.execute("INSERT INTO observations(subject,query,object_id,payload,created) VALUES(?,?,?,?,?)",
-                       (subject, query, object_id or '', dump(items), time.time()))
-            db.execute("DELETE FROM observations WHERE subject=? AND stage='done' "
-                       "AND id NOT IN (SELECT observation FROM inner_rating_exports) AND id NOT IN "
-                       "(SELECT id FROM observations WHERE subject=? ORDER BY id DESC LIMIT ?)",
-                       (subject, subject, int(param('REFLECTION_OBSERVATIONS'))))
+            db.execute('BEGIN IMMEDIATE')
+            full = self._open_slots(db, subject) == 0
+            db.execute("INSERT INTO observations(subject,query,object_id,payload,created,stage,details,outcome) "
+                       "VALUES(?,?,?,?,?,?,?,?)",
+                       (subject, query if not full else '', object_id or '', dump(items) if not full else '[]',
+                        time.time(), 'done' if full else 'evaluate', dump({'origin': origin(self.path)}),
+                        dump({'evaluation_skipped': 'queue_capacity'} if full else {})))
+            self._prune(db, subject)
+
+    def _open_slots(self, db, subject):
+        active = db.execute("SELECT count(*) FROM observations WHERE subject=? "
+                            f"AND stage IN ('evaluate','reprocess','compare') AND retry_count<? AND {_LOCAL}",
+                            (subject, backlog.MAX_ATTEMPTS, *self._local)).fetchone()[0]
+        return max(0, int(param('REFLECTION_OBSERVATIONS')) - active)
+
+    def _prune(self, db, subject):
+        # Even with a single evaluation slot, retain the adjacent pair and any
+        # original correction still needed to verify a pending review.
+        db.execute(f"DELETE FROM observations WHERE subject=? AND stage='done' AND recheck=0 AND {_LOCAL} "
+                   "AND id NOT IN (SELECT observation FROM inner_rating_exports WHERE subject=?) "
+                   "AND run_id NOT IN (SELECT json_extract(outcome,'$.recall_followup.run_id') FROM observations "
+                   "WHERE subject=? AND (stage!='done' OR recheck=1) AND json_valid(outcome) "
+                   "AND json_extract(outcome,'$.recall_followup.run_id') IS NOT NULL) AND id NOT IN "
+                   f"(SELECT id FROM observations WHERE subject=? AND {_LOCAL} ORDER BY id DESC LIMIT ?)",
+                   (subject, *self._local, subject, subject, subject, *self._local,
+                    max(2, int(param('REFLECTION_OBSERVATIONS')))))
 
     def observe_run(self, batch, visible):
         """The single authoritative record for new recall runs, including empty runs."""
@@ -293,70 +371,299 @@ class ReflectionMemoryStore:
         outcome = {'activity_id': request.activity_id,
                    'model_visible_ids': [item.event_id for item in visible],
                    'response_status': 'not_generated'}
+        original = getattr(batch, 'input_text', '') or getattr(request, 'original_input', '')
+        input_limit = int(param('REFLECTION_CONTEXT_CHARS')) // 3
         details = {'query_runs': batch.query_runs, 'skipped': batch.skipped,
+                   'assembly': getattr(batch, 'assembly', {}), 'lineage': getattr(batch, 'lineage', ()),
+                   'input_text': original[:input_limit], 'input_truncated': len(original) > input_limit,
                    'invalidated_ids': batch.invalidated_ids,
                    'candidate_ids': [item.event_id for item in batch.candidates],
                    'reused_ids': batch.reused_ids, 'elapsed_ms': batch.elapsed_ms,
                    'truncated': batch.truncated, 'input_revision': request.input_revision,
+                   'candidate_limit': getattr(request, 'candidate_limit', None),
+                   'backend': next((q.get('backend') for q in getattr(batch, 'lineage', ()) if q.get('backend')), None),
+                   'feedback_enabled': bool(param('RECALL_FEEDBACK_ENABLED')),
                    'policy_version': request.policy_version, 'session_id': request.session_id,
-                   'mode': request.mode}
+                   'single_speaker_input': getattr(request, 'single_speaker_input', False),
+                   'mode': request.mode, 'origin': origin(self.path)}
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
+            quiet = db.execute('SELECT quiet FROM inquiry_sampling WHERE subject=?', (request.subject_id,)).fetchone()
+            details['sample_percent'] = self.sample_rate(quiet[0] if quiet else 0)
             owner = 'discovery' if request.run_id and self.discovery_mode(db) == 2 else 'legacy'
             db.execute('INSERT OR IGNORE INTO observations(subject,query,object_id,payload,created,stage,run_id,activity_id,status,scope,details,outcome,deep_owner) '
                        'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
                        (request.subject_id, request.query_text, request.interlocutor_object_id or '',
                         dump(items), request.created_at or time.time(), 'waiting', request.run_id,
                         request.activity_id, batch.status, dump(request.object_ids), dump(details), dump(outcome), owner))
-            # Bounded per subject; completed history is reclaimed before pending work.
-            keep = int(param('REFLECTION_OBSERVATIONS'))
-            db.execute("DELETE FROM observations WHERE subject=? AND stage='done' "
-                       "AND id NOT IN (SELECT observation FROM inner_rating_exports) AND id NOT IN "
-                       '(SELECT id FROM observations WHERE subject=? ORDER BY id DESC LIMIT ?)',
-                       (request.subject_id, request.subject_id, keep))
+            self._prune(db, request.subject_id)
 
-    def link_run_outcome(self, run_id, plan, ratings):
+    def reserve_inquiry(self, subject, now):
+        # Persist attempts across restarts. No query text or other personal material is needed here.
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT * FROM observations WHERE run_id=?', (run_id,)).fetchone()
+            db.execute('DELETE FROM inquiry_calls WHERE subject=? AND started<=?', (subject, now-3600))
+            count, since = db.execute('SELECT COUNT(*),MIN(started) FROM inquiry_calls WHERE subject=?',
+                                      (subject,)).fetchone()
+            if count >= int(param('REFLECTION_INQUIRY_HOURLY_CALLS')):
+                return since + 3600
+            db.execute('INSERT INTO inquiry_calls VALUES(?,?)', (subject, now))
+        return None
+
+    @staticmethod
+    def sample_rate(quiet):
+        normal = int(param('REFLECTION_SAMPLE_PERCENT'))
+        # Only ordinary sampling tapers. A small ongoing sample can reset the rate.
+        return max(1, normal // (2 ** min(3, quiet // 8))) if normal else 0
+
+    @staticmethod
+    def _directed(outcome):
+        ratings = outcome.get('main_ratings') or {}
+        return bool(outcome.get('recall_followup') or outcome.get('delivery_conflict')
+                    or ratings.get('coverage') in ('missing', 'thin')
+                    or ratings.get('gap_query')
+                    or any(i.get('misleading') is True for i in ratings.get('items', ()) if isinstance(i, dict)))
+
+    @staticmethod
+    def _sample(row, outcome):
+        # Keep the decision stable across restarts and replays. Older jobs keep their owner.
+        if not row['run_id'] or not json.loads(row['details']).get('assembly'):
+            return True
+        if ReflectionMemoryStore._directed(outcome):
+            return True
+        draw = hashlib.sha256(row['run_id'].encode()).digest()
+        percent = json.loads(row['details']).get('sample_percent', int(param('REFLECTION_SAMPLE_PERCENT')))
+        return int.from_bytes(draw[:4], 'big') % 100 < percent
+
+    def _record_outcome(self, db, row, outcome, *, response=False):
+        """Keep a late receipt on the original observation, even during a deeper review."""
+        before = json.loads(row['outcome'])
+        if json.loads(dump(outcome)) == before:
+            return False
+        stage, recheck = row['stage'], row['recheck']
+        if outcome.get('recall_followup') and before.get('recall_followup') != outcome['recall_followup']:
+            # Supersede unfinished synthesis only for this observation. A blind
+            # result or an older reprocessing pass cannot commit over new evidence.
+            db.execute("""UPDATE thought_jobs SET done=1 WHERE subject=? AND done=0
+                          AND mode='review_behavior_result' AND theme=?""",
+                       (row['subject'], 'recall-selection-' + row['run_id']))
+            if stage in ('reprocess', 'compare'):
+                stage, recheck = 'done', 1
+                db.execute("UPDATE observations SET proposals='[]',candidate_ids='[]' WHERE id=?", (row['id'],))
+        delivery = outcome.get('delivery_status')
+        if delivery and delivery != before.get('delivery_status'):
+            if delivery in _DELIVERED or delivery == 'unknown':
+                outcome.pop('delivery_conflict', None)
+            elif stage == 'done' and json.loads(row['inquiry']).get('feedback_skipped') == 'selection_agrees':
+                outcome['delivery_conflict'] = True
+                response = True
+        if response and stage == 'done' and row['evaluation'] == '{}' and self._directed(outcome):
+            # Expiry of the outcome wait or a previous sampling skip cannot hide a late correction.
+            stage = 'waiting'
+            outcome.pop('evaluation_skipped', None)
+            inquiry = json.loads(row['inquiry'])
+            if 'feedback_skipped' in inquiry:
+                inquiry['previous_feedback_skip'] = inquiry.pop('feedback_skipped')
+                db.execute('UPDATE observations SET inquiry=? WHERE id=?', (dump(inquiry), row['id']))
+        if stage == 'waiting' and response:
+            stage = 'evaluate' if evaluation_enabled(row) else 'done'
+            if stage == 'evaluate' and json.loads(row['details']).get('assembly'):
+                outcome['sampling'] = 'directed' if self._directed(outcome) else 'ordinary'
+            if stage == 'evaluate' and not self._sample(row, outcome):
+                stage = 'done'
+                outcome['evaluation_skipped'] = 'not_sampled'
+            if stage == 'evaluate' and not self._open_slots(db, row['subject']):
+                if outcome.get('recall_followup') or outcome.get('delivery_conflict'):
+                    stage = 'waiting'  # 有定向补证的原轮留在原队列，等有空位再开始。
+                else:
+                    stage = 'done'
+                    outcome['evaluation_skipped'] = 'queue_capacity'
+        elif stage in ('done', 'reprocess', 'compare') and row['evaluation'] != '{}':
+            recheck = 1
+        db.execute("UPDATE observations SET outcome=?,stage=?,recheck=?,"
+                   "retry_after=CASE WHEN stage='evaluate' THEN 0 ELSE retry_after END,"
+                   "retry_count=CASE WHEN stage='evaluate' THEN 0 ELSE retry_count END WHERE id=?",
+                   (dump(outcome), stage, recheck, row['id']))
+        return True
+
+    def _reviewable(self, row, *, quote_source=False):
+        from .inquiry_sources import local_origin
+        details = json.loads(row['details'])
+        source = details.get('origin')
+        # 本轮不需要查记忆，仍可能有人明确纠正上一轮。只接受原话，禁用轮自身不能送评。
+        eligible = evaluation_enabled(row) or (quote_source and row['status'] == 'disabled')
+        return (row['activity_id'] and row['run_id'] and row['created'] > 0 and eligible
+                and details.get('mode') == 2 and isinstance(source, dict)
+                and local_origin(self.path.parent, row['subject'], source)
+                and not self.withdrawal_policy.intersects(row['subject'], (
+                    row['activity_id'], row['run_id'], details.get('input_revision'), details,
+                    json.loads(row['outcome']), json.loads(row['payload']))))
+
+    def _followup(self, db, current, outcome):
+        """仅用相邻两轮的可核对关联选题。纠正线索本身不能证明旧回忆有错。"""
+        ratings = outcome.get('main_ratings') or {}
+        quote = ratings.get('previous_correction')
+        conflicts = {i['ref'] for i in ratings.get('items', ()) if isinstance(i, dict) and current['status'] != 'disabled'
+                     and i.get('misleading') is True and i.get('ref') in outcome.get('model_visible_ids', ())}
+        if not (quote or conflicts):
+            return
+        details = json.loads(current['details'])
+        text = details.get('input_text') or ''
+        if not (isinstance(quote, str) and 2 <= len(quote) <= 100 and quote == quote.strip() and quote in text):
+            quote = ''
+        if (not (quote or conflicts) or not current['object_id'] or not details.get('session_id')
+                or not details.get('single_speaker_input') or not self._reviewable(current, quote_source=bool(quote))):
+            return
+        # 先取紧邻轮再核对人、会话和活动，绝不越过中间一轮找更早的同一人。
+        prior = db.execute("""SELECT * FROM observations WHERE subject=? AND id<? AND run_id!=''
+                              ORDER BY id DESC LIMIT 1""", (current['subject'], current['id'])).fetchone()
+        if (not prior or prior['object_id'] != current['object_id'] or not self._reviewable(prior)
+                or prior['activity_id'] == current['activity_id']
+                or not 0 < current['created'] - prior['created'] <= float(param('RECALL_EVALUATION_WINDOW_SECONDS'))
+                or current['created'] > time.time()):
+            return
+        previous = json.loads(prior['details'])
+        if (not previous.get('single_speaker_input') or previous.get('session_id') != details['session_id']
+                or previous['origin'] != details['origin']
+                or db.execute("""SELECT 1 FROM observations WHERE subject=? AND run_id!=''
+                    AND id NOT IN (?,?) AND (activity_id IN (?,?) OR created BETWEEN ? AND ?) LIMIT 1""",
+                    (current['subject'], prior['id'], current['id'], prior['activity_id'], current['activity_id'],
+                     prior['created'], current['created'])).fetchone()):
+            return
+        original = json.loads(prior['outcome'])
+        common = conflicts.intersection(original.get('model_visible_ids', ()))
+        if (not (quote or common) or original.get('delivery_status') not in _DELIVERED
+                or not any(i.get('channel') == 'verbal' and (i.get('text') or '').strip()
+                           for i in original.get('planned_response', ()) if isinstance(i, dict))):
+            return
+        ref = dict(kind='previous_correction' if quote else 'misleading', run_id=current['run_id'],
+                   activity_id=current['activity_id'], input_id=details.get('input_revision'))
+        if quote:
+            ref.update(start=text.index(quote), length=len(quote), created=current['created'])
+        else:
+            ref['event_ids'] = sorted(common)
+        return prior, ref
+
+    def _link_followup(self, db, current, outcome):
+        match = self._followup(db, current, outcome)
+        if match:
+            prior, ref = match
+            original = json.loads(prior['outcome'])
+            original.update(recall_followup=ref, sampling='directed')
+            self._record_outcome(db, prior, original, response=True)
+
+    def followup_quote(self, task):
+        """后续核对才按原件截取引文。来源失效、歧义、撤回或换轮时不提供。"""
+        ref = json.loads(task['outcome']).get('recall_followup') or {}
+        if ref.get('kind') != 'previous_correction':
+            return ''
+        with self.connect() as db:
+            db.execute('BEGIN')
+            current = db.execute('SELECT * FROM observations WHERE subject=? AND run_id=?',
+                                 (task['subject'], ref['run_id'])).fetchone()
+            match = current and self._followup(db, current, json.loads(current['outcome']))
+            if (not match or match[1] != ref or any(match[0][key] != task[key]
+                    for key in ('id', 'run_id', 'activity_id', 'outcome'))):
+                return ''
+            text = json.loads(current['details'])['input_text']
+            return text[ref['start']:ref['start'] + ref['length']]
+
+    def followup_event(self, task):
+        """Expose a verified later statement as a distinct original, never as a recalled hit."""
+        ref = json.loads(task['outcome']).get('recall_followup') or {}
+        ident = ref.get('input_id')
+        if not isinstance(ident, str) or not ident or not ref.get('created'):
+            return None
+        quote = self.followup_quote(task)
+        if quote:
+            return dict(event_id=ident, content=quote, kind='later_user_statement',
+                        object_id=task['object_id'], query_object_role='interlocutor',
+                        occurred_at=datetime.fromtimestamp(ref['created']).astimezone().isoformat())
+
+    def link_cognition_revision(self, record, cognition):
+        """人工修订只指向该认知的唯一原活动，不按时间猜测受影响的其他轮。"""
+        if (record.subject_id != cognition.subject_id or record.event_type != 'epistemic_transition'
+                or record.content.get('cognitive_content_id') != cognition.id
+                or record.content.get('to') not in ('revised', 'rejected')
+                or not cognition.activity_id or not record.id
+                or record.created_at.utcoffset() is None or cognition.created_at.utcoffset() is None
+                or not cognition.created_at <= record.created_at or record.created_at.timestamp() > time.time()
+                or self.withdrawal_policy.intersects(record.subject_id, (record.id, record.source_ids,
+                    record.content.get('segment_id'), cognition.id, cognition.source_ids))):
+            return
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            matches = db.execute("""SELECT * FROM observations WHERE subject=? AND activity_id=?
+                AND run_id!='' LIMIT 2""", (record.subject_id, cognition.activity_id)).fetchall()
+            if len(matches) != 1 or not self._reviewable(matches[0]):
+                return
+            prior = matches[0]
+            if (prior['created'] > cognition.created_at.timestamp()
+                    or record.created_at.timestamp() - prior['created'] > float(param('RECALL_EVALUATION_WINDOW_SECONDS'))):
+                return
+            original = json.loads(prior['outcome'])
+            if original.get('recall_followup'):
+                return
+            original.update(sampling='directed', recall_followup=dict(
+                kind='epistemic_revision', record_id=record.id, cognition_ref=cognition.id,
+                segment_id=record.content.get('segment_id')))
+            self._record_outcome(db, prior, original, response=True)
+
+    def link_run_outcome(self, run_id, plan, ratings):
+        if not run_id:
+            return
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute(f'SELECT * FROM observations WHERE run_id=? AND {_LOCAL}', (run_id, *self._local)).fetchone()
             if row is None:
                 return
             outcome = json.loads(row['outcome'])
             outcome.update(planned_response=plan, main_ratings=ratings, response_status='planned',
                            note='回应计划不等于交付；模型使用声明不等于真实有效')
-            stage = 'evaluate' if evaluation_enabled(row) else 'done'
-            pending_count = db.execute("SELECT count(*) FROM observations WHERE subject=? AND stage IN ('evaluate','reprocess','compare')",
-                                       (row['subject'],)).fetchone()[0]
-            if stage == 'evaluate' and pending_count >= int(param('REFLECTION_OBSERVATIONS')):
-                stage = 'done'
-                outcome['evaluation_skipped'] = 'queue_capacity'
-            db.execute("UPDATE observations SET outcome=?,stage=CASE WHEN stage='waiting' THEN ? ELSE stage END "
-                       "WHERE run_id=?", (dump(outcome), stage, run_id))
+            if not self._record_outcome(db, row, outcome, response=True):
+                return
+            self._link_followup(db, row, outcome)
             for ident in outcome.get('model_visible_ids', ()):
                 if ident.startswith('insight:'):
                     db.execute('UPDATE insights SET last_used=? WHERE subject=? AND id=?',
                                (time.time(), row['subject'], ident.removeprefix('insight:')))
 
     def fail_run(self, run_id, status):
+        if not run_id:
+            return
         with self.connect() as db:
-            row = db.execute('SELECT * FROM observations WHERE run_id=?', (run_id,)).fetchone()
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute(f'SELECT * FROM observations WHERE run_id=? AND {_LOCAL}', (run_id, *self._local)).fetchone()
             if row:
                 outcome = json.loads(row['outcome'])
+                if outcome.get('response_status') == 'planned':
+                    return  # a late failure notification cannot erase a recorded plan
                 outcome['response_status'] = status
-                stage = 'evaluate' if evaluation_enabled(row) else 'done'
-                db.execute("UPDATE observations SET outcome=?,stage=CASE WHEN stage='waiting' THEN ? ELSE stage END "
-                           "WHERE run_id=?", (dump(outcome), stage, run_id))
+                self._record_outcome(db, row, outcome, response=True)
 
     def link_delivery(self, activity_id, status):
+        if not activity_id:
+            return
         with self.connect() as db:
-            for row in db.execute("SELECT id,outcome FROM observations WHERE activity_id=? AND run_id!=''", (activity_id,)).fetchall():
+            db.execute('BEGIN IMMEDIATE')
+            for row in db.execute(f"SELECT * FROM observations WHERE activity_id=? AND run_id!='' AND {_LOCAL}",
+                                  (activity_id, *self._local)).fetchall():
                 outcome = json.loads(row['outcome'])
                 outcome['delivery_status'] = status
-                db.execute('UPDATE observations SET outcome=? WHERE id=?', (dump(outcome), row['id']))
+                if self._record_outcome(db, row, outcome) and status in _DELIVERED:
+                    # 播放回执可能比下一轮认知更晚到达。
+                    following = db.execute("""SELECT * FROM observations WHERE subject=? AND id>?
+                        AND run_id!='' ORDER BY id LIMIT 1""", (row['subject'], row['id'])).fetchone()
+                    if following:
+                        self._link_followup(db, following, json.loads(following['outcome']))
 
     def note_working_result(self, run_id, committed):
+        if not run_id:
+            return
         with self.connect() as db:
-            row = db.execute('SELECT outcome FROM observations WHERE run_id=?', (run_id,)).fetchone()
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute(f'SELECT outcome FROM observations WHERE run_id=? AND {_LOCAL}',
+                             (run_id, *self._local)).fetchone()
             if row:
                 outcome = json.loads(row['outcome'])
                 outcome['working_set_committed'] = bool(committed)
@@ -365,32 +672,65 @@ class ReflectionMemoryStore:
     def save_evaluation(self, observation, evaluation, reviewed_ids, connection=None):
         value = dict(evaluation, reviewed_ids=sorted(reviewed_ids), evaluator_version='recall-evaluation-v2',
                      evaluated_at=time.time())
+        # A projection may still be waiting when new delivery evidence arrives.
+        # Keep just the inputs that affect scoring, never a second copy of the plan.
+        outcome = json.loads(observation.get('outcome') or '{}')
+        value['reviewed_outcome'] = {k: outcome[k] for k in ('response_status', 'delivery_status',
+                                     'main_ratings', 'model_visible_ids', 'recall_followup') if k in outcome}
         with self.connect(connection) as db:
+            if observation.get('recheck'):
+                previous = json.loads(observation['evaluation'])
+                value['revision'] = previous.get('revision', 1) + 1
+                value['previous'] = {k: v for k, v in previous.items() if k != 'previous'}
             db.execute('UPDATE observations SET evaluation=? WHERE subject=? AND id=?',
                        (dump(value), observation['subject'], observation['id']))
 
     def finish_discovery_evaluation(self, task, answer, reviewed_ids, question):
-        """Persist the feedback, six-question handoff and old observation close together."""
+        return self._finish_evaluation(task, answer, reviewed_ids, 'discovery', question=question)
+
+    def finish_legacy_evaluation(self, task, answer, reviewed_ids, reprocess):
+        return self._finish_evaluation(task, answer, reviewed_ids, 'legacy', reprocess=reprocess)
+
+    def _finish_evaluation(self, task, answer, reviewed_ids, owner, *, question=None, reprocess=False):
+        """Commit one version, its feedback and its existing downstream handoffs together."""
+        subject, ident = task['subject'], task['id']
+        if task.get('recheck'):
+            previous = json.loads(task['evaluation'])
+            followup = json.loads(task['outcome']).get('recall_followup')
+            if previous.get('needs_reprocess') and followup == previous.get('reviewed_outcome', {}).get('recall_followup'):
+                # A revised rating alone doesn't warrant a second synthesis.
+                reprocess = False
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            updated = db.execute("UPDATE observations SET stage='done' WHERE id=? AND subject=? AND stage='evaluate' "
-                                 "AND run_id!='' AND deep_owner='discovery'",
-                                 (task['id'], task['subject'])).rowcount
+            # A receipt can arrive during inference. Never commit a verdict on a stale snapshot.
+            updated = db.execute("UPDATE observations SET stage=?,retry_count=0,retry_after=0,recheck=0 "
+                                 "WHERE id=? AND subject=? AND stage='evaluate' AND deep_owner=? "
+                                 f"AND outcome=? AND evaluation=? AND run_id=? AND {_LOCAL}",
+                                 ('reprocess' if reprocess else 'done', ident, subject, owner,
+                                  task['outcome'], task['evaluation'], task['run_id'], *self._local)).rowcount
             if not updated:
                 return False
+            if task.get('recheck'):
+                db.execute('DELETE FROM feedback WHERE subject=? AND observation=?', (subject, ident))
             self.save_feedback(task, [r for r in answer['feedback'] if isinstance(r, dict)], reviewed_ids, connection=db)
             self.save_evaluation(task, answer, reviewed_ids, connection=db)
             if question is not None:
-                self.questions.submit_one(db, task['subject'], question)
-            db.execute('INSERT INTO inner_rating_exports(observation,subject) VALUES(?,?)',
-                       (task['id'], task['subject']))
+                self.questions.submit_one(db, subject, question)
+            if task['run_id'] or owner == 'discovery':
+                db.execute('INSERT INTO inner_rating_exports(observation,subject) '
+                           f'SELECT id,subject FROM observations WHERE id=? AND {_LOCAL}', (ident, *self._exportable))
+            # Advance only on a committed evaluation. Polling or foreground interruption
+            # must not consume either the oldest or the most recent observation's turn.
+            db.execute('INSERT INTO schedules(subject,last_run,prefer_recent) VALUES(?,0,1) '
+                       'ON CONFLICT(subject) DO UPDATE SET prefer_recent=1-prefer_recent', (subject,))
             return True
 
     def pending_projection(self, subject):
         with self.connect() as db:
-            row = db.execute('SELECT observation AS id FROM inner_rating_exports WHERE subject=? AND '
-                             '(token IS NULL OR lease_until<=?) ORDER BY observation LIMIT 1',
-                             (subject, time.time())).fetchone()
+            row = db.execute('SELECT observation AS id FROM inner_rating_exports e JOIN observations o '
+                             'ON e.observation=o.id AND e.subject=o.subject WHERE e.subject=? AND '
+                             f'(token IS NULL OR lease_until<=?) AND {_LOCAL} ORDER BY failures,observation LIMIT 1',
+                             (subject, time.time(), *self._exportable)).fetchone()
         return dict(row) if row else None
 
     def claim_projection(self, subject, observation):
@@ -398,42 +738,101 @@ class ReflectionMemoryStore:
         now = time.time()
         with self.connect() as db:
             taken = db.execute('UPDATE inner_rating_exports SET token=?,lease_until=? WHERE subject=? '
-                               'AND observation=? AND (token IS NULL OR lease_until<=?)',
-                               (token, now+300, subject, observation, now)).rowcount
+                               'AND observation=? AND (token IS NULL OR lease_until<=?) AND EXISTS '
+                               f'(SELECT 1 FROM observations WHERE id=? AND subject=? AND {_LOCAL})',
+                               (token, now+300, subject, observation, now, observation, subject, *self._exportable)).rowcount
             if not taken:
                 return None
             row = db.execute('SELECT id,activity_id,outcome,evaluation FROM observations WHERE subject=? AND id=?',
                              (subject, observation)).fetchone()
-            return dict(row, projection_token=token)
+            reviewed = json.loads(row['evaluation']).get('reviewed_outcome')
+            return dict(row, projection_token=token, outcome=dump(reviewed) if reviewed is not None else row['outcome'])
 
     def finish_projection(self, subject, task, *, success):
         with self.connect() as db:
             sql = ('DELETE FROM inner_rating_exports' if success else
-                   'UPDATE inner_rating_exports SET token=NULL, lease_until=NULL')
+                   'UPDATE inner_rating_exports SET token=NULL, lease_until=NULL, failures=failures+1')
             db.execute(sql + ' WHERE subject=? AND observation=? AND token=?',
                        (subject, task['id'], task['projection_token']))
 
     def pending(self, subject):
+        """Compatibility inspection, including jobs temporarily held for retry."""
+        return self.next_recall(subject, force=True)
+
+    def next_recall(self, subject, *, now=None, force=False, continuing=False, skip_inquiry=False):
+        """Resume work in progress, then alternate oldest and newest evaluations."""
+        now = time.time() if now is None else now
+        cutoff = now - float(param('RECALL_OUTCOME_WAIT_SECONDS'))
         with self.connect() as db:
-            # Also retire shadow jobs queued by older versions, at any stage.
-            for row in db.execute("SELECT * FROM observations WHERE subject=? AND stage!='done' AND run_id!=''",
-                                  (subject,)).fetchall():
-                if not evaluation_enabled(row):
-                    db.execute("UPDATE observations SET stage='done' WHERE id=?", (row['id'],))
-            # A crash/cancellation cannot strand a waiting run forever.
-            db.execute("UPDATE observations SET stage='evaluate' WHERE subject=? AND stage='waiting' AND created<?",
-                       (subject, time.time() - float(param('RECALL_OUTCOME_WAIT_SECONDS'))))
-            row = db.execute("SELECT * FROM observations WHERE subject=? AND stage NOT IN ('done','waiting') "
-                             "AND (? OR deep_owner!='discovery') ORDER BY id LIMIT 1",
-                             (subject, int(self.discovery_supported))).fetchone()
+            # No payload scan or write lock on a normal idle poll.
+            due = db.execute(f"""
+                SELECT id,stage,run_id,status,details,outcome FROM observations o WHERE subject=? AND {_LOCAL} AND (
+                   (stage!='done' AND run_id!='' AND (status IN ('disabled','empty_query')
+                       OR json_extract(details,'$.mode')=1))
+                   OR (stage='waiting' AND (created<=? OR json_extract(outcome,'$.sampling')='directed'))
+                   OR (stage='done' AND recheck=1 AND NOT EXISTS (
+                       SELECT 1 FROM inner_rating_exports e WHERE e.observation=o.id)))
+                ORDER BY created,id
+            """, (subject, *self._local, cutoff)).fetchall()
+            if due:
+                # Serialize admission with foreground outcomes, not with idle polling.
+                db.execute('BEGIN IMMEDIATE')
+            slots = self._open_slots(db, subject) if due else 0
+            for item in due:
+                if not evaluation_enabled(item) or (item['stage'] == 'waiting'
+                        and not self._sample(item, json.loads(item['outcome']))):
+                    db.execute("UPDATE observations SET stage='done',recheck=0 WHERE id=? AND subject=? "
+                               "AND stage=? AND outcome=?", (item['id'], subject, item['stage'], item['outcome']))
+                elif not slots:
+                    continue  # retain overdue originals, including those awaiting a recheck
+                elif item['stage'] == 'waiting':
+                    # The outcome wait has ended, not the usefulness of the experience.
+                    slots -= db.execute("UPDATE observations SET stage='evaluate',"
+                                        "details=CASE WHEN created<=? AND json_extract(outcome,'$.sampling') IS NULL "
+                                        "THEN json_set(details,'$.wait_expired',1) ELSE details END "
+                                        "WHERE id=? AND subject=? AND stage='waiting' AND outcome=?",
+                                        (cutoff, item['id'], subject, item['outcome'])).rowcount
+                else:
+                    slots -= db.execute("UPDATE observations SET stage='evaluate' WHERE id=? AND subject=? "
+                                        "AND stage='done' AND recheck=1 AND NOT EXISTS "
+                                        "(SELECT 1 FROM inner_rating_exports WHERE observation=?)",
+                                        (item['id'], subject, item['id'])).rowcount
+            recent = db.execute('SELECT prefer_recent FROM schedules WHERE subject=?', (subject,)).fetchone()
+            order = 'DESC' if recent and recent[0] else 'ASC'
+            row = db.execute("SELECT * FROM observations WHERE id=(SELECT id FROM observations "
+                             "WHERE subject=? AND stage IN ('evaluate','reprocess','compare') "
+                             f"AND {_LOCAL} AND (? OR deep_owner!='discovery') AND (? OR (retry_after<=? AND retry_count<?)) "
+                             "AND (?=0 OR stage!='evaluate' OR recheck=1 OR inquiry!='{}') "
+                             "AND (?=0 OR stage!='evaluate' OR recheck=1 OR run_id='' "
+                             "OR coalesce(json_extract(details,'$.assembly'),'{}')='{}' OR json_extract(inquiry,'$.done')=1) "
+                             "ORDER BY stage='evaluate', CASE WHEN stage!='evaluate' THEN id END, "
+                             f"created {order}, id {order} LIMIT 1)",
+                             (subject, *self._local, int(self.discovery_supported), int(force), now,
+                              backlog.MAX_ATTEMPTS, int(continuing), int(skip_inquiry))).fetchone()
         return dict(row) if row else None
+
+    @contextmanager
+    def recall_attempt(self, task, *, now=None, ignore=()):
+        """Defer this stage only. A pause or failure after its commit cannot penalize the next one."""
+        try:
+            yield
+        except ignore:
+            raise
+        except Exception:
+            now = time.time() if now is None else now
+            with self.connect() as db:
+                db.execute('UPDATE observations SET retry_count=retry_count+1,retry_after=? '
+                           'WHERE subject=? AND id=? AND stage=? AND outcome=? AND retry_count=?',
+                           (now + float(param('REFLECTION_INTERVAL_SECONDS')), task['subject'], task['id'],
+                            task['stage'], task['outcome'], task['retry_count']))
+            raise
 
     def link_outcome(self, subject, since, visible_ids, activity_id, plan):
         outcome = {'activity_id': activity_id, 'model_visible_ids': list(visible_ids),
                    'planned_response': plan, 'note': '回应计划不等于已经交付或解决问题'}
         with self.connect() as db:
-            db.execute("UPDATE observations SET outcome=? WHERE subject=? AND created>=? AND stage=? AND run_id=''",
-                       (dump(outcome), subject, since, 'evaluate'))
+            db.execute("UPDATE observations SET outcome=? WHERE subject=? AND created>=? AND stage=? AND run_id='' "
+                       f"AND {_LOCAL}", (dump(outcome), subject, since, 'evaluate', *self._local))
             for ident in visible_ids:
                 if ident.startswith('insight:'):
                     db.execute('UPDATE insights SET last_used=? WHERE subject=? AND id=?',
@@ -441,11 +840,12 @@ class ReflectionMemoryStore:
 
     def finish_stage(self, observation, stage):
         with self.connect() as db:
-            db.execute('UPDATE observations SET stage=? WHERE id=?', (stage, observation))
+            db.execute('UPDATE observations SET stage=?,retry_count=0,retry_after=0 WHERE id=?', (stage, observation))
 
     def set_proposals(self, observation, items):
         with self.connect() as db:
-            db.execute("UPDATE observations SET stage=?,proposals=?,candidate_ids=? WHERE id=? AND stage='reprocess'",
+            db.execute("UPDATE observations SET stage=?,proposals=?,candidate_ids=?,retry_count=0,retry_after=0 "
+                       "WHERE id=? AND stage='reprocess'",
                        ('compare' if items else 'done', dump(items), dump([v['id'] for v in items]), observation))
 
     def save_feedback(self, observation, feedback, visible_ids, connection=None):
@@ -457,20 +857,24 @@ class ReflectionMemoryStore:
                 reason = str(item.get('reason', '')).strip()[:int(param('REFLECTION_ITEM_CHARS'))]
                 if event_id not in visible_ids or effect is None or not reason:
                     continue
-                db.execute('INSERT OR REPLACE INTO feedback(subject,observation,event_id,query,object_id,effect,reason,created,scope) VALUES(?,?,?,?,?,?,?,?,?)',
+                db.execute('INSERT OR REPLACE INTO feedback(subject,observation,event_id,query,object_id,effect,'
+                           'reason,created,scope,observed_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
                            (observation['subject'], observation['id'], event_id, observation['query'],
-                            observation['object_id'], effect, reason, now, observation.get('scope', '') if observation.get('run_id') else ''))
+                            observation['object_id'], effect, reason, now,
+                            observation.get('scope', '') if observation.get('run_id') else '', observation.get('created')))
             db.execute('DELETE FROM feedback WHERE created<?',
                        (now - float(param('REFLECTION_FEEDBACK_DAYS')) * 86400,))
             db.execute('DELETE FROM feedback WHERE subject=? AND rowid NOT IN '
-                       '(SELECT rowid FROM feedback WHERE subject=? ORDER BY created DESC LIMIT ?)',
+                       '(SELECT rowid FROM feedback WHERE subject=? ORDER BY observed_at DESC,created DESC LIMIT ?)',
                        (observation['subject'], observation['subject'], int(param('REFLECTION_FEEDBACK_ROWS'))))
 
     def adjustments(self, subject, query, object_id, *, object_ids=()):
+        now = time.time()
+        lifetime = float(param('REFLECTION_FEEDBACK_DAYS')) * 86400
         with self.connect() as db:
-            rows = db.execute('SELECT * FROM feedback WHERE subject=? AND created>? ORDER BY created DESC LIMIT ?',
-                              (subject, time.time() - float(param('REFLECTION_FEEDBACK_DAYS')) * 86400,
-                               int(param('REFLECTION_FEEDBACK_ROWS')))).fetchall()
+            rows = db.execute('SELECT * FROM feedback WHERE subject=? AND observed_at>? AND observed_at<=created '
+                              'AND created<=? ORDER BY observed_at DESC LIMIT ?',
+                              (subject, now - lifetime, now, int(param('REFLECTION_FEEDBACK_ROWS')))).fetchall()
         signals = {}
         for row in rows:
             if not param('RECALL_FEEDBACK_ENABLED'):
@@ -485,7 +889,7 @@ class ReflectionMemoryStore:
             match = similarity(query, row['query'])
             if match < float(param('REFLECTION_FEEDBACK_SIMILARITY')):
                 continue
-            age = (time.time() - row['created']) / (float(param('REFLECTION_FEEDBACK_DAYS')) * 86400)
+            age = (now - row['observed_at']) / lifetime
             value = row['effect'] * match * max(0, 1 - age)
             signals.setdefault(row['event_id'], []).append(value)
         # 平均而非累加：重复召回不能无限强化主观评价。
@@ -502,24 +906,55 @@ class ReflectionMemoryStore:
             rows = db.execute('SELECT * FROM pressure WHERE subject=? ORDER BY bucket,rank,created DESC', (subject,)).fetchall()
         return [dict(row, item=json.loads(row['payload'])) for row in rows]
 
+    @staticmethod
+    def readable_draft(candidate):
+        """Validate generated prose only. Never edit original evidence or strip its source links."""
+        from jshi.memory.prose import is_machine_line
+        from jshi.memorycontrol.narrative import NO_ACTION, PENDING, PLAYED
+        for value in (candidate.get('content'), candidate.get('relation', '')):
+            if not isinstance(value, str) or _HOST_MARKER.search(value):
+                return False
+            if any(note in value for note in (NO_ACTION, PENDING, PLAYED)):
+                return False
+            lines = value.strip().splitlines()
+            if len(lines) > 1 and _structured_record(value.strip()):
+                return False
+            for line in lines:
+                line = line.strip()
+                if line.startswith(_CONTROL_HEADERS) or is_machine_line(line) or _structured_record(line):
+                    return False
+        return bool(candidate['content'].strip())
+
     def prepare_candidates(self, candidates, sources, object_id, subject=None, *, evidence=None):
         items = {}
         max_chars = int(param('REFLECTION_ITEM_CHARS'))
         for candidate in candidates[:int(param('REFLECTION_COMPARE_ITEMS')) // 2]:
             text = candidate.get('content')
             all_refs = candidate.get('source_ids')
-            if not isinstance(text, str) or not text.strip() or len(text) > max_chars or not isinstance(all_refs, list):
+            if not self.readable_draft(candidate) or len(text) > max_chars or not isinstance(all_refs, list):
                 continue
-            if not all(isinstance(ref, str) and ref in sources for ref in all_refs) or not all_refs:
+            if not all(isinstance(ref, str) and ref and ref.strip() == ref
+                       and ref in sources and not ref.startswith('insight:')
+                       for ref in all_refs) or not all_refs:
                 continue
             text = text.strip()
-            # 同一句认识可以分别针对不同人物，试验比较不能合并其范围。
+            # 同一个人可以在两个地点说出同一句话。先核实范围再去重，未确认地点时沿用原主键。
             scope = candidate.get('person_scope')
             owner = object_id or scope or ''
-            ident = hashlib.sha256(dump([owner, text]).encode()).hexdigest()
-            item = {'id': ident, 'content': text, 'source_ids': list(dict.fromkeys(all_refs)),
-                    'object_id': owner, 'relation': str(candidate.get('relation', ''))[:max_chars],
+            if not isinstance(owner, str) or scope and not isinstance(scope, str):
+                continue
+            ids = list(dict.fromkeys(all_refs))
+            place = ''
+            if subject and self.situation is not None:
+                from .experience_intake import place_scope
+                place = place_scope(self, subject, ids, person=scope or '')
+            identity = [owner, text, place] if place else [owner, text]
+            ident = hashlib.sha256(dump(identity).encode()).hexdigest()
+            item = {'id': ident, 'content': text, 'source_ids': ids,
+                    'object_id': owner, 'relation': candidate.get('relation', '')[:max_chars],
                     'kind': 'reflection_insight'}
+            if place:
+                item['place_id'] = place
             if scope and scope == owner:
                 item['person_scope'] = scope
             if len(dump(item).encode()) <= int(param('REFLECTION_PRESSURE_BYTES')):
@@ -541,8 +976,11 @@ class ReflectionMemoryStore:
                     row = db.execute('SELECT payload FROM pressure WHERE subject=? AND id=? UNION ALL '
                                      'SELECT payload FROM insights WHERE subject=? AND id=? LIMIT 1',
                                      (subject, old, subject, old)).fetchone()
-                    if row and json.loads(row[0]).get('object_id', '') == item['object_id']:
-                        item['id'] = old
+                    if row:
+                        previous = json.loads(row[0])
+                        if (previous.get('object_id','') == item['object_id']
+                                and previous.get('place_id','') == item.get('place_id','')):
+                            item['id'] = old
         return list(items.values())
 
     def add_candidates(self, subject, candidates, sources, object_id):
@@ -553,6 +991,9 @@ class ReflectionMemoryStore:
     def _insert_samples(self, subject, items, db):
         added = []
         for item in items:
+            # A pending review can predate the prose check at proposal creation.
+            if not self.readable_draft(item):
+                continue
             ident = item['id']
             if self.withdrawal_policy.intersects(subject, (ident, item.get('source_ids', []))):
                 continue
@@ -593,7 +1034,10 @@ class ReflectionMemoryStore:
                     db.execute('UPDATE pressure SET rank=? WHERE subject=? AND id=?', (rank, subject, ident))
                 total = db.execute('SELECT COALESCE(SUM(bytes),0) FROM pressure WHERE subject=? AND bucket=?',
                                    (subject, bucket)).fetchone()[0]
-                for row in db.execute('SELECT id,bytes FROM pressure WHERE subject=? AND bucket=? ORDER BY rank DESC,created',
+                # 尚待补入的纠错优先留在原桶，不能突破硬上限或改变模型给出的相对名次。
+                for row in db.execute("""SELECT id,bytes FROM pressure WHERE subject=? AND bucket=?
+                        ORDER BY EXISTS(SELECT 1 FROM memory_deferred d WHERE d.subject=pressure.subject
+                            AND d.id=pressure.id AND json_extract(d.choice,'$.correction')=1), rank DESC,created""",
                                       (subject, bucket)).fetchall():
                     if total <= int(param('REFLECTION_PRESSURE_BYTES')):
                         break
@@ -634,44 +1078,17 @@ class ReflectionMemoryStore:
             db.execute('INSERT INTO standards(subject,text,evidence,snapshot,created) VALUES(?,?,?,?,?)',
                        (subject, text, dump(evidence), dump(snapshot), time.time()))
 
-    def admit(self, subject, ids, base_bytes, *, outlets=None, connection=None):
-        """实际记忆独立于压力样本；淘汰压力样本不删除已沉淀记忆。"""
-        ratio = float(param('REFLECTION_MEMORY_RATIO'))
-        cap = min(int(param('REFLECTION_MEMORY_BYTES')),
-                  max(int(param('REFLECTION_MEMORY_BOOTSTRAP_BYTES')), int(base_bytes * ratio / (1 - ratio))))
-        stored = []
+    def admit(self, subject, ids, base_bytes, *, outlets=None, connection=None, choices=None):
+        # Pre-upgrade direct writers still respect their original, smaller allowance.
+        cap = None
+        if choices is None:
+            ratio = float(param('REFLECTION_MEMORY_RATIO'))
+            cap = max(int(param('REFLECTION_MEMORY_BOOTSTRAP_BYTES')), int(base_bytes * ratio / (1 - ratio)))
         with self.connect(connection) as db:
-            used = db.execute('SELECT COALESCE(SUM(bytes),0) FROM insights WHERE subject=?', (subject,)).fetchone()[0]
-            memory_used = db.execute("SELECT COALESCE(SUM(bytes),0) FROM insights WHERE subject=? AND EXISTS "
-                                     "(SELECT 1 FROM json_each(outlets) WHERE value='memory')", (subject,)).fetchone()[0]
-            for ident in ids:
-                row = db.execute('SELECT * FROM pressure WHERE subject=? AND id=?', (subject, ident)).fetchone()
-                if row is None:
-                    continue
-                kinds = list(outlets[ident]) if outlets is not None else ['memory']
-                if 'person_experience' in kinds:
-                    item = json.loads(row['payload'])
-                    if not item.get('person_scope') or item['person_scope'] != item.get('object_id'):
-                        kinds.remove('person_experience')
-                existing = db.execute('SELECT outlets FROM insights WHERE subject=? AND id=?', (subject, ident)).fetchone()
-                old = json.loads(existing[0]) if existing else []
-                if 'memory' in kinds and 'memory' not in old and memory_used + row['bytes'] > cap:
-                    kinds.remove('memory')
-                if not kinds or (not existing and used + row['bytes'] > int(param('REFLECTION_MEMORY_BYTES'))):
-                    continue
-                merged = list(dict.fromkeys([*old, *kinds]))
-                if merged == old:
-                    continue
-                if existing:
-                    db.execute('UPDATE insights SET outlets=? WHERE subject=? AND id=?', (dump(merged), subject, ident))
-                else:
-                    db.execute('INSERT INTO insights(subject,id,payload,bytes,created,outlets) VALUES(?,?,?,?,?,?)',
-                               (subject, ident, row['payload'], row['bytes'], time.time(), dump(kinds)))
-                    used += row['bytes']
-                if 'memory' in kinds and 'memory' not in old:
-                    memory_used += row['bytes']
-                stored.append(ident)
-        return stored
+            if connection is None:
+                db.execute('BEGIN IMMEDIATE')
+            return retention.admit(self, db, subject, ids, outlets or {k: ['memory'] for k in ids},
+                                   choices or {}, cap=cap)
 
     def commit_review(self, subject, task, proposals, decision, base_bytes, *, update_standard):
         """去留、试验区限额和任务进度一并提交。中断时从原任务重试。"""
@@ -694,7 +1111,8 @@ class ReflectionMemoryStore:
             db.executemany('DELETE FROM pressure WHERE subject=? AND id=?', [(subject, key) for key in discarded])
             kept = reviewed - discarded
             self._insert_samples(subject, [item for item in proposals if item['id'] in kept], db)
-            admitted = self.admit(subject, decision.admit, base_bytes, outlets=decision.outlets, connection=db)
+            admitted = self.admit(subject, decision.admit, base_bytes, outlets=decision.outlets, connection=db,
+                                  choices=decision.choices)
             self.order_and_trim(subject, decision.ordered, db)
             self.advance_comparison(subject, max(1, len(reviewed) // 2), db)
             updated = update_standard and self.standard_due(subject, db)
@@ -704,7 +1122,7 @@ class ReflectionMemoryStore:
                     'ordered_ids': list(decision.ordered), 'reasons': decision.reasons,
                     'previous_version': prev['id'] if prev else None}, db)
             if observation:
-                db.execute('UPDATE observations SET proposals=?,stage=? WHERE subject=? AND id=?',
+                db.execute('UPDATE observations SET proposals=?,stage=?,retry_count=0,retry_after=0 WHERE subject=? AND id=?',
                            (dump(remaining), 'compare' if remaining else 'done', subject, observation))
             if job:
                 db.execute('UPDATE thought_jobs SET payload=?,done=? WHERE subject=? AND id=?',
@@ -715,18 +1133,25 @@ class ReflectionMemoryStore:
                 delivered[key] = [kind for kind in decision.outlets[key] if row and kind in json.loads(row[0])]
         return admitted, updated, delivered
 
-    def experiences(self, subject, outlet, *, object_id=None, limit=4):
-        """已接纳的自身经验或指定人物的相处经验。试验样本与普通记忆不在此视图中。"""
-        if outlet not in ('personal_experience', 'person_experience') or limit <= 0:
+    def experiences(self, subject, outlet, *, object_id=None, place_id=None, limit=4):
+        """按出口查看已接纳的交接凭证。认知只读 situation_experiences 中已复核的版本。"""
+        from .experience_intake import ROUTES, accepted_source
+        if (outlet not in ROUTES or limit <= 0 or outlet == 'person_experience' and not object_id
+                or outlet == 'place_experience' and not place_id):
             return []
-        if outlet == 'person_experience' and not object_id:
-            return []
+        result = []
         with self.connect() as db:
-            rows = db.execute('SELECT payload,created FROM insights WHERE subject=? AND EXISTS '
-                              '(SELECT 1 FROM json_each(outlets) WHERE value=?) '
-                              "AND (? IS NULL OR json_extract(payload,'$.object_id')=?) "
-                              'ORDER BY created DESC,id LIMIT ?', (subject, outlet, object_id, object_id, limit))
-            return [dict(json.loads(row['payload']), created=row['created']) for row in rows]
+            rows = db.execute("""SELECT i.id,i.created,i.payload,i.origin,o.value AS outlet
+                FROM insights i, json_each(i.outlets) o WHERE i.subject=? AND o.value=?
+                AND (? IS NULL OR json_extract(i.payload,'$.object_id')=?)
+                AND (? IS NULL OR json_extract(i.payload,'$.place_id')=?)
+                ORDER BY i.created DESC,i.id""", (subject, outlet, object_id, object_id, place_id, place_id))
+            for row in rows:
+                if accepted_source(self, subject, row):
+                    result.append(dict(json.loads(row['payload']), created=row['created']))
+                    if len(result) == limit:
+                        break
+        return result
 
     def person_review_state(self, subject, person):
         """Only the reconciled version is current after these source decisions have been consumed."""
@@ -736,7 +1161,7 @@ class ReflectionMemoryStore:
             maintained = db.execute('''SELECT 1 FROM experience_versions
                 WHERE subject=? AND scope='person' AND scope_key=? LIMIT 1''', (subject,person)).fetchone()
             return (self.withdrawal_policy.quarantine_backend(subject) or bool(maintained)
-                    or any(origin == 'portrait' for origin, _ in receipts)), receipts
+                    or any(origin == 'portrait' or origin.startswith('portrait:') for origin, _ in receipts)), receipts
 
     def recall_insights(self, subject, query, object_id, limit, allowed_objects=()):
         from jshi.memory.port import RecalledFragment
@@ -752,8 +1177,12 @@ class ReflectionMemoryStore:
                               (subject, *patterns, int(param('REFLECTION_INSIGHT_CANDIDATES')))).fetchall()
         result = []
         for row in rows:
-            item = json.loads(row['payload'])
+            item = retention.active(self, subject, row, time.time())
+            if not item:
+                continue
             if object_id and item['object_id'] != object_id:
+                continue
+            if not object_id and not allowed_objects and item.get('object_id'):
                 continue
             if allowed_objects and item['object_id'] not in allowed_objects:
                 continue
@@ -766,6 +1195,7 @@ class ReflectionMemoryStore:
                 event_id='insight:' + row['id'], event_type='reflection_insight', kind='reflection_insight',
                 text=item['content'], content='【自省形成的认识，可修订】' + item['content'],
                 object_id=item['object_id'] or None, source_ids=tuple(item['source_ids']), score=score,
+                supersedes=tuple(item.get('supersedes', ())),
                 occurred_at=datetime.fromtimestamp(row['created']).astimezone()))
         return sorted(result, key=lambda r: r.score, reverse=True)[:limit]
 
@@ -788,7 +1218,7 @@ class ReflectionMemoryStore:
             # Review themes are immutable originating activity IDs. A consumed review
             # is still a delivery receipt if a producer restarts before acknowledging it.
             existing = db.execute("SELECT id FROM thought_jobs WHERE subject=? AND mode=? AND theme=? "
-                                  "AND (done=0 OR mode='review_behavior_result')", (subject, mode, theme)).fetchone()
+                                  "AND (done=0 OR mode IN ('review_behavior_result','inquiry'))", (subject, mode, theme)).fetchone()
             if existing:
                 return existing[0]
             count = db.execute("SELECT COUNT(*) FROM thought_jobs WHERE subject=? AND done=0 AND mode!='six_questions'",
@@ -799,10 +1229,10 @@ class ReflectionMemoryStore:
             return db.execute('INSERT INTO thought_jobs(subject,mode,payload,theme,created) VALUES(?,?,?,?,?)',
                               (subject, mode, dump(payload), theme, time.time())).lastrowid
 
-    def pending_thought(self, subject):
+    def pending_thought(self, subject, *, skip_inquiry=False):
         with self.connect() as db:
             row = db.execute("SELECT * FROM thought_jobs WHERE subject=? AND done=0 AND mode!='six_questions' "
-                             "ORDER BY id LIMIT 1", (subject,)).fetchone()
+                             "AND (?=0 OR mode!='inquiry') ORDER BY id LIMIT 1", (subject, int(skip_inquiry))).fetchone()
         return dict(row) if row else None
 
     def finish_thought(self, ident):
@@ -811,4 +1241,5 @@ class ReflectionMemoryStore:
 
     def ran(self, subject, now):
         with self.connect() as db:
-            db.execute('INSERT OR REPLACE INTO schedules VALUES(?,?)', (subject, now))
+            db.execute('INSERT INTO schedules(subject,last_run) VALUES(?,?) ON CONFLICT(subject) '
+                       'DO UPDATE SET last_run=excluded.last_run', (subject, now))

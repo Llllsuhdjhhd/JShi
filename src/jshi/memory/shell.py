@@ -11,18 +11,34 @@ from jshi.core.params import reflection_param as param
 from .backend import MemoryBackendPort
 from .contracts import BackendIngestResult, MemoryBatch
 from .port import RecalledFragment
+from .prose import readable_fragments, understanding
+
+
+def allows_derived(request):
+    """Mentioning someone does not identify the speaker or the audience."""
+    return (getattr(request, 'single_speaker_input', True)
+            and (bool(request.interlocutor_object_id) or not any(request.object_ids)))
+
+
+def visible_to_request(request, item):
+    if item.kind != 'reflection_insight' and not item.event_id.startswith('insight:'):
+        return True
+    return allows_derived(request) and (item.object_id or '') == (request.interlocutor_object_id or '')
 
 
 class MemoryShell:
     """09 薄壳：主流程只依赖此端口，内部适配可替换后端。"""
 
     name = "memory-shell"
+    supports_derived_scope = True
 
     def __init__(self, backend: MemoryBackendPort) -> None:
         self._backend = backend
         self.reflection_store = None
         self.situation = None
         self._reflection_local = threading.local()
+        self._indexed = set()
+        self._index_lock = threading.Lock()
 
     def backend_quarantined(self, subject_id):
         policy = getattr(self.reflection_store, 'withdrawal_policy', None)
@@ -61,6 +77,8 @@ class MemoryShell:
         level: int = 1,
         anchor_event_ids: tuple[str, ...] = (),
         _candidate_mode: bool = False,
+        _trace=None,
+        _derived_request=None,
     ) -> Sequence[RecalledFragment]:
         context_object = interlocutor_object_id or object_id
         store = self.reflection_store
@@ -83,16 +101,47 @@ class MemoryShell:
         candidate_limit = expanded
         if added and expanded is not None:
             candidate_limit = expanded * (1 + len(added))
-        fragments = () if self.backend_quarantined(subject_id) else tuple(self._backend.recall(
-            subject_id,
-            query,
+        options = dict(
             limit=candidate_limit,
             object_id=object_id,
             object_ids=scope if added else object_ids,
             interlocutor_object_id=interlocutor_object_id,
             level=level,
             anchor_event_ids=tuple(dict.fromkeys((*anchor_event_ids, *positive))),
-        ))
+        )
+        if _derived_request is not None:
+            allow_derived = allows_derived(_derived_request)
+            owner = _derived_request.interlocutor_object_id
+        else:
+            # A direct, explicitly targeted lookup is independent of conversation assembly.
+            allow_derived = bool(context_object) or len(requested) <= 1
+            owner = context_object or (requested[0] if requested else None)
+        separate_owner = owner if not requested else None
+        # Older engines cannot search a specific person's derived material
+        # independently. Keep the ordinary search broad and use the local fallback.
+        semantic_derived = self.supports_derived and (
+            not separate_owner or getattr(self._backend, 'supports_derived_scope', False))
+        if getattr(self._backend, 'supports_derived', False):
+            if not allow_derived or not semantic_derived:
+                options['include_derived'] = False
+            elif separate_owner:
+                options['derived_object_id'] = separate_owner
+        trace = getattr(self._backend, 'recall_with_lanes', None)
+        if self.backend_quarantined(subject_id):
+            fragments = ()
+            if _trace is not None:
+                _trace['blocked'] = 'withdrawal'
+        elif _trace is not None and callable(trace):
+            fragments, _trace['lanes'] = trace(subject_id, query, **options)
+            fragments = tuple(fragments)
+        else:
+            fragments = tuple(self._backend.recall(subject_id, query, **options))
+        if _derived_request is not None:
+            fragments = tuple(x for x in fragments if visible_to_request(_derived_request, x))
+        if hasattr(store, 'current_fragments'):
+            fragments = store.current_fragments(subject_id, fragments)
+        elif self.supports_derived:
+            fragments = tuple(x for x in fragments if not x.event_id.startswith('insight:'))
         policy = getattr(store, 'withdrawal_policy', None)
         if policy and subject_id in policy.refs:
             fragments = tuple(item for item in fragments if policy.visible(subject_id, item))
@@ -114,18 +163,25 @@ class MemoryShell:
                     query_object_role=('interlocutor' if projected==interlocutor_object_id else 'involved')
                         if changed and projected in requested else item.query_object_role))
             fragments=tuple(combined.values())
+        fragments = tuple(readable_fragments(fragments))
         cap = len(fragments) if limit is None else max(0, limit)
         # 保留后端相关度不变，以归一化排名为基线，有限的反馈只改最终顺序。
+        if _trace is not None:
+            _trace['backend'] = type(getattr(self._backend, 'backend', self._backend)).__name__
+            _trace['before_feedback'] = [item.event_id for item in fragments]
         if adjustments:
             count = max(1, len(fragments))
             fragments = tuple(item for _, item in sorted(enumerate(fragments),
                 key=lambda pair: -(1 - pair[0] / count + adjustments.get(pair[1].event_id, 0))))
         result = list(fragments[:cap])
+        if _trace is not None:
+            _trace['after_feedback'] = [item.event_id for item in fragments]
         if store is not None:
             try:
                 quota = min(cap, max(1, int(cap * float(param('REFLECTION_RECALL_RATIO'))))) if cap else 0
-                insights = store.recall_insights(subject_id, query, context_object, quota,
-                                               allowed_objects=object_ids if not context_object else ())
+                insights = ()
+                if allow_derived and not semantic_derived and not self.backend_quarantined(subject_id):
+                    insights = tuple(readable_fragments(store.recall_insights(subject_id, query, owner, quota)))
                 if insights:
                     result = result[:max(0, cap - len(insights))]
                     # 在旧经历之间留少量新认识的位置，避免全放尾部后被组装预算裁掉。
@@ -135,7 +191,51 @@ class MemoryShell:
                     store.observe(subject_id, query, context_object, fragments)
             except Exception:
                 logging.getLogger(__name__).exception('reflection recall enrichment failed')
+        if _trace is not None:
+            _trace['returned_ids'] = [item.event_id for item in result]
         return tuple(result)
+
+    @property
+    def supports_derived(self):
+        return bool(getattr(self._backend, 'supports_derived', False) and param('REFLECTION_SEMANTIC_ENABLED'))
+
+    def sync_derived(self, subject_id, *, full=False):
+        """Index committed changes only. Failed acknowledgements remain pending."""
+        store = self.reflection_store
+        if not self.supports_derived or store is None or self.backend_quarantined(subject_id):
+            return {'status': 'unavailable'}
+        from jshi.reflection.retention import synchronize
+        with self._index_lock:
+            result = synchronize(store, self._backend, subject_id,
+                                 full=full or subject_id not in self._indexed)
+            self._indexed.add(subject_id)
+            return result
+
+    def investigate(self, subject_id, query, *, object_id=None, cutoff=None, limit=20):
+        """A missing read-only capability must never fall back to an ordinary query."""
+        fn = getattr(self._backend, 'investigate', None)
+        if not callable(fn) or self.backend_quarantined(subject_id):
+            return {'fragments': (), 'lanes': {}, 'errors': {'backend': 'unavailable'},
+                    'truncated': False, 'historical': False, 'cutoff': cutoff}
+        result = fn(subject_id, query, object_id=object_id, cutoff=cutoff, limit=min(60, max(1, limit)))
+        policy = getattr(self.reflection_store, 'withdrawal_policy', None)
+        safe = tuple(x for x in result['fragments'] if x.kind != 'reflection_insight'
+                     and not x.event_id.startswith('insight:')
+                     and (not policy or policy.visible(subject_id, x)))
+        safe = tuple(readable_fragments(safe))
+        if self.backend_quarantined(subject_id):
+            safe = ()
+        if len(safe) != len(result['fragments']):
+            return dict(result, fragments=safe, lanes={}, truncated=True)
+        return dict(result, fragments=safe)
+
+    def traced_candidates(self, request, *, derived_request=None):
+        trace = {}
+        fragments = self.recall(request.subject_id, request.query_text, object_ids=request.object_ids,
+                                interlocutor_object_id=request.interlocutor_object_id,
+                                level=request.level, limit=request.candidate_limit,
+                                _candidate_mode=True, _trace=trace, _derived_request=derived_request or request)
+        return fragments, trace
 
     def recall_candidates(self, request):
         """One bounded pool. Expansion belongs to the caller, never multiplies twice."""
@@ -143,7 +243,7 @@ class MemoryShell:
                            object_ids=request.object_ids,
                            interlocutor_object_id=request.interlocutor_object_id,
                            level=request.level, limit=request.candidate_limit,
-                           _candidate_mode=True)
+                           _candidate_mode=True, _derived_request=request)
 
     def prepare_recall(self, subject_id, query, object_id):
         """Explicit read-only backend capability; never falls back to reinforcing recall."""
@@ -153,7 +253,10 @@ class MemoryShell:
         if getattr(self,'person_links',None) is not None and self.person_links.links(subject_id):
             return (), {'__person_links__':'refresh_required'}
         fn = getattr(self._backend, 'prepare_recall', None)
-        return fn(subject_id, query, object_id) if callable(fn) else ((), {})
+        if not callable(fn):
+            return (), {}
+        fragments, versions = fn(subject_id, query, object_id)
+        return tuple(readable_fragments(fragments)), versions
 
     def validate_prepared(self, versions):
         if '__withdrawal__' in versions:
@@ -203,21 +306,19 @@ class MemoryShell:
         participants = {item.interlocutor} if item.interlocutor else set(item.objects.values())
         for row in rows:
             # A model may have interpreted an earlier observation later. Preserve that distinction.
-            label = "当时已有的现场认识" if row["known_at_cutoff"] else "稍后对这份材料的理解"
             for field in row["applied_fields"]:
                 detail = row.get("field_details", {}).get(field, {})
                 if field in seen_fields or set(detail.get("person_ids", row["person_ids"])) - participants:
                     continue
                 seen_fields.add(field)
-                value = row["changes"].get(field)
-                if value:
-                    notes.append((label, f"{field} · {value}"))
+                note = understanding(row["changes"].get(field), known=row["known_at_cutoff"])
+                if note and note not in notes and len('\n'.join([*notes, note])) <= 420:
+                    notes.append(note)
             if len(notes) >= 4:
                 break
         if not notes:
             return item
-        from jshi.situation.review import excerpt
-        context = excerpt("\n".join(f"【匠石{label}】{line}" for label, line in notes[:4]), 420)
+        context = "\n".join(notes[:4])
         return replace(item, text="\n".join(filter(None, (item.text, context))))
 
     def portrait(self, subject_id: str, object_id: str) -> dict | None:

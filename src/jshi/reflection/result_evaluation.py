@@ -1,7 +1,8 @@
 """自省结果的去留判断。评价方返回建议，持久层独立检查来源、容量和写入范围。"""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 
 from jshi.core.params import reflection_param as param
 from jshi.skill.base import SkillError
@@ -9,7 +10,7 @@ from .memory_store import dump
 from .port import IntrospectionAnswer
 from .thoughts import PressureComparisonThought
 
-EXPERIENCE_OUTLETS = ('personal_experience', 'person_experience')
+EXPERIENCE_OUTLETS = ('personal_experience', 'person_experience', 'place_experience')
 RETAINED_OUTLETS = ('memory', *EXPERIENCE_OUTLETS)
 
 
@@ -21,6 +22,7 @@ class RetentionDecision:
     outlets: dict[str, tuple[str, ...]]
     reasons: dict[str, str]
     standard: str
+    choices: dict[str, dict] = field(default_factory=dict)
 
     def validate(self, visible, *, update_standard):
         expected = set(visible)
@@ -65,7 +67,7 @@ class ReflectionResultEvaluator:
                 and isinstance(item.get('relation'), str) and item['relation'].strip()]
 
     def compare(self, sample, previous_standard, update_standard, ask):
-        actors, sources = {}, {}
+        actors, sources, places = {}, {}, {}
         samples = []
         codes = {}
         for row in sample:
@@ -76,6 +78,8 @@ class ReflectionResultEvaluator:
             actor = item.get('person_scope')
             if actor:
                 entry['person'] = actors.setdefault(actor, f'P{len(actors) + 1}')
+            if item.get('place_id'):
+                entry['place'] = places.setdefault(item['place_id'], f'L{len(places) + 1}')
             entry['sources'] = [sources.setdefault(ref, f'E{len(sources) + 1}') for ref in item['source_ids']]
             if item.get('evidence_excerpts'):
                 entry['excerpts'] = {sources[ref]: excerpt for ref, excerpt in item['evidence_excerpts'].items()}
@@ -95,6 +99,28 @@ class ReflectionResultEvaluator:
                 entry['content'] = entry['content'][:budget // 6]
                 entry['relation'] = entry['relation'][:budget // 6]
                 entry['partial'] = True
+        prior = {}
+        if not incomplete and sample and 'budget' in sample[0]:
+            refs = []
+            extended = dict(payload, budget=sample[0]['budget'], existing=refs)
+            if len(dump(extended)) <= budget:
+                payload = extended
+                for old in sample[0]['existing']:
+                    code = f'R{len(refs) + 1}'
+                    actor = old.get('object_id')
+                    entry = dict(id=code, content=old['content'], bytes=old['bytes'],
+                                 sources=[sources.setdefault(ref, f'E{len(sources) + 1}') for ref in old['source_ids']])
+                    if actor:
+                        entry['person'] = actors.setdefault(actor, f'P{len(actors) + 1}')
+                    if old.get('place_id'):
+                        entry['place'] = places.setdefault(old['place_id'], f'L{len(places) + 1}')
+                    if old.get('valid_until'):
+                        entry['valid_until'] = datetime.fromtimestamp(old['valid_until']).astimezone().isoformat(timespec='minutes')
+                    refs.append(entry)
+                    if len(dump(payload)) > budget:
+                        refs.pop()
+                        break
+                    prior[code] = (old['id'], old['created'])
         answer = ask(payload)
 
         def resolve(values):
@@ -106,7 +132,8 @@ class ReflectionResultEvaluator:
         if any(not isinstance(r, dict) or not isinstance(r.get('id'), str) or r['id'] not in codes
                for r in reasons) or len(reasons) != len(codes):
             raise SkillError('invalid retention reasons')
-        outlets = {}
+        outlets, choices, claimed = {}, {}, set()
+        locations = {row['id']: row['item'].get('place_id') for row in sample}
         people = {row['id']: row['item'].get('person_scope') for row in sample}
         for item in answer['outlets']:
             if not isinstance(item, dict):
@@ -115,13 +142,34 @@ class ReflectionResultEvaluator:
             kinds = item.get('kinds')
             if (ident in outlets or not isinstance(kinds, list)
                     or any(not isinstance(kind, str) for kind in kinds)
-                    or ('person_experience' in kinds and not people[ident])):
+                    or ('person_experience' in kinds and not people[ident])
+                    or ('place_experience' in kinds and not locations[ident])):
                 raise SkillError('invalid or unscoped reflection outlet')
+            targets = item.get('replace', [])
+            if (not isinstance(targets, list)
+                    or any(type(item.get(flag, False)) is not bool for flag in ('important','correction'))
+                    or not isinstance(item.get('valid_until',''), str)
+                    or any(not isinstance(k, str) or k not in prior or k in claimed for k in targets)
+                    or len(set(targets)) != len(targets) or (targets and 'memory' not in kinds)
+                    or (item.get('correction') and not targets)):
+                raise SkillError('invalid replacement targets')
+            claimed.update(targets)
+            choice = {'important': item.get('important') is True, 'correction': item.get('correction') is True,
+                      'replace': [prior[k] for k in targets]}
+            if item.get('valid_until'):
+                try:
+                    expiry = datetime.fromisoformat(item['valid_until'])
+                    if expiry.tzinfo is None:
+                        raise ValueError
+                    choice['valid_until'] = expiry.timestamp()
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise SkillError('invalid memory expiry') from exc
+            choices[ident] = choice
             outlets[ident] = tuple(kinds)
         decision = RetentionDecision(
             ordered=resolve(answer['ordered_ids']), admit=resolve(answer['admit_ids']),
             discard=resolve(answer['discard_ids']),
-            outlets=outlets,
+            outlets=outlets, choices=choices,
             reasons={codes[r['id']]: r.get('reason') for r in reasons}, standard=answer['standard'])
         decision.validate(codes.values(), update_standard=update_standard)
         if incomplete and (decision.admit or decision.discard):

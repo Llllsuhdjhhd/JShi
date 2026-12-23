@@ -13,7 +13,7 @@
  }
  const el=(tag,text)=>{const n=document.createElement(tag);if(text)n.textContent=text;return n;};
  async function request(data){const r=await fetch('/model-settings',data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{});const value=await r.json();if(!r.ok)throw Error(value.error||'保存未成功');return value;}
- const effortLabel=value=>({off:'直接回答（不思考）',minimal:'少量思考',low:'适度思考',medium:'中等思考',high:'高（high）',max:'最高（max）'}[value]||'思考程度未提供');
+ const effortLabel=value=>({off:'直接回答（不思考）',minimal:'少量思考',low:'适度思考',medium:'中等思考',high:'高（high）',max:'最高（max）',native_low:'原生低 · low',xhigh:'原生超高 · xhigh'}[value]||'思考程度未提供');
  const effortOptions=(service,model,row)=>service==='mlx'&&row?.mlx_efforts?row.mlx_efforts:state.services[service]?.efforts?.[model];
  const actualModelText=r=>{const c=r.profile?.choices?.[0],native=effortOptions(c?.service,c?.model,r)?.[r.effective_effort];return r.label+'：'+r.current+' · '+(native||effortLabel(r.effective_effort))+(r.last?.model?'；最近调用 '+r.last.model:'');};
  function fillEfforts(select,service,model,current,inherit=false,row=null){
@@ -44,7 +44,7 @@
   const key=el('input');key.type='password';key.autocomplete='new-password';key.style.width='100%';
   const keyLabel=el('label','API Key');keyLabel.append(key);conversation.append(keyLabel);
   const hint=el('p');hint.className='tip';conversation.append(hint);
-  const effort=el('select');for(const [v,t] of [['off','直接回答'],['minimal','少量思考'],['low','适度思考'],['high','深入思考']])effort.append(new Option(t,v));effort.value=profile.effort||'off';
+  const effort=el('select');
   const effortLabel=el('label','回答时的思考程度');effortLabel.append(effort);conversation.append(effortLabel);
   const advanced=el('details');advanced.append(el('summary','高级：API地址'));
   const endpoint=el('input');endpoint.style.width='100%';advanced.append(endpoint);conversation.append(advanced);
@@ -54,7 +54,9 @@
    keyLabel.style.display=value?.service==='mlx'?'none':'';advanced.hidden=value?.service==='mlx';
    key.value='';key.disabled=!s||value?.service==='mlx';key.placeholder=s?.has_key?'已配置，留空保留；更换时填写新Key':'粘贴所选服务的API Key';
    endpoint.value=s?.endpoint||'';endpoint.disabled=!s;
-   fillEfforts(effort,value?.service,value?.model,value?.service==='mlx'?'off':effort.value);
+   const first=s?.defaults?.chat?.[value?.model];
+   fillEfforts(effort,value?.service,value?.model,changed?first:
+    value?.service==='mlx'&&!profile.effort_explicit?'off':profile.effort||first);
    effort.disabled=!s;
    hint.textContent=value?.service==='mlx'?'先运行 tools/start_mlx_chat.sh 加载模型。服务仅监听本机，自动复用提示词前缀。':value?.service==='qwen'?'填百炼北京地域的API Key。地址已预填；业务空间专用地址在高级设置修改。轻量思考预算512 token。':s?.has_key?'密钥已保存，不用重复填写。':s?'填写所选服务的密钥，地址已预填。':'保留启动配置，无需填写密钥。';
   }
@@ -75,6 +77,7 @@
   };const saveRow=el('div');saveRow.className='model-save-row';saveRow.append(save);conversation.append(saveRow);
   const overrides=el('details');overrides.className='model-card model-advanced';
   overrides.append(el('summary','按用途单独设置'));
+  overrides.append(el('p','本机千问 4 的原生低、高、超高由模型分配思考量。限量档最多使用 128 或 256 个思考 token。DeepSeek 可关闭或选低、高、最高。各档还受本次输出总量和等待时间限制。'));
   for(const [name,row] of Object.entries(state.rows)){
    const section=el('div');section.className='purpose-row';
    const heading=el('div',row.label);heading.className='purpose-name';section.append(heading);
@@ -83,18 +86,28 @@
    const choice=row.profile?.choices?.[0];
    if(!row.inherited&&choice){const value=choice.service+'|'+choice.model;if(![...model.options].some(o=>o.value===value))model.append(new Option(choice.model,value));model.value=value;}
    const thought=el('select');thought.setAttribute('aria-label',row.label+'思考程度');
-   for(const [v,t] of [['','跟随默认思考程度'],['off','直接回答'],['minimal','少量思考'],['low','适度思考'],['high','深入思考']])thought.append(new Option(t,v));
-   const thoughtModel=choice||state.global_profile?.choices?.[0];
-   fillEfforts(thought,thoughtModel?.service,thoughtModel?.model,row.inherited?'':(row.effective_effort??row.profile.effort),true,row);
-   model.onchange=()=>{const parts=model.value.split('|'),base=state.global_profile?.choices?.[0];fillEfforts(thought,parts[0]||base?.service,parts[1]||base?.model,thought.value,true,row);};
-   const actual=el('small',actualModelText(row));
+   const baseChoice=state.global_profile?.choices?.[0];
+   function refreshLevels(initial){
+    const selected=model.value?model.value.split('|'):[baseChoice?.service,baseChoice?.model];
+    const [service,id]=selected;
+    const fallback=state.services[service]?.defaults?.[name]?.[id];
+    const current=initial&&!row.inherited?(row.effective_effort??row.profile.effort):model.value?fallback:'';
+    fillEfforts(thought,service,id,current,!model.value,row);
+    if(!model.value&&thought.options.length){
+     thought.options[0].textContent=row.inherited?'沿用配置 · '+(effortOptions(service,id,row)?.[row.effective_effort]||effortLabel(row.effective_effort)):'恢复默认思考程度';
+    }
+   }
+   refreshLevels(true);
+   model.onchange=()=>refreshLevels(false);
+   const actual=el('small',actualModelText(row)+(name==='introspection'?'。后台复查回忆与经历，默认开启思考。':''));
    const button=el('button','保存');button.className='save-purpose';
    button.onclick=async()=>{button.disabled=true;try{
     const base=state.global_profile?.choices?.[0];let selected=model.value?{service:model.value.split('|')[0],model:model.value.slice(model.value.indexOf('|')+1)}:base;
     if(thought.value&&!selected)throw Error('请先选择默认模型，再单独设置思考程度');
     const custom=Boolean(model.value||thought.value);
-    const effort=thought.value||(selected?.service==='mlx'?'off':state.global_profile?.effort||'low');
-    state=await request({name,profile:custom?{choices:[selected],effort,effort_explicit:true}:{choices:[]}});
+    const effort=thought.value||state.services[selected?.service]?.defaults?.[name]?.[selected?.model];
+    const choices=!model.value&&thought.value?state.global_profile.choices:[selected];
+    state=await request({name,profile:custom?{choices,effort,effort_explicit:true,scope:name}:{choices:[]}});
     render();status.textContent=row.label+'已保存';
    }catch(e){status.textContent=e.message;}finally{button.disabled=false;}};
    section.append(model,thought,button,actual);overrides.append(section);

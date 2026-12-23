@@ -227,3 +227,35 @@ def test_read_rejects_wrong_key_damage_or_extra_files(profile, tmp_path):
     (p.package / 'key').write_bytes(b'unexpected')
     with pytest.raises(ValueError, match='额外文件'):
         read_experience(p.package, p.key)
+
+
+@pytest.mark.parametrize('scope,owner', [('self','s'),('place','private-place')])
+def test_reflection_excerpt_uses_the_requested_scope_receipt(profile, scope, owner):
+    p = profile
+    from jshi.reflection.person_review import pending, review
+    outlet = 'personal_experience' if scope == 'self' else 'place_experience'
+    with prepare_space(p.root, subject_id='s'):
+        p.memory.situation = SituationStore(p.root / 'subject.sqlite3')
+        item = dict(id='accepted', source_ids=['frame-1'], place_id='private-place',
+                    object_id='private-person', content='待更新')
+        with p.memory.connect() as db:
+            from jshi.core.evidence import origin
+            db.execute('INSERT INTO insights(subject,id,payload,bytes,created,outlets,origin) VALUES(?,?,?,?,?,?,?)',
+                       ('s','accepted',json.dumps(item),20,103,json.dumps([outlet]),json.dumps(origin(p.memory.path))))
+        host = SimpleNamespace(store=p.memory, process=SimpleNamespace(situation=p.memory.situation),
+            checkpoint=lambda:None, ask=lambda *args:{'operations':[dict(op='add',target='',effect='none',
+                value='reusable',reason='另一项经验',sources=['E1'],content='先确认开放时间',
+                distinct_from=['A1'] if scope == 'place' else [])]})
+        review(host, 's', pending(host, 's')['external'])
+        with p.memory.connect() as db:
+            ident = db.execute("SELECT entry_id FROM experience_versions WHERE scope=? AND content='先确认开放时间'",
+                               (scope,)).fetchone()[0]
+            db.execute("UPDATE person_review_receipts SET origin='reflection' WHERE source_key='accepted'")
+    with pytest.raises(ValueError, match='来源'):
+        export(p, entries=[ident])
+    with p.memory.connect() as db:
+        db.execute("UPDATE person_review_receipts SET origin=? WHERE source_key='accepted' AND person=?",
+                   ('reflection:' + scope, owner))
+    assert export(p, entries=[ident])['exported'] == 1
+    row, = read_experience(p.package,p.key)['entries']
+    assert row['scope'] == scope and row['source_ids'] == ['frame-1'] and 'private-' not in str(row)

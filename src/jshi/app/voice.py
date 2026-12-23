@@ -25,6 +25,7 @@ from jshi.core.envelope import InputEnvelope, InputPart, SceneUtterance, Speaker
 from jshi.core.params import VOICE_INPUT_PAUSE_MS, VISUAL_TURN_IDLE_SECONDS
 from jshi.core.inputpack import pack_input, packet
 from jshi.models import ResponseItem, ResponsePlan
+from jshi.models.review_budget import resource_snapshot
 from jshi.recognition import ObjectProfile, new_object_id
 from jshi.subject.domain import HistoryKind, HistoryRecord
 from jshi.voice.cloud_alignment import attribution_scope
@@ -91,6 +92,12 @@ class MainTurnQueue(asyncio.Queue):
     def all_can_merge(self, envelope):
         group = self.group(envelope)
         return all(self.group(item) == group for item, _ in self._queue)
+
+
+def _note_review_input(process):
+    executor = getattr(process, 'reflection_executor', None)
+    if executor is not None:
+        executor.note_input()
 
 
 class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMixin, WaiterReviewMixin):
@@ -232,6 +239,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self.jev_scene_calls = deque(maxlen=24)
         self.interaction_feedback = InteractionFeedback()
         self.reply_input_ids = {}
+        self._reply_origins = {}
         from jshi.voice.slow_work import SlowWork
         self.slow_work = SlowWork()
         self.slow_ack_owners = {}
@@ -905,6 +913,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 return
             at = receipt.get('received_at_ms', typed_wall)
             iid = uuid4().hex
+            _note_review_input(self.process)
+            self.record('response_input', {'input_id': iid, 'channel': 'typed', 'received_at_ms': at})
             self.slow_work.begin_review((iid,))
             self._schedule_waiter_reviews(retry=True)
             start = max((u.end_ms for u in self.scene), default=0)
@@ -988,7 +998,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         cluster = next((c for c, e in self.identities.clusters.items() if e.object_id == speaker.object_id), '')
         start = 10**12
         await self.accept(Transcript(text, speaker.track_id, start, start + 1, True,
-            speaker_cluster_id=cluster, identity_tentative=speaker.method == 'voice_continuity', identity_note='文字输入，没有对应音频'))
+            speaker_cluster_id=cluster, identity_tentative=speaker.method == 'voice_continuity', identity_note='文字输入，没有对应音频'),
+            typed_input=True)
 
     async def apply_rename(self, object_id, name, accept: bool) -> None:
         pending = self.pending_rename
@@ -1014,8 +1025,20 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         await self.emit('speaker', **asdict(evidence))
         await self.emit('renamed', object_id=object_id, previous=pending[1], label=evidence.label)
 
+    def _remember_reply_origin(self, key, prompt_id, versions):
+        # Delivery can race a later ASR correction. Keep the versions that
+        # produced the decision outside the material for subsequent models.
+        origin = {'source_versions': dict(versions)}
+        if prompt_id:
+            origin['prompt_activity_id'] = prompt_id
+        self._reply_origins[key] = origin
+        if len(self._reply_origins) > 64:
+            self._reply_origins.pop(next(iter(self._reply_origins)))
+
     def record(self, event_type: str, payload: dict) -> None:
         from jshi.voice.diagnostics import DIAGNOSTIC_EVENTS, diagnostic_log
+        if event_type == 'response_input':
+            payload = dict(payload, resources=resource_snapshot())
         path = getattr(self.process.repository, 'path', None)
         if event_type in DIAGNOSTIC_EVENTS and path is not None:
             diagnostic_log(path.parent/'voice_diagnostics.jsonl').write({
@@ -1146,7 +1169,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 delivery_brief(
                     self.dialogue.clean(snapshot, subject=self.subject_id), target=target))
 
-    async def accept(self, transcript, *, asr_received_mono=None, asr_received_at_ms=None, online_identity_ms=0) -> None:
+    async def accept(self, transcript, *, asr_received_mono=None, asr_received_at_ms=None, online_identity_ms=0, typed_input=False) -> None:
         if self.closed:
             return
         generation = self.input_generation
@@ -1189,6 +1212,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         previous = self.speech_input_at.get(speech_key, self.last_input_at)
         gap_before = max(0, received - previous) if previous else 0
         self.last_input_at = received
+        _note_review_input(self.process)
         self.speech_input_at.pop(speech_key, None)
         self.speech_input_at[speech_key] = self.last_input_at
         while len(self.speech_input_at) > 128:
@@ -1196,6 +1220,9 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         if transcript.final:
             iid = transcript.input_id or uuid4().hex
             if iid not in self.input_records:
+                self.record('response_input', {'input_id': iid,
+                    'channel': 'typed' if typed_input else 'voice', 'received_at_ms': received_wall,
+                    **({} if typed_input else {'start_ms': transcript.start_ms, 'end_ms': transcript.end_ms})})
                 self.slow_work.begin_review((iid,))
                 self._schedule_waiter_reviews(retry=True)
                 transcript = replace(transcript, input_id=iid)
@@ -1506,6 +1533,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             self.stamp_pipeline(first_id, speech_audio_duration_ms=transcript.end_ms-transcript.start_ms,
                 **{k:v for k,v in receipt.items() if k in {'audio_start_received_at_ms','audio_end_received_at_ms'} and v is not None})
         if not cosmetic and generation == self.input_generation:
+            _note_review_input(self.process)
             self.slow_work.begin_review((first_id,), force=True)
         # Publish the merged text and retire its component rows before yielding to archive I/O.
         for _, row in rows[1:]:
@@ -1517,6 +1545,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self.dialogue.revise_input(self.subject_id, ids, transcript.text)
         correction = '【语音识别修订】此前转写“' + ' / '.join(old) + '”应为“' + transcript.text + '”；同一段声音的文字修正，不是新发言，不据此改变人物归属。'
         self.record('voice_asr_revision', {'input_ids': ids, 'previous': old,
+            'revision_version': first.get('revision_version', 0),
             'text': transcript.text, 'start_ms': transcript.start_ms, 'end_ms': transcript.end_ms})
         states = {self.answer_status.get(key) for key, owned in self.reply_input_ids.items()
                   if set(ids).intersection(owned) and key not in self.retired_turns}
@@ -2239,7 +2268,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         contact = next((x for x in batch if x.source == 'visual_contact'), None)
         return envelope_sources.initiative_envelope(
             self.session_id, self.subject_id, contact=contact, voice_delivery=True,
-            delivery_context=self.dialogue.note(self.subject_id, session=self.session_id, session_only=bool(contact)),
+            **self.dialogue.delivery_fields(self.subject_id, session=self.session_id, session_only=bool(contact)),
             wake_context=review_reason(batch, conversation_active=self.conversation_active()))
 
     async def _autonomous_turns(self):
@@ -2299,7 +2328,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                         mode = tool_mode(self.conversation_active(person.object_id))
                         envelope = envelope_sources.tool_envelope(
                             self.session_id, replace(person, method='tool_recipient'), ids,
-                            voice_delivery=True, delivery_context=self.dialogue.note(self.subject_id),
+                            voice_delivery=True, **self.dialogue.delivery_fields(self.subject_id),
                             mode=mode, wake_context='沿当前交谈交代结果。' if mode == 'conversation' else
                             '内部事项变化；上次交谈对象不证明当前在场，结合现场决定告知或暂缓。')
                         break
@@ -3508,6 +3537,9 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         recipient = selected[0].speaker.object_id
         key = 'ack-' + envelope.input_id
         self.reply_input_ids[key] = [u.input_id for u in selected]
+        prompt_id = call.get('prompt_activity_id')
+        if prompt_id in self._reply_origins:
+            self._remember_reply_origin(key, prompt_id, self._reply_origins[prompt_id]['source_versions'])
         self.voice_timings[key] = (monotonic(), {'route': 'waiting_ack'})
         self._bind_expression(call, key)
         call['waiting_ack_started'] = True
@@ -3724,7 +3756,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                         speaker = SpeakerEvidence("scene", self.scene_id, "语音现场", "unknown", "voice_scene")
                     envelope = replace(envelope, current_utterances=current,
                         utterances=current, speaker=speaker,
-                        delivery_context=self.dialogue.note(self.subject_id,
+                        **self.dialogue.delivery_fields(self.subject_id,
                             cutoff=min((u.received_at_ms for u in current if u.received_at_ms is not None), default=time()*1000),
                             exclude={u.input_id for u in current} | self.process.pending_scene.input_ids(self.subject_id)),
                         voice_delivery=True,
@@ -3824,6 +3856,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             'visual_field_anchor': judgment.envelope.visual_field_anchor,
             'route': 'self_reply',
         }
+        self._remember_reply_origin(claim['turn_key'], claim['activity_id'], judgment.source_versions)
         await self._direct_reply(text, object_id, epoch, judgment.envelope, tuple(judgment.utterances), call,
                                  still_current=can_start)
 
@@ -4117,6 +4150,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             return paused_id
 
     async def _start_plan(self, items, object_id, epoch, turn_key) -> None:
+        origin = self._reply_origins.get(turn_key, {})
         binding = self.covering_expressions.get(turn_key)
         metrics = self.voice_timings.get(turn_key, (None, {}))[1]
         if metrics.get('route') == 'self_reply':
@@ -4195,6 +4229,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         if not (busy and prior):
             self.dialogue.plan(self.subject_id, key, self.session_id,
                                [segment for item in items for segment in sentences(item.text)],
+                               input_ids=self.reply_input_ids.get(turn_key, ()),
                                hide_until_played=hide, owner='' if provisional else object_id)
         if busy:
             self.record('voice_answer_deferred', {'reason': 'player_busy', 'turn_key': turn_key,
@@ -4246,12 +4281,20 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             row = asdict(item)
             row['target_labels'] = [self.reply_target_name(target) for target in item.target_ids]
             reply_items.append(row)
-        await self.emit("reply", reply_id=d.reply_id, text=text, paused=self.pending_voice,
+        inputs = list(self.reply_input_ids.get(turn_key, ()))
+        sent = await self.emit("reply", reply_id=d.reply_id, text=text, paused=self.pending_voice,
                         reply_kind=reply_kind, sent_at_ms=reply_sent_at_ms,
-                        input_ids=list(self.reply_input_ids.get(turn_key, ())),
+                        input_ids=inputs,
                         turn_key=list(turn_key),
                         generated_at_ms=self.voice_timings.get(turn_key, (None, {}))[1].get('reply_ready_at_ms'),
                         items=reply_items)
+        if inputs:
+            self.record('response_delivery', {
+                **origin,
+                'input_ids': inputs, 'reply_id': d.reply_id, 'medium': 'audio',
+                'segments': len(d.texts), 'state': 'sent' if sent else 'unsent',
+                'kind': ('early_reply' if provisional else 'waiting_ack' if reply_kind == 'waiting_ack'
+                         else 'self_reply' if metrics.get('route') == 'self_reply' else 'main')})
         if self.closed or self.output_disconnected or not self.delivery.accepts(d.reply_id):
             self._expression_receipt(turn_key)
             return
@@ -4702,6 +4745,19 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
     text_jev_error = ''
     text_jev_writer = None
     active_conversation = None
+    executor = getattr(process, 'reflection_executor', None)
+    if executor is not None:
+        async def host_reviews(app):
+            # A pure text page has no VoiceConversation. A connected voice
+            # session adds its own finer-grained busy callback to this worker.
+            token = executor.start(subject_id, lambda: registry_busy or (
+                captures.active is not None and active_conversation is None))
+            try:
+                yield
+            finally:
+                await asyncio.to_thread(executor.detach, token, wait=True)
+
+        app.cleanup_ctx.append(host_reviews)
     model_notice_sink = None
     model_status_sink = None
     if personal_speakers is None:
@@ -4763,6 +4819,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             judge.capability_process = process
             judge.capability_activity = 'jev-'+envelope.input_id
             judge.capability_refs = (envelope.input_id,)
+            judge.capability_session_id = envelope.session_id
         from jshi.core.person_names import known_names, visual_labels
         field_labels = visual_labels(process.profiles, codes) if visual else {}
         packed = await asyncio.to_thread(packet, envelope, visual, subject_id, label=field_labels.get)
@@ -4842,7 +4899,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         entry.update(input_prepare_ms=record['input_prepare_ms'], jev_ms=record['ms'],
                      jev_fallback=fallback, jev_failure_kind=record['failure_kind'])
         return replace(envelope, jev_calls=(record,), current_utterances=(utterance,), entry_timing=entry,
-                       delivery_context=dialogue.note(subject_id, exclude={envelope.input_id} | process.pending_scene.input_ids(subject_id)))
+                       **dialogue.delivery_fields(subject_id, exclude={envelope.input_id} | process.pending_scene.input_ids(subject_id)))
 
     async def flush_text_jev():
         nonlocal text_jev_error, text_jev_writer
@@ -5292,19 +5349,19 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             text_page.wakes.finish(batch, success=True, quiet=True)
             return web.json_response({'reply': ''})
         page_context = '当前页面可交付文字；人物选择不证明仍在场，结合现场决定是否发起。'
-        delivery_context = dialogue.note(subject_id, session='web-text', session_only=bool(contact))
+        delivery = dialogue.delivery_fields(subject_id, session='web-text', session_only=bool(contact))
         screen_avatar = payload.get('screen_avatar') is True or bool(phone_displays.target())
         if ids:
             recipient = SpeakerEvidence('tool-recipient', owner, person.label, 'recognized', 'tool_recipient')
             envelope = envelope_sources.tool_envelope(
                 'web-initiative', recipient, ids, mode=tool_mode(active),
                 wake_context=('沿当前交谈交代结果。' if active else page_context) + '\n',
-                delivery_context=delivery_context, screen_avatar=screen_avatar)
+                **delivery, screen_avatar=screen_avatar)
         else:
             envelope = envelope_sources.initiative_envelope(
                 'web-initiative', subject_id, contact=contact,
                 wake_context=review_reason(batch, conversation_active=active) + '\n' + page_context,
-                delivery_context=delivery_context, screen_avatar=screen_avatar)
+                **delivery, screen_avatar=screen_avatar)
         registry_busy = initiative_processing = True
         initiative_cancelled = False
         success = False
@@ -5390,6 +5447,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         if captures.active or registry_busy:
             raise web.HTTPConflict(text='正在处理其他会话，请稍后再发送')
         registry_busy = True
+        _note_review_input(process)
         text_page.interactions[profile.object_id] = monotonic()
         text_page.wakes.note_activity()
         quick_reply = ''
@@ -5408,6 +5466,18 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                 screen_avatar=payload.get('screen_avatar') is True or bool(phone_displays.target()),
                 entry_timing={'received_mono':received_mono, 'received_at_ms':received_at_ms,
                               'source':'web_text'})
+            process.repository.add_history(HistoryRecord(subject_id=subject_id, kind=HistoryKind.FACT,
+                event_type='response_input', content={'session_id': envelope.session_id,
+                    'resources': resource_snapshot(),
+                    'input_id': envelope.input_id, 'channel': 'web_text', 'received_at_ms': received_at_ms}))
+            def delivery_receipt(state, *, ack=False, mode=''):
+                process.repository.add_history(HistoryRecord(subject_id=subject_id, kind=HistoryKind.FACT,
+                    event_type='response_delivery', source_ids=(envelope.input_id,),
+                    content={'session_id': envelope.session_id, 'input_ids': [envelope.input_id],
+                             'source_versions': {envelope.input_id: 0},
+                             'prompt_activity_id': 'jev-'+envelope.input_id,
+                             'medium': 'text', 'state': state, 'response_mode': mode,
+                             'kind': 'waiting_ack' if ack else 'self_reply' if quick_reply else 'main'}))
             from jshi.voice.name_spelling import confirm_spelling
             ids = VoiceIdentities.for_process(process, subject_id, envelope.session_id)
             clarified = await asyncio.to_thread(confirm_spelling, state, subject_id, envelope.session_id,
@@ -5524,12 +5594,18 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             job = asyncio.create_task(run_turn())
             if streaming:
                 job.add_done_callback(lambda _: events.put_nowait({'type':'finished'}))
+                answer_sent = False
                 try:
                     while True:
                         event = await events.get()
                         if event['type']=='finished':
                             break
                         await response.write((json.dumps(event,ensure_ascii=False)+'\n').encode())
+                        if event['type'] == 'waiting_ack':
+                            delivery_receipt('sent', ack=True)
+                        elif event['type'] == 'reply' and event.get('reply'):
+                            delivery_receipt('sent', mode=event['mode'])
+                            answer_sent = True
                         if quick_reply and event['type'] == 'reply':
                             delivery = '服务端已写入响应流'
                     result = await asyncio.shield(job)
@@ -5545,6 +5621,8 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                         'activity_id':str(getattr(result,'activity_id','') or getattr(getattr(result,'activity',None),'id','')),
                         'timing':asdict(result.timing) if result.timing else None}
                     await response.write((json.dumps(event,ensure_ascii=False,default=str)+'\n').encode())
+                    if not answer_sent and getattr(result, 'route', '') != 'control':
+                        delivery_receipt('sent' if event['reply'] else 'no_text', mode=event['mode'])
                     delivery = '服务端已写入响应流'
                     await response.write_eof()
                 except (ConnectionError, asyncio.CancelledError):
@@ -5573,6 +5651,8 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                 'label': profile.label, 'activity_id': str(getattr(result,'activity_id','') or getattr(getattr(result,'activity',None),'id',''))},
                 headers={'Cache-Control': 'no-store'})
             delivery = '文字已安排随网页响应发送'
+            if getattr(result, 'route', '') != 'control':
+                delivery_receipt('queued' if reply else 'no_text', mode=result.response_plan.mode)
             return response
         finally:
             model_notice_sink = None

@@ -5,6 +5,32 @@ from threading import RLock
 from time import monotonic
 
 
+def map_picture(pictures, ref, role, *, frame='', target='', region=None, captured=None):
+    """Keep the source of each attachment outside the request sent to the model."""
+    if pictures is None:
+        return
+    sources = pictures.setdefault(ref, [])
+    source = dict(ref=ref, role=role, frame=frame, target=target,
+                  region=list(region) if region is not None else None, captured=captured)
+    if source not in sources:
+        sources.append(source)
+
+
+def sent_pictures(parts, pictures):
+    """Use the final request bytes. One attachment can represent multiple source frames."""
+    for part in parts:
+        if part.get('kind') != 'image':
+            continue
+        url = part.get('image_url') or ''
+        if not url.startswith('data:image/') or ';base64,' not in url:
+            continue
+        sources = pictures.get(part.get('reference'))
+        if sources:
+            data = base64.b64decode(url.partition(';base64,')[2], validate=True)
+            for source in sources:
+                yield {**source, 'data': data}
+
+
 class MainImageGate:
     def __init__(self):
         self.seen = {}
@@ -12,7 +38,7 @@ class MainImageGate:
         self.last_recalled = {}
 
     def prepare(self, parts, *, subject, context, allowed, store, force=False, recalled_allowed=False,
-                delivered_overviews=None, delivered_recent=None, max_images=None):
+                delivered_overviews=None, delivered_recent=None, max_images=None, pictures=None):
         selected, tokens, references = [], [], []
         local = {}
         used_bytes = 0
@@ -64,6 +90,9 @@ class MainImageGate:
                         label = f'{alias} · {label}'
                         part = {**part, 'view_code': alias}
                     recipients.append(part)
+                ref = duplicate['reference'] if duplicate is not None else f'M{len(local)+1}'
+                map_picture(pictures, ref, role, frame=reference, target=part.get('target', ''),
+                             region=part.get('region'), captured=part.get('handoff_at', part.get('captured')))
                 if duplicate is not None:
                     if label not in duplicate['label']:
                         duplicate['label'] += ' / ' + label
@@ -73,8 +102,7 @@ class MainImageGate:
                     tokens.append(token)
                 if reference and role=='current':
                     references.append(reference)
-                number = len(local)+1
-                selected.append({'kind':'image', 'reference':f'M{number}', 'label':label, 'role':role,
+                selected.append({'kind':'image', 'reference':ref, 'label':label, 'role':role,
                                  'image_url':'data:image/jpeg;base64,' + base64.b64encode(data).decode()})
                 local[token] = selected[-1]
         if omitted:
@@ -139,7 +167,7 @@ def focus_hint(frames):
     return {'kind': 'media_status', 'focus_hint': True, 'text': text + focus_save_hint(frames)}
 
 
-def focus_feedback(parts, response, frames, store, subject):
+def focus_feedback(parts, response, frames, store, subject, *, pictures=None):
     """Return one follow-up input for a pure inspection, bound to the presented frame."""
     from datetime import datetime
 
@@ -173,7 +201,10 @@ def focus_feedback(parts, response, frames, store, subject):
         inputs.append({'kind': 'media_status', 'text': f'本次细看未取得局部：{exc.args[0]}。请按已有材料回应原问题。'})
     else:
         when = datetime.fromtimestamp(captured).astimezone().strftime('%Y-%m-%d %H:%M:%S')
-        inputs.append({'kind': 'image', 'role': 'focus_detail',
+        ref = f"M{1 + sum(p.get('kind') == 'image' for p in inputs)}"
+        map_picture(pictures, ref, 'focus_detail', frame=frames[action], target=fields[4],
+                     region=box, captured=captured)
+        inputs.append({'kind': 'image', 'role': 'focus_detail', 'reference': ref,
                        'label': f'{label}的局部（{fields[4]}），拍摄于{when}，与对应全图为同一帧。',
                        'image_url': 'data:image/jpeg;base64,' + base64.b64encode(crop).decode()})
         inputs.append({'kind': 'media_status', 'focus_feedback': True, 'text': '本轮细看已完成，请结合局部和全图回应原问题。' + focus_save_hint(frames)})

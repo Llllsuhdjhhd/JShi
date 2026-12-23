@@ -35,6 +35,8 @@ class RecallRequestContext:
     policy_version: str = "recall-flow-v1"
     mode: int = 2
     selected_limit: int | None = None
+    original_input: str = ""
+    single_speaker_input: bool = True
 
 
 @dataclass(frozen=True)
@@ -49,6 +51,9 @@ class RecallCandidateBatch:
     query_runs: tuple[Mapping[str, object], ...] = ()
     skipped: tuple[tuple[str, str], ...] = ()
     truncated: bool = False
+    lineage: tuple[Mapping[str, object], ...] = ()
+    assembly: Mapping[str, object] = field(default_factory=dict)
+    input_text: str = ""
     invalidated_ids: tuple[str, ...] = ()  # Source invalidations survive candidate budgets.
 
 

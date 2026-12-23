@@ -163,6 +163,18 @@ def _clean_refs(values: Any) -> tuple[str, ...]:
     return tuple(cleaned)
 
 
+_CORRECTION = {
+    "type": "string", "minLength": 2, "maxLength": 100,
+    "description": "仅当本轮说话人明确纠正你上一轮的回答时摘录连续原话。改主意、转述他人或不确定时省略。",
+}
+
+
+def _correction_quote(data):
+    ratings = data.get("memory_ratings")
+    quote = ratings.get("previous_correction") if isinstance(ratings, dict) else None
+    return quote.strip() if isinstance(quote, str) and 2 <= len(quote.strip()) <= 100 else ""
+
+
 def _parse_memory_ratings(data: Mapping[str, Any]) -> MemoryRatings:
     raw = data.get("memory_ratings")
     if not isinstance(raw, dict):
@@ -194,7 +206,7 @@ def _parse_memory_ratings(data: Mapping[str, Any]) -> MemoryRatings:
                 relevance=relevance,
                 helps_understanding=min(max(helps, 0), 2) if helps is not None else None,
                 used_in_reply=used,
-                misleading=bool(item.get("misleading", False)),
+                misleading=item.get("misleading") is True,
                 redundant=bool(item.get("redundant", False)),
                 object_fit=fit,
             )
@@ -206,6 +218,7 @@ def _parse_memory_ratings(data: Mapping[str, Any]) -> MemoryRatings:
         items=tuple(items),
         coverage=coverage,
         gap_query=str(raw.get("gap_query") or "").strip(),
+        previous_correction=_correction_quote(data),
     )
 
 
@@ -488,6 +501,7 @@ def _persona_to_model_response(
         response_plan=ResponsePlan(
             mode=mode, reason=reason, items=tuple(items), unsaid=unsaid
         ),
+        memory_ratings=MemoryRatings(previous_correction=_correction_quote(data)),
         scene_updates=data.get('scene_updates', ()),
         field_feedback=data.get('反馈',()),
         watch_updates=tuple(data.get('留心') or ()) if isinstance(data.get('留心'), (list, tuple)) else (),
@@ -598,11 +612,20 @@ class CognitionSkill(Skill[ModelResponse]):
 
     def output_schema(self, request):
         schema = super().output_schema(request)
-        if request is None or request.question_refs is None or request.boot:
+        if request is None or request.boot:
             return schema
+        base = schema['anyOf'][0] if request.light_finalize else schema
+        if (request.purpose == 'subject_activity' and request.cognition_mode == 'conversation'
+                and 'properties' in base):
+            # Only the reply branch can flag a correction. Never require a separate rating.
+            props = base['properties']
+            ratings = props.get('memory_ratings', {'type': 'object'})
+            ratings = {**ratings, 'properties': {**ratings.get('properties', {}), 'previous_correction': _CORRECTION}}
+            base = {**base, 'properties': {**props, 'memory_ratings': ratings}}
+        if request.question_refs is None:
+            return {**schema,'anyOf':[base,*schema['anyOf'][1:]]} if request.light_finalize else base
         from jshi.situation.questions import question_schema
         from jshi.core.scene_updates import scoped_scene_schema
-        base = schema['anyOf'][0] if request.light_finalize else schema
         if 'four_sections' in request.situation_refs:
             from jshi.situation.field import feedback_schema
             from jshi.situation.field_watches import watch_action_schema

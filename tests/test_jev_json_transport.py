@@ -50,6 +50,41 @@ def test_other_requests_and_providers_keep_existing_format():
     assert body['max_tokens'] == 2048
 
 
+@pytest.mark.parametrize(('purpose', 'partial'), [
+    ('write_zone', '{"edit":[{"op":"del","id":"B2"},'),
+    ('voice_jev_scene', '{"scene":"说话人还在等答复",'),
+])
+def test_mlx_scene_writers_reject_length_before_json_repair(monkeypatch, purpose, partial):
+    from jshi.models import call_log
+
+    provider = ProviderModel({'protocol': 'mlx', 'label': 'MLX', 'endpoint': 'http://localhost/v1'},
+                             'local', route=purpose)
+    records = []
+    monkeypatch.setattr(call_log, 'record', records.append)
+    result = {'choices': [{'message': {'content': partial}, 'finish_reason': 'length'}]}
+    monkeypatch.setattr(provider, '_open', lambda _: BytesIO(json.dumps(result).encode()))
+
+    with pytest.raises(RuntimeError, match='截断'):
+        provider.generate(request(purpose))
+    assert len(records) == 1
+    assert records[0]['status'] == 'error' and records[0]['finish_reason'] == 'length'
+    assert records[0]['error_phase'] == 'response_body'
+
+
+@pytest.mark.parametrize(('protocol', 'purpose', 'finish'), [
+    ('mlx', 'write_zone', 'stop'),
+    ('mlx', 'voice_jev_scene', 'stop'),
+    ('mlx', 'voice_jev', 'length'),
+    ('chat', 'write_zone', 'length'),
+])
+def test_scene_length_guard_is_local_to_mlx_writers(monkeypatch, protocol, purpose, finish):
+    provider = ProviderModel({'protocol': protocol, 'label': 'test', 'endpoint': 'http://localhost/v1',
+                              'api_key': 'fixture'}, 'test', route=purpose)
+    result = {'choices': [{'message': {'content': '{}'}, 'finish_reason': finish}]}
+    monkeypatch.setattr(provider, '_open', lambda _: BytesIO(json.dumps(result).encode()))
+    assert provider.generate(request(purpose)).metadata['finish_reason'] == finish
+
+
 def test_valid_json_still_rejects_wrong_field_type():
     with pytest.raises(ValueError):
         validate({'route': 'main', 'level': '2', 'recall_memory': False, 'recall_query': '', 'main_image': 'omit',

@@ -4,11 +4,15 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
+from hashlib import sha256
 from time import perf_counter
 
-from jshi.core.scene_text import BEIJING
+from jshi.core.evidence import origin
+from jshi.core.scene_text import BEIJING, observation_text
 from jshi.core.params import introspection_enabled
-from jshi.experienceledger.port import DELIVERY_PLANNED_AUDIO, OutputKind, SegmentStatus, segment_delivery
+from jshi.experienceledger.port import (
+    DELIVERY_PLANNED_AUDIO, ActorKind, OutputKind, SegmentStatus, segment_delivery, segment_view_text,
+)
 from .discovery import (
     RuleDiscoveryAssistant, read_discovery_context, requests_for_tool_record, signal_context,
 )
@@ -68,22 +72,70 @@ class InnerActivityRuntime:
             if mode:
                 request = EpistemicRevisedSource.from_record(record, cognition)
                 self.questions.put_signals(record.subject_id, (request,), shadow=mode == 1)
+            # 人工修订有确定的原活动，回忆调查不依赖发现助手是否开启。
+            self.store.link_cognition_revision(record, cognition)
 
-    def revisit(self, subject, request_id, segment_id, *, stage='evidence', suggestion=None):
-        if self.mode() != 2:
-            raise ValueError("关联新证据需要启用内在活动模式 2")
-        original = self.questions.lookup(subject, request_id)
-        if original is None:
-            raise ValueError("当前主体没有这道内在认知题")
+    def _original_segment(self, subject, segment_id):
         reader = getattr(self.process.activity_ledger, 'experiences_by_ids', None)
         rows = reader(subject, (segment_id,)) if callable(reader) else ()
-        if not rows or rows[0].status not in (SegmentStatus.ACCEPTED, SegmentStatus.CONSUMED):
+        if (not rows or len(rows) != 1 or rows[0].segment_id != segment_id or rows[0].subject_id != subject
+                or rows[0].status not in (SegmentStatus.ACCEPTED, SegmentStatus.CONSUMED)):
             raise ValueError("当前主体没有这段可用经历")
         segment = rows[0]
-        if segment.output_kind not in (OutputKind.EXTERNAL_INPUT, OutputKind.SUBJECT_REPLY) or not segment.text_raw:
+        if (segment.output_kind not in (OutputKind.EXTERNAL_INPUT, OutputKind.SUBJECT_REPLY)
+                or not (segment.text_raw or '').strip()):
             raise ValueError("请指定有原文的交谈或实际回应")
         if segment_delivery(segment) == DELIVERY_PLANNED_AUDIO:
             raise ValueError("这段语音还没有实际播出的记录")
+        if ((segment.state_delta or {}).get('withdrawn')
+                or self.store.withdrawal_policy.intersects(subject, (segment_id, segment.source_ids))):
+            raise ValueError("这段经历已撤回")
+        return segment
+
+    def _check_knowledge_scope(self, question, segment):
+        scope = origin(self.store.path)
+        for source in (question.evidence.get('knowledge_origin', {}), segment.provenance):
+            if any(source.get(field) != scope.get(field) for field in ('space_id', 'run_purpose')):
+                raise ValueError("原题或原段不属于当前数据空间")
+
+    def _confirmation_basis(self, question, segment, cognition_id):
+        if (segment.actor_kind != ActorKind.EXTERNAL or segment.output_kind != OutputKind.EXTERNAL_INPUT
+                or not (segment.actor_object_id or '').strip()):
+            raise ValueError("确认缺口需要可核对发言人的外部原话")
+        if question.object_id and question.object_id != segment.actor_object_id:
+            raise ValueError("这段发言的对象与原题不一致")
+        self._check_knowledge_scope(question, segment)
+        try:
+            cognition = self.process.repository.get_cognitive_content(cognition_id)
+        except KeyError as exc:
+            raise ValueError("找不到原题的认知记录") from exc
+        if (cognition.subject_id != question.subject_id or self.store.withdrawal_policy.intersects(
+                question.subject_id, (question.entry_ref, cognition.id, cognition.activity_id, cognition.source_ids))):
+            raise ValueError("原题记录不可用或已撤回")
+        if (segment.occurred_at.utcoffset() is None or cognition.created_at.utcoffset() is None
+                or not cognition.created_at < segment.occurred_at <= utc_now()
+                or segment.segment_id in cognition.source_ids):
+            raise ValueError("确认缺口需要本版认知形成以后的新原段")
+        return dict(cognition_id=cognition_id, segment_id=segment.segment_id,
+                    actor_object_id=segment.actor_object_id, occurred_at=segment.occurred_at.isoformat(),
+                    source_ids=list(segment.source_ids), text_digest=sha256(segment.text_raw.encode()).hexdigest())
+
+    def revisit(self, subject, request_id, segment_id, *, stage='evidence', suggestion=None,
+                resolve_knowledge_gap=False):
+        original = self.questions.lookup(subject, request_id)
+        if original is None:
+            raise ValueError("当前主体没有这道内在认知题")
+        gap = original.evidence.get('knowledge_gap')
+        if self.mode() != 2 and not (
+                self.enabled and stage == 'evidence' and original.trigger == IntrospectionTrigger.MANUAL
+                and original.origin == 'cli' and gap and 'knowledge_origin' in original.evidence):
+            raise ValueError("关联新证据需要启用内在活动模式 2 或指定明确的人工待证题")
+        if original.evidence.get('knowledge_confirmation'):
+            raise ValueError("这道题的人工确认仍待复查")
+        if type(resolve_knowledge_gap) is not bool or (resolve_knowledge_gap and (
+                not gap or stage != 'evidence' or suggestion is not None)):
+            raise ValueError("只能在待证题的普通补证阶段明确确认缺口")
+        segment = self._original_segment(subject, segment_id)
         person = original.object_id
         if stage in ('adopted', 'outcome'):
             source = self.questions.suggestion_source(subject, request_id)
@@ -103,9 +155,36 @@ class InnerActivityRuntime:
             if actor != person:
                 raise ValueError("这段发言的对象与原题不一致")
         evidence = dict(original.evidence, segment_ids=[segment_id], source_versions=['segment:' + segment_id])
+        if resolve_knowledge_gap:
+            source = self.questions.suggestion_source(subject, request_id)
+            basis = self._confirmation_basis(original, segment, source['cognition_id'])
+            evidence['knowledge_confirmation'] = dict(method='operator', basis=basis, confirmed_at=utc_now().isoformat())
+        elif gap and 'knowledge_origin' in original.evidence:
+            self._check_knowledge_scope(original, segment)
         request = replace(original, request_id=new_id(), evidence=evidence, entry_at_also=segment.occurred_at)
-        self.questions.attach_followup(subject, request_id, request, segment, stage=stage, suggestion=suggestion)
+        self.questions.attach_followup(subject, request_id, request, segment, stage=stage, suggestion=suggestion,
+                                       resolve_knowledge_gap=resolve_knowledge_gap, expected_id=original.request_id)
         return self.questions.lookup(subject, request_id)
+
+    def _review_confirmation(self, request, collected):
+        """Only an intact original in this review's evidence can lift the block."""
+        evidence = dict(request.evidence)
+        confirmation = evidence.pop('knowledge_confirmation')
+        basis = confirmation['basis']
+        try:
+            segment = self._original_segment(request.subject_id, basis['segment_id'])
+            current = self._confirmation_basis(request, segment, basis['cognition_id'])
+            expected = [segment.segment_id, observation_text(segment_view_text(segment)), segment.actor_object_id]
+            if current != basis or not any(
+                    code.startswith('E') and row == expected and code not in collected.get('partial', ())
+                    for code, row in collected['references'].items()):
+                raise ValueError("核实原段未完整呈现或内容已变化")
+        except ValueError as exc:
+            evidence['knowledge_rejected'] = dict(confirmation, reason=str(exc))
+        else:
+            evidence.pop('knowledge_gap')
+            evidence['knowledge_resolution'] = confirmation
+        return replace(request, evidence=evidence)
 
     def candidates(self, context):
         started = perf_counter()
@@ -177,6 +256,12 @@ class InnerActivityRuntime:
                   and str(event.get('content') or event.get('text') or '').strip()]
         if not events:
             return None
+        followup = materials['main_cognition'].get('recall_followup') or {}
+        if followup.get('kind') == 'previous_correction':
+            later = self.store.followup_event(task)
+            if not later or later['event_id'] in visible:
+                return None
+            events.append(later)
         ref = 'recall:' + task['run_id']
         evidence = {'reason': reason, 'recall_events': events,
                     'source_versions': [ref, *(e['event_id'] for e in events)]}
@@ -210,8 +295,9 @@ class InnerActivityRuntime:
         try:
             checkpoint()
             frozen = job['frozen']
+            collected = job['input']
+            confirming = bool(request.evidence.get('knowledge_confirmation'))
             if frozen is None:
-                collected = job['input']
                 if collected is None:
                     started = perf_counter()
                     with self.internal_read():
@@ -222,6 +308,8 @@ class InnerActivityRuntime:
                         return None
                 checkpoint()
                 started = perf_counter()
+                if confirming:
+                    request = self._review_confirmation(request, collected)
                 frozen = self.reflection.prepare_question(request, collected=collected)
                 frozen = dict(frozen, coverage=dict(frozen.get('coverage', {}),
                     collect_ms=collected.get('collect_ms'), six_ms=round((perf_counter() - started) * 1000, 1)))
@@ -229,8 +317,20 @@ class InnerActivityRuntime:
                 if not self.questions.freeze(job, frozen):
                     return None
             checkpoint()
+            if confirming:
+                # A retry can resume after a model call. Never replay a released
+                # answer if its supporting original changed or disappeared.
+                if frozen['knowledge_blocked']:
+                    evidence = dict(job['request'].evidence, knowledge_rejected=frozen['coverage']['knowledge_rejected'])
+                    evidence.pop('knowledge_confirmation')
+                    request = replace(request, evidence=evidence)
+                else:
+                    request = self._review_confirmation(job['request'], collected)
+                    if request.evidence.get('knowledge_gap'):
+                        frozen = self.reflection.prepare_question(request, collected=collected)
             run = self.reflection.publish_question(request, frozen, job_key=job['job_key'])
             if self.questions.complete(job, state=frozen['state'], proposals=frozen.get('proposals', ()),
+                                       reviewed=(request, frozen) if confirming else None,
                                        activity_id=run.activity_id, cognitive_content_id=run.cognitive_content_id):
                 return run
             return None
@@ -252,15 +352,17 @@ class InnerActivityRuntime:
             runs.append(run)
         return tuple(runs)
 
-    def reflect(self, subject, prompt):
+    def reflect(self, subject, prompt, *, knowledge_gap='', object_id=None):
         # Two identical explicit commands are separate user actions.
         request_id = new_id()
         ref = 'manual:' + request_id
         request = IntrospectionRequest(
             subject_id=subject, trigger=IntrospectionTrigger.MANUAL, entry_ref=ref,
             entry_at=utc_now(), entry_text=(prompt or '').strip(), level=IntrospectionLevel.HIGH,
-            urgency=IntrospectionUrgency.URGENT, origin='cli', request_id=request_id,
-            evidence={'reason': '人工指定回看主题', 'source_versions': [ref]})
+            urgency=IntrospectionUrgency.URGENT, origin='cli', request_id=request_id, object_id=object_id,
+            evidence={'reason': '人工指定回看主题', 'source_versions': [ref],
+                      **({'knowledge_gap': knowledge_gap, 'knowledge_origin': origin(self.store.path)}
+                         if knowledge_gap else {})})
         job = self.questions.submit_and_claim(request)
         run = self.run(job)
         if run is None or not run.cognitive_content_id:

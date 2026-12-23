@@ -8,9 +8,10 @@ from .memory_store import dump
 from . import experience_updates as updates
 
 FILTER = {"journey": "process_id", "place": "place_id", "person": "person_id"}
-LABEL = {"journey": "行程或连续过程", "place": "地点", "person": "人物"}
+LABEL = {"journey": "行程或连续过程", "place": "地点", "person": "人物", "self": "匠石自身"}
 TASK = {"journey": "按经历的先后提炼下次仍有用的认识。有空间依据时，回顾我怎样弄清所处位置、周围布局或移动中的变化。地点尚未命名，也可以记下这段过程中已熟悉的空间特征。有独立依据的空间收获单独成条。人物称呼按当时已知的程度讲述。",
         "place": "提炼再次置身此处值得知道的事：空间怎样使用，有谁在这里活动，人们怎样合作，哪些安排、路线或重要变化影响下次行动。人物和地点都须有同段归属，区分某次遇见与经常如此。判断 impact 时用所引材料说清发生了什么后果，例如通道受阻后改了路线。一次入镜的衣着、姿态、身边物品或门的开合，若只说明当时看到了什么，就合并为 skip。多帧看到同一件事仍是一次经历。",
+        "self": "只回顾我自己的判断和行动。写清我在什么条件下容易怎样判断，发生了什么后果，下次可怎样处理，什么例外会改变做法。区分偶发失误与稳定习惯。提炼可跨交谈对象使用的认识，去掉具体人物、私密事项、时间和地点细节；离开这些细节就不成立的，选 skip。",
         "person": "提炼我逐渐怎样认识这个人：共同经历、关系、在意的事、表达方式、默契、边界、怎样合作、何时需要重新确认。保留本人介绍和例外的适用条件。用新依据补充、质疑、修正或撤回旧经验。"}
 
 
@@ -189,6 +190,10 @@ def _decisions(answer, refs, targets, scope, key, profiles):
                     and not (scope == 'place' and any(r['witnessed'] or r['named_here'] for r in cited))):
                 # A live field alone has not been established as lasting.
                 op, target, effect, content = 'skip', '', 'none', '仅有当前现场的观察'
+        cues = item.get('cues', [])
+        if (not isinstance(cues, list) or len(cues) > 6
+                or any(not isinstance(cue, str) or not cue.strip() or len(cue) > 24 for cue in cues)):
+            raise SkillError('经验适用情境应为至多六个简短说法')
         distinct = []
         if op == 'add':
             roots = updates.sources([_reference(row) for row in cited])
@@ -209,6 +214,7 @@ def _decisions(answer, refs, targets, scope, key, profiles):
             **({'inherited':old} if old.get('visit_id') else {}),
             **({'distinct_from':[targets[c]['content'] for c in distinct]} if distinct else {}),
             **{k:item[k].strip() for k,n in [('brief',90),('essence',40)] if isinstance(item.get(k),str) and 0<len(item[k].strip())<=n},
+            **({'cues':list(dict.fromkeys(cue.strip() for cue in cues))} if cues else {}),
             at=max(r['occurred_at'] for r in cited),source_refs=[_reference(r) for r in cited],
             person_ids=sorted({p for r in cited for p in r['person_ids']}),
             place_ids=sorted({r['place_id'] for r in cited if r['place_id']})))
@@ -293,6 +299,9 @@ def review(executor, subject, task):
 
 def pending_process(executor, subject):
     from . import person_review
+    if getattr(getattr(executor.process, 'vision', None), 'field_organizer', None):
+        # P80-70 owns the live field. This lane only consumes accepted reflection.
+        return person_review.pending(executor, subject, reflection_only=True)
     with executor.store.connect() as db:
         last = db.execute('select lane from experience_review_turn where subject=?', (subject,)).fetchone()
     if last and last[0] == 'scene':
