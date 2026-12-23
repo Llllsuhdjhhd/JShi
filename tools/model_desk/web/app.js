@@ -155,8 +155,34 @@ function toggleField(name,label,first,second){
   </div>`;
 }
 
+function syncThinking(form){
+  for(const select of form.querySelectorAll('select[data-effort]')){
+    const name=select.dataset.effort, row=launchConfig.thinking?.[name];
+    const choose=form.elements[name], follows=row?.inherited&&!choose.value;
+    const chat=follows?form.elements.chat.value:'';
+    const choice=choose.value||chat||row?.choice;
+    const model=row?.models[choice];
+    const value=select.value;
+    const inherited=follows&&form.elements.effort_chat.value;
+    if(row?.inherited)choose.options[0].textContent='沿用匠石 · '+((chat||row.choice).split('|')[1]||'项目默认');
+    const same=choice===row?.choice;
+    const level=inherited?inherited.split('|').pop():same?row?.current:model?.default;
+    const caption=model?.levels[level];
+    select.replaceChildren(new Option(caption?((same&&!inherited?'沿用':'默认')+' · '+caption):'随项目配置',''));
+    const levels=Object.entries(model?.levels||{});
+    select.disabled=levels.length<2;
+    if(!select.disabled){
+      for(const [code,label] of levels){
+        const option=new Option(label,choice+'|'+code);
+        select.add(option);
+        if(option.value===value)select.value=value;
+      }
+    }
+  }
+}
 // The menu and tooltip keep the original IDs. Show the source beside the current value.
 function syncLaunchFields(form){
+  syncThinking(form);
   for(const select of form.querySelectorAll('select')){
     select.title=select.selectedOptions[0]?.textContent || '';
     const field=select.closest('.model-choice');
@@ -194,9 +220,9 @@ let launchConfig={};
 function appSettings(){
   const subjects=Object.entries(launchConfig.subjects || {}).map(([id,name])=>'<option value="'+escapeText(id)+'">'+escapeText(name)+' · '+escapeText(id)+'</option>').join('');
   const option=(value,label)=>'<option value="'+escapeText(value)+'">'+escapeText(label)+'</option>';
-  const chatModels=Object.entries(launchConfig.models || {}).flatMap(([service,models])=>models.map(model=>option(service+'|'+model,model))).join('');
-  const visionModels=Object.entries(launchConfig.visionModels || {}).flatMap(([service,models])=>
-    models.map(model=>option(service+'|'+model,model))).join('');
+  const modelOptions=catalog=>Object.entries(catalog||{}).flatMap(([service,models])=>
+    models.map(model=>option(service+'|'+model,(service==='mlx'?'本机 MLX · ':'')+model))).join('');
+  const chatModels=modelOptions(launchConfig.models), visionModels=modelOptions(launchConfig.visionModels);
   const voiceLabels={online:'火山在线',local:'本机离线',qwen:'本机 Qwen ASR',bailian:'阿里云百炼',deepgram:'Deepgram'};
   const voiceOptions=(names,defaultValue)=>option('project','沿用项目设置 · '+(voiceLabels[defaultValue] || defaultValue || '默认'))+names.map(n=>option(n,voiceLabels[n])).join('');
   if(launchConfig.error)return pageHeading('应用设置')+'<p role="alert">'+escapeText(launchConfig.error)+'</p>';
@@ -208,7 +234,8 @@ function appSettings(){
   const routeField = (name,label) => {
     const model = name==='chat' ? launchConfig.current : name==='vision' ? launchConfig.visionCurrent : launchConfig.routeModels?.[name];
     const defaults=option('', '沿用匠石 · '+(model || '项目默认'));
-    return choice(name,label,defaults+(name==='vision'?visionModels:chatModels));
+    return '<div class="launch-route">'+choice(name,label,defaults+(name==='vision'?visionModels:chatModels))+
+      '<label>思考等级<select name="effort_'+name+'" data-effort="'+name+'" aria-label="'+label+'的思考等级"></select></label></div>';
   };
   const machineAddresses = Object.entries(launchConfig.phoneAddresses || {});
   // Older launchers accept only a LAN address listed by the server.
@@ -240,6 +267,9 @@ function appSettings(){
             <dl class="prompt-guide help" id="prompt-guide" hidden>
               <dt>快思考作答</dt><dd>读取当前环境场，判断谁在和谁说话、是否接话或转交慢思考。有新依据时可提出修订。</dd>
               <dt>慢思考作答</dt><dd>读取当前环境场，结合现场、对话和相关记忆决定怎样回应或行动，也可提出有依据的修订。</dd>
+              <dt>思考</dt><dd>后台反思和回忆复查。可以单独启用本机模型深入思考，不影响前台作答。</dd>
+              <dt>本机 MLX</dt><dd>须先启动项目配置的本机模型。限量档给出最多可用的思考 token 数，千问 4 另有原生低、高、超高三档。原生档由模型决定思考量，仍受总输出和超时限制。</dd>
+              <dt>DeepSeek</dt><dd>可选择关闭、低、高或最高。提高等级可能增加等待时间和用量。</dd>
               <dt>慢看</dt><dd>对照新旧画面，记录现场有什么变化。</dd>
               <dt>快思考写场</dt><dd>整理交往片场，记录谁对谁说了什么、回应实际到了哪一步。环境场由后台整理，本轮只写交往片场。</dd>
               <dt>慢思考写场</dt><dd>接收已采纳的认识修订，结合本轮经历与未完事项整理当前人格的主认知片场。</dd>
@@ -247,6 +277,8 @@ function appSettings(){
             ${routeField('chat','默认对话模型')}
             ${routeField('voice_jev','快思考作答')}
             ${routeField('cognition','慢思考作答')}
+            ${routeField('introspection','思考')}
+            <p class="field-routing">思考用于后台反思与回忆复查。选择本机 MLX 前，请先启动已配置的本机模型服务。</p>
             <label class="launch-key" hidden>OpenAI API Key<input name="apiKey" type="password" autocomplete="off" placeholder="已配置可留空"></label>
           </section>
           <section>
@@ -369,7 +401,14 @@ function bindLaunchers(){
       }
     };
     sync();
-    form.onchange=()=>{sync();const data=new FormData(form);data.delete('apiKey');localStorage.setItem(key,JSON.stringify(Object.fromEntries(data)))};
+    form.onchange=()=>{
+      sync();
+      const data=new FormData(form);
+      data.delete('apiKey');
+      // The application owns saved levels. A stale browser selection must not overwrite later edits.
+      for(const select of form.querySelectorAll('select[data-effort]'))data.delete(select.name);
+      localStorage.setItem(key,JSON.stringify(Object.fromEntries(data)));
+    };
     form.onsubmit=async event=>{
       event.preventDefault();
       const button=form.querySelector('.primary'), status=form.querySelector('.launch-status');

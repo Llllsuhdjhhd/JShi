@@ -618,8 +618,10 @@ def test_limited_local_thinking_is_saved_per_field_and_only_applies_to_its_task(
         for name in ('vision', 'write_zone', 'voice_jev_scene'):
             row = settings.save({'name':name, 'profile':profile})['rows'][name]
             assert row['effective_effort'] == 'low' and '256' in row['mlx_efforts']['low']
+        cognition = settings.save({'name':'cognition', 'profile':profile})['rows']['cognition']
+        assert cognition['effective_effort'] == 'low' and '256' in cognition['mlx_efforts']['low']
         with pytest.raises(ValueError, match='不支持'):
-            settings.save({'name':'cognition', 'profile':profile})
+            settings.save({'name':'cognition', 'profile':dict(profile, effort='xhigh')})
         restored = ModelSettings(tmp_path, runtime, None)
         vision = restored.routes['vision'].chain[0]
         schema = observation_format(2)
@@ -641,3 +643,59 @@ def test_limited_local_thinking_is_saved_per_field_and_only_applies_to_its_task(
             assert previous.effort == 'off'
     finally:
         runtime.vision.close()
+
+
+def test_launcher_restores_native_level_without_changing_other_routes(tmp_path, monkeypatch):
+    from jshi.app.model_settings import effort_options
+    from jshi.core.skillconfig import SkillConfigStore
+
+    q4 = 'mlx-community/Qwen4-35B-A3B-4bit'
+    monkeypatch.setenv('JSHI_MLX_MODEL', q4)
+    monkeypatch.setenv('JSHI_MODEL_THINKING', 'off')
+    monkeypatch.delenv('JSHI_SKILL_INTROSPECTION_THINKING', raising=False)
+    store = SkillConfigStore()
+    assert store.profile('introspection').thinking == 'enabled'
+    assert store.profile('cognition').thinking == 'disabled'
+    monkeypatch.setenv('JSHI_SKILL_INTROSPECTION_THINKING', 'off')
+    assert store.profile('introspection').thinking == 'disabled'
+
+    def load():
+        runtime = process(tmp_path)
+        runtime.reflection_executor = SimpleNamespace(model=EchoModel(), skills={})
+        return ModelSettings(tmp_path, runtime, None)
+
+    profile = {'choices': [{'service':'mlx', 'model':q4}], 'effort':'off'}
+    settings = load()
+    rows = settings.save({'name':'all','profile':profile})['rows']
+    assert rows['introspection']['label'] == '思考'
+    assert rows['introspection']['effective_effort'] == 'high'
+    assert rows['cognition']['effective_effort'] == rows['write_zone']['effective_effort'] == 'off'
+    assert list(effort_options('deepseek', 'deepseek-v4-flash')) == ['off','low','high','max']
+    assert list(effort_options('mlx', q4)) == ['off','minimal','low','native_low','high','xhigh']
+    assert list(effort_options('mlx', 'Qwen3-VL-4B-Instruct-4bit')) == ['off']
+    for key in ('low', 'native_low', 'high', 'xhigh', 'off'):
+        settings.save({'name':'introspection','profile':dict(profile,effort=key,effort_explicit=True)})
+        saved = json.loads((tmp_path/'model_settings.local.json').read_text())
+        assert saved['profiles']['introspection']['effort'] == 'off'  # older checkout reads this
+        settings = load()
+        state = settings.public()
+        assert state['services']['mlx']['defaults']['introspection'][q4] == 'high'
+        assert state['rows']['introspection']['effective_effort'] == key
+        assert state['rows']['cognition']['effective_effort'] == 'off'
+        assert state['rows']['write_zone']['effective_effort'] == 'off'
+
+
+def test_native_level_never_leaks_to_another_model_or_provider(tmp_path, monkeypatch):
+    from jshi.app.model_settings import effective_effort, restored_profile
+    q4 = 'mlx-community/Qwen4-35B-A3B-4bit'
+    monkeypatch.setenv('JSHI_MLX_MODEL', q4)
+    settings = ModelSettings(tmp_path, process(tmp_path), None)
+    profile = dict(choices=[dict(service='mlx', model=q4)], effort='xhigh', effort_explicit=True)
+    settings.save({'name':'cognition','profile':profile})
+    raw = json.loads((tmp_path/'model_settings.local.json').read_text())['profiles']['cognition']
+    assert restored_profile(raw, 'Qwen3.6-35B-A3B')['effort'] == 'off'
+    assert restored_profile(raw, q4)['effort'] == 'xhigh'
+    assert effective_effort('deepseek','deepseek-v4-flash','introspection',{'effort':'off'})=='low'
+    assert effective_effort('deepseek','deepseek-v4-flash','introspection',{'effort':'off','effort_explicit':True})=='off'
+    with pytest.raises(ValueError,match='不支持'):
+        settings._chain(dict(profile,choices=[dict(service='deepseek',model='deepseek-v4-flash')]),services(),'cognition')

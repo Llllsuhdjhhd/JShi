@@ -2266,7 +2266,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         contact = next((x for x in batch if x.source == 'visual_contact'), None)
         return envelope_sources.initiative_envelope(
             self.session_id, self.subject_id, contact=contact, voice_delivery=True,
-            delivery_context=self.dialogue.note(self.subject_id, session=self.session_id, session_only=bool(contact)),
+            **self.dialogue.delivery_fields(self.subject_id, session=self.session_id, session_only=bool(contact)),
             wake_context=review_reason(batch, conversation_active=self.conversation_active()))
 
     async def _autonomous_turns(self):
@@ -2326,7 +2326,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                         mode = tool_mode(self.conversation_active(person.object_id))
                         envelope = envelope_sources.tool_envelope(
                             self.session_id, replace(person, method='tool_recipient'), ids,
-                            voice_delivery=True, delivery_context=self.dialogue.note(self.subject_id),
+                            voice_delivery=True, **self.dialogue.delivery_fields(self.subject_id),
                             mode=mode, wake_context='沿当前交谈交代结果。' if mode == 'conversation' else
                             '内部事项变化；上次交谈对象不证明当前在场，结合现场决定告知或暂缓。')
                         break
@@ -3709,7 +3709,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                         speaker = SpeakerEvidence("scene", self.scene_id, "语音现场", "unknown", "voice_scene")
                     envelope = replace(envelope, current_utterances=current,
                         utterances=current, speaker=speaker,
-                        delivery_context=self.dialogue.note(self.subject_id,
+                        **self.dialogue.delivery_fields(self.subject_id,
                             cutoff=min((u.received_at_ms for u in current if u.received_at_ms is not None), default=time()*1000),
                             exclude={u.input_id for u in current} | self.process.pending_scene.input_ids(self.subject_id)),
                         voice_delivery=True,
@@ -4181,6 +4181,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         if not (busy and prior):
             self.dialogue.plan(self.subject_id, key, self.session_id,
                                [segment for item in items for segment in sentences(item.text)],
+                               input_ids=self.reply_input_ids.get(turn_key, ()),
                                hide_until_played=hide, owner='' if provisional else object_id)
         if busy:
             self.record('voice_answer_deferred', {'reason': 'player_busy', 'turn_key': turn_key,
@@ -4825,7 +4826,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         entry.update(input_prepare_ms=record['input_prepare_ms'], jev_ms=record['ms'],
                      jev_fallback=fallback, jev_failure_kind=record['failure_kind'])
         return replace(envelope, jev_calls=(record,), current_utterances=(utterance,), entry_timing=entry,
-                       delivery_context=dialogue.note(subject_id, exclude={envelope.input_id} | process.pending_scene.input_ids(subject_id)))
+                       **dialogue.delivery_fields(subject_id, exclude={envelope.input_id} | process.pending_scene.input_ids(subject_id)))
 
     async def flush_text_jev():
         nonlocal text_jev_error, text_jev_writer
@@ -5275,19 +5276,19 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             text_page.wakes.finish(batch, success=True, quiet=True)
             return web.json_response({'reply': ''})
         page_context = '当前页面可交付文字；人物选择不证明仍在场，结合现场决定是否发起。'
-        delivery_context = dialogue.note(subject_id, session='web-text', session_only=bool(contact))
+        delivery = dialogue.delivery_fields(subject_id, session='web-text', session_only=bool(contact))
         screen_avatar = payload.get('screen_avatar') is True or bool(phone_displays.target())
         if ids:
             recipient = SpeakerEvidence('tool-recipient', owner, person.label, 'recognized', 'tool_recipient')
             envelope = envelope_sources.tool_envelope(
                 'web-initiative', recipient, ids, mode=tool_mode(active),
                 wake_context=('沿当前交谈交代结果。' if active else page_context) + '\n',
-                delivery_context=delivery_context, screen_avatar=screen_avatar)
+                **delivery, screen_avatar=screen_avatar)
         else:
             envelope = envelope_sources.initiative_envelope(
                 'web-initiative', subject_id, contact=contact,
                 wake_context=review_reason(batch, conversation_active=active) + '\n' + page_context,
-                delivery_context=delivery_context, screen_avatar=screen_avatar)
+                **delivery, screen_avatar=screen_avatar)
         registry_busy = initiative_processing = True
         initiative_cancelled = False
         success = False

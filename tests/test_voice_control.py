@@ -92,6 +92,56 @@ def test_waiting_ack_text_stays_visible_before_playback_receipt(tmp_path):
     assert '正式回复还没播出' not in state.filter_text('旁白：正式回复还没播出。')
 
 
+def test_delivery_note_and_sources_share_one_snapshot(tmp_path, monkeypatch):
+    from jshi.core.withdrawal import WithdrawalPolicy
+    state = VoiceDialogue(tmp_path/'dialogue.json')
+    state.input('s', 'first', '原先', '甲')
+    state.input('s', 'second', '说法', '甲')
+    state.revise_input('s', ('first', 'second'), '这周改三点。')
+    state.input('s', 'current', '正在问的', '甲')
+    state.input('other', 'other-id', '另一人', '乙')
+    state.plan('s', 'voice', 'mic', ['知道了。', '待播。'], input_ids=['first'])
+    state.bind('voice', 'player-id')
+    state.played('player-id', 0)
+    state.plan('s', 'text:web-id', 'web', ['收到。'], shown=True)
+    state = VoiceDialogue(state.path)
+    original = state.recent
+    calls = []
+
+    def concurrent(*args, **kwargs):
+        calls.append(1)
+        snapshot = original(*args, **kwargs)
+        state.played('player-id', 1)
+        return snapshot
+
+    monkeypatch.setattr(state, 'recent', concurrent)
+    frozen = state.delivery_fields('s', exclude={'current'})
+    assert len(calls) == 1
+    text = frozen['delivery_context']
+    assert '这周改三点。' in text and '知道了。' in text and '收到。' in text
+    assert '待播。' not in text and '正在问的' not in text and '另一人' not in text
+    assert set(frozen['delivery_source_ids']) == {
+        'first', 'second', 'reply:voice:0', 'player-id', 'reply:text:web-id:0', 'web-id'}
+    assert all(ref not in text for ref in frozen['delivery_source_ids'])
+    assert all('source_ids' not in entry for entry in original('s', include_ids=True, group_replies=True))
+    policy = WithdrawalPolicy(tmp_path)
+    policy.refs['s'] = {'second'}
+    assert policy.intersects('s', [dict(envelope=frozen)])
+
+
+def test_delivery_source_ids_do_not_reduce_window(tmp_path):
+    state = VoiceDialogue(tmp_path/'dialogue.json')
+    for i in range(34):
+        state.input('s', 'host-' + str(i) + 'a' * 240, '第' + str(i) + '句', '甲')
+    old = state.recent('s', include_ids=True)
+    snapshot = state.delivery_fields('s')
+    assert len(old) == 24
+    assert len(snapshot['delivery_source_ids']) == 32
+    assert snapshot['delivery_source_ids'][-24:] == tuple(r['input_id'] for r in old)
+    assert '第2句' in snapshot['delivery_context'] and '第1句' not in snapshot['delivery_context']
+    assert all(r['text'] in snapshot['delivery_context'] for r in old)
+
+
 def test_dialogue_cutoff_and_subject_scope_do_not_mix_delivery(tmp_path):
     state=VoiceDialogue(tmp_path/'dialogue.json')
     before=time()*1000
@@ -210,6 +260,12 @@ def test_standalone_text_jev_question_is_shared_with_main(process):
             assert (await response.json())['route']=='main'
             main_text = build_user(process.cognition.requests[-1])
             assert '你要哪个城市的天气？' in main_text
+            records = process.repository.list_history('stone',limit=100)
+            envelope = next(r.content['envelope'] for r in records
+                            if r.event_type == 'external_input' and '杭州' in r.content['text'])
+            refs = envelope['delivery_source_ids']
+            assert any(ref.startswith('reply:text:') for ref in refs)
+            assert all(ref not in main_text for ref in refs)
             assert '【输入当时的信封现场材料】' in main_text and '言2' in main_text
             assert '键入' in main_text
             before=len(process.cognition.requests)
@@ -273,6 +329,11 @@ def test_jev_weather_question_reaches_following_main_context_after_playback(proc
             await asyncio.wait_for(c.turn_queue.join(),3)
             user=build_user(process.cognition.requests[-1])
             assert '你要哪个城市的天气？' in user and '天气怎么样' in user and '杭州' in user
+            records = process.repository.list_history('stone',limit=100)
+            envelope = next(r.content['envelope'] for r in records
+                            if r.event_type == 'external_input' and '杭州' in r.content['text'])
+            assert reply['reply_id'] in envelope['delivery_source_ids']
+            assert reply['reply_id'] not in user
             payload=json.loads(model.requests[-1].input_text)
             assert any(r['text']=='你要哪个城市的天气？' for r in payload['conversation'])
             assert len(model.requests)==2

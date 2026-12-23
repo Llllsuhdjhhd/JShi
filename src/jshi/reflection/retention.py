@@ -310,7 +310,7 @@ def admit(store, db, subject, ids, outlets, choices, *, cap=None, now=None):
             continue
         item = json.loads(row['payload'])
         refs = item.get('source_ids')
-        if (item.get('id') != ident or not isinstance(refs, list) or not refs
+        if (item.get('id') != ident or not store.readable_draft(item) or not isinstance(refs, list) or not refs
                 or not all(isinstance(x, str) and x and x.strip() == x and not x.startswith('insight:') for x in refs)
                 or store.withdrawal_policy.intersects(subject, [ident, 'insight:' + ident, refs])):
             if row['deferred']:

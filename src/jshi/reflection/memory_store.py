@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import time
 from contextlib import closing, contextmanager
@@ -27,6 +28,20 @@ _LOCAL = """(CASE WHEN NOT json_valid(details) THEN 0
               AND json_extract(details,'$.origin.run_purpose')=?
               AND length(json_extract(details,'$.origin.run_id'))>0 END)"""
 _DELIVERED = ('sent', 'text_dispatched', 'played')
+_HOST_MARKER = re.compile(
+    r'OBJ-[A-Fa-f0-9]{24,}|对象\s*=\s*OBJ-[A-Za-z0-9_-]+|轨迹\s*=\s*\d+\s*[;；]\s*\d+[–-]\d+ms')
+_CONTROL_HEADERS = ('【回应处理】', '【共享近期对话·原话与实际交付】', '【输入信封】', '【视觉观察条目】',
+                    '【本批新发言】', '【发言接续记录】', '【快思考交回的未答事项】', '【环境观察 ',
+                    '【匠石当时已有的现场认识】', '【匠石稍后对这份材料的理解】', '匠石内部记录')
+
+
+def _structured_record(text):
+    if text.startswith(('{', '[')):
+        try:
+            return isinstance(json.loads(text), (dict, list))
+        except (ValueError, RecursionError):
+            pass
+    return False
 
 
 def dump(value):
@@ -356,9 +371,11 @@ class ReflectionMemoryStore:
         outcome = {'activity_id': request.activity_id,
                    'model_visible_ids': [item.event_id for item in visible],
                    'response_status': 'not_generated'}
+        original = getattr(batch, 'input_text', '') or getattr(request, 'original_input', '')
+        input_limit = int(param('REFLECTION_CONTEXT_CHARS')) // 3
         details = {'query_runs': batch.query_runs, 'skipped': batch.skipped,
                    'assembly': getattr(batch, 'assembly', {}), 'lineage': getattr(batch, 'lineage', ()),
-                   'input_text': (getattr(batch, 'input_text', '') or '')[:int(param('REFLECTION_CONTEXT_CHARS')) // 3],
+                   'input_text': original[:input_limit], 'input_truncated': len(original) > input_limit,
                    'invalidated_ids': batch.invalidated_ids,
                    'candidate_ids': [item.event_id for item in batch.candidates],
                    'reused_ids': batch.reused_ids, 'elapsed_ms': batch.elapsed_ms,
@@ -889,13 +906,32 @@ class ReflectionMemoryStore:
             rows = db.execute('SELECT * FROM pressure WHERE subject=? ORDER BY bucket,rank,created DESC', (subject,)).fetchall()
         return [dict(row, item=json.loads(row['payload'])) for row in rows]
 
+    @staticmethod
+    def readable_draft(candidate):
+        """Validate generated prose only. Never edit original evidence or strip its source links."""
+        from jshi.memory.prose import is_machine_line
+        from jshi.memorycontrol.narrative import NO_ACTION, PENDING, PLAYED
+        for value in (candidate.get('content'), candidate.get('relation', '')):
+            if not isinstance(value, str) or _HOST_MARKER.search(value):
+                return False
+            if any(note in value for note in (NO_ACTION, PENDING, PLAYED)):
+                return False
+            lines = value.strip().splitlines()
+            if len(lines) > 1 and _structured_record(value.strip()):
+                return False
+            for line in lines:
+                line = line.strip()
+                if line.startswith(_CONTROL_HEADERS) or is_machine_line(line) or _structured_record(line):
+                    return False
+        return bool(candidate['content'].strip())
+
     def prepare_candidates(self, candidates, sources, object_id, subject=None, *, evidence=None):
         items = {}
         max_chars = int(param('REFLECTION_ITEM_CHARS'))
         for candidate in candidates[:int(param('REFLECTION_COMPARE_ITEMS')) // 2]:
             text = candidate.get('content')
             all_refs = candidate.get('source_ids')
-            if not isinstance(text, str) or not text.strip() or len(text) > max_chars or not isinstance(all_refs, list):
+            if not self.readable_draft(candidate) or len(text) > max_chars or not isinstance(all_refs, list):
                 continue
             if not all(isinstance(ref, str) and ref and ref.strip() == ref
                        and ref in sources and not ref.startswith('insight:')
@@ -915,7 +951,7 @@ class ReflectionMemoryStore:
             identity = [owner, text, place] if place else [owner, text]
             ident = hashlib.sha256(dump(identity).encode()).hexdigest()
             item = {'id': ident, 'content': text, 'source_ids': ids,
-                    'object_id': owner, 'relation': str(candidate.get('relation', ''))[:max_chars],
+                    'object_id': owner, 'relation': candidate.get('relation', '')[:max_chars],
                     'kind': 'reflection_insight'}
             if place:
                 item['place_id'] = place
@@ -955,6 +991,9 @@ class ReflectionMemoryStore:
     def _insert_samples(self, subject, items, db):
         added = []
         for item in items:
+            # A pending review can predate the prose check at proposal creation.
+            if not self.readable_draft(item):
+                continue
             ident = item['id']
             if self.withdrawal_policy.intersects(subject, (ident, item.get('source_ids', []))):
                 continue

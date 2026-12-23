@@ -5,7 +5,6 @@ import json
 import logging
 import threading
 import time
-from datetime import datetime
 from dataclasses import replace
 
 from jshi.core.params import introspection_enabled, reflection_param as param
@@ -13,8 +12,9 @@ from jshi.models import ModelRequest
 from jshi.models.review_budget import ReviewDeferred, reviewing
 from jshi.skill.base import SkillError
 from .memory_store import _DELIVERED, dump, similarity
+from .inquiry_prompt import fit_dialogue
 from .thoughts import RecallEvaluationThought, RecallReprocessingThought, SituationReviewThought
-from . import situation as situation_review, inquiry, retention
+from . import situation as situation_review, inquiry, retention, outcome_prompt
 from .result_evaluation import ReflectionResultEvaluator
 from .inner_runtime import InnerActivityRuntime
 
@@ -404,7 +404,8 @@ class ReflectionExecutor:
     def ask(self, mode, subject, payload):
         self.checkpoint()
         text = dump(payload)
-        if len(text) > int(param('REFLECTION_CONTEXT_CHARS')):
+        user = outcome_prompt.render(payload) if mode in ('evaluate', 'reprocess') else ''
+        if max(len(text), len(user)) > int(param('REFLECTION_CONTEXT_CHARS')):
             raise SkillError('reflection context exceeds budget')
         state_fn = getattr(self.legacy, '_subject_state', None)
         if mode == 'inquiry':
@@ -412,7 +413,7 @@ class ReflectionExecutor:
             if next_slot is not None:
                 self._inquiry_resume[subject] = next_slot
                 raise ReviewDeferred('inquiry_hourly_limit')
-        if mode != 'inquiry' and callable(state_fn):
+        if mode not in ('inquiry', 'evaluate', 'reprocess') and callable(state_fn):
             state = state_fn(subject)
         else:
             from jshi.core.contracts import SubjectState, Provenance
@@ -423,7 +424,9 @@ class ReflectionExecutor:
             self.process, subject, (getattr(self, '_record_activity_id', ''),), activity_only=True)
         request = bind(ModelRequest(purpose='introspection', input_text=text, subject_state=state,
                                     cognition_mode={'situation':'situation_review', 'inquiry':'recall_inquiry'}.get(mode, 'conversation'),
-                                    capability_refs=getattr(self, '_inquiry_refs', ()) if mode == 'inquiry' else (),
+                                    persona_user_text=user,
+                                    capability_refs=(getattr(self, '_inquiry_refs', ()) if mode == 'inquiry'
+                                                     else getattr(self, '_outcome_refs', ()) if user else ()),
                                     historical_capabilities=past), self.process)
         record = getattr(self.process, '_record_step_input', None)
         if callable(record):
@@ -435,7 +438,26 @@ class ReflectionExecutor:
         return result
 
     def materials(self, subject, task, *, reprocess=False):
+        from .inquiry_sources import scene_context
+        details = inquiry.unpack(task.get('details'), {})
         items = json.loads(task['payload'])
+        receipt = json.loads(task.get('outcome', '{}'))
+        policy = self.store.withdrawal_policy
+        refs, scene = scene_context(self.store.path.parent, subject, task, details, policy)
+        refs = list(refs)
+        if task.get('activity_id'):
+            refs.append(task['activity_id'])
+        if isinstance(details.get('input_revision'), str):
+            refs.append(details['input_revision'])
+        if (task.get('subject', subject) != subject or scene['status'] in ('withdrawn', 'mismatch')
+                or policy.intersects(subject, [refs, details, items, receipt])):
+            return None
+        question = scene.get('input_text') or details.get('input_text') or ''
+        if details.get('input_truncated') and not scene.get('input_text'):
+            question += '（原话截断）'
+        queries = [q['query'] for q in details.get('query_runs', ()) if q.get('query')]
+        if not queries and task.get('query'):
+            queries.append(task['query'])
         # 内部认识不能作为回忆再加工的种子，阻止递归复制。
         if reprocess:
             items = [item for item in items if item.get('kind') not in ('reflection_insight', 'recall_excerpt')
@@ -449,26 +471,61 @@ class ReflectionExecutor:
                 continue
             selected.append(item)
             size += length
-        from jshi.reflection.scene import segment_text
-        segments = self.process.activity_ledger.list_experiences(subject)
-        scope = set(json.loads(task.get('scope', '[]')))
-        after = [segment_text(s) for s in segments
-                 if task['created'] <= s.occurred_at.timestamp() <= task['created'] + float(param('RECALL_EVALUATION_WINDOW_SECONDS'))
-                 and (not task.get('run_id') or task.get('activity_id') in s.source_ids
-                      or (s.actor_object_id in scope and similarity(task['query'], s.text_raw or '') >= 0.2))]
-        receipt = json.loads(task.get('outcome', '{}'))
+        partial = len(selected) < len(items) or bool(details.get('truncated'))
+        after = []
+        host = (details.get('origin') or {}).get('run_id')
+        # Keep later words separate from what was known at the time. A mentioned
+        # person or a matching topic alone cannot establish the speaker.
+        speaker = task.get('object_id') if task.get('run_id') and not scene.get('mixed_speakers') else None
+        segments = self.process.activity_ledger.list_experiences(subject) if speaker else ()
         followup = receipt.get('recall_followup') or {}
+        for segment in segments:
+            elapsed = segment.occurred_at.timestamp() - task['created']
+            if (not 0 < elapsed <= float(param('RECALL_EVALUATION_WINDOW_SECONDS'))
+                    or segment.subject_id != subject or segment.output_kind != 'external_input'
+                    or segment.actor_kind != 'external' or not segment.text_raw
+                    or segment.actor_object_id != speaker
+                    or (segment.state_delta or {}).get('withdrawn')
+                    or policy.intersects(subject, [segment.segment_id, *segment.source_ids])
+                    or details.get('input_revision') in segment.source_ids
+                    or followup.get('input_id') in segment.source_ids
+                    or host and segment.provenance.get('run_id') != host):
+                continue
+            if (task.get('activity_id') not in segment.source_ids
+                    and similarity(question, segment.text_raw) < 0.2):
+                continue
+            after.append('同人后续发言（关联待核实） ' + segment.text_raw)
+            refs.extend((segment.segment_id, *segment.source_ids))
         if followup.get('kind') == 'previous_correction':
             if reprocess:
                 event = self.store.followup_event(task)
                 if event and selected and not any(e['event_id'] == event['event_id'] for e in selected):
                     selected.append(event)
             elif quote := self.store.followup_quote(task):
-                after.insert(0, '同一说话人的后续原话（待核对）' + quote)
-        outcome = '\n'.join(after)[:budget // 2]
-        return {'question': task['query'], 'events': selected, 'subsequent_exchange': outcome,
-                'main_cognition': receipt,
-                'note': '返回的候选不等于主认知真正使用；缺少结果证据时只评价相关性。'}
+                after.insert(0, '同一说话人的后续原话（待核对） ' + quote)
+                refs.append(followup.get('input_id'))
+        for event in selected:
+            refs.extend([event['event_id'], *event.get('source_ids', []), *event.get('source_utterance_ids', [])])
+            if event.get('kind') == 'later_user_statement':
+                after = [line for line in after if event['content'] not in line]
+        outcome = '\n'.join(dict.fromkeys(after))
+        if len(outcome) > budget // 2:
+            outcome = outcome[:budget // 2] + '（后文截断）'
+        return dict(question=question, searches=queries, events=selected, partial=partial, scene=scene,
+                    speaker=speaker,
+                    subsequent_exchange=outcome, main_cognition=receipt,
+                    source_ids=tuple(dict.fromkeys(filter(None, refs))))
+
+    def _ask_outcome(self, mode, subject, materials):
+        packet, references = self.compact_materials(materials)
+        if not fit_dialogue(packet, 'dialogue', outcome_prompt.render, int(param('REFLECTION_CONTEXT_CHARS'))):
+            raise SkillError('reflection context exceeds budget')
+        self._outcome_refs = materials['source_ids']
+        try:
+            result = self.ask(mode, subject, packet)
+        finally:
+            self._outcome_refs = ()
+        return result, references
 
     def _publish(self, subject):
         publish = getattr(getattr(self.process, 'memory', None), 'sync_derived', None)
@@ -586,9 +643,11 @@ class ReflectionExecutor:
             self._investigate(subject, task)
             return
         materials = self.materials(subject, task)
-        payload, references = self.compact_materials(materials) if task.get('run_id') else (materials, {})
-        answer = self.ask('evaluate', subject, payload)
-        if task.get('run_id'):
+        if materials is None:
+            self.store.finish_stage(task['id'], 'done')
+            return
+        answer, references = self._ask_outcome('evaluate', subject, materials)
+        if task.get('run_id') or references:
             answer['feedback'] = [dict(item, event_id=references[item['event_id']])
                                   for item in answer['feedback'] if isinstance(item, dict)
                                   and item.get('event_id') in references]
@@ -610,7 +669,8 @@ class ReflectionExecutor:
             return
         if task.get('run_id') or task.get('deep_owner') == 'discovery':
             self.retry_projection(subject, task)
-        self.audit(subject, 'recall_evaluation', {'observation': task['id'], 'visible_ids': sorted(visible), **answer})
+        self.audit(subject, 'recall_evaluation', {'observation': task['id'], 'visible_ids': sorted(visible),
+                                                 **answer, 'evidence_ids': materials['source_ids']})
 
     def retry_projection(self, subject, pending):
         task = self.store.claim_projection(subject, pending['id'])
@@ -624,43 +684,7 @@ class ReflectionExecutor:
             raise
         self.store.finish_projection(subject, task, success=True)
 
-    @staticmethod
-    def compact_materials(materials):
-        """Only semantic evidence and request-local references reach the evaluator."""
-        references = {f'E{i}': item['event_id'] for i, item in enumerate(materials['events'], 1)}
-        reverse = {value: key for key, value in references.items()}
-        events = []
-        actors = {}
-        for code, item in zip(references, materials['events']):
-            stamp = item.get('occurred_at')
-            if stamp:
-                try:
-                    when = datetime.fromisoformat(str(stamp))
-                    stamp = when.strftime('%Y-%m-%d %H:%M %z')
-                except ValueError:
-                    stamp = None
-            actor_ids = tuple(dict.fromkeys((
-                *((item['object_id'],) if item.get('object_id') else ()),
-                *(item.get('interlocutor_object_ids') or ()),
-            )))
-            for ident in actor_ids:
-                actors.setdefault(ident, f'P{len(actors) + 1}')
-            events.append({'event_id': code, 'content': item.get('content') or item.get('text', ''),
-                           'kind': item.get('kind', ''), 'occurred_at': stamp,
-                           'actors': [actors[ident] for ident in actor_ids],
-                           'query_object_role': item.get('query_object_role'),
-                           'validity': item.get('validity', 'active')})
-        outcome = materials['main_cognition']
-        ratings = outcome.get('main_ratings') or {}
-        compact_ratings = [dict(item, ref=reverse[item['ref']]) for item in ratings.get('items', ())
-                           if item.get('ref') in reverse]
-        payload = dict(materials, events=events, main_cognition={
-            'visible': [reverse[ident] for ident in outcome.get('model_visible_ids', ()) if ident in reverse],
-            'planned_response': outcome.get('planned_response', []),
-            'response_status': outcome.get('response_status', 'unknown'),
-            'delivery_status': outcome.get('delivery_status', 'unknown'),
-            'usage': compact_ratings, 'coverage': ratings.get('coverage', 'unknown')})
-        return payload, references
+    compact_materials = staticmethod(outcome_prompt.project)
 
     def export_ratings(self, subject, task, answer, reviewed):
         """One per-activity projection for quality analysis, never an independent score."""
@@ -692,11 +716,10 @@ class ReflectionExecutor:
     def reprocess(self, subject, task):
         self._record_activity_id = task.get('activity_id') or 'reflection-' + str(task['id'])
         materials = self.materials(subject, task, reprocess=True)
-        if not materials['events']:
+        if not materials or not materials['events']:
             self.store.finish_stage(task['id'], 'done')
             return
-        payload, references = self.compact_materials(materials) if task.get('run_id') else (materials, {})
-        answer = self.ask('reprocess', subject, payload)
+        answer, references = self._ask_outcome('reprocess', subject, materials)
         if references:
             answer['candidates'] = [dict(item, source_ids=[references[ref] for ref in item.get('source_ids', ())])
                                     for item in answer['candidates'] if isinstance(item, dict)
@@ -731,7 +754,8 @@ class ReflectionExecutor:
         items = self.store.prepare_candidates(candidates, set(evidence), task['object_id'], subject, evidence=evidence)
         ids = [item['id'] for item in items]
         self.store.set_proposals(task['id'], items)
-        self.audit(subject, 'recall_reprocessing', {'observation': task['id'], 'candidate_ids': ids, **answer})
+        self.audit(subject, 'recall_reprocessing', {'observation': task['id'], 'candidate_ids': ids,
+                                                   **answer, 'evidence_ids': materials['source_ids']})
 
     def queue_behavior_result(self, run, scene):
         from .scene import segment_text

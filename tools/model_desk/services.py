@@ -177,7 +177,41 @@ def jshi_args(options, config, asr, tts):
 THINKING_ROUTES = {
     "voice_jev": "快思考作答", "cognition": "慢思考作答",
     "voice_jev_scene": "快思考写场", "write_zone": "慢思考写场",
+    "introspection": "思考",
 }
+
+
+def thinking_options(config, saved):
+    """Only expose a model ID, applicable levels and current selection to the browser."""
+    from jshi.app.model_settings import default_effort, effective_effort, effort_options, saved_profiles
+    default = saved.get("global_profile") or {}
+    profiles = saved_profiles(saved, THINKING_ROUTES, default_local_vision=config["visionLocal"])
+    profiles["chat"] = default
+    profiles.setdefault("vision", {} if config["visionLocal"] else default)
+    result = {}
+    for name in ("chat", *THINKING_ROUTES, "vision"):
+        profile = profiles.get(name, {})
+        purpose = None if name == "chat" else name
+        first = next(iter(profile.get("choices", ())), {})
+        service, model = first.get("service"), first.get("model")
+        if not model and name == "vision" and config["visionLocal"]:
+            service, model = "mlx", config["visionDefault"]
+        catalog = config["visionModels" if name == "vision" else "models"]
+        models = {s+"|"+m: {"levels": effort_options(s, m, purpose), "default": default_effort(s, m, purpose)}
+                  for s, choices in catalog.items() for m in choices}
+        choice = service+"|"+model if service and model else ""
+        # Explicit effort is shared by the whole chain. Offer only levels all its models accept.
+        if choice in models:
+            for backup in profile.get("choices", [])[1:]:
+                levels = effort_options(backup["service"], backup["model"], purpose)
+                models[choice]["levels"] = {k: v for k, v in models[choice]["levels"].items() if k in levels}
+        result[name] = {
+            "choice": choice,
+            "current": effective_effort(service, model, purpose, profile) if service and model else "",
+            "inherited": name not in ("chat", "vision") and bool(default) and profile == default,
+            "models": models,
+        }
+    return result
 
 
 def launch_options():
@@ -191,6 +225,9 @@ _load_local_env()
 vision=VisionConfig.from_env()
 model,endpoint=mlx_deployment()
 print(json.dumps(dict(directory=os.getenv('JSHI_DATA_DIR') or str(default_root()),models={**MODELS,'mlx':[model]},
+    deepseekDefault=bool((os.getenv('JSHI_API_DEEPSEEK_ENDPOINT') or os.getenv('JSHI_MODEL_ENDPOINT'))
+                        and (os.getenv('JSHI_API_DEEPSEEK_API_KEY') or os.getenv('JSHI_MODEL_API_KEY'))),
+    configuredMLX=bool(os.getenv('JSHI_MLX_MODEL') or os.getenv('JSHI_MLX_ENDPOINT')),
     visionEnabled=vision.enabled,visionDefault=vision.model,visionLocal=vision.local_mlx and vision.endpoint==endpoint,
     asr=os.getenv('JSHI_VOICE_ASR','online'),tts=os.getenv('JSHI_VOICE_TTS','online'))))
 """
@@ -210,20 +247,19 @@ print(json.dumps(dict(directory=os.getenv('JSHI_DATA_DIR') or str(default_root()
     config["defaultMemory"] = memory.get("default","")
     config["banks"] = {model:len(read(file,{}).get("entries",{})) for model,file in
                        [("cam++","voiceprints.json"),("eres2netv2","voiceprints-eres2netv2.json")]}
-    saved = read("model_settings.local.json",{})
-    global_profile = saved.get("global_profile") or {}
-    config["current"] = next(iter(global_profile.get("choices",[])),{}).get("model","")
-    vision_profile = saved.get("profiles",{}).get("vision", {} if config["visionLocal"] else global_profile)
-    config["visionCurrent"] = next(iter(vision_profile.get("choices",[])),{}).get("model") or config["visionDefault"]
-    profiles = saved.get("profiles", {})
-    config["routeModels"] = {}
-    for name in THINKING_ROUTES:
-        profile = profiles.get(name, {} if name == "voice_jev_scene" else global_profile)
-        config["routeModels"][name] = next(iter(profile.get("choices", [])), {}).get("model", "")
+    from jshi.app.model_settings import load_model_settings
+    saved = load_model_settings(directory/"model_settings.local.json", config["models"]["mlx"][0])
+    if config.pop("deepseekDefault") and not (saved.get("profiles") or saved.get("global_profile")):
+        saved["global_profile"] = {"choices":[{"service":"deepseek", "model":"deepseek-v4-flash"}],"effort":"low"}
     config["visionModels"] = {service:[m for m in models if m in config["models"].get(service,())]
                               for service,models in VISION_MODELS.items()}
+    config["visionModels"]["mlx"] = config["models"]["mlx"]
+    config["thinking"] = thinking_options(config, saved)
+    models = {name: row["choice"].partition("|")[2] for name, row in config["thinking"].items()}
+    config["current"] = models.pop("chat")
+    config["visionCurrent"] = models.pop("vision") or config["visionDefault"]
+    config["routeModels"] = models
     config["phoneAddresses"] = lan_addresses()
-    config["models"].pop("mlx", None)
     return config
 
 
@@ -240,43 +276,84 @@ def voice_choices(options, config):
     return backend("asr",("mlx","online","bailian","deepgram","local","qwen")), backend("tts",("mlx","online","local"))
 
 
-def apply_models(chat, vision, key, routes=None):
+def launch_efforts(options, config):
+    """Selections carry their model to prevent applying a stale level to a different service."""
+    efforts = {}
+    for name, row in config["thinking"].items():
+        selected = options.get("effort_"+name)
+        if not selected:
+            continue
+        inherited = options.get("chat") if row["inherited"] else None
+        choice = options.get(name) or inherited or row["choice"]
+        if not isinstance(selected, str):
+            raise ValueError("思考等级格式错误")
+        target, _, level = selected.rpartition("|")
+        if choice != target or level not in row["models"].get(choice, {}).get("levels", {}):
+            raise ValueError("模型已变更或不支持该思考等级，请重新选择。")
+        efforts[name] = (choice, level)
+    return efforts
+
+
+def apply_models(chat, vision, key, routes=None, efforts=None):
+    from jshi.app.model_settings import default_effort
+    efforts = efforts or {}
     origin = f"http://127.0.0.1:{PORTS['jshi-app']}"
     with http.open(origin+"/model-settings",timeout=5) as response:
         settings = json.load(response)
     global_profile = settings.get("global_profile") or {}
     vision_row = settings["rows"].get("vision")
-    if vision and not vision_row:
+    if (vision or "vision" in efforts) and not vision_row:
         raise ValueError("此匠石实例未启用图像识别，请选择语音＋图像入口或手机采集")
     if key and settings["services"]["openai"].get("endpoint") != "https://api.openai.com/v1":
         raise ValueError("GPT 密钥仅可用于 OpenAI 官方地址")
 
-    def profile_for(choice, current):
-        service, model = choice.split("|",1)
+    def profile_for(name, choice, current):
+        target, level = efforts.get(name, ("", ""))
+        if not (target or choice):
+            return current
+        service, model = (choice or target).split("|",1)
         provider = settings["services"].get(service,{})
         if model not in provider.get("models",[]):
             raise ValueError("当前匠石进程未加载所选模型："+model)
         if not provider.get("endpoint") or (service!="mlx" and not provider.get("has_key") and not (service=="openai" and key)):
             raise ValueError("请先在匠石的模型设置中配置 "+provider["label"]+" 的服务地址和 API Key")
         selected = {"service":service,"model":model}
-        if current.get("choices")==[selected]:
-            return current
-        return {"choices":[selected],"effort":next(iter(provider["efforts"][model]))}
+        # An effort-only edit must preserve every configured fallback.
+        if current.get("choices") and current["choices"][0] == selected:
+            profile = current
+        elif choice:
+            purpose = None if name == "chat" else name
+            profile = {"choices":[selected],"effort":default_effort(service, model, purpose)}
+        else:
+            raise ValueError("运行中的模型已变化，请刷新后重新选择思考等级。")
+        if level:
+            row = settings["rows"].get(name, {})
+            for item in profile["choices"]:
+                service, model = item["service"], item["model"]
+                supported = (row.get("mlx_efforts") if service == "mlx" else None) or settings["services"][service]["efforts"][model]
+                if level not in supported:
+                    raise ValueError("当前匠石服务不支持该思考等级，请重新选择。")
+            return dict(profile, effort=level, effort_explicit=True)
+        return profile
 
-    chat_profile = profile_for(chat,global_profile) if chat else global_profile
+    chat_profile = profile_for("chat", chat, global_profile)
     current_vision = (vision_row or {}).get("profile") or {}
-    vision_profile = profile_for(vision,current_vision) if vision else current_vision
+    vision_profile = profile_for("vision", vision, current_vision)
     changes = []
     # JShi treats profiles equal to the global profile as inherited. Mark this
     # per-purpose selection explicitly before applying a new global chat model.
     if vision_profile.get("choices") and (vision_profile != current_vision or
             (chat_profile != global_profile and vision_profile == global_profile)):
         changes.append(("vision",dict(vision_profile,scope="vision")))
-    for name, choice in (routes or {}).items():
+    for name in THINKING_ROUTES:
+        choice = (routes or {}).get(name)
+        if not choice and name not in efforts:
+            continue
         if name not in settings["rows"]:
             raise ValueError(THINKING_ROUTES[name]+"在当前匠石服务中不可配置")
         current = settings["rows"][name].get("profile") or {}
-        selected = profile_for(choice, current)
+        base = chat_profile if not choice and current == global_profile else current
+        selected = profile_for(name, choice, base)
         if selected != current or (chat_profile != global_profile and current == global_profile):
             changes.append((name, dict(selected, scope=name)))
     if chat_profile != global_profile:
@@ -384,17 +461,18 @@ def launch_jshi(options):
         if choice and choice not in {s+"|"+m for s,models in catalog.items() for m in models}:
             raise ValueError("所选模型不在项目目录中")
     routes = {name: options[name] for name in THINKING_ROUTES if options.get(name)}
+    efforts = launch_efforts(options, config)
     catalog = {service+"|"+model for service, models in config["models"].items() for model in models}
     if any(choice not in catalog for choice in routes.values()):
         raise ValueError("所选用途的模型不在项目目录中")
     key = options.get("apiKey","").strip()
     if key and not any(c.startswith("openai|") for c in (chat,vision,*routes.values())):
         raise ValueError("请先选择 GPT 模型")
-    if (not vision and config["visionLocal"] and config["visionCurrent"]==CHAT and
+    if (not vision and not config["configuredMLX"] and config["visionLocal"] and config["visionCurrent"]==CHAT and
             (address or options.get("mode","vision")=="vision" or config["visionEnabled"])):
         raise ValueError("项目默认画面识别指向 Mac MLX，请选择此电脑已配置的图像识别模型。")
     args = jshi_args(options,config,asr,tts)
-    want_vision = bool(vision) or bool(address) or options.get("mode","vision")=="vision" or config["visionEnabled"]
+    want_vision = bool(vision) or "vision" in efforts or bool(address) or options.get("mode","vision")=="vision" or config["visionEnabled"]
     settings = {"args":args, "speaker":speaker, "vision":want_vision}
     pid = listener(PORTS["jshi-app"])
     previous = launch_state(pid)
@@ -424,8 +502,8 @@ def launch_jshi(options):
         tmp.write_text(json.dumps(state),encoding="utf-8")
         tmp.replace(PHONE_STATE)
         wait_ready("jshi-app")
-    if chat or vision or routes:
-        apply_models(chat,vision,key,routes)
+    if chat or vision or routes or efforts:
+        apply_models(chat,vision,key,routes,efforts)
     query = urlencode({"asr":asr,"tts":tts,"speaker":speaker,"source":"phone" if address else ""})
     result = {"url":f"http://127.0.0.1:{PORTS['jshi-app']}/?{query}", "reused":reused}
     if address:

@@ -110,7 +110,9 @@ class InProcessMemoryBackend:
         records: list[HistoryRecord] = []
         stored_marks: dict[str, list[str]] = {}
         role_ids: list[str] = []
-        for experience in batch.experiences:
+        # Keep the full batch cursor, but never create an empty memory or a false receipt.
+        written = [item for item in batch.experiences if item.text.strip()]
+        for experience in written:
             object_ids = tuple(dict.fromkeys((experience.objects or {}).values()))
             role_ids.extend(object_id for object_id in object_ids if object_id)
 
@@ -137,8 +139,8 @@ class InProcessMemoryBackend:
             )
             records.append(record)
 
-        memory_event_ids = self._repository.commit_memory_facts(records)
-        for experience, receipt in zip(batch.experiences, memory_event_ids, strict=True):
+        memory_event_ids = self._repository.commit_memory_facts(records) if records else ()
+        for experience, receipt in zip(written, memory_event_ids, strict=True):
             if experience.segment_id:
                 stored_marks[experience.segment_id] = [receipt]
 
@@ -146,6 +148,7 @@ class InProcessMemoryBackend:
             subject_id=batch.subject_id,
             stored_marks=stored_marks,
             sealed_event_ids=tuple(memory_event_ids),
+            batch_accepted=True,
             role_ids=tuple(dict.fromkeys(role_ids)),
             unclosed_count=0,
             errors=(),

@@ -11,11 +11,12 @@ from urllib.parse import urlsplit
 
 from jshi.core.skillconfig import SkillConfigStore
 from jshi.models.base import ModelResponse
-from jshi.models.routing import MLX_FIELD_ROUTES, MLX_FIELD_THINKING_TOKENS, ProviderModel, RoutedModel
+from jshi.models.routing import (MLX_FIELD_ROUTES, MLX_FIELD_THINKING_TOKENS, MLX_QWEN4_EFFORTS,
+                                 ProviderModel, RoutedModel, is_qwen4)
 from jshi.vision.config import MLX_MODEL, mlx_deployment
 
 LABELS = {'cognition':'慢思考作答','voice_jev':'快思考作答','write_zone':'慢思考写场','voice_jev_scene':'快思考写场',
-          'introspection':'自省','vision':'慢看','tool_plan':'工具规划','tool_wrap':'工具结果整理','memory':'记忆整理与人物经验'}
+          'introspection':'思考','vision':'慢看','tool_plan':'工具规划','tool_wrap':'工具结果整理','memory':'记忆整理与人物经验'}
 MODELS = {'openai':['gpt-4','gpt-4o'], 'mlx':[MLX_MODEL], 'deepseek':['deepseek-v4-flash','deepseek-v4-pro'],
           'qwen':['qwen3.5-flash','qwen3.5-flash-2026-02-23'],
           # Hot path prefers gemini-3-flash-preview (empirically ~1s); flash-lite is slow/fallback only.
@@ -50,27 +51,54 @@ def saved_profiles(saved, routes, *, default_local_vision):
     return profiles
 
 
+def restored_profile(profile, mlx_model):
+    """Profiles are shared by worktrees and by the single managed MLX endpoint."""
+    if not profile or not any(c['service'] == 'mlx' for c in profile.get('choices', ())):
+        return profile
+    saved = dict(profile)
+    saved['choices'] = [dict(c, model=mlx_model) if c['service'] == 'mlx' else c
+                        for c in profile['choices']]
+    preferred = saved.pop('mlx_effort', None)
+    if preferred in effort_options('mlx', mlx_model):
+        saved['effort'] = preferred
+    return saved
+
+
+def _stored_profile(profile, purpose=None):
+    """Older branches validate effort on startup. Keep their compatible fallback."""
+    if not profile or not any(c['service'] == 'mlx' for c in profile.get('choices', ())):
+        return profile
+    effort = profile.get('effort')
+    if (not profile.get('effort_explicit') or effort == 'off' or
+            (purpose in MLX_FIELD_ROUTES and effort in MLX_FIELD_THINKING_TOKENS)):
+        return profile
+    return dict(profile, effort='off', mlx_effort=effort)
+
+
 def load_model_settings(path, mlx_model):
     if not path.is_file():
         return {}
     saved = json.loads(path.read_text(encoding='utf-8'))
-    # Local choices point to the managed server, which loads one configured model.
-    for profile in [saved.get('global_profile'), *saved.get('profiles', {}).values()]:
-        for choice in (profile or {}).get('choices', []):
-            if choice.get('service') == 'mlx':
-                choice['model'] = mlx_model
+    saved['global_profile'] = restored_profile(saved.get('global_profile'), mlx_model)
+    saved['profiles'] = {name: restored_profile(p, mlx_model)
+                         for name, p in saved.get('profiles', {}).items()}
     return saved
 
 
 def effort_options(service, model, purpose=None):
     if service == 'mlx':
-        options = {'off':'关闭思考'}
-        if purpose in MLX_FIELD_ROUTES:
-            options.update({level: f'限量思考（最多 {budget} tokens）'
-                            for level, budget in MLX_FIELD_THINKING_TOKENS.items()})
+        options = {'off':'关闭 · 直接回答'}
+        if 'instruct' in model.lower() and not is_qwen4(model):
+            return options
+        options.update({level: f'限量思考 · 最多 {budget} tokens'
+                        for level, budget in MLX_FIELD_THINKING_TOKENS.items()})
+        if is_qwen4(model):
+            labels = {'low':'低', 'high':'高', 'xhigh':'超高'}
+            options.update({key: f'原生{labels[value]} · {value}'
+                            for key, value in MLX_QWEN4_EFFORTS.items()})
         return options
     if service == 'deepseek':
-        return {'off':'不思考', 'low':'低（low）', 'high':'高（high）', 'max':'最高（max）'}
+        return {'off':'关闭 · 直接回答', 'low':'低 · low', 'high':'高 · high', 'max':'最高 · max'}
     if service == 'qwen':
         return {'off':'关闭思考', 'low':'预算 512 tokens', 'high':'预算 8192 tokens'}
     if service == 'gemini':
@@ -78,6 +106,32 @@ def effort_options(service, model, purpose=None):
         if model == 'gemini-3.8-flash': levels.pop('minimal')
         return levels
     return {'off':'服务默认（未配置思考参数）'}
+
+
+def default_effort(service, model, purpose=None):
+    levels = effort_options(service, model, purpose)
+    if purpose == 'introspection':
+        if service == 'mlx' and is_qwen4(model):
+            return 'high'
+        if 'low' in levels:
+            return 'low'
+    return next(iter(levels))
+
+
+def effective_effort(service, model, purpose, profile):
+    """Resolve saved intent without turning a legacy global level into a local override."""
+    if profile.get('effort_explicit'):
+        return profile.get('effort', default_effort(service, model, purpose))
+    if service == 'mlx':
+        return default_effort(service, model, purpose)
+    if purpose == 'voice_jev':
+        if service == 'gemini' and model.startswith('gemini-3'):
+            return 'low' if model == 'gemini-3.8-flash' else 'minimal'
+        return 'off'
+    effort = profile.get('effort', 'low')
+    if purpose == 'introspection' and effort in {'off', 'minimal'}:
+        return default_effort(service, model, purpose)
+    return 'off' if service == 'deepseek' and effort == 'minimal' else effort
 
 
 class ModelSettings:
@@ -245,10 +299,12 @@ class ModelSettings:
                     'inherited':name not in self.profiles or self.profiles[name]==self.global_profile,
                     'effective_effort':getattr(route.chain[0], 'effort', effort),
                     'effective_timeout_s':getattr(route.chain[0], 'timeout', None)}
-                if name in MLX_FIELD_ROUTES:
-                    rows[name]['mlx_efforts'] = effort_options('mlx', self.mlx_model, name)
+                rows[name]['mlx_efforts'] = effort_options('mlx', self.mlx_model, name)
             models = {**MODELS, 'mlx': [self.mlx_model]}
             services={k:{field:v for field,v in s.items() if field!='api_key'}|{'has_key':bool(s.get('api_key')),'models':models.get(k,[]),'efforts':{m:effort_options(k,m) for m in models.get(k,[])}} for k,s in self.services.items()}
+            for key, item in services.items():
+                item['defaults'] = {purpose: {m: default_effort(key, m, purpose) for m in item['models']}
+                                    for purpose in ('chat', *self.routes)}
             return {'rows':rows,'services':services,'global_profile':self.global_profile, 'jev_mode':self.jev_mode,
                     'decision': self.decision.public()}
 
@@ -256,7 +312,7 @@ class ModelSettings:
         choices=profile.get('choices',[])
         if not isinstance(choices,list) or not 1<=len(choices)<=4: raise ValueError('请选择1至4个模型')
         effort=profile.get('effort','low')
-        if effort not in {'off','minimal','low','medium','high','max'}: raise ValueError('思考强度无效')
+        if effort not in {'off','minimal','low','medium','native_low','high','xhigh','max'}: raise ValueError('思考强度无效')
         chain=[]
         for index,choice in enumerate(choices):
             service=services.get(choice.get('service'))
@@ -270,15 +326,9 @@ class ModelSettings:
                 raise ValueError('所选Gemini不支持该思考强度，请选轻量或充分')
             explicit = profile.get('effort_explicit', False)
             options = effort_options(choice['service'], model, purpose)
-            selected = 'off' if choice['service'] == 'mlx' and not explicit else effort
-            if explicit and effort not in options:
-                raise ValueError('所选模型不支持此思考档位，请重新选择；支持：'+ '、'.join(options.values()))
-            if choice['service']=='deepseek' and effort=='minimal':
-                selected='off'  # Compatibility for historical profiles only; explicit saves reject this.
-            # Entry judgment used to be non-thinking. Global model choice must
-            # not turn it into a slow reasoning call on every utterance.
-            if purpose=='voice_jev' and not profile.get('effort_explicit', False):
-                selected=('low' if model=='gemini-3.8-flash' else 'minimal') if service['protocol']=='gemini' and model.startswith('gemini-3') else 'off'
+            if (explicit or effort in {'native_low','xhigh'}) and profile.get('effort') not in options:
+                raise ValueError('所选模型不支持该思考档位，请重新选择。可选项为 '+ '、'.join(options.values()))
+            selected = effective_effort(choice['service'], model, purpose, profile)
             # Keep JEV's short wait independent of cognition's reasoning/JSON wait.
             # Existing slow fallback budgets still apply; background planning and
             # writes also need time to finish before their result can be read.
@@ -374,7 +424,10 @@ class ModelSettings:
             elif name and chain is not None: updates[name]=chain
             self.path.parent.mkdir(parents=True,exist_ok=True)
             temp=self.path.with_suffix('.tmp')
-            temp.write_text(json.dumps({'services':services,'profiles':profiles,'global_profile':global_profile,'jev_mode':mode},ensure_ascii=False,indent=2),encoding='utf8')
+            stored = {k: _stored_profile(p, k) for k, p in profiles.items()}
+            temp.write_text(json.dumps({'services': services, 'profiles': stored,
+                                        'global_profile': _stored_profile(global_profile), 'jev_mode': mode},
+                                       ensure_ascii=False, indent=2), encoding='utf8')
             temp.replace(self.path)
             self.services,self.profiles=services,profiles
             self.global_profile=global_profile

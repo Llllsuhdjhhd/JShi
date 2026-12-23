@@ -73,7 +73,9 @@ def test_actual_prompt_excludes_current_clock_commitments_and_feedback():
     request = ModelRequest(purpose='introspection', cognition_mode='recall_inquiry', now=NOW,
             subject_state=SubjectState('private-id', '', '', commitments=('不能泄露',)),
             input_text=dump({'task':'need'}), system_extra=skill.system_extra(), wake_context='不能泄露')
-    assert build_user(request) == '【回忆调查材料】\n' + request.input_text
+    assert '【这一步要弄清什么】' in build_user(request)
+    assert '没有可核实的前文' in build_user(request) and '不能泄露' not in build_user(request)
+    assert request.input_text not in build_user(request)
     assert skill.instruction in build_system(request) and '不能泄露' not in build_system(request)
     assert '2026' not in build_system(request)
     with pytest.raises(SkillError):
@@ -305,7 +307,7 @@ def test_executor_tick_resumes_once_and_dispatches_one_verified_proposal(tmp_pat
     executor.store.observe_run(batch, ())
     executor.store.link_run_outcome(no_sample.run_id, [], {})
     assert executor.store.pending('stone') is None
-    triggered = RecallRequestContext('stone','a1','s','周五几点')
+    triggered = RecallRequestContext('stone','a1','s','周五几点',original_input='周五是几点的会议？')
     executor.store.observe_run(RecallCandidateBatch(triggered,status='empty',assembly=batch.assembly), ())
     executor.store.link_run_outcome(triggered.run_id, ['后来的纠正'], {'coverage':'missing'})
     assert not executor.tick('stone',force=True,busy=lambda:True)
@@ -408,3 +410,55 @@ def test_discarded_alternative_cannot_seed_a_proposal(tmp_path):
     result = replay(selection(), root=tmp_path, subject='stone', ask=ask)
     assert result['source_ids'] == ['private-base']
     assert not result['proposals']
+
+
+def test_no_search_terms_as_original_and_no_inconsistent_empty_selection(tmp_path):
+    task = selection()
+    details = json.loads(task['details'])
+    task['details'] = dict(details, input_text='')
+    result = replay(task, root=tmp_path, subject='stone', ask=lambda p: pytest.fail('missing input'))
+    assert result['stop'] == 'missing_input' and not result['question']
+    for decision, refs in [('use_candidates', []), ('no_memory_needed', ['E1'])]:
+        result = replay(selection(), root=tmp_path, subject='stone', ask=lambda p: answer(decision, refs=refs))
+        assert result['stop'] == 'inconsistent_selection'
+        assert not result['proposals'] and result['decision'] == 'unknown'
+
+
+@pytest.mark.parametrize('stage', ['select', 'need', 'verify', 'situations'])
+def test_task_specific_prompt_and_schema(stage):
+    skill = inquiry.InquiryThought(None)
+    raw = ('甲说还有一条旧约定。\n【环境观察 2026-12-01T10:31:30+00:00；描述依据 2026-12-01T10:28:20+00:00；环境变化 unknown】'
+           '\n书架靠墙。\n【本地检测】[{"class":"person","box":[13]}]\n【视觉模块证据】[{"module":"face"}]')
+    items = [candidate('e1',raw), candidate('e2', '同一件事')]
+    details = dict(dialogue=[dict(ago='6秒前',speaker='匠石',delivery='已播',text='我们之前约过。')],
+                   scene='采样时点的10秒前，画面中有白色书架。')
+    packet,_ = inquiry._packet(selection(), details, dict(stage=stage,question='这次几点？',need='核对安排'), items)
+    request = ModelRequest(purpose='introspection', cognition_mode='recall_inquiry',
+        subject_state=SubjectState('stone', '', ''),input_text=dump(packet))
+    system = skill.system_extra(request)
+    user = build_user(request)
+    schema = skill.output_schema(request)
+    assert ('use_candidates' in system) == (stage=='select')
+    assert ('scenarios' in system) == (stage=='situations')
+    assert ('proposal' in system) == (stage in ('select','verify'))
+    assert ('这次几点' in user and '我们之前约过' in user and '白色书架' in user) == (stage!='situations')
+    assert ('旧约定' in user and '共同出处 S1' in user) == (stage!='need')
+    assert all(x not in user for x in ('【本地检测】','【视觉模块证据】','private-', '服务器的检索词', 'planned_response'))
+    assert ('refs' in schema['properties']) == (stage in ('select','verify'))
+    if stage == 'select':
+        assert f'原长 {len(raw)} 字符' in user
+        assert user.index('前面的交谈') < user.index('这次原话') < user.index('供挑选的候选')
+        assert '剩余空间未知' in user
+    if stage == 'verify':
+        assert '核对安排' in user
+
+
+def test_embedded_identity_and_non_control_text_are_preserved():
+    from jshi.reflection.inquiry_prompt import clean_text
+    people = {}
+    def actor(key):
+        return people.setdefault(key, f'P{len(people)+1}')
+    text = '甲 [对象=OBJ-aaa；轨迹=0；0–1568ms]：你好。\nOBJ-bbb 遇见 OBJ-aaa。\n有人说【视觉模块证据】[123]'
+    display = clean_text(text, actor)
+    assert display.count('P1') == 2 and display.count('P2') == 1
+    assert 'OBJ-' not in display and '1568' not in display and '有人说【视觉模块证据】[123]' in display

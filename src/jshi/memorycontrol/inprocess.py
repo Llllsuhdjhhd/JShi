@@ -9,7 +9,7 @@ from typing import Any, Callable, Mapping
 
 from jshi.core.params import memory_flush_chars
 from jshi.experienceledger import ConsumerKind, ExperienceLedgerPort, OutputKind
-from jshi.experienceledger.port import DELIVERY_PLANNED_AUDIO, segment_delivery
+from jshi.experienceledger.port import DELIVERY_PLANNED_AUDIO, DELIVERY_PLAYED, segment_delivery
 from jshi.memory.contracts import (
     BackendIngestResult,
     MemoryBatch,
@@ -17,6 +17,7 @@ from jshi.memory.contracts import (
     new_id,
 )
 
+from .narrative import NO_ACTION, PENDING, PLAYED, external_text
 from .port import (
     MemoryBatchIngestPort,
     MemoryControlPort,
@@ -71,9 +72,9 @@ def _embodied_from_state(state_delta: Mapping[str, object] | None) -> str:
         return ""
     raw = state_delta.get("embodied")
     if isinstance(raw, str):
-        return raw.strip()
+        return "" if raw.strip() == "无动作" else raw.strip()
     if isinstance(raw, (list, tuple)):
-        parts = [str(item).strip() for item in raw if str(item).strip()]
+        parts = [item.strip() for item in raw if isinstance(item, str) and item.strip() not in ("", "无动作")]
         return "；".join(parts)
     return ""
 
@@ -81,9 +82,23 @@ def _embodied_from_state(state_delta: Mapping[str, object] | None) -> str:
 def _experience_text(segment, subject_name: str = "匠石") -> str:
     speaker = _speaker_name(segment, subject_name or "匠石")
     raw = getattr(segment, "text_raw", None)
+    kind = getattr(segment, "output_kind", None)
+    delivery = segment_delivery(segment)
+    if raw and kind is OutputKind.EXTERNAL_INPUT:
+        passage = external_text(raw, speaker)
+        return passage if passage is not None else _prefix_speaker(speaker, raw)
     # Planned speech is not an experience; the player appends each sentence it actually completed.
-    if segment_delivery(segment) == DELIVERY_PLANNED_AUDIO:
+    if delivery == DELIVERY_PLANNED_AUDIO:
         raw = None
+    elif raw and kind is OutputKind.SUBJECT_REPLY:
+        if delivery == DELIVERY_PLAYED:
+            raw = raw.removeprefix(PLAYED)
+        elif plan := getattr(segment, "response_plan", None):
+            if raw.startswith(PENDING):
+                raw = None
+            elif any(i.get("channel") == "embodied" and i.get("text") == "无动作"
+                     for i in plan.get("items", ())):
+                raw = raw.removesuffix(NO_ACTION)
     if raw:
         return _prefix_speaker(speaker, raw)
     embodied = _embodied_from_state(getattr(segment, "state_delta", None))

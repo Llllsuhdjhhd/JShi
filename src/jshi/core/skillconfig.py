@@ -146,9 +146,12 @@ class SkillConfigStore:
 
         model = _get("MODEL", os.getenv("JSHI_MODEL_NAME", ""))
         vendor = _get("VENDOR", "").strip()
-        thinking, effort = _split_thinking(
-            _get("THINKING", os.getenv("JSHI_MODEL_THINKING", ""))
-        )
+        # The background review has an independent default. Explicit per-skill
+        # configuration still wins, including an intentional opt-out.
+        fallback = os.getenv("JSHI_MODEL_THINKING", "")
+        if name == "introspection" and _split_thinking(fallback)[0] == "disabled":
+            fallback = "low"
+        thinking, effort = _split_thinking(_get("THINKING", fallback))
         reasoning_effort = _get("REASONING_EFFORT", "").strip() or effort
         max_tokens = _env_int(_get("MAX_TOKENS", ""))
         response_format = _get("RESPONSE_FORMAT", "").strip()

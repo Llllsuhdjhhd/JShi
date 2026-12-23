@@ -15,6 +15,7 @@ from jshi.core.withdrawal_records import checked_path, database, has
 from jshi.effectiveness.opportunities import _audit
 from jshi.textutil import query_terms
 from .inquiry import timestamp, unpack
+from .inquiry_context import frozen_input, matching_fact, parse_dialogue as parse_dialogue
 
 
 def _sample(*values):
@@ -125,23 +126,30 @@ def _input(rows, opportunity):
     if not source or (len(source) > 1 and not opportunity['revision']):
         return {}
     row = source[-1]
-    data = unpack(row['content'], {})
-    at = timestamp(row.get('created_at'))
-    text = data.get('text')
+    fact = matching_fact(row, facts)
+    entry = fact or row
+    data = unpack(entry['content'], {})
+    at = timestamp(entry.get('created_at'))
+    text = unpack(row['content'], {}).get('text')
     if not at or not isinstance(text, str) or not text.strip():
         return {}
-    return dict(input_id=row['id'], input_text=text, created=at,
+    return dict(input_id=row['id'], fact_id=fact['id'] if fact else '', input_text=text, created=at,
                 object_id=data.get('object_id') if data.get('object_status') == 'confirmed' else '',
                 origin={k:row[k] for k in ('space_id','run_id','run_purpose') if row.get(k)},
                 host=row.get('run_id'))
 
 
-def _receipts(db, subject, root, space, policy, limit):
+def _receipts(db, subject, root, space, policy, limit, *, fact_id=''):
     found = defaultdict(list)
     if not has(db, 'histories'):
         return found
-    for row in db.execute("""SELECT * FROM histories WHERE subject_id=? AND event_type='current_state_assembled'
-            ORDER BY sequence DESC LIMIT ?""", (subject, limit)):
+    sql = "SELECT * FROM histories WHERE subject_id=? AND event_type='current_state_assembled'"
+    args = [subject]
+    if fact_id:
+        sql += """ AND sequence>(SELECT sequence FROM histories WHERE id=?)
+                   AND json_valid(source_ids) AND json_extract(source_ids,'$[0]')=?"""
+        args.extend([fact_id, fact_id])
+    for row in db.execute(sql + " ORDER BY sequence DESC LIMIT ?", (*args,limit)):
         data, refs = unpack(row['content'], {}), unpack(row['source_ids'], [])
         if (not data.get('activity_id') or policy.intersects(subject, [row['id'], data, refs])
                 or not _matches(root, space, dict(row))):
@@ -200,13 +208,20 @@ def window(root, subject, limit):
         host = anchor.get('run_id')
         rows = [r for r in rows if r.get('run_id') == host]
         item.update(_input(rows, sample))
-        fact_ids = {r['id'] for r in rows if r['event_type'] == 'external_input'}
         links = [(rid, d) for aid in sample['known_activity_ids'] for rid, d, refs in receipts[host,aid]
-                 if fact_ids.intersection(refs)]
+                 if refs and refs[0] == item.get('fact_id')]
         item['multiple_assemblies'] = len(links) > 1
         if len(links) == 1:
             rid, data = links[0]
             task = found.get((host, data['activity_id'], data.get('recall_run_id')))
+            if task:
+                # Exact activity, recall run and first receipt reference still identify
+                # the input when an older observation omitted its input_revision.
+                details = unpack(task.get('details'), {})
+                if _input_id(details) not in ('', item['fact_id']):
+                    task = None
+                else:
+                    task = dict(task, details=dict(details, input_id=item['fact_id']))
             item.update(record_id=rid, retrieval=data.get('recall_status', 'unknown'), observation=task)
             if task and task.get('object_id'):
                 item['object_id'] = task['object_id']
@@ -219,7 +234,8 @@ def _eligible(e, item):
         match = e['object_id'] == speaker or speaker in e['mentioned']
     else:
         match = not e['object_id']
-    return bool(match and e['memory_ids'] and e['ingested'] and item['input_id'] not in e['source_ids']
+    return bool(match and e['memory_ids'] and e['ingested']
+                and {item['input_id'], item.get('fact_id')}.isdisjoint(e['source_ids'])
                 and max(e['ingested'], e.get('observed') or 0, timestamp(e['occurred_at'])) < item['created'])
 
 
@@ -239,7 +255,8 @@ def target_for(item, records, seed=0):
 def make_task(subject, item, method, target=None, reason=''):
     key = [subject, item.get('host'), item['anchor_sequence'], item['input_id'], item['revision'], method]
     theme = 'inquiry-' + sha256(json.dumps(key).encode()).hexdigest()
-    details = dict(input_text=item['input_text'], input_revision=item['revision'],
+    ident = item.get('fact_id') or item['input_id']
+    details = dict(input_text=item['input_text'], input_revision=item['revision'], input_id=ident,
                    anchor_sequence=item['anchor_sequence'], sampling=reason, retrieval=item['retrieval'],
                    origin=item.get('origin', {}))
     owner = item.get('object_id') or ''
@@ -247,7 +264,8 @@ def make_task(subject, item, method, target=None, reason=''):
                 activity_id=next(iter(item['known_activity_ids']), '') if len(item['known_activity_ids']) == 1 else '',
                 run_id='', status=item['retrieval'], query=item['input_text'], object_id=owner,
                 scope=json.dumps([owner] if owner else []), details=details, payload='[]', target=target,
-                source_ids=[item['input_id'], *([target['event_id'], *target['source_ids']] if target else [])],
+                source_ids=[*dict.fromkeys([item['input_id'], ident]),
+                            *([target['event_id'], *target['source_ids']] if target else [])],
                 outcome={'delivery_status': item['final_status']})
 
 
@@ -337,7 +355,7 @@ def active_context(root, subject, task, details, policy):
     root = Path(root).resolve(strict=True)
     host = (details.get('origin') or {}).get('run_id')
     with database(root, False, 'subject.sqlite3') as db:
-        rows = _receipts(db, subject, root, _space(root), policy, 64)[host, activity]
+        rows = _receipts(db, subject, root, _space(root), policy, 64, fact_id=_input_id(details))[host, activity]
     if len(rows) != 1:
         return [], []
     ident, receipt, refs = rows[0]
@@ -359,3 +377,75 @@ def active_context(root, subject, task, details, policy):
         if len(result) == 2:
             break
     return sources, list(reversed(result))
+
+
+def _input_id(details):
+    # Recall observations store the fact ID in input_revision. Independent tasks
+    # store a revision number there and carry the source ID separately.
+    revision = details.get('input_revision')
+    return details.get('input_id') or (revision if isinstance(revision, str) else '')
+
+
+def _withdrawn_context(db, subject, policy, ids):
+    """Map denied history records to the transport keys used in shared dialogue."""
+    denied = policy.refs.get(subject)
+    if not denied or not ids:
+        return False
+    args = subject, json.dumps(sorted(denied))
+    histories = {r[0] for r in db.execute("""SELECT id FROM histories WHERE subject_id=?
+        AND event_type='withdrawn' AND id IN (SELECT value FROM json_each(?))""", args)}
+    if not histories:
+        return False
+    if not has(db, 'person_provenance'):
+        return True
+    source_ids = set(ids)
+    for key, raw in db.execute("""SELECT id,sources FROM person_provenance WHERE subject=?
+            AND id IN (SELECT value FROM json_each(?))""", args):
+        links = unpack(raw, [])
+        if not links or not all(isinstance(i, str) for i in links) or not source_ids.isdisjoint(links):
+            return True
+        histories.discard(key)
+    return bool(histories)
+
+
+def scene_context(root, subject, task, details, policy):
+    """按原始输入定位当时的前文和场景，禁止用后来相似的话或回复补空。"""
+    root = Path(root).resolve(strict=True)
+    ident = _input_id(details)
+    revision = details.get('input_revision')
+    if (task.get('subject', subject) != subject or not isinstance(ident, str)
+            or not isinstance(details.get('origin') or {}, dict)
+            or isinstance(revision, str) and revision and revision != ident):
+        return [], dict(status='mismatch')
+    if policy.intersects(subject, [ident, task.get('source_ids'), task.get('activity_id')]):
+        return [], dict(status='withdrawn')
+    if not ident:
+        return [], dict(status='missing')
+    space = _space(root)
+    origin = details.get('origin') or {}
+    with database(root, False, 'subject.sqlite3') as db:
+        if not has(db, 'histories'):
+            return [], dict(status='missing')
+        row = db.execute("SELECT * FROM histories WHERE id=?", (ident,)).fetchone()
+        if not row:
+            return [], dict(status='missing')
+        row = dict(row)
+        if (row['subject_id'] != subject or not _matches(root, space, row)
+                or any((row.get(k) or '') != (origin.get(k) or '') for k in ('run_id','space_id','run_purpose'))):
+            return [], dict(status='mismatch')
+        sources, fields = frozen_input(task, details, row, policy)
+        if fields.get('dialogue') and _withdrawn_context(db, subject, policy, sources):
+            fields.update(dialogue=[], dialogue_cut=True)
+    if (fields['status'] != 'linked' or fields['dialogue'] or row['event_type'] != 'external_input'
+            or fields['mixed_speakers'] or not task.get('activity_id')):
+        return sources, fields
+    # A text-only turn may have no shared conversation. Use only segments
+    # referenced by the exact assembly and already observed at the input cutoff.
+    refs, active = active_context(root, subject, dict(task, created=fields['input_at']), details, policy)
+    sources.extend(refs)
+    for event in active:
+        seconds = int(fields['input_at'] - timestamp(event['occurred_at']))
+        fields['dialogue'].append(dict(ago=f'{seconds}秒前', speaker='同一说话人',
+                                       delivery='当时引用的较早原话', text=event['content']))
+        sources.extend([event['event_id'], *event['source_ids']])
+    return list(dict.fromkeys(sources)), fields

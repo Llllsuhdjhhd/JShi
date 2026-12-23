@@ -160,6 +160,10 @@ class ActivityWindowSource:
                 )
             )
         for ref, excerpt in view.recall_excerpts if ctx.recall_request is None or ctx.recall_request.mode == 1 else ():
+            from jshi.memory.prose import recalled_text
+            excerpt = recalled_text(excerpt)
+            if not excerpt:
+                continue
             fragments.append(
                 AssemblyFragment(
                     source="activity",

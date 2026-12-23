@@ -122,7 +122,7 @@ class InProcessHistoryMemory:
             subject_id=subject_id,
             kind=HistoryKind.FACT,
             event_type=event_type,
-            content={"text": text},
+            content={"text": text, "recorded_for_memory": True},
             source_ids=source_ids,
         )
         self._repository.add_history(record)
@@ -147,8 +147,12 @@ class InProcessHistoryMemory:
         # token/bigram overlap and, when available, object identity.
         cap = limit if limit is not None else recall_level_limit(level)
         # anchor_event_ids 仅供 05 协议兼容；07 事件本体独立前不参与过滤。
+        if cap <= 0:
+            return ()
+        # A single turn can leave several program facts. A small output limit must not
+        # allow just that turn's diagnostics to exhaust the entire scan.
         recent = self._repository.list_history(
-            subject_id, kind=HistoryKind.FACT, limit=max(cap * 3, cap)
+            subject_id, kind=HistoryKind.FACT, limit=max(cap * 3, 24)
         )
         if cutoff is not None:
             recent = [r for r in recent if r.created_at.timestamp() <= cutoff and
@@ -164,10 +168,21 @@ class InProcessHistoryMemory:
                 for record in recent
                 if any(_fact_mentions_object(record, oid) for oid in wanted)
             ]
+        from .prose import recalled_text
         tokens = query_terms(query)
+        projected = {}
         scored: list[tuple[float, HistoryRecord]] = []
         for record in recent:
-            text = str(record.content.get("text", ""))
+            if not (record.event_type in ('external_input', 'memory_external', 'memory_internal', 'memory_dream')
+                    or record.content.get('recorded_for_memory') is True):
+                continue
+            text = record.content.get("text")
+            if not isinstance(text, str) or not text.strip():
+                continue
+            text = recalled_text(text)
+            if not text.strip():
+                continue
+            projected[record.id] = text
             hay = text.lower()
             score = float(
                 sum(1 for token in tokens if token in hay) if tokens else 0
@@ -197,10 +212,10 @@ class InProcessHistoryMemory:
             recalled.append(RecalledFragment(
                 event_id=record.id,
                 event_type=record.event_type,
-                text=str(record.content.get("text", "")),
+                text=projected[record.id],
                 # 进程内实现没有多级摘要：content 落回原文（真正的摘要档位由
                 # 外部记忆后端接入后提供）。
-                content=str(record.content.get("text", "")),
+                content=projected[record.id],
                 summary_level=None,
                 kind=record.kind.value,
                 object_id=(

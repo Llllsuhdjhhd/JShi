@@ -99,8 +99,10 @@ class RecallFlow:
                                        'elapsed_ms': round((perf_counter() - query_started) * 1000, 3)})
                     logger.exception('recall candidate query failed')
         if request.enabled and request.object_ids and not quarantined:
+            from .prose import recalled_text
             legacy = []
             for ref, text in legacy_excerpts:
+                text = recalled_text(text) or ''
                 if (ref.startswith('memory:') and text.strip()
                         and applicable(request.query_text, text, '', float(param('RECALL_REUSE_SIMILARITY')))):
                     legacy.append(RecalledFragment(ref.removeprefix('memory:'), 'legacy_excerpt', text,

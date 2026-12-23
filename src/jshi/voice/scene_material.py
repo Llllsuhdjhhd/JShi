@@ -110,7 +110,10 @@ def identity_evidence(payload):
     return result
 
 
-def recent_scene_blocks(main_scene, cap=800):
+MAIN_SCENE_REFERENCE_CHARS = 1200
+
+
+def recent_scene_blocks(main_scene, cap=MAIN_SCENE_REFERENCE_CHARS):
     """Only recent references, never resurrect an old question as today's task."""
     blocks = re.split(r'\n(?=B\d+(?:\[|\s))', main_scene.strip()) if main_scene.strip() else []
     kept, size = [], 0
@@ -126,7 +129,8 @@ def recent_scene_blocks(main_scene, cap=800):
         block = re.sub(r'^B\d+(?=\[)', '', block)
         from jshi.core.scene_text import observation_text
         block = observation_text(block)
-        if size + len(block) <= cap:
+        cost = len(block) + int(bool(kept))  # The join below also inserts a newline.
+        if size + cost <= cap:
             kept.insert(0, block)
-            size += len(block)
+            size += cost
     return '\n'.join(kept), len(blocks) - len(kept)

@@ -279,7 +279,8 @@ def test_ingest_retains_original_units_and_bounds_historical_associations(tmp_pa
     batch = MemoryBatch('batch', 'stone', (first, second), 3, 4, ('seg','seg2'))
     assert shell.ingest_batch(batch).stored_marks == {'seg':['e']}
     event, other = sent[0].experiences
-    assert event.text.startswith('LUX：你好\n【匠石稍后对这份材料的理解】')
+    assert event.text.startswith('LUX：你好\n匠石稍后认为，')
+    assert '【' not in event.text and ' · ' not in event.text
     assert '门朝向街道' in event.text and '外滩' not in event.text
     assert other == second and first.text == 'LUX：你好'
     assert event.ledger_text_chars == len(first.text)

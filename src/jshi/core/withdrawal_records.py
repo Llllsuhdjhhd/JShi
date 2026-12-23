@@ -132,6 +132,8 @@ class Withdrawal:
             self.samples()
         if self.kind in _CONTENT or self.level == 'derived':
             self.content()
+            if self.kind == 'history':
+                self.cognition_sources()
             self.reflection()
             self.ratings_and_diagnostics()
             if self.kind in ('memory', 'segment', 'history') or self.level == 'derived':
@@ -164,6 +166,16 @@ class Withdrawal:
                     if has(db, 'field_portrait_jobs'):
                         db.execute('DELETE FROM field_portrait_jobs WHERE subject=? AND frame=?', key)
         with self.db('vision', 'vision.sqlite3') as db:
+            if has(db, 'cognition_images'):
+                self.counts['cognition_images'] += db.execute(
+                    'SELECT count(*) FROM cognition_images WHERE subject=? AND frame=?', key).fetchone()[0]
+                if self.write:
+                    db.execute("INSERT OR IGNORE INTO cognition_withdrawals VALUES(?,'frame',?)", key)
+                    db.execute('DELETE FROM cognition_images WHERE subject=? AND frame=?', key)
+                    db.execute('DELETE FROM focus_bindings WHERE subject=? AND frame=?', key)
+                    db.execute("""DELETE FROM media_sources WHERE subject=? AND snapshot IN
+                        (SELECT id FROM snapshots WHERE subject=? AND frame=? AND reason='main_image')""",
+                               (self.subject, *key))
             if has(db, 'frames'):
                 assets = db.execute('SELECT asset FROM frames WHERE subject=? AND id=? UNION '
                                     'SELECT asset FROM visual_views WHERE subject=? AND frame=?', key + key).fetchall()
@@ -194,6 +206,70 @@ class Withdrawal:
                             if has(db, table):
                                 db.execute(f'DELETE FROM {table} WHERE subject=? AND frame=?', key)
                     self.pending.add('legacy_face_references')
+
+    def cognition_sources(self):
+        """Detach an input's image links without withdrawing a referenced older event."""
+        key = (self.subject, self.target)
+        with self.db('vision', 'vision.sqlite3') as db:
+            if not has(db, 'cognition_images'):
+                return
+            rows = db.execute("""SELECT rowid,source_ids,role,frame,retention FROM cognition_images
+                WHERE subject=? AND EXISTS (SELECT 1 FROM json_each(source_ids) WHERE value=?)""", key).fetchall()
+            self.counts['cognition_images'] += len(rows)
+            if not self.write:
+                return
+            db.execute("INSERT OR IGNORE INTO cognition_withdrawals VALUES(?,'source',?)", key)
+            frames = set()
+            for rowid, raw, role, frame, retention in rows:
+                remaining = [s for s in json.loads(raw) if s != self.target]
+                if remaining:
+                    db.execute('UPDATE cognition_images SET source_ids=? WHERE rowid=?', (json.dumps(remaining), rowid))
+                else:
+                    db.execute('DELETE FROM cognition_images WHERE rowid=?', (rowid,))
+                if role not in ('memory_overview', 'memory_crop') and retention in ('saved', 'reused'):
+                    frames.add(frame)
+            for frame in frames:
+                self._detach_cognition_frame(db, frame)
+
+    def _detach_cognition_frame(self, db, frame):
+        subject = self.subject
+        binding = self.target + ':photo:' + frame
+        item = db.execute("""SELECT s.id FROM snapshots s JOIN bindings b ON b.snapshot=s.id AND b.subject=s.subject
+            WHERE s.subject=? AND s.frame=? AND s.reason='main_image' AND b.source_id=?""",
+                          (subject, frame, binding)).fetchone()
+        if not item:
+            return
+        sid = item[0]
+        db.execute('DELETE FROM bindings WHERE subject=? AND source_id=? AND snapshot=?', (subject, binding, sid))
+        db.execute('DELETE FROM media_sources WHERE subject=? AND source_id=? AND snapshot=?', (subject, self.target, sid))
+        crops = db.execute('SELECT target,region FROM focus_bindings WHERE subject=? AND frame=? AND binding=?',
+                           (subject, frame, binding)).fetchall()
+        db.execute('DELETE FROM focus_bindings WHERE subject=? AND frame=? AND binding=?', (subject, frame, binding))
+        assets = {r[0] for r in db.execute('SELECT asset FROM visual_views WHERE subject=? AND frame=?', (subject, frame))}
+        for target, region in crops:
+            db.execute("""DELETE FROM visual_views WHERE subject=?1 AND frame=?2 AND target=?3 AND region=?4
+                AND NOT EXISTS(SELECT 1 FROM focus_bindings WHERE subject=?1 AND frame=?2 AND target=?3 AND region=?4)""",
+                       (subject, frame, target, region))
+        if not db.execute('SELECT 1 FROM media_sources WHERE subject=? AND snapshot=?', (subject,sid)).fetchone():
+            for table in ('events', 'encounter_photos', 'delivered'):
+                db.execute(f'DELETE FROM {table} WHERE subject=? AND snapshot=?', (subject, sid))
+        # A place, a second exposure, or a separately retained event may own the same pixels.
+        owners = db.execute("""SELECT 1 FROM place_views WHERE subject=?1 AND frame=?2 UNION ALL
+            SELECT 1 FROM snapshots s WHERE subject=?1 AND description_frame=?2 AND (
+                EXISTS(SELECT 1 FROM bindings b WHERE b.subject=s.subject AND b.snapshot=s.id AND b.retain_photo=1)
+                OR EXISTS(SELECT 1 FROM events e WHERE e.subject=s.subject AND e.snapshot=s.id AND e.retain_photo=1))""",
+                            (subject, frame)).fetchone()
+        if not owners:
+            db.execute('DELETE FROM visual_views WHERE subject=? AND frame=?', (subject, frame))
+            # Imported video stills have no independent live-camera owner.
+            still = db.execute("SELECT asset FROM frames WHERE subject=? AND id=? AND source='cognition_still'",
+                               (subject, frame)).fetchone()
+            if still:
+                assets.add(still[0])
+                db.execute('DELETE FROM frames WHERE subject=? AND id=?', (subject, frame))
+        db.executemany("""DELETE FROM assets WHERE id=?1 AND NOT EXISTS
+            (SELECT 1 FROM frames WHERE asset=?1 UNION SELECT 1 FROM visual_views WHERE asset=?1)""",
+                       ((asset,) for asset in assets))
 
     def photos(self, by_frame=False):
         with self.db('person_photos.sqlite3') as db:

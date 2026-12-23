@@ -268,7 +268,9 @@ def _build_system(request: ModelRequest) -> str:
 
 def build_user(request: ModelRequest) -> str:
     if request.purpose == 'introspection' and request.cognition_mode == 'recall_inquiry':
-        return '【回忆调查材料】\n' + request.input_text
+        import json
+        from jshi.reflection.inquiry_prompt import render
+        return render(json.loads(request.input_text))
     body = _build_user_body(request)
     if request.wake_context:
         body = "【本轮唤起·不是人物原话】\n" + request.wake_context + "\n\n" + body

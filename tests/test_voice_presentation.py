@@ -25,6 +25,7 @@ def test_camera_wake_passes_only_this_visits_deliveries_to_main(process):
             assert envelope.visual_snapshot_id == 'new-frame'
             assert '请看我手里的纸盒' in envelope.delivery_context
             assert '机器人' not in envelope.delivery_context
+            assert envelope.delivery_source_ids == ('now',)
         finally:
             await c.close()
     asyncio.run(run())

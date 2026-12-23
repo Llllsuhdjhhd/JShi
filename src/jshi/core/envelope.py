@@ -6,6 +6,12 @@ from typing import Any
 from uuid import uuid4
 
 
+# Freeze a wider window for main cognition and later review. The foreground
+# voice decision has its own smaller latency-sensitive request.
+DELIVERY_CONTEXT_TURNS = 32
+DELIVERY_CONTEXT_CHARS = 6000
+
+
 def normalize_envelope_observations(scene: dict) -> dict:
     """Read frozen visual evidence from current envelopes or older handoff records."""
     old_key = '视觉场与新图'
@@ -100,6 +106,8 @@ class InputEnvelope:
     visual_frames: tuple[tuple[str, float], ...] = ()  # Frozen speech handoff, in capture order.
 
     environment_scene: dict = field(default_factory=dict)  # Frozen cross-modal materials at entry.
+    # Host-only provenance for the shared dialogue block, never added to context_note().
+    delivery_source_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "environment_scene", normalize_envelope_observations(self.environment_scene))

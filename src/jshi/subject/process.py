@@ -259,6 +259,23 @@ class CognitionMedia:
     delivered_recent: list
     focus_frames: dict
     video_window: object = None
+    pictures: dict = field(default_factory=dict)
+
+    def record_attempt(self, store, current, activity_id, attempt, request, status):
+        """Attach receipts to individual attempts, even if a later call fails or drops the pixels."""
+        if not self.pictures:
+            return
+        try:
+            record = getattr(store, 'record_cognition_images', None)
+            if callable(record):
+                from jshi.vision.main_media import sent_pictures
+                pictures = list(sent_pictures(request.input_parts, self.pictures))
+                if pictures:
+                    record(current.subject_state.subject_id, current.media_source_ids,
+                           activity_id, attempt, pictures, status=status)
+        except Exception:
+            # Keep the original model outcome (including its exception) authoritative.
+            logger.exception('Could not record cognition images for attempt %s', attempt)
 
 
 class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
@@ -1424,6 +1441,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
 
     def _prepare_media(self, current):
         photo_refs = {}
+        pictures = {}
         current = self._recall_media(current, photo_refs)
         media_context = current.media_context or self._media_context
         media_tokens, media_references = (), ()
@@ -1446,13 +1464,15 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                 now = time()
                 parts = [p for p in parts if 'handoff_at' not in p or image_current({'captured': p['handoff_at']}, now)]
             if not handoff and current.visual_snapshot and not any(p.get('kind') == 'image' and p.get('reference') == current.visual_snapshot['frame'] and p.get('role','current')=='current' for p in parts):
-                parts.insert(0, {'kind':'image', 'reference':current.visual_snapshot['frame']})
+                parts.insert(0, {'kind':'image', 'reference':current.visual_snapshot['frame'],
+                                 'captured':current.visual_snapshot.get('captured')})
             parts, media_tokens, media_references = self._main_images.prepare(
                 parts, subject=current.subject_state.subject_id, context=media_context,
                 allowed=current.main_image == 'include' and self.vision.config.cognition_images,
                 store=self.vision.store, force=current.force_image_review, recalled_allowed=self.vision.config.cognition_images,
                 max_images=2 if handoff else None,
-                delivered_overviews=delivered_overviews, delivered_recent=delivered_recent)
+                delivered_overviews=delivered_overviews, delivered_recent=delivered_recent,
+                pictures=pictures)
             if (current.visual_snapshot and current.visual_snapshot['frame'] in media_references
                     and sum(part.get('role') == 'current' for part in parts) == 1):
                 focus_frames['细看视觉焦点'] = current.visual_snapshot['frame']
@@ -1468,7 +1488,8 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             if video_window:
                 parts = (*parts, video_window.hint())
             current = replace(current, input_parts=parts)
-        return current, CognitionMedia(photo_refs, media_context, media_tokens, media_references, delivered_overviews, delivered_recent, focus_frames, video_window)
+        return current, CognitionMedia(photo_refs, media_context, media_tokens, media_references,
+                                       delivered_overviews, delivered_recent, focus_frames, video_window, pictures)
 
     def _build_request(self, current, working_recalled, activity_id):
         speaker = None
@@ -1630,7 +1651,11 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
 
     def _invoke_cognition(self, current, request, media, activity_id, on_reply):
         from .cancellation import invoke
+        from .preparation import NeedDeep
+        from jshi.models.base import ImageInputUnsupported
         streamed = False
+        store = self.vision.store if self.vision else None
+        attempt = 0
 
         def stream_reply(value):
             nonlocal streamed
@@ -1638,12 +1663,28 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                 streamed = True
             on_reply(value)
 
+        def invoke_once():
+            nonlocal attempt
+            attempt += 1
+            status = 'unknown'
+            try:
+                response = invoke(self.cognition, request, on_reply=stream_reply if on_reply else None)
+                status = 'accepted'
+                return response
+            except NeedDeep:
+                # The model responded to the lightweight request and asked for a full pass.
+                status = 'accepted'
+                raise
+            except ImageInputUnsupported:
+                status = 'rejected'
+                raise
+            finally:
+                media.record_attempt(store, current, activity_id, attempt, request, status)
+
         try:
-            from .preparation import NeedDeep
-            from jshi.models.base import ImageInputUnsupported
             while True:
                 try:
-                    response = invoke(self.cognition, request, on_reply=stream_reply if on_reply else None)
+                    response = invoke_once()
                     if streamed or not (media.focus_frames or media.video_window):
                         break
                     items = response.response_plan.items
@@ -1653,12 +1694,15 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                         if not self.vision.config.cognition_images:
                             def describe(data):
                                 return self.vision.describe_pixels(current.subject_state.subject_id, data, current.input_text)
+                        # Video frames replace previous images and restart their short numbers.
+                        media.pictures = {}
                         feedback = media.video_window.feedback(items[0].text, request.input_parts, self.vision.config.main_image_bytes,
-                                                               describe=describe)
+                                                               describe=describe, pictures=media.pictures)
                     else:
                         from jshi.vision.main_media import focus_feedback
                         feedback = focus_feedback(request.input_parts, response, media.focus_frames,
-                                                  self.vision.store, current.subject_state.subject_id)
+                                                  self.vision.store, current.subject_state.subject_id,
+                                                  pictures=media.pictures)
                     if feedback is None:
                         break
                     # A second inspection request cannot trigger another invocation.
@@ -1680,6 +1724,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                     request = replace(request, input_parts=(*text_parts, {
                         'kind':'media_status','text':'当前主认知模型不支持图片，本轮只有文字材料。'}))
                     media.media_references,media.media_tokens = (),()
+                    media.pictures.clear()
                     media.delivered_overviews.clear()
                     media.delivered_recent.clear()
                 self._record_step_input(request, self.cognition,
@@ -1708,11 +1753,12 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             self._main_images.remember_recall(key, media.delivered_overviews)
         if self.vision and media.media_tokens:
             self._main_images.commit(current.subject_state.subject_id, media.media_context, media.media_tokens)
-            try:
-                self.vision.store.record_main_images(current.subject_state.subject_id, current.media_source_ids,
-                                                     media.media_references)
-            except Exception:
-                logger.exception('Cognition succeeded but visual memory association failed')
+            if not callable(getattr(self.vision.store, 'record_cognition_images', None)):
+                try:
+                    self.vision.store.record_main_images(current.subject_state.subject_id, current.media_source_ids,
+                                                         media.media_references)
+                except Exception:
+                    logger.exception('Cognition succeeded but visual memory association failed')
         if self._prompt_profile(current).level != 1:
             if response.tool_intent or response.tool_handling or response.tool_consumed:
                 self.repository.add_history(HistoryRecord(subject_id=current.subject_state.subject_id,

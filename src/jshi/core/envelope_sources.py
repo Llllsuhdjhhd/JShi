@@ -58,19 +58,19 @@ def visual_envelope(environment, *, received_at_ms):
 
 
 def tool_envelope(session_id, recipient, ids=(), *, note=HOST_TOOL_NOTE, mode='conversation',
-                  wake_context='', delivery_context='', voice_delivery=False, screen_avatar=False):
+                  wake_context='', delivery_context='', delivery_source_ids=(), voice_delivery=False, screen_avatar=False):
     return InputEnvelope(session_id, 'tool_event', (InputPart('text', note),), recipient,
                          tool_event_ids=tuple(ids), cognition_mode=mode, wake_context=wake_context,
-                         delivery_context=delivery_context, voice_delivery=voice_delivery,
+                         delivery_context=delivery_context, delivery_source_ids=tuple(delivery_source_ids), voice_delivery=voice_delivery,
                          screen_avatar=screen_avatar)
 
 
 def initiative_envelope(session_id, subject_id, *, contact, wake_context, delivery_context,
-                        voice_delivery=False, screen_avatar=False):
+                        delivery_source_ids=(), voice_delivery=False, screen_avatar=False):
     speaker = SpeakerEvidence('initiative', 'scene:' + subject_id, '现场', 'unknown', 'voice_scene')
     return InputEnvelope(session_id, 'initiative', (), speaker, cognition_mode='initiative',
                          visual_snapshot_id=contact.snapshot if contact else '',
                          visual_field_anchor=getattr(contact, 'review_anchor', ''),
                          visual_context_fixed=bool(contact), wake_context=wake_context,
-                         delivery_context=delivery_context, voice_delivery=voice_delivery,
+                         delivery_context=delivery_context, delivery_source_ids=tuple(delivery_source_ids), voice_delivery=voice_delivery,
                          screen_avatar=screen_avatar)

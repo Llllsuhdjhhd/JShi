@@ -11,6 +11,7 @@ from jshi.core.params import reflection_param as param
 from .backend import MemoryBackendPort
 from .contracts import BackendIngestResult, MemoryBatch
 from .port import RecalledFragment
+from .prose import readable_fragments, understanding
 
 
 def allows_derived(request):
@@ -162,6 +163,7 @@ class MemoryShell:
                     query_object_role=('interlocutor' if projected==interlocutor_object_id else 'involved')
                         if changed and projected in requested else item.query_object_role))
             fragments=tuple(combined.values())
+        fragments = tuple(readable_fragments(fragments))
         cap = len(fragments) if limit is None else max(0, limit)
         # 保留后端相关度不变，以归一化排名为基线，有限的反馈只改最终顺序。
         if _trace is not None:
@@ -179,7 +181,7 @@ class MemoryShell:
                 quota = min(cap, max(1, int(cap * float(param('REFLECTION_RECALL_RATIO'))))) if cap else 0
                 insights = ()
                 if allow_derived and not semantic_derived and not self.backend_quarantined(subject_id):
-                    insights = store.recall_insights(subject_id, query, owner, quota)
+                    insights = tuple(readable_fragments(store.recall_insights(subject_id, query, owner, quota)))
                 if insights:
                     result = result[:max(0, cap - len(insights))]
                     # 在旧经历之间留少量新认识的位置，避免全放尾部后被组装预算裁掉。
@@ -220,6 +222,7 @@ class MemoryShell:
         safe = tuple(x for x in result['fragments'] if x.kind != 'reflection_insight'
                      and not x.event_id.startswith('insight:')
                      and (not policy or policy.visible(subject_id, x)))
+        safe = tuple(readable_fragments(safe))
         if self.backend_quarantined(subject_id):
             safe = ()
         if len(safe) != len(result['fragments']):
@@ -250,7 +253,10 @@ class MemoryShell:
         if getattr(self,'person_links',None) is not None and self.person_links.links(subject_id):
             return (), {'__person_links__':'refresh_required'}
         fn = getattr(self._backend, 'prepare_recall', None)
-        return fn(subject_id, query, object_id) if callable(fn) else ((), {})
+        if not callable(fn):
+            return (), {}
+        fragments, versions = fn(subject_id, query, object_id)
+        return tuple(readable_fragments(fragments)), versions
 
     def validate_prepared(self, versions):
         if '__withdrawal__' in versions:
@@ -300,21 +306,19 @@ class MemoryShell:
         participants = {item.interlocutor} if item.interlocutor else set(item.objects.values())
         for row in rows:
             # A model may have interpreted an earlier observation later. Preserve that distinction.
-            label = "当时已有的现场认识" if row["known_at_cutoff"] else "稍后对这份材料的理解"
             for field in row["applied_fields"]:
                 detail = row.get("field_details", {}).get(field, {})
                 if field in seen_fields or set(detail.get("person_ids", row["person_ids"])) - participants:
                     continue
                 seen_fields.add(field)
-                value = row["changes"].get(field)
-                if value:
-                    notes.append((label, f"{field} · {value}"))
+                note = understanding(row["changes"].get(field), known=row["known_at_cutoff"])
+                if note and note not in notes and len('\n'.join([*notes, note])) <= 420:
+                    notes.append(note)
             if len(notes) >= 4:
                 break
         if not notes:
             return item
-        from jshi.situation.review import excerpt
-        context = excerpt("\n".join(f"【匠石{label}】{line}" for label, line in notes[:4]), 420)
+        context = "\n".join(notes[:4])
         return replace(item, text="\n".join(filter(None, (item.text, context))))
 
     def portrait(self, subject_id: str, object_id: str) -> dict | None:

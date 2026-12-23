@@ -8,6 +8,8 @@ from pathlib import Path
 from threading import RLock
 from time import time
 
+from jshi.core.envelope import DELIVERY_CONTEXT_CHARS, DELIVERY_CONTEXT_TURNS
+
 from .delivery import sentences
 
 
@@ -98,7 +100,8 @@ class VoiceDialogue:
                 self.state['inputs'] = rows[-256:]
                 self._save()
 
-    def plan(self, subject, key, session, texts, *, shown=False, hide_until_played=True, owner='', text_basis=''):
+    def plan(self, subject, key, session, texts, *, shown=False, hide_until_played=True, owner='', text_basis='',
+             input_ids=()):
         """Register a reply. Waiting-ack text is already committed by the host, so keep it
         visible to the model without waiting for player receipts."""
         with self.lock:
@@ -108,6 +111,7 @@ class VoiceDialogue:
                     'state': 'shown' if shown else 'generated', 'at': time()*1000,
                     'displayed_at': time()*1000 if shown else None,
                     'hide_until_played': bool(hide_until_played), 'owner': owner,
+                    **({'input_ids': list(input_ids)} if input_ids else {}),
                     **({'text_basis': text_basis} if text_basis else {})})
                 self.state['replies'] = self.state['replies'][-128:]
                 self._save()
@@ -158,6 +162,8 @@ class VoiceDialogue:
             if rows:
                 rows.sort(key=lambda r: r['at'])
                 rows[0]['text'] = text
+                rows[0]['source_ids'] = list(dict.fromkeys(
+                    ref for r in rows for ref in (r['id'], *r.get('source_ids', ()))))
                 removed = {r['id'] for r in rows[1:]}
                 self.state['inputs'] = [r for r in self.state['inputs']
                     if not (r['subject'] == subject and r['id'] in removed)]
@@ -207,11 +213,12 @@ class VoiceDialogue:
             self._save()
 
     def recent(self, subject, *, cutoff=None, exclude=(), session=None, include_ids=False, session_only=False,
-               group_replies=False):
+               group_replies=False, with_sources=False, turn_limit=24, char_limit=4000):
         cutoff = time()*1000 if cutoff is None else cutoff
         with self.lock:
             rows = [{'who': list(r.get('person_links', {}).values())[-1]['who'] if r.get('person_links') else r['who'], 'text': r['text'], 'at': r['at'], 'basis': '收到的原话',
-                     **({'input_id': r['id']} if include_ids else {})}
+                     **({'input_id': r['id']} if include_ids else {}),
+                     **({'source_ids': (r['id'], *r.get('source_ids', ()))} if with_sources else {})}
                     for r in self.state['inputs'] if r['subject'] == subject and r['id'] not in exclude
                     and (not session_only or (session and r.get('session') == session))
                     and 0 <= cutoff-r['at'] <= 300000]
@@ -225,23 +232,35 @@ class VoiceDialogue:
                     played = i in r['played'] and at <= cutoff
                     shown = r.get('displayed_at') is not None and r['displayed_at'] <= cutoff
                     if played or shown or r.get('text_basis') or self.state['include_unplayed']:
+                        if with_sources:
+                            # Match recording_rows, including unbound text replies and individual segments.
+                            refs = ('reply:' + r['key'] + ':' + str(i), r.get('reply_id'),
+                                    r['key'][5:] if r['key'].startswith('text:') else None, *r.get('input_ids', ()))
                         rows.append({'who': '匠石', 'text': text, 'at': at if played else r['at'],
+                            **({'source_ids': tuple(filter(None, refs))} if with_sources else {}),
                             **({'reply_group':r['reply_id']} if group_replies and r.get('reply_id') else {}),
                             'basis': r.get('text_basis') or (('文字回复已发送，未确认阅读' if r['state'] == 'shown' else '已播') if played
                                      else ('页面已显示，未确认阅读或播出' if shown else '已生成但未确认播出' + ('，已中断' if r['state'] == 'stopped' else ''))),
                             **({'scope':'previous_session'} if session and r.get('session') != session else {})})
             rows.sort(key=lambda r: r['at'])
             selected, size = [], 0
-            for row in reversed(rows[-24:]):
+            for row in reversed(rows[-turn_limit:]):
                 # Host-only IDs must not reduce the established text window.
-                cost = len(json.dumps({k:v for k,v in row.items() if k not in ('input_id','reply_group')}, ensure_ascii=False))
-                if size+cost > 4000:
+                cost = len(json.dumps({k:v for k,v in row.items() if k not in ('input_id','reply_group','source_ids')}, ensure_ascii=False))
+                if size+cost > char_limit:
                     break
                 selected.append(row); size += cost
             return list(reversed(selected))
 
     def note(self, subject, **kwargs):
         return self.format_note(self.recent(subject, **kwargs))
+
+    def delivery_fields(self, subject, **kwargs):
+        """Freeze the note and its references from one bounded, ordered snapshot."""
+        rows = self.recent(subject, with_sources=True, turn_limit=DELIVERY_CONTEXT_TURNS,
+                           char_limit=DELIVERY_CONTEXT_CHARS, **kwargs)
+        refs = tuple(dict.fromkeys(ref for row in rows for ref in row['source_ids'] if ref))
+        return dict(delivery_context=self.format_note(rows), delivery_source_ids=refs)
 
     @staticmethod
     def format_note(rows):
