@@ -327,13 +327,17 @@ class SubjectTurnMixin:
                 turn.observed_environment = self.vision.store.snapshot(turn.envelope.visual_snapshot_id, subject_id)
             elif not (turn.envelope and turn.envelope.visual_context_fixed):
                 turn.observed_environment = self.vision.store.latest_completed(subject_id)
-        if turn.observed_environment and self.vision and turn.observed_environment.get('reason') != 'recall_image':
-            from jshi.vision.store import description_current
-            scene_candidate = (not turn.idle and not turn.internal_tool and not turn.internal_revision and bool(turn.text.strip())
-                               and turn.observed_environment.get('reason') != 'observation_result'
-                               and description_current(turn.observed_environment, datetime.now().timestamp()))
-            turn.retained = self.vision.store.bind(subject_id, turn.fact.id, turn.observed_environment['id'],
-                                              scene_candidate=scene_candidate)
+        explicit_photo = bool(
+            (turn.observed_environment and (
+                turn.observed_environment.get('reason') == 'main_image'
+                or (turn.observed_environment.get('envelope') or {}).get('source') == 'photo'
+            ))
+            or (turn.envelope and any(p.kind == 'image' for p in turn.envelope.parts))
+        )
+        if turn.observed_environment and self.vision and explicit_photo and turn.observed_environment.get('reason') != 'recall_image':
+            turn.retained = self.vision.store.bind(
+                subject_id, turn.fact.id, turn.observed_environment['id'], photo_candidate=True
+            )
             if not turn.retained and turn.observed_environment.get('change_degree') in ('medium', 'high'):
                 self.vision.store.error(subject_id, '记忆照片预算已满或媒体不可用，本轮未新增照片关联')
         turn.clock.sub("①视觉关联")

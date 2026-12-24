@@ -30,7 +30,7 @@ def select_candidates(candidates, *, max_items: int, max_chars: int):
     """Preserve backend order, explicit corrections, and complete representations."""
     rows = tuple(candidates)
     superseded = {ref for item in rows for ref in getattr(item, 'supersedes', ())}
-    seen, kept, skipped = set(), [], []
+    seen, seen_texts, kept, skipped = set(), set(), [], []
     size = 0
     for item in rows:
         if item.event_id in seen:
@@ -44,9 +44,14 @@ def select_candidates(candidates, *, max_items: int, max_chars: int):
         if not text:
             skipped.append((item.event_id, 'invalid_source'))
             continue
+        normalized = ' '.join(text.split())
+        if normalized in seen_texts:
+            skipped.append((item.event_id, 'duplicate_text'))
+            continue
         if len(kept) >= max_items or size + len(text) > max_chars:
             skipped.append((item.event_id, 'budget'))
             continue
+        seen_texts.add(normalized)
         kept.append(replace(item, content=text))
         size += len(text)
     return tuple(kept), tuple(skipped)

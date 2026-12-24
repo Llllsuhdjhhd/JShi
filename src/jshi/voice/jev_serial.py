@@ -16,7 +16,7 @@ from .jev_material import build_snapshot, entry_text, preparation_text, blocks, 
 from .jev_work import THINKING_TURN, handoff_instruction, handoff_material, read_work
 from .jev_prompts import ENTRY_INSTRUCTION, PREPARATION_INSTRUCTION, ENTRY_OUTPUT_RULES, PREPARATION_OUTPUT_RULES
 from .jev_errors import JEVStaleError, failure_details
-from .interaction import current_place_question, explicit_person_review
+from .interaction import current_place_question, explicit_person_review, requires_visual_grounding
 
 
 def short_reply_people_allowed(short, items, *, allow_unknown=False):
@@ -513,10 +513,20 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                     and not field.get('现场清晰度', '').startswith('地点：已确认'))
     person_review_refs = {f'I{row["n"]}' for row in batch if row.get('source') != 'visual_environment'
                           and explicit_person_review(row.get('text') or '', names_in_scene)}
+    visual_check_refs = {f'I{row["n"]}' for row in batch if row.get('source') != 'visual_environment'
+                         and requires_visual_grounding(row.get('text') or '', names_in_scene)}
+    vision_cfg = getattr(getattr(getattr(gate, 'capability_process', None), 'vision', None), 'config', None)
+    jev_images_enabled = bool(getattr(vision_cfg, 'jev_images', False))
+    jev_image_parts = tuple(
+        p for p in ((delivery.get('envelope') or {}).get('parts') or ())
+        if isinstance(p, dict) and p.get('kind') == 'image'
+    )[:1]
+    jev_saw_image = bool(jev_images_enabled and jev_image_parts)
     called = any(isinstance(name, str) and name and re.search(
         r'(?:^|[，,。.!！?？：:、\s])' + re.escape(name) + r'(?:$|[，,。.!！?？：:、\s])', utterance)
         for name in names_in_scene)
     compact_reply = (mode == 'split' and called and snapshot['short_chat'].get('allowed') is True
+                     and not visual_check_refs
                      and delivery.get('state') in ('idle', 'completed', 'stopped')
                      and not handoff.get('在途慢思考') and not handoff.get('仍需重新判断的原话'))
 
@@ -545,9 +555,11 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             # Keep the ordinary prompt and its cached prefix identical. A slightly
             # overlong explanation may still be accepted by the host without a retry.
             wire_schema['properties']['items']['items']['properties']['why']['maxLength'] = 120
+        attach_parts = jev_image_parts if (stage in {'voice_jev_entry', 'voice_jev_reply'} and visual_check_refs and jev_saw_image) else ()
         request = ModelRequest(purpose=stage, input_text=user, persona_user_text=user,
             subject_state=SubjectState(subject_id, '匠石', stage),
-            system_extra=system + '\nJSON Schema：' + json.dumps(wire_schema, ensure_ascii=False, separators=(',', ':')))
+            system_extra=system + '\nJSON Schema：' + json.dumps(wire_schema, ensure_ascii=False, separators=(',', ':')),
+            input_parts=attach_parts)
         if mode == 'split':
             scoped = batch
             if stage == 'voice_jev_handoff':
@@ -1259,6 +1271,8 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         floor_available = (bool(updates) and snapshot['state'].get('state') == 'thinking'
                            or work_playback in ('pause', 'stop'))
 
+        needs_visual_check = bool(visual_check_refs & selected)
+
         def direct_blockers(detail, *, own_playback=False):
             checks = {
                 'short_chat_permission': short.get('allowed') is True,
@@ -1268,6 +1282,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                 'no_overlap': not overlap, 'no_pending_inputs': not pending,
                 'not_visual_environment': all(r.get('source') != 'visual_environment' for r in batch),
                 'selected_person_matches_permission': short_reply_people_allowed(short, selected_items, allow_unknown=uses_front),
+                'visual_grounding_satisfied': (not needs_visual_check) or jev_saw_image,
                 'simple_without_extra_material': detail['level'] == 3 and not detail['recall_memory'] and
                     (detail['main_image'] == 'omit' or not snapshot['availability']['image_available'])
                     and (mode != 'split' or not detail.get('recall_query', '').strip()),
@@ -1368,11 +1383,17 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             preparation = {**preparation, 'route': 'main', 'reply': '', 'waiting_reply': '', 'level': 1}
             stages.append({'stage': 'person_review', 'mode': mode, 'status': 'accepted',
                            'reason': '人物指认或记人请求交主认知核对，保留原说话人归属'})
-        if recall_place and (preparation['route'] == 'self_reply' or not preparation['recall_memory']):
+        if recall_place and (preparation['route'] == 'self_reply' or not preparation['recall_memory'] or (snapshot['availability']['image_available'] and preparation['main_image'] != 'include')):
             preparation = {**preparation, 'route': 'main', 'reply': '', 'recall_memory': True,
+                           'main_image': 'include' if snapshot['availability']['image_available'] else preparation['main_image'],
                            'recall_query': '当前场所的名称、以往确认的地点和可核对的环境特征'}
             stages.append({'stage': 'place_recall', 'mode': mode, 'status': 'normalized',
-                           'reason': '当前地点尚未确认，交主认知核对地点经验'})
+                           'reason': '当前地点尚未确认，交主认知带图核对地点经验'})
+        if needs_visual_check and not jev_saw_image and (preparation['route'] == 'self_reply' or (snapshot['availability']['image_available'] and preparation['main_image'] != 'include')):
+            preparation = {**preparation, 'route': 'main', 'reply': '', 'waiting_reply': '',
+                           'main_image': 'include' if snapshot['availability']['image_available'] else preparation['main_image']}
+            stages.append({'stage': 'visual_grounding', 'mode': mode, 'status': 'normalized',
+                           'reason': '涉及画面、地点或视觉核实且快思考未看图，交主认知带图核对'})
         hint = {'level': preparation['level'], 'needs': [], 'recall_memory': preparation['recall_memory'],
                 'main_image': preparation['main_image']}
         query = preparation.get('recall_query', '').strip()

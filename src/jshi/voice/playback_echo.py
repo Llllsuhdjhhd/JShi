@@ -56,14 +56,16 @@ class PlaybackEcho:
         if row.overlap or row.voiceprint_id or row.audio_kind != 'original':
             return
         words = ''.join(c for c in row.text.casefold() if c.isalnum())
-        if len(words) < 4 or row.end_ms <= row.start_ms:
+        if len(words) < 2 or row.end_ms <= row.start_ms:
             return
+        short_fragment = len(words) < 4
         for index in range(len(self.openings)-1, -1, -1):
             opening = self.openings[index]
             # The room filter covers up to 400 ms. Match the opening itself,
             # never arbitrary earlier text or a phrase later in an unplayed segment.
             onset = row.start_ms - opening.start_ms
-            if not -20 <= onset <= 400 or row.end_ms - opening.start_ms > 3000:
+            max_onset = 600 if short_fragment else 400
+            if not -20 <= onset <= max_onset or row.end_ms - opening.start_ms > 3000:
                 continue  # Only short opening fragments are ambiguous enough to defer.
             if opening.end_ms is not None and row.end_ms > opening.end_ms + 400:
                 continue
@@ -77,7 +79,8 @@ class PlaybackEcho:
             rendered = sum(f[1] for f in frames if opening.end_ms is None or f[0] < opening.end_ms)
             coherent = sum(f[2] for f in frames if f[0]+20 > row.start_ms)
             near = sum(f[3] for f in frames if f[0]+20 > row.start_ms)
-            if rendered >= 3 and coherent >= 3 and near < 5:
+            max_near = 3 if short_fragment else 5
+            if rendered >= 3 and coherent >= 3 and near < max_near:
                 return {'reply_id':opening.reply_id, 'segment':opening.segment,
                         'playback_start_ms':opening.start_ms, 'onset_delta_ms':onset,
                         'reference_ms':rendered*20, 'echo_evidence_ms':coherent*20, 'unexplained_mic_ms':near*20}

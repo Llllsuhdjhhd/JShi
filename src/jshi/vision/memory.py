@@ -31,6 +31,7 @@ class VisualMemory:
 
     def prepare_batch(self, batch):
         """Attach the currently available evidence without emitting delivery receipts."""
+        from jshi.memory.ambient import is_sensor_boilerplate
         seen = set()
         associations = {}
         experiences = []
@@ -39,14 +40,21 @@ class VisualMemory:
             associations[e.segment_id] = ss
             additions = []
             for s in ss:
+                # Static unchanged frames or sensor boilerplate only repeat room noise; keep photo media linked.
+                if s.get('change_degree') == 'none':
+                    continue
                 # Same semantic description is included once across local updates.
                 key = s['description']
-                sentence = visual_sentence(s)
-                if not sentence or key in seen or self.store.description_delivered(batch.subject_id, key, s['described_at']):
+                cleaned = description(key)
+                if not cleaned or is_sensor_boilerplate(cleaned):
                     continue
-                seen.add(key)
+                sentence = visual_sentence(s)
+                if (not sentence or cleaned in seen
+                        or self.store.description_delivered(batch.subject_id, key, s['described_at'])):
+                    continue
+                seen.add(cleaned)
                 # The ledger can itself be a visual observation. Keep its source only once.
-                if description(key) not in e.text.splitlines():
+                if cleaned not in e.text.splitlines():
                     additions.append(sentence)
             media = tuple({'reference':s['description_frame'], 'snapshot':s['id'],
                            'captured_at':s['captured'] if s['frame']==s['description_frame'] else s['described_at'],

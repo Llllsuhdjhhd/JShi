@@ -7,8 +7,9 @@ import re
 from weakref import WeakKeyDictionary
 from .field_protocol import choices, contract, string, checked
 
-RECALL_COOLDOWN_S = 30.0
-RECALL_VIEW_DIST = 0.12
+RECALL_COOLDOWN_S = 180.0
+RECALL_VIEW_DIST = 0.38
+RECALL_DESC_OVERLAP = 0.35
 _RECENT_RECALLS = WeakKeyDictionary()
 
 TASK = (
@@ -111,18 +112,23 @@ def recognize(store, subject, row, meta, ask):
             and isinstance(captured, (int, float))
             and isfinite(captured)
         )
+        cur_desc = meta.get('原描述') or row['text']
+        cur_tokens = _text_tokens(cur_desc)
         if cacheable:
             prev = _RECENT_RECALLS.get(store, {}).get((subject, capture_id))
             if (
                 prev
                 and prev['sig'] == candidate_sig
                 and 0 <= captured - prev['captured'] < RECALL_COOLDOWN_S
-                and len(values) == len(prev['values'])
-                and dist(values, prev['values']) < RECALL_VIEW_DIST
             ):
-                return dict(prev['result'])
-        cur_desc = meta.get('原描述') or row['text']
-        cur_tokens = _text_tokens(cur_desc)
+                visual_same = len(values) == len(prev['values']) and dist(values, prev['values']) < RECALL_VIEW_DIST
+                prev_tokens = prev.get('desc_tokens') or set()
+                desc_overlap = (
+                    len(cur_tokens & prev_tokens) / max(1, len(cur_tokens | prev_tokens))
+                    if (cur_tokens and prev_tokens) else 0.0
+                )
+                if visual_same or desc_overlap >= RECALL_DESC_OVERLAP:
+                    return dict(prev['result'])
         known_place = str(meta.get('place_name') or '').strip()
 
         def score(candidate):
@@ -183,6 +189,7 @@ def recognize(store, subject, row, meta, ask):
         _RECENT_RECALLS.setdefault(store, {})[(subject, capture_id)] = {
             'captured': captured,
             'values': values,
+            'desc_tokens': cur_tokens,
             'sig': candidate_sig,
             'result': dict(result),
         }

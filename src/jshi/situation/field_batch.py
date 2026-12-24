@@ -6,7 +6,7 @@ from collections import defaultdict
 from . import field_tracks
 
 WINDOW = 10.0
-WATCH_WINDOW = 2.0
+WATCH_WINDOW = 6.0
 ROUND_LIMIT = {'快看': 5, '慢看': 1}
 CARRY_LIMIT = 16
 

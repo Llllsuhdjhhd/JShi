@@ -55,6 +55,8 @@ class VisionConfig:
     video_history_samples: int = 5  # Zero disables continuous video retention.
     refresh_strategy: str = 'auto'
     local_refresh_seconds: float = 2.0
+    static_person_refresh_seconds: float = 15.0
+    static_empty_refresh_seconds: float = 45.0
     archive_seconds: float = 10
     cooldown_seconds: float = 15
     refresh_seconds: float = 300
