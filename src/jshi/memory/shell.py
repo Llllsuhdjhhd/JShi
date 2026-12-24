@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 from typing import Sequence
 from dataclasses import replace
@@ -36,6 +36,8 @@ class MemoryShell:
         self._backend = backend
         self.reflection_store = None
         self.situation = None
+        from .ambient import AmbientTracker
+        self._ambient = AmbientTracker()
         self._reflection_local = threading.local()
         self._indexed = set()
         self._index_lock = threading.Lock()
@@ -302,24 +304,20 @@ class MemoryShell:
         rows = self.situation.for_sources(
             batch.subject_id, (item.segment_id, *item.source_ids), at=occurred, known_by=batched, limit=4,
         )
-        notes, seen_fields = [], set()
-        participants = {item.interlocutor} if item.interlocutor else set(item.objects.values())
-        for row in rows:
-            # A model may have interpreted an earlier observation later. Preserve that distinction.
-            for field in row["applied_fields"]:
-                detail = row.get("field_details", {}).get(field, {})
-                if field in seen_fields or set(detail.get("person_ids", row["person_ids"])) - participants:
-                    continue
-                seen_fields.add(field)
-                note = understanding(row["changes"].get(field), known=row["known_at_cutoff"])
-                if note and note not in notes and len('\n'.join([*notes, note])) <= 420:
-                    notes.append(note)
-            if len(notes) >= 4:
-                break
-        if not notes:
+        from .ambient import extract_ambient_snapshot
+        participant_names = [
+            name for name, oid in dict(item.objects or {}).items()
+            if name and oid != batch.subject_id
+        ]
+        snapshot = extract_ambient_snapshot(
+            rows,
+            occurred_at=item.occurred_at,
+            participants=participant_names,
+        )
+        ambient_line = self._ambient.render(batch.subject_id, snapshot, occurred)
+        if not ambient_line:
             return item
-        context = "\n".join(notes[:4])
-        return replace(item, text="\n".join(filter(None, (item.text, context))))
+        return replace(item, text="\n".join(filter(None, (ambient_line, item.text))))
 
     def portrait(self, subject_id: str, object_id: str) -> dict | None:
         """读取后端已形成的人物描述肖像。"""

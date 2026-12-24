@@ -29,6 +29,32 @@ def current_place_question(text, names=()):
     return bool(_PLACE_QUESTION.fullmatch(words))
 
 
+_VISUAL_GROUNDING = re.compile(
+    r'(?:'
+    r'(?:周围|旁边|身后|背后|屋里|房间里?|这间房|这个房间|墙上|桌上|天花板|头顶|门口|镜头里|画面里|图[片里]|照片里|屏幕里)'
+    r'|(?:(?:现在|此刻|刚才|到底)?(?:看到|看见|看得见|看得到|认得|认出)(?:了)?(?:吗|没有|啥|什么|这里|这儿|我|他|她))'
+    r'|(?:(?:你|帮我)?(?:看看|看一下|瞧瞧|看一眼)(?:我|这里|这儿|周围|后面|前面|手里|脸上|这个|那个|画面|照片|图片))'
+    r'|(?:(?:我|他|她)(?:手里|脸上|头上|身上|现在)(?:拿|戴|穿|做|是|有).{0,6}(?:什么|啥|吗|样|表情|动作|颜色))'
+    r'|(?:什么表情|表情是什么|什么颜色|长什么样|这是什么(?:东西|地方|房间|字|图|照片))'
+    r')'
+)
+
+
+def requires_visual_grounding(text, names=()):
+    """Return True when answering reliably requires inspecting the live image/scene."""
+    raw = str(text or '').strip()
+    if not raw:
+        return False
+    if current_place_question(raw, names):
+        return True
+    words = re.sub(r'[\s，,。.!！?？]', '', raw)
+    for name in names:
+        if isinstance(name, str) and name and words.startswith(name):
+            words = words[len(name):]
+            break
+    return bool(_VISUAL_GROUNDING.search(words))
+
+
 _PERSON_REQUEST = re.compile(
     r'(?:那|那么)?(?:请|麻烦)?(?:你要)?(?:你|您)?(?:要|得|帮我|能不能|一定要)?'
     r'(?:把(?:他|她|它|这位|那位|[这那]个人)记住|记住(?:他|她|这位|那位|[这那]个人)(?:的(?:名字|长相|样子))?)'

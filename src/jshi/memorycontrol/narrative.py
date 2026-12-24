@@ -47,6 +47,36 @@ def _visual_passage(lines):
     return [line for line in kept if line]
 
 
+def _strip_embedded_host_visual(lines):
+    """Strip standalone host telemetry / unchanged environment / sensor boilerplate blocks."""
+    from jshi.memory.ambient import is_sensor_boilerplate
+    from jshi.memory.prose import _OBSERVATION, is_machine_line
+    kept = []
+    skip_visual = False
+    changed = False
+    for line in lines:
+        stripped = line.strip()
+        if is_machine_line(stripped) or is_sensor_boilerplate(stripped):
+            changed = True
+            continue
+        if header := _OBSERVATION.fullmatch(stripped):
+            changed = True
+            skip_visual = '环境变化 none】' in stripped or header[2] == '尚未完成'
+            continue
+        if skip_visual:
+            if _ATTRIBUTED.match(line) and not line.startswith(
+                    ('变化依据：', '交往线索：', '下一步观察：', '观察点相对环境：', '本地检测：', '视觉模块证据：', '末图朝向：')):
+                skip_visual = False
+                kept.append(line)
+            else:
+                changed = True
+            continue
+        kept.append(line)
+    if not changed:
+        return None
+    return [line for line in kept if line.strip()]
+
+
 def external_text(text, speaker):
     """Return a complete attributed passage when this is a known host format."""
     lines = text.splitlines()
@@ -54,6 +84,11 @@ def external_text(text, speaker):
         return None
     if _VISUAL in lines or (speaker == '环境观察' and _VISUAL_HEADER in lines):
         return '\n'.join(_visual_passage(lines))
+    cleaned_host = _strip_embedded_host_visual(lines)
+    if cleaned_host is not None:
+        if not cleaned_host:
+            return ''
+        lines = cleaned_host
     tracks = [_TRACK.fullmatch(line) for line in lines]
     if all(tracks):
         # The name in an old voice rendering may predate a profile rename.
@@ -67,10 +102,15 @@ def external_text(text, speaker):
         return '\n'.join(f'{m[1]}：{m[2]}' for m in numbers)
     if speaker == _SCENE:
         # A room is not an additional speaker.
-        return text
+        return '\n'.join(lines)
     if len(lines) > 1 and speaker and all(_ATTRIBUTED.match(line) for line in lines):
         if any(line.startswith(speaker + '：') for line in lines):
-            return text
+            return '\n'.join(lines)
+    if cleaned_host is not None:
+        body = '\n'.join(lines)
+        if speaker and not (body.startswith(f'{speaker}：') or body.startswith(f'{speaker}:')):
+            return f'{speaker}：{body}'
+        return body
     return None
 
 

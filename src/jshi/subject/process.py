@@ -629,10 +629,12 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             PlaceholderSpeech(),
         )
         self.evaluation = InProcessEvaluationSystem()
+        from jshi.memorycontrol.filter import SessionFilter
         self.memory_control = InProcessMemoryControl(
             self.activity_ledger,
             self.memory,
             subject_name=self._subject_display_name,
+            session_filter=SessionFilter(),
         )
         from jshi.reflection.memory_store import ReflectionMemoryStore
         self.reflection_memory = ReflectionMemoryStore(data_dir / 'reflection_memory.sqlite3')

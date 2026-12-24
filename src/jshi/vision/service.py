@@ -120,6 +120,7 @@ class VisionService:
         self.person_delivery_lock = Lock()
         self.person_delivery = {}
         self._last_visual_change = {}
+        self._yolo_state = {}
         # (subject, stream, change frame, present): a return and a departure are separate.
         self._presence_sent = set()
         self._presence_identified = set()
@@ -239,34 +240,25 @@ class VisionService:
                          presence_since=presence.since, initiative=text if presence.present else '')
         event = self.store.publish(subject,frame,text,reason='brief_contact',model='local',
                                    make_current=False,field=field)
-        # A re-identification wakes the reviewer directly. Ordinary track
+        # A presence return or re-identification should wake fast-thinking directly
+        # without waiting on an urgent field_organizer round-trip. Ordinary track
         # evidence already goes to the organizer through the people worker.
-        if self.field_organizer and (presence or text) and not (presence and presence.recognized_again):
+        if self.field_organizer and text and not presence:
             from time import time as _now
-            from jshi.situation.field import EVENTS, PEOPLE
+            from jshi.situation.field import EVENTS
             try:
                 capture_id = (self.store.frame(frame, subject) or {}).get('capture_id', '')
             except KeyError:
                 capture_id = ''
-            if presence:
-                self._field_material(
-                    subject, frame, presence.captured, '人物',
-                    {
-                        PEOPLE: text, 'evidence': [frame], 'urgent': True,
-                        'trigger': '人物重新入镜' if presence.present else '人物离开画面',
-                        **({'capture_id': capture_id} if capture_id else {}),
-                    },
-                )
-            elif text:
-                captured = event['captured'] if event else _now()
-                self._field_material(
-                    subject, frame, captured, '快看',
-                    {
-                        EVENTS: text, 'evidence': [frame], 'urgent': True,
-                        'trigger': '对匠石示意',
-                        **({'capture_id': capture_id} if capture_id else {}),
-                    },
-                )
+            captured = event['captured'] if event else _now()
+            self._field_material(
+                subject, frame, captured, '快看',
+                {
+                    EVENTS: text, 'evidence': [frame], 'urgent': True,
+                    'trigger': '对匠石示意',
+                    **({'capture_id': capture_id} if capture_id else {}),
+                },
+            )
         if event and self.on_update:
             self.on_update(event)
 
@@ -349,7 +341,7 @@ class VisionService:
     def model_name(self):
         return getattr(getattr(self.model, 'route', None), 'name', self.config.model)
 
-    def _local_reason(self, key, changed, capture_id):
+    def _local_reason(self, key, changed, capture_id, *, has_person=None):
         with self.lock:
             timing = self.local_timing.get(key)
             group = (*key, capture_id)
@@ -365,7 +357,16 @@ class VisionService:
             if group == self.online_active:
                 return None
             started, elapsed = timing
-            interval = max(self.config.local_refresh_seconds, 1.5 * elapsed)
+            if has_person is None:
+                yolo = self._yolo_state.get(key)
+                if yolo and (monotonic() - yolo.get('mono', 0.0)) <= 30.0:
+                    has_person = bool(yolo.get('has_person'))
+            if has_person is True:
+                interval = max(self.config.local_refresh_seconds, self.config.static_person_refresh_seconds, 2.5 * elapsed)
+            elif has_person is False:
+                interval = max(self.config.local_refresh_seconds, self.config.static_empty_refresh_seconds, 5.0 * elapsed)
+            else:
+                interval = max(self.config.local_refresh_seconds, 1.5 * elapsed)
             return 'periodic_refresh' if monotonic() >= started + interval else None
 
     def _shared_vision(self):
@@ -453,15 +454,29 @@ class VisionService:
                         self.future = self.executor.submit(self._drain)
             if independent and environment_due and self.config.cloud_enabled:
                 key = (subject, source)
-                if (witness or pixel_change) and time() - self.last_archive.get(key, 0) >= self.config.archive_seconds:
+                with self.lock:
+                    yolo = self._yolo_state.get(key)
+                    yolo_fresh = bool(yolo and (monotonic() - yolo.get('mono', 0.0)) <= 30.0)
+                    has_person = bool(yolo.get('has_person')) if yolo_fresh else None
+                    yolo_changed = bool(yolo.get('changed')) if yolo_fresh else False
+                    timing = self.local_timing.get(key)
+                    # Gate subtle person local_change to >=6s so camera noise doesn't spam 4B VL every 3s.
+                    person_local_due = bool(
+                        has_person and local_change
+                        and (timing is None or monotonic() >= timing[0] + 6.0)
+                    )
+                    effective_changed = bool(witness or pixel_change or yolo_changed or person_local_due)
+                    if yolo_fresh and yolo_changed:
+                        yolo['changed'] = False
+                if effective_changed and time() - self.last_archive.get(key, 0) >= self.config.archive_seconds:
                     self.store.archive(frame)
                     self.last_archive[key] = time()
                 if self.local_model and self.config.refresh_strategy == 'auto':
-                    reason = self._local_reason(key, witness or pixel_change, capture_id)
+                    reason = self._local_reason(key, effective_changed, capture_id, has_person=has_person)
                 else:
                     elapsed = time() - self.last_online.get(key, 0)
                     reason = 'change_or_refresh' if elapsed >= self.config.refresh_seconds or (
-                        (witness or pixel_change or local_change) and elapsed >= self.config.cooldown_seconds) else None
+                        (effective_changed or local_change) and elapsed >= self.config.cooldown_seconds) else None
                 if reason:
                     self.last_online[key] = time()
                     self._schedule_online(subject, frame, [], key, reason, capture_id=capture_id)
@@ -553,6 +568,17 @@ class VisionService:
         classes_changed = (prior_classes is not None and self._shared_vision()
                            and prior_classes != self.detector.raw_classes)
         raw_person_count = getattr(self.detector, 'raw_person_count', None)
+        person_returned = False
+        if isinstance(self.detector, YoloDetector) or raw_person_count is not None:
+            has_person = bool((raw_person_count or 0) > 0 or any(d.get('class') == 'person' for d in detections))
+            with self.lock:
+                prev_yolo = self._yolo_state.get(key)
+                person_returned = bool(prev_yolo is not None and not prev_yolo.get('has_person') and has_person)
+                self._yolo_state[key] = {
+                    'mono': monotonic(),
+                    'changed': bool(changed or classes_changed or (prev_yolo and prev_yolo.get('has_person') != has_person)),
+                    'has_person': has_person,
+                }
         field_witness = view_witness or classes_changed
         if (accepted_frame and source != 'photo' and (independent or not self.config.face_enabled)
                 and not self.store.frame_is_live(subject, accepted_frame, capture_id)):
@@ -580,11 +606,14 @@ class VisionService:
         if recorded:
             # Stable samples can bypass semantic refresh and still have useful
             # local measurements for a text-only JEV request.
-            if self.store.add_evidence(subject,accepted_frame,local_evidence(accepted_frame)) and raw_person_count is not None:
+            if self.store.add_evidence(subject, accepted_frame, local_evidence(accepted_frame)) and raw_person_count is not None:
                 self._presence_update(subject, accepted_frame)
             if independent:
                 self.people.tracked(_Sample(subject, normalized, captured, source, clock, view_witness,
                                             pixel_change, None, accepted_frame), detections, raw_person_count)
+                if person_returned and self.brief_worker:
+                    self._last_visual_change[subject] = monotonic()
+                    self.brief_worker.submit(subject, accepted_frame, captured, evidence=(), idle=False)
                 # The environment sample has already been admitted on its own clock.
                 extra = self.tracking_modules.analyze(normalized, accepted_frame, captured, subject=subject,
                         detections=detections, track_view=(source, capture_id), raw_person_count=raw_person_count)

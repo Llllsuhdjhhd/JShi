@@ -67,16 +67,70 @@ def _prefix_speaker(name: str, body: str) -> str:
     return f"{name}：{body}"
 
 
+_NO_ACTION_VALUES = frozenset({"", "无动作", NO_ACTION, "(动作：无动作)", "（动作:无动作）", "(动作:无动作)"})
+
+
 def _embodied_from_state(state_delta: Mapping[str, object] | None) -> str:
     if not isinstance(state_delta, dict):
         return ""
     raw = state_delta.get("embodied")
     if isinstance(raw, str):
-        return "" if raw.strip() == "无动作" else raw.strip()
+        value = raw.strip()
+        return "" if value in _NO_ACTION_VALUES else value
     if isinstance(raw, (list, tuple)):
-        parts = [item.strip() for item in raw if isinstance(item, str) and item.strip() not in ("", "无动作")]
+        parts = [
+            item.strip()
+            for item in raw
+            if isinstance(item, str) and item.strip() not in _NO_ACTION_VALUES
+        ]
         return "；".join(parts)
     return ""
+
+
+def _strip_subject_no_action(raw: str, speaker: str) -> str:
+    text = raw.strip()
+    for prefix in (f"{speaker}：", f"{speaker}:"):
+        if text.startswith(prefix):
+            text = text[len(prefix):].strip()
+            break
+    if text in _NO_ACTION_VALUES:
+        return ""
+    if text.endswith(NO_ACTION):
+        text = text[: -len(NO_ACTION)].rstrip()
+    return "" if text in _NO_ACTION_VALUES else text
+
+
+def _voice_reply_id(segment) -> str:
+    if getattr(segment, "output_kind", None) is not OutputKind.SUBJECT_REPLY:
+        return ""
+    if segment_delivery(segment) != DELIVERY_PLAYED:
+        return ""
+    delta = getattr(segment, "state_delta", None)
+    if not isinstance(delta, Mapping):
+        return ""
+    return str(delta.get("voice_reply_id") or "").strip()
+
+
+def _join_reply_fragments(parts: list[str]) -> str:
+    merged = ""
+    for part in parts:
+        chunk = part.strip()
+        if not chunk:
+            continue
+        if not merged:
+            merged = chunk
+        elif merged[-1].isascii() and merged[-1].isalnum() and chunk[0].isascii() and chunk[0].isalnum():
+            merged = f"{merged} {chunk}"
+        else:
+            merged += chunk
+    return merged
+
+
+def _strip_speaker_prefix(text: str, speaker: str) -> str:
+    for prefix in (f"{speaker}：", f"{speaker}:"):
+        if text.startswith(prefix):
+            return text[len(prefix):]
+    return text
 
 
 def _experience_text(segment, subject_name: str = "匠石") -> str:
@@ -93,12 +147,18 @@ def _experience_text(segment, subject_name: str = "匠石") -> str:
     elif raw and kind is OutputKind.SUBJECT_REPLY:
         if delivery == DELIVERY_PLAYED:
             raw = raw.removeprefix(PLAYED)
-        elif plan := getattr(segment, "response_plan", None):
-            if raw.startswith(PENDING):
+        elif getattr(segment, "response_plan", None) and raw.startswith(PENDING):
+            raw = None
+        if raw:
+            from .filter import is_empty_subject_shell
+            raw = _strip_subject_no_action(raw, speaker) or None
+            if raw and is_empty_subject_shell(raw):
                 raw = None
-            elif any(i.get("channel") == "embodied" and i.get("text") == "无动作"
-                     for i in plan.get("items", ())):
-                raw = raw.removesuffix(NO_ACTION)
+    elif raw and kind is OutputKind.SUBJECT_STATE:
+        from .filter import is_empty_subject_shell
+        raw = _strip_subject_no_action(raw, speaker) or None
+        if raw and is_empty_subject_shell(raw):
+            raw = None
     if raw:
         return _prefix_speaker(speaker, raw)
     embodied = _embodied_from_state(getattr(segment, "state_delta", None))
@@ -165,13 +225,16 @@ class InProcessMemoryControl(MemoryControlPort):
         flush_max_segments: int = 20,
         flush_max_idle_seconds: float = 600,
         flush_on_idle_seconds: float = 1800,
+        flush_session_gap_seconds: float | None = 1800,
         flush_night_window: str = "00:00-06:00",
         now: Callable[[], datetime] | None = None,
         subject_name: Callable[[str], str] | None = None,
+        session_filter=None,
     ) -> None:
         self._ledger = ledger
         self._memory = memory
         self._subject_name = subject_name
+        self._session_filter = session_filter
         self._max_retry = max_retry
         self._flush_max_chars = (
             flush_max_chars if flush_max_chars is not None else memory_flush_chars()
@@ -179,6 +242,7 @@ class InProcessMemoryControl(MemoryControlPort):
         self._flush_max_segments = flush_max_segments
         self._flush_max_idle_seconds = flush_max_idle_seconds
         self._flush_on_idle_seconds = flush_on_idle_seconds
+        self._flush_session_gap_seconds = flush_session_gap_seconds
         self._flush_night_window = flush_night_window
         self._now = now or local_now
         self._states: dict[str, _ControlState] = {}
@@ -212,33 +276,127 @@ class InProcessMemoryControl(MemoryControlPort):
         memory_start = self._ledger.consumer_cursor(subject_id, ConsumerKind.MEMORY)
         return self._ledger.list_experiences(subject_id, after_sequence=memory_start)
 
+    def _first_session(self, pending):
+        """Return the earliest contiguous session slice before any long silence gap."""
+        gap = self._flush_session_gap_seconds
+        if not pending or gap is None or gap <= 0:
+            return pending
+        prev_at = getattr(pending[0], "occurred_at", None)
+        for index in range(1, len(pending)):
+            curr_at = getattr(pending[index], "occurred_at", None)
+            if isinstance(prev_at, datetime) and isinstance(curr_at, datetime):
+                try:
+                    delta = (curr_at - prev_at).total_seconds()
+                except TypeError:
+                    delta = 0.0
+                if delta > gap:
+                    return pending[:index]
+            if isinstance(curr_at, datetime):
+                prev_at = curr_at
+        return pending
+
+    def _coalesce_played_replies(self, subject_id: str, pending, speaker: str):
+        """Merge consecutive played TTS sentences sharing one voice_reply_id."""
+        experiences = []
+        sequences = []
+        index = 0
+        total = len(pending)
+        while index < total:
+            segment = pending[index]
+            reply_id = _voice_reply_id(segment)
+            if not reply_id:
+                experiences.append(
+                    MemoryExperience(
+                        subject_id=subject_id,
+                        text=_experience_text(segment, speaker),
+                        objects=dict(segment.objects or {}),
+                        interlocutor=_interlocutor_for(segment, subject_id),
+                        source_ids=tuple(segment.source_ids),
+                        occurred_at=segment.occurred_at,
+                        segment_id=segment.segment_id,
+                        origin=_origin_for(segment.output_kind),
+                    )
+                )
+                sequences.append(segment.sequence)
+                index += 1
+                continue
+            group = [segment]
+            origin = _origin_for(segment.output_kind)
+            index += 1
+            while index < total:
+                nxt = pending[index]
+                if _voice_reply_id(nxt) != reply_id or _origin_for(nxt.output_kind) != origin:
+                    break
+                group.append(nxt)
+                index += 1
+            if len(group) == 1:
+                experiences.append(
+                    MemoryExperience(
+                        subject_id=subject_id,
+                        text=_experience_text(segment, speaker),
+                        objects=dict(segment.objects or {}),
+                        interlocutor=_interlocutor_for(segment, subject_id),
+                        source_ids=tuple(segment.source_ids),
+                        occurred_at=segment.occurred_at,
+                        segment_id=segment.segment_id,
+                        origin=origin,
+                    )
+                )
+                sequences.append(segment.sequence)
+                continue
+            parts = []
+            merged_objects: dict[str, str] = {}
+            merged_sources: list[str] = []
+            interlocutor = None
+            for item in group:
+                rendered = _experience_text(item, speaker)
+                if rendered:
+                    parts.append(_strip_speaker_prefix(rendered, speaker))
+                if item.objects:
+                    merged_objects.update(dict(item.objects))
+                if interlocutor is None:
+                    interlocutor = _interlocutor_for(item, subject_id)
+                merged_sources.extend(item.source_ids)
+                if item is not group[-1] and item.segment_id:
+                    merged_sources.append(item.segment_id)
+            body = _join_reply_fragments(parts)
+            text = _prefix_speaker(speaker, body) if body else ""
+            experiences.append(
+                MemoryExperience(
+                    subject_id=subject_id,
+                    text=text,
+                    objects=merged_objects,
+                    interlocutor=interlocutor,
+                    source_ids=tuple(dict.fromkeys(merged_sources)),
+                    occurred_at=group[0].occurred_at,
+                    segment_id=group[-1].segment_id,
+                    origin=origin,
+                )
+            )
+            sequences.append(group[-1].sequence)
+        return tuple(experiences), tuple(sequences)
+
     def build_batch(self, subject_id: str) -> MemoryBatch | None:
-        """取 memory_start 之后的未投递段，构造 MemoryBatch；无未投递段返回 None。"""
-        pending = self._pending(subject_id)
+        """取 memory_start 之后的未投递段，按会话间隔切分并构造 MemoryBatch；无未投递段返回 None。"""
+        all_pending = self._pending(subject_id)
+        if not all_pending:
+            return None
+        confirmed = self._ledger.confirmed_after_failure(subject_id)
+        remaining = all_pending
+        pending = ()
+        end = all_pending[-1].sequence
+        while remaining:
+            session = self._first_session(remaining)
+            end = session[-1].sequence
+            unconfirmed = tuple(row for row in session if row.segment_id not in confirmed) if confirmed else session
+            if unconfirmed:
+                pending = unconfirmed
+                break
+            remaining = remaining[len(session):]
         if not pending:
             return None
-        # A later segment may already have a receipt even though an earlier
-        # failure stopped the cursor. Never send that segment a second time.
-        end = pending[-1].sequence
-        confirmed = self._ledger.confirmed_after_failure(subject_id)
-        if confirmed:
-            pending = tuple(row for row in pending if row.segment_id not in confirmed)
-            if not pending:
-                return None
         speaker = self._resolve_subject_name(subject_id)
-        experiences = tuple(
-            MemoryExperience(
-                subject_id=subject_id,
-                text=_experience_text(segment, speaker),
-                objects=dict(segment.objects or {}),
-                interlocutor=_interlocutor_for(segment, subject_id),
-                source_ids=tuple(segment.source_ids),
-                occurred_at=segment.occurred_at,
-                segment_id=segment.segment_id,
-                origin=_origin_for(segment.output_kind),
-            )
-            for segment in pending
-        )
+        experiences, sequences = self._coalesce_played_replies(subject_id, pending, speaker)
         source_ids = tuple(
             dict.fromkeys(
                 source_id
@@ -252,7 +410,7 @@ class InProcessMemoryControl(MemoryControlPort):
             experiences=experiences,
             from_sequence=pending[0].sequence,
             to_sequence=end,
-            sequences=tuple(segment.sequence for segment in pending),
+            sequences=sequences,
             source_ids=source_ids,
         )
 
@@ -260,7 +418,9 @@ class InProcessMemoryControl(MemoryControlPort):
     # 触发策略（Jshi_memory design/220）
     # ------------------------------------------------------------------
 
-    def _flush_reason(self, subject_id: str, pending) -> str | None:
+    def _flush_reason(self, subject_id: str, pending, *, has_next_session: bool = False) -> str | None:
+        if has_next_session:
+            return "flush_session_gap"
         now = self._now()
         state = self._state(subject_id)
         chars = sum(len(segment.text_raw or "") for segment in pending)
@@ -318,7 +478,12 @@ class InProcessMemoryControl(MemoryControlPort):
                 should_trigger=False,
                 reason="insufficient_memory_data",
             )
-        reason = self._flush_reason(subject_id, pending)
+        session = self._first_session(pending)
+        reason = self._flush_reason(
+            subject_id,
+            session,
+            has_next_session=len(session) < len(pending),
+        )
         if reason is None:
             return MemoryTriggerDecision(
                 should_trigger=False,
@@ -327,8 +492,8 @@ class InProcessMemoryControl(MemoryControlPort):
         return MemoryTriggerDecision(
             should_trigger=True,
             reason=reason,
-            from_sequence=pending[0].sequence,
-            to_sequence=pending[-1].sequence,
+            from_sequence=session[0].sequence,
+            to_sequence=session[-1].sequence,
         )
 
     def recover(self, subject_id: str) -> None:
@@ -379,7 +544,17 @@ class InProcessMemoryControl(MemoryControlPort):
         subject_id = batch.subject_id
         error = None
         try:
-            result = self._memory.ingest_batch(batch)
+            grade = self._session_filter.grade(batch.experiences) if self._session_filter is not None else None
+            if grade is not None and not grade.keep_for_long_term:
+                result = BackendIngestResult(
+                    subject_id=subject_id,
+                    stored_marks={},
+                    sealed_event_ids=(),
+                    errors=(),
+                    batch_accepted=True,
+                )
+            else:
+                result = self._memory.ingest_batch(batch)
             if result.subject_id != subject_id:
                 raise ValueError("记忆回执主体不匹配")
             consumed, failure, warning = self._receipt(batch, result)

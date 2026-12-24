@@ -171,6 +171,9 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self.last_jev = None
         from jshi.voice.direct_reply import reply_state
         self.direct_replies = reply_state(process)
+        from jshi.memorycontrol.fast_queue import FastMemoryQueue
+        repo_path = getattr(getattr(process, 'repository', None), 'path', None)
+        self.fast_memory_queue = FastMemoryQueue(repo_path) if repo_path else None
         from jshi.voice.wait_ack import wait_timing
         self.wait_ack_timing = wait_timing(process)
         self.timeout_s = timeout_s
@@ -3789,6 +3792,20 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     envelope = replace(envelope, delivery_context=(envelope.delivery_context or '') +
                         '\n【发言接续记录】以下为声音发言的接续与插话记录，状态是分析证据；未知人物不据此确认身份。\n' +
                         json.dumps(organized, ensure_ascii=False))
+                if self.fast_memory_queue is not None and envelope.session_id:
+                    try:
+                        pending_fast = self.fast_memory_queue.pending(self.subject_id, session_id=envelope.session_id)
+                        if pending_fast:
+                            fast_block = self.fast_memory_queue.render_for_slow_thinking(pending_fast)
+                            if fast_block:
+                                envelope = replace(envelope, delivery_context='\n'.join(filter(None, (envelope.delivery_context, fast_block))))
+                            ledger = getattr(self.process, 'activity_ledger', None)
+                            if ledger is not None:
+                                self.fast_memory_queue.ingest_pending_to_ledger(
+                                    self.subject_id, ledger, session_id=envelope.session_id, filter_trivial=False
+                                )
+                    except Exception:
+                        logging.getLogger(__name__).warning('Failed to hand off pending fast replies to slow thinking', exc_info=True)
                 self.active_turn = {"state": "thinking", "object_id": envelope.speaker.object_id,
                                     "input": envelope.text, "pending_text": "尚未生成回应"}
                 self.schedule_person_review(current, items)
@@ -4043,6 +4060,25 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 )
             except Exception:
                 logging.getLogger(__name__).warning('Failed to record direct reply into field organizer', exc_info=True)
+        if self.fast_memory_queue is not None and text:
+            try:
+                user_text = self.batch_text(current) if current else envelope.text
+                speaker_label = current[-1].speaker.label if current else envelope.speaker.label
+                speaker_id = object_id or (current[-1].speaker.object_id if current else envelope.speaker.object_id)
+                input_id = (current[-1].input_id if current and current[-1].input_id else activity_id)
+                await asyncio.to_thread(
+                    self.fast_memory_queue.record_fast_reply,
+                    subject_id=self.subject_id,
+                    session_id=envelope.session_id or self.session_id,
+                    input_id=input_id,
+                    reply_id=activity_id,
+                    speaker_object_id=speaker_id or '',
+                    speaker_label=speaker_label or '',
+                    user_text=user_text or '',
+                    reply_text=text,
+                )
+            except Exception:
+                logging.getLogger(__name__).warning('Failed to record direct reply into fast memory queue', exc_info=True)
 
     async def _release_deferred_entry(self) -> None:
         group = self.entry_scheduler.deferred_group
@@ -4667,6 +4703,13 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         progress('等待已启动的主认知结束并保存')
         with stage('等待主认知'):
             await asyncio.to_thread(self.turn_executor.shutdown, wait=True, cancel_futures=True)
+        if self.fast_memory_queue is not None and self.session_id:
+            with stage('结算待入库快思考对话'):
+                ledger = getattr(self.process, 'activity_ledger', None)
+                if ledger is not None:
+                    self.fast_memory_queue.ingest_pending_to_ledger(
+                        self.subject_id, ledger, session_id=self.session_id, filter_trivial=True
+                    )
         notices = tuple(tid for ids in self.tool_notice_deliveries.values() for tid in ids)
         if notices:
             with stage('重新安排中断的工具通知'):
