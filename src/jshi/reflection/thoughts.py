@@ -150,3 +150,152 @@ ordered_ids 列出本次所有 S 各一次，按相对保留偏好排列。reaso
         'reasons': {'type': 'array', 'items': {'type': 'object', 'additionalProperties': False, 'properties': {
             'id': {'type': 'string'}, 'reason': {'type': 'string'}}, 'required': ['id', 'reason']}}},
         'required': ['ordered_ids', 'standard', 'admit_ids', 'discard_ids', 'outlets', 'reasons']}
+
+
+class ExperienceBudgetThought(MemoryThought):
+    name = 'experience_budget'
+    required = ()
+    TIER_KEYS = ('l0', 'l1', 'l2', 'l3', 'l4')
+    TIER_INSTRUCTION = """用途：将同一对象（人物、地点或匠石自身）的活跃经验按需压缩为比原文更短的完整中文视图。
+经验共五档：l0（详档，默认 5000 字）、l1（较详，默认 2000 字）、l2（标准，默认 800 字）、l3（简要，默认 300 字）、l4（要点，默认 100 字）。程序只会把比原文更短、确实需要压缩的档位放进 limits；未列出的更高档位由程序直接沿用原文，绝不为高档位硬凑字数。
+输入：回顾范围与对象名称、活跃经验条目 E1..En、本次需要生成的 limits（仅含待压档位及字数上限），以及可选的预算收紧提示。
+要求：
+1. 严格只输出 limits 中要求的档位字段与 reason。越靠前的档位保留越多关系、时间、适用条件、例外与不确定性；越短的档位越聚焦最关键边界与习惯。
+2. 每一档都必须是自然、独立可读的完整句子，绝不硬截断，不编造输入里没有的事实，也不出现 E1 等内部代号。
+3. 严控每个输出档位的字数，目标写到 limits 上限的 75% 左右，绝对不要超过 limits 硬上限，保证完整收句不截断。
+4. 正文与理由中引用原话只用「」括起，不用英文双引号。
+5. 输出 JSON 对象，包含 limits 中的全部档位字段及 reason 字符串字段。"""
+    BUDGET_INSTRUCTION = """用途：当某类经验（人物、地点或匠石自身）超出长期存储字节预算或显式设置的对象数量上限时，由匠石自主决定保留、压缩还是退场。
+输入：预算情况（当前总字节数、字节上限、至少需腾出字节数；若设置了对象数量上限，则同时给出当前对象数、上限与需腾出名额），以及候选列表 O1..Ok（名称、占用字节数、占用字数、条目数、最近更新/使用时间、当前要点）。
+要求：
+1. 重要与否由匠石综合关系深度、长期可用价值、关键边界/禁忌与未完约定判断，不能只看字数多少或最近是否用过。
+2. action 可选：keep（保留现状）、compress_l1（压到 2000 字档）、compress_l2（压到 800 字档）、compress_l3（压到 300 字档）、compress_l4（压到 100 字档）、retire（移除出活跃经验以腾出空间）。
+3. 若某对象的当前字数本来就不超过目标压缩档位上限，不要对它选无效压缩（要么 keep，要么选更短档位或 retire）。
+4. 必须切实释放超出部分：若超对象数量上限，至少要对相应数量的对象选 retire；若超字节上限，至少要让合计压缩或退场切实腾出空间（self 自身经验单条超额时优先 retire）。
+5. 只允许引用输入里出现的 O 代号，每个代号最多出现一次；reason 说明取舍理由，引用原话只用「」括起，不用英文双引号。
+6. 输出 JSON 对象，包含 decisions 数组，每项含 id、action、reason。"""
+
+    @classmethod
+    def tier_schema(cls, keys=None):
+        chosen = tuple(k for k in (keys or cls.TIER_KEYS) if k in cls.TIER_KEYS) or cls.TIER_KEYS
+        props = {k: {'type': 'string'} for k in chosen}
+        props['reason'] = {'type': 'string'}
+        return {
+            'type': 'object',
+            'additionalProperties': False,
+            'properties': props,
+            'required': [*chosen, 'reason'],
+        }
+
+    TIER_SCHEMA = {
+        'type': 'object',
+        'additionalProperties': False,
+        'properties': {
+            'l0': {'type': 'string'},
+            'l1': {'type': 'string'},
+            'l2': {'type': 'string'},
+            'l3': {'type': 'string'},
+            'l4': {'type': 'string'},
+            'reason': {'type': 'string'},
+        },
+        'required': ['l0', 'l1', 'l2', 'l3', 'l4', 'reason'],
+    }
+    BUDGET_SCHEMA = {
+        'type': 'object',
+        'additionalProperties': False,
+        'properties': {
+            'decisions': {
+                'type': 'array',
+                'items': {
+                    'type': 'object',
+                    'additionalProperties': False,
+                    'properties': {
+                        'id': {'type': 'string'},
+                        'action': {
+                            'enum': [
+                                'keep',
+                                'compress_l1',
+                                'compress_l2',
+                                'compress_l3',
+                                'compress_l4',
+                                'retire',
+                            ]
+                        },
+                        'reason': {'type': 'string'},
+                    },
+                    'required': ['id', 'action', 'reason'],
+                },
+            },
+        },
+        'required': ['decisions'],
+    }
+    instruction = TIER_INSTRUCTION
+    schema = TIER_SCHEMA
+
+    def _payload_from_request(self, request):
+        import json
+        raw = getattr(request, 'input_text', '') or ''
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else {}
+        except (TypeError, ValueError):
+            data = {}
+        return data if isinstance(data, dict) else {}
+
+    def _stage_from_request(self, request):
+        data = self._payload_from_request(request)
+        if data.get('stage') == 'budget' or '候选列表' in data:
+            return 'budget'
+        return 'tier'
+
+    def run(self, request):
+        from dataclasses import replace
+        data = self._payload_from_request(request)
+        stage = 'budget' if (data.get('stage') == 'budget' or '候选列表' in data) else 'tier'
+        if stage == 'budget':
+            inst, sch = self.BUDGET_INSTRUCTION, self.BUDGET_SCHEMA
+        else:
+            limits = data.get('limits') if isinstance(data.get('limits'), dict) else {}
+            keys = [k for k in self.TIER_KEYS if k in limits]
+            inst, sch = self.TIER_INSTRUCTION, self.tier_schema(keys)
+        previous = self.instruction, self.schema
+        self.instruction, self.schema = inst, sch
+        try:
+            if not getattr(request, 'output_schema', None):
+                request = replace(request, output_schema=sch)
+            return super().run(request)
+        finally:
+            self.instruction, self.schema = previous
+
+    def parse(self, data):
+        if not isinstance(data, dict):
+            raise SkillError('invalid experience budget output')
+        if 'decisions' in data:
+            items = data['decisions']
+            if not isinstance(items, list):
+                raise SkillError('invalid experience budget decisions')
+            allowed = {'keep', 'compress_l1', 'compress_l2', 'compress_l3', 'compress_l4', 'retire'}
+            cleaned = []
+            for item in items:
+                if (not isinstance(item, dict)
+                        or not isinstance(item.get('id'), str) or not item['id'].strip()
+                        or item.get('action') not in allowed
+                        or not isinstance(item.get('reason'), str) or not item['reason'].strip()):
+                    raise SkillError('invalid experience budget decision item')
+                cleaned.append({
+                    'id': item['id'].strip(),
+                    'action': item['action'],
+                    'reason': item['reason'].strip(),
+                })
+            return {'decisions': cleaned}
+        if 'reason' not in data or not isinstance(data['reason'], str) or not data['reason'].strip():
+            raise SkillError('empty experience view reason')
+        tier_keys = [k for k in self.TIER_KEYS if k in data]
+        if not tier_keys:
+            raise SkillError('missing experience view tier fields')
+        result = {'reason': data['reason'].strip()}
+        for key in tier_keys:
+            value = data[key]
+            if not isinstance(value, str) or not value.strip():
+                raise SkillError('empty experience view field: ' + key)
+            result[key] = value.strip()
+        return result

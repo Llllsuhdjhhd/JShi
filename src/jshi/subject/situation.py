@@ -248,7 +248,31 @@ def situation_material(process, current):
             'place' if checking else scope, key, people=() if checking else people,
             places=allowed_places, limit=12)
         group = []
-        for item in for_turn(items, current.input_text)[:3]:
+        matched_items = for_turn(items, current.input_text)
+        used_view = False
+        if (scope in ('place', 'person') and matched_items
+                and hasattr(process.reflection_memory, 'object_experience_view')):
+            from jshi.longtermexperience.view import object_view_level, select_object_view
+            view = process.reflection_memory.object_experience_view(
+                current.subject_state.subject_id, scope, key, active_rows=items
+            )
+            if view:
+                cap = 279 - len(labels[scope])
+                value, _ = select_object_view(view, object_view_level(cap), cap)
+                dup_person = scope == 'person' and any(
+                    view.get(k) in supplied_text for k in ('l0', 'l1', 'l2', 'l3', 'l4') if view.get(k)
+                )
+                dup_place = scope == 'place' and any(
+                    view.get(k) and view[k] in delivered for k in ('l0', 'l1', 'l2', 'l3', 'l4')
+                )
+                if value and not dup_person and not dup_place:
+                    group.append(f'{labels[scope]}：{value}')
+                    used_view = True
+                    if hasattr(process.reflection_memory, 'touch_experience_view'):
+                        process.reflection_memory.touch_experience_view(
+                            current.subject_state.subject_id, scope, key
+                        )
+        for item in ([] if used_view else matched_items[:3]):
             content = item['content'].strip()
             if scope == 'person' and any(item.get(k) in supplied_text for k in ('content','brief','essence')):
                 continue

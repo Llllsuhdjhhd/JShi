@@ -26,6 +26,18 @@ CREATE INDEX IF NOT EXISTS person_review_owner ON person_review_receipts(subject
 CREATE INDEX IF NOT EXISTS person_review_seq ON person_review_receipts(subject,origin,seq);
 CREATE TABLE IF NOT EXISTS experience_review_turn(subject TEXT PRIMARY KEY, lane TEXT);
 CREATE TABLE IF NOT EXISTS reflection_rotation(subject TEXT PRIMARY KEY, last_kind TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS experience_views(
+    subject TEXT NOT NULL, scope TEXT NOT NULL, scope_key TEXT NOT NULL,
+    l0 TEXT NOT NULL DEFAULT '', l1 TEXT NOT NULL DEFAULT '', l2 TEXT NOT NULL DEFAULT '',
+    l3 TEXT NOT NULL DEFAULT '', l4 TEXT NOT NULL DEFAULT '',
+    max_chars INTEGER NOT NULL DEFAULT 0, source_fingerprint TEXT NOT NULL DEFAULT '',
+    source_ids TEXT NOT NULL DEFAULT '[]', entry_count INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0, last_used_at REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY(subject,scope,scope_key));
+CREATE TABLE IF NOT EXISTS experience_retired(
+    subject TEXT NOT NULL, scope TEXT NOT NULL, scope_key TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '', retired_at REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY(subject,scope,scope_key));
 """
 
 
@@ -136,6 +148,7 @@ def commit(store, owner, base, revision, operations, *, external=None, generatio
             raise SkillError('范围已被另一回顾更新，需要重新取材')
         archive = load_archive(db, owner)
         seen_this_batch = set()
+        activated = False
         for change in operations:
             op = change['op']
             content, refs = change['content'], change['source_refs']
@@ -219,11 +232,14 @@ def commit(store, owner, base, revision, operations, *, external=None, generatio
             if op == 'withdraw':
                 version(db,owner,ident,number+1,item,'withdrawn',at)
                 continue
+            activated = True
             version(db,owner,ident,number+1,item,'active',start)
             db.execute('INSERT INTO situation_experiences VALUES (?,?,?,?,?,?,?,?)',
                        (*owner,content,revision,*(json.dumps(item[k],ensure_ascii=False)
                            for k in ('source_refs','person_ids','place_ids'))))
             archive[content] = dict(item,entry_id=ident,version=number+1,valid_from=start)
+        if activated:
+            db.execute('DELETE FROM experience_retired WHERE (subject,scope,scope_key)=(?,?,?)', owner)
         db.executemany('INSERT OR IGNORE INTO experience_material VALUES (?,?,?,?,?,?)',
                        ((*owner,field,root,revision) for field,root in seen_this_batch))
         if external:

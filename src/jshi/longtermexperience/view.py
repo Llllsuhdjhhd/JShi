@@ -10,6 +10,42 @@ def experience_text(row, level, remaining):
                  0 < len(row[k].strip()) <= remaining), '')
 
 
+def object_view_level(budget):
+    """按可用字符预算映射到五档对象级经验视图（L0 详档 -> L4 要点）。"""
+    if budget <= 200:
+        return 'L4'
+    if budget <= 400:
+        return 'L3'
+    if budget <= 1000:
+        return 'L2'
+    if budget <= 2500:
+        return 'L1'
+    return 'L0'
+
+
+def select_object_view(view, level, remaining):
+    """从对象级五档视图（l0/l1/l2/l3/l4）选出首个完整且不超余量的版本，并附更短备选。"""
+    if not view or remaining <= 0:
+        return '', ()
+    orders = {
+        'L0': ('l0', 'l1', 'l2', 'l3', 'l4'),
+        'L1': ('l1', 'l2', 'l3', 'l4', 'l0'),
+        'L2': ('l2', 'l3', 'l4', 'l1', 'l0'),
+        'L3': ('l3', 'l4', 'l2', 'l1', 'l0'),
+        'L4': ('l4', 'l3', 'l2', 'l1', 'l0'),
+    }
+    options = orders.get(level, orders['L2'])
+    chosen = next((view[k].strip() for k in options if view.get(k) and
+                   0 < len(view[k].strip()) <= remaining), '')
+    if not chosen:
+        return '', ()
+    alts = tuple(dict.fromkeys(
+        view[k].strip() for k in ('l1', 'l2', 'l3', 'l4')
+        if view.get(k) and 0 < len(view[k].strip()) < len(chosen)
+    ))
+    return chosen, alts
+
+
 def experience_sections(sections, level):
     remaining = LEVELS[level]
     seen = set()

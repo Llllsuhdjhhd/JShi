@@ -385,16 +385,46 @@ class PersonExperienceSource:
             maintained, _ = self._reflection_store.person_review_state(ctx.subject_id, owner)
             rows = self._reflection_store.situation_experiences(ctx.subject_id, 'person', owner,
                                                                 people=(owner,), places=(), limit=64)
-            for row in for_turn(rows, ctx.input_text):
-                content = experience_text(row, view_level(grade), remaining)
-                if not content or content in seen:
-                    continue
-                fragments.append(AssemblyFragment(source=self.name, id='experience:'+str(row['entry_id'] or row['revision']),
-                    content=content, kind=self.name, object_id=owner, query_object_role='interlocutor',
-                    status='active', importance=0.7, variant='reviewed', source_ids=tuple(sorted(sources(row['source_refs']))),
-                    alternatives=tuple(row[k] for k in ('brief','essence') if row.get(k) and len(row[k]) < len(content))))
-                seen.update((row['content'], content))
-                remaining -= len(content)
+            matched = for_turn(rows, ctx.input_text)
+            used_view = False
+            if matched and hasattr(self._reflection_store, 'object_experience_view'):
+                from jshi.longtermexperience.view import object_view_level, select_object_view
+                view = self._reflection_store.object_experience_view(
+                    ctx.subject_id, 'person', owner, active_rows=rows
+                )
+                if view:
+                    view_remaining = grade if self._budget_chars == 500 else min(self._budget_chars, grade)
+                    content, alts = select_object_view(view, object_view_level(view_remaining), view_remaining)
+                    if content and content not in seen:
+                        fragments.append(AssemblyFragment(
+                            source=self.name,
+                            id=f'experience-view:person:{owner}',
+                            content=content,
+                            kind=self.name,
+                            object_id=owner,
+                            query_object_role='interlocutor',
+                            status='active',
+                            importance=0.7,
+                            variant='reviewed_view',
+                            source_ids=tuple(view['source_ids']),
+                            alternatives=alts,
+                        ))
+                        seen.add(content)
+                        remaining = max(0, remaining - len(content))
+                        used_view = True
+                        if hasattr(self._reflection_store, 'touch_experience_view'):
+                            self._reflection_store.touch_experience_view(ctx.subject_id, 'person', owner)
+            if not used_view:
+                for row in matched:
+                    content = experience_text(row, view_level(grade), remaining)
+                    if not content or content in seen:
+                        continue
+                    fragments.append(AssemblyFragment(source=self.name, id='experience:'+str(row['entry_id'] or row['revision']),
+                        content=content, kind=self.name, object_id=owner, query_object_role='interlocutor',
+                        status='active', importance=0.7, variant='reviewed', source_ids=tuple(sorted(sources(row['source_refs']))),
+                        alternatives=tuple(row[k] for k in ('brief','essence') if row.get(k) and len(row[k]) < len(content))))
+                    seen.update((row['content'], content))
+                    remaining -= len(content)
         if self._experience and remaining and not rows and not maintained:
             hits = self._experience.recall_experience(ctx.subject_id, ctx.input_text,
                                                       object_ids=(owner,), budget_chars=remaining)

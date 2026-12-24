@@ -13,8 +13,13 @@ from jshi.models.review_budget import ReviewDeferred, reviewing
 from jshi.skill.base import SkillError
 from .memory_store import _DELIVERED, dump, similarity
 from .inquiry_prompt import fit_dialogue
-from .thoughts import RecallEvaluationThought, RecallReprocessingThought, SituationReviewThought
-from . import situation as situation_review, inquiry, retention, outcome_prompt
+from .thoughts import (
+    ExperienceBudgetThought,
+    RecallEvaluationThought,
+    RecallReprocessingThought,
+    SituationReviewThought,
+)
+from . import experience_budget, situation as situation_review, inquiry, retention, outcome_prompt
 from .result_evaluation import ReflectionResultEvaluator
 from .inner_runtime import InnerActivityRuntime
 
@@ -39,10 +44,17 @@ class ReflectionExecutor:
             'evaluate': RecallEvaluationThought(model),
             'reprocess': RecallReprocessingThought(model),
             'situation': SituationReviewThought(model),
+            'experience_budget': ExperienceBudgetThought(model),
             'compare': self.result_evaluator.comparison_skill(model),
         }
-        self.handlers = {'evaluate': self.evaluate, 'reprocess': self.reprocess, 'compare': self.compare,
-                         'behavior': self.behavior, 'situation': lambda subject, task: situation_review.review(self, subject, task)}
+        self.handlers = {
+            'evaluate': self.evaluate,
+            'reprocess': self.reprocess,
+            'compare': self.compare,
+            'behavior': self.behavior,
+            'situation': lambda subject, task: situation_review.review(self, subject, task),
+            'experience_budget': lambda subject, task: experience_budget.run(self, subject, task),
+        }
         self._lock = threading.Lock()
         self._hosts = {}
         self._host_lock = threading.Lock()
@@ -62,6 +74,7 @@ class ReflectionExecutor:
         self._handoffs = set()
         self._ratings_due = set()
         self._situation_failures = {}
+        self._experience_budget_failures = {}
         if hasattr(self.legacy, 'should_yield'):
             self.legacy.should_yield = lambda: (self._active_stop or self._stop).is_set() or self._busy()
 
@@ -210,6 +223,7 @@ class ReflectionExecutor:
         self._busy = busy
         self._active_stop = self._stop
         active_situation = None
+        active_budget = None
         active_generic = None
         try:
             if confirmation:
@@ -294,6 +308,17 @@ class ReflectionExecutor:
                 situation_review.review(self, subject_id, review_task)
                 self._situation_failures.pop(active_situation, None)
                 return True
+            if not generic and not task and not maintenance:
+                budget_task = experience_budget.pending(
+                    self.store, subject_id, failures=self._experience_budget_failures, now=now
+                )
+                if budget_task:
+                    active_budget = (subject_id, budget_task['kind'], budget_task['scope'], budget_task['key'])
+                    self.checkpoint()
+                    self.store.ran(subject_id, now)
+                    experience_budget.run(self, subject_id, budget_task)
+                    self._experience_budget_failures.pop(active_budget, None)
+                    return True
             fresh_independent_inquiry = (
                 bool(generic) and generic['mode'] == 'inquiry'
                 and not json.loads(generic['payload']).get('inquiry')
@@ -332,6 +357,10 @@ class ReflectionExecutor:
                 count, _ = self._situation_failures.get(active_situation, (0, 0.0))
                 backoff = float(param('REFLECTION_INTERVAL_SECONDS')) * (2 ** min(count, 3))
                 self._situation_failures[active_situation] = (count + 1, now + backoff)
+            elif active_budget:
+                count, _ = self._experience_budget_failures.get(active_budget, (0, 0.0))
+                backoff = float(param('REFLECTION_INTERVAL_SECONDS')) * (2 ** min(count, 3))
+                self._experience_budget_failures[active_budget] = (count + 1, now + backoff)
             elif active_generic is not None:
                 pass  # Failing thought_job backs off individually in _generic().
             else:
@@ -396,7 +425,7 @@ class ReflectionExecutor:
     def _routed_tick(self, subject, now, mode, generic, observation, projection):
         """Give each source one turn even when another source is continually busy."""
         inner = self.inner
-        phases = ['outlets', 'projection', 'recall', 'six', 'signals', 'maintenance', 'old', 'browse', 'situation']
+        phases = ['outlets', 'projection', 'recall', 'six', 'signals', 'maintenance', 'old', 'browse', 'situation', 'experience_budget']
         start = self._next_phase.get(subject, 0)
         self.checkpoint()
         for offset in range(len(phases)):
@@ -435,6 +464,20 @@ class ReflectionExecutor:
                         count, _ = self._situation_failures.get(key, (0, 0.0))
                         backoff = float(param('REFLECTION_INTERVAL_SECONDS')) * (2 ** min(count, 3))
                         self._situation_failures[key] = (count + 1, now + backoff)
+                        raise
+            elif phase == 'experience_budget' and (budget_task := experience_budget.pending(
+                    self.store, subject, failures=self._experience_budget_failures, now=now)):
+                def action(bt=budget_task):
+                    key = (subject, bt['kind'], bt['scope'], bt['key'])
+                    try:
+                        experience_budget.run(self, subject, bt)
+                        self._experience_budget_failures.pop(key, None)
+                    except (YieldToConversation, ReviewDeferred):
+                        raise
+                    except Exception:
+                        count, _ = self._experience_budget_failures.get(key, (0, 0.0))
+                        backoff = float(param('REFLECTION_INTERVAL_SECONDS')) * (2 ** min(count, 3))
+                        self._experience_budget_failures[key] = (count + 1, now + backoff)
                         raise
             else:
                 continue

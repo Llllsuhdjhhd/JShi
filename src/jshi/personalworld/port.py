@@ -203,7 +203,38 @@ class RemainderModule:
         rows = self._reflection_store.situation_experiences(subject, 'self', subject,
                                                            people=(), places=(), limit=64)
         remaining = {'L0':240, 'L1':150, 'L2':80}[level]
-        for row in for_turn(rows, query, require_match=True):
+        matched = for_turn(rows, query, require_match=True)
+        if not matched:
+            return
+        raw_matched_chars = sum(len((row.get('content') or '').strip()) for row in matched)
+        if (len(matched) >= 2 or raw_matched_chars > remaining) and hasattr(self._reflection_store, 'object_experience_view'):
+            from jshi.longtermexperience.view import select_object_view
+            view = self._reflection_store.object_experience_view(subject, 'self', subject, active_rows=rows)
+            if view:
+                # 兼容旧 L0/L1/L2 调用者（对应 800/300/100），避免常规对话误载入 2000/5000 字详档。
+                tier_map = {'L0': ('L2', 800), 'L1': ('L3', 300), 'L2': ('L4', 100), 'L3': ('L3', 300), 'L4': ('L4', 100)}
+                view_tier, view_budget = tier_map.get(level, ('L2', 800))
+                text, alts = select_object_view(view, view_tier, view_budget)
+                if text:
+                    formed = datetime.fromtimestamp(view['updated_at'] or max(
+                        (r.get('valid_from') or 0) for r in rows
+                    ), timezone.utc)
+                    if hasattr(self._reflection_store, 'touch_experience_view'):
+                        self._reflection_store.touch_experience_view(subject, 'self', subject)
+                    yield PersonalItem(
+                        subject_id=subject,
+                        id='reflection:view:self',
+                        kind=PersonalKind.SELF_UNDERSTANDING,
+                        content=text,
+                        source_ids=tuple(view['source_ids']),
+                        entry_type='personal_experience',
+                        created_at=formed,
+                        updated_at=formed,
+                        revision=view['entry_count'],
+                        metadata={'alternatives': alts, 'variant': 'reviewed_view'},
+                    )
+                    return
+        for row in matched:
             text = experience_text(row, level, remaining)
             if not text or not row.get('entry_id') or row.get('valid_from') is None:
                 continue

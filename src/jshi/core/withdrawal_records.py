@@ -566,6 +566,7 @@ class Withdrawal:
                             db.execute("UPDATE standards SET text='',evidence=?,snapshot='[]' WHERE id=? AND subject=?",
                                        (json.dumps({'withdrawn': True}), ident, subject))
             if has(db, 'experience_versions'):
+                affected_owners = set()
                 rows = db.execute('SELECT scope,scope_key,entry_id,version,content,record,disposition '
                                   'FROM experience_versions WHERE subject=?', (subject,))
                 for scope, owner, ident, version, text, raw, disposition in rows.fetchall():
@@ -573,6 +574,7 @@ class Withdrawal:
                         continue
                     self.found |= self.kind == 'experience' and ident == self.target
                     self.counts['experience_versions'] += 1
+                    affected_owners.add((scope, owner))
                     if self.write:
                         if disposition == 'active':
                             db.execute('DELETE FROM situation_experiences WHERE subject=? AND scope=? AND scope_key=? '
@@ -580,6 +582,33 @@ class Withdrawal:
                         db.execute("UPDATE experience_versions SET content='',disposition='withdrawn',record='{}' "
                                    "WHERE subject=? AND scope=? AND scope_key=? AND entry_id=? AND version=?",
                                    (subject, scope, owner, ident, version))
+                if affected_owners and has(db, 'experience_views'):
+                    for scope, owner in affected_owners:
+                        count = db.execute(
+                            'SELECT count(*) FROM experience_views WHERE subject=? AND scope=? AND scope_key=?',
+                            (subject, scope, owner),
+                        ).fetchone()[0]
+                        if count:
+                            self.counts['experience_views'] += count
+                            if self.write:
+                                db.execute(
+                                    'DELETE FROM experience_views WHERE subject=? AND scope=? AND scope_key=?',
+                                    (subject, scope, owner),
+                                )
+                if has(db, 'experience_retired'):
+                    retired_rows = db.execute(
+                        'SELECT scope,scope_key,reason FROM experience_retired WHERE subject=?',
+                        (subject,),
+                    ).fetchall()
+                    for scope, owner, reason in retired_rows:
+                        if (scope, owner) in affected_owners or _references(reason, self.refs):
+                            self.counts['experience_retired'] += 1
+                            if self.write:
+                                db.execute(
+                                    "UPDATE experience_retired SET reason='' "
+                                    "WHERE subject=? AND scope=? AND scope_key=?",
+                                    (subject, scope, owner),
+                                )
             # Review decisions can quote prior and replacement content. Keep the
             # source cursors even when a withdrawn decision must be redacted.
             for table in ('person_review_receipts', 'experience_batches'):

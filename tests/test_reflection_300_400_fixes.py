@@ -495,6 +495,7 @@ def test_executor_backs_off_failing_situation_and_alternates_discovery_with_reca
     ex._inquiry_resume = {}
     ex._handoffs = set()
     ex._situation_failures = {}
+    ex._experience_budget_failures = {}
     ex._publish = lambda _s: {'status': 'unavailable'}
     ex.audit = lambda *a, **kw: events.append(('audit', a[1]))
     ex.checkpoint = lambda: None
@@ -766,6 +767,7 @@ def test_failure_isolation_for_thought_jobs_situation_scopes_and_force_recall(tm
     ex._inquiry_resume = {}
     ex._handoffs = set()
     ex._situation_failures = {}
+    ex._experience_budget_failures = {}
     ex._publish = lambda _s: {'status': 'unavailable'}
     ex.audit = lambda *a, **kw: None
     ex.checkpoint = lambda: None
@@ -810,6 +812,7 @@ def test_failure_isolation_for_thought_jobs_situation_scopes_and_force_recall(tm
 
 
 def test_thought_schemas_forbid_additional_properties():
+    from jshi.reflection.thoughts import ExperienceBudgetThought
     for cls in (RecallEvaluationThought, RecallReprocessingThought, SituationReviewThought, PressureComparisonThought):
         assert cls.schema.get('additionalProperties') is False
     assert RecallEvaluationThought.schema['properties']['feedback']['items'].get('additionalProperties') is False
@@ -817,6 +820,10 @@ def test_thought_schemas_forbid_additional_properties():
     assert SituationReviewThought.schema['properties']['operations']['items'].get('additionalProperties') is False
     assert PressureComparisonThought.schema['properties']['outlets']['items'].get('additionalProperties') is False
     assert PressureComparisonThought.schema['properties']['reasons']['items'].get('additionalProperties') is False
+    assert ExperienceBudgetThought.TIER_SCHEMA.get('additionalProperties') is False
+    assert ExperienceBudgetThought.BUDGET_SCHEMA.get('additionalProperties') is False
+    assert ExperienceBudgetThought.BUDGET_SCHEMA['properties']['decisions']['items'].get('additionalProperties') is False
+    assert ExperienceBudgetThought.tier_schema(('l3', 'l4')).get('additionalProperties') is False
 
 
 def test_pressure_comparison_demotes_minor_unrouted_admits_on_large_batch():

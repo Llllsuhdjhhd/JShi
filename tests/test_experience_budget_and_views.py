@@ -1,0 +1,339 @@
+"""经验五档视图（L0–L4: 5000/2000/800/300/100）与分账长期字节预算自主取舍（P80-65.0）测试。"""
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from jshi.assembly import AssemblyContext, AssemblySpeaker, PersonExperienceSource, PersonalWorldSource
+from jshi.core.param_overlay import override_snapshot
+from jshi.core.withdrawal import apply_withdrawal
+from jshi.longtermexperience.view import object_view_level, select_object_view
+from jshi.models import ModelRequest, ModelResponse
+from jshi.personalworld.port import InProcessPersonalWorld
+from jshi.reflection import experience_budget, experience_updates as updates
+from jshi.reflection.executor import ReflectionExecutor
+from jshi.reflection.memory_store import ReflectionMemoryStore
+from jshi.reflection.thoughts import ExperienceBudgetThought
+from jshi.situation import SituationStore
+from jshi.subject import SubjectRepository
+
+
+def _seed_entry(store, subject, scope, key, content, *, entry_id, source_id, at=100.0,
+                version=1, revision=1, brief='', essence='', cues=()):
+    person_ids = [key] if scope == 'person' else []
+    place_ids = [key] if scope == 'place' else []
+    refs = [{'source': 'reflection', 'source_id': source_id, 'evidence': [source_id],
+             'support_roots': [source_id], 'fields': ['已接纳的自省'],
+             'person_ids': person_ids, 'place_id': key if scope == 'place' else '',
+             'occurred_at': at}]
+    item = {
+        'content': content,
+        'source_refs': refs,
+        'revision': revision,
+        'person_ids': person_ids,
+        'place_ids': place_ids,
+        **({'brief': brief} if brief else {}),
+        **({'essence': essence} if essence else {}),
+        **({'cues': list(cues)} if cues else {}),
+    }
+    with store.connect() as db:
+        db.execute(
+            'INSERT INTO experience_versions VALUES(?,?,?,?,?,?,?,?,?,?)',
+            (subject, scope, key, entry_id, version, content, 'active', at, None,
+             json.dumps(item, ensure_ascii=False)),
+        )
+        db.execute(
+            'INSERT INTO situation_experiences VALUES(?,?,?,?,?,?,?,?)',
+            (subject, scope, key, content, revision,
+             json.dumps(refs, ensure_ascii=False),
+             json.dumps(person_ids, ensure_ascii=False),
+             json.dumps(place_ids, ensure_ascii=False)),
+        )
+
+
+def _make_executor(tmp_path, responder, *, profiles=None):
+    scene = SituationStore(tmp_path / 'subject.sqlite3')
+    store = ReflectionMemoryStore(tmp_path / 'reflection_memory.sqlite3')
+    store.situation = scene
+    process = SimpleNamespace(situation=scene, profiles=profiles, vision=SimpleNamespace(field_organizer=True))
+    calls = []
+
+    class FakeModel:
+        def generate(self, request: ModelRequest) -> ModelResponse:
+            calls.append(request)
+            payload = json.loads(request.input_text)
+            return ModelResponse(text=json.dumps(responder(payload, request), ensure_ascii=False), model='fake-model')
+
+    executor = ReflectionExecutor(process, SimpleNamespace(), store, FakeModel())
+    return executor, store, scene, calls
+
+
+def test_only_shorter_tiers_requested_and_no_padding_for_high_tiers(tmp_path):
+    requested = []
+
+    def respond(payload, request):
+        requested.append((payload['limits'], request.output_schema))
+        if set(payload['limits']) == {'l3', 'l4'}:
+            assert request.output_schema == ExperienceBudgetThought.tier_schema(['l3', 'l4'])
+            assert 'src-1' not in request.input_text and 'p-core' not in request.input_text
+            return {
+                'l3': '核心搭档林晨偏好先结论后细节，周三下午专注时段别打扰，改期先核对日期。',
+                'l4': '先结论后细节；周三下午勿扰；改期核日期。',
+                'reason': '原文约 400 字，仅压缩 l3/l4，更高档位由程序直用原文。',
+            }
+        raise AssertionError('unexpected limits: ' + str(payload['limits']))
+
+    profiles = SimpleNamespace(get=lambda oid: SimpleNamespace(label='林晨', aliases=()) if oid == 'p-core' else None,
+                               all=lambda: ())
+    executor, store, _, calls = _make_executor(tmp_path, respond, profiles=profiles)
+
+    # 极短单条（<100 字）：不触发 tier
+    _seed_entry(store, 'stone', 'person', 'p-short', '打招呼喜欢简短。', entry_id='e-short', source_id='src-short')
+    assert experience_budget.pending_view(store, 'stone') is None
+
+    # 约 400 字：只请求 l3(300) 和 l4(100)，l0/l1/l2 直接沿用原文
+    p1 = '林晨偏好先说结论再展开细节，不喜欢冗长的客套铺垫；涉及技术风险时请把最坏情况放在前面。' * 4
+    p2 = '遇到临时改期时，林晨要求区分常规安排和本周例外，并且明确周三下午两点到五点尽量不要打扰。' * 4
+    _seed_entry(store, 'stone', 'person', 'p-core', p1, entry_id='e-1', source_id='src-1', at=100.0)
+    _seed_entry(store, 'stone', 'person', 'p-core', p2, entry_id='e-2', source_id='src-2', at=200.0)
+    raw = p2 + '\n' + p1
+
+    task = experience_budget.pending(store, 'stone')
+    assert task == {'kind': 'tier', 'scope': 'person', 'key': 'p-core'}
+    result = experience_budget.run(executor, 'stone', task)
+    assert result['status'] == 'updated'
+    assert result['requested_tiers'] == ['l3', 'l4']
+    assert len(calls) == 1
+
+    view = store.object_experience_view('stone', 'person', 'p-core')
+    assert view is not None
+    assert view['l0'] == raw and view['l1'] == raw and view['l2'] == raw
+    assert view['l3'] == '核心搭档林晨偏好先结论后细节，周三下午专注时段别打扰，改期先核对日期。'
+    assert view['l4'] == '先结论后细节；周三下午勿扰；改期核日期。'
+    assert sorted(view['source_ids']) == ['src-1', 'src-2']
+    assert experience_budget.pending_view(store, 'stone') is None
+
+
+def test_five_tier_loading_across_budgets_from_100_to_5000(tmp_path):
+    tiers = {
+        'l0': '详' * 2600,
+        'l1': '较' * 1200,
+        'l2': '标' * 550,
+        'l3': '简' * 220,
+        'l4': '要' * 60,
+    }
+    raw = tiers['l0']
+
+    def respond(payload, request):
+        assert list(payload['limits']) == ['l1', 'l2', 'l3', 'l4']
+        return {k: tiers[k] for k in ('l1', 'l2', 'l3', 'l4')} | {'reason': '长经验按五档压缩，l0 保留原文。'}
+
+    executor, store, _, _ = _make_executor(tmp_path, respond)
+    _seed_entry(store, 'stone', 'person', 'p-long', raw, entry_id='e-long', source_id='s-long', at=100.0)
+    res = experience_budget.run(executor, 'stone', experience_budget.pending(store, 'stone'))
+    assert res['requested_tiers'] == ['l1', 'l2', 'l3', 'l4']
+
+    view = store.object_experience_view('stone', 'person', 'p-long')
+    assert view['l0'] == raw
+
+    assert [object_view_level(b) for b in (5000, 2000, 800, 400, 200)] == ['L0', 'L1', 'L2', 'L3', 'L4']
+
+    source = PersonExperienceSource(None, reflection_store=store)
+    speaker = AssemblySpeaker('p-long', '老友', status='confirmed')
+    for grade, expected_key in ((5000, 'l0'), (2000, 'l1'), (800, 'l2'), (400, 'l3'), (200, 'l4')):
+        ctx = AssemblyContext('stone', '聊聊老友', speaker=speaker, portrait_budget_chars=grade)
+        frags = source.load(ctx).fragments
+        assert [f.content for f in frags] == [tiers[expected_key]]
+        assert frags[0].variant == 'reviewed_view'
+
+    # 选 L0 但剩余空间不足时平滑降档
+    picked, alts = select_object_view(view, 'L0', 600)
+    assert picked == tiers['l2']
+    assert tiers['l3'] in alts and tiers['l4'] in alts
+
+
+def test_default_megabyte_budgets_do_not_trigger_and_byte_budget_retires_or_skips_short(tmp_path):
+    executor, store, _, _ = _make_executor(tmp_path, lambda *a: pytest.fail('默认 MB 预算不应触发'))
+    _seed_entry(store, 'stone', 'person', 'p1', '甲的相处经验。' * 20, entry_id='e1', source_id='s1', at=300.0)
+    _seed_entry(store, 'stone', 'person', 'p2', '乙的相处经验。' * 20, entry_id='e2', source_id='s2', at=200.0)
+    status = store.experience_budget_status('stone')
+    assert status['person']['budget_bytes'] == 10 * 1024 * 1024
+    assert status['place']['budget_bytes'] == 5 * 1024 * 1024
+    assert status['self']['budget_bytes'] == 2 * 1024 * 1024
+    assert status['person']['max_objects'] == 0
+    assert status['place']['max_objects'] == 0
+    assert not status['person']['over_budget']
+
+    # 临时调小字节预算（max_objects 仍为 0，不按人头硬卡）
+    with override_snapshot({
+        'EXPERIENCE_PERSON_BUDGET_BYTES': 900,
+        'EXPERIENCE_PERSON_MAX_OBJECTS': 0,
+    }):
+        _run_byte_budget_triage(tmp_path / 'triage')
+
+
+def _run_byte_budget_triage(tmp_path):
+    def respond(payload, request):
+        assert payload['stage'] == 'budget'
+        assert payload['预算情况']['对象数上限'] == '不限'
+        assert request.output_schema == ExperienceBudgetThought.BUDGET_SCHEMA
+        by_name = {c['名称']: c['id'] for c in payload['候选列表']}
+        return {
+            'decisions': [
+                {'id': by_name['核心搭档'], 'action': 'keep', 'reason': '核心对象保留。'},
+                {'id': by_name['普通同事'], 'action': 'compress_l4', 'reason': '压到 100 字档。'},
+                # 邻居只有 40 字左右，即使模型误选 compress_l4 也应被程序跳过不清空视图
+                {'id': by_name['邻居'], 'action': 'compress_l4', 'reason': '尝试压缩但原长已够短。'},
+                {'id': by_name['路人甲'], 'action': 'retire', 'reason': '仅寒暄一次，退场释放字节。'},
+            ]
+        }
+
+    names = {'p1': '核心搭档', 'p2': '普通同事', 'p3': '邻居', 'p4': '路人甲'}
+    profiles = SimpleNamespace(
+        get=lambda oid: SimpleNamespace(label=names[oid], aliases=()) if oid in names else None,
+        all=lambda: (),
+    )
+    executor, store, _, calls = _make_executor(tmp_path, respond, profiles=profiles)
+
+    _seed_entry(store, 'stone', 'person', 'p1', '核心搭档偏好先结论后细节，涉及发布需二次确认。' * 4,
+                entry_id='e1', source_id='s1', at=400.0)
+    _seed_entry(store, 'stone', 'person', 'p2', '普通同事习惯每周五用文字汇总进度并提前说明接口变更。' * 8,
+                entry_id='e2', source_id='s2', at=300.0)
+    _seed_entry(store, 'stone', 'person', 'p3', '楼下邻居王阿姨偶尔提醒快递到了，打招呼道谢即可。',
+                entry_id='e3', source_id='s3', at=200.0)
+    _seed_entry(store, 'stone', 'person', 'p4', '电梯路人在上周二早高峰顺口问过一次天气，无姓名联系方式。' * 3,
+                entry_id='e4', source_id='s4', at=100.0)
+    _seed_entry(store, 'stone', 'place', 'room-a', '工坊北侧窗户采光好。',
+                entry_id='pl1', source_id='spl1', at=100.0)
+
+    # 预置 p2 的新鲜视图，验证 compress_l4 立即把 l0..l3 收敛到 l4
+    with store.connect() as db:
+        entries_p2 = experience_budget.active_entries(store, db, 'stone', 'person', 'p2')
+        fp_p2 = experience_budget.active_fingerprint(entries_p2)
+        raw_p2 = experience_budget._raw_text(entries_p2)
+        db.execute(
+            'INSERT INTO experience_views VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            ('stone', 'person', 'p2', raw_p2, raw_p2, raw_p2, '周五文字汇总，接口变动提前说明。',
+             '周五汇总；接口提前说。', 0, fp_p2, '["s2"]', 1, 300.0, 0.0),
+        )
+
+    task = experience_budget.pending_budget(store, 'stone')
+    assert task == {'kind': 'budget', 'scope': 'person', 'key': 'person'}
+    result = experience_budget.run(executor, 'stone', task)
+    assert result['status'] == 'applied'
+    assert result['retired'] == ['p4']
+    # p3 原长不足 100 字，不应出现在 compressed 中也不应被写入空视图
+    assert result['compressed'] == [{'key': 'p2', 'max_chars': 100}]
+    assert len(calls) == 1
+
+    assert not store.situation_experiences('stone', 'person', 'p4')
+    assert store.situation_experiences('stone', 'place', 'room-a')
+    with store.connect() as db:
+        assert db.execute(
+            "SELECT count(*) FROM experience_views WHERE subject='stone' AND scope='person' AND scope_key='p3'"
+        ).fetchone()[0] == 0
+        p2_view = db.execute(
+            "SELECT l0, l4, max_chars FROM experience_views WHERE subject='stone' AND scope='person' AND scope_key='p2'"
+        ).fetchone()
+        assert p2_view[0] == '周五汇总；接口提前说。' and p2_view[1] == '周五汇总；接口提前说。' and p2_view[2] == 100
+        assert db.execute(
+            "SELECT count(*) FROM experience_retired WHERE subject='stone' AND scope='person' AND scope_key='p4'"
+        ).fetchone()[0] == 1
+
+    # 重启不复活；新互动 commit 自动清理退场记录
+    reopened = ReflectionMemoryStore(store.path)
+    assert not reopened.situation_experiences('stone', 'person', 'p4')
+    updates.commit(
+        reopened, ('stone', 'person', 'p4'), 0, 1,
+        [{
+            'op': 'add', 'target': '', 'effect': 'none', 'content': '后来重新合作并建立了固定联系。',
+            'source_refs': [{'fields': ['相处'], 'support_roots': ['new-src'], 'evidence': ['new-src']}],
+            'at': 500.0, 'person_ids': ['p4'], 'place_ids': [],
+        }],
+    )
+    with reopened.connect() as db:
+        assert db.execute(
+            "SELECT count(*) FROM experience_retired WHERE subject='stone' AND scope='person' AND scope_key='p4'"
+        ).fetchone()[0] == 0
+
+
+def test_self_view_withdrawal_and_byte_budget_retire(tmp_path):
+    def respond_tier(payload, request):
+        assert set(payload['limits']) == {'l4'}
+        return {
+            'l4': '改期核日期；漏答先补答。',
+            'reason': '两条合计 120-299 字，仅压要点档 l4。',
+        }
+
+    executor, store, _, _ = _make_executor(tmp_path, respond_tier)
+    _seed_entry(store, 'stone', 'self', 'stone', '遇到临时改期时先核对原定日期与是否仅限本次例外，不直接套用长期规律。' * 2,
+                entry_id='s-1', source_id='src-s1', at=100.0, cues=['改期', '推迟'])
+    _seed_entry(store, 'stone', 'self', 'stone', '当对方指出我漏答原问题时，先核对并完整回答原问题本身，再表达歉意。' * 2,
+                entry_id='s-2', source_id='src-s2', at=120.0, cues=['漏答', '没回答'])
+
+    experience_budget.run(executor, 'stone', experience_budget.pending(store, 'stone'))
+
+    world = InProcessPersonalWorld(SubjectRepository(tmp_path / 'subject.sqlite3'), reflection_store=store)
+    personal = PersonalWorldSource(world)
+    assert not [f for f in personal.load(AssemblyContext('stone', '今天天气真好')).fragments
+                if f.variant == 'personal_experience']
+    ctx = AssemblyContext('stone', '上次改期你漏答了我的问题', portrait_budget_chars=200)
+    picked = [f for f in personal.load(ctx).fragments if f.variant == 'personal_experience']
+    assert [p.content for p in picked] == ['改期核日期；漏答先补答。']
+
+    apply_withdrawal(tmp_path, 'stone', 'experience', 's-1', 'derived')
+    assert store.object_experience_view('stone', 'self', 'stone') is None
+
+    # 验证 self 字节预算触发且拒绝无释放决策
+    with override_snapshot({'EXPERIENCE_SELF_BUDGET_BYTES': 300}):
+        mode = {'reject': True}
+
+        def respond_budget(payload, request):
+            if mode['reject']:
+                return {'decisions': [{'id': 'O1', 'action': 'keep', 'reason': '不想删。'}]}
+            minor = next(c['id'] for c in payload['候选列表'] if '次要观察' in c['要点'])
+            return {'decisions': [{'id': minor, 'action': 'retire', 'reason': '过于琐碎，腾出空间。'}]}
+
+        exec2, store2, _, _ = _make_executor(tmp_path / 'b', respond_budget)
+        _seed_entry(store2, 'stone', 'self', 'stone', '关键原则：涉及隐私必须先确认授权再透露。' * 4,
+                    entry_id='k1', source_id='src1', at=200.0)
+        _seed_entry(store2, 'stone', 'self', 'stone', '次要观察：早晚寒暄时语气可以稍微轻快一点。' * 4,
+                    entry_id='k2', source_id='src2', at=100.0)
+        bt = experience_budget.pending_budget(store2, 'stone')
+        assert bt == {'kind': 'budget', 'scope': 'self', 'key': 'self'}
+        with pytest.raises(Exception):
+            experience_budget.run(exec2, 'stone', bt)
+        mode['reject'] = False
+        res = experience_budget.run(exec2, 'stone', bt)
+        assert res['retired'] == ['k2']
+        assert [r['entry_id'] for r in store2.situation_experiences('stone', 'self', 'stone')] == ['k1']
+
+
+def test_tier_word_count_review_retries_once_then_fails_if_still_over(tmp_path):
+    seen_payloads = []
+    mode = {'always_over': False}
+
+    def respond(payload, request):
+        seen_payloads.append(payload)
+        if mode['always_over'] or len(seen_payloads) == 1:
+            return {'l4': '超' * 120, 'reason': '首次超字。'}
+        return {'l4': '核心边界：先说结论，周三下午勿打扰。', 'reason': '按字数复核精简完成。'}
+
+    executor, store, _, _ = _make_executor(tmp_path, respond)
+    _seed_entry(store, 'stone', 'person', 'p-retry', '林晨偏好先结论后细节，周三下午勿打扰。' * 8,
+                entry_id='e-r1', source_id='s-r1', at=100.0)
+    task = experience_budget.pending_view(store, 'stone')
+    res = experience_budget.run(executor, 'stone', task)
+    assert res['status'] == 'updated'
+    assert len(seen_payloads) == 2
+    assert '字数复核' in seen_payloads[1] and 'l4 实际 120 字' in seen_payloads[1]['字数复核']
+
+    mode['always_over'] = True
+    seen_payloads.clear()
+    _seed_entry(store, 'stone', 'person', 'p-retry2', '林晨偏好先结论后细节，周三下午勿打扰。' * 8,
+                entry_id='e-r2', source_id='s-r2', at=200.0)
+    with pytest.raises(Exception, match='超过上限'):
+        experience_budget.run(executor, 'stone', {'kind': 'tier', 'scope': 'person', 'key': 'p-retry2'})
+    assert len(seen_payloads) == 2

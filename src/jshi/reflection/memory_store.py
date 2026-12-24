@@ -142,6 +142,10 @@ class ReflectionMemoryStore:
                 db.execute('ALTER TABLE schedules ADD COLUMN prefer_recent INTEGER NOT NULL DEFAULT 0')
             if 'failures' not in {r['name'] for r in db.execute('PRAGMA table_info(inner_rating_exports)')}:
                 db.execute('ALTER TABLE inner_rating_exports ADD COLUMN failures INTEGER NOT NULL DEFAULT 0')
+            view_columns = {r['name'] for r in db.execute('PRAGMA table_info(experience_views)')}
+            for col in ('l3', 'l4'):
+                if col not in view_columns:
+                    db.execute(f"ALTER TABLE experience_views ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS recall_run_unique ON observations(run_id) WHERE run_id!=''")
             db.execute("CREATE INDEX IF NOT EXISTS recall_activity ON observations(activity_id) WHERE run_id!=''")
             db.execute('CREATE TABLE IF NOT EXISTS recall_schema (version INTEGER PRIMARY KEY)')
@@ -300,6 +304,61 @@ class ReflectionMemoryStore:
                     WHERE revision <= excluded.revision""", (
                     subject, item['scope'], item['key'], item['content'], revision,
                     dump(item['source_refs']), dump(item['person_ids']), dump(item['place_ids'])))
+
+    def object_experience_view(self, subject, scope, scope_key, *, active_rows=None):
+        """返回与当前活跃条目指纹完全一致的对象级三档视图；过期或含失效项返回 None。"""
+        from . import experience_budget
+        with self.connect() as db:
+            row = db.execute(
+                'SELECT * FROM experience_views WHERE subject=? AND scope=? AND scope_key=?',
+                (subject, scope, scope_key),
+            ).fetchone()
+            if row is None or not (row['l0'] or '').strip():
+                return None
+            if active_rows is None:
+                entries = experience_budget.active_entries(self, db, subject, scope, scope_key)
+            else:
+                entries = [
+                    item for item in active_rows
+                    if item.get('kind') != 'observation'
+                    and not (item.get('source_refs') and all(
+                        isinstance(ref, dict) and ref.get('kind') == 'archived_observation'
+                        for ref in item['source_refs']
+                    ))
+                    and not self.invalid_experience(subject, item)
+                ]
+            if not entries or experience_budget.active_fingerprint(entries) != row['source_fingerprint']:
+                return None
+            return {
+                'l0': row['l0'].strip(),
+                'l1': (row['l1'] or '').strip(),
+                'l2': (row['l2'] or '').strip(),
+                'l3': (row['l3'] or '').strip(),
+                'l4': (row['l4'] or '').strip(),
+                'max_chars': int(row['max_chars'] or 0),
+                'source_ids': json.loads(row['source_ids'] or '[]'),
+                'entry_count': int(row['entry_count'] or len(entries)),
+                'updated_at': float(row['updated_at'] or 0),
+                'last_used_at': float(row['last_used_at'] or 0),
+            }
+
+    def touch_experience_view(self, subject, scope, scope_key, *, now=None):
+        """最佳努力记录视图最近使用时间，锁忙时不阻塞前台。"""
+        import time as _time
+        stamp = _time.time() if now is None else now
+        try:
+            with self.connect() as db:
+                db.execute(
+                    'UPDATE experience_views SET last_used_at=? WHERE subject=? AND scope=? AND scope_key=?',
+                    (stamp, subject, scope, scope_key),
+                )
+        except sqlite3.OperationalError:
+            pass
+
+    def experience_budget_status(self, subject):
+        """汇总三类经验（人物 / 地点 / 匠石自身）的分账预算占用状态。"""
+        from . import experience_budget
+        return {scope: experience_budget.scope_usage(self, subject, scope) for scope in experience_budget.SCOPES}
 
     def discovery_mode(self, connection=None):
         """A newer on-disk overlay owns the routing watermark across process restarts."""
