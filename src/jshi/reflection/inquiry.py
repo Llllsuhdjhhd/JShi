@@ -326,9 +326,15 @@ def step(executor, subject, task):
     """接续观察或独立选题。进度和材料只交回原队列，不在这里写评分或记忆。"""
     details = unpack(task.get('details'), {})
     events = unpack(task.get('payload'), [])
-    ratings = unpack(task.get('outcome'), {}).get('main_ratings') or {}
+    outcome = unpack(task.get('outcome'), {})
+    ratings = outcome.get('main_ratings') or {}
+    visible = set(outcome.get('model_visible_ids') or ())
+    has_unseen = bool(events) and (
+        any(e.get('event_id') not in visible for e in events)
+        or bool((details.get('assembly') or {}).get('skipped'))
+    )
     missing = ratings.get('coverage') == 'missing' or ratings.get('gap_query')
-    method = task.get('method') or ('selection' if events and not missing else 'forward')
+    method = task.get('method') or ('selection' if events and (not missing or has_unseen) else 'forward')
     initial = 'select' if method == 'selection' else 'need'
     if method == 'reverse' and details.get('expand_situations'):
         initial = 'situations'

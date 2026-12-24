@@ -233,6 +233,11 @@ class ProviderModel:
                 # tokens Qwen4 will spend at one of its native effort levels.
                 if output_limit:
                     output_limit += body.get('thinking_budget', 0)
+                elif self.route == 'introspection' and body.get('enable_thinking'):
+                    if 'thinking_budget' in body:
+                        output_limit = 2048 + body['thinking_budget']
+                    elif 'reasoning_effort' in body:
+                        output_limit = 900 + 8192
                 if schema:
                     body['response_format'] = schema
                 elif self.route == 'vision' and response_format == 'json_object':
@@ -385,6 +390,10 @@ class ProviderModel:
                 if (finish == 'length' and self.service['protocol'] == 'mlx'
                         and (purpose or self.route) in {'write_zone', 'voice_jev_scene'}):
                     raise RuntimeError('写场输出达到长度上限，内容被截断')
+                if (finish == 'length' and self.service['protocol'] == 'mlx'
+                        and (purpose or self.route) == 'introspection'
+                        and isinstance(response_format, dict)):
+                    raise RuntimeError('自省结构化输出达到长度上限，内容被截断')
                 text = self._text(result)
                 if not text:
                     raise RuntimeError('模型未返回正文，可能被拦截或输出被截断')

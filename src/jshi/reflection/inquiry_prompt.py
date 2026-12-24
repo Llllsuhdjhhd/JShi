@@ -59,7 +59,8 @@ def _quote(text):
 
 def participants(people, speaker, person):
     if len(people) <= 4:
-        return '交谈对象 ' + '、'.join(people)
+        labels = [f'{p}（本次说话人）' if speaker and p == speaker else p for p in people]
+        return '交谈对象 ' + '、'.join(labels)
     direct = [p for p in dict.fromkeys([speaker, person]) if p in people]
     note = '，涉及 ' + '、'.join(direct) if direct else ''
     return f'多人记录{note}，逐句归属需核实'

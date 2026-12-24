@@ -38,7 +38,7 @@ MODEL = 'mlx-community/Qwen4-35B-A3B-4bit'
 OUTPUT = REPO / 'test_runs' / 'recall-history'
 QUIET = 30 * 60
 ANSWER_TOKENS = 900
-NATIVE_EXTRA_TOKENS = 4096
+NATIVE_EXTRA_TOKENS = 8192
 LEGACY_GENERATION = dict(enable_thinking=False, max_tokens=ANSWER_TOKENS)
 
 
@@ -370,14 +370,15 @@ def fixed_cases(root, marker, batch, baseline, focus):
         if old.get('directed'):
             continue
         key = (old['seq'], old['method'])
-        if key not in pool or old.get('error'):
+        if key not in pool:
             raise Pause('原样本无法完整定位。')
         item, obs, task = pool.pop(key)
         if (item['input_text'] != old['question'] or content(task.get('target') or {}) != old['target']
-                or [content(e) for e in unpack(task['payload'], [])] != [c['text'] for c in old['candidates']]):
+                or (old.get('candidates') and [content(e) for e in unpack(task['payload'], [])] != [c['text'] for c in old['candidates']])):
             raise Pause('原题、目标或候选版本已变化。')
         first = next((s for s in old.get('steps', ()) if s.get('stage') != 'situations'), {})
         fixed.append((item, obs, dict(task, previous=dict(decision=old['decision'], finding=old['finding'],
+            error=old.get('error', ''),
             turns=first.get('turns'), selected=[c['rank'] for c in old['candidates'] if c['selected']]))))
     if not focus:
         return fixed

@@ -167,10 +167,13 @@ def _evidence(row):
 def _review(row):
     parts = ['<h3>事后用本机 Qwen4 复查</h3>']
     if old := row.get('previous'):
-        before = (f'，选了{_ranks(old["selected"])}' if old.get('selected') else '，没列出主选材料') if row['method'] == 'selection' else ''
-        parts.append(f'<p><b>上次判断</b>　{_text(old["decision"])}{before}。</p>'
-                     f'<details class="raw"><summary>查看上次的原始理由</summary>'
-                     f'<p class="copy">{_text(old["finding"])}</p></details>')
+        if old.get('error'):
+            parts.append(f'<p><b>上次判断</b>　未完成（{_text(old["error"])}）。</p>')
+        else:
+            before = (f'，选了{_ranks(old["selected"])}' if old.get('selected') else '，没列出主选材料') if row['method'] == 'selection' else ''
+            parts.append(f'<p><b>上次判断</b>　{_text(old["decision"])}{before}。</p>'
+                         f'<details class="raw"><summary>查看上次的原始理由</summary>'
+                         f'<p class="copy">{_text(old["finding"])}</p></details>')
     if row.get('requests'):
         parts.append('<details class="raw"><summary>展开核对本次实际发给模型的全部材料和指令</summary>')
         for n, messages in enumerate(row['requests'], 1):

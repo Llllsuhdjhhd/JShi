@@ -5,6 +5,12 @@ from jshi.skill.base import Skill, SkillError
 class MemoryThought(Skill[dict]):
     required = ()
 
+    def run(self, request):
+        if not getattr(request, 'output_schema', None) and self.schema:
+            from dataclasses import replace
+            request = replace(request, output_schema=self.schema)
+        return super().run(request)
+
     def parse(self, data):
         if any(key not in data for key in self.required):
             raise SkillError('missing thought output')
@@ -47,7 +53,7 @@ class RecallEvaluationThought(MemoryThought):
 只有材料支持纠正旧认识、出现冲突或新的关系线索时才建议再加工；仅仅被召回或不相关不构成新认识。
 输出：
 输出 feedback 数组，每项 event_id、judgment(helpful/irrelevant/misleading/neutral)、reason。
-说明具体贡献或问题，主观判断保留不确定性。遗漏只能在理由中说明，不能编造事件 ID。
+说明具体贡献或问题，主观判断保留不确定性。遗漏只能在理由中说明，不能编造事件 ID。理由中引用原话只用「」括起，不用英文双引号。
 可补充 coverage(sufficient/thin/missing/unknown)、gap_query、needs_reprocess(布尔)、reprocess_reason；缺乏依据时coverage为unknown，needs_reprocess为false。"""
     schema = {'type': 'object', 'properties': {'feedback': {'type': 'array', 'items': {
         'type': 'object', 'properties': {'event_id': {'type': 'string'},
@@ -68,7 +74,7 @@ class RecallReprocessingThought(MemoryThought):
 输出 candidates 数组，每项 content(新认识)、source_ids(所引用的 event_id)、relation(关系与依据)。
 保留‘我现在认为’的认识性质，区分事实、解释与联想；不能把推测改写成当年的事实。
 有 later_user_statement 时，它是当时回应之后的原话。能核实确有修订才提候选，同时引用旧原件和新原话，区分纠正旧误和后来变化。
-不复制原事件，不因为被召回就生成新认识；没有新内容返回空数组。
+不复制原事件，不因为被召回就生成新认识；没有新内容返回空数组。正文与理由中引用原话只用「」括起，不用英文双引号。
 如果材料都是自省产生的认识，不对它们递归生成另一层回忆事件。"""
     schema = {'type': 'object', 'properties': {'candidates': {'type': 'array', 'items': {
         'type': 'object', 'properties': {'content': {'type': 'string'},

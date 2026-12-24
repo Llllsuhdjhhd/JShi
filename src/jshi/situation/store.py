@@ -233,6 +233,7 @@ class SituationStore:
                 create table if not exists situation_place_confirmations(
                     subject text not null, place text not null, revision integer not null,
                     retry_after real not null default 0,
+                    retry_count integer not null default 0,
                     primary key(subject,place));
                 create index if not exists situation_place_revision on situation_events(subject_id,place_id,revision);
                 create index if not exists situation_spoken_place_revision
@@ -243,6 +244,9 @@ class SituationStore:
                 );
                 commit;
             """)
+            cols = {row[1] for row in c.execute('pragma table_info(situation_place_confirmations)')}
+            if 'retry_count' not in cols:
+                c.execute('alter table situation_place_confirmations add column retry_count integer not null default 0')
             review.initialize(c)
         try:
             with closing(sqlite3.connect(self.path, timeout=30)) as c:
@@ -659,7 +663,7 @@ class SituationStore:
             for name, field in details.items():
                 if (name in (SPATIAL_SCOPE, '地点陈述') and changes.get(name) and field['place_id']
                         and p.source_id in field['evidence'] and not field.get('historical_only')):
-                    c.execute('insert or replace into situation_place_confirmations(subject,place,revision) values(?,?,?)',
+                    c.execute('insert or replace into situation_place_confirmations(subject,place,revision,retry_after,retry_count) values(?,?,?,0,0)',
                               (p.subject_id, field['place_id'], revision))
         return SituationStore._receipt(event)
 
@@ -1043,15 +1047,18 @@ class SituationStore:
                                     'source_id':row['source_id'],'fields':[SPATIAL_SCOPE],
                                     'evidence':field['evidence']}]}
 
+    MAX_PLACE_CONFIRMATION_ATTEMPTS = 3
+
     def pending_place_confirmation(self, subject, *, now=None):
         with self._transaction() as c:
             row = c.execute("""select place, revision from situation_place_confirmations
-                where subject=? and retry_after<=? order by revision limit 1""",(subject,time() if now is None else now)).fetchone()
+                where subject=? and retry_after<=? and retry_count<? order by revision limit 1""",
+                (subject, time() if now is None else now, self.MAX_PLACE_CONFIRMATION_ATTEMPTS)).fetchone()
             return tuple(row) if row else None
 
     def defer_place_confirmation(self, subject, place, revision, until):
         with self._transaction(write=True) as c:
-            c.execute("""update situation_place_confirmations set retry_after=? where subject=? and place=? and revision=?""",
+            c.execute("""update situation_place_confirmations set retry_after=?, retry_count=retry_count+1 where subject=? and place=? and revision=?""",
                       (until, subject, place, revision))
 
     def finish_place_confirmation(self, subject, place, revision):

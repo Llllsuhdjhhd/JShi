@@ -61,6 +61,7 @@ class ReflectionExecutor:
         self._inquiry_resume = {}
         self._handoffs = set()
         self._ratings_due = set()
+        self._situation_failures = {}
         if hasattr(self.legacy, 'should_yield'):
             self.legacy.should_yield = lambda: (self._active_stop or self._stop).is_set() or self._busy()
 
@@ -208,6 +209,7 @@ class ReflectionExecutor:
         self._resume_after.pop(subject_id, None)
         self._busy = busy
         self._active_stop = self._stop
+        active_situation = None
         try:
             if confirmation:
                 # The testimony is already durable. Use the normal incremental
@@ -254,7 +256,8 @@ class ReflectionExecutor:
                 self._next_index[subject_id] = now + 60
                 retention.maintain(self.store, subject_id, now)
                 self._publish(subject_id)
-            if (not paused and not generic and (not task or not force and task['stage'] == 'evaluate' and task['inquiry'] == '{}')
+            last = self.store.legacy_work_turn(subject_id)
+            if (not paused and not generic and (not task or not force and task['stage'] == 'evaluate' and task['inquiry'] == '{}' and last != 'inquiry')
                     and param('REFLECTION_INQUIRY_ENABLED') and now >= self._next_discovery.get(subject_id, 0)):
                 self._next_discovery[subject_id] = now + 3 * float(param('REFLECTION_INTERVAL_SECONDS'))
                 try:
@@ -273,25 +276,41 @@ class ReflectionExecutor:
                                                    or self.inner.questions.has_signals(subject_id))):
                 return self._routed_tick(subject_id, now, route, generic, task, projection)
             maintenance = not generic and not task and self.store.standard_due(subject_id)
-            last = self.store.legacy_work_turn(subject_id)
             # Finish the current recall pipeline; a backlog of new evaluations
             # must also leave idle turns for reviewing witnessed places and people.
             review_turn = last != 'situation' or not (generic or task or maintenance)
             resuming_recall = task and task['stage'] != 'evaluate'
             explicit_review = generic and generic['mode'] == 'situation'
-            if (review_turn and not resuming_recall and not explicit_review and (
-                    review_task := situation_review.pending_process(self, subject_id))):
+            review_task = (situation_review.pending_process(self, subject_id)
+                           if review_turn and not resuming_recall and not explicit_review else None)
+            if review_task:
+                key = (subject_id, review_task['scope'], review_task['key'])
+                count, until = self._situation_failures.get(key, (0, 0.0))
+                if count >= 3 or now < until:
+                    review_task = None
+            if review_task:
+                active_situation = (subject_id, review_task['scope'], review_task['key'])
                 self.checkpoint()
                 self.store.legacy_work_turn(subject_id, record='situation')
                 self.store.ran(subject_id, now)
                 situation_review.review(self, subject_id, review_task)
+                self._situation_failures.pop(active_situation, None)
                 return True
-            self.store.legacy_work_turn(subject_id, record='situation' if explicit_review else 'other')
-            if generic:
+            fresh_independent_inquiry = (
+                bool(generic) and generic['mode'] == 'inquiry'
+                and not json.loads(generic['payload']).get('inquiry')
+            )
+            prefer_recall = bool(task) and (resuming_recall or (fresh_independent_inquiry and last in {'inquiry', 'situation'}))
+            if generic and not prefer_recall:
+                self.store.legacy_work_turn(
+                    subject_id,
+                    record='situation' if explicit_review else 'inquiry' if generic['mode'] == 'inquiry' else 'other',
+                )
                 self.checkpoint()
                 self.store.ran(subject_id, now)
                 self._generic(subject_id, generic)
                 return True
+            self.store.legacy_work_turn(subject_id, record='recall' if task else 'other')
             if task:
                 mode = task['stage']
             elif maintenance:
@@ -310,6 +329,10 @@ class ReflectionExecutor:
             retry_after = now + float(param('REFLECTION_INTERVAL_SECONDS'))
             if confirmation:
                 scene.defer_place_confirmation(subject_id, *confirmation, until=retry_after)
+            elif active_situation:
+                count, _ = self._situation_failures.get(active_situation, (0, 0.0))
+                backoff = float(param('REFLECTION_INTERVAL_SECONDS')) * (2 ** min(count, 3))
+                self._situation_failures[active_situation] = (count + 1, now + backoff)
             else:
                 self._retry_after[subject_id] = retry_after
             self.audit(subject_id, 'failed', {'error': type(exc).__name__})
@@ -694,21 +717,37 @@ class ReflectionExecutor:
         visible = set(outcome.get('model_visible_ids', ()))
         ratings = {item['ref']: MemoryRating(**item) for item in main.get('items', ())
                    if item.get('ref') in visible}
+        has_followup = bool(outcome.get('recall_followup'))
         for item in answer.get('feedback', ()):
             ident = item.get('event_id')
-            if ident not in visible or ident not in reviewed or ident in ratings:
+            if ident not in visible or ident not in reviewed:
                 continue
             judgment = item.get('judgment')
             if judgment not in {'helpful', 'irrelevant', 'misleading'}:
                 continue
+            if ident in ratings:
+                if judgment == 'misleading':
+                    ratings[ident] = replace(
+                        ratings[ident],
+                        misleading=True,
+                        relevance='partial' if ratings[ident].relevance == 'related' else ratings[ident].relevance,
+                    )
+                elif has_followup and judgment == 'irrelevant':
+                    ratings[ident] = replace(ratings[ident], relevance='unrelated')
+                continue
             ratings[ident] = MemoryRating(ref=ident,
                 relevance='related' if judgment == 'helpful' else 'unrelated' if judgment == 'irrelevant' else 'partial',
                 misleading=judgment == 'misleading')
-        coverage = main.get('coverage') or answer.get('coverage', '')
+        if has_followup and answer.get('coverage') in {'missing', 'thin'}:
+            coverage = answer['coverage']
+        else:
+            coverage = main.get('coverage') or answer.get('coverage', '')
         if coverage == 'unknown':
             coverage = ''
+        gap_query = ((answer.get('gap_query') if has_followup and answer.get('gap_query') else '')
+                     or main.get('gap_query') or answer.get('gap_query', ''))
         value = MemoryRatings(items=tuple(ratings.values()), coverage=coverage,
-                              gap_query=main.get('gap_query') or answer.get('gap_query', ''))
+                              gap_query=gap_query)
         effectiveness = getattr(self.process, 'effectiveness', None)
         if effectiveness is not None and value.has_content():
             effectiveness.record_ratings(subject, task['activity_id'], value)

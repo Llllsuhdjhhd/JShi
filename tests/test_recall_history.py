@@ -171,6 +171,19 @@ def test_fixed_comparison_refuses_changed_material(tmp_path):
     assert fixed[2]['previous']['turns']==8
 
 
+def test_fixed_comparison_accepts_errored_baseline_row(tmp_path):
+    from tools.recall_history_report import _review
+    batch = [(dict(anchor_sequence=1, input_text='原话'), {},
+              dict(method='selection', payload=[dict(content='原材料')]))]
+    prev = dict(marker={}, model=hist.MODEL, rows=[dict(
+        seq=1, question='原话', target='', method='selection',
+        candidates=[], decision='', finding='', error='本机模型的输出或引用未通过检查，不作判断。')])
+    fixed, = hist.fixed_cases(tmp_path, {}, batch, prev, [])
+    assert fixed[2]['previous']['error'] == '本机模型的输出或引用未通过检查，不作判断。'
+    html = _review(dict(method='selection', previous=fixed[2]['previous'], error=''))
+    assert '未完成（本机模型的输出或引用未通过检查，不作判断。）' in html
+
+
 def _local_choice(level='off', *, model=hist.MODEL):
     return dict(choices=[dict(service='mlx', model=model)], effort=level, effort_explicit=True)
 
@@ -213,7 +226,7 @@ def test_offline_effort_uses_only_matching_explicit_local_profile(tmp_path, monk
     assert 'fixture-secret' not in str(body) and 'endpoint' not in body
     assert body['enable_thinking'] is bool(native or budget)
     assert body.get('reasoning_effort') == native and body.get('thinking_budget') == budget
-    assert body['max_tokens'] == 900 + (4096 if native else budget or 0)
+    assert body['max_tokens'] == 900 + (8192 if native else budget or 0)
     assert model.responses[0]['finish'] == 'length'
 
 
@@ -248,7 +261,7 @@ def test_history_keeps_one_generation_setting_across_resume(tmp_path, monkeypatc
     assert state['effort'] == 'high' and state['counts']['errors'] == 1
     folder = output / state['tag']
     page = (folder / '报告.html').read_text()
-    assert '原生高档（high）' in page and '4,996 tokens' in page
+    assert '原生高档（high）' in page and '9,092 tokens' in page
     before = (folder / '记录.json').read_bytes()
     path = root / 'model_settings.local.json'
     path.write_text(json.dumps(dict(profiles=dict(introspection=_local_choice()))))
