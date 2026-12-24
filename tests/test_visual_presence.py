@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from jshi.vision import VisionConfig, VisionStore, VisionService
 from jshi.vision.contact import recent_presence
 from tests.test_vision import image
+from tests.test_voice import FakeCloud, process
 
 
 def test_presence_changes_written_before_busy_delivery(tmp_path):
@@ -208,3 +209,98 @@ def test_body_only_return_emits_once(tmp_path):
         assert len([e for e in events if (e.get('field') or {}).get('presence_change') == 'detected']) == 1
     finally:
         service.close()
+
+
+def test_delayed_confirmed_face_emits_recognized_again_once(tmp_path):
+    cfg = VisionConfig(cloud_enabled=False, detector='yolo', brief_enabled=False, face_enabled=True)
+    store = VisionStore(tmp_path / 'vision', cfg)
+    store.set_capture('stone', 'visit')
+    service = VisionService(store, cfg, detector=SimpleNamespace(detect=lambda _: ([], False)))
+    events = []
+    service.on_update = events.append
+    base = time() - 10
+
+    def feed(offset, bodies, faces):
+        at = base + offset
+        fid = store.add_frame('stone', image(), at, 'browser', capture_id='visit')
+        store.add_evidence('stone', fid, [
+            {'module': 'local_detection', 'frame': fid, 'status': 'completed',
+             'observed_at': at, 'result': {'raw_person_count': bodies}},
+            {'module': 'face', 'frame': fid, 'status': 'completed',
+             'observed_at': at, 'result': {'faces': faces}},
+        ])
+        service._presence_update('stone', fid)
+        return fid
+
+    confirmed = [{
+        'face': 'F1',
+        'box': [.2, .2, .4, .5],
+        'object_id': 'lux-id',
+        'identity_status': 'confirmed',
+    }]
+    try:
+        feed(0, 0, [])
+        feed(2, 0, [])
+        feed(4, 1, [])
+        second = feed(6, 1, [])
+        detected = [e for e in events if (e.get('field') or {}).get('presence_change') == 'detected']
+        assert len(detected) == 1 and detected[0]['frame'] == second
+        assert not any((e.get('field') or {}).get('presence_change') == 'recognized_again' for e in events)
+
+        identified = feed(8, 1, confirmed)
+        again = [e for e in events if (e.get('field') or {}).get('presence_change') == 'recognized_again']
+        assert len(again) == 1 and again[0]['frame'] == identified
+
+        feed(10, 1, confirmed)
+        assert len([e for e in events if (e.get('field') or {}).get('presence_change') == 'recognized_again']) == 1
+    finally:
+        service.close()
+
+
+def test_scene_material_waits_briefly_for_return_face_evidence(process, tmp_path):
+    from unittest.mock import AsyncMock
+    from jshi.app.voice import VoiceConversation
+    from jshi.core.envelope import InputEnvelope, SpeakerEvidence
+    from tests.test_voice import FakeCloud
+
+    async def run():
+        cfg = VisionConfig(cloud_enabled=False, face_enabled=True)
+        store = VisionStore(tmp_path / 'vision', cfg)
+        process.vision = SimpleNamespace(store=store, config=cfg, people=object())
+        store.set_capture('stone', 'phone')
+        at = time()
+        frame = store.add_frame('stone', image(), at, 'phone', capture_id='phone')
+        store.add_evidence('stone', frame, [
+            {'module': 'local_detection', 'frame': frame, 'status': 'completed',
+             'observed_at': at, 'result': {'raw_person_count': 1}},
+        ])
+        snap = store.publish('stone', frame, '室内。', model='test')
+        sample = dict(snap, field={'presence_change': 'detected'})
+        e = InputEnvelope('s', 'initiative', (), SpeakerEvidence('environment'), visual_snapshot_id=snap['id'])
+        c = VoiceConversation(process, 'stone', FakeCloud(), AsyncMock())
+
+        async def write_face_late():
+            await asyncio.sleep(0.08)
+            store.add_evidence('stone', frame, [
+                {'module': 'face', 'frame': frame, 'status': 'completed',
+                 'observed_at': at, 'result': {'faces': [{
+                     'face': 'F1',
+                     'box': [.2, .2, .4, .5],
+                     'object_id': 'lux-id',
+                     'identity_status': 'confirmed',
+                 }]}},
+            ])
+
+        task = asyncio.create_task(write_face_late())
+        try:
+            material, *_ = await c._scene_material(e, process.vision, sample)
+            await task
+            assert 'F1' in material.get('本帧识脸', '')
+            assert any(p['人物'] == 'lux' for p in material.get('在场人物证据', ()))
+            assert material.get('受话对象依据') == {'F1': 'lux'}
+        finally:
+            if not task.done():
+                task.cancel()
+            await c.close()
+
+    asyncio.run(run())

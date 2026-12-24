@@ -1,3 +1,4 @@
+import json
 import re
 from collections import OrderedDict
 from collections.abc import Callable
@@ -121,6 +122,7 @@ class VisionService:
         self._last_visual_change = {}
         # (subject, stream, change frame, present): a return and a departure are separate.
         self._presence_sent = set()
+        self._presence_identified = set()
         if self.people is not None:
             self.people.on_face_evidence = self._presence_update
 
@@ -271,8 +273,10 @@ class VisionService:
     def _presence_update(self, subject, frame):
         if not self.on_update:
             return
-        from .contact import recent_presence, recognized_return
+        from .contact import PresenceChange, recent_presence, recognized_return
         interval = max(PERSON_INTERVAL if self.people else self.config.sample_seconds, 2.5)
+        confirmed_face = False
+        frame_at = None
         with self.store.db() as conn:
             change = recent_presence(conn, subject, frame, interval)
             if not change and self.people and self.config.face_enabled:
@@ -283,18 +287,63 @@ class VisionService:
                     'select field_stream from frames where id=? and subject=?', (change.frame, subject),
                 ).fetchone()
                 stream = row[0] if row else ''
+            if change and change.present and not change.recognized_again and self.config.face_enabled:
+                frame_row = conn.execute(
+                    'select captured from frames where id=? and subject=?', (frame, subject),
+                ).fetchone()
+                frame_at = frame_row[0] if frame_row else change.captured
+                face_rows = conn.execute(
+                    "select data from evidence where frame=? and module='face' and json_extract(data,'$.status')='completed'",
+                    (frame,),
+                ).fetchall()
+                for (raw,) in face_rows:
+                    try:
+                        payload = json.loads(raw)
+                    except (TypeError, ValueError):
+                        continue
+                    faces = (payload.get('result') or {}).get('faces', ())
+                    if any(
+                        f.get('object_id')
+                        and f.get('identity_status') == 'confirmed'
+                        and not f.get('ambiguous')
+                        and not f.get('track_disagreement')
+                        for f in faces
+                    ):
+                        confirmed_face = True
+                        break
         if not change:
             return
         # The change belongs to the frame where presence flipped, which can be
         # earlier than the frame that completed the evidence (face arriving late).
         key = (subject, stream, change.frame, bool(change.present))
+        emit = None
         with self.lock:
-            if key in self._presence_sent:
+            if key not in self._presence_sent:
+                self._presence_sent.add(key)
+                if len(self._presence_sent) > 64:
+                    self._presence_sent = set(list(self._presence_sent)[-32:])
+                if confirmed_face and frame == change.frame:
+                    self._presence_identified.add(key)
+                    if len(self._presence_identified) > 64:
+                        self._presence_identified = set(list(self._presence_identified)[-32:])
+                emit = change
+            elif (change.present and not change.recognized_again and confirmed_face
+                  and key not in self._presence_identified
+                  and (frame != change.frame or time() - change.captured > 0.5)):
+                self._presence_identified.add(key)
+                if len(self._presence_identified) > 64:
+                    self._presence_identified = set(list(self._presence_identified)[-32:])
+                emit = PresenceChange(
+                    frame,
+                    frame_at if frame_at is not None else change.captured,
+                    change.text,
+                    True,
+                    change.since,
+                    recognized_again=True,
+                )
+            else:
                 return
-            self._presence_sent.add(key)
-            if len(self._presence_sent) > 64:
-                self._presence_sent = set(list(self._presence_sent)[-32:])
-        self._brief_contact(subject, change.frame, change.text, presence=change)
+        self._brief_contact(subject, emit.frame, emit.text, presence=emit)
 
     @property
     def model_name(self):

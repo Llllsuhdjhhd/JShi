@@ -614,8 +614,13 @@ class VisualArrival:
                 wakes = conversation.wakeups if conversation else self.text_wakes
                 transition = {'presence_change': True} if presence else {}
                 watch_urgent = {'urgent': True} if returning or (ready_watch is not None and cue == context) else {}
+                fingerprint = field_q_fp or (
+                    ('recognized_again', environment['frame'])
+                    if presence == 'recognized_again'
+                    else environment['frame']
+                )
                 wakes.offer('visual_contact', envelope.input_id, context,
-                            fingerprint=field_q_fp or environment['frame'], snapshot=environment['id'], ttl=ttl,
+                            fingerprint=fingerprint, snapshot=environment['id'], ttl=ttl,
                             **transition, **watch_urgent,
                             scene_scope=(scope['field_stream'], scope['start_seq']) if scope else ())
                 if ready_watch is not None and cue == context:

@@ -450,7 +450,11 @@ class VoiceJudgmentMixin:
             {u.input_id for u in judgment.utterances}, knowledge_cutoff_ms=time()*1000)
         # Held half-sentences may already be summarized, so retain those separately.
         held = [r for r in judgment.context if r.get('entry_status') == 'pending_continuation']
-        judgment.context = list(judgment.material['events'])
+        pending_ids = set(self.jev_pending_inputs)
+        judgment.context = [
+            ({**r, 'entry_status': 'pending_continuation'} if r.get('input_id') in pending_ids else r)
+            for r in judgment.material['events']
+        ]
         present = {r.get('input_id') for r in judgment.context}
         judgment.context.extend(r for r in held if r.get('input_id') not in present)
         judgment.names = ["匠石"]
@@ -1455,9 +1459,17 @@ class VoiceJudgmentMixin:
         max_age_ms = float(os.getenv('JSHI_JEV_CONTEXT_IDLE_SECONDS', '300'))*1000
         self.jev_pending_inputs = {iid:u for iid,u in self.jev_pending_inputs.items()
             if u.received_at_ms is not None and cutoff-u.received_at_ms <= max_age_ms}
+        pending_eligible = {
+            iid: u for iid, u in self.jev_pending_inputs.items()
+            if u.received_at_ms <= cutoff
+        }
+        context = [
+            ({**r, 'entry_status': 'pending_continuation'} if r.get('input_id') in pending_eligible else r)
+            for r in context
+        ]
         present = current_ids | {r.get('input_id') for r in context}
-        for iid, u in self.jev_pending_inputs.items():
-            if iid not in present and u.received_at_ms <= cutoff:
+        for iid, u in pending_eligible.items():
+            if iid not in present:
                 context.append({'input_id':iid, 'text':u.text, 'at':u.received_at_ms,
                     'p':self.assign_code(u.speaker.object_id,u.speaker.label)
                         if u.speaker.method != 'unassigned_audio' else 'unknown',

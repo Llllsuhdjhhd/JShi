@@ -22,6 +22,9 @@ _FRESH_S = 15.0
 _IDLE_DROP_S = 30.0
 # Give a slow first response a fresh socket only if we shortened the caller's timeout.
 _HEADERS_DEADLINE_S = 3.0
+# Bound TCP+TLS handshake so a blackholed socket fails over quickly instead of burning 45s.
+_CONNECT_DEADLINE_S = 3.0
+_CONNECT_RETRY_DEADLINE_S = 5.0
 _idle: dict[tuple[str, int, str], list[tuple[http.client.HTTPSConnection, float]]] = {}
 _lock = threading.Lock()
 _context = ssl.create_default_context()
@@ -184,12 +187,21 @@ def _urlopen_local(request: Request, timeout: float = 60):
         # The retry never takes another idle connection: it may be just as stale.
         conn, reused, idle_s = _connection(key, timeout) if attempt == 0 else (_new_connection(key, timeout), False, None)
         connect_ms = None
+        connect_limited = False
         headers_limited = False
         phase, phase_started = 'connect', monotonic()
         try:
             if not reused:
+                connect_cap = _CONNECT_DEADLINE_S if attempt == 0 else _CONNECT_RETRY_DEADLINE_S
+                if timeout is None or timeout > connect_cap:
+                    conn.timeout = connect_cap
+                    connect_limited = True
                 conn.connect()
                 connect_ms = round((monotonic() - phase_started) * 1000, 1)
+                if connect_limited:
+                    conn.timeout = timeout
+                    if conn.sock is not None:
+                        conn.sock.settimeout(timeout)
             phase, sent = 'request_send', monotonic()
             phase_started = sent
             send_attempts += 1
@@ -208,13 +220,16 @@ def _urlopen_local(request: Request, timeout: float = 60):
             conn.close()
             failed_ms = round((monotonic() - phase_started) * 1000, 1)
             cut = headers_limited and isinstance(exc, TimeoutError)
-            if isinstance(exc, TimeoutError) and not cut:
+            connect_cut = connect_limited and phase == 'connect' and attempt == 0 and isinstance(exc, TimeoutError)
+            if isinstance(exc, TimeoutError) and not (cut or connect_cut):
                 raise TransportTimeout(str(exc), {'send_attempts':send_attempts, 'error_phase':phase, 'reused':reused, 'connect_ms':connect_ms,
                     'failed_stage_ms':failed_ms, 'first_attempt':first_attempt,
                     'idle_s':round(idle_s, 1) if idle_s is not None else None, 'stale_retry':stale}) from exc
-            # An idle kept-alive connection, a dead socket that never returns headers,
+            # An idle kept-alive connection, a dead socket that never connects or returns headers,
             # or a transient gateway drop (RemoteDisconnected, reset, TLS EOF).
-            if attempt == 0 and (replay or not send_attempts) and (cut or reused or isinstance(exc, http.client.RemoteDisconnected)):
+            if attempt == 0 and (replay or not send_attempts) and (
+                cut or connect_cut or reused or isinstance(exc, http.client.RemoteDisconnected) or phase == 'connect'
+            ):
                 stale = True
                 first_attempt = {
                     'error_type': type(exc).__name__,
@@ -222,7 +237,7 @@ def _urlopen_local(request: Request, timeout: float = 60):
                     'failed_stage_ms': failed_ms,
                     'reused': reused,
                     'idle_s': round(idle_s, 1) if idle_s is not None else None,
-                    'cut': 'headers_deadline' if cut else '',
+                    'cut': 'connect_deadline' if connect_cut else ('headers_deadline' if cut else ''),
                 }
                 continue
             failure = URLError(exc)

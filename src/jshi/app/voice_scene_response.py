@@ -13,7 +13,13 @@ from jshi.models import ResponsePlan
 from jshi.voice.interruptions import current_observations, reviewed_intervention
 
 SCENE_PREPARE_TIMEOUT_S = 5.0
+_RETURN_FACE_WAIT_S = 0.45
+_RETURN_FACE_POLL_S = 0.05
 _CONVERSATION_SOURCES = {'microphone', 'voice', 'text', 'web_text'}
+
+
+def _has_face_evidence(rows, target_frame):
+    return any(r.get('module') == 'face' and r.get('frame') == target_frame for r in (rows or ()))
 
 
 class VoiceSceneResponseMixin:
@@ -190,6 +196,20 @@ class VoiceSceneResponseMixin:
         if frame != observation['frame']:
             analysis = await asyncio.to_thread(vision.store.evidence, frame, self.subject_id) if face_enabled and scope else ()
             sample = {'id': frame, 'frame': frame, 'captured': (scope or {}).get('captured'), 'analysis': analysis}
+        if (face_enabled and field.get('presence_change') == 'detected'
+                and getattr(vision, 'people', None) is not None
+                and callable(getattr(vision.store, 'evidence', None))
+                and not _has_face_evidence(sample.get('analysis'), frame)):
+            analysis = await asyncio.to_thread(vision.store.evidence, frame, self.subject_id)
+            if not _has_face_evidence(analysis, frame):
+                wait_deadline = monotonic() + _RETURN_FACE_WAIT_S
+                while monotonic() < wait_deadline:
+                    await asyncio.sleep(_RETURN_FACE_POLL_S)
+                    analysis = await asyncio.to_thread(vision.store.evidence, frame, self.subject_id)
+                    if _has_face_evidence(analysis, frame):
+                        break
+            if _has_face_evidence(analysis, frame) or (analysis and analysis != sample.get('analysis')):
+                sample = {**sample, 'analysis': analysis}
         sampled_at = sample.get('captured')
         face = face_observation(sample, include_history=True)
         if face:

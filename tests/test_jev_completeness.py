@@ -81,3 +81,87 @@ def test_incomplete_cannot_redirect_even_with_bound_text(source, state):
     assert result.utterance_complete == 'incomplete'
     assert result.control == 'keep' and result.action == 'ignore'
     assert result.direct_reply == '' and result.waiting_reply == ''
+
+
+def test_split_background_filler_preserves_pending_continuation(process, monkeypatch):
+    from time import time
+
+    async def run():
+        async def send(m):
+            pass
+
+        c = VoiceConversation(process, 'stone', FakeCloud(), send)
+        try:
+            now = time() * 1000
+            first = SceneUtterance(
+                '我先走出画面，然后回来，然后你就',
+                SpeakerEvidence('A', object_id='lux-id', label='lux'),
+                0,
+                1000,
+                input_id='u1',
+                received_at_ms=now - 200,
+            )
+            filler = replace(first, text='嗯。', input_id='u2', received_at_ms=now - 100)
+            follow = replace(first, text='快一点给我打个招呼', input_id='u3', received_at_ms=now)
+
+            c._update_jev_continuation(
+                (first,),
+                {
+                    'entry_route': 'wait',
+                    'route': 'wait',
+                    'utterance_complete': 'incomplete',
+                    'control': 'keep',
+                    'process_refs': [],
+                    'pending_refs': ['I1'],
+                },
+            )
+            assert list(c.jev_pending_inputs) == ['u1']
+
+            c._update_jev_continuation(
+                (filler,),
+                {
+                    'entry_route': 'background',
+                    'route': 'background',
+                    'utterance_complete': 'complete',
+                    'control': 'keep',
+                    'process_refs': [],
+                    'pending_refs': [],
+                },
+            )
+            assert list(c.jev_pending_inputs) == ['u1']
+
+            monkeypatch.setattr(
+                c.jev_scene_store,
+                'view',
+                lambda *args: (
+                    '已有摘要',
+                    [{
+                        'input_id': 'u1',
+                        'text': first.text,
+                        'at': first.received_at_ms,
+                        'p': 'P1',
+                        'entry_status': 'completed',
+                    }],
+                ),
+            )
+            context, _ = c._jev_context((follow,))
+            assert len(context) == 1
+            assert context[0]['input_id'] == 'u1'
+            assert context[0]['entry_status'] == 'pending_continuation'
+
+            c._update_jev_continuation(
+                (follow,),
+                {
+                    'entry_route': 'prepare',
+                    'route': 'self_reply',
+                    'utterance_complete': 'complete',
+                    'control': 'keep',
+                    'process_refs': ['I1'],
+                    'pending_refs': [],
+                },
+            )
+            assert not c.jev_pending_inputs
+        finally:
+            await c.close()
+
+    asyncio.run(run())

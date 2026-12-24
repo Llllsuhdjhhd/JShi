@@ -2582,8 +2582,10 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             for n, u in enumerate(utterances, 1):
                 if u.input_id in linked:
                     continue
-                if f'I{n}' not in pending and (f'I{n}' in process or record.get('route') == 'background'):
+                if f'I{n}' not in pending and f'I{n}' in process:
                     self._consume_jev_inputs((u,))
+                elif f'I{n}' not in pending and record.get('route') == 'background':
+                    self.jev_pending_inputs.pop(u.input_id, None)
             self._hold_jev_inputs(tuple(u for n, u in enumerate(utterances, 1)
                                         if f'I{n}' in pending and u.input_id not in linked))
             return
