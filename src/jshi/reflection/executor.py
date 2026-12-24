@@ -474,6 +474,8 @@ class ReflectionExecutor:
             refs.append(details['input_revision'])
         if (task.get('subject', subject) != subject or scene['status'] in ('withdrawn', 'mismatch')
                 or policy.intersects(subject, [refs, details, items, receipt])):
+            reason = scene['status'] if scene['status'] in ('withdrawn', 'mismatch') else 'withdrawn'
+            self.audit(subject, 'recall_materials_skipped', {'observation': task.get('id'), 'reason': reason})
             return None
         question = scene.get('input_text') or details.get('input_text') or ''
         if details.get('input_truncated') and not scene.get('input_text'):

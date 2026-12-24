@@ -499,6 +499,91 @@ class ReflectionMemoryStore:
                     row['activity_id'], row['run_id'], details.get('input_revision'), details,
                     json.loads(row['outcome']), json.loads(row['payload']))))
 
+    @staticmethod
+    def _silent(row):
+        """Empty-query observations with no speaker, input text or verbal reply are not spoken turns."""
+        if row['status'] != 'empty_query' or row['object_id']:
+            return False
+        details = json.loads(row['details'])
+        if details.get('input_text'):
+            return False
+        outcome = json.loads(row['outcome'])
+        return not any(
+            isinstance(i, dict) and i.get('channel') == 'verbal' and (i.get('text') or '').strip()
+            for i in outcome.get('planned_response', ())
+        )
+
+    def _segment_quote(self, subject, actor, prior_created, current_created, origin_data, quote):
+        """Locate one unambiguous, non-withdrawn same-speaker external utterance segment."""
+        from jshi.core.withdrawal_records import checked_path, database, has
+        root = self.path.parent
+        if not checked_path(root, 'subject.sqlite3').is_file():
+            return None
+        host = origin_data.get('run_id') if isinstance(origin_data, dict) else ''
+        matches = []
+        with database(root, False, 'subject.sqlite3') as db:
+            if not has(db, 'experience_segments'):
+                return None
+            rows = db.execute(
+                """SELECT segment_id, payload FROM experience_segments
+                   WHERE subject_id=?
+                     AND json_extract(payload, '$.actor_kind')='external'
+                     AND json_extract(payload, '$.output_kind')='external_input'
+                     AND json_extract(payload, '$.actor_object_id')=?
+                     AND instr(coalesce(json_extract(payload, '$.text_raw'), ''), ?) > 0""",
+                (subject, actor, quote),
+            ).fetchall()
+        for seg_id, raw in rows:
+            try:
+                payload = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if (payload.get('subject_id') != subject
+                    or (payload.get('state_delta') or {}).get('withdrawn')
+                    or self.withdrawal_policy.intersects(subject, (seg_id, payload.get('source_ids') or ()))):
+                continue
+            text_raw = payload.get('text_raw')
+            occurred_raw = payload.get('occurred_at')
+            if not isinstance(text_raw, str) or quote not in text_raw or not isinstance(occurred_raw, str):
+                continue
+            try:
+                occurred_ts = datetime.fromisoformat(occurred_raw).timestamp()
+            except ValueError:
+                continue
+            if not (prior_created < occurred_ts <= current_created):
+                continue
+            seg_run = (payload.get('provenance') or {}).get('run_id') or payload.get('run_id') or ''
+            if host and seg_run and seg_run != host:
+                continue
+            matches.append((seg_id, text_raw))
+        return matches[0] if len(matches) == 1 else None
+
+    def _read_segment_text(self, subject, seg_id):
+        from jshi.core.withdrawal_records import checked_path, database, has
+        if not seg_id or not isinstance(seg_id, str):
+            return ''
+        root = self.path.parent
+        if not checked_path(root, 'subject.sqlite3').is_file():
+            return ''
+        with database(root, False, 'subject.sqlite3') as db:
+            if not has(db, 'experience_segments'):
+                return ''
+            row = db.execute(
+                'SELECT payload FROM experience_segments WHERE subject_id=? AND segment_id=?',
+                (subject, seg_id),
+            ).fetchone()
+        if not row:
+            return ''
+        try:
+            payload = json.loads(row[0])
+        except (TypeError, ValueError):
+            return ''
+        if ((payload.get('state_delta') or {}).get('withdrawn')
+                or self.withdrawal_policy.intersects(subject, (seg_id, payload.get('source_ids') or ()))):
+            return ''
+        text_raw = payload.get('text_raw')
+        return text_raw if isinstance(text_raw, str) else ''
+
     def _followup(self, db, current, outcome):
         """仅用相邻两轮的可核对关联选题。纠正线索本身不能证明旧回忆有错。"""
         ratings = outcome.get('main_ratings') or {}
@@ -509,37 +594,58 @@ class ReflectionMemoryStore:
             return
         details = json.loads(current['details'])
         text = details.get('input_text') or ''
-        if not (isinstance(quote, str) and 2 <= len(quote) <= 100 and quote == quote.strip() and quote in text):
-            quote = ''
-        if (not (quote or conflicts) or not current['object_id'] or not details.get('session_id')
-                or not details.get('single_speaker_input') or not self._reviewable(current, quote_source=bool(quote))):
+        quote_ok = isinstance(quote, str) and 2 <= len(quote) <= 100 and quote == quote.strip()
+        direct_quote = quote if (quote_ok and quote in text) else ''
+        seg_candidate = quote if (quote_ok and not direct_quote) else ''
+        if (not (direct_quote or seg_candidate or conflicts) or not current['object_id'] or not details.get('session_id')
+                or not details.get('single_speaker_input')
+                or not self._reviewable(current, quote_source=bool(direct_quote or seg_candidate))):
             return
-        # 先取紧邻轮再核对人、会话和活动，绝不越过中间一轮找更早的同一人。
-        prior = db.execute("""SELECT * FROM observations WHERE subject=? AND id<? AND run_id!=''
-                              ORDER BY id DESC LIMIT 1""", (current['subject'], current['id'])).fetchone()
+        # 先取紧邻非静默轮再核对人、会话和活动，绝不越过其他实际交互轮找更早的同一人。
+        candidates = db.execute("""SELECT * FROM observations WHERE subject=? AND id<? AND run_id!=''
+                                   ORDER BY id DESC LIMIT 8""", (current['subject'], current['id'])).fetchall()
+        prior = next((r for r in candidates if not self._silent(r)), None)
         if (not prior or prior['object_id'] != current['object_id'] or not self._reviewable(prior)
                 or prior['activity_id'] == current['activity_id']
                 or not 0 < current['created'] - prior['created'] <= float(param('RECALL_EVALUATION_WINDOW_SECONDS'))
                 or current['created'] > time.time()):
             return
         previous = json.loads(prior['details'])
+        intervening = db.execute("""SELECT * FROM observations WHERE subject=? AND run_id!=''
+            AND id NOT IN (?,?) AND (activity_id IN (?,?) OR created BETWEEN ? AND ?)""",
+            (current['subject'], prior['id'], current['id'], prior['activity_id'], current['activity_id'],
+             prior['created'], current['created'])).fetchall()
         if (not previous.get('single_speaker_input') or previous.get('session_id') != details['session_id']
                 or previous['origin'] != details['origin']
-                or db.execute("""SELECT 1 FROM observations WHERE subject=? AND run_id!=''
-                    AND id NOT IN (?,?) AND (activity_id IN (?,?) OR created BETWEEN ? AND ?) LIMIT 1""",
-                    (current['subject'], prior['id'], current['id'], prior['activity_id'], current['activity_id'],
-                     prior['created'], current['created'])).fetchone()):
+                or any(not self._silent(r) or r['activity_id'] in (prior['activity_id'], current['activity_id'])
+                       for r in intervening)):
             return
         original = json.loads(prior['outcome'])
         common = conflicts.intersection(original.get('model_visible_ids', ()))
+        seg_match = None
+        if direct_quote:
+            quote = direct_quote
+        elif seg_candidate:
+            seg_match = self._segment_quote(
+                current['subject'], current['object_id'], prior['created'], current['created'],
+                details.get('origin'), seg_candidate,
+            )
+            quote = seg_candidate if seg_match else ''
+        else:
+            quote = ''
         if (not (quote or common) or original.get('delivery_status') not in _DELIVERED
                 or not any(i.get('channel') == 'verbal' and (i.get('text') or '').strip()
                            for i in original.get('planned_response', ()) if isinstance(i, dict))):
             return
         ref = dict(kind='previous_correction' if quote else 'misleading', run_id=current['run_id'],
-                   activity_id=current['activity_id'], input_id=details.get('input_revision'))
+                   activity_id=current['activity_id'], input_id=seg_match[0] if seg_match else details.get('input_revision'))
         if quote:
-            ref.update(start=text.index(quote), length=len(quote), created=current['created'])
+            if seg_match:
+                seg_id, seg_text = seg_match
+                ref.update(source='segment', segment_id=seg_id, start=seg_text.index(quote),
+                           length=len(quote), created=current['created'])
+            else:
+                ref.update(start=text.index(quote), length=len(quote), created=current['created'])
         else:
             ref['event_ids'] = sorted(common)
         return prior, ref
@@ -565,6 +671,9 @@ class ReflectionMemoryStore:
             if (not match or match[1] != ref or any(match[0][key] != task[key]
                     for key in ('id', 'run_id', 'activity_id', 'outcome'))):
                 return ''
+            if ref.get('source') == 'segment':
+                seg_text = self._read_segment_text(task['subject'], ref.get('segment_id') or ref.get('input_id'))
+                return seg_text[ref['start']:ref['start'] + ref['length']] if seg_text else ''
             text = json.loads(current['details'])['input_text']
             return text[ref['start']:ref['start'] + ref['length']]
 

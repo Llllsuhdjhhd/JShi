@@ -178,7 +178,7 @@ class ProviderModel:
             return {'enable_thinking': True, 'reasoning_effort': MLX_QWEN4_EFFORTS[self.effort]}
         return {'enable_thinking': False}
 
-    def _payload(self, messages, stream=False, max_tokens=None, response_format=None):
+    def _payload(self, messages, stream=False, max_tokens=None, response_format=None, answer_tokens=None):
         # MLX accepts the explicit schema for this call; other backends use JSON mode.
         schema = response_format if isinstance(response_format, dict) else None
         output_limit = max_tokens or self.max_tokens
@@ -231,7 +231,10 @@ class ProviderModel:
                 body.update(self._mlx_thinking(schema or response_format))
                 # Reserve space for a fixed budget without guessing how many
                 # tokens Qwen4 will spend at one of its native effort levels.
-                if output_limit:
+                if answer_tokens:
+                    output_limit = max(answer_tokens, self.max_tokens or 0) + body.get('thinking_budget', 0) + (
+                        8192 if 'reasoning_effort' in body else 0)
+                elif output_limit:
                     output_limit += body.get('thinking_budget', 0)
                 elif self.route == 'introspection' and body.get('enable_thinking'):
                     if 'thinking_budget' in body:
@@ -357,7 +360,7 @@ class ProviderModel:
             finish = choice.get('finish_reason') or finish
         raise RuntimeError('后台模型流中途结束，未收到完成标记')
 
-    def chat(self, messages, max_tokens=None, *, response_format=None, purpose=''):
+    def chat(self, messages, max_tokens=None, *, response_format=None, purpose='', answer_tokens=None):
         started, response, queue_ms = monotonic(), None, None
         usage, finish, first_text_ms, body_ready_ms = {}, None, None, None
         def note_first_text():
@@ -378,7 +381,8 @@ class ProviderModel:
                       and self.service['protocol'] == 'chat' and self.service.get('thinking_supported')
                       and self.name.lower().startswith('deepseek-') and self.effort != 'off')
         try:
-            payload = self._payload(messages, stream=stream, max_tokens=max_tokens, response_format=response_format)
+            payload = self._payload(messages, stream=stream, max_tokens=max_tokens, response_format=response_format,
+                                    answer_tokens=answer_tokens)
             with self._local_slot(purpose) as queue_ms, self._open(payload) as response:
                 result = (self._collect_background_response(response, note_first_text, archive_endpoint=archive_endpoint)
                           if stream else json.load(response))
@@ -428,15 +432,21 @@ class ProviderModel:
         return [{'role': 'system', 'content': system}, {'role': 'user', 'content': content}]
 
     def _generation_options(self, request):
+        answer_tokens = getattr(request, 'max_output_tokens', None)
         schema = getattr(request, 'output_schema', None)
         if self.service['protocol'] == 'mlx' and schema:
             from .schema_check import mlx_schema
             schema = mlx_schema(schema)
-            return {'response_format': {'type': 'json_schema', 'json_schema': {
+            opts = {'response_format': {'type': 'json_schema', 'json_schema': {
                 'name': request.purpose, 'strict': True, 'schema': schema}}}
+            if answer_tokens:
+                opts['answer_tokens'] = answer_tokens
+            return opts
         if deepseek_json_output(request, self.name) and self.service['protocol'] != 'gemini':
             return {'response_format': 'json_object',
                     'max_tokens': self.max_tokens or (8192 if request.purpose.startswith('voice_jev') else None)}
+        if self.service['protocol'] == 'mlx' and answer_tokens:
+            return {'answer_tokens': answer_tokens}
         return {}
 
     def generate(self, request):

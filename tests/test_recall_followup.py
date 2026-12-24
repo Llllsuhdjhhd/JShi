@@ -214,3 +214,64 @@ def test_manual_revision_routes_exact_activity_even_when_discovery_off(tmp_path)
         finally:
             process.reflection_executor.close()
             repo.flush_history()
+
+
+def test_silent_empty_query_turn_does_not_block_followup_but_verbal_reply_does(store):
+    observe(store, 'old', delivery='played')
+    observe(store, 'silent', actor=None, single=False, text='', plan=[], status='empty_query', event='')
+    correction(store)
+    task = store.next_recall('s')
+    assert task and task['run_id'] == 'old'
+    assert store.followup_quote(task) == QUOTE
+
+    observe(store, 'old2', delivery='played')
+    observe(store, 'spoken_empty', actor=None, single=False, text='',
+            plan=[{'channel': 'verbal', 'text': '我看到你回来了'}], status='empty_query', event='')
+    observe(store, 'next2', activity='a-next2', text='不对，' + QUOTE,
+            ratings={'previous_correction': QUOTE}, event='', plan=[])
+    assert store.next_recall('s')['run_id'] == 'old'
+    assert 'recall_followup' not in json.loads(row(store, 'old2')['outcome'])
+
+
+def test_fast_path_segment_quote_links_only_when_unambiguous_and_unwithdrawn(tmp_path):
+    from jshi.experienceledger.sqlite import SqliteExperienceLedger
+    with override_snapshot({'REFLECTION_SAMPLE_PERCENT': 0}):
+        store = ReflectionMemoryStore(tmp_path / 'reflection_memory.sqlite3')
+        ledger = SqliteExperienceLedger(tmp_path / 'subject.sqlite3')
+        observe(store, 'old', delivery='played')
+        time.sleep(0.01)
+        seg = ledger.append_external('s', actor_object_id='p', text_raw='p：' + QUOTE)
+        time.sleep(0.01)
+        correction(store, text='你怎么在这里瞎扯呢？')
+        task = store.next_recall('s')
+        assert task and task['run_id'] == 'old'
+        followup = json.loads(task['outcome'])['recall_followup']
+        assert followup['source'] == 'segment' and followup['segment_id'] == seg.segment_id
+        assert followup['input_id'] == seg.segment_id
+        assert store.followup_quote(task) == QUOTE
+
+        # Withdrawing the segment removes the quote on read.
+        store.withdrawal_policy.refs['s'] = {seg.segment_id}
+        assert store.followup_quote(task) == ''
+
+
+@pytest.mark.parametrize('case', ['other_actor', 'ambiguous', 'withdrawn'])
+def test_segment_quote_rejects_wrong_actor_ambiguous_or_withdrawn(tmp_path, case):
+    from jshi.experienceledger.sqlite import SqliteExperienceLedger
+    with override_snapshot({'REFLECTION_SAMPLE_PERCENT': 0}):
+        store = ReflectionMemoryStore(tmp_path / 'reflection_memory.sqlite3')
+        ledger = SqliteExperienceLedger(tmp_path / 'subject.sqlite3')
+        observe(store, 'old', delivery='played')
+        time.sleep(0.01)
+        if case == 'other_actor':
+            ledger.append_external('s', actor_object_id='other', text_raw='other：' + QUOTE)
+        elif case == 'ambiguous':
+            ledger.append_external('s', actor_object_id='p', text_raw='p：' + QUOTE)
+            ledger.append_external('s', actor_object_id='p', text_raw='p：再说一次' + QUOTE)
+        else:
+            seg = ledger.append_external('s', actor_object_id='p', text_raw='p：' + QUOTE)
+            store.withdrawal_policy.refs['s'] = {seg.segment_id}
+        time.sleep(0.01)
+        correction(store, text='你怎么在这里瞎扯呢？')
+        assert not store.next_recall('s')
+        assert 'recall_followup' not in json.loads(row(store)['outcome'])

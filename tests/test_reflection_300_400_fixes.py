@@ -99,6 +99,60 @@ def test_mlx_introspection_rejects_length_truncated_structured_output(monkeypatc
         provider.chat([], response_format={'type': 'json_schema', 'json_schema': {'name': 'introspection', 'schema': {}}})
 
 
+def test_pressure_comparison_injects_answer_token_ceiling():
+    seen = []
+
+    class Capture:
+        name = 'capture'
+
+        def generate(self, req):
+            seen.append(req)
+            if req.output_schema is PressureComparisonThought.schema:
+                reply = '{"ordered_ids":[],"standard":"","admit_ids":[],"discard_ids":[],"outlets":[],"reasons":[]}'
+            else:
+                reply = '{"feedback":[]}'
+            return ModelResponse(text=reply, model='capture')
+
+    req = ModelRequest('introspection', '材料', SubjectState('stone', '匠石', ''))
+    PressureComparisonThought(Capture()).run(req)
+    RecallEvaluationThought(Capture()).run(req)
+    assert seen[0].max_output_tokens == 6144
+    assert seen[1].max_output_tokens is None
+
+
+@pytest.mark.parametrize('effort,expected_max', [
+    ('off', 6144),
+    ('minimal', 6144 + 128),
+    ('low', 6144 + 256),
+    ('native_low', 6144 + 8192),
+    ('high', 6144 + 8192),
+])
+def test_mlx_answer_tokens_reserves_thinking_budget(effort, expected_max):
+    provider = ProviderModel(MLX, QWEN4, effort, route='introspection')
+    body = json.loads(provider._payload(
+        [], response_format={'type': 'json_schema', 'json_schema': {'name': 'introspection', 'schema': {}}},
+        answer_tokens=6144,
+    ).data)
+    assert body.get('max_tokens') == expected_max
+
+
+def test_mlx_generate_passes_request_max_output_tokens_with_schema(monkeypatch):
+    provider = ProviderModel(MLX, QWEN4, 'low', route='introspection')
+    sent = []
+
+    def fake_open(req):
+        sent.append(json.loads(req.data))
+        return BytesIO(b'{"choices":[{"message":{"content":"{}"},"finish_reason":"stop"}]}')
+
+    monkeypatch.setattr(provider, '_open', fake_open)
+    provider.generate(ModelRequest(
+        'introspection', '材料', SubjectState('stone', '匠石', ''),
+        output_schema={'type': 'object', 'properties': {}},
+        max_output_tokens=6144,
+    ))
+    assert sent[0]['max_tokens'] == 6144 + 256
+
+
 def test_place_confirmation_retry_cap_and_legacy_migration(tmp_path):
     db_path = tmp_path / 'situation.sqlite3'
     with sqlite3.connect(db_path) as c:

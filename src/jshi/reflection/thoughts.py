@@ -4,11 +4,17 @@ from jshi.skill.base import Skill, SkillError
 
 class MemoryThought(Skill[dict]):
     required = ()
+    max_output_tokens: int | None = None
 
     def run(self, request):
+        updates = {}
         if not getattr(request, 'output_schema', None) and self.schema:
+            updates['output_schema'] = self.schema
+        if self.max_output_tokens and not getattr(request, 'max_output_tokens', None):
+            updates['max_output_tokens'] = self.max_output_tokens
+        if updates:
             from dataclasses import replace
-            request = replace(request, output_schema=self.schema)
+            request = replace(request, **updates)
         return super().run(request)
 
     def parse(self, data):
@@ -106,6 +112,7 @@ value 选 temporary、impact 或 reusable，reason 说明只对当时有用、�
 class PressureComparisonThought(MemoryThought):
     name = 'pressure_comparison'
     required = ('ordered_ids', 'standard', 'admit_ids', 'discard_ids', 'outlets', 'reasons')
+    max_output_tokens = 6144
     instruction = """评价匠石这次看到的自省候选。S 是待选整理，P 是人物范围，L 是地点，E 是来源，R 是仍有效的整理记忆。代号仅在本次有效。来源相同不等于独立佐证。
 逐条看它比原经历多认识了什么，给出的依据支持到哪里，今后在哪种情境值得记住。个人经历本身的意义也可以构成理由。
 有具体用途且依据足够的放进 admit_ids，并在 outlets 为每条选一个或多个去处。memory 保存值得再想起的认识；personal_experience 保存匠石自身可借鉴的经验；person_experience 保存与该 P 相处的经验，仅有明确人物范围时可选；place_experience 仅用于有 L 依据的地点经验。仅选经验也可以。不要把一次交往概括为对方一贯如此。

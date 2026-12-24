@@ -32,6 +32,15 @@ def _matches(root, space, source):
     return _purpose(root, space, source) == space['run_purpose']
 
 
+def _legacy_row(space, source):
+    if not (space and space.get('run_purpose') == 'live' and space.get('legacy_origin')):
+        return False
+    if any(source.get(k) for k in ('run_id', 'space_id', 'run_purpose')):
+        return False
+    at, created = timestamp(source.get('created_at')), timestamp(space.get('created_at'))
+    return bool(at and created and at <= created)
+
+
 def local_origin(root, subject, origin):
     root = Path(root).resolve(strict=True)
     return _matches(root, _space(root), dict(origin, subject_id=subject))
@@ -422,6 +431,7 @@ def scene_context(root, subject, task, details, policy):
     if not ident:
         return [], dict(status='missing')
     space = _space(root)
+    has_origin = 'origin' in details and details.get('origin') is not None
     origin = details.get('origin') or {}
     with database(root, False, 'subject.sqlite3') as db:
         if not has(db, 'histories'):
@@ -430,8 +440,10 @@ def scene_context(root, subject, task, details, policy):
         if not row:
             return [], dict(status='missing')
         row = dict(row)
-        if (row['subject_id'] != subject or not _matches(root, space, row)
-                or any((row.get(k) or '') != (origin.get(k) or '') for k in ('run_id','space_id','run_purpose'))):
+        matched = _matches(root, space, row) or (not has_origin and _legacy_row(space, row))
+        origin_ok = (not has_origin or all(
+            (row.get(k) or '') == (origin.get(k) or '') for k in ('run_id', 'space_id', 'run_purpose')))
+        if row['subject_id'] != subject or not matched or not origin_ok:
             return [], dict(status='mismatch')
         sources, fields = frozen_input(task, details, row, policy)
         if fields.get('dialogue') and _withdrawn_context(db, subject, policy, sources):

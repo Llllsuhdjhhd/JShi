@@ -150,6 +150,8 @@ class ModelRequest:
     situation_refs: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     # Host-only receipt scope. Never added to system/user messages.
     capability_session_id: str = ""
+    # Host-only answer token ceiling for structured reflection calls. Never rendered into prompts.
+    max_output_tokens: int | None = None
 
 
 @dataclass(frozen=True)

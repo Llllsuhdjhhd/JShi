@@ -223,3 +223,47 @@ def test_withdrawn_history_is_checked_against_transport_sources(tmp_path):
         assert view['input_text']=='甲：几点？' and not view['dialogue'] and view['dialogue_cut']
         assert scene_context(tmp_path,'stone',task,dict(details,input_revision='missing'),policy) == (
             [], dict(status='missing'))
+
+
+def test_legacy_pre_manifest_and_missing_origin_observations(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from jshi.core.data_space import MANIFEST, write_manifest
+    with prepare_space(tmp_path, subject_id='stone', run_purpose='live'):
+        repo = SubjectRepository(tmp_path/'subject.sqlite3')
+        current_id = fact(repo, envelope(), text='甲：几点？')
+        legacy_id = fact(repo, envelope(), text='甲：以前几点？')
+        late_legacy_id = fact(repo, envelope(), text='甲：后来几点？')
+        repo.flush_history()
+        manifest_path = tmp_path / MANIFEST
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        cutoff = datetime.now(timezone.utc)
+        manifest.update(legacy_origin='unknown', created_at=cutoff.isoformat())
+        write_manifest(manifest_path, manifest)
+        with database(tmp_path, True, 'subject.sqlite3') as db:
+            db.execute(
+                'UPDATE histories SET space_id=NULL, run_id=NULL, run_purpose=NULL, created_at=? WHERE id=?',
+                ((cutoff - timedelta(days=2)).isoformat(), legacy_id),
+            )
+            db.execute(
+                'UPDATE histories SET space_id=NULL, run_id=NULL, run_purpose=NULL, created_at=? WHERE id=?',
+                ((cutoff + timedelta(days=2)).isoformat(), late_legacy_id),
+            )
+        policy = WithdrawalPolicy(tmp_path)
+        task = dict(subject='stone', created=(cutoff + timedelta(days=5)).timestamp(),
+                    activity_id='a', object_id='who', run_id='recall')
+        # Valid current run row without details['origin'] -> linked.
+        _, view = scene_context(tmp_path, 'stone', task, dict(input_revision=current_id, input_text='几点？'), policy)
+        assert view['status'] == 'linked'
+        # Pre-manifest NULL provenance row without details['origin'] in live+legacy_origin space -> linked.
+        _, view = scene_context(tmp_path, 'stone', task, dict(input_revision=legacy_id, input_text='几点？'), policy)
+        assert view['status'] == 'linked'
+        # Same NULL row timestamped after manifest created_at -> mismatch.
+        _, view = scene_context(tmp_path, 'stone', task, dict(input_revision=late_legacy_id, input_text='几点？'), policy)
+        assert view['status'] == 'mismatch'
+        # When details explicitly includes 'origin', strict equality remains enforced.
+        _, view = scene_context(tmp_path, 'stone', task,
+                                dict(input_revision=current_id, input_text='几点？', origin={}), policy)
+        assert view['status'] == 'mismatch'
+        _, view = scene_context(tmp_path, 'stone', task,
+                                dict(input_revision=legacy_id, input_text='几点？', origin={'run_id': 'other'}), policy)
+        assert view['status'] == 'mismatch'
