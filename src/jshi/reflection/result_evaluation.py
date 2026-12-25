@@ -197,6 +197,10 @@ class ReflectionResultEvaluator:
                     raise SkillError('invalid memory expiry') from exc
             choices[ident] = choice
             outlets[ident] = tuple(kinds)
+        missing_outlets = admit_set - set(outlets)
+        if len(codes) >= 8 and 0 < len(missing_outlets) <= 2:
+            # Safely hold 1-2 un-routed admits in the pressure pool instead of fabricating outlets.
+            admit = tuple(ident for ident in admit if ident in outlets)
         decision = RetentionDecision(
             ordered=ordered, admit=admit, discard=discard,
             outlets=outlets, choices=choices,

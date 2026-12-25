@@ -766,7 +766,6 @@ def test_failure_isolation_for_thought_jobs_situation_scopes_and_force_recall(tm
     ex._inquiry_resume = {}
     ex._handoffs = set()
     ex._situation_failures = {}
-    ex._experience_budget_failures = {}
     ex._publish = lambda _s: {'status': 'unavailable'}
     ex.audit = lambda *a, **kw: None
     ex.checkpoint = lambda: None
@@ -808,3 +807,64 @@ def test_failure_isolation_for_thought_jobs_situation_scopes_and_force_recall(tm
     nxt = situation_review.pending_process(ex, 'stone', failures=failures, now=100.0)
     assert nxt == {'scope': 'place', 'key': 'good-place'}
     assert store.situation_cursor('stone') == 0
+
+
+def test_thought_schemas_forbid_additional_properties():
+    for cls in (RecallEvaluationThought, RecallReprocessingThought, SituationReviewThought, PressureComparisonThought):
+        assert cls.schema.get('additionalProperties') is False
+    assert RecallEvaluationThought.schema['properties']['feedback']['items'].get('additionalProperties') is False
+    assert RecallReprocessingThought.schema['properties']['candidates']['items'].get('additionalProperties') is False
+    assert SituationReviewThought.schema['properties']['operations']['items'].get('additionalProperties') is False
+    assert PressureComparisonThought.schema['properties']['outlets']['items'].get('additionalProperties') is False
+    assert PressureComparisonThought.schema['properties']['reasons']['items'].get('additionalProperties') is False
+
+
+def test_pressure_comparison_demotes_minor_unrouted_admits_on_large_batch():
+    from jshi.reflection.result_evaluation import ReflectionResultEvaluator
+    from jshi.skill.base import SkillError
+
+    ev = ReflectionResultEvaluator()
+    sample = [
+        {'id': f'id-{i}', 'item': {'content': f'认识 {i}', 'relation': '依据', 'source_ids': [f'src-{i}']}}
+        for i in range(1, 9)
+    ]
+    ids = [f'S{i}' for i in range(1, 9)]
+    reasons = [{'id': f'S{i}', 'reason': f'理由 {i}'} for i in range(1, 9)]
+
+    # 1 un-routed admit on 8-sample batch -> demoted to trial-held cleanly.
+    decision = ev.compare(
+        sample, '', False,
+        lambda _p: {
+            'ordered_ids': ids, 'standard': '',
+            'admit_ids': ['S1', 'S2'], 'discard_ids': ['S8'],
+            'outlets': [{'id': 'S1', 'kinds': ['memory']}],
+            'reasons': reasons,
+        },
+    )
+    assert decision.admit == ('id-1',)
+    assert 'id-2' not in decision.admit and 'id-2' not in decision.discard
+    assert set(decision.outlets) == {'id-1'}
+
+    # 3 un-routed admits on 8-sample batch -> still rejected.
+    with pytest.raises(SkillError, match='incomplete or conflicting retention decision'):
+        ev.compare(
+            sample, '', False,
+            lambda _p: {
+                'ordered_ids': ids, 'standard': '',
+                'admit_ids': ['S1', 'S2', 'S3', 'S4'], 'discard_ids': [],
+                'outlets': [{'id': 'S1', 'kinds': ['memory']}],
+                'reasons': reasons,
+            },
+        )
+
+    # 1 un-routed admit on small batch (<8) -> still rejected.
+    with pytest.raises(SkillError, match='incomplete or conflicting retention decision'):
+        ev.compare(
+            sample[:2], '', False,
+            lambda _p: {
+                'ordered_ids': ['S1', 'S2'], 'standard': '',
+                'admit_ids': ['S1', 'S2'], 'discard_ids': [],
+                'outlets': [{'id': 'S1', 'kinds': ['memory']}],
+                'reasons': reasons[:2],
+            },
+        )
