@@ -362,9 +362,17 @@ class ReflectionExecutor:
                 backoff = float(param('REFLECTION_INTERVAL_SECONDS')) * (2 ** min(count, 3))
                 self._situation_failures[active_situation] = (count + 1, now + backoff)
             elif active_budget:
-                count, _ = self._experience_budget_failures.get(active_budget, (0, 0.0))
+                entry = self._experience_budget_failures.get(active_budget)
+                count = int(entry[0]) if entry else 0
                 backoff = float(param('REFLECTION_INTERVAL_SECONDS')) * (2 ** min(count, 3))
-                self._experience_budget_failures[active_budget] = (count + 1, now + backoff)
+                experience_budget.record_failure(
+                    self._experience_budget_failures,
+                    self.store,
+                    subject_id,
+                    {'kind': active_budget[1], 'scope': active_budget[2], 'key': active_budget[3]},
+                    now,
+                    backoff,
+                )
             elif active_generic is not None:
                 pass  # Failing thought_job backs off individually in _generic().
             else:
@@ -483,9 +491,12 @@ class ReflectionExecutor:
                     except (YieldToConversation, ReviewDeferred):
                         raise
                     except Exception:
-                        count, _ = self._experience_budget_failures.get(key, (0, 0.0))
+                        entry = self._experience_budget_failures.get(key)
+                        count = int(entry[0]) if entry else 0
                         backoff = float(param('REFLECTION_INTERVAL_SECONDS')) * (2 ** min(count, 3))
-                        self._experience_budget_failures[key] = (count + 1, now + backoff)
+                        experience_budget.record_failure(
+                            self._experience_budget_failures, self.store, subject, bt, now, backoff
+                        )
                         raise
             else:
                 continue
@@ -500,7 +511,10 @@ class ReflectionExecutor:
         res = experience_budget.run(self, subject, bt)
         self._experience_budget_failures.pop(key, None)
         if bt['kind'] == 'budget' and isinstance(res, dict):
-            if not res.get('made_progress') and res.get('over_budget_after'):
+            # 并发失效（stale）代表材料在思考期间变了，应等待下次空闲重新判断，不能当成无进展暂停。
+            if res.get('status') in ('stale', 'pending_compression'):
+                self._experience_budget_stalls.pop((subject, bt['scope']), None)
+            elif not res.get('made_progress') and res.get('over_budget_after'):
                 self._experience_budget_stalls[(subject, bt['scope'])] = {
                     'state_fp': res.get('state_fingerprint', ''),
                     'reason': res.get('status', 'no_progress'),

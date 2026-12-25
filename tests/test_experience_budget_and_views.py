@@ -502,3 +502,111 @@ def test_self_budget_distinguishes_o0_view_compression_and_entry_retire(tmp_path
         assert res['pending_compression'] is True
         next_task = experience_budget.pending(store, 'stone', stalls=executor._experience_budget_stalls)
         assert next_task == {'kind': 'tier', 'scope': 'self', 'key': 'stone', 'budget_driven': True}
+
+
+def test_failed_compression_never_triggers_rebudget_retire_and_recovers_on_new_entry(tmp_path):
+    budget_calls = []
+
+    def respond(payload, request):
+        if payload['stage'] == 'budget':
+            budget_calls.append(payload)
+            return {'decisions': [{'id': 'O1', 'action': 'compress_l4', 'reason': '压到 100 字档。'}]}
+        raise RuntimeError('simulated compression outage')
+
+    executor, store, _, _ = _make_executor(tmp_path, respond)
+    _seed_entry(store, 'stone', 'person', 'p-core', '关键协作经验：遇到分歧基于事实保留判断并给出验证方案。' * 24,
+                entry_id='e-c1', source_id='s-c1', at=100.0)
+    with override_snapshot({'EXPERIENCE_PERSON_BUDGET_BYTES': 1022, 'EXPERIENCE_PERSON_MAX_OBJECTS': 0}):
+        # 1) 初始预算决策下达 compress_l4
+        t1 = experience_budget.pending(store, 'stone', failures=executor._experience_budget_failures,
+                                       now=100.0, stalls=executor._experience_budget_stalls)
+        assert t1 == {'kind': 'budget', 'scope': 'person', 'key': 'person'}
+        r1 = executor._execute_experience_budget('stone', t1, 100.0)
+        assert r1['pending_compression'] is True
+
+        # 2) 刚决定压缩 -> 优先执行 tier
+        t2 = experience_budget.pending(store, 'stone', failures=executor._experience_budget_failures,
+                                       now=101.0, stalls=executor._experience_budget_stalls)
+        assert t2 == {'kind': 'tier', 'scope': 'person', 'key': 'p-core', 'budget_driven': True}
+
+        # 3) 模拟压缩失败 1 次进入等待重试 -> 绝不重新进入 budget 淘汰
+        experience_budget.record_failure(executor._experience_budget_failures, store, 'stone', t2, 101.0, 60.0)
+        assert experience_budget.pending(store, 'stone', failures=executor._experience_budget_failures,
+                                         now=110.0, stalls=executor._experience_budget_stalls) is None
+
+        # 4) 连续失败 3 次达上限 -> 仍不重进 budget 淘汰该对象
+        experience_budget.record_failure(executor._experience_budget_failures, store, 'stone', t2, 170.0, 60.0)
+        experience_budget.record_failure(executor._experience_budget_failures, store, 'stone', t2, 240.0, 60.0)
+        assert experience_budget.pending(store, 'stone', failures=executor._experience_budget_failures,
+                                         now=500.0, stalls=executor._experience_budget_stalls) is None
+        assert len(budget_calls) == 1
+        assert len(store.situation_experiences('stone', 'person', 'p-core')) == 1
+
+        # 5) 随后该对象新增一条经验 -> 指纹变化自动解除旧失败退避，立即重走 tier 而非 budget
+        _seed_entry(store, 'stone', 'person', 'p-core', '新补充：周五前对齐测试结果。',
+                    entry_id='e-c2', source_id='s-c2', at=600.0, revision=2)
+        t_after = experience_budget.pending(store, 'stone', failures=executor._experience_budget_failures,
+                                            now=600.0, stalls=executor._experience_budget_stalls)
+        assert t_after == {'kind': 'tier', 'scope': 'person', 'key': 'p-core', 'budget_driven': True}
+        assert len(budget_calls) == 1
+
+
+def test_self_budget_o0_and_entry_retire_order_independent(tmp_path):
+    results = []
+    for idx, reverse in enumerate((False, True)):
+        sub = tmp_path / f'case_{idx}'
+
+        def respond(payload, request, _reverse=reverse):
+            minor = next(c['id'] for c in payload['候选列表'] if c['id'] != 'O0' and '次要风格' in c['要点'])
+            decs = [
+                {'id': 'O0', 'action': 'compress_l3', 'reason': '保留核心原则并压到 300 字档。'},
+                {'id': minor, 'action': 'retire', 'reason': '淘汰次要风格观察。'},
+            ]
+            if _reverse:
+                decs.reverse()
+            return {'decisions': decs}
+
+        executor, store, _, _ = _make_executor(sub, respond)
+        _seed_entry(store, 'stone', 'self', 'stone', '核心原则：涉及身份辨认须先核对本人确认，不凭外观定名。' * 8,
+                    entry_id='core-1', source_id='sc1', at=300.0)
+        _seed_entry(store, 'stone', 'self', 'stone', '核心原则：涉及时间约定须区分长期规律与临时例外。' * 8,
+                    entry_id='core-2', source_id='sc2', at=200.0)
+        _seed_entry(store, 'stone', 'self', 'stone', '次要风格：寒暄语气可略轻快。' * 4,
+                    entry_id='minor-1', source_id='sm1', at=100.0, brief='次要风格观察')
+        with override_snapshot({'EXPERIENCE_SELF_BUDGET_BYTES': 500}):
+            task = experience_budget.pending_budget(store, 'stone')
+            res = executor._execute_experience_budget('stone', task, 100.0)
+            nxt = experience_budget.pending(store, 'stone', stalls=executor._experience_budget_stalls)
+            remaining_ids = sorted(r['entry_id'] for r in store.situation_experiences('stone', 'self', 'stone'))
+            results.append((res['retired'], res['compressed'], res['stale_skipped'], nxt, remaining_ids))
+    assert results[0] == results[1]
+    assert results[0][0] == ['minor-1']
+    assert results[0][1] == [{'key': 'stone', 'max_chars': 300}]
+    assert results[0][2] == []
+    assert results[0][3] == {'kind': 'tier', 'scope': 'self', 'key': 'stone', 'budget_driven': True}
+    assert results[0][4] == ['core-1', 'core-2']
+
+
+def test_stale_budget_does_not_stall_future_scheduling(tmp_path):
+    store_holder = {}
+
+    def respond(payload, request):
+        # 270B 决定淘汰期间插入一条新经验，总字节升至 >270B（仍 > 256B 预算）
+        _seed_entry(store_holder['store'], 'stone', 'person', 'p-race', '新增重要约定。',
+                    entry_id='e-race-new', source_id='s-race-new', at=200.0, revision=2)
+        target_id = payload['候选列表'][0]['id']
+        return {'decisions': [{'id': target_id, 'action': 'retire', 'reason': '旧快照淘汰决定。'}]}
+
+    executor, store, _, _ = _make_executor(tmp_path, respond)
+    store_holder['store'] = store
+    _seed_entry(store, 'stone', 'person', 'p-race', '旧' * 90, entry_id='e-race-old', source_id='s-race-old', at=100.0)
+    with override_snapshot({'EXPERIENCE_PERSON_BUDGET_BYTES': 256, 'EXPERIENCE_PERSON_MAX_OBJECTS': 0}):
+        task = experience_budget.pending(store, 'stone', stalls=executor._experience_budget_stalls)
+        assert task == {'kind': 'budget', 'scope': 'person', 'key': 'person'}
+        res = executor._execute_experience_budget('stone', task, 100.0)
+        assert res['status'] == 'stale'
+        assert res['retired'] == []
+        # 绝不能因并发失效写入 stalls 暂停，下一次空闲必须能重新调度判断新材料
+        assert ('stone', 'person') not in executor._experience_budget_stalls
+        nxt = experience_budget.pending(store, 'stone', stalls=executor._experience_budget_stalls)
+        assert nxt == {'kind': 'budget', 'scope': 'person', 'key': 'person'}

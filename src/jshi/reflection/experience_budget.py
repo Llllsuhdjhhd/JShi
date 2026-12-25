@@ -249,11 +249,77 @@ def scope_state_fingerprint(usage: dict) -> str:
     return sha256(_encode(payload).encode('utf-8')).hexdigest()
 
 
-def _in_backoff(failures: dict | None, key: tuple, now: float) -> bool:
+def _in_backoff(
+    failures: dict | None,
+    key: tuple,
+    now: float,
+    *,
+    fingerprint: str | None = None,
+) -> bool:
     if not failures:
         return False
-    count, until = failures.get(key, (0, 0.0))
+    entry = failures.get(key)
+    if entry is None:
+        return False
+    if len(entry) == 3:
+        count, until, recorded_fp = entry
+    else:
+        count, until = entry
+        recorded_fp = ''
+    # 对象已有新经验变化（指纹不同）时，自动解除旧版本上的失败退避。
+    if fingerprint is not None and recorded_fp and recorded_fp != fingerprint:
+        return False
     return count >= MAX_FAILURES or now < until
+
+
+def record_failure(
+    failures: dict,
+    store,
+    subject: str,
+    task: dict,
+    now: float,
+    backoff: float,
+) -> None:
+    """记录预算/压缩失败退避；对 tier 任务同时绑定当前对象指纹以便新经验到达时自动恢复。"""
+    key = (subject, task['kind'], task['scope'], task['key'])
+    entry = failures.get(key)
+    count = int(entry[0]) if entry else 0
+    fp = ''
+    if task.get('kind') == 'tier':
+        with store.connect() as db:
+            entries = active_entries(store, db, subject, task['scope'], task['key'])
+            fp = active_fingerprint(entries) if entries else ''
+    failures[key] = (count + 1, now + backoff, fp)
+
+
+def _unresolved_budget_compressions(store, subject: str, scope: str) -> dict[str, dict]:
+    """返回已由预算下达压缩上限（max_chars > 0）但尚未落地新鲜视图的对象（含退避中/失败上限）。"""
+    pending_map: dict[str, dict] = {}
+    with store.connect() as db:
+        for key in _owner_keys(db, subject, scope):
+            entries = active_entries(store, db, subject, scope, key)
+            if not entries:
+                continue
+            view = _load_view_row(db, subject, scope, key)
+            max_chars = int(view.get('max_chars') or 0) if view else 0
+            if max_chars <= 0:
+                continue
+            fp = active_fingerprint(entries)
+            if _needs_view(entries, view, fp):
+                pending_map[key] = {'max_chars': max_chars, 'fingerprint': fp}
+    return pending_map
+
+
+def _projected_usage(usage: dict, unresolved_keys: set[str]) -> tuple[int, int]:
+    """对等待压缩恢复的对象按已下达的 max_chars 预估字节占用，避免把技术失败当成无压缩余地。"""
+    total = 0
+    for obj in usage.get('objects', ()):
+        if obj['key'] in unresolved_keys and int(obj.get('max_chars') or 0) > 0:
+            total += min(int(obj['bytes']), int(obj['max_chars']) * 3)
+        else:
+            total += int(obj['bytes'])
+    budget_bytes = int(usage.get('budget_bytes') or 0)
+    return total, max(0, total - budget_bytes)
 
 
 def pending_budget_compression(
@@ -270,8 +336,6 @@ def pending_budget_compression(
     with store.connect() as db:
         for current_scope in scopes:
             for key in _owner_keys(db, subject, current_scope):
-                if _in_backoff(failures, (subject, 'tier', current_scope, key), now):
-                    continue
                 entries = active_entries(store, db, subject, current_scope, key)
                 if not entries:
                     continue
@@ -280,6 +344,8 @@ def pending_budget_compression(
                 if max_chars <= 0:
                     continue
                 fp = active_fingerprint(entries)
+                if _in_backoff(failures, (subject, 'tier', current_scope, key), now, fingerprint=fp):
+                    continue
                 if _needs_view(entries, view, fp):
                     return {'kind': 'tier', 'scope': current_scope, 'key': key, 'budget_driven': True}
     return None
@@ -300,6 +366,17 @@ def pending_budget(
         usage = scope_usage(store, subject, scope)
         if not usage['over_budget']:
             continue
+        unresolved = _unresolved_budget_compressions(store, subject, scope)
+        if unresolved:
+            unresolved_keys = set(unresolved)
+            projected_bytes, _ = _projected_usage(usage, unresolved_keys)
+            # 若已有待完成压缩足以覆盖当前字节超额，绝不因压缩失败/退避而再次触发淘汰。
+            if not usage['over_objects'] and projected_bytes <= usage['budget_bytes']:
+                continue
+            if scope != 'self':
+                eligible = [obj for obj in usage['objects'] if obj['key'] not in unresolved_keys]
+                if not eligible:
+                    continue
         stall = (stalls or {}).get((subject, scope))
         if stall and stall.get('state_fp') == scope_state_fingerprint(usage):
             continue
@@ -312,12 +389,12 @@ def pending_view(store, subject: str, *, failures: dict | None = None, now: floa
     with store.connect() as db:
         for scope in SCOPES:
             for key in _owner_keys(db, subject, scope):
-                if _in_backoff(failures, (subject, 'tier', scope, key), now):
-                    continue
                 entries = active_entries(store, db, subject, scope, key)
                 if not entries:
                     continue
                 fp = active_fingerprint(entries)
+                if _in_backoff(failures, (subject, 'tier', scope, key), now, fingerprint=fp):
+                    continue
                 view = _load_view_row(db, subject, scope, key)
                 if _needs_view(entries, view, fp):
                     return {'kind': 'tier', 'scope': scope, 'key': key}
@@ -620,13 +697,34 @@ def _run_budget(executor, subject: str, task: dict) -> dict:
             'pending_compression': False,
             'state_fingerprint': scope_state_fingerprint(usage),
         }
+    unresolved = _unresolved_budget_compressions(store, subject, scope)
+    unresolved_keys = set(unresolved)
+    projected_bytes, projected_excess = _projected_usage(usage, unresolved_keys)
+    if unresolved and not usage['over_objects'] and projected_bytes <= usage['budget_bytes']:
+        return {
+            'status': 'pending_compression',
+            'scope': scope,
+            'before_bytes': usage['used_bytes'],
+            'after_bytes': usage['used_bytes'],
+            'over_budget_after': usage['over_budget'],
+            'made_progress': False,
+            'stale_skipped': [],
+            'retired': [],
+            'compressed': [],
+            'pending_compression': True,
+            'state_fingerprint': scope_state_fingerprint(usage),
+        }
     limit = int(param('EXPERIENCE_BUDGET_CANDIDATES'))
     mapping: dict[str, dict] = {}
     candidates: list[dict] = []
     if scope == 'self':
         self_obj = usage['objects'][0] if usage['objects'] else None
         entries = self_obj['entries'] if self_obj else []
-        o0_compress = _valid_compress_actions(self_obj['chars'], self_obj['max_chars']) if self_obj else ()
+        self_pending_comp = bool(self_obj and self_obj['key'] in unresolved_keys)
+        o0_compress = (
+            _valid_compress_actions(self_obj['chars'], self_obj['max_chars'])
+            if (self_obj and not self_pending_comp) else ()
+        )
         if self_obj and o0_compress:
             o0_allowed = ('keep', *o0_compress)
             mapping['O0'] = {
@@ -673,13 +771,29 @@ def _run_budget(executor, subject: str, task: dict) -> dict:
         budget_info = {
             '范围': SCOPE_LABELS[scope],
             '当前总字节': usage['used_bytes'],
+            '预估压缩后字节': projected_bytes if unresolved else usage['used_bytes'],
             '字节上限': usage['budget_bytes'],
-            '至少需腾出字节': usage['excess_bytes'],
+            '至少需腾出字节': projected_excess if unresolved else usage['excess_bytes'],
             '当前条目数': len(entries),
             '需腾出对象名额': 0,
         }
     else:
-        picked = _select_candidates(usage['objects'], limit)
+        eligible = [obj for obj in usage['objects'] if obj['key'] not in unresolved_keys]
+        if not eligible:
+            return {
+                'status': 'pending_compression',
+                'scope': scope,
+                'before_bytes': usage['used_bytes'],
+                'after_bytes': usage['used_bytes'],
+                'over_budget_after': usage['over_budget'],
+                'made_progress': False,
+                'stale_skipped': [],
+                'retired': [],
+                'compressed': [],
+                'pending_compression': True,
+                'state_fingerprint': scope_state_fingerprint(usage),
+            }
+        picked = _select_candidates(eligible, limit)
         for idx, obj in enumerate(picked, 1):
             code = f'O{idx}'
             compress_actions = _valid_compress_actions(obj['chars'], obj['max_chars'])
@@ -702,8 +816,9 @@ def _run_budget(executor, subject: str, task: dict) -> dict:
         budget_info = {
             '范围': SCOPE_LABELS[scope],
             '当前总字节': usage['used_bytes'],
+            '预估压缩后字节': projected_bytes if unresolved else usage['used_bytes'],
             '字节上限': usage['budget_bytes'],
-            '至少需腾出字节': usage['excess_bytes'],
+            '至少需腾出字节': projected_excess if unresolved else usage['excess_bytes'],
             '当前对象数': usage['active_objects'],
             '对象数上限': usage['max_objects'] if usage['max_objects'] > 0 else '不限',
             '至少需腾出对象名额': usage['excess_objects'],
@@ -764,45 +879,57 @@ def _run_budget(executor, subject: str, task: dict) -> dict:
     applied = {'retired': [], 'compressed': [], 'stale_skipped': []}
     with store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
+        # 先基于同一初始快照统一核验全部决策，再按规范顺序落库（先单条淘汰、后整体压缩），
+        # 避免模型返回顺序不同导致同批自身淘汰把自己随后的整体压缩误判为外部并发修改。
+        verified_entries: list[tuple[dict, dict]] = []
+        verified_objects: list[tuple[dict, dict]] = []
         for item in effective_decisions:
-            action = item['action']
-            reason = item['reason']
             ref = mapping[item['id']]
             if ref['type'] == 'self_entry':
-                # 并发一致性检查：模型思考期间条目若已变更或消失，跳过以免误删。
                 if not _self_entry_matches(db, subject, ref):
                     applied['stale_skipped'].append(ref.get('entry_id') or item['id'])
                     continue
-                content = ref['content']
+                verified_entries.append((item, ref))
+            else:
+                obj = ref['obj']
+                owner_key = obj['key']
+                current_entries = active_entries(store, db, subject, scope, owner_key)
+                if active_fingerprint(current_entries) != obj['fingerprint']:
+                    applied['stale_skipped'].append(owner_key)
+                    continue
+                verified_objects.append((item, ref))
+
+        self_retired_any = False
+        for item, ref in verified_entries:
+            content = ref['content']
+            db.execute(
+                'DELETE FROM situation_experiences WHERE subject=? AND scope=? AND scope_key=? AND content=?',
+                (subject, 'self', subject, content),
+            )
+            if ref.get('entry_id'):
                 db.execute(
-                    'DELETE FROM situation_experiences WHERE subject=? AND scope=? AND scope_key=? AND content=?',
-                    (subject, 'self', subject, content),
+                    """UPDATE experience_versions SET disposition='pruned', valid_until=?
+                       WHERE subject=? AND scope=? AND scope_key=? AND entry_id=? AND disposition='active'""",
+                    (now, subject, 'self', subject, ref['entry_id']),
                 )
-                if ref.get('entry_id'):
-                    db.execute(
-                        """UPDATE experience_versions SET disposition='pruned', valid_until=?
-                           WHERE subject=? AND scope=? AND scope_key=? AND entry_id=? AND disposition='active'""",
-                        (now, subject, 'self', subject, ref['entry_id']),
-                    )
-                else:
-                    db.execute(
-                        """UPDATE experience_versions SET disposition='pruned', valid_until=?
-                           WHERE subject=? AND scope=? AND scope_key=? AND content=? AND disposition='active'""",
-                        (now, subject, 'self', subject, content),
-                    )
+            else:
                 db.execute(
-                    "UPDATE experience_views SET source_fingerprint='' WHERE subject=? AND scope=? AND scope_key=?",
-                    (subject, 'self', subject),
+                    """UPDATE experience_versions SET disposition='pruned', valid_until=?
+                       WHERE subject=? AND scope=? AND scope_key=? AND content=? AND disposition='active'""",
+                    (now, subject, 'self', subject, content),
                 )
-                applied['retired'].append(ref.get('entry_id') or content[:20])
-                continue
+            db.execute(
+                "UPDATE experience_views SET source_fingerprint='' WHERE subject=? AND scope=? AND scope_key=?",
+                (subject, 'self', subject),
+            )
+            applied['retired'].append(ref.get('entry_id') or content[:20])
+            self_retired_any = True
+
+        for item, ref in verified_objects:
+            action = item['action']
+            reason = item['reason']
             obj = ref['obj']
             owner_key = obj['key']
-            # 并发一致性检查：模型思考期间该对象若有新经验或修订，严禁按旧决定删除或改写视图。
-            current_entries = active_entries(store, db, subject, scope, owner_key)
-            if active_fingerprint(current_entries) != obj['fingerprint']:
-                applied['stale_skipped'].append(owner_key)
-                continue
             if action == 'retire':
                 db.execute(
                     'DELETE FROM situation_experiences WHERE subject=? AND scope=? AND scope_key=?',
@@ -829,6 +956,30 @@ def _run_budget(executor, subject: str, task: dict) -> dict:
                 cap = target_caps[action]
                 view = _load_view_row(db, subject, scope, owner_key)
                 short_tier = action.removeprefix('compress_')
+                if ref['type'] == 'self_view' and self_retired_any:
+                    remaining_entries = active_entries(store, db, subject, 'self', owner_key)
+                    if not remaining_entries:
+                        db.execute(
+                            'DELETE FROM experience_views WHERE subject=? AND scope=? AND scope_key=?',
+                            (subject, 'self', owner_key),
+                        )
+                        continue
+                    if view is not None:
+                        db.execute(
+                            """UPDATE experience_views SET max_chars=?, source_fingerprint='', entry_count=?
+                               WHERE subject=? AND scope=? AND scope_key=?""",
+                            (cap, len(remaining_entries), subject, 'self', owner_key),
+                        )
+                    else:
+                        db.execute(
+                            """INSERT INTO experience_views(
+                                subject, scope, scope_key, l0, l1, l2, l3, l4, max_chars,
+                                source_fingerprint, source_ids, entry_count, updated_at, last_used_at
+                            ) VALUES(?,?,?,'','','','','',?,'','[]',?,?,0)""",
+                            (subject, 'self', owner_key, cap, len(remaining_entries), now),
+                        )
+                    applied['compressed'].append({'key': owner_key, 'max_chars': cap})
+                    continue
                 fresh = bool(view and view.get('source_fingerprint') == obj['fingerprint'])
                 candidate_text = ''
                 if fresh:
