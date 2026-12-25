@@ -890,8 +890,19 @@ class ReflectionMemoryStore:
             for item in due:
                 if not evaluation_enabled(item) or (item['stage'] == 'waiting'
                         and not self._sample(item, json.loads(item['outcome']))):
-                    db.execute("UPDATE observations SET stage='done',recheck=0 WHERE id=? AND subject=? "
-                               "AND stage=? AND outcome=?", (item['id'], subject, item['stage'], item['outcome']))
+                    outcome_data = json.loads(item['outcome'])
+                    if not evaluation_enabled(item):
+                        if item['run_id'] and item['status'] in ('disabled', 'empty_query'):
+                            skip_reason = item['status']
+                        elif item['run_id'] and json.loads(item['details']).get('mode') == 1:
+                            skip_reason = 'shadow'
+                        else:
+                            skip_reason = 'disabled'
+                    else:
+                        skip_reason = 'not_sampled'
+                    outcome_data['evaluation_skipped'] = skip_reason
+                    db.execute("UPDATE observations SET stage='done',recheck=0,outcome=? WHERE id=? AND subject=? "
+                               "AND stage=? AND outcome=?", (dump(outcome_data), item['id'], subject, item['stage'], item['outcome']))
                 elif not slots:
                     continue  # retain overdue originals, including those awaiting a recheck
                 elif item['stage'] == 'waiting':
@@ -914,10 +925,12 @@ class ReflectionMemoryStore:
                              "AND (?=0 OR stage!='evaluate' OR recheck=1 OR inquiry!='{}') "
                              "AND (?=0 OR stage!='evaluate' OR recheck=1 OR run_id='' "
                              "OR coalesce(json_extract(details,'$.assembly'),'{}')='{}' OR json_extract(inquiry,'$.done')=1) "
-                             "ORDER BY stage='evaluate', CASE WHEN stage!='evaluate' THEN id END, "
+                             "ORDER BY CASE WHEN retry_count>=? THEN 2 WHEN retry_after>? THEN 1 ELSE 0 END, "
+                             "stage='evaluate', CASE WHEN stage!='evaluate' THEN id END, "
                              f"created {order}, id {order} LIMIT 1)",
                              (subject, *self._local, int(self.discovery_supported), int(force), now,
-                              backlog.MAX_ATTEMPTS, int(continuing), int(skip_inquiry))).fetchone()
+                              backlog.MAX_ATTEMPTS, int(continuing), int(skip_inquiry),
+                              backlog.MAX_ATTEMPTS, now)).fetchone()
         return dict(row) if row else None
 
     @contextmanager
@@ -947,9 +960,20 @@ class ReflectionMemoryStore:
                     db.execute('UPDATE insights SET last_used=? WHERE subject=? AND id=?',
                                (time.time(), subject, ident.removeprefix('insight:')))
 
-    def finish_stage(self, observation, stage):
+    def finish_stage(self, observation, stage, *, skip_reason='', outcome_updates=None):
         with self.connect() as db:
-            db.execute('UPDATE observations SET stage=?,retry_count=0,retry_after=0 WHERE id=?', (stage, observation))
+            if not skip_reason and not outcome_updates:
+                db.execute('UPDATE observations SET stage=?,retry_count=0,retry_after=0 WHERE id=?', (stage, observation))
+                return
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT outcome FROM observations WHERE id=?', (observation,)).fetchone()
+            outcome = json.loads(row[0] or '{}') if row else {}
+            if skip_reason:
+                outcome['evaluation_skipped'] = skip_reason
+            if isinstance(outcome_updates, dict):
+                outcome.update(outcome_updates)
+            db.execute('UPDATE observations SET stage=?,outcome=?,retry_count=0,retry_after=0 WHERE id=?',
+                       (stage, dump(outcome), observation))
 
     def set_proposals(self, observation, items):
         with self.connect() as db:
@@ -1338,11 +1362,26 @@ class ReflectionMemoryStore:
             return db.execute('INSERT INTO thought_jobs(subject,mode,payload,theme,created) VALUES(?,?,?,?,?)',
                               (subject, mode, dump(payload), theme, time.time())).lastrowid
 
-    def pending_thought(self, subject, *, skip_inquiry=False):
+    def pending_thought(self, subject, *, skip_inquiry=False, now=None, force=False):
+        stamp = time.time() if now is None else now
+        deferred = None
         with self.connect() as db:
-            row = db.execute("SELECT * FROM thought_jobs WHERE subject=? AND done=0 AND mode!='six_questions' "
-                             "AND (?=0 OR mode!='inquiry') ORDER BY id LIMIT 1", (subject, int(skip_inquiry))).fetchone()
-        return dict(row) if row else None
+            rows = db.execute("SELECT * FROM thought_jobs WHERE subject=? AND done=0 AND mode!='six_questions' "
+                              "AND (?=0 OR mode!='inquiry') ORDER BY id", (subject, int(skip_inquiry))).fetchall()
+        for row in rows:
+            try:
+                payload = json.loads(row['payload'] or '{}')
+            except (TypeError, ValueError):
+                payload = {}
+            retries = int(payload.get('retries', 0) or 0) if isinstance(payload, dict) else 0
+            if retries >= backlog.MAX_ATTEMPTS:
+                continue
+            retry_after = float(payload.get('retry_after', 0) or 0) if isinstance(payload, dict) else 0.0
+            if retry_after <= stamp:
+                return dict(row)
+            if deferred is None:
+                deferred = dict(row)
+        return deferred if force else None
 
     def finish_thought(self, ident):
         with self.connect() as db:

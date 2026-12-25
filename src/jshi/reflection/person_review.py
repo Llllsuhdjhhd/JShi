@@ -3,14 +3,21 @@ from . import experience_intake as intake
 from . import experience_updates as updates
 
 
-def pending(executor, subject, *, reflection_only=False):
+def pending(executor, subject, *, reflection_only=False, failures=None, now=None):
+    import time as _time
+    stamp = _time.time() if now is None else now
+    def is_blocked(pair):
+        if not failures:
+            return False
+        count, until = failures.get((subject, pair[0], pair[1]), (0, 0.0))
+        return count >= 3 or stamp < until
     namespace = getattr(getattr(executor.process, 'activity_ledger', None), 'memory_namespace', None)
     portrait_origin = 'portrait:' + namespace if namespace else 'portrait'
     with executor.store.connect() as db:
         cursor = db.execute("""select coalesce(max(seq),0) from person_review_receipts
                                where subject=? and origin=?""", (subject, portrait_origin)).fetchone()[0]
     candidates = []
-    reflection = intake.pending_reflection(executor.store, subject)
+    reflection = intake.pending_reflection(executor.store, subject, skip=is_blocked)
     if reflection:
         candidates.append(reflection)
     reader = getattr(getattr(executor.process, 'long_term_experience', None), 'next_portrait_review', None)
@@ -31,6 +38,12 @@ def pending(executor, subject, *, reflection_only=False):
                 cursor = portrait['seq']
                 continue
             portrait = dict(portrait, receipt_origin=portrait_origin)
+        pair = (portrait.get('scope','person'), portrait.get('owner',portrait['person']))
+        if is_blocked(pair):
+            if portrait['seq'] <= cursor:
+                raise ValueError('人物修订序号没有前进')
+            cursor = portrait['seq']
+            continue
         candidates.append(portrait)
         break
     if candidates:

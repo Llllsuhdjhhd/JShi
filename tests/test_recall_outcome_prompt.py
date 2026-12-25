@@ -18,7 +18,8 @@ from tests.test_recall_inquiry import record
 def review(tmp_path):
     store = ReflectionMemoryStore(tmp_path/'reflection_memory.sqlite3')
     process = SimpleNamespace(repository=SubjectRepository(tmp_path/'subject.sqlite3'),
-        activity_ledger=SimpleNamespace(list_experiences=lambda subject: ()))
+        activity_ledger=SimpleNamespace(list_experiences=lambda subject: ()),
+        activity_close=SimpleNamespace(close=lambda *a, **k: None))
     requests = []
 
     def capture(request):
@@ -60,7 +61,7 @@ def test_readable_outcome_keeps_then_and_later_separate(review, mode):
     later = SimpleNamespace(occurred_at=datetime.fromtimestamp(task['created']+2, timezone.utc),
         subject_id='stone', output_kind='external_input', actor_kind='external', actor_object_id='OBJ-ALICE',
         text_raw='不是的，已改三点了。', state_delta={}, source_ids=('private-activity',),
-        segment_id='private-segment')
+        segment_id='private-segment', provenance={})
     worker.process.activity_ledger.list_experiences = lambda subject: [later,
         SimpleNamespace(**{**vars(later), 'actor_object_id':'OBJ-BOB','text_raw':'不要混入他人的话'})]
     materials = worker.materials('stone', task, reprocess=mode == 'reprocess')

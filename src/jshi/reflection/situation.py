@@ -9,8 +9,8 @@ from . import experience_updates as updates
 
 FILTER = {"journey": "process_id", "place": "place_id", "person": "person_id"}
 LABEL = {"journey": "行程或连续过程", "place": "地点", "person": "人物", "self": "匠石自身"}
-TASK = {"journey": "按经历的先后提炼下次仍有用的认识。有空间依据时，回顾我怎样弄清所处位置、周围布局或移动中的变化。地点尚未命名，也可以记下这段过程中已熟悉的空间特征。有独立依据的空间收获单独成条。人物称呼按当时已知的程度讲述。",
-        "place": "提炼再次置身此处值得知道的事：空间怎样使用，有谁在这里活动，人们怎样合作，哪些安排、路线或重要变化影响下次行动。人物和地点都须有同段归属，区分某次遇见与经常如此。判断 impact 时用所引材料说清发生了什么后果，例如通道受阻后改了路线。一次入镜的衣着、姿态、身边物品或门的开合，若只说明当时看到了什么，就合并为 skip。多帧看到同一件事仍是一次经历。",
+TASK = {"journey": "按经历的先后提炼下次仍有用的认识。有空间依据时，回顾我怎样弄清所处位置、周围布局或移动中的变化。地点尚未命名，也可以记下这段过程中已熟悉的空间特征。有独立依据的空间收获单独成条。人物称呼按当时已知的程度讲述。若经验正文写入具体人名，所引每一条 sources 的「本段已确认的人物」都须包含该人，否则不要写实名或拆成两条。",
+        "place": "提炼再次置身此处值得知道的事：空间怎样使用，有谁在这里活动，人们怎样合作，哪些安排、路线或重要变化影响下次行动。人物和地点都须有同段归属，区分某次遇见与经常如此。判断 impact 时用所引材料说清发生了什么后果，例如通道受阻后改了路线。一次入镜的衣着、姿态、身边物品或门的开合，若只说明当时看到了什么，就合并为 skip。多帧看到同一件事仍是一次经历。若经验正文写入具体人名，所引每一条 sources 的「本段已确认的人物」都须包含该人；引用「未提供实名归属」的 E 时，即使其原文提到人名，该条正文也不得写实名，请把纯空间特征与含实名的人物在场经验拆成两条。",
         "self": "只回顾我自己的判断和行动。写清我在什么条件下容易怎样判断，发生了什么后果，下次可怎样处理，什么例外会改变做法。区分偶发失误与稳定习惯。提炼可跨交谈对象使用的认识，去掉具体人物、私密事项、时间和地点细节；离开这些细节就不成立的，选 skip。",
         "person": "提炼我逐渐怎样认识这个人：共同经历、关系、在意的事、表达方式、默契、边界、怎样合作、何时需要重新确认。保留本人介绍和例外的适用条件。用新依据补充、质疑、修正或撤回旧经验。"}
 
@@ -94,6 +94,25 @@ def _materials(rows, scope, key, profiles, archive, *, portrait=None):
                '本轮任务':TASK[scope], '过程材料':[], '旧经验':{}}
     if portrait:
         payload['本版人物经验（供对照）'] = portrait
+    batch_people = {p for r in rows for p in r['person_ids']}
+    place_label = place_name(key) if scope == 'place' else ''
+    def mentions_batch_person(changes):
+        if profiles is None or not batch_people:
+            return False
+        text = dump(changes)
+        if place_label:
+            text = text.replace(place_label, '')
+        for person in batch_people:
+            profile = profiles.get(person)
+            if not profile:
+                continue
+            for name in filter(None, (profile.label, *getattr(profile, 'aliases', ()))):
+                pattern = re.escape(name)
+                if name.isascii():
+                    pattern = r'(?<![a-z0-9_])' + pattern + r'(?![a-z0-9_])'
+                if re.search(pattern, text, re.IGNORECASE):
+                    return True
+        return False
     references = {}
     for row in rows:
         code = f'E{len(references)+1}'
@@ -112,7 +131,13 @@ def _materials(rows, scope, key, profiles, archive, *, portrait=None):
         if row['named_here']:
             entry['地点命名依据'] = '当事人在现场说明了此处的名称或归属'
         if scope in ('journey', 'place'):
-            entry['本段已确认的人物'] = list(filter(None,map(person_name,row['person_ids']))) or '未提供实名归属'
+            confirmed = list(filter(None,map(person_name,row['person_ids'])))
+            if confirmed:
+                entry['本段已确认的人物'] = confirmed
+            elif mentions_batch_person(row['changes']):
+                entry['本段已确认的人物'] = '未提供实名归属（引用本条时正文不得写实名，即使原文出现人名）'
+            else:
+                entry['本段已确认的人物'] = '未提供实名归属'
         if scope == 'journey':
             entry['本段已确认的地点'] = place_name(row['place_id']) or '未提供地点归属'
         payload['过程材料'].append(entry)
@@ -300,23 +325,29 @@ def review(executor, subject, task):
     return updates.commit(store,owner,base,revision,operations,generation=generation)
 
 
-def pending_process(executor, subject):
+def pending_process(executor, subject, *, failures=None, now=None):
     from . import person_review
     if getattr(getattr(executor.process, 'vision', None), 'field_organizer', None):
         # P80-70 owns the live field. This lane only consumes accepted reflection.
-        return person_review.pending(executor, subject, reflection_only=True)
+        return person_review.pending(executor, subject, reflection_only=True, failures=failures, now=now)
     with executor.store.connect() as db:
         last = db.execute('select lane from experience_review_turn where subject=?', (subject,)).fetchone()
     if last and last[0] == 'scene':
-        return person_review.pending(executor, subject) or _pending_scene(executor, subject)
-    return _pending_scene(executor, subject) or person_review.pending(executor, subject)
+        return (person_review.pending(executor, subject, failures=failures, now=now)
+                or _pending_scene(executor, subject, failures=failures, now=now))
+    return (_pending_scene(executor, subject, failures=failures, now=now)
+            or person_review.pending(executor, subject, failures=failures, now=now))
 
 
-def _pending_scene(executor, subject):
+def _pending_scene(executor, subject, *, failures=None, now=None):
+    import time as _time
+    stamp = _time.time() if now is None else now
     store = getattr(executor.process, "situation", None)
     if store is None:
         return None
     start = cursor = executor.store.situation_cursor(subject)
+    advance_to = start
+    blocked = False
     # Only advance past a row when ALL its overlapping scopes have been covered.
     # Review one scope per idle slot. A single rare stop in a long journey remains discoverable.
     for _ in range(24):
@@ -324,14 +355,24 @@ def _pending_scene(executor, subject):
         row = page[0] if page else None
         if not row:
             break
+        all_covered = True
         with executor.store.connect() as db:
             for kind, key in dict.fromkeys(_membership(row)):
                 covered = updates.checkpoint(db,(subject,kind,key))
                 if covered < row["revision"]:
-                    if cursor > start:
-                        executor.store.situation_cursor(subject, advance=cursor)
+                    all_covered = False
+                    if failures:
+                        count, until = failures.get((subject, kind, key), (0, 0.0))
+                        if count >= 3 or stamp < until:
+                            continue
+                    if advance_to > start:
+                        executor.store.situation_cursor(subject, advance=advance_to)
                     return {"scope": kind, "key": key}
         cursor = row["revision"]
-    if cursor > start:
-        executor.store.situation_cursor(subject, advance=cursor)
+        if not all_covered:
+            blocked = True
+        elif not blocked:
+            advance_to = cursor
+    if advance_to > start:
+        executor.store.situation_cursor(subject, advance=advance_to)
     return None

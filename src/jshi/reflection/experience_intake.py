@@ -72,7 +72,7 @@ def accepted_source(store, subject, row):
                 place=item.get('place_id') or '', sources=ids, material=item['content'])
 
 
-def pending_reflection(store, subject):
+def pending_reflection(store, subject, *, skip=()):
     """An entry can have several destinations. Consume each independently, with no additional queue."""
     with store.connect() as db:
         rows = db.execute("""SELECT i.id,i.created,i.payload,i.origin,o.value AS outlet FROM insights i, json_each(CASE WHEN json_valid(i.outlets) THEN i.outlets ELSE '[]' END) o
@@ -84,6 +84,10 @@ def pending_reflection(store, subject):
             ORDER BY i.created,i.id,o.key""", (subject,))
         for row in rows:
             if source := accepted_source(store, subject, row):
+                key = (source['scope'], source['owner'])
+                blocked = skip(key) if callable(skip) else (key in skip)
+                if blocked:
+                    continue
                 return source
 
 

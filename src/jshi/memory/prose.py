@@ -9,7 +9,7 @@ _DETECTION = re.compile(r'【(本地检测|视觉模块证据|本地画面位置
 _STAMP = r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)'
 _OBSERVATION = re.compile(rf'【环境观察 ({_STAMP})；描述依据 ({_STAMP}|尚未完成)；环境变化 [^】\n]+】')
 _NOTE = re.compile(r'【匠石(当时已有的现场认识|稍后对这份材料的理解)】[^·\n]+ · (.+)')
-_RECENT = re.compile(r'〔近期原文 \d{4}-\d\d-\d\d \d\d:\d\d(?:；(?:外部经历|梦境记录|内部记录))?〕')
+_RECENT = re.compile(r'〔(?:近期原文|原始经历) \d{4}-\d\d-\d\d \d\d:\d\d(?:；(?:外部经历|梦境记录|内部记录))?〕')
 _PENDING = {'尚未完成线上环境描述。', '尚未完成线上环境描述', '暂无描述', '描述尚未完成',
             '仅有本地视觉检测，尚未完成语义观察。'}
 _CURRENT = '匠石当时看到，'
@@ -73,7 +73,7 @@ def recalled_text(text):
         return text
     from jshi.memorycontrol.narrative import clean_recalled_text
     text = clean_recalled_text(text)
-    if '【' not in text and '〔近期原文' not in text:
+    if '【' not in text and '〔近期原文' not in text and '〔原始经历' not in text:
         return text
     lines = []
     visual = False

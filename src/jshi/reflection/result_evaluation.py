@@ -75,11 +75,15 @@ class ReflectionResultEvaluator:
             code = f'S{len(samples) + 1}'
             codes[code] = row['id']
             entry = {'id': code, 'content': item['content'], 'relation': item.get('relation', '')}
+            allowed_outlets = ['memory', 'personal_experience']
             actor = item.get('person_scope')
             if actor:
                 entry['person'] = actors.setdefault(actor, f'P{len(actors) + 1}')
+                allowed_outlets.append('person_experience')
             if item.get('place_id'):
                 entry['place'] = places.setdefault(item['place_id'], f'L{len(places) + 1}')
+                allowed_outlets.append('place_experience')
+            entry['allowed_outlets'] = allowed_outlets
             entry['sources'] = [sources.setdefault(ref, f'E{len(sources) + 1}') for ref in item['source_ids']]
             if item.get('evidence_excerpts'):
                 entry['excerpts'] = {sources[ref]: excerpt for ref, excerpt in item['evidence_excerpts'].items()}

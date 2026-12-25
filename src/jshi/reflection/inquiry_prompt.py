@@ -16,7 +16,7 @@ _STAGE = {
                   '包括失效或易误用的反例。不确定可以留空。',
 }
 
-_KINDS = {'recent': '近期记录', 'external': '过往经历', 'object_event_fact': '人物相关记录',
+_KINDS = {'recent': '原始经历', 'external': '过往经历', 'object_event_fact': '人物相关记录',
           'external_input': '对方原话', 'reflection_insight': '过去的理解，可修订',
           'recall_excerpt': '旧摘录，归属和版本待核实', 'fact': '事实记录', 'event': '经历'}
 _VALIDITY = {'superseded': '已有修订', 'withdrawn': '已撤回', 'disputed': '有争议', 'expired': '已失效'}
@@ -38,6 +38,8 @@ def clean_text(text, actor):
                   lambda m: '〔' + actor(m[1]) + '〕', text)
     text = _OBJECT.sub(lambda m: actor(m[0]), text)
     text = _TIME.sub(_time, text)
+    text = re.sub(r'〔近期原文 (\d{4}-\d\d-\d\d \d\d:\d\d(?:；(?:外部经历|梦境记录|内部记录))?)〕',
+                  r'〔原始经历 \1〕', text)
     text = re.sub(r'；环境变化 (none|unknown)】', lambda m: '，未见变化】' if m[1] == 'none' else '，变化未知】', text)
     return text.strip()
 

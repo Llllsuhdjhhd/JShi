@@ -521,3 +521,290 @@ def test_executor_backs_off_failing_situation_and_alternates_discovery_with_reca
         # Round 4: recall runs again while situation is in backoff (failing situation never starves recall)
         assert ex.tick('stone', busy=lambda: False, now=133.0) is True
         assert events[-1] == ('recall', 'run-1')
+
+
+def test_materials_prioritizes_visible_items_and_dedups_payload(tmp_path):
+    from jshi.subject.repository import SubjectRepository
+    repo = SubjectRepository(tmp_path / 'subject.sqlite3')
+    store = ReflectionMemoryStore(tmp_path / 'reflection_memory.sqlite3')
+    ex = ReflectionExecutor(
+        SimpleNamespace(repository=repo, activity_ledger=SimpleNamespace(list_experiences=lambda _s: ())),
+        SimpleNamespace(), store, SimpleNamespace(name='stub'),
+    )
+    try:
+        items = [
+            {'event_id': 'unshown-1', 'content': '甲' * 350, 'kind': 'recent'},
+            {'event_id': 'unshown-2', 'content': '乙' * 350, 'kind': 'recent'},
+            {'event_id': 'vis-1', 'content': '可见一', 'kind': 'recent'},
+            {'event_id': 'vis-1', 'content': '可见一重复', 'kind': 'recent'},
+            {'event_id': 'vis-2', 'content': '可见二', 'kind': 'recent'},
+        ]
+        task = {
+            'id': 1, 'subject': 'stone', 'query': '测试', 'object_id': '', 'created': 100.0,
+            'activity_id': 'act-1', 'run_id': 'run-1',
+            'details': json.dumps({'input_text': '测试'}),
+            'payload': json.dumps(items),
+            'outcome': json.dumps({'response_status': 'planned', 'model_visible_ids': ['vis-1', 'vis-2']}),
+        }
+        with override_snapshot({'REFLECTION_CONTEXT_CHARS': 1000}):
+            mat = ex.materials('stone', task)
+        ids = [e['event_id'] for e in mat['events']]
+        assert ids[:2] == ['vis-1', 'vis-2']
+        assert ids.count('vis-1') == 1
+        assert mat['partial'] is True
+    finally:
+        ex.close()
+
+
+def test_recall_evaluation_dedups_and_rejects_conflicting_duplicates():
+    from jshi.skill.base import SkillError
+    thought = RecallEvaluationThought(SimpleNamespace(name='stub'))
+    parsed = thought.parse({
+        'feedback': [
+            {'event_id': 'E1', 'judgment': 'neutral', 'reason': '首次'},
+            {'event_id': 'E1', 'judgment': 'neutral', 'reason': '重复但一致'},
+            {'event_id': 'E2', 'judgment': 'irrelevant', 'reason': '无关'},
+        ]
+    })
+    assert [f['event_id'] for f in parsed['feedback']] == ['E1', 'E2']
+    with pytest.raises(SkillError, match='conflicting duplicate recall feedback'):
+        thought.parse({
+            'feedback': [
+                {'event_id': 'E1', 'judgment': 'helpful', 'reason': '有帮助'},
+                {'event_id': 'E1', 'judgment': 'irrelevant', 'reason': '冲突'},
+            ]
+        })
+
+
+def test_evaluate_persists_three_bucket_feedback_summary_and_delivered_tags(tmp_path):
+    from jshi.models.prompt import build_user
+    from jshi.subject.repository import SubjectRepository
+    repo = SubjectRepository(tmp_path / 'subject.sqlite3')
+    store = ReflectionMemoryStore(tmp_path / 'reflection_memory.sqlite3')
+    with store.connect() as db:
+        db.execute(
+            "INSERT INTO observations(subject,query,object_id,payload,created,stage,run_id,activity_id,status,scope,details,outcome,deep_owner) "
+            "VALUES('stone','房间','p1',?,100.0,'evaluate','run-s','act-s','completed','[\"p1\"]',?,?,'legacy')",
+            (
+                json.dumps([
+                    {'event_id': 'e-vis1', 'content': '白墙房间', 'kind': 'recent'},
+                    {'event_id': 'e-vis2', 'content': '红色吊灯', 'kind': 'recent'},
+                    {'event_id': 'e-cand', 'content': '饮水机走廊', 'kind': 'recent'},
+                ]),
+                json.dumps({'input_text': '这是哪'}),
+                json.dumps({'response_status': 'planned', 'model_visible_ids': ['e-vis1', 'e-vis2'], 'delivery_status': 'played'}),
+            ),
+        )
+    seen_users = []
+
+    class Capture:
+        name = 'capture'
+
+        def generate(self, req):
+            seen_users.append(build_user(req))
+            return ModelResponse(model='capture', text=json.dumps({
+                'feedback': [
+                    {'event_id': 'E1', 'judgment': 'neutral', 'reason': '信息不足'},
+                    {'event_id': 'E3', 'judgment': 'irrelevant', 'reason': '未送入候选无关'},
+                ],
+                'coverage': 'thin', 'gap_query': '房间用途',
+                'needs_reprocess': False, 'reprocess_reason': '',
+            }))
+
+    ex = ReflectionExecutor(
+        SimpleNamespace(
+            repository=repo,
+            activity_ledger=SimpleNamespace(list_experiences=lambda _s: ()),
+            activity_close=SimpleNamespace(close=lambda *a, **k: None),
+        ),
+        SimpleNamespace(), store, Capture(),
+    )
+    try:
+        task = store.next_recall('stone')
+        ex.evaluate('stone', task)
+        assert '原始经历' in seen_users[0] and '近期原文' not in seen_users[0]
+        assert '已送入回答模型' in seen_users[0]
+        assert '未送入回答模型（仅召回候选）' in seen_users[0]
+        with store.connect() as db:
+            ev = json.loads(db.execute('SELECT evaluation FROM observations WHERE run_id=?', ('run-s',)).fetchone()[0])
+        summary = ev['feedback_summary']
+        assert summary['response_planned'] is True
+        assert summary['delivered_to_main'] == {
+            'total': 2, 'rated': 1, 'unrated': 1, 'omitted_from_review': 0,
+            'counts': {'helpful': 0, 'neutral': 1, 'irrelevant': 0, 'misleading': 0},
+        }
+        assert summary['recalled_not_delivered'] == {
+            'total': 1, 'rated': 1, 'unrated': 0,
+            'counts': {'helpful': 0, 'neutral': 0, 'irrelevant': 1, 'misleading': 0},
+        }
+        assert summary['missing_gap'] == {'coverage': 'thin', 'gap_query': '房间用途'}
+    finally:
+        ex.close()
+
+
+def test_skip_reasons_persisted_on_closed_observations(tmp_path):
+    from jshi.subject.repository import SubjectRepository
+    repo = SubjectRepository(tmp_path / 'subject.sqlite3')
+    store = ReflectionMemoryStore(tmp_path / 'reflection_memory.sqlite3')
+    with store.connect() as db:
+        db.execute(
+            "INSERT INTO observations(subject,query,object_id,payload,created,stage,run_id,activity_id,status,scope,details,outcome,deep_owner) "
+            "VALUES('stone','q','','[]',1.0,'waiting','r-dis','a-dis','disabled','[]','{}','{}','legacy')"
+        )
+        db.execute(
+            "INSERT INTO observations(subject,query,object_id,payload,created,stage,run_id,activity_id,status,scope,details,outcome,deep_owner) "
+            "VALUES('stone','q','','[]',1.0,'evaluate','r-wd','a-wd','completed','[]',?,'{}','legacy')",
+            (json.dumps({'input_text': '原话', 'input_revision': 'rev-wd'}),),
+        )
+        db.execute(
+            "INSERT INTO observations(subject,query,object_id,payload,created,stage,run_id,activity_id,status,scope,details,outcome,deep_owner) "
+            "VALUES('stone','q','','[]',1.0,'reprocess','r-rp','a-rp','completed','[]',?,'{}','legacy')",
+            (json.dumps({'input_text': '原话'}),),
+        )
+    store.withdrawal_policy.refs['stone'] = {'rev-wd'}
+    ex = ReflectionExecutor(
+        SimpleNamespace(
+            repository=repo,
+            activity_ledger=SimpleNamespace(list_experiences=lambda _s: ()),
+            activity_close=SimpleNamespace(close=lambda *a, **k: None),
+        ),
+        SimpleNamespace(), store, SimpleNamespace(name='stub'),
+    )
+    try:
+        task = store.next_recall('stone', now=100.0)
+        assert task and task['run_id'] == 'r-rp'
+        ex.reprocess('stone', task)
+        task2 = store.next_recall('stone', now=100.0)
+        assert task2 and task2['run_id'] == 'r-wd'
+        ex.evaluate('stone', task2)
+        with store.connect() as db:
+            rows = {r[0]: json.loads(r[1]) for r in db.execute('SELECT run_id, outcome FROM observations')}
+        assert rows['r-dis']['evaluation_skipped'] == 'disabled'
+        assert rows['r-wd']['evaluation_skipped'] == 'withdrawn'
+        assert rows['r-rp']['reprocess_skipped'] == 'no_reprocess_material'
+    finally:
+        ex.close()
+
+
+def test_allowed_outlets_and_situation_attribution_hints():
+    from jshi.reflection.result_evaluation import ReflectionResultEvaluator
+    from jshi.reflection.situation import _materials
+
+    captured = []
+    ev = ReflectionResultEvaluator()
+    sample = [
+        {'id': 'a', 'item': {'content': '仅通用', 'relation': 'r', 'source_ids': ['e1']}},
+        {'id': 'b', 'item': {'content': '有人物', 'relation': 'r', 'source_ids': ['e2'], 'person_scope': 'p1'}},
+        {'id': 'c', 'item': {'content': '有地点', 'relation': 'r', 'source_ids': ['e3'], 'place_id': 'L-room'}},
+        {'id': 'd', 'item': {'content': '都有', 'relation': 'r', 'source_ids': ['e4'], 'person_scope': 'p1', 'place_id': 'L-room'}},
+    ]
+    ev.compare(
+        sample, '', False,
+        lambda payload: (
+            captured.append(payload),
+            {
+                'ordered_ids': ['S1', 'S2', 'S3', 'S4'], 'standard': '',
+                'admit_ids': [], 'discard_ids': [], 'outlets': [],
+                'reasons': [{'id': f'S{i}', 'reason': '暂留'} for i in range(1, 5)],
+            },
+        )[1],
+    )
+    by_id = {s['id']: s['allowed_outlets'] for s in captured[0]['samples']}
+    assert by_id['S1'] == ['memory', 'personal_experience']
+    assert by_id['S2'] == ['memory', 'personal_experience', 'person_experience']
+    assert by_id['S3'] == ['memory', 'personal_experience', 'place_experience']
+    assert by_id['S4'] == ['memory', 'personal_experience', 'person_experience', 'place_experience']
+
+    profiles = {'p1': SimpleNamespace(label='lux', aliases=())}
+    rows = [
+        {
+            'revision': 1, 'process_id': 'proc', 'source': 'spoken_place', 'source_id': 's1',
+            'evidence': ['s1'], 'support_roots': ['s1'], 'occurred_at': 100.0,
+            'person_ids': [], 'place_id': '说话人的家#abc', 'changes': {'所处空间': 'lux说是他家'},
+            'historical': False, 'live': True, 'witnessed': True, 'named_here': True,
+        },
+        {
+            'revision': 2, 'process_id': 'proc', 'source': 'main_cognition', 'source_id': 's2',
+            'evidence': ['s2'], 'support_roots': ['s2'], 'occurred_at': 101.0,
+            'person_ids': ['p1'], 'place_id': '说话人的家#abc', 'changes': {'所处空间': 'lux确认是他家'},
+            'historical': False, 'live': True, 'witnessed': True, 'named_here': False,
+        },
+    ]
+    payload, _, _ = _materials(rows, 'place', '说话人的家#abc', profiles, {})
+    assert '不得写实名' in payload['过程材料'][0]['本段已确认的人物']
+    assert payload['过程材料'][1]['本段已确认的人物'] == ['lux']
+
+
+def test_inquiry_prompt_normalizes_legacy_recent_header_and_prose_accepts_both():
+    from jshi.memory.prose import recalled_text
+    assert inquiry_prompt._KINDS['recent'] == '原始经历'
+    cleaned = inquiry_prompt.clean_text('〔近期原文 2026-10-12 09:30；外部经历〕\n甲：你好。', lambda x: x)
+    assert cleaned == '〔原始经历 2026-10-12 09:30；外部经历〕\n甲：你好。'
+    assert recalled_text('〔原始经历 2026-12-17 21:01；外部经历〕') == ''
+    assert recalled_text('〔近期原文 2026-12-17 21:01；外部经历〕') == ''
+
+
+def test_failure_isolation_for_thought_jobs_situation_scopes_and_force_recall(tmp_path, monkeypatch):
+    from jshi.reflection import situation as situation_review
+    store = ReflectionMemoryStore(tmp_path / 'reflection_memory.sqlite3')
+    j1 = store.enqueue_thought('stone', 'review_behavior_result', {'proposals': [{'id': 'bad'}]}, 'bad-job')
+    j2 = store.enqueue_thought('stone', 'review_behavior_result', {'proposals': [{'id': 'good'}]}, 'good-job')
+    ex = ReflectionExecutor.__new__(ReflectionExecutor)
+    ex.process = SimpleNamespace(situation=None, vision=None)
+    ex.legacy = SimpleNamespace()
+    ex.store = store
+    ex.inner = SimpleNamespace(supported=False, mode=lambda: 0)
+    ex._lock = __import__('threading').Lock()
+    ex._stop = __import__('threading').Event()
+    ex._busy = lambda: False
+    ex._active_stop = None
+    ex._last_input = 0.0
+    ex._retry_after = {}
+    ex._resume_after = {}
+    ex._next_index = {}
+    ex._next_discovery = {'stone': 10**12}
+    ex._inquiry_resume = {}
+    ex._handoffs = set()
+    ex._situation_failures = {}
+    ex._experience_budget_failures = {}
+    ex._publish = lambda _s: {'status': 'unavailable'}
+    ex.audit = lambda *a, **kw: None
+    ex.checkpoint = lambda: None
+
+    seen_jobs = []
+    def fake_compare(subject, task):
+        seen_jobs.append(task['job_id'])
+        if task['job_id'] == j1:
+            raise ValueError('bad compare')
+        store.finish_thought(task['job_id'])
+
+    ex.compare = fake_compare
+    with override_snapshot({'REFLECTION_IDLE_SECONDS': 0, 'REFLECTION_INTERVAL_SECONDS': 10, 'REFLECTION_INQUIRY_ENABLED': 1}):
+        assert ex.tick('stone', busy=lambda: False, now=100.0) is False
+        assert 'stone' not in ex._retry_after
+        assert ex.tick('stone', busy=lambda: False, now=111.0) is True
+        assert seen_jobs == [j1, j2]
+
+    # next_recall(force=True) prefers healthy observation over failed one
+    with store.connect() as db:
+        db.execute(
+            "INSERT INTO observations(subject,query,object_id,payload,created,stage,run_id,activity_id,status,scope,details,outcome,deep_owner,retry_count,retry_after) "
+            "VALUES('stone','q','','[]',1.0,'compare','r-bad','a-bad','completed','[]','{}','{}','legacy',1,999.0)"
+        )
+        db.execute(
+            "INSERT INTO observations(subject,query,object_id,payload,created,stage,run_id,activity_id,status,scope,details,outcome,deep_owner,retry_count,retry_after) "
+            "VALUES('stone','q','','[]',2.0,'compare','r-good','a-good','completed','[]','{}','{}','legacy',0,0.0)"
+        )
+    assert store.next_recall('stone', now=100.0, force=True)['run_id'] == 'r-good'
+
+    # situation._pending_scene skips failing scope to return healthy scope without advancing past failed row
+    scene = SituationStore(tmp_path / 'scene.sqlite3')
+    r1 = scene.apply(scene.propose('stone', session_id='s', source='t', source_id='1', occurred_at=10,
+                                   changes={'布局': '左门'}, place_id='bad-place', evidence=['1']))
+    scene.apply(scene.propose('stone', session_id='s', source='t', source_id='2', occurred_at=11,
+                              changes={'布局': '右窗'}, place_id='good-place', evidence=['2']))
+    ex.process = SimpleNamespace(situation=scene, vision=None)
+    failures = {('stone', 'place', 'bad-place'): (3, 9999.0), ('stone', 'journey', r1['process_id']): (3, 9999.0)}
+    nxt = situation_review.pending_process(ex, 'stone', failures=failures, now=100.0)
+    assert nxt == {'scope': 'place', 'key': 'good-place'}
+    assert store.situation_cursor('stone') == 0

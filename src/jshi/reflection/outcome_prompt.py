@@ -16,16 +16,19 @@ def project(materials):
     speaker = '多人输入，按各句分别判断' if scene.get('mixed_speakers') else actor(materials.get('speaker'))
     references = {f'E{i}': e['event_id'] for i, e in enumerate(materials['events'], 1)}
     codes = {value: key for key, value in references.items()}
+    outcome = materials['main_cognition']
+    ratings = outcome.get('main_ratings') or {}
+    visible = outcome.get('model_visible_ids') or []
+    planned = outcome.get('response_status') == 'planned'
+    visible_set = set(visible) if planned else set()
     events = []
     for code, item in zip(references, materials['events']):
         events.append(dict(event_id=code, content=clean(inquiry.content(item)),
                            kind=item.get('kind'), occurred_at=inquiry._minute(item.get('occurred_at')),
                            speakers=[actor(i) for i in inquiry.speakers(item) if i],
                            person=actor(item.get('object_id')), role=item.get('query_object_role'),
-                           validity=item.get('validity')))
-    outcome = materials['main_cognition']
-    ratings = outcome.get('main_ratings') or {}
-    visible = outcome.get('model_visible_ids') or []
+                           validity=item.get('validity'),
+                           delivered=(item['event_id'] in visible_set) if planned else None))
     reported = [dict(ref=codes[item['ref']], used=item.get('used_in_reply'),
                      misleading=item.get('misleading'), relevance=item.get('relevance'))
                 for item in ratings.get('items', ()) if item.get('ref') in codes]
@@ -70,7 +73,7 @@ def render(packet):
         parts.append('这里只列出部分材料，不能据此推断其他材料不存在。')
     if not packet['events']:
         parts.append('没有可核对的候选事件。')
-    kinds = {'recent':'近期原文', 'external':'外部经历', 'reflection_insight':'可修订的自省认识',
+    kinds = {'recent':'原始经历', 'external':'外部经历', 'reflection_insight':'可修订的自省认识',
              'object_event_fact':'人物相关经历', 'fact':'经历', 'recall_excerpt':'旧摘录'}
     for e in packet['events']:
         if e['kind'] == 'later_user_statement':
@@ -79,6 +82,11 @@ def render(packet):
         else:
             kind = kinds.get(e['kind'], '记忆')
         tags = [e['event_id'], e['occurred_at'] or '发生时间未知', kind]
+        if e['kind'] != 'later_user_statement':
+            if e.get('delivered') is True:
+                tags.append('已送入回答模型')
+            elif e.get('delivered') is False:
+                tags.append('未送入回答模型（仅召回候选）')
         if e['speakers']:
             tags.append(participants(e['speakers'], packet['speaker'], e['person']))
         if e['person'] and e['person'] not in e['speakers']:

@@ -36,11 +36,24 @@ class RecallEvaluationThought(MemoryThought):
 
     def parse(self, data):
         value = super().parse(data)
-        value['feedback'] = [item for item in value['feedback'] if isinstance(item, dict)
-                             and isinstance(item.get('event_id'), str)
-                             and isinstance(item.get('judgment'), str)
-                             and item.get('judgment') in {'helpful', 'irrelevant', 'misleading', 'neutral'}
-                             and isinstance(item.get('reason'), str) and item['reason'].strip()]
+        deduped = []
+        seen = {}
+        for item in value['feedback']:
+            if not (isinstance(item, dict)
+                    and isinstance(item.get('event_id'), str)
+                    and isinstance(item.get('judgment'), str)
+                    and item.get('judgment') in {'helpful', 'irrelevant', 'misleading', 'neutral'}
+                    and isinstance(item.get('reason'), str) and item['reason'].strip()):
+                continue
+            eid = item['event_id']
+            judgment = item['judgment']
+            if eid in seen:
+                if seen[eid] != judgment:
+                    raise SkillError('conflicting duplicate recall feedback: ' + eid)
+                continue
+            seen[eid] = judgment
+            deduped.append(item)
+        value['feedback'] = deduped
         if not isinstance(value.get('coverage'), str) or value['coverage'] not in {'sufficient', 'thin', 'missing', 'unknown'}:
             value['coverage'] = 'unknown'
         value['gap_query'] = value.get('gap_query', '') if isinstance(value.get('gap_query', ''), str) else ''
@@ -59,6 +72,8 @@ class RecallEvaluationThought(MemoryThought):
 只有材料支持纠正旧认识、出现冲突或新的关系线索时才建议再加工；仅仅被召回或不相关不构成新认识。
 输出：
 输出 feedback 数组，每项 event_id、judgment(helpful/irrelevant/misleading/neutral)、reason。
+每个 event_id 最多评价一次，不重复；凡标注「已送入回答模型」的事件必须逐条评价，不遗漏；「未送入回答模型（仅召回候选）」的条目可按相关性评价，用于排查排序是否误淘汰。
+仅出现相同普通物件（如饮水机、白墙等）不足以证明是同一地点或支持结论；可能引起错误联想的标 misleading，仅局部相似但不足以支持判断的标 neutral，不要标 helpful。
 说明具体贡献或问题，主观判断保留不确定性。遗漏只能在理由中说明，不能编造事件 ID。理由中引用原话只用「」括起，不用英文双引号。
 可补充 coverage(sufficient/thin/missing/unknown)、gap_query、needs_reprocess(布尔)、reprocess_reason；缺乏依据时coverage为unknown，needs_reprocess为false。"""
     schema = {'type': 'object', 'properties': {'feedback': {'type': 'array', 'items': {
@@ -115,7 +130,7 @@ class PressureComparisonThought(MemoryThought):
     max_output_tokens = 6144
     instruction = """评价匠石这次看到的自省候选。S 是待选整理，P 是人物范围，L 是地点，E 是来源，R 是仍有效的整理记忆。代号仅在本次有效。来源相同不等于独立佐证。
 逐条看它比原经历多认识了什么，给出的依据支持到哪里，今后在哪种情境值得记住。个人经历本身的意义也可以构成理由。
-有具体用途且依据足够的放进 admit_ids，并在 outlets 为每条选一个或多个去处。memory 保存值得再想起的认识；personal_experience 保存匠石自身可借鉴的经验；person_experience 保存与该 P 相处的经验，仅有明确人物范围时可选；place_experience 仅用于有 L 依据的地点经验。仅选经验也可以。不要把一次交往概括为对方一贯如此。
+有具体用途且依据足够的放进 admit_ids，并在 outlets 为每条选一个或多个去处。memory 保存值得再想起的认识；personal_experience 保存匠石自身可借鉴的经验；person_experience 保存与该 P 相处的经验，仅有明确人物范围时可选；place_experience 仅用于有 L 依据的地点经验。每条 S 的 allowed_outlets 列出了该条按归属实际可选的出口，outlets.kinds 只能从中选择（未列出的 person_experience / place_experience 不可选）。仅选经验也可以。不要把一次交往概括为对方一贯如此。
 先看已有记录。budget 按字节列出现有占用、总额、日和年余额与收紧起点。宽松时有独立用途即可收，收紧后普通项只能等量或减量替换。关键例外、明确约定或难以重建的联系才标 important，说明独立增加的理由。热度和近期未用均不能证明价值。
 memory 可在 replace 列出同一事项的 R。只有新内容完整保留整组独有条件、原件和例外且优于维持原状才合并。仅在有直接纠错原件且旧说法确已失效时设 correction 为真。纠错替换可超日额和收紧线，仍受年额与总额限制，无需为此标 important。临时例外不可撤销长期约定，明确失效时间才填带时区的 valid_until，其余填空字符串。证据不足、范围不符或没看全就不替换。
 只有复述、重复或缺乏保留理由的放进 discard_ids。其余留在试验区观察，说明还缺什么。两份名单都允许为空，二者不能重叠。容量有余也可以全部放弃。
