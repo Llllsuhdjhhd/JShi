@@ -777,7 +777,8 @@ class VisualArrival:
 
         sayhello = getattr(self, 'sayhello', None) or getattr(self.process, 'sayhello', None)
         if sayhello is not None:
-            primary, context, merged = sayhello.arbitrate_visual_focus(
+            primary, context, merged = await asyncio.to_thread(
+                sayhello.arbitrate_visual_focus,
                 self.subject_id,
                 candidates,
                 allow_merge=(presence != 'not_detected'),

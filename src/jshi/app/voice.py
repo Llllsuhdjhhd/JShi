@@ -4121,16 +4121,17 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             except Exception:
                 logging.getLogger(__name__).warning('Failed to record direct reply into fast memory queue', exc_info=True)
 
-    def _bind_sayhello_delivery(self, reply_id: str, items, turn_key) -> None:
+    def _bind_sayhello_delivery(self, reply_id: str, items, turn_key, *, segment_matters=()) -> None:
         sayhello = getattr(self, 'sayhello', None) or getattr(getattr(self, 'process', None), 'sayhello', None)
         if sayhello is None or not reply_id:
             return
         watch_refs = tuple(self._watch_turns.get(turn_key, ()) or ())
-        has_matters = bool(watch_refs) or any(getattr(i, 'matter_ids', ()) for i in (items or ()))
+        has_matters = bool(watch_refs) or any(getattr(i, 'matter_ids', ()) for i in (items or ())) or any(segment_matters or ())
         if not has_matters:
             return
         subject_id = self.subject_id
         bound_items = tuple(items or ())
+        bound_seg_matters = tuple(tuple(m) for m in (segment_matters or ()))
         async def _bind():
             try:
                 await asyncio.to_thread(
@@ -4139,6 +4140,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     reply_id,
                     bound_items,
                     watch_refs=watch_refs,
+                    segment_matters=bound_seg_matters,
                 )
             except Exception:
                 logging.getLogger(__name__).warning('Failed to bind SayHello delivery %s', reply_id, exc_info=True)
@@ -4438,7 +4440,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             return
         text = "\n".join(i.text for i in items)
         d = self.delivery.begin(text, object_id, items=items)
-        self._bind_sayhello_delivery(d.reply_id, items, turn_key)
+        self._bind_sayhello_delivery(d.reply_id, items, turn_key, segment_matters=d.segment_matters)
         self.redirected_pause = None
         schedule = self.entry_scheduler.schedule
         schedule.add_answer(d.reply_id, schedule.capture().input_version)

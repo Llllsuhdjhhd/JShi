@@ -722,12 +722,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             if organizer is not None and getattr(organizer, "sayhello", None) is None:
                 organizer.sayhello = self.sayhello
             if callable(listen):
-                def _sayhello_tool_listener(record, items):
-                    try:
-                        self.sayhello.note_tool_result(record, items)
-                    except Exception:
-                        pass
-                listen(_sayhello_tool_listener)
+                listen(self.sayhello.note_tool_result)
 
     # ------------------------------------------------------------------
     # 阶段②/③ 前置：活跃区装载与单一路径组装

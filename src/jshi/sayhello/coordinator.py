@@ -329,25 +329,97 @@ class SayHelloCoordinator:
         allow_merge: bool = True,
         session_id: str = "",
         scene_scope: tuple[Any, ...] = (),
+        audience: AudienceContext | None = None,
         now: float | None = None,
     ) -> tuple[Any, str, tuple[Any, ...]]:
-        """Bridge for `VisualArrival._arbitrate_focus` with explainable audit logging.
+        """Bridge for `VisualArrival._arbitrate_focus` routed through unified `arbitrate()`.
 
-        Preserves exact `FocusItem` selection semantics while recording every arbitration
-        decision into `sayhello_traces` for observability.
+        Converts incoming `FocusItem` candidates into ephemeral `Opportunity` objects and runs
+        the unified SayHello policy engine (privacy gate, audience isolation, social timing,
+        and cross-source arbitration). In `shadow_mode`, logs the unified decision while
+        preserving legacy selection output.
         """
         ts = float(time() if now is None else now)
         if not focus_items:
             return (None, "", ())
 
         ordered = sorted(focus_items, key=lambda c: c.priority, reverse=True)
-        primary = ordered[0]
+        legacy_primary = ordered[0]
+        legacy_merged: list[Any] = []
+        legacy_context = legacy_primary.text
+        if allow_merge and legacy_primary.kind in ("instant", "initial_greeting"):
+            for cand in ordered[1:]:
+                if not legacy_merged and cand.kind in ("watch", "watch_hint") and cand.summary:
+                    legacy_merged.append(cand)
+                    label = "【顺带一并关注的留心事项】" if cand.kind == "watch" else "【留心中待核对事项】"
+                    hint_tail = (
+                        "\n若时机自然，可在本次回应中顺带一起处理，不必拆成两次开口。"
+                        if cand.kind == "watch"
+                        else "\n该项仍在评估中；结合本次回归与条件判断，若条件已满足可顺带一起提醒，否则只正常打招呼。"
+                    )
+                    legacy_context = legacy_primary.text + "\n" + label + cand.summary + hint_tail
+
+        item_by_id: dict[str, Any] = {}
+        ephemerals: list[Opportunity] = []
+        for idx, cand in enumerate(ordered):
+            oid = f"visual:{cand.kind}:{cand.fingerprint or idx}"
+            item_by_id[oid] = cand
+            is_instant = cand.kind in ("instant", "initial_greeting")
+            is_watch = cand.kind in ("watch", "watch_hint")
+            ephemerals.append(
+                Opportunity(
+                    opportunity_id=oid,
+                    subject_id=subject_id,
+                    source_kind=(
+                        SourceKind.PERCEPTION
+                        if is_instant
+                        else (SourceKind.WATCH if is_watch else SourceKind.FIELD)
+                    ),
+                    source_ref=str(cand.fingerprint or idx),
+                    form=MatterForm.INSTANT if is_instant else MatterForm.COMMITMENT,
+                    scope=ScopeKind.MOMENT if is_instant else ScopeKind.SESSION,
+                    privacy=PrivacyLevel.PUBLIC if is_instant else PrivacyLevel.NORMAL,
+                    goal=str(cand.summary or cand.text)[:160],
+                    summary=str(cand.summary or cand.text)[:240],
+                    context_text=str(cand.text),
+                    priority=int(cand.priority),
+                    urgency=2 if getattr(cand, "urgent", False) else (1 if is_watch else 0),
+                    needs_main_cognition=not is_instant and not (is_watch and bool(cand.summary)),
+                    requires_confirmation=is_watch,
+                    prunable_by_reflection=False,
+                    captured_at=ts,
+                    session_id=session_id,
+                    scene_scope=tuple(scene_scope),
+                    state=OpportunityState.ELIGIBLE,
+                )
+            )
+
+        eff_audience = audience or AudienceContext(
+            channel="voice",
+            session_id=session_id,
+            scene_scope=tuple(scene_scope),
+            single_camera_only=True,
+        )
+        arb = self.arbitrate(
+            subject_id,
+            eff_audience,
+            extra_opportunities=ephemerals,
+            now=ts,
+        )
+        if self.shadow_mode:
+            return (legacy_primary, legacy_context, tuple(legacy_merged))
+
+        if arb.route in (RouteKind.QUIET, RouteKind.DEFER) or not arb.selected:
+            return (None, "", ())
+
+        selected_items = [item_by_id[o.opportunity_id] for o in arb.selected if o.opportunity_id in item_by_id]
+        if not selected_items:
+            return (legacy_primary, legacy_context, tuple(legacy_merged))
+        primary = selected_items[0]
         merged: list[Any] = []
         context = primary.text
-        deferred_reasons: dict[str, str] = {}
-
         if allow_merge and primary.kind in ("instant", "initial_greeting"):
-            for cand in ordered[1:]:
+            for cand in selected_items[1:]:
                 if not merged and cand.kind in ("watch", "watch_hint") and cand.summary:
                     merged.append(cand)
                     label = "【顺带一并关注的留心事项】" if cand.kind == "watch" else "【留心中待核对事项】"
@@ -357,30 +429,6 @@ class SayHelloCoordinator:
                         else "\n该项仍在评估中；结合本次回归与条件判断，若条件已满足可顺带一起提醒，否则只正常打招呼。"
                     )
                     context = primary.text + "\n" + label + cand.summary + hint_tail
-                else:
-                    deferred_reasons[f"{cand.kind}:{cand.fingerprint}"] = "lower_priority_or_not_mergeable"
-        else:
-            for cand in ordered[1:]:
-                deferred_reasons[f"{cand.kind}:{cand.fingerprint}"] = (
-                    "merge_disallowed" if not allow_merge else "primary_not_mergeable"
-                )
-
-        trace = DecisionTrace(
-            trace_id=uuid4().hex,
-            subject_id=subject_id,
-            session_id=session_id,
-            occurred_at=ts,
-            channel="voice",
-            shadow_mode=self.shadow_mode,
-            route=RouteKind.FAST.value if primary.kind in ("instant", "initial_greeting") else RouteKind.MAIN.value,
-            selected_ids=(f"{primary.kind}:{primary.fingerprint}",),
-            merged_ids=tuple(f"{m.kind}:{m.fingerprint}" for m in merged),
-            deferred_reasons=deferred_reasons,
-            audience_summary={"scene_scope": list(scene_scope), "allow_merge": allow_merge},
-            outcome="visual_focus_selected",
-            reason=f"primary={primary.kind}",
-        )
-        self.registry.record_trace(trace)
         return (primary, context, tuple(merged))
 
     def bind_delivery(
@@ -478,16 +526,16 @@ class SayHelloCoordinator:
         status = str(get("status", "") or "")
         version = int(get("revision", 1) or 1)
         if status in ("已兑现", "已取消", "已过期", "done", "cancelled", "expired"):
-            existing = self.registry.get_by_source(subject_id, SourceKind.WATCH, source_ref)
-            if existing is not None:
-                self.registry.withdraw(
-                    subject_id,
-                    existing.opportunity_id,
-                    reason=f"watch_{status}",
-                    now=now,
-                )
-            return existing
-        ready = status in ("已成熟", "ready")
+            self.registry.withdraw(
+                subject_id,
+                SourceKind.WATCH,
+                source_ref,
+                reason=f"watch_{status}",
+                now=now,
+            )
+            return self.registry.get_by_source(subject_id, SourceKind.WATCH, source_ref)
+        # Match real field_watches.READY ('待兑现') as well as test aliases.
+        ready = status in ("待兑现", "已成熟", "ready")
         goal = str(get("goal", "") or get("condition", "") or source_ref)
         owner = str(get("owner", "") or "")
         expires_at = get("expires_at")
@@ -504,37 +552,40 @@ class SayHelloCoordinator:
         )
 
     def note_tool_result(self, record: Any, items: Sequence[Any] = ()) -> Opportunity | None:
-        """Listener compatible with `hang_store.add_result_listener`."""
-        subject_id = getattr(record, "subject_id", "") or ""
-        if not subject_id:
-            return None
-        hang_id = str(
-            getattr(record, "hang_id", "")
-            or getattr(record, "request_id", "")
-            or getattr(record, "id", "")
-            or ""
-        )
-        if not hang_id:
-            return None
-        object_id = str(getattr(record, "object_id", "") or getattr(record, "target_object_id", "") or "")
-        summary = str(getattr(record, "summary", "") or getattr(record, "goal", "") or "")
-        if not summary and items:
-            first = items[0]
-            summary = str(
-                (first.get("text") if isinstance(first, dict) else getattr(first, "text", ""))
-                or (first.get("summary") if isinstance(first, dict) else getattr(first, "summary", ""))
+        """Bound-method listener compatible with `hang_store.add_result_listener` (`WeakMethod`)."""
+        try:
+            subject_id = getattr(record, "subject_id", "") or ""
+            if not subject_id:
+                return None
+            hang_id = str(
+                getattr(record, "hang_id", "")
+                or getattr(record, "request_id", "")
+                or getattr(record, "id", "")
                 or ""
             )
-        if not summary:
-            summary = f"工具任务 {hang_id} 已有结果"
-        version = int(getattr(record, "revision", 1) or getattr(record, "version", 1) or 1)
-        return self.register_tool_opportunity(
-            subject_id=subject_id,
-            task_id=hang_id,
-            goal=summary[:240],
-            target_object_id=object_id,
-            version=version,
-        )
+            if not hang_id:
+                return None
+            object_id = str(getattr(record, "object_id", "") or getattr(record, "target_object_id", "") or "")
+            summary = str(getattr(record, "summary", "") or getattr(record, "goal", "") or "")
+            if not summary and items:
+                first = items[0]
+                summary = str(
+                    (first.get("text") if isinstance(first, dict) else getattr(first, "text", ""))
+                    or (first.get("summary") if isinstance(first, dict) else getattr(first, "summary", ""))
+                    or ""
+                )
+            if not summary:
+                summary = f"工具任务 {hang_id} 已有结果"
+            version = int(getattr(record, "revision", 1) or getattr(record, "version", 1) or 1)
+            return self.register_tool_opportunity(
+                subject_id=subject_id,
+                task_id=hang_id,
+                goal=summary[:240],
+                target_object_id=object_id,
+                version=version,
+            )
+        except Exception:
+            return None
 
     def bind_turn_delivery(
         self,
@@ -543,9 +594,10 @@ class SayHelloCoordinator:
         items: Sequence[Any],
         *,
         watch_refs: Sequence[Any] = (),
+        segment_matters: Sequence[Sequence[str]] = (),
         now: float | None = None,
     ) -> int:
-        """Bind ResponseItem.matter_ids and legacy watch refs to a voice delivery."""
+        """Bind ResponseItem.matter_ids and legacy watch refs to actual TTS audio segment indices."""
         if not subject_id or not delivery_id:
             return 0
         opp_by_id: dict[str, Opportunity] = {}
@@ -558,17 +610,36 @@ class SayHelloCoordinator:
             ref = f"W{token}" if token.isdigit() else token
             return self.registry.get_by_source(subject_id, SourceKind.WATCH, ref)
 
-        for idx, item in enumerate(items or ()):
-            matter_ids = getattr(item, "matter_ids", ()) or ()
-            for raw_id in matter_ids:
-                token = str(raw_id or "").strip()
-                if not token:
-                    continue
-                opp = _resolve_opp(token)
-                if opp is None:
-                    continue
-                opp_by_id[opp.opportunity_id] = opp
-                seg_map.setdefault(opp.opportunity_id, []).append(idx)
+        # Prefer actual TTS-split `segment_matters` from DeliveryTracker.begin(); if absent,
+        # split items with the exact same `sentences()` splitter so indices never drift.
+        if segment_matters:
+            for seg_idx, raw_matters in enumerate(segment_matters):
+                for raw_id in raw_matters or ():
+                    token = str(raw_id or "").strip()
+                    if not token:
+                        continue
+                    opp = _resolve_opp(token)
+                    if opp is None:
+                        continue
+                    opp_by_id[opp.opportunity_id] = opp
+                    seg_map.setdefault(opp.opportunity_id, []).append(seg_idx)
+        else:
+            from jshi.voice.delivery import sentences as _split_sentences
+            seg_cursor = 0
+            for item in items or ():
+                seg_count = len(_split_sentences(getattr(item, "text", "") or ""))
+                matter_ids = getattr(item, "matter_ids", ()) or ()
+                for raw_id in matter_ids:
+                    token = str(raw_id or "").strip()
+                    if not token:
+                        continue
+                    opp = _resolve_opp(token)
+                    if opp is None:
+                        continue
+                    opp_by_id[opp.opportunity_id] = opp
+                    if seg_count > 0:
+                        seg_map.setdefault(opp.opportunity_id, []).extend(range(seg_cursor, seg_cursor + seg_count))
+                seg_cursor += seg_count
 
         for ref in watch_refs or ():
             token = str(ref or "").strip()
@@ -620,42 +691,39 @@ class SayHelloCoordinator:
         description: str,
         detections: Sequence[Any] = (),
         scene_relation: str = "unknown",
+        confirmed_object_ids: Sequence[str] = (),
+        structured_verdicts: dict[str, tuple[bool | None, str]] | None = None,
         now: float | None = None,
     ) -> list[Opportunity]:
-        """Feed a completed vision observation into any active observation demands."""
+        """Feed structured vision observation evidence into active observation demands.
+
+        Never uses naive substring matching on raw descriptions (which fails on negations
+        like '桌上没有手机') and never fabricates `identity_confirmed` without explicit
+        identity confirmation evidence.
+        """
         requests = self.observations.active_requests(subject_id, now=now)
         if not requests:
             return []
-        desc = (description or "").strip()
-        desc_lower = desc.lower()
-        det_classes = {
-            str((d.get("class") if isinstance(d, dict) else getattr(d, "cls", "")) or "").lower()
-            for d in (detections or ())
-        }
+        confirmed_set = {str(oid) for oid in (confirmed_object_ids or ()) if oid}
+        verdicts = structured_verdicts or {}
         promoted: list[Opportunity] = []
         for req in requests:
-            focus = (req.focus_description or "").strip()
-            target_visible = bool(desc) and scene_relation != "new"
-            if not target_visible:
-                condition_met: bool | None = None
-                note = "empty_description" if not desc else "scene_changed"
-            elif focus:
-                tokens = [t.strip().lower() for t in focus.replace("，", " ").replace("、", " ").split() if len(t.strip()) >= 2]
-                matched = (
-                    focus.lower() in desc_lower
-                    or any(tok in desc_lower or tok in det_classes for tok in tokens)
-                )
-                condition_met = matched
-                note = f"matched:{focus}" if matched else "condition_not_observed"
+            if scene_relation == "new" or not (description or "").strip():
+                evidence: bool | None = None
+                note = "scene_changed" if scene_relation == "new" else "empty_description"
+            elif req.request_id in verdicts:
+                evidence, note = verdicts[req.request_id]
             else:
-                condition_met = False
-                note = "no_focus_description"
+                # Without an explicit structured verdict, do NOT guess from raw text substrings.
+                evidence = None
+                note = "no_structured_verdict"
+            id_ok = (not req.target_object_id) or (req.target_object_id in confirmed_set)
             sample = ObservationSample(
                 captured_at=captured_at,
                 frame_id=frame_id,
-                target_object_id=req.target_object_id or "",
-                identity_confirmed=bool(req.target_object_id) and target_visible,
-                evidence=condition_met,
+                target_object_id=req.target_object_id if id_ok else "",
+                identity_confirmed=id_ok,
+                evidence=evidence,
                 note=note,
             )
             verdict, _ = self.record_observation_sample(req.request_id, sample)

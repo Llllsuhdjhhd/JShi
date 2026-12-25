@@ -265,7 +265,15 @@ class SayHelloRegistry:
                     (opp.opportunity_id,),
                 ).fetchone()
             else:
-                version_changed = int(opp.source_version) != int(existing["source_version"])
+                incoming_ver = int(opp.source_version)
+                existing_ver = int(existing["source_version"])
+                # Strictly monotonic version guard: stale updates never overwrite newer versions,
+                # and resolved/withdrawn items cannot be resurrected without a strictly newer version.
+                if incoming_ver < existing_ver:
+                    return self._row_to_opp(existing)
+                if existing["state"] == OpportunityState.RESOLVED.value and incoming_ver <= existing_ver:
+                    return self._row_to_opp(existing)
+                version_changed = incoming_ver > existing_ver
                 next_state = (
                     opp.state.value
                     if version_changed
@@ -797,7 +805,7 @@ class SayHelloRegistry:
                         """
                         update sayhello_opportunities
                         set state = ?, resolution_reason = ?, claimed_by = '', updated_at = ?
-                        where opportunity_id = ? and source_version = ?
+                        where opportunity_id = ? and source_version = ? and state != ?
                         """,
                         (
                             OpportunityState.RESOLVED.value,
@@ -805,10 +813,11 @@ class SayHelloRegistry:
                             ts,
                             item.opportunity_id,
                             int(item.source_version),
+                            OpportunityState.RESOLVED.value,
                         ),
                     )
                 elif item.status == ITEM_UNPLAYED:
-                    # Unplayed commitments return to ELIGIBLE for recovery; expired/instant items drop naturally.
+                    # Unplayed commitments return to ELIGIBLE for recovery; never resurrect resolved/withdrawn items.
                     conn.execute(
                         """
                         update sayhello_opportunities
@@ -823,9 +832,9 @@ class SayHelloRegistry:
                             claimed_by = '',
                             delivery_id = '',
                             updated_at = ?
-                        where opportunity_id = ? and source_version = ?
+                        where opportunity_id = ? and source_version = ? and state != ?
                         """,
-                        (ts, item.opportunity_id, int(item.source_version)),
+                        (ts, item.opportunity_id, int(item.source_version), OpportunityState.RESOLVED.value),
                     )
                 elif item.status == ITEM_PARTIAL_UNKNOWN:
                     conn.execute(
@@ -839,9 +848,9 @@ class SayHelloRegistry:
                             resume_condition = 'conversation_idle',
                             claimed_by = '',
                             updated_at = ?
-                        where opportunity_id = ? and source_version = ?
+                        where opportunity_id = ? and source_version = ? and state != ?
                         """,
-                        (ts, item.opportunity_id, int(item.source_version)),
+                        (ts, item.opportunity_id, int(item.source_version), OpportunityState.RESOLVED.value),
                     )
             conn.commit()
             return settlement

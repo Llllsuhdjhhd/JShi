@@ -484,13 +484,20 @@ class SayHelloAcceptanceTest(unittest.TestCase):
     def test_live_runtime_bridges_watch_tool_vision_delivery_and_web_display(self):
         import json
         from dataclasses import asdict
+        from weakref import WeakMethod
+        from jshi.app.visual_arrival import FocusItem
         from jshi.models.base import ResponseItem
-        from jshi.sayhello import DurationRule, ObservationRequest, OpportunityState, SayHelloCoordinator
+        from jshi.sayhello import AudienceContext, DurationRule, ObservationRequest, OpportunityState, SayHelloCoordinator
+        from jshi.voice.delivery import DeliveryTracker
 
         with tempfile.TemporaryDirectory() as tmp:
             coord = SayHelloCoordinator(Path(tmp) / "subject.sqlite3")
 
-            # 1. Watch row sync: open -> ready -> withdraw
+            # P0-1: Tool listener must be a bound method accepted by WeakMethod (hang_store.add_result_listener).
+            wm = WeakMethod(coord.note_tool_result)
+            self.assertIsNotNone(wm())
+
+            # Issue 1: Real field_watches statuses ('待兑现' -> ELIGIBLE, '已取消' -> RESOLVED without error).
             w_open = coord.sync_watch_row(
                 "s1",
                 "sess-1",
@@ -502,12 +509,44 @@ class SayHelloAcceptanceTest(unittest.TestCase):
             w_ready = coord.sync_watch_row(
                 "s1",
                 "sess-1",
-                {"id": 42, "status": "已成熟", "owner": "xiaoming", "goal": "提醒带伞", "revision": 2},
+                {"id": 42, "status": "待兑现", "owner": "xiaoming", "goal": "提醒带伞", "revision": 2},
                 now=1010.0,
             )
             self.assertEqual(w_ready.state, OpportunityState.ELIGIBLE)
 
-            # 2. Tool listener hook
+            # Issue 4a: Stale version (v1) arriving after v2 must NOT overwrite v2.
+            stale_w = coord.sync_watch_row(
+                "s1",
+                "sess-1",
+                {"id": 42, "status": "留心中", "owner": "xiaoming", "goal": "旧版本", "revision": 1},
+                now=1011.0,
+            )
+            self.assertEqual(stale_w.source_version, 2)
+            self.assertEqual(stale_w.goal, "提醒带伞")
+
+            # Issue 1b + 4b: '已取消' withdraws cleanly and late unplayed receipt CANNOT resurrect it.
+            w_cancel_target = coord.sync_watch_row(
+                "s1",
+                "sess-1",
+                {"id": 43, "status": "待兑现", "owner": "xiaoming", "goal": "买牛奶", "revision": 1},
+                now=1012.0,
+            )
+            coord.bind_delivery("reply-cancel-1", [w_cancel_target], now=1013.0)
+            cancelled = coord.sync_watch_row(
+                "s1",
+                "sess-1",
+                {"id": 43, "status": "已取消", "owner": "xiaoming", "goal": "买牛奶", "revision": 1},
+                now=1014.0,
+            )
+            self.assertEqual(cancelled.state, OpportunityState.RESOLVED)
+            coord.settle_delivery(
+                "reply-cancel-1",
+                {"reply_id": "reply-cancel-1", "state": "stopped", "completed": [], "played_text": ""},
+                now=1015.0,
+            )
+            self.assertEqual(coord.registry.get(w_cancel_target.opportunity_id).state, OpportunityState.RESOLVED)
+
+            # Tool listener hook
             tool_rec = SimpleNamespace(
                 subject_id="s1",
                 hang_id="hang-99",
@@ -519,33 +558,36 @@ class SayHelloAcceptanceTest(unittest.TestCase):
             self.assertIsNotNone(t_opp)
             self.assertEqual(t_opp.state, OpportunityState.ELIGIBLE)
 
-            # 3. bind_turn_delivery with both explicit matter_ids and legacy watch_refs
+            # Issue 3: TTS splits item 0 ("回来啦。别忘了带钥匙。") into 2 segments (0, 1)
+            # and item 1 ("酒店有房。") into segment 2. Stopping after segments 0 & 1 must NOT
+            # confirm item 1 (unplayed!).
+            tracker = DeliveryTracker()
             items = [
-                ResponseItem(channel="speech", text="出门别忘带伞。", matter_ids=()),
-                ResponseItem(channel="speech", text="你查的周五酒店还有房。", matter_ids=(t_opp.opportunity_id,)),
+                ResponseItem(channel="speech", text="回来啦。别忘了带钥匙。", matter_ids=(w_ready.opportunity_id,)),
+                ResponseItem(channel="speech", text="酒店有房。", matter_ids=(t_opp.opportunity_id,)),
             ]
-            bound = coord.bind_turn_delivery("s1", "reply-live-1", items, watch_refs=("W42",), now=1020.0)
+            d = tracker.begin("回来啦。别忘了带钥匙。\n酒店有房。", "xiaoming", items=items)
+            self.assertEqual(len(d.texts), 3)
+            bound = coord.bind_turn_delivery(
+                "s1", d.reply_id, items, segment_matters=d.segment_matters, now=1020.0
+            )
             self.assertEqual(bound, 2)
-
-            # 4. Partial voice playback settles only confirmed segment; web display settles another delivery
-            partial_snap = {
-                "reply_id": "reply-live-1",
-                "state": "stopped",
-                "played_text": "出门别忘带伞。",
-                "segment_states": ("completed", "pending"),
-                "segment_matters": ((), (t_opp.opportunity_id,)),
-            }
-            settlement = coord.settle_delivery("reply-live-1", partial_snap, now=1025.0)
+            tracker.acknowledge(d.reply_id, 0, "completed")
+            tracker.acknowledge(d.reply_id, 1, "completed")
+            tracker.stop("interrupted")
+            settlement = coord.settle_delivery(d.reply_id, d.snapshot(), now=1025.0)
             by_id = {it.opportunity_id: it.status for it in settlement.items}
+            self.assertEqual(by_id[w_ready.opportunity_id], "confirmed")
             self.assertEqual(by_id[t_opp.opportunity_id], "unplayed")
 
-            # Now display the remaining tool result on web and verify unified receipt settles it
+            # Web display receipt settles remaining tool opportunity using unified delivery table
             coord.bind_delivery("web-act-1", [t_opp], now=1030.0)
-            web_settlement = coord.settle_web_display("web-act-1", "你查的周五酒店还有房。", now=1031.0)
+            web_settlement = coord.settle_web_display("web-act-1", "酒店有房。", now=1031.0)
             self.assertEqual(web_settlement.items[0].status, "confirmed")
             self.assertEqual(coord.registry.get(t_opp.opportunity_id).state, OpportunityState.RESOLVED)
 
-            # 5. Vision observation feedback promotes continuous duration watch to ELIGIBLE
+            # Issue 2: Raw negative description ("屋里没有人，桌上没有手机") must NEVER satisfy phone watch;
+            # only explicit structured verdict + confirmed identity satisfies it.
             phone_watch = coord.register_watch_opportunity(
                 subject_id="s1",
                 watch_id="W77",
@@ -576,18 +618,55 @@ class SayHelloAcceptanceTest(unittest.TestCase):
             )
             self.assertEqual(
                 coord.record_vision_observation(
-                    "s1", frame_id="f1", captured_at=2000.0, description="小明在沙发上低头看手机", now=2000.0
+                    "s1", frame_id="f0a", captured_at=2000.0, description="屋里没有人，桌上没有手机。", now=2000.0
+                ),
+                [],
+            )
+            self.assertEqual(
+                coord.record_vision_observation(
+                    "s1", frame_id="f0b", captured_at=2012.0, description="屋里没有人，桌上没有手机。", now=2012.0
+                ),
+                [],
+            )
+            # Now supply explicit structured verdicts + confirmed identity -> satisfies after 12s.
+            self.assertEqual(
+                coord.record_vision_observation(
+                    "s1",
+                    frame_id="f1",
+                    captured_at=2020.0,
+                    description="小明在沙发上低头看手机",
+                    confirmed_object_ids=("xiaoming",),
+                    structured_verdicts={"obs-phone-1": (True, "vlm_confirmed_phone")},
+                    now=2020.0,
                 ),
                 [],
             )
             promoted = coord.record_vision_observation(
-                "s1", frame_id="f2", captured_at=2012.0, description="小明还在低头看手机", now=2012.0
+                "s1",
+                frame_id="f2",
+                captured_at=2032.0,
+                description="小明还在低头看手机",
+                confirmed_object_ids=("xiaoming",),
+                structured_verdicts={"obs-phone-1": (True, "vlm_confirmed_phone")},
+                now=2032.0,
             )
             self.assertEqual(len(promoted), 1)
             self.assertEqual(promoted[0].opportunity_id, phone_watch.opportunity_id)
             self.assertEqual(promoted[0].state, OpportunityState.ELIGIBLE)
 
-            # 6. Debug API serialization check (list_opportunities + explain)
+            # P0-2: arbitrate_visual_focus routes through unified arbitrate() (yields when user is speaking).
+            f_wave = FocusItem(kind="instant", priority=100, text="有人挥手", fingerprint="wave-1")
+            p_silent, ctx_silent, merged_silent = coord.arbitrate_visual_focus(
+                "s1",
+                [f_wave],
+                audience=AudienceContext(channel="voice", user_speaking=True),
+                now=2100.0,
+            )
+            self.assertIsNone(p_silent)
+            self.assertEqual(ctx_silent, "")
+            self.assertEqual(merged_silent, ())
+
+            # Debug API serialization check (list_opportunities + explain)
             listed = coord.registry.list_opportunities("s1", limit=10)
             encoded = json.dumps([asdict(o) for o in listed], ensure_ascii=False)
             self.assertIn("提醒带伞", encoded)
