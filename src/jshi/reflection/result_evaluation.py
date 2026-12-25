@@ -128,21 +128,48 @@ class ReflectionResultEvaluator:
                 raise SkillError('retention decision refers to an unseen sample')
             return tuple(codes[v] for v in values)
 
+        ordered = resolve(answer['ordered_ids'])
+        admit = resolve(answer['admit_ids'])
+        discard = resolve(answer['discard_ids'])
+        admit_set, discard_set = set(admit), set(discard)
+
         reasons = answer['reasons']
-        if any(not isinstance(r, dict) or not isinstance(r.get('id'), str) or r['id'] not in codes
-               for r in reasons) or len(reasons) != len(codes):
+        if not isinstance(reasons, list):
             raise SkillError('invalid retention reasons')
-        outlets, choices, claimed = {}, {}, set()
+        reason_map = {}
+        for r in reasons:
+            if (not isinstance(r, dict) or not isinstance(r.get('id'), str) or r['id'] not in codes
+                    or not isinstance(r.get('reason'), str) or not r['reason'].strip()):
+                raise SkillError('invalid retention reasons')
+            ident = codes[r['id']]
+            if ident in reason_map:
+                raise SkillError('invalid retention reasons')
+            reason_map[ident] = r['reason']
+        allowed_missing = 2 if len(codes) >= 8 else 0
+        if len(codes) - len(reason_map) > allowed_missing:
+            raise SkillError('invalid retention reasons')
+        for ident in codes.values():
+            reason_map.setdefault(ident, '模型已给出排序与去留决定，本批未单列该项理由。')
+
+        outlets, choices, claimed, seen_outlets = {}, {}, set(), set()
         locations = {row['id']: row['item'].get('place_id') for row in sample}
         people = {row['id']: row['item'].get('person_scope') for row in sample}
         for item in answer['outlets']:
             if not isinstance(item, dict):
                 raise SkillError('invalid reflection outlet')
             ident, = resolve([item.get('id')])
+            if ident in seen_outlets:
+                raise SkillError('invalid or unscoped reflection outlet')
+            seen_outlets.add(ident)
             kinds = item.get('kinds')
-            if (ident in outlets or not isinstance(kinds, list)
-                    or any(not isinstance(kind, str) for kind in kinds)
-                    or ('person_experience' in kinds and not people[ident])
+            if not isinstance(kinds, list) or any(not isinstance(kind, str) for kind in kinds):
+                raise SkillError('invalid or unscoped reflection outlet')
+            if ident in discard_set:
+                raise SkillError('incomplete or conflicting retention decision')
+            if ident not in admit_set:
+                # Trial-held items may carry tentative outlets; ignore them without claiming replace targets.
+                continue
+            if (('person_experience' in kinds and not people[ident])
                     or ('place_experience' in kinds and not locations[ident])):
                 raise SkillError('invalid or unscoped reflection outlet')
             targets = item.get('replace', [])
@@ -167,10 +194,9 @@ class ReflectionResultEvaluator:
             choices[ident] = choice
             outlets[ident] = tuple(kinds)
         decision = RetentionDecision(
-            ordered=resolve(answer['ordered_ids']), admit=resolve(answer['admit_ids']),
-            discard=resolve(answer['discard_ids']),
+            ordered=ordered, admit=admit, discard=discard,
             outlets=outlets, choices=choices,
-            reasons={codes[r['id']]: r.get('reason') for r in reasons}, standard=answer['standard'])
+            reasons=reason_map, standard=answer['standard'])
         decision.validate(codes.values(), update_standard=update_standard)
         if incomplete and (decision.admit or decision.discard):
             # 单条都放不全时只能待观察，不能依据截断的文字作最终取舍。

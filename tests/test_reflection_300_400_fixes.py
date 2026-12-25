@@ -153,6 +153,195 @@ def test_mlx_generate_passes_request_max_output_tokens_with_schema(monkeypatch):
     assert sent[0]['max_tokens'] == 6144 + 256
 
 
+def test_pressure_comparison_tolerates_minor_missing_reasons_on_large_batch_and_held_outlets():
+    from jshi.reflection.result_evaluation import ReflectionResultEvaluator
+    from jshi.skill.base import SkillError
+
+    ev = ReflectionResultEvaluator()
+    sample = [
+        {'id': f'id-{i}', 'item': {'content': f'认识 {i}', 'relation': '依据', 'source_ids': [f'src-{i}']}}
+        for i in range(1, 9)
+    ]
+    ids = [f'S{i}' for i in range(1, 9)]
+
+    def make_ans(*, reasons, admit=('S1',), discard=('S3',), outlets=None):
+        return {
+            'ordered_ids': ids,
+            'standard': '保留有据条目',
+            'admit_ids': list(admit),
+            'discard_ids': list(discard),
+            'outlets': outlets if outlets is not None else [{'id': 'S1', 'kinds': ['memory']}],
+            'reasons': reasons,
+        }
+
+    # 8-sample batch with 1 missing trailing reason + tentative outlet on held item S2 -> succeeds cleanly.
+    reasons_7 = [{'id': f'S{i}', 'reason': f'理由 {i}'} for i in range(1, 8)]
+    decision = ev.compare(
+        sample, '', False,
+        lambda _p: make_ans(
+            reasons=reasons_7,
+            outlets=[
+                {'id': 'S1', 'kinds': ['memory']},
+                {'id': 'S2', 'kinds': ['personal_experience']},
+            ],
+        ),
+    )
+    assert set(decision.outlets) == {'id-1'}
+    assert '未单列该项理由' in decision.reasons['id-8']
+
+    # 8-sample batch missing 3 reasons -> rejected.
+    reasons_5 = [{'id': f'S{i}', 'reason': f'理由 {i}'} for i in range(1, 6)]
+    with pytest.raises(SkillError, match='invalid retention reasons'):
+        ev.compare(sample, '', False, lambda _p: make_ans(reasons=reasons_5))
+
+    # Small batch (<8) missing even 1 reason -> rejected.
+    with pytest.raises(SkillError, match='invalid retention reasons'):
+        ev.compare(
+            sample[:2], '', False,
+            lambda _p: {
+                'ordered_ids': ['S1', 'S2'],
+                'standard': '',
+                'admit_ids': ['S1'],
+                'discard_ids': ['S2'],
+                'outlets': [{'id': 'S1', 'kinds': ['memory']}],
+                'reasons': [{'id': 'S1', 'reason': '唯一理由'}],
+            },
+        )
+
+    # Discarded item S3 carrying an outlet -> still rejected as conflicting decision.
+    with pytest.raises(SkillError, match='incomplete or conflicting retention decision'):
+        ev.compare(
+            sample, '', False,
+            lambda _p: make_ans(
+                reasons=[{'id': f'S{i}', 'reason': f'理由 {i}'} for i in range(1, 9)],
+                outlets=[
+                    {'id': 'S1', 'kinds': ['memory']},
+                    {'id': 'S3', 'kinds': ['memory']},
+                ],
+            ),
+        )
+
+
+def test_situation_decisions_normalizes_evidence_code_in_add_or_skip_target():
+    from jshi.reflection.situation import _decisions
+    from jshi.skill.base import SkillError
+
+    refs = {'E1': {
+        'revision': 1, 'process_id': 'proc', 'source': 'reflection', 'source_id': 'src-1',
+        'evidence': ['ev-1'], 'support_roots': ['ev-1'], 'occurred_at': 100.0,
+        'person_ids': [], 'place_id': '', 'changes': {'习惯': '先核对'},
+        'historical': False, 'live': False, 'witnessed': False, 'named_here': False,
+    }}
+    targets = {'A1': {'content': '旧经验', 'version': 1, 'revision': 1, 'source_refs': [{'evidence': ['other']}]}}
+
+    out = _decisions(
+        {'operations': [{
+            'op': 'add', 'target': 'E1', 'effect': 'none', 'value': 'reusable',
+            'reason': '新增规则', 'content': '先核对再说。', 'sources': ['E1'],
+        }]},
+        refs, targets, 'self', 'stone', None,
+    )
+    assert len(out) == 1 and out[0]['op'] == 'add' and out[0]['target'] == ''
+
+    with pytest.raises(SkillError, match='经验操作、旧条目或依据无效'):
+        _decisions(
+            {'operations': [{
+                'op': 'add', 'target': 'A1', 'effect': 'none', 'value': 'reusable',
+                'reason': '错误目标', 'content': '不应该放行。', 'sources': ['E1'],
+            }]},
+            refs, targets, 'self', 'stone', None,
+        )
+
+
+def test_materials_includes_confirmed_interim_voice_scene_inputs_during_followup(tmp_path):
+    import time
+    from jshi.core.param_overlay import override_snapshot
+    from jshi.experienceledger.sqlite import SqliteExperienceLedger
+    from jshi.memory.contracts import RecallCandidateBatch, RecallRequestContext
+    from jshi.memory.port import RecalledFragment
+    from jshi.subject import HistoryKind, HistoryRecord, SubjectRepository
+
+    repo = SubjectRepository(tmp_path / 'subject.sqlite3')
+    ledger = SqliteExperienceLedger(tmp_path / 'subject.sqlite3')
+    with override_snapshot({'REFLECTION_SAMPLE_PERCENT': 0}):
+        store = ReflectionMemoryStore(tmp_path / 'reflection_memory.sqlite3')
+        t0 = time.time() - 5
+        ctx0 = RecallRequestContext(
+            'stone', 'a-old', 'sess-1', '你还记得这个房间吗？', run_id='r-old',
+            created_at=t0, mode=2, interlocutor_object_id='lux',
+            object_ids=('lux',), input_revision='in-old', single_speaker_input=True,
+        )
+        ev = (RecalledFragment('evt-1', 'event', '红吊灯房间'),)
+        store.observe_run(RecallCandidateBatch(ctx0, ev, input_text='你还记得这个房间吗？', status='completed'), ev)
+        store.link_run_outcome('r-old', [{'channel': 'verbal', 'text': '红吊灯房间。'}], {})
+        store.link_delivery('a-old', 'played')
+
+        # Interim voice_scene_input rows: recognized same speaker, provisional same speaker, and other speaker.
+        interim_ok = HistoryRecord(
+            subject_id='stone', kind=HistoryKind.FACT, event_type='voice_scene_input',
+            content={'session_id': 'sess-1', 'input_id': 'i-ok', 'text': '它是另外一个房间。',
+                     'speaker': {'object_id': 'lux', 'status': 'recognized'}},
+            created_at=datetime.fromtimestamp(t0 + 1, tz=timezone.utc),
+        )
+        interim_prov = HistoryRecord(
+            subject_id='stone', kind=HistoryKind.FACT, event_type='voice_scene_input',
+            content={'session_id': 'sess-1', 'input_id': 'i-prov', 'text': '哇你。',
+                     'speaker': {'object_id': 'lux', 'status': 'provisional'}},
+            created_at=datetime.fromtimestamp(t0 + 1.5, tz=timezone.utc),
+        )
+        interim_other = HistoryRecord(
+            subject_id='stone', kind=HistoryKind.FACT, event_type='voice_scene_input',
+            content={'session_id': 'sess-1', 'input_id': 'i-oth', 'text': '别插嘴。',
+                     'speaker': {'object_id': 'stranger', 'status': 'recognized'}},
+            created_at=datetime.fromtimestamp(t0 + 2, tz=timezone.utc),
+        )
+        repo.add_history(interim_ok)
+        repo.add_history(interim_prov)
+        repo.add_history(interim_other)
+        repo.flush_history()
+
+        quote = '对呀，应该以你看到的为主。'
+        ledger.append_external(
+            'stone', actor_object_id='lux', text_raw='lux：' + quote,
+            occurred_at=datetime.fromtimestamp(t0 + 3, tz=timezone.utc),
+        )
+        ctx1 = RecallRequestContext(
+            'stone', 'a-new', 'sess-1', '你怎么在这里瞎扯呢？', run_id='r-new',
+            created_at=t0 + 4, mode=2, interlocutor_object_id='lux',
+            object_ids=('lux',), input_revision='in-new', single_speaker_input=True,
+        )
+        store.observe_run(RecallCandidateBatch(ctx1, (), input_text='你怎么在这里瞎扯呢？', status='disabled'), ())
+        store.link_run_outcome('r-new', [{'channel': 'verbal', 'text': '是我混了。'}], {'previous_correction': quote})
+
+        task = store.next_recall('stone')
+        assert task and task['run_id'] == 'r-old'
+        process = SimpleNamespace(
+            repository=repo, activity_ledger=ledger,
+            activity_close=SimpleNamespace(close=lambda *a, **k: None),
+        )
+        ex = ReflectionExecutor(process, SimpleNamespace(), store, SimpleNamespace(name='stub'))
+        try:
+            mat_eval = ex.materials('stone', task, reprocess=False)
+            assert '它是另外一个房间。' in mat_eval['subsequent_exchange']
+            assert quote in mat_eval['subsequent_exchange']
+            assert '哇你。' not in mat_eval['subsequent_exchange']
+            assert '别插嘴。' not in mat_eval['subsequent_exchange']
+            assert interim_ok.id in mat_eval['source_ids']
+
+            mat_rep = ex.materials('stone', task, reprocess=True)
+            assert any(e.get('kind') == 'later_user_statement' and e.get('content') == quote for e in mat_rep['events'])
+            assert quote not in mat_rep['subsequent_exchange']
+            assert '它是另外一个房间。' in mat_rep['subsequent_exchange']
+
+            # Withdrawing the voice_scene_input history ID excludes it cleanly.
+            store.withdrawal_policy.refs['stone'] = {interim_ok.id}
+            mat_wd = ex.materials('stone', task, reprocess=False)
+            assert '它是另外一个房间。' not in mat_wd['subsequent_exchange']
+        finally:
+            ex.close()
+            repo.flush_history()
+
+
 def test_place_confirmation_retry_cap_and_legacy_migration(tmp_path):
     db_path = tmp_path / 'situation.sqlite3'
     with sqlite3.connect(db_path) as c:

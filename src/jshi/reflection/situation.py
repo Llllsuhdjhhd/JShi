@@ -153,6 +153,9 @@ def _decisions(answer, refs, targets, scope, key, profiles):
         op, target, effect = (item.get(k) for k in ('op','target','effect'))
         codes, content = item.get('sources'), item.get('content')
         value, reason = item.get('value'), item.get('reason')
+        if (op in ('add', 'skip') and effect == 'none' and isinstance(target, str)
+                and target in refs and isinstance(codes, list) and target in codes):
+            target = ''
         if (value == 'temporary' and effect in (None, 'none') and
                 (op == 'add' and target == '' or op in ('merge','revise') and isinstance(target, str)
                  and target in targets and not targets[target].get('invalid'))):

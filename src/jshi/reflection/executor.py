@@ -497,15 +497,19 @@ class ReflectionExecutor:
             selected.append(item)
             size += length
         partial = len(selected) < len(items) or bool(details.get('truncated'))
-        after = []
+        timed_after = []
+        seen_raw = set()
         host = (details.get('origin') or {}).get('run_id')
         # Keep later words separate from what was known at the time. A mentioned
         # person or a matching topic alone cannot establish the speaker.
         speaker = task.get('object_id') if task.get('run_id') and not scene.get('mixed_speakers') else None
         segments = self.process.activity_ledger.list_experiences(subject) if speaker else ()
         followup = receipt.get('recall_followup') or {}
+        followup_cutoff = float(followup['created']) + 1.5 if followup.get('created') else 0.0
         for segment in segments:
-            elapsed = segment.occurred_at.timestamp() - task['created']
+            seg_ts = segment.occurred_at.timestamp()
+            elapsed = seg_ts - task['created']
+            seg_host = segment.provenance.get('run_id')
             if (not 0 < elapsed <= float(param('RECALL_EVALUATION_WINDOW_SECONDS'))
                     or segment.subject_id != subject or segment.output_kind != 'external_input'
                     or segment.actor_kind != 'external' or not segment.text_raw
@@ -514,19 +518,33 @@ class ReflectionExecutor:
                     or policy.intersects(subject, [segment.segment_id, *segment.source_ids])
                     or details.get('input_revision') in segment.source_ids
                     or followup.get('input_id') in segment.source_ids
-                    or host and segment.provenance.get('run_id') != host):
+                    or (host and seg_host and seg_host != host)):
                 continue
-            if (task.get('activity_id') not in segment.source_ids
+            in_followup_window = bool(followup_cutoff and seg_ts <= followup_cutoff)
+            if (not in_followup_window
+                    and task.get('activity_id') not in segment.source_ids
                     and similarity(question, segment.text_raw) < 0.2):
                 continue
-            after.append('同人后续发言（关联待核实） ' + segment.text_raw)
+            timed_after.append((seg_ts, '同人后续发言（关联待核实） ' + segment.text_raw, segment.text_raw.strip()))
+            seen_raw.add(segment.text_raw.strip())
             refs.extend((segment.segment_id, *segment.source_ids))
+        for scene_ts, scene_text, hist_id, inp_id in self._followup_scene_inputs(
+            subject, task, details, speaker, followup_cutoff, host, policy
+        ):
+            refs.extend((hist_id, inp_id))
+            if scene_text in seen_raw or any(s.endswith('：' + scene_text) for s in seen_raw):
+                continue
+            seen_raw.add(scene_text)
+            timed_after.append((scene_ts, '同人后续发言（关联待核实） ' + scene_text, scene_text))
+        timed_after.sort(key=lambda item: item[0])
+        after = [line for _, line, _ in timed_after]
         if followup.get('kind') == 'previous_correction':
             if reprocess:
                 event = self.store.followup_event(task)
                 if event and selected and not any(e['event_id'] == event['event_id'] for e in selected):
                     selected.append(event)
             elif quote := self.store.followup_quote(task):
+                after = [line for line in after if quote not in line]
                 after.insert(0, '同一说话人的后续原话（待核对） ' + quote)
                 refs.append(followup.get('input_id'))
         for event in selected:
@@ -540,6 +558,49 @@ class ReflectionExecutor:
                     speaker=speaker,
                     subsequent_exchange=outcome, main_cognition=receipt,
                     source_ids=tuple(dict.fromkeys(filter(None, refs))))
+
+    def _followup_scene_inputs(self, subject, task, details, speaker, followup_cutoff, host, policy):
+        """Read voiceprint-confirmed same-session interim utterances inside a previous_correction window."""
+        if not (speaker and followup_cutoff > task['created'] and details.get('session_id')):
+            return []
+        from jshi.core.withdrawal_records import checked_path, database, has
+        root = self.store.path.parent
+        if not checked_path(root, 'subject.sqlite3').is_file():
+            return []
+        found = []
+        with database(root, False, 'subject.sqlite3') as db:
+            if not has(db, 'histories'):
+                return []
+            rows = db.execute(
+                """SELECT id, created_at, run_id, content FROM histories
+                   WHERE subject_id=? AND event_type='voice_scene_input'
+                   ORDER BY sequence DESC LIMIT 256""",
+                (subject,),
+            ).fetchall()
+        for row in rows:
+            at = inquiry.timestamp(row['created_at'])
+            if not at or not (task['created'] < at <= followup_cutoff):
+                continue
+            if host and (row['run_id'] or '') != host:
+                continue
+            entry = inquiry.unpack(row['content'], {})
+            if entry.get('session_id') != details['session_id']:
+                continue
+            spk = entry.get('speaker')
+            if (not isinstance(spk, dict) or spk.get('object_id') != speaker
+                    or spk.get('status') not in ('recognized', 'confirmed')):
+                continue
+            txt = entry.get('text')
+            if not isinstance(txt, str) or not txt.strip():
+                continue
+            txt = txt.strip()
+            inp_id = entry.get('input_id') or ''
+            tokens = [row['id'], *([inp_id, 'fast:' + inp_id] if inp_id else [])]
+            if policy.intersects(subject, tokens):
+                continue
+            found.append((at, txt, row['id'], inp_id))
+        found.sort(key=lambda item: item[0])
+        return found
 
     def _ask_outcome(self, mode, subject, materials):
         packet, references = self.compact_materials(materials)
