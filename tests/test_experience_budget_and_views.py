@@ -610,3 +610,108 @@ def test_stale_budget_does_not_stall_future_scheduling(tmp_path):
         assert ('stone', 'person') not in executor._experience_budget_stalls
         nxt = experience_budget.pending(store, 'stone', stalls=executor._experience_budget_stalls)
         assert nxt == {'kind': 'budget', 'scope': 'person', 'key': 'person'}
+
+
+def test_unresolved_compression_pauses_same_scope_byte_budget_for_person_and_self_while_allowing_other_scopes(tmp_path):
+    def respond(payload, request):
+        if payload['stage'] == 'budget':
+            if payload['预算情况']['范围'] == '人物经验':
+                by_name = {c['名称']: c['id'] for c in payload['候选列表']}
+                return {'decisions': [
+                    {'id': by_name['p-lux'], 'action': 'compress_l3', 'reason': '压到 300 字档。'},
+                ]}
+            if payload['预算情况']['范围'] == '匠石自身经验':
+                return {'decisions': [{'id': 'O0', 'action': 'compress_l3', 'reason': '压到 300 字档。'}]}
+            return {'decisions': [{'id': payload['候选列表'][0]['id'], 'action': 'retire', 'reason': '清理地点。'}]}
+        raise RuntimeError('transient outage')
+
+    executor, store, profiles, _ = _make_executor(tmp_path, respond)
+    # 1) 人物：1730B > 1152B（未退王阿姨），核心搭档待压 300 字期间绝不能因估算 1242 > 1152 而淘汰周明/王阿姨
+    _seed_entry(store, 'stone', 'person', 'p-lux', '核' * 462, entry_id='e-lux', source_id='s-lux', at=300.0)
+    _seed_entry(store, 'stone', 'person', 'p-zm', '周' * 67, entry_id='e-zm', source_id='s-zm', at=200.0)
+    _seed_entry(store, 'stone', 'person', 'p-wy', '王' * 47, entry_id='e-wy', source_id='s-wy', at=100.0)
+    # 2) 自身：唯一 1 条 1500B > 810B，待压期间绝不能因失败而淘汰唯一条目
+    _seed_entry(store, 'stone', 'self', 'stone', '自' * 500, entry_id='e-self', source_id='s-self', at=150.0)
+    # 3) 地点：仍应独立正常进入 budget
+    _seed_entry(store, 'stone', 'place', 'pl-1', '地' * 200, entry_id='e-pl', source_id='s-pl', at=120.0)
+
+    with override_snapshot({
+        'EXPERIENCE_PERSON_BUDGET_BYTES': 1152,
+        'EXPERIENCE_PERSON_MAX_OBJECTS': 0,
+        'EXPERIENCE_SELF_BUDGET_BYTES': 810,
+        'EXPERIENCE_PLACE_BUDGET_BYTES': 300,
+        'EXPERIENCE_PLACE_MAX_OBJECTS': 0,
+    }):
+        # person 决定 compress_l3 后模拟失败 1、2、3 次
+        t_p = experience_budget.pending_budget(store, 'stone', now=10.0)
+        assert t_p == {'kind': 'budget', 'scope': 'person', 'key': 'person'}
+        executor._execute_experience_budget('stone', t_p, 10.0)
+        t_p_tier = experience_budget.pending_budget_compression(store, 'stone', scope='person', now=11.0)
+        assert t_p_tier['key'] == 'p-lux'
+        for step_now in (11.0, 20.0, 40.0):
+            experience_budget.record_failure(executor._experience_budget_failures, store, 'stone', t_p_tier, step_now, base_interval=5.0)
+        # self 决定 O0 compress_l3 后模拟失败 3 次（先验证不受影响的 place 可调度，再验证 self）
+        assert experience_budget.pending_budget(
+            store, 'stone', failures=executor._experience_budget_failures, now=50.0
+        ) == {'kind': 'budget', 'scope': 'place', 'key': 'place'}
+        t_s = {'kind': 'budget', 'scope': 'self', 'key': 'self'}
+        executor._execute_experience_budget('stone', t_s, 50.0)
+        t_s_tier = experience_budget.pending_budget_compression(store, 'stone', scope='self', now=51.0)
+        for step_now in (51.0, 60.0, 80.0):
+            experience_budget.record_failure(executor._experience_budget_failures, store, 'stone', t_s_tier, step_now, base_interval=5.0)
+
+        # person 与 self 均暂停字节淘汰，直接轮到不受影响的 place
+        next_budget = experience_budget.pending_budget(store, 'stone', failures=executor._experience_budget_failures, now=500.0)
+        assert next_budget == {'kind': 'budget', 'scope': 'place', 'key': 'place'}
+        assert len(store.situation_experiences('stone', 'person', 'p-zm')) == 1
+        assert len(store.situation_experiences('stone', 'person', 'p-wy')) == 1
+        assert len(store.situation_experiences('stone', 'self', 'stone')) == 1
+        # 直接调 _run_budget('person') 或 ('self') 也同样拒绝淘汰
+        direct_p = experience_budget.run(executor, 'stone', {'kind': 'budget', 'scope': 'person', 'key': 'person'})
+        assert direct_p['status'] == 'pending_compression' and direct_p['retired'] == []
+        direct_s = experience_budget.run(executor, 'stone', {'kind': 'budget', 'scope': 'self', 'key': 'self'})
+        assert direct_s['status'] == 'pending_compression' and direct_s['retired'] == []
+
+
+def test_new_experience_version_resets_tier_failure_count_to_full_retries(tmp_path):
+    executor, store, _, _ = _make_executor(tmp_path, lambda *a: (_ for _ in ()).throw(RuntimeError('boom')))
+    _seed_entry(store, 'stone', 'person', 'p-ver', '旧' * 200, entry_id='e-v1', source_id='s-v1', at=100.0)
+    with store.connect() as db:
+        db.execute(
+            """INSERT INTO experience_views(
+                subject, scope, scope_key, l0, l1, l2, l3, l4, max_chars,
+                source_fingerprint, source_ids, entry_count, updated_at, last_used_at
+            ) VALUES('stone','person','p-ver','','','','','',100,'','[]',1,100.0,0.0)"""
+        )
+    task = {'kind': 'tier', 'scope': 'person', 'key': 'p-ver', 'budget_driven': True}
+    key = ('stone', 'tier', 'person', 'p-ver')
+    # 旧版本连续失败 3 次达上限
+    for ts in (10.0, 20.0, 40.0):
+        experience_budget.record_failure(executor._experience_budget_failures, store, 'stone', task, ts, base_interval=5.0)
+    assert executor._experience_budget_failures[key][0] == 3
+    assert experience_budget.pending_budget_compression(
+        store, 'stone', scope='person', failures=executor._experience_budget_failures, now=500.0
+    ) is None
+
+    # 加入新经验后指纹变化 -> 立即获得重试机会；新版本第 1 次失败后 count 必须重置为 1 而非 4
+    _seed_entry(store, 'stone', 'person', 'p-ver', '新补充内容。', entry_id='e-v2', source_id='s-v2', at=200.0, revision=2)
+    assert experience_budget.pending_budget_compression(
+        store, 'stone', scope='person', failures=executor._experience_budget_failures, now=500.0
+    ) == task
+    experience_budget.record_failure(executor._experience_budget_failures, store, 'stone', task, 500.0, base_interval=5.0)
+    assert executor._experience_budget_failures[key][0] == 1
+    assert executor._experience_budget_failures[key][1] == 505.0
+    # 退避到期后仍可继续重试第 2、3 次
+    assert experience_budget.pending_budget_compression(
+        store, 'stone', scope='person', failures=executor._experience_budget_failures, now=506.0
+    ) == task
+    experience_budget.record_failure(executor._experience_budget_failures, store, 'stone', task, 506.0, base_interval=5.0)
+    assert executor._experience_budget_failures[key][0] == 2
+    assert experience_budget.pending_budget_compression(
+        store, 'stone', scope='person', failures=executor._experience_budget_failures, now=600.0
+    ) == task
+    experience_budget.record_failure(executor._experience_budget_failures, store, 'stone', task, 600.0, base_interval=5.0)
+    assert executor._experience_budget_failures[key][0] == 3
+    assert experience_budget.pending_budget_compression(
+        store, 'stone', scope='person', failures=executor._experience_budget_failures, now=900.0
+    ) is None

@@ -362,16 +362,13 @@ class ReflectionExecutor:
                 backoff = float(param('REFLECTION_INTERVAL_SECONDS')) * (2 ** min(count, 3))
                 self._situation_failures[active_situation] = (count + 1, now + backoff)
             elif active_budget:
-                entry = self._experience_budget_failures.get(active_budget)
-                count = int(entry[0]) if entry else 0
-                backoff = float(param('REFLECTION_INTERVAL_SECONDS')) * (2 ** min(count, 3))
                 experience_budget.record_failure(
                     self._experience_budget_failures,
                     self.store,
                     subject_id,
                     {'kind': active_budget[1], 'scope': active_budget[2], 'key': active_budget[3]},
                     now,
-                    backoff,
+                    base_interval=float(param('REFLECTION_INTERVAL_SECONDS')),
                 )
             elif active_generic is not None:
                 pass  # Failing thought_job backs off individually in _generic().
@@ -491,11 +488,13 @@ class ReflectionExecutor:
                     except (YieldToConversation, ReviewDeferred):
                         raise
                     except Exception:
-                        entry = self._experience_budget_failures.get(key)
-                        count = int(entry[0]) if entry else 0
-                        backoff = float(param('REFLECTION_INTERVAL_SECONDS')) * (2 ** min(count, 3))
                         experience_budget.record_failure(
-                            self._experience_budget_failures, self.store, subject, bt, now, backoff
+                            self._experience_budget_failures,
+                            self.store,
+                            subject,
+                            bt,
+                            now,
+                            base_interval=float(param('REFLECTION_INTERVAL_SECONDS')),
                         )
                         raise
             else:

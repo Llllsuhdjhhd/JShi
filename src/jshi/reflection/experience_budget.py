@@ -278,18 +278,29 @@ def record_failure(
     subject: str,
     task: dict,
     now: float,
-    backoff: float,
+    backoff: float | None = None,
+    *,
+    base_interval: float | None = None,
 ) -> None:
-    """记录预算/压缩失败退避；对 tier 任务同时绑定当前对象指纹以便新经验到达时自动恢复。"""
+    """记录预算/压缩失败退避；对 tier 任务绑定活跃指纹，新经验版本到达时重置失败次数。"""
     key = (subject, task['kind'], task['scope'], task['key'])
     entry = failures.get(key)
-    count = int(entry[0]) if entry else 0
+    old_count = int(entry[0]) if entry else 0
+    old_fp = entry[2] if (entry and len(entry) == 3) else ''
     fp = ''
     if task.get('kind') == 'tier':
         with store.connect() as db:
             entries = active_entries(store, db, subject, task['scope'], task['key'])
             fp = active_fingerprint(entries) if entries else ''
-    failures[key] = (count + 1, now + backoff, fp)
+        # 经验内容变更（新指纹）后，新版本重新享有完整的重试次数与初始退避时长。
+        count = 0 if (old_fp and old_fp != fp) else old_count
+    else:
+        count = old_count
+    if base_interval is not None:
+        actual_backoff = float(base_interval) * (2 ** min(count, 3))
+    else:
+        actual_backoff = float(backoff if backoff is not None else 0.0)
+    failures[key] = (count + 1, now + actual_backoff, fp)
 
 
 def _unresolved_budget_compressions(store, subject: str, scope: str) -> dict[str, dict]:
@@ -308,18 +319,6 @@ def _unresolved_budget_compressions(store, subject: str, scope: str) -> dict[str
             if _needs_view(entries, view, fp):
                 pending_map[key] = {'max_chars': max_chars, 'fingerprint': fp}
     return pending_map
-
-
-def _projected_usage(usage: dict, unresolved_keys: set[str]) -> tuple[int, int]:
-    """对等待压缩恢复的对象按已下达的 max_chars 预估字节占用，避免把技术失败当成无压缩余地。"""
-    total = 0
-    for obj in usage.get('objects', ()):
-        if obj['key'] in unresolved_keys and int(obj.get('max_chars') or 0) > 0:
-            total += min(int(obj['bytes']), int(obj['max_chars']) * 3)
-        else:
-            total += int(obj['bytes'])
-    budget_bytes = int(usage.get('budget_bytes') or 0)
-    return total, max(0, total - budget_bytes)
 
 
 def pending_budget_compression(
@@ -368,15 +367,13 @@ def pending_budget(
             continue
         unresolved = _unresolved_budget_compressions(store, subject, scope)
         if unresolved:
-            unresolved_keys = set(unresolved)
-            projected_bytes, _ = _projected_usage(usage, unresolved_keys)
-            # 若已有待完成压缩足以覆盖当前字节超额，绝不因压缩失败/退避而再次触发淘汰。
-            if not usage['over_objects'] and projected_bytes <= usage['budget_bytes']:
+            # 简单原则：同一类经验只要仍有未完成的预算压缩，就暂停基于字节超额的进一步淘汰。
+            # 仅在显式配置对象数量上限且对象数本身超额时，才允许对非待压对象释放名额。
+            if not usage['over_objects']:
                 continue
-            if scope != 'self':
-                eligible = [obj for obj in usage['objects'] if obj['key'] not in unresolved_keys]
-                if not eligible:
-                    continue
+            eligible = [obj for obj in usage['objects'] if obj['key'] not in unresolved]
+            if not eligible:
+                continue
         stall = (stalls or {}).get((subject, scope))
         if stall and stall.get('state_fp') == scope_state_fingerprint(usage):
             continue
@@ -699,8 +696,7 @@ def _run_budget(executor, subject: str, task: dict) -> dict:
         }
     unresolved = _unresolved_budget_compressions(store, subject, scope)
     unresolved_keys = set(unresolved)
-    projected_bytes, projected_excess = _projected_usage(usage, unresolved_keys)
-    if unresolved and not usage['over_objects'] and projected_bytes <= usage['budget_bytes']:
+    if unresolved and not usage['over_objects']:
         return {
             'status': 'pending_compression',
             'scope': scope,
@@ -771,9 +767,8 @@ def _run_budget(executor, subject: str, task: dict) -> dict:
         budget_info = {
             '范围': SCOPE_LABELS[scope],
             '当前总字节': usage['used_bytes'],
-            '预估压缩后字节': projected_bytes if unresolved else usage['used_bytes'],
             '字节上限': usage['budget_bytes'],
-            '至少需腾出字节': projected_excess if unresolved else usage['excess_bytes'],
+            '至少需腾出字节': usage['excess_bytes'],
             '当前条目数': len(entries),
             '需腾出对象名额': 0,
         }
@@ -816,9 +811,8 @@ def _run_budget(executor, subject: str, task: dict) -> dict:
         budget_info = {
             '范围': SCOPE_LABELS[scope],
             '当前总字节': usage['used_bytes'],
-            '预估压缩后字节': projected_bytes if unresolved else usage['used_bytes'],
             '字节上限': usage['budget_bytes'],
-            '至少需腾出字节': projected_excess if unresolved else usage['excess_bytes'],
+            '至少需腾出字节': usage['excess_bytes'],
             '当前对象数': usage['active_objects'],
             '对象数上限': usage['max_objects'] if usage['max_objects'] > 0 else '不限',
             '至少需腾出对象名额': usage['excess_objects'],
