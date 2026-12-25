@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import random
 import re
 import time
 
@@ -228,6 +229,26 @@ def scope_usage(store, subject: str, scope: str) -> dict:
     }
 
 
+def scope_state_fingerprint(usage: dict) -> str:
+    """对某类经验的预算状态生成稳定指纹，用于在无进展暂停后识别新变化并恢复调度。"""
+    items = sorted(
+        (
+            str(obj['key']),
+            str(obj['fingerprint']),
+            int(obj.get('max_chars') or 0),
+            int(obj['bytes']),
+        )
+        for obj in usage.get('objects', ())
+    )
+    payload = (
+        str(usage.get('scope') or ''),
+        int(usage.get('budget_bytes') or 0),
+        int(usage.get('max_objects') or 0),
+        items,
+    )
+    return sha256(_encode(payload).encode('utf-8')).hexdigest()
+
+
 def _in_backoff(failures: dict | None, key: tuple, now: float) -> bool:
     if not failures:
         return False
@@ -235,14 +256,54 @@ def _in_backoff(failures: dict | None, key: tuple, now: float) -> bool:
     return count >= MAX_FAILURES or now < until
 
 
-def pending_budget(store, subject: str, *, failures: dict | None = None, now: float | None = None) -> dict | None:
+def pending_budget_compression(
+    store,
+    subject: str,
+    *,
+    scope: str | None = None,
+    failures: dict | None = None,
+    now: float | None = None,
+) -> dict | None:
+    """优先调度已由预算取舍下达压缩上限（max_chars > 0）但尚未落地新鲜视图的对象。"""
+    now = time.time() if now is None else now
+    scopes = (scope,) if scope else SCOPES
+    with store.connect() as db:
+        for current_scope in scopes:
+            for key in _owner_keys(db, subject, current_scope):
+                if _in_backoff(failures, (subject, 'tier', current_scope, key), now):
+                    continue
+                entries = active_entries(store, db, subject, current_scope, key)
+                if not entries:
+                    continue
+                view = _load_view_row(db, subject, current_scope, key)
+                max_chars = int(view.get('max_chars') or 0) if view else 0
+                if max_chars <= 0:
+                    continue
+                fp = active_fingerprint(entries)
+                if _needs_view(entries, view, fp):
+                    return {'kind': 'tier', 'scope': current_scope, 'key': key, 'budget_driven': True}
+    return None
+
+
+def pending_budget(
+    store,
+    subject: str,
+    *,
+    failures: dict | None = None,
+    now: float | None = None,
+    stalls: dict | None = None,
+) -> dict | None:
     now = time.time() if now is None else now
     for scope in SCOPES:
         if _in_backoff(failures, (subject, 'budget', scope, scope), now):
             continue
         usage = scope_usage(store, subject, scope)
-        if usage['over_budget']:
-            return {'kind': 'budget', 'scope': scope, 'key': scope}
+        if not usage['over_budget']:
+            continue
+        stall = (stalls or {}).get((subject, scope))
+        if stall and stall.get('state_fp') == scope_state_fingerprint(usage):
+            continue
+        return {'kind': 'budget', 'scope': scope, 'key': scope}
     return None
 
 
@@ -263,9 +324,19 @@ def pending_view(store, subject: str, *, failures: dict | None = None, now: floa
     return None
 
 
-def pending(store, subject: str, *, failures: dict | None = None, now: float | None = None) -> dict | None:
-    return pending_budget(store, subject, failures=failures, now=now) or pending_view(
-        store, subject, failures=failures, now=now
+def pending(
+    store,
+    subject: str,
+    *,
+    failures: dict | None = None,
+    now: float | None = None,
+    stalls: dict | None = None,
+) -> dict | None:
+    # 调度优先级：已决定的预算压缩必须先于下一轮预算取舍执行，防止死循环。
+    return (
+        pending_budget_compression(store, subject, failures=failures, now=now)
+        or pending_budget(store, subject, failures=failures, now=now, stalls=stalls)
+        or pending_view(store, subject, failures=failures, now=now)
     )
 
 
@@ -300,23 +371,80 @@ def _check_self_privacy(text: str, profiles) -> None:
                 raise SkillError('匠石自身经验视图不能包含具体人物姓名')
 
 
-def _select_candidates(objects: list[dict], limit: int) -> list[dict]:
-    """选取至多 limit 个对照对象：兼顾最近更新、占用最大、以及最久未用/最早更新。"""
+def _select_candidates(objects: list[dict], limit: int, *, rng=None) -> list[dict]:
+    """选取至多 limit 个对照对象：三类桶交替轮询去重，并预留少量随机抽样名额。"""
+    if limit <= 0 or not objects:
+        return []
     if len(objects) <= limit:
         return list(objects)
-    selected: dict[str, dict] = {}
-    orders = (
+    random_slots = min(2, max(1, limit // 5)) if limit >= 3 else 0
+    rr_target = limit - random_slots
+    buckets = (
         sorted(objects, key=lambda x: x['updated_at'], reverse=True),
         sorted(objects, key=lambda x: x['bytes'], reverse=True),
         sorted(objects, key=lambda x: (x['last_used_at'], x['updated_at'])),
     )
-    for bucket in orders:
-        for item in bucket:
-            if item['key'] not in selected:
+    selected: dict[str, dict] = {}
+    cursor = [0, 0, 0]
+    while len(selected) < rr_target:
+        progressed = False
+        for idx, bucket in enumerate(buckets):
+            while cursor[idx] < len(bucket) and bucket[cursor[idx]]['key'] in selected:
+                cursor[idx] += 1
+            if cursor[idx] < len(bucket):
+                item = bucket[cursor[idx]]
                 selected[item['key']] = item
-                if len(selected) >= limit:
-                    return list(selected.values())
+                cursor[idx] += 1
+                progressed = True
+                if len(selected) >= rr_target:
+                    break
+        if not progressed:
+            break
+    if len(selected) < limit:
+        remaining = [obj for obj in objects if obj['key'] not in selected]
+        picker = rng if rng is not None else random.Random()
+        take = min(limit - len(selected), len(remaining))
+        for item in picker.sample(remaining, take):
+            selected[item['key']] = item
     return list(selected.values())
+
+
+def _target_caps() -> dict[str, int]:
+    return {
+        'compress_l1': int(param('EXPERIENCE_VIEW_L1_CHARS')),
+        'compress_l2': int(param('EXPERIENCE_VIEW_L2_CHARS')),
+        'compress_l3': int(param('EXPERIENCE_VIEW_L3_CHARS')),
+        'compress_l4': int(param('EXPERIENCE_VIEW_L4_CHARS')),
+    }
+
+
+def _valid_compress_actions(chars: int, max_chars: int = 0) -> tuple[str, ...]:
+    actions = []
+    for action, cap in _target_caps().items():
+        if chars <= cap:
+            continue
+        if max_chars > 0 and cap >= max_chars:
+            continue
+        actions.append(action)
+    return tuple(actions)
+
+
+def _self_entry_matches(db, subject: str, ref: dict) -> bool:
+    content = ref['content']
+    entry_id = ref.get('entry_id')
+    if entry_id:
+        ver = db.execute(
+            """SELECT version, content FROM experience_versions
+               WHERE subject=? AND scope='self' AND scope_key=? AND entry_id=? AND disposition='active'""",
+            (subject, subject, entry_id),
+        ).fetchone()
+        if ver is None or int(ver[0] or 0) != int(ref.get('version') or 0) or str(ver[1] or '').strip() != content:
+            return False
+    row = db.execute(
+        "SELECT 1 FROM situation_experiences WHERE subject=? AND scope='self' AND scope_key=? AND content=? LIMIT 1",
+        (subject, subject, content),
+    ).fetchone()
+    return row is not None
 
 
 def _save_view(db, subject, scope, key, values, keep_max, fp, src_ids, entry_count, now, last_used):
@@ -479,28 +607,67 @@ def _run_budget(executor, subject: str, task: dict) -> dict:
     profiles = getattr(executor.process, 'profiles', None)
     usage = scope_usage(store, subject, scope)
     if not usage['over_budget']:
-        return {'status': 'within_budget'}
+        return {
+            'status': 'within_budget',
+            'scope': scope,
+            'before_bytes': usage['used_bytes'],
+            'after_bytes': usage['used_bytes'],
+            'over_budget_after': False,
+            'made_progress': True,
+            'stale_skipped': [],
+            'retired': [],
+            'compressed': [],
+            'pending_compression': False,
+            'state_fingerprint': scope_state_fingerprint(usage),
+        }
     limit = int(param('EXPERIENCE_BUDGET_CANDIDATES'))
     mapping: dict[str, dict] = {}
     candidates: list[dict] = []
     if scope == 'self':
         self_obj = usage['objects'][0] if usage['objects'] else None
         entries = self_obj['entries'] if self_obj else []
-        for idx, item in enumerate(entries[:limit], 1):
+        o0_compress = _valid_compress_actions(self_obj['chars'], self_obj['max_chars']) if self_obj else ()
+        if self_obj and o0_compress:
+            o0_allowed = ('keep', *o0_compress)
+            mapping['O0'] = {
+                'type': 'self_view',
+                'obj': self_obj,
+                'allowed_actions': o0_allowed,
+            }
+            o0_item = {
+                'id': 'O0',
+                '类型': '整体视图',
+                '名称': '匠石自身整体视图',
+                '占用字节': self_obj['bytes'],
+                '占用字数': self_obj['chars'],
+                '条目数': self_obj['entry_count'],
+                '最近更新': _format_ts(self_obj['updated_at']),
+                '最近使用': _format_ts(self_obj['last_used_at']),
+                '可用动作': list(o0_allowed),
+                '要点': '整体压档可保留全部核心条目同时缩短总视图占用；若要淘汰单条次要经验请选择 O1..Ok 的 retire。',
+            }
+            if self_obj['max_chars'] > 0:
+                o0_item['当前上限'] = self_obj['max_chars']
+            candidates.append(o0_item)
+        entry_limit = max(0, limit - (1 if 'O0' in mapping else 0))
+        for idx, item in enumerate(entries[:entry_limit], 1):
             code = f'O{idx}'
             content = str(item.get('content') or '').strip()
             nbytes = _utf8_bytes(content)
             mapping[code] = {
                 'type': 'self_entry', 'content': content, 'entry_id': item.get('entry_id'),
                 'chars': len(content), 'bytes': nbytes, 'version': item.get('version'),
+                'allowed_actions': ('keep', 'retire'),
             }
             candidates.append({
                 'id': code,
+                '类型': '单条经验',
                 '名称': '自身经验条目',
                 '占用字节': nbytes,
                 '占用字数': len(content),
                 '条目数': 1,
                 '最近更新': _format_ts(item.get('valid_from')),
+                '可用动作': ['keep', 'retire'],
                 '要点': str(item.get('brief') or content)[:100],
             })
         budget_info = {
@@ -515,8 +682,10 @@ def _run_budget(executor, subject: str, task: dict) -> dict:
         picked = _select_candidates(usage['objects'], limit)
         for idx, obj in enumerate(picked, 1):
             code = f'O{idx}'
-            mapping[code] = {'type': 'object', 'obj': obj}
-            candidates.append({
+            compress_actions = _valid_compress_actions(obj['chars'], obj['max_chars'])
+            allowed_actions = ('keep', *compress_actions, 'retire')
+            mapping[code] = {'type': 'object', 'obj': obj, 'allowed_actions': allowed_actions}
+            cand = {
                 'id': code,
                 '名称': _display_name(profiles, scope, obj['key']),
                 '占用字节': obj['bytes'],
@@ -524,8 +693,12 @@ def _run_budget(executor, subject: str, task: dict) -> dict:
                 '条目数': obj['entry_count'],
                 '最近更新': _format_ts(obj['updated_at']),
                 '最近使用': _format_ts(obj['last_used_at']),
+                '可用动作': list(allowed_actions),
                 '要点': obj['summary'],
-            })
+            }
+            if obj['max_chars'] > 0:
+                cand['当前上限'] = obj['max_chars']
+            candidates.append(cand)
         budget_info = {
             '范围': SCOPE_LABELS[scope],
             '当前总字节': usage['used_bytes'],
@@ -544,21 +717,22 @@ def _run_budget(executor, subject: str, task: dict) -> dict:
         executor._record_activity_id = previous
     decisions = answer['decisions']
     seen: set[str] = set()
+    target_caps = _target_caps()
     for item in decisions:
         code = item['id']
         if code not in mapping or code in seen:
             raise SkillError('预算取舍引用了未知或重复的候选代号')
         seen.add(code)
+        ref = mapping[code]
+        action = item['action']
+        if ref['type'] == 'self_entry' and action in target_caps:
+            raise SkillError('自身单条经验仅支持 keep 或 retire，整体压缩请作用于 O0')
+        if ref['type'] == 'self_view' and action == 'retire':
+            raise SkillError('匠石自身整体视图 O0 不支持 retire，单条退场请作用于 O1..Ok')
 
     retired_count = 0
     freed_bytes = 0
     compressed_count = 0
-    target_caps = {
-        'compress_l1': int(param('EXPERIENCE_VIEW_L1_CHARS')),
-        'compress_l2': int(param('EXPERIENCE_VIEW_L2_CHARS')),
-        'compress_l3': int(param('EXPERIENCE_VIEW_L3_CHARS')),
-        'compress_l4': int(param('EXPERIENCE_VIEW_L4_CHARS')),
-    }
     effective_decisions = []
     for item in decisions:
         action = item['action']
@@ -567,11 +741,13 @@ def _run_budget(executor, subject: str, task: dict) -> dict:
             retired_count += 1
             freed_bytes += ref['bytes'] if ref['type'] == 'self_entry' else ref['obj']['bytes']
             effective_decisions.append(item)
-        elif action in target_caps and ref['type'] == 'object':
+        elif action in target_caps and ref['type'] in ('object', 'self_view'):
             cap = target_caps[action]
             obj = ref['obj']
-            # 若对象当前字数本来就不超过目标档位上限，跳过无效压缩，避免清空视图指纹。
+            # 若对象当前字数不超过目标档位上限，或未进一步收紧已有 max_chars，跳过无效压缩。
             if obj['chars'] <= cap:
+                continue
+            if obj.get('max_chars', 0) > 0 and cap >= obj['max_chars']:
                 continue
             compressed_count += 1
             est_bytes = min(obj['bytes'], cap * 3)
@@ -585,7 +761,7 @@ def _run_budget(executor, subject: str, task: dict) -> dict:
 
     executor.checkpoint()
     now = time.time()
-    applied = {'retired': [], 'compressed': []}
+    applied = {'retired': [], 'compressed': [], 'stale_skipped': []}
     with store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
         for item in effective_decisions:
@@ -593,6 +769,10 @@ def _run_budget(executor, subject: str, task: dict) -> dict:
             reason = item['reason']
             ref = mapping[item['id']]
             if ref['type'] == 'self_entry':
+                # 并发一致性检查：模型思考期间条目若已变更或消失，跳过以免误删。
+                if not _self_entry_matches(db, subject, ref):
+                    applied['stale_skipped'].append(ref.get('entry_id') or item['id'])
+                    continue
                 content = ref['content']
                 db.execute(
                     'DELETE FROM situation_experiences WHERE subject=? AND scope=? AND scope_key=? AND content=?',
@@ -618,6 +798,11 @@ def _run_budget(executor, subject: str, task: dict) -> dict:
                 continue
             obj = ref['obj']
             owner_key = obj['key']
+            # 并发一致性检查：模型思考期间该对象若有新经验或修订，严禁按旧决定删除或改写视图。
+            current_entries = active_entries(store, db, subject, scope, owner_key)
+            if active_fingerprint(current_entries) != obj['fingerprint']:
+                applied['stale_skipped'].append(owner_key)
+                continue
             if action == 'retire':
                 db.execute(
                     'DELETE FROM situation_experiences WHERE subject=? AND scope=? AND scope_key=?',
@@ -686,7 +871,27 @@ def _run_budget(executor, subject: str, task: dict) -> dict:
                         (subject, scope, owner_key, cap, obj['entry_count'], now),
                     )
                 applied['compressed'].append({'key': owner_key, 'max_chars': cap})
-    return {'status': 'applied', 'scope': scope, **applied}
+
+    after_usage = scope_usage(store, subject, scope)
+    has_pending_comp = pending_budget_compression(store, subject, scope=scope) is not None
+    all_stale = bool(applied['stale_skipped']) and not applied['retired'] and not applied['compressed']
+    made_progress = (
+        after_usage['used_bytes'] < usage['used_bytes']
+        or after_usage['active_objects'] < usage['active_objects']
+        or bool(applied['compressed'])
+        or not after_usage['over_budget']
+    )
+    return {
+        'status': 'stale' if all_stale else 'applied',
+        'scope': scope,
+        **applied,
+        'before_bytes': usage['used_bytes'],
+        'after_bytes': after_usage['used_bytes'],
+        'over_budget_after': after_usage['over_budget'],
+        'made_progress': made_progress,
+        'pending_compression': has_pending_comp,
+        'state_fingerprint': scope_state_fingerprint(after_usage),
+    }
 
 
 def run(executor, subject: str, task: dict) -> dict:

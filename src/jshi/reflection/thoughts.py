@@ -161,19 +161,56 @@ class ExperienceBudgetThought(MemoryThought):
 输入：回顾范围与对象名称、活跃经验条目 E1..En、本次需要生成的 limits（仅含待压档位及字数上限），以及可选的预算收紧提示。
 要求：
 1. 严格只输出 limits 中要求的档位字段与 reason。越靠前的档位保留越多关系、时间、适用条件、例外与不确定性；越短的档位越聚焦最关键边界与习惯。
-2. 每一档都必须是自然、独立可读的完整句子，绝不硬截断，不编造输入里没有的事实，也不出现 E1 等内部代号。
-3. 严控每个输出档位的字数，目标写到 limits 上限的 75% 左右，绝对不要超过 limits 硬上限，保证完整收句不截断。
-4. 正文与理由中引用原话只用「」括起，不用英文双引号。
-5. 输出 JSON 对象，包含 limits 中的全部档位字段及 reason 字符串字段。"""
-    BUDGET_INSTRUCTION = """用途：当某类经验（人物、地点或匠石自身）超出长期存储字节预算或显式设置的对象数量上限时，由匠石自主决定保留、压缩还是退场。
-输入：预算情况（当前总字节数、字节上限、至少需腾出字节数；若设置了对象数量上限，则同时给出当前对象数、上限与需腾出名额），以及候选列表 O1..Ok（名称、占用字节数、占用字数、条目数、最近更新/使用时间、当前要点）。
+2. 压缩可以删减次要细节与举例，但绝不能提高原有认识的确定程度：不得把推测、倾向、待核线索或「更稳妥的做法」改写成已证实的事实判断或肯定动机；必须保留原有确定度、关键适用条件、重要例外与已发生的纠正。
+3. 每一档都必须是自然、独立可读的完整句子，绝不硬截断，不编造输入里没有的事实，也不出现 E1 等内部代号。
+4. 严控每个输出档位的字数，目标写到 limits 上限的 75% 左右，绝对不要超过 limits 硬上限，保证完整收句不截断。
+5. 正文与理由中引用原话只用「」括起，不用英文双引号。
+6. 输出 JSON 对象，包含 limits 中的全部档位字段及 reason 字符串字段。"""
+    BUDGET_INSTRUCTION = """用途：当某类经验（人物、地点或匠石自身）超出长期有效经验字节预算或显式设置的对象数量上限时，由匠石自主决定保留、压缩还是退场。
+输入：预算情况（当前总字节数、字节上限、至少需腾出字节数；若设置了对象数量上限，则同时给出当前对象数、上限与需腾出名额），以及候选列表（名称、占用字节数、占用字数、条目数、最近更新/使用时间、可用动作、当前要点）。
 要求：
 1. 重要与否由匠石综合关系深度、长期可用价值、关键边界/禁忌与未完约定判断，不能只看字数多少或最近是否用过。
-2. action 可选：keep（保留现状）、compress_l1（压到 2000 字档）、compress_l2（压到 800 字档）、compress_l3（压到 300 字档）、compress_l4（压到 100 字档）、retire（移除出活跃经验以腾出空间）。
-3. 若某对象的当前字数本来就不超过目标压缩档位上限，不要对它选无效压缩（要么 keep，要么选更短档位或 retire）。
-4. 必须切实释放超出部分：若超对象数量上限，至少要对相应数量的对象选 retire；若超字节上限，至少要让合计压缩或退场切实腾出空间（self 自身经验单条超额时优先 retire）。
-5. 只允许引用输入里出现的 O 代号，每个代号最多出现一次；reason 说明取舍理由，引用原话只用「」括起，不用英文双引号。
-6. 输出 JSON 对象，包含 decisions 数组，每项含 id、action、reason。"""
+2. 严格只从每个候选项标注的「可用动作」中选择：keep（保留现状）、compress_l1（压到 2000 字档）、compress_l2（压到 800 字档）、compress_l3（压到 300 字档）、compress_l4（压到 100 字档）、retire（移除出活跃经验以腾出空间）。
+3. 匠石自身范围下，O1..Ok 为单条经验，仅支持 keep 或 retire（不能选 compress_l*）；整体压档只能作用于 O0（匠石自身整体视图，且不能选 retire）。
+4. 若某对象的当前字数本来就不超过目标压缩档位上限，或候选列表未开放该压缩档位，不要选无效压缩。
+5. 必须切实释放超出部分：若超对象数量上限，至少要对相应数量的对象选 retire；若超字节上限，至少要让合计压缩或退场切实腾出空间。
+6. 只允许引用输入里出现的代号，每个代号最多出现一次；reason 说明取舍理由，引用原话只用「」括起，不用英文双引号。
+7. 输出 JSON 对象，包含 decisions 数组，每项含 id、action、reason。"""
+
+    @classmethod
+    def budget_schema(cls, data=None):
+        all_actions = ('keep', 'compress_l1', 'compress_l2', 'compress_l3', 'compress_l4', 'retire')
+        allowed: list[str] = []
+        candidates = data.get('候选列表') if isinstance(data, dict) else None
+        if isinstance(candidates, list) and candidates:
+            seen = set()
+            for item in candidates:
+                if isinstance(item, dict) and isinstance(item.get('可用动作'), list):
+                    for act in item['可用动作']:
+                        if act in all_actions and act not in seen:
+                            seen.add(act)
+                            allowed.append(act)
+        enum_values = allowed or list(all_actions)
+        return {
+            'type': 'object',
+            'additionalProperties': False,
+            'properties': {
+                'decisions': {
+                    'type': 'array',
+                    'items': {
+                        'type': 'object',
+                        'additionalProperties': False,
+                        'properties': {
+                            'id': {'type': 'string'},
+                            'action': {'enum': enum_values},
+                            'reason': {'type': 'string'},
+                        },
+                        'required': ['id', 'action', 'reason'],
+                    },
+                },
+            },
+            'required': ['decisions'],
+        }
 
     @classmethod
     def tier_schema(cls, keys=None):
@@ -252,7 +289,7 @@ class ExperienceBudgetThought(MemoryThought):
         data = self._payload_from_request(request)
         stage = 'budget' if (data.get('stage') == 'budget' or '候选列表' in data) else 'tier'
         if stage == 'budget':
-            inst, sch = self.BUDGET_INSTRUCTION, self.BUDGET_SCHEMA
+            inst, sch = self.BUDGET_INSTRUCTION, self.budget_schema(data)
         else:
             limits = data.get('limits') if isinstance(data.get('limits'), dict) else {}
             keys = [k for k in self.TIER_KEYS if k in limits]

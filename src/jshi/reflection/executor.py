@@ -75,6 +75,7 @@ class ReflectionExecutor:
         self._ratings_due = set()
         self._situation_failures = {}
         self._experience_budget_failures = {}
+        self._experience_budget_stalls = {}
         if hasattr(self.legacy, 'should_yield'):
             self.legacy.should_yield = lambda: (self._active_stop or self._stop).is_set() or self._busy()
 
@@ -310,14 +311,17 @@ class ReflectionExecutor:
                 return True
             if not generic and not task and not maintenance:
                 budget_task = experience_budget.pending(
-                    self.store, subject_id, failures=self._experience_budget_failures, now=now
+                    self.store,
+                    subject_id,
+                    failures=self._experience_budget_failures,
+                    now=now,
+                    stalls=self._experience_budget_stalls,
                 )
                 if budget_task:
                     active_budget = (subject_id, budget_task['kind'], budget_task['scope'], budget_task['key'])
                     self.checkpoint()
                     self.store.ran(subject_id, now)
-                    experience_budget.run(self, subject_id, budget_task)
-                    self._experience_budget_failures.pop(active_budget, None)
+                    self._execute_experience_budget(subject_id, budget_task, now)
                     return True
             fresh_independent_inquiry = (
                 bool(generic) and generic['mode'] == 'inquiry'
@@ -466,12 +470,16 @@ class ReflectionExecutor:
                         self._situation_failures[key] = (count + 1, now + backoff)
                         raise
             elif phase == 'experience_budget' and (budget_task := experience_budget.pending(
-                    self.store, subject, failures=self._experience_budget_failures, now=now)):
+                    self.store,
+                    subject,
+                    failures=self._experience_budget_failures,
+                    now=now,
+                    stalls=self._experience_budget_stalls,
+            )):
                 def action(bt=budget_task):
                     key = (subject, bt['kind'], bt['scope'], bt['key'])
                     try:
-                        experience_budget.run(self, subject, bt)
-                        self._experience_budget_failures.pop(key, None)
+                        self._execute_experience_budget(subject, bt, now)
                     except (YieldToConversation, ReviewDeferred):
                         raise
                     except Exception:
@@ -486,6 +494,28 @@ class ReflectionExecutor:
             result = action()
             return result if phase == 'recall' else True
         return False
+
+    def _execute_experience_budget(self, subject, bt, now):
+        key = (subject, bt['kind'], bt['scope'], bt['key'])
+        res = experience_budget.run(self, subject, bt)
+        self._experience_budget_failures.pop(key, None)
+        if bt['kind'] == 'budget' and isinstance(res, dict):
+            if not res.get('made_progress') and res.get('over_budget_after'):
+                self._experience_budget_stalls[(subject, bt['scope'])] = {
+                    'state_fp': res.get('state_fingerprint', ''),
+                    'reason': res.get('status', 'no_progress'),
+                    'at': now,
+                }
+                self.audit(subject, 'experience_budget_paused', {
+                    'scope': bt['scope'],
+                    'reason': res.get('status', 'no_progress'),
+                    'after_bytes': res.get('after_bytes'),
+                })
+            else:
+                self._experience_budget_stalls.pop((subject, bt['scope']), None)
+        elif bt['kind'] == 'tier':
+            self._experience_budget_stalls.pop((subject, bt['scope']), None)
+        return res
 
     def _legacy_queued(self, subject):
         queue = getattr(self.legacy, 'queue', None)
