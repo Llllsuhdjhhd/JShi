@@ -93,7 +93,10 @@ def originals(root, subject, policy, limit=256, *, rotation=None, explicit=()):
                 continue
             host = tuple(e.get(k) for k in ('space_id', 'run_id', 'run_purpose'))
             if host not in verified:
-                verified[host] = _matches(root, space, e)
+                verified[host] = (
+                    _matches(root, space, e)
+                    or _legacy_row(space, dict(e, created_at=e.get('occurred_at')))
+                )
             ids, ingested = marks.get(ref, ([], None))
             if not verified[host] or policy.intersects(subject, [e, ref, ids]):
                 continue
@@ -106,15 +109,50 @@ def originals(root, subject, policy, limit=256, *, rotation=None, explicit=()):
     return rows
 
 
+_QUERY_STOPWORDS = frozenset({'检索', '查询', '调取', '查找', '此前', '之前', '记录', '片段', '材料', '交谈', '对话', '内容'})
+
+
+def _corroborate_tokens(query):
+    """Extract up to 6 concrete search tokens (>=2 chars) for historical segment lookup."""
+    import re
+    raw = [t.strip() for t in re.split(r'[\s，。；、,.;:：/！？!?（）()「」"\']+', query or '') if t.strip()]
+    tokens = []
+    for part in raw:
+        if len(part) >= 2 and part not in _QUERY_STOPWORDS and part not in tokens:
+            tokens.append(part)
+    if not tokens:
+        for part in re.findall(r'[a-z0-9_]{2,}|[\u4e00-\u9fff]{2,}', (query or '').lower()):
+            if part not in _QUERY_STOPWORDS and part not in tokens:
+                tokens.append(part)
+    tokens.sort(key=len, reverse=True)
+    return tokens[:6]
+
+
 def corroborate(root, subject, task, query, policy, candidates):
-    """独立找原段，优先展开明确的来源，再少量补看同对象的相关原文。"""
+    """独立找原段，优先展开明确的来源，再按关键词从历史原段补看同对象的相关原文。"""
     terms = query_terms(query)
     refs = {i for c in candidates for i in [c['event_id'], *c.get('source_ids', [])]}
+    keyword_ids = set()
+    tokens = _corroborate_tokens(query)
+    if tokens:
+        root_path = Path(root).resolve(strict=True)
+        with database(root_path, False, 'subject.sqlite3') as db:
+            if db is not None and has(db, 'experience_segments'):
+                clauses = ' OR '.join("instr(coalesce(json_extract(payload,'$.text_raw'),''), ?) > 0" for _ in tokens)
+                rows_kw = db.execute(
+                    f"""SELECT segment_id FROM experience_segments
+                        WHERE subject_id=? AND json_extract(payload,'$.output_kind')='external_input'
+                          AND ({clauses})
+                        ORDER BY sequence DESC LIMIT 64""",
+                    (subject, *tokens),
+                ).fetchall()
+                keyword_ids = {r[0] for r in rows_kw if r[0]}
+    speaker = task.get('object_id') or ''
     rows = []
-    for e in originals(root, subject, policy, explicit=refs):
+    for e in originals(root, subject, policy, explicit=refs | keyword_ids):
         if timestamp(e['occurred_at']) >= timestamp(task['created']):
             continue
-        if (e['object_id'] or '') != (task.get('object_id') or ''):
+        if (e['object_id'] or '') != speaker and not (speaker and speaker in (e.get('mentioned') or ())):
             continue
         exact = not refs.isdisjoint([e['event_id'], *e['source_ids']])
         overlap = len(terms & query_terms(e['content']))

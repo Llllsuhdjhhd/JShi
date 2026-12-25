@@ -30,7 +30,7 @@ reason 先用完整的话说明需要什么、哪句材料会怎样改变判断�
         'verify': 'enough 表示有依据，refs 列出依据。irrelevant 表示这件旧事不适用。',
         'situations': '有可用情境选 enough，证据不足选 unknown，不宜使用选 forbidden。只列未来可能用得上的情境。',
     }
-    _choice = '需要补证选 lookup，在 query 写一种具体新查法，其他情况 query 为空字符串。需问对方选 clarify，不宜使用选 forbidden，证据不足选 unknown。'
+    _choice = '需要补证选 lookup，在 query 只写 2–6 个空格分隔的简短检索词（用原话里的具体人名、地点、物件或事件词，严禁写整句说明、动词指令或 P1/E1/S1 等内部代号），其他情况 query 为空字符串。需问对方选 clarify，不宜使用选 forbidden，证据不足选 unknown。'
     _refs = 'refs 和 alternative 只填本次 E 代号。alternative 是另一组可独立替代的材料，没有则填空数组。'
     _proposal = '仅有新联系、修正或例外才附 proposal。content 保留适用条件、时间与不确定性，relation 说明新增认识，refs 只引用支持它的已选原件。不可复述旧事、推断动机、把解释当事实或在正文写代号。'
     schema = {'type': 'object', 'properties': {
@@ -80,7 +80,10 @@ reason 先用完整的话说明需要什么、哪句材料会怎样改变判断�
         if (answer.get('decision') not in _DECISIONS or not isinstance(answer.get('reason'), str)
                 or not answer['reason'].strip() or len(answer['reason']) > 400
                 or not isinstance(answer.get('query'), str) or len(answer['query']) > 200
-                or (answer['decision'] == 'lookup' and not answer['query'].strip())):
+                or (answer['decision'] == 'lookup' and (
+                    not answer['query'].strip()
+                    or re.search(r'(?<![A-Za-z0-9])[EPS]\d+(?![A-Za-z0-9])', answer['query'])
+                ))):
             raise SkillError('invalid inquiry judgment')
         return answer
 

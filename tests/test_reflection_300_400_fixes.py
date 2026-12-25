@@ -868,3 +868,53 @@ def test_pressure_comparison_demotes_minor_unrouted_admits_on_large_batch():
                 'reasons': reasons[:2],
             },
         )
+
+
+def test_inquiry_lookup_rejects_internal_codes_and_guides_short_keywords():
+    from jshi.skill.base import SkillError
+    assert '认不认识' in inquiry_prompt._STAGE['need'] and 'lookup' in inquiry_prompt._STAGE['need']
+    assert 'P1/E1/S1' in inquiry.InquiryThought._choice and '2–6' in inquiry.InquiryThought._choice
+    thought = inquiry.InquiryThought(SimpleNamespace(name='stub'))
+    ok = thought.parse({'decision': 'lookup', 'reason': '缺称呼依据', 'query': '小琴 称呼 名字', 'refs': [], 'alternative': []})
+    assert ok['query'] == '小琴 称呼 名字'
+    for bad_q in ('查 P1 此前自我介绍', '核对 E2 说的地点', '查 S1 原文'):
+        with pytest.raises(SkillError, match='invalid inquiry judgment'):
+            thought.parse({'decision': 'lookup', 'reason': '缺依据', 'query': bad_q, 'refs': [], 'alternative': []})
+
+
+def test_corroborate_finds_older_segment_beyond_recent_256_window(tmp_path):
+    from jshi.core.withdrawal import WithdrawalPolicy
+    from jshi.experienceledger.sqlite import SqliteExperienceLedger
+    from jshi.reflection.inquiry_sources import corroborate
+
+    ledger = SqliteExperienceLedger(tmp_path / 'subject.sqlite3')
+    t0 = 1_700_000_000.0
+    old_seg = ledger.append_external(
+        'stone', actor_object_id='p-xq', text_raw='我叫小琴，记住了吗？',
+        occurred_at=datetime.fromtimestamp(t0, tz=timezone.utc),
+    )
+    other_seg = ledger.append_external(
+        'stone', actor_object_id='p-other', text_raw='小琴是谁？',
+        occurred_at=datetime.fromtimestamp(t0 + 1, tz=timezone.utc),
+    )
+    # Pad > 260 newer segments so old_seg falls outside the last 256 rows.
+    for i in range(270):
+        ledger.append_external(
+            'stone', actor_object_id='p-lux', text_raw=f'日常寒暄第{i}句',
+            occurred_at=datetime.fromtimestamp(t0 + 10 + i, tz=timezone.utc),
+        )
+    # Post-cutoff segment must NOT be returned.
+    ledger.append_external(
+        'stone', actor_object_id='p-xq', text_raw='小琴后来又说过',
+        occurred_at=datetime.fromtimestamp(t0 + 1000, tz=timezone.utc),
+    )
+    policy = WithdrawalPolicy(tmp_path)
+    task = {'created': t0 + 500, 'object_id': 'p-xq'}
+    found = corroborate(tmp_path, 'stone', task, '小琴 称呼 名字', policy, [])
+    ids = [e['event_id'] for e in found]
+    assert old_seg.segment_id in ids
+    assert other_seg.segment_id not in ids
+    assert all(datetime.fromisoformat(e['occurred_at']).timestamp() < t0 + 500 for e in found)
+    # Withdrawal hides it cleanly.
+    policy.refs['stone'] = {old_seg.segment_id}
+    assert corroborate(tmp_path, 'stone', task, '小琴 称呼 名字', policy, []) == []
