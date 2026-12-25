@@ -394,29 +394,39 @@ def _run_tier(executor, subject: str, task: dict) -> dict:
     executor._record_activity_id = f'experience-tier-{scope}-{key}'
     try:
         answer = None
-        for attempt in range(2):
-            request_payload = payload
-            if attempt == 1:
+        accepted: dict[str, str] = {}
+        over: list[tuple[str, int, int]] = []
+        for attempt in range(3):
+            if attempt == 0:
+                pending_limits = dict(targets)
+                request_payload = dict(payload, limits=pending_limits)
+            else:
+                pending_limits = {t: cap for t, _, cap in over}
+                ratio_num, ratio_den = (3, 4) if attempt == 1 else (2, 3)
+                extra_hint = '，只保留核心边界与例外，删去次要举例' if attempt == 2 else ''
                 over_notes = [
-                    f'{t} 实际 {actual} 字，超出硬上限 {cap} 字，请精简到 {max(1, cap * 3 // 4)} 字以内并保持完整句子'
+                    f'{t} 实际 {actual} 字，超出硬上限 {cap} 字，请精简到 {max(1, cap * ratio_num // ratio_den)} 字以内并保持完整句子{extra_hint}'
                     for t, actual, cap in over
                 ]
                 request_payload = dict(
                     payload,
+                    limits=pending_limits,
                     字数复核='上一稿有档位超限：' + '；'.join(over_notes) + '。请保留关键边界与条件并重新输出完整 JSON。',
-                    上一稿={t: (answer.get(t) or '').strip() for t in targets},
+                    上一稿={t: (answer.get(t) or '').strip() for t in pending_limits},
                 )
             answer = executor.ask('experience_budget', subject, request_payload)
             over = []
-            for tier in targets:
+            for tier, cap in pending_limits.items():
                 text = (answer.get(tier) or '').strip()
                 if not text:
                     raise SkillError(f'经验视图 {tier} 不能为空')
                 _check_no_internal_codes(text)
                 if scope == 'self':
                     _check_self_privacy(text, profiles)
-                if len(text) > targets[tier]:
-                    over.append((tier, len(text), targets[tier]))
+                if len(text) > cap:
+                    over.append((tier, len(text), cap))
+                else:
+                    accepted[tier] = text
             if not over:
                 break
         if over:
@@ -428,7 +438,7 @@ def _run_tier(executor, subject: str, task: dict) -> dict:
     values: dict[str, str] = {}
     for tier in TIERS:
         if tier in targets:
-            values[tier] = (answer.get(tier) or '').strip()
+            values[tier] = accepted[tier]
         else:
             # 高档位上限不短于原文，直接沿用原文，绝不硬凑扩写。
             values[tier] = raw

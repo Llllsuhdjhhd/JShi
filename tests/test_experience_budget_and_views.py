@@ -311,29 +311,42 @@ def test_self_view_withdrawal_and_byte_budget_retire(tmp_path):
         assert [r['entry_id'] for r in store2.situation_experiences('stone', 'self', 'stone')] == ['k1']
 
 
-def test_tier_word_count_review_retries_once_then_fails_if_still_over(tmp_path):
+def test_tier_word_count_review_locks_passing_tiers_and_retries_twice_then_fails(tmp_path):
     seen_payloads = []
     mode = {'always_over': False}
 
     def respond(payload, request):
         seen_payloads.append(payload)
         if mode['always_over'] or len(seen_payloads) == 1:
-            return {'l4': '超' * 120, 'reason': '首次超字。'}
+            out = {'reason': '首次输出。'}
+            if 'l3' in payload['limits']:
+                out['l3'] = '达标要点：周三下午不打扰。'
+            if 'l4' in payload['limits']:
+                out['l4'] = '超' * 120
+            return out
         return {'l4': '核心边界：先说结论，周三下午勿打扰。', 'reason': '按字数复核精简完成。'}
 
     executor, store, _, _ = _make_executor(tmp_path, respond)
-    _seed_entry(store, 'stone', 'person', 'p-retry', '林晨偏好先结论后细节，周三下午勿打扰。' * 8,
+    _seed_entry(store, 'stone', 'person', 'p-retry', '林晨偏好先结论后细节，周三下午勿打扰。' * 16,
                 entry_id='e-r1', source_id='s-r1', at=100.0)
     task = experience_budget.pending_view(store, 'stone')
     res = experience_budget.run(executor, 'stone', task)
     assert res['status'] == 'updated'
     assert len(seen_payloads) == 2
+    assert 'l3' in seen_payloads[0]['limits'] and 'l4' in seen_payloads[0]['limits']
+    assert seen_payloads[1]['limits'] == {'l4': 100}
     assert '字数复核' in seen_payloads[1] and 'l4 实际 120 字' in seen_payloads[1]['字数复核']
+    view = store.object_experience_view('stone', 'person', 'p-retry')
+    assert view['l3'] == '达标要点：周三下午不打扰。'
+    assert view['l4'] == '核心边界：先说结论，周三下午勿打扰。'
 
     mode['always_over'] = True
     seen_payloads.clear()
-    _seed_entry(store, 'stone', 'person', 'p-retry2', '林晨偏好先结论后细节，周三下午勿打扰。' * 8,
+    _seed_entry(store, 'stone', 'person', 'p-retry2', '林晨偏好先结论后细节，周三下午勿打扰。' * 16,
                 entry_id='e-r2', source_id='s-r2', at=200.0)
     with pytest.raises(Exception, match='超过上限'):
         experience_budget.run(executor, 'stone', {'kind': 'tier', 'scope': 'person', 'key': 'p-retry2'})
-    assert len(seen_payloads) == 2
+    assert len(seen_payloads) == 3
+    assert seen_payloads[1]['limits'] == {'l4': 100}
+    assert seen_payloads[2]['limits'] == {'l4': 100}
+    assert '只保留核心边界与例外' in seen_payloads[2]['字数复核']
