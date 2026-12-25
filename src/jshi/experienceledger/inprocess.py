@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 from bisect import bisect_right
 from dataclasses import dataclass, field, replace
@@ -55,6 +55,8 @@ class _SubjectLedgerState:
     # Rows changed since the last successful write; kept on failure so the next write retries them.
     dirty_segments: set[int] = field(default_factory=set)
     dirty_ingest: set[str] = field(default_factory=set)
+    fast_keys: dict[str, str] = field(default_factory=dict)
+    dirty_fast_keys: dict[str, str] = field(default_factory=dict)
 
 
 class InProcessExperienceLedger(ExperienceLedgerPort):
@@ -114,6 +116,10 @@ class InProcessExperienceLedger(ExperienceLedgerPort):
         state = self._states[subject_id]
         state.dirty_segments.clear()
         state.dirty_ingest.clear()
+        state.dirty_fast_keys.clear()
+
+    def _has_fast_key(self, subject_id: str, key: str) -> bool:
+        return key in self._state(subject_id).fast_keys
 
     def append_external(
         self,
@@ -294,6 +300,114 @@ class InProcessExperienceLedger(ExperienceLedgerPort):
         state.dirty_segments.add(segment.sequence)
         self._after_write(subject_id)
         return segment
+
+    @_writing
+    def append_fast_exchange(
+        self,
+        subject_id: str,
+        *,
+        user_key: str = "",
+        user_text: str = "",
+        actor_object_id: str | None = None,
+        reply_key: str = "",
+        reply_text: str = "",
+        objects: Mapping[str, str] | None = None,
+        mentioned_object_ids: Sequence[str] = (),
+        occurred_at: datetime | None = None,
+    ) -> tuple[ExperienceSegment, ...]:
+        """Atomically and idempotently append a fast-thinking exchange (user + confirmed reply)."""
+        state = self._state(subject_id)
+        space = getattr(self, "_space", None)
+        provenance = (
+            {
+                "space_id": space.space_id,
+                "run_id": space.run_id,
+                "run_purpose": space.run_purpose,
+                "observed_at": utc_now().isoformat(),
+            }
+            if space
+            else {}
+        )
+        at = occurred_at or utc_now()
+        objs = dict(objects) if objects else None
+        mentioned = tuple(dict.fromkeys(mentioned_object_ids))
+
+        to_add: list[tuple[str, ExperienceSegment]] = []
+        if user_key and user_text and not self._has_fast_key(subject_id, user_key):
+            to_add.append(
+                (
+                    user_key,
+                    ExperienceSegment(
+                        segment_id=new_id(),
+                        sequence=0,
+                        subject_id=subject_id,
+                        actor_kind=ActorKind.EXTERNAL,
+                        output_kind=OutputKind.EXTERNAL_INPUT,
+                        actor_object_id=actor_object_id,
+                        mentioned_object_ids=mentioned,
+                        text_raw=user_text,
+                        objects=objs,
+                        state_delta=None,
+                        response_plan=None,
+                        response_statuses=(),
+                        source_ids=(user_key,),
+                        occurred_at=at,
+                        provenance=provenance,
+                    ),
+                )
+            )
+        if reply_key and reply_text and not self._has_fast_key(subject_id, reply_key):
+            to_add.append(
+                (
+                    reply_key,
+                    ExperienceSegment(
+                        segment_id=new_id(),
+                        sequence=0,
+                        subject_id=subject_id,
+                        actor_kind=ActorKind.SUBJECT,
+                        output_kind=OutputKind.SUBJECT_REPLY,
+                        actor_object_id=None,
+                        mentioned_object_ids=mentioned,
+                        text_raw=reply_text,
+                        objects=objs,
+                        state_delta=None,
+                        response_plan=None,
+                        response_statuses=(),
+                        source_ids=(reply_key,),
+                        occurred_at=at,
+                        provenance=provenance,
+                    ),
+                )
+            )
+        if not to_add:
+            return ()
+
+        prev_seg_len = len(state.segments)
+        prev_pending_len = len(state.pending_sequences)
+        prev_dirty_segs = set(state.dirty_segments)
+        prev_fast_keys = dict(state.fast_keys)
+        prev_dirty_fast = dict(state.dirty_fast_keys)
+        written: list[ExperienceSegment] = []
+        try:
+            seq = self.head_sequence(subject_id)
+            for key, seg in to_add:
+                seq += 1
+                assigned = replace(seg, sequence=seq)
+                state.segments.append(assigned)
+                state.pending_sequences.append(seq)
+                state.dirty_segments.add(seq)
+                state.fast_keys[key] = assigned.segment_id
+                state.dirty_fast_keys[key] = assigned.segment_id
+                written.append(assigned)
+            self._after_write(subject_id)
+        except BaseException:
+            del state.segments[prev_seg_len:]
+            del state.pending_sequences[prev_pending_len:]
+            state.dirty_segments = prev_dirty_segs
+            state.fast_keys = prev_fast_keys
+            state.dirty_fast_keys = prev_dirty_fast
+            raise
+        return tuple(written)
 
     @_locked
     def current_context_view(self, subject_id: str) -> ContextViewState:

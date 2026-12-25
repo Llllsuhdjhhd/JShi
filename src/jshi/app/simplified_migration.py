@@ -1,4 +1,5 @@
 """Back up and canonicalize owned working prose; resumable index work is explicit."""
+from contextlib import closing
 from datetime import datetime
 import hashlib,json,sqlite3
 from pathlib import Path
@@ -47,7 +48,7 @@ def migrate_database(path, policies, backup_root, *, apply=False):
     if apply and changes:
         backup=Path(backup_root);backup.mkdir(parents=True,exist_ok=True)
         dest=backup/(path.parent.name+'-'+path.name)
-        with sqlite3.connect(dest) as target:db.backup(target)
+        with closing(sqlite3.connect(dest)) as target, target:db.backup(target)
         with db:
             db.execute('CREATE TABLE IF NOT EXISTS simplified_migration_originals(id TEXT PRIMARY KEY,table_name TEXT,record_key TEXT,original_json TEXT,created_at TEXT)')
             for table,key,changed,original in changes:

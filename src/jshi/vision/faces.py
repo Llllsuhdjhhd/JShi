@@ -46,7 +46,7 @@ class FaceReferences:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.config = config
         self.lock = RLock()
-        with sqlite3.connect(self.path) as c:
+        with closing(sqlite3.connect(self.path)) as c, c:
             c.executescript('''
                 create table if not exists faces(subject text, face text, object_id text not null default '',
                     basis text not null default '', primary key(subject,face));
@@ -69,7 +69,7 @@ class FaceReferences:
             c.execute('create index if not exists sample_frame on samples(subject,frame)')
 
     def note_frame(self, subject, frame, description):
-        with self.lock, sqlite3.connect(self.path) as c:
+        with self.lock, closing(sqlite3.connect(self.path)) as c, c:
             c.execute("""insert or replace into sample_observations select ?,?,? where exists
                 (select 1 from samples where subject=? and frame=?)""",(subject,frame,description[:1000],subject,frame))
 
@@ -196,7 +196,7 @@ class FaceReferences:
                     evidence=(f'视觉面孔关联 {match}',), status='candidate')
 
     def collect_frame_samples(self, subject, pending, observed_at, frame, capture):
-        with self.lock, sqlite3.connect(self.path) as c:
+        with self.lock, closing(sqlite3.connect(self.path)) as c, c:
             c.execute('begin immediate')
             for face, (feature, image, owner, score) in pending:
                 if face.get('ambiguous'):
@@ -229,7 +229,7 @@ class FaceReferences:
         if not faces:
             return {}
         marks = ','.join('?' for _ in faces)
-        with self.lock, sqlite3.connect(self.path) as c:
+        with self.lock, closing(sqlite3.connect(self.path)) as c, c:
             return dict(c.execute(f'select face,object_id from faces where subject=? and face in ({marks})',
                                   (subject, *faces)))
 
@@ -238,7 +238,7 @@ class FaceReferences:
             'main_visual_association', 'spoken_identity_confirmation', 'field_identity_confirmation', 'manual',
         ):
             raise ValueError('explicit visual identity association required')
-        with self.lock, sqlite3.connect(self.path) as c:
+        with self.lock, closing(sqlite3.connect(self.path)) as c, c:
             c.execute('begin immediate')
             row = c.execute('select object_id,basis from faces where subject=? and face=?', (subject,face)).fetchone()
             if row is None:
@@ -261,7 +261,12 @@ class FaceReferences:
                 on r.seq=l.seq where l.subject=? and l.face=? order by l.seq desc limit 1""",
                 (subject, face)).fetchone()
             revision = latest[0] if latest else None
-            priority = {'main_visual_association': 1, 'spoken_identity_confirmation': 2, 'manual': 3}
+            priority = {
+                'main_visual_association': 1,
+                'spoken_identity_confirmation': 2,
+                'field_identity_confirmation': 2,
+                'manual': 3,
+            }
             stronger = priority[basis] > priority.get(old_basis, 0)
             supplies_reason = reason and basis == old_basis and (not latest or not latest[1])
             if old_owner != object_id or stronger or supplies_reason:
@@ -276,7 +281,7 @@ class FaceReferences:
         # Project the committed label into the separate photo store. On retry, use the
         # durable revision log, since faces.object_id already contains the new owner.
         from jshi.recognition.photos import PersonPhotos
-        with self.lock, sqlite3.connect(self.path) as c:
+        with self.lock, closing(sqlite3.connect(self.path)) as c, c:
             c.execute('begin immediate')
             active = c.execute('select object_id from faces where subject=? and face=?',(subject,face)).fetchone()[0]
             if active != object_id:

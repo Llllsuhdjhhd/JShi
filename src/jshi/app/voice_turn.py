@@ -392,7 +392,8 @@ class VoiceTurnMixin:
             current = self.delivery.current
             if current and self._slow_key(self.reply_epochs.get(current.reply_id)) == work.key and self.delivery.accepts(current.reply_id):
                 before = current.snapshot()
-                self.delivery.stop('slow_work_' + work.disposition)
+                if self.delivery.stop('slow_work_' + work.disposition):
+                    self._notify_fast_playback(current, final=True)
                 self.redirected_pause = None
                 if self.tts_task and not self.tts_task.done():
                     self.tts_task.cancel()

@@ -312,6 +312,16 @@ class SqliteExperienceLedger(InProcessExperienceLedger):
             ON experience_ingest(subject_id, coalesce(json_extract(payload,'$.namespace'),''))
             WHERE json_extract(payload,'$.status')='failed' AND json_extract(payload,'$.stored_marks')!='{}'
         """)
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS experience_fast_idempotency (
+                subject_id TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                segment_id TEXT NOT NULL,
+                PRIMARY KEY (subject_id, idempotency_key)
+            )
+            """
+        )
         connection.execute("CREATE INDEX IF NOT EXISTS experience_ref_idx ON experience_segments(subject_id,segment_id)")
         connection.execute("""
             CREATE INDEX IF NOT EXISTS experience_day_idx ON experience_segments
@@ -514,8 +524,24 @@ class SqliteExperienceLedger(InProcessExperienceLedger):
                 result.append(segment)
         return tuple(result)
 
+    def _has_fast_key(self, subject_id: str, key: str) -> bool:
+        if key in self._state(subject_id).fast_keys:
+            return True
+        if self._writer is not None:
+            row = self._writer.execute(
+                "SELECT 1 FROM experience_fast_idempotency WHERE subject_id = ? AND idempotency_key = ?",
+                (subject_id, key),
+            ).fetchone()
+            return row is not None
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT 1 FROM experience_fast_idempotency WHERE subject_id = ? AND idempotency_key = ?",
+                (subject_id, key),
+            ).fetchone()
+            return row is not None
+
     @staticmethod
-    def _write(connection, subject_id, state, *, segments, ingest) -> None:
+    def _write(connection, subject_id, state, *, segments, ingest, fast_keys=None) -> None:
         connection.executemany(
             """
             INSERT INTO experience_segments(subject_id, sequence, segment_id, payload)
@@ -526,6 +552,17 @@ class SqliteExperienceLedger(InProcessExperienceLedger):
                 for segment in segments
             ],
         )
+        if fast_keys:
+            connection.executemany(
+                """
+                INSERT OR IGNORE INTO experience_fast_idempotency(subject_id, idempotency_key, segment_id)
+                VALUES (?, ?, ?)
+                """,
+                [
+                    (subject_id, key, segment_id)
+                    for key, segment_id in fast_keys.items()
+                ],
+            )
         connection.executemany(
             """
             INSERT INTO experience_ingest(subject_id, position, ingest_id, payload)
@@ -605,13 +642,16 @@ class SqliteExperienceLedger(InProcessExperienceLedger):
         # Context assessment can also hold a bounded window of unchanged rows.
         segments = state.segments[-len(state.dirty_segments):] if state.dirty_segments else []
         ingest = [entry for entry in state.ingest_entries if entry.ingest_id in state.dirty_ingest]
+        fast_keys = dict(state.dirty_fast_keys)
         try:
-            self._write(self._writer, subject_id, state, segments=segments, ingest=ingest)
+            self._write(self._writer, subject_id, state, segments=segments, ingest=ingest, fast_keys=fast_keys)
         except (OSError, sqlite3.Error):
-            if segments:
+            # Idempotent fast exchanges are retried by FastMemoryQueue with their keys;
+            # do not replay them blindly without idempotency keys.
+            if segments and not fast_keys:
                 self._retry_appends[subject_id] = segments
             raise
         # Keep appends through COMMIT too, since it can fail after all inserts succeed.
-        if segments:
+        if segments and not fast_keys:
             self._retry_appends[subject_id] = segments
         super()._after_write(subject_id)

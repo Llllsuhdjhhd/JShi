@@ -174,6 +174,9 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         from jshi.memorycontrol.fast_queue import FastMemoryQueue
         repo_path = getattr(getattr(process, 'repository', None), 'path', None)
         self.fast_memory_queue = FastMemoryQueue(repo_path) if repo_path else None
+        self._fast_dialogue_meta = {}
+        self._fast_settled_played = {}
+        self._fast_field_recorded = set()
         from jshi.voice.wait_ack import wait_timing
         self.wait_ack_timing = wait_timing(process)
         self.timeout_s = timeout_s
@@ -1113,7 +1116,10 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         if reason not in {'semantic_redirect', 'semantic_keep'} and hasattr(self, 'preparation'):
             self.preparation.cancel()
         self.epoch += 1
+        stopping = self.delivery.current
         rid = self.delivery.stop(reason)
+        if rid and stopping is not None:
+            self._notify_fast_playback(stopping, final=True)
         self.redirected_pause = None
         self.pending_voice = False
         if self.tts_task and not self.tts_task.done():
@@ -1566,11 +1572,13 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             # A later correction can turn a suppressed repeat into a distinct request.
             first.pop('answer_reused_from', None)
             retired = set() if self.slow_work.material((first_id,)) else self._retire_answers('替换', ids, reason='asr_revision')
-            live = self.delivery.snapshot().get('reply_id')
+            stopping = self.delivery.current
+            live = stopping.reply_id if stopping is not None else None
             if self.reply_epochs.get(live) in retired:
                 if self.tts_task and not self.tts_task.done():
                     self.tts_task.cancel()
-                self.delivery.stop('asr_revision')
+                if self.delivery.stop('asr_revision') and stopping is not None:
+                    self._notify_fast_playback(stopping, final=True)
                 await self.emit('stop', reply_id=live, reason_id='asr_revision')
         if not cosmetic and any(row.get('processing_started') for _, row in rows):
             self.process.note_scene_delivery(self.subject_id, 'asr-revision:'+uuid4().hex, correction)
@@ -2421,9 +2429,9 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 active_consumer_id=getattr(self, '_trace_turn_consumer', None), queued_at_ms=queued_at_ms)
         for u in envelope.current_utterances:
             self.stamp_pipeline(u.input_id, queued_at_ms=queued_at_ms)
-        asyncio.create_task(self.emit('flow_phase', lane='input', stage='queued',
-                                     input_ids=[u.input_id for u in envelope.current_utterances if u.input_id]))
-        asyncio.create_task(self.publish_pipeline(u.input_id for u in envelope.current_utterances if u.input_id))
+        self._background(self.emit('flow_phase', lane='input', stage='queued',
+                                   input_ids=[u.input_id for u in envelope.current_utterances if u.input_id]))
+        self._background(self.publish_pipeline(u.input_id for u in envelope.current_utterances if u.input_id))
         for _ in range(drained):
             self.turn_queue.task_done()
 
@@ -3792,18 +3800,31 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     envelope = replace(envelope, delivery_context=(envelope.delivery_context or '') +
                         '\n【发言接续记录】以下为声音发言的接续与插话记录，状态是分析证据；未知人物不据此确认身份。\n' +
                         json.dumps(organized, ensure_ascii=False))
+                fast_handoff_versions = []
                 if self.fast_memory_queue is not None and envelope.session_id:
                     try:
-                        pending_fast = self.fast_memory_queue.pending(self.subject_id, session_id=envelope.session_id)
+                        pending_fast = await asyncio.to_thread(
+                            self.fast_memory_queue.pending_handoff,
+                            self.subject_id,
+                            session_id=envelope.session_id,
+                        )
                         if pending_fast:
+                            fast_handoff_versions = [
+                                (item.input_id, item.playback_version) for item in pending_fast
+                            ]
                             fast_block = self.fast_memory_queue.render_for_slow_thinking(pending_fast)
                             if fast_block:
                                 envelope = replace(envelope, delivery_context='\n'.join(filter(None, (envelope.delivery_context, fast_block))))
-                            ledger = getattr(self.process, 'activity_ledger', None)
-                            if ledger is not None:
-                                self.fast_memory_queue.ingest_pending_to_ledger(
-                                    self.subject_id, ledger, session_id=envelope.session_id, filter_trivial=False
-                                )
+                        ledger = getattr(self.process, 'activity_ledger', None)
+                        if ledger is not None:
+                            await asyncio.to_thread(
+                                self.fast_memory_queue.ingest_pending_to_ledger,
+                                self.subject_id,
+                                ledger,
+                                session_id=envelope.session_id,
+                                filter_trivial=False,
+                                settled_only=True,
+                            )
                     except Exception:
                         logging.getLogger(__name__).warning('Failed to hand off pending fast replies to slow thinking', exc_info=True)
                 self.active_turn = {"state": "thinking", "object_id": envelope.speaker.object_id,
@@ -3813,6 +3834,14 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 if plan is None:
                     outcome = 'cancelled'
                     continue
+                if fast_handoff_versions and self.fast_memory_queue is not None:
+                    try:
+                        await asyncio.to_thread(
+                            self.fast_memory_queue.mark_handed_off,
+                            fast_handoff_versions,
+                        )
+                    except Exception:
+                        logging.getLogger(__name__).warning('Failed to mark fast replies handed off', exc_info=True)
                 outcome = 'completed'
                 await self.emit('turn_outcome', source=envelope.source, mode=plan.mode,
                                 replied=bool(plan.verbal_text()), reason=plan.reason[:200])
@@ -3947,10 +3976,13 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         rid = claim.get('reply_id')
         if not rid or rid == 'pending' or not self.delivery.accepts(rid):
             return
+        stopping = self.delivery.current
         stopped = self.delivery.stop('early_reply_retracted')
         if self.tts_task and not self.tts_task.done():
             self.tts_task.cancel()
         if stopped:
+            if stopping is not None:
+                self._notify_fast_playback(stopping, final=True)
             self._mark_reply_stopped(stopped)
             self.record('voice_delivery', self.delivery.snapshot())
             await self.emit('stop', reply_id=stopped, reason_id='early_reply_retracted')
@@ -4039,12 +4071,22 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     await asyncio.to_thread(bind_direct)
                 except (ValueError, KeyError, OSError, sqlite3.Error):
                     logging.getLogger(__name__).warning('Could not check the face for a direct reply', exc_info=True)
+        user_text = self.batch_text(current) if current else envelope.text
+        speaker_label = current[-1].speaker.label if current else envelope.speaker.label
+        speaker_id = object_id or (current[-1].speaker.object_id if current else envelope.speaker.object_id)
+        speaker_status = (current[-1].speaker.status if current else envelope.speaker.status)
         organizer = getattr(getattr(self.process, 'vision', None), 'field_organizer', None)
         if organizer is not None and text:
             try:
-                user_text = self.batch_text(current) if current else envelope.text
-                speaker_label = current[-1].speaker.label if current else envelope.speaker.label
-                speaker_id = object_id or (current[-1].speaker.object_id if current else envelope.speaker.object_id)
+                settled_played = self._fast_settled_played.pop(activity_id, '')
+                if settled_played:
+                    self._fast_field_recorded.add(activity_id)
+                else:
+                    self._fast_dialogue_meta[activity_id] = (
+                        envelope.session_id, speaker_label, speaker_id, speaker_status
+                    )
+                    while len(self._fast_dialogue_meta) > 64:
+                        self._fast_dialogue_meta.pop(next(iter(self._fast_dialogue_meta)))
                 await asyncio.to_thread(
                     organizer.record_dialogue_turn,
                     self.subject_id,
@@ -4053,18 +4095,15 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     time(),
                     speaker_label=speaker_label,
                     speaker_id=speaker_id,
-                    speaker_status=(current[-1].speaker.status if current else envelope.speaker.status),
+                    speaker_status=speaker_status,
                     user_text=user_text,
                     utterances=current,
-                    reply_text=text,
+                    reply_text=settled_played,
                 )
             except Exception:
                 logging.getLogger(__name__).warning('Failed to record direct reply into field organizer', exc_info=True)
         if self.fast_memory_queue is not None and text:
             try:
-                user_text = self.batch_text(current) if current else envelope.text
-                speaker_label = current[-1].speaker.label if current else envelope.speaker.label
-                speaker_id = object_id or (current[-1].speaker.object_id if current else envelope.speaker.object_id)
                 input_id = (current[-1].input_id if current and current[-1].input_id else activity_id)
                 await asyncio.to_thread(
                     self.fast_memory_queue.record_fast_reply,
@@ -4079,6 +4118,78 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 )
             except Exception:
                 logging.getLogger(__name__).warning('Failed to record direct reply into fast memory queue', exc_info=True)
+
+    def _notify_fast_playback(self, delivery, *, final: bool, state: str | None = None) -> None:
+        if delivery is None or delivery.reply_id not in self.direct_reply_ids:
+            return
+        turn_key = self.reply_epochs.get(delivery.reply_id)
+        if not isinstance(turn_key, str):
+            return
+        measured = self.voice_timings.get(turn_key)
+        if not measured or measured[1].get('route') != 'self_reply':
+            return
+        from jshi.memorycontrol.fast_queue import (
+            PLAYBACK_ABORTED_EMPTY,
+            PLAYBACK_COMPLETED,
+            PLAYBACK_PARTIAL,
+            PLAYBACK_PLAYING,
+        )
+        played = (delivery.snapshot().get('played_text') or '').strip()
+        if state is None:
+            if final:
+                if delivery.state == 'completed':
+                    state = PLAYBACK_COMPLETED
+                else:
+                    state = PLAYBACK_PARTIAL if played else PLAYBACK_ABORTED_EMPTY
+            else:
+                state = PLAYBACK_PLAYING
+        if self.fast_memory_queue is not None:
+            async def _confirm():
+                try:
+                    await asyncio.to_thread(
+                        self.fast_memory_queue.confirm_played,
+                        self.subject_id,
+                        turn_key,
+                        played,
+                        final=final,
+                        state=state,
+                    )
+                except Exception:
+                    logging.getLogger(__name__).warning('Failed to update fast reply playback state', exc_info=True)
+            self._background(_confirm())
+        if final:
+            if played and turn_key not in self._fast_field_recorded:
+                meta = self._fast_dialogue_meta.pop(turn_key, None)
+                if meta is not None:
+                    self._fast_field_recorded.add(turn_key)
+                    while len(self._fast_field_recorded) > 128:
+                        self._fast_field_recorded.pop()
+                    organizer = getattr(getattr(self.process, 'vision', None), 'field_organizer', None)
+                    if organizer is not None:
+                        async def _record_field():
+                            try:
+                                await asyncio.to_thread(
+                                    organizer.record_dialogue_turn,
+                                    self.subject_id,
+                                    meta[0],
+                                    turn_key,
+                                    time(),
+                                    speaker_label=meta[1],
+                                    speaker_id=meta[2],
+                                    speaker_status=meta[3],
+                                    user_text='',
+                                    utterances=(),
+                                    reply_text=played,
+                                )
+                            except Exception:
+                                logging.getLogger(__name__).warning('Failed to record confirmed fast reply into field organizer', exc_info=True)
+                        self._background(_record_field())
+                else:
+                    self._fast_settled_played[turn_key] = played
+                    while len(self._fast_settled_played) > 64:
+                        self._fast_settled_played.pop(next(iter(self._fast_settled_played)))
+            elif not played:
+                self._fast_dialogue_meta.pop(turn_key, None)
 
     async def _release_deferred_entry(self) -> None:
         group = self.entry_scheduler.deferred_group
@@ -4121,13 +4232,19 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             self.pending_plans.clear()
             if self.tts_task and not self.tts_task.done():
                 self.tts_task.cancel()
+            stopping = self.delivery.current
             rid = self.delivery.stop('premise_changed')
+            if rid and stopping is not None:
+                self._notify_fast_playback(stopping, final=True)
             await self.emit('stop', reply_id=rid, reason_id='premise_changed')
         elif effect.kind == 'cancel':
             self._retire_answers('取消', reason=effect.reason or 'schedule_cancel')
             self._bump_work_epoch(effect)
             self.preparation.cancel()
+            stopping = self.delivery.current
             rid = self.delivery.stop(effect.reason or 'schedule_cancel')
+            if rid and stopping is not None:
+                self._notify_fast_playback(stopping, final=True)
             if self.tts_task and not self.tts_task.done():
                 self.tts_task.cancel()
             self.pending_plans.clear()
@@ -4388,7 +4505,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                             if not self.delivery.accepts(d.reply_id):
                                 return
                             if not reserved:
-                                self.delivery.stop('watch_changed')
+                                if self.delivery.stop('watch_changed'):
+                                    self._notify_fast_playback(d, final=True)
                                 self.answer_status[key] = 'failed'
                                 self._expression_receipt(key)
                                 await self.emit('stop', reply_id=d.reply_id, reason_id='watch_changed')
@@ -4442,6 +4560,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 await self.emit("segment_end", reply_id=d.reply_id, segment=segment)
                 segment += 1
             self.delivery.generated(d.reply_id)
+            if d.state == 'completed':
+                self._notify_fast_playback(d, final=True)
             self.record("voice_delivery", self.delivery.snapshot())
             self._confirm_tool_delivery(self.reply_epochs.get(d.reply_id))
             await self.emit("audio_end", reply_id=d.reply_id)
@@ -4451,6 +4571,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         except Exception as exc:
             logging.getLogger(__name__).exception("Voice synthesis failed")
             self.delivery.fail(d.reply_id, str(exc))
+            self._notify_fast_playback(d, final=True)
             notices = self.tool_notice_deliveries.pop(self.reply_epochs.get(d.reply_id), ())
             if notices:
                 self.process.tool_service.work_index.retry_interrupted_notices(notices)
@@ -4566,6 +4687,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                         'basis': '等待接话已播出' if measured[1].get('route') == 'waiting_ack' else 'JEV回复已播出',
                         'at': playback_ack_received_at_ms})
                     self.process.note_scene_delivery(self.subject_id, event_id, '已播｜匠石：' + segment)
+                self._notify_fast_playback(d, final=(d.state == 'completed'))
                 if covered:
                     self._expression_receipt(key, delivered=True, played=snap['played_text'], recipients=recipients)
             else:
@@ -4705,10 +4827,20 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             await asyncio.to_thread(self.turn_executor.shutdown, wait=True, cancel_futures=True)
         if self.fast_memory_queue is not None and self.session_id:
             with stage('结算待入库快思考对话'):
+                await asyncio.to_thread(
+                    self.fast_memory_queue.settle_unconfirmed,
+                    self.subject_id,
+                    session_id=self.session_id,
+                )
                 ledger = getattr(self.process, 'activity_ledger', None)
                 if ledger is not None:
-                    self.fast_memory_queue.ingest_pending_to_ledger(
-                        self.subject_id, ledger, session_id=self.session_id, filter_trivial=True
+                    await asyncio.to_thread(
+                        self.fast_memory_queue.ingest_pending_to_ledger,
+                        self.subject_id,
+                        ledger,
+                        session_id=self.session_id,
+                        filter_trivial=True,
+                        settled_only=False,
                     )
         notices = tuple(tid for ids in self.tool_notice_deliveries.values() for tid in ids)
         if notices:

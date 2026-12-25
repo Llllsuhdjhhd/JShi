@@ -1,4 +1,5 @@
 """Explicitly bound person photos, separate from transient camera samples."""
+from contextlib import closing
 from io import BytesIO
 from pathlib import Path
 import sqlite3
@@ -23,7 +24,7 @@ class PersonPhotos:
         if type(capacity) is not int or capacity <= 0:
             raise ValueError('人物肖像预算须为正整数')
         self.path.parent.mkdir(parents=True,exist_ok=True)
-        with sqlite3.connect(self.path,timeout=3) as db:
+        with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
             db.execute('begin immediate')
             portrait_budget.initialize(db)
             db.execute('create table if not exists person_photos(subject_id text, object_id text, image blob not null, updated real not null, primary key(subject_id,object_id))')
@@ -35,7 +36,7 @@ class PersonPhotos:
     def get(self, subject_id, object_id):
         if not self.path.is_file():
             return None
-        with sqlite3.connect(self.path.resolve().as_uri() + '?mode=ro', uri=True, timeout=3) as c:
+        with closing(sqlite3.connect(self.path.resolve().as_uri() + '?mode=ro', uri=True, timeout=3)) as c:
             if c.execute("select 1 from sqlite_master where name='person_photo_history'").fetchone():
                 row = c.execute("select image from person_photo_history where subject_id=? and object_id=? and status='confirmed' order by last_seen desc limit 1", (subject_id, object_id)).fetchone()
                 if row: return bytes(row[0])
@@ -72,7 +73,7 @@ class PersonPhotos:
         if captured is not None and (not math.isfinite(captured) or captured <= 0): raise ValueError('人物照片时间无效')
         encoded = out.getvalue()
         photo_id = sha256((subject_id+'\0'+object_id+'\0').encode()+encoded).hexdigest()
-        with sqlite3.connect(self.path, timeout=3) as c:
+        with closing(sqlite3.connect(self.path, timeout=3)) as c, c:
             c.execute('begin immediate')
             if (c.execute("select 1 from sqlite_master where name='withdrawn_photos'").fetchone()
                     and c.execute('select 1 from withdrawn_photos where id=?', (photo_id,)).fetchone()):
@@ -115,7 +116,7 @@ class PersonPhotos:
 
     def list(self, subject_id, object_id, *, confirmed_only=False):
         if not self.path.is_file(): return []
-        with sqlite3.connect(self.path.resolve().as_uri()+'?mode=ro',uri=True,timeout=3) as c:
+        with closing(sqlite3.connect(self.path.resolve().as_uri() + '?mode=ro', uri=True, timeout=3)) as c:
             c.row_factory = sqlite3.Row
             if not c.execute("select 1 from sqlite_master where name='person_photo_history'").fetchone():
                 old = c.execute('select image,updated from person_photos where subject_id=? and object_id=?',
@@ -141,7 +142,7 @@ class PersonPhotos:
     def note_frame(self, subject, frame, description):
         if not self.path.is_file():
             return
-        with sqlite3.connect(self.path,timeout=3) as c:
+        with closing(sqlite3.connect(self.path, timeout=3)) as c, c:
             if c.execute("select 1 from sqlite_master where name='person_photo_history'").fetchone():
                 portrait_budget.initialize(c)
                 c.execute('insert or ignore into portrait_descriptions select ?,?,? where exists(select 1 from person_photo_history where subject_id=? and frame=?)',(subject,frame,description,subject,frame))
@@ -151,7 +152,7 @@ class PersonPhotos:
 
     def image(self, subject_id, object_id, photo_id):
         if not self.path.is_file(): return None
-        with sqlite3.connect(self.path.resolve().as_uri()+'?mode=ro',uri=True,timeout=3) as c:
+        with closing(sqlite3.connect(self.path.resolve().as_uri() + '?mode=ro', uri=True, timeout=3)) as c:
             if not c.execute("select 1 from sqlite_master where name='person_photo_history'").fetchone():
                 row=c.execute('select image from person_photos where subject_id=? and object_id=?',(subject_id,object_id)).fetchone()
                 if row and sha256((subject_id+'\0'+object_id+'\0').encode()+row[0]).hexdigest()==photo_id:
@@ -164,7 +165,7 @@ class PersonPhotos:
         """Keep uncertain history while removing a corrected automatic portrait."""
         if not self.path.is_file(): return
         marker = f'视觉面孔关联 {face}'
-        with sqlite3.connect(self.path, timeout=3) as c:
+        with closing(sqlite3.connect(self.path, timeout=3)) as c, c:
             if not c.execute("select 1 from sqlite_master where name='person_photo_history'").fetchone(): return
             for photo_id, evidence, basis in c.execute('select id,evidence,basis from person_photo_history where subject_id=? and object_id=?', (subject_id,object_id)).fetchall():
                 supports = json.loads(evidence)
@@ -172,7 +173,7 @@ class PersonPhotos:
                     continue
                 if basis=='period_face_match' and marker in supports:
                     c.execute("update person_photo_history set basis='withdrawn_face_match',status='candidate' where id=?",(photo_id,))
-                if basis in ('manual', 'main_visual_association', 'spoken_identity_confirmation', 'local_face_match') and marker in supports:
+                if basis in ('manual', 'main_visual_association', 'spoken_identity_confirmation', 'field_identity_confirmation', 'local_face_match') and marker in supports:
                     c.execute("update person_photo_history set status='candidate' where id=?", (photo_id,))
             latest = c.execute("select image from person_photo_history where subject_id=? and object_id=? and status='confirmed' order by last_seen desc limit 1", (subject_id,object_id)).fetchone()
             if latest:
