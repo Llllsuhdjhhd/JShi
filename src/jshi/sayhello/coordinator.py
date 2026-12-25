@@ -449,7 +449,218 @@ class SayHelloCoordinator:
             return self.registry.explain_opportunity(subject_id, opportunity_id)
         return {
             "subject_id": subject_id,
+            "shadow_mode": self.shadow_mode,
             "active_opportunities": [o.opportunity_id for o in self.registry.list_active(subject_id)],
             "active_observations": [r.request_id for r in self.observations.active_requests(subject_id)],
             "recent_traces": self.registry.recent_traces(subject_id, limit=limit),
         }
+
+    # ------------------------------------------------------------------
+    # Live Runtime Bridges (Watches, Tools, Delivery, Web Display, Vision)
+    # ------------------------------------------------------------------
+
+    def sync_watch_row(
+        self,
+        subject_id: str,
+        session_id: str,
+        row: Any,
+        *,
+        now: float | None = None,
+    ) -> Opportunity | None:
+        """Synchronize a `field_watches` row into SayHello's registry."""
+        if not subject_id or row is None:
+            return None
+        get = row.get if isinstance(row, dict) else (lambda k, d=None: row[k] if k in row.keys() else d)
+        watch_id = get("id")
+        if watch_id is None:
+            return None
+        source_ref = f"W{watch_id}"
+        status = str(get("status", "") or "")
+        version = int(get("revision", 1) or 1)
+        if status in ("已兑现", "已取消", "已过期", "done", "cancelled", "expired"):
+            existing = self.registry.get_by_source(subject_id, SourceKind.WATCH, source_ref)
+            if existing is not None:
+                self.registry.withdraw(
+                    subject_id,
+                    existing.opportunity_id,
+                    reason=f"watch_{status}",
+                    now=now,
+                )
+            return existing
+        ready = status in ("已成熟", "ready")
+        goal = str(get("goal", "") or get("condition", "") or source_ref)
+        owner = str(get("owner", "") or "")
+        expires_at = get("expires_at")
+        return self.register_watch_opportunity(
+            subject_id=subject_id,
+            watch_id=source_ref,
+            goal=goal,
+            target_object_id=owner,
+            revision=version,
+            expires_at=float(expires_at) if expires_at else None,
+            ready=ready,
+            session_id=session_id or "",
+            now=now,
+        )
+
+    def note_tool_result(self, record: Any, items: Sequence[Any] = ()) -> Opportunity | None:
+        """Listener compatible with `hang_store.add_result_listener`."""
+        subject_id = getattr(record, "subject_id", "") or ""
+        if not subject_id:
+            return None
+        hang_id = str(
+            getattr(record, "hang_id", "")
+            or getattr(record, "request_id", "")
+            or getattr(record, "id", "")
+            or ""
+        )
+        if not hang_id:
+            return None
+        object_id = str(getattr(record, "object_id", "") or getattr(record, "target_object_id", "") or "")
+        summary = str(getattr(record, "summary", "") or getattr(record, "goal", "") or "")
+        if not summary and items:
+            first = items[0]
+            summary = str(
+                (first.get("text") if isinstance(first, dict) else getattr(first, "text", ""))
+                or (first.get("summary") if isinstance(first, dict) else getattr(first, "summary", ""))
+                or ""
+            )
+        if not summary:
+            summary = f"工具任务 {hang_id} 已有结果"
+        version = int(getattr(record, "revision", 1) or getattr(record, "version", 1) or 1)
+        return self.register_tool_opportunity(
+            subject_id=subject_id,
+            task_id=hang_id,
+            goal=summary[:240],
+            target_object_id=object_id,
+            version=version,
+        )
+
+    def bind_turn_delivery(
+        self,
+        subject_id: str,
+        delivery_id: str,
+        items: Sequence[Any],
+        *,
+        watch_refs: Sequence[Any] = (),
+        now: float | None = None,
+    ) -> int:
+        """Bind ResponseItem.matter_ids and legacy watch refs to a voice delivery."""
+        if not subject_id or not delivery_id:
+            return 0
+        opp_by_id: dict[str, Opportunity] = {}
+        seg_map: dict[str, list[int]] = {}
+
+        def _resolve_opp(token: str) -> Opportunity | None:
+            opp = self.registry.get(token)
+            if opp is not None:
+                return opp
+            ref = f"W{token}" if token.isdigit() else token
+            return self.registry.get_by_source(subject_id, SourceKind.WATCH, ref)
+
+        for idx, item in enumerate(items or ()):
+            matter_ids = getattr(item, "matter_ids", ()) or ()
+            for raw_id in matter_ids:
+                token = str(raw_id or "").strip()
+                if not token:
+                    continue
+                opp = _resolve_opp(token)
+                if opp is None:
+                    continue
+                opp_by_id[opp.opportunity_id] = opp
+                seg_map.setdefault(opp.opportunity_id, []).append(idx)
+
+        for ref in watch_refs or ():
+            token = str(ref or "").strip()
+            if not token:
+                continue
+            opp = _resolve_opp(token)
+            if opp is None:
+                continue
+            opp_by_id[opp.opportunity_id] = opp
+
+        if not opp_by_id:
+            return 0
+        return self.bind_delivery(
+            delivery_id,
+            list(opp_by_id.values()),
+            segment_map={k: tuple(v) for k, v in seg_map.items()},
+            now=now,
+        )
+
+    def settle_web_display(
+        self,
+        delivery_id: str,
+        displayed_text: str,
+        *,
+        target_object_id: str = "",
+        now: float | None = None,
+    ) -> DeliverySettlement:
+        """Settle a web-text delivery using the same receipt store as voice."""
+        snapshot = {
+            "reply_id": delivery_id,
+            "state": "completed",
+            "played_text": displayed_text or "",
+            "segment_states": ("completed",),
+        }
+        actual_targets = (target_object_id,) if target_object_id else None
+        return self.settle_delivery(
+            delivery_id,
+            snapshot,
+            actual_target_ids=actual_targets,
+            now=now,
+        )
+
+    def record_vision_observation(
+        self,
+        subject_id: str,
+        *,
+        frame_id: str,
+        captured_at: float,
+        description: str,
+        detections: Sequence[Any] = (),
+        scene_relation: str = "unknown",
+        now: float | None = None,
+    ) -> list[Opportunity]:
+        """Feed a completed vision observation into any active observation demands."""
+        requests = self.observations.active_requests(subject_id, now=now)
+        if not requests:
+            return []
+        desc = (description or "").strip()
+        desc_lower = desc.lower()
+        det_classes = {
+            str((d.get("class") if isinstance(d, dict) else getattr(d, "cls", "")) or "").lower()
+            for d in (detections or ())
+        }
+        promoted: list[Opportunity] = []
+        for req in requests:
+            focus = (req.focus_description or "").strip()
+            target_visible = bool(desc) and scene_relation != "new"
+            if not target_visible:
+                condition_met: bool | None = None
+                note = "empty_description" if not desc else "scene_changed"
+            elif focus:
+                tokens = [t.strip().lower() for t in focus.replace("，", " ").replace("、", " ").split() if len(t.strip()) >= 2]
+                matched = (
+                    focus.lower() in desc_lower
+                    or any(tok in desc_lower or tok in det_classes for tok in tokens)
+                )
+                condition_met = matched
+                note = f"matched:{focus}" if matched else "condition_not_observed"
+            else:
+                condition_met = False
+                note = "no_focus_description"
+            sample = ObservationSample(
+                captured_at=captured_at,
+                frame_id=frame_id,
+                target_object_id=req.target_object_id or "",
+                identity_confirmed=bool(req.target_object_id) and target_visible,
+                evidence=condition_met,
+                note=note,
+            )
+            verdict, _ = self.record_observation_sample(req.request_id, sample)
+            if verdict == ConditionVerdict.SATISFIED:
+                opp = self.registry.get(req.opportunity_id)
+                if opp is not None:
+                    promoted.append(opp)
+        return promoted

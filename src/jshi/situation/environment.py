@@ -291,6 +291,18 @@ class FieldInbox:
         # Native readers freeze the inbox and the accepted state in the same SQLite transaction.
         return ()
 
+    def _sync_watches_to_sayhello(self, subject, session):
+        sayhello = getattr(self, 'sayhello', None)
+        if sayhello is None or not subject or not session:
+            return
+        try:
+            with self.store._transaction() as db:
+                rows = field_watches.list_active(db, subject, session)
+            for row in rows:
+                sayhello.sync_watch_row(subject, session, row)
+        except Exception:
+            logging.getLogger(__name__).warning('Failed to sync field_watches to SayHello', exc_info=True)
+
     def apply_watches(self, subject, session, actions, *, origin=''):
         if not subject or not session or not actions:
             return False
@@ -298,6 +310,8 @@ class FieldInbox:
             changed, became_ready = field_watches.apply_actions(
                 db, subject, session, actions, origin=origin
             )
+        if changed:
+            self._sync_watches_to_sayhello(subject, session)
         on_commit = getattr(self, 'on_commit', None)
         if became_ready and on_commit:
             try:
@@ -326,7 +340,17 @@ class FieldInbox:
         if not subject or not session or not watch_id:
             return False
         with self.store._transaction(write=True) as db:
-            return field_watches.resolve_watch(db, subject, session, watch_id, status=status, note=note)
+            ok = field_watches.resolve_watch(db, subject, session, watch_id, status=status, note=note)
+        if ok:
+            sayhello = getattr(self, 'sayhello', None)
+            if sayhello is not None:
+                try:
+                    wid = field_watches.parse_watch_id(watch_id)
+                    if wid is not None:
+                        sayhello.sync_watch_row(subject, session, {'id': wid, 'status': status})
+                except Exception:
+                    logging.getLogger(__name__).warning('Failed to sync resolved watch to SayHello', exc_info=True)
+        return ok
 
 
 class EnvironmentField(FieldInbox):
@@ -652,12 +676,14 @@ class EnvironmentField(FieldInbox):
             with self.store._transaction(write=True) as db:
                 field_watches.expire_stale(db, now=now)
                 promoted = field_watches.promote_due_time_watches(db, now=now)
-            if promoted and self.on_commit:
+            if promoted:
                 for sub, sess in promoted:
-                    try:
-                        self.on_commit(sub, sess)
-                    except Exception:
-                        pass
+                    self._sync_watches_to_sayhello(sub, sess)
+                    if self.on_commit:
+                        try:
+                            self.on_commit(sub, sess)
+                        except Exception:
+                            pass
         delays = [max(0.05, retry - now)] if retry else []
         if delay is not None:
             delays.append(delay)

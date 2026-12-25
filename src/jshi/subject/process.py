@@ -705,6 +705,29 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         listen = getattr(self.hang_store, "add_result_listener", None)
         if callable(listen) and self.reflection_executor.inner.supported:
             listen(self.reflection_executor.inner.note_tool_result)
+        self.sayhello = None
+        repo_path = getattr(self.repository, "path", None)
+        if repo_path is not None:
+            try:
+                import os
+                from jshi.sayhello import SayHelloCoordinator
+                shadow = os.getenv("JSHI_SAYHELLO_SHADOW", "0").strip().lower() in ("1", "true", "yes")
+                self.sayhello = SayHelloCoordinator(repo_path, shadow_mode=shadow)
+            except Exception:
+                self.sayhello = None
+        if self.sayhello is not None:
+            if self.vision is not None and getattr(self.vision, "sayhello", None) is None:
+                self.vision.sayhello = self.sayhello
+            organizer = getattr(self.vision, "field_organizer", None) if self.vision is not None else None
+            if organizer is not None and getattr(organizer, "sayhello", None) is None:
+                organizer.sayhello = self.sayhello
+            if callable(listen):
+                def _sayhello_tool_listener(record, items):
+                    try:
+                        self.sayhello.note_tool_result(record, items)
+                    except Exception:
+                        pass
+                listen(_sayhello_tool_listener)
 
     # ------------------------------------------------------------------
     # 阶段②/③ 前置：活跃区装载与单一路径组装

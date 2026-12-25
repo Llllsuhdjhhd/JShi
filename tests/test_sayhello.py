@@ -481,6 +481,119 @@ class SayHelloAcceptanceTest(unittest.TestCase):
             turn = SimpleNamespace(envelope=SimpleNamespace(source="initiative", jev_calls=()))
             self.assertIsNone(dummy._schedule_waiting_ack(turn, "normal"))
 
+    def test_live_runtime_bridges_watch_tool_vision_delivery_and_web_display(self):
+        import json
+        from dataclasses import asdict
+        from jshi.models.base import ResponseItem
+        from jshi.sayhello import DurationRule, ObservationRequest, OpportunityState, SayHelloCoordinator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            coord = SayHelloCoordinator(Path(tmp) / "subject.sqlite3")
+
+            # 1. Watch row sync: open -> ready -> withdraw
+            w_open = coord.sync_watch_row(
+                "s1",
+                "sess-1",
+                {"id": 42, "status": "留心中", "owner": "xiaoming", "goal": "提醒带伞", "revision": 1},
+                now=1000.0,
+            )
+            self.assertIsNotNone(w_open)
+            self.assertEqual(w_open.state, OpportunityState.WAITING_EVIDENCE)
+            w_ready = coord.sync_watch_row(
+                "s1",
+                "sess-1",
+                {"id": 42, "status": "已成熟", "owner": "xiaoming", "goal": "提醒带伞", "revision": 2},
+                now=1010.0,
+            )
+            self.assertEqual(w_ready.state, OpportunityState.ELIGIBLE)
+
+            # 2. Tool listener hook
+            tool_rec = SimpleNamespace(
+                subject_id="s1",
+                hang_id="hang-99",
+                object_id="xiaoming",
+                summary="周五酒店还有房且可免费取消",
+                revision=1,
+            )
+            t_opp = coord.note_tool_result(tool_rec, ())
+            self.assertIsNotNone(t_opp)
+            self.assertEqual(t_opp.state, OpportunityState.ELIGIBLE)
+
+            # 3. bind_turn_delivery with both explicit matter_ids and legacy watch_refs
+            items = [
+                ResponseItem(channel="speech", text="出门别忘带伞。", matter_ids=()),
+                ResponseItem(channel="speech", text="你查的周五酒店还有房。", matter_ids=(t_opp.opportunity_id,)),
+            ]
+            bound = coord.bind_turn_delivery("s1", "reply-live-1", items, watch_refs=("W42",), now=1020.0)
+            self.assertEqual(bound, 2)
+
+            # 4. Partial voice playback settles only confirmed segment; web display settles another delivery
+            partial_snap = {
+                "reply_id": "reply-live-1",
+                "state": "stopped",
+                "played_text": "出门别忘带伞。",
+                "segment_states": ("completed", "pending"),
+                "segment_matters": ((), (t_opp.opportunity_id,)),
+            }
+            settlement = coord.settle_delivery("reply-live-1", partial_snap, now=1025.0)
+            by_id = {it.opportunity_id: it.status for it in settlement.items}
+            self.assertEqual(by_id[t_opp.opportunity_id], "unplayed")
+
+            # Now display the remaining tool result on web and verify unified receipt settles it
+            coord.bind_delivery("web-act-1", [t_opp], now=1030.0)
+            web_settlement = coord.settle_web_display("web-act-1", "你查的周五酒店还有房。", now=1031.0)
+            self.assertEqual(web_settlement.items[0].status, "confirmed")
+            self.assertEqual(coord.registry.get(t_opp.opportunity_id).state, OpportunityState.RESOLVED)
+
+            # 5. Vision observation feedback promotes continuous duration watch to ELIGIBLE
+            phone_watch = coord.register_watch_opportunity(
+                subject_id="s1",
+                watch_id="W77",
+                goal="连续看手机满10秒提醒休息",
+                target_object_id="xiaoming",
+                ready=False,
+                now=2000.0,
+            )
+            coord.register_observation(
+                ObservationRequest(
+                    request_id="obs-phone-1",
+                    subject_id="s1",
+                    opportunity_id=phone_watch.opportunity_id,
+                    source_ref="W77",
+                    source_version=1,
+                    tier=ObservationTier.LOCAL,
+                    target_object_id="xiaoming",
+                    focus_description="手机",
+                    interval_seconds=10.0,
+                    expires_at=2600.0,
+                    duration_rule=DurationRule(
+                        mode="continuous",
+                        target_seconds=10.0,
+                        max_gap_seconds=15.0,
+                        require_target_object_id="xiaoming",
+                    ),
+                )
+            )
+            self.assertEqual(
+                coord.record_vision_observation(
+                    "s1", frame_id="f1", captured_at=2000.0, description="小明在沙发上低头看手机", now=2000.0
+                ),
+                [],
+            )
+            promoted = coord.record_vision_observation(
+                "s1", frame_id="f2", captured_at=2012.0, description="小明还在低头看手机", now=2012.0
+            )
+            self.assertEqual(len(promoted), 1)
+            self.assertEqual(promoted[0].opportunity_id, phone_watch.opportunity_id)
+            self.assertEqual(promoted[0].state, OpportunityState.ELIGIBLE)
+
+            # 6. Debug API serialization check (list_opportunities + explain)
+            listed = coord.registry.list_opportunities("s1", limit=10)
+            encoded = json.dumps([asdict(o) for o in listed], ensure_ascii=False)
+            self.assertIn("提醒带伞", encoded)
+            explained = coord.explain("s1", t_opp.opportunity_id)
+            self.assertTrue(json.dumps(explained, ensure_ascii=False))
+
     def test_all_sayhello_and_integrated_files_compile_cleanly(self):
         root = Path(__file__).resolve().parents[1]
         for rel in (
@@ -496,6 +609,9 @@ class SayHelloAcceptanceTest(unittest.TestCase):
             "src/jshi/app/visual_arrival.py",
             "src/jshi/app/voice_turn.py",
             "src/jshi/app/voice.py",
+            "src/jshi/app/cli.py",
+            "src/jshi/subject/process.py",
+            "src/jshi/situation/environment.py",
             "src/jshi/vision/service.py",
         ):
             py_compile.compile(str(root / rel), doraise=True)

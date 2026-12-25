@@ -4121,6 +4121,29 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             except Exception:
                 logging.getLogger(__name__).warning('Failed to record direct reply into fast memory queue', exc_info=True)
 
+    def _bind_sayhello_delivery(self, reply_id: str, items, turn_key) -> None:
+        sayhello = getattr(self, 'sayhello', None) or getattr(getattr(self, 'process', None), 'sayhello', None)
+        if sayhello is None or not reply_id:
+            return
+        watch_refs = tuple(self._watch_turns.get(turn_key, ()) or ())
+        has_matters = bool(watch_refs) or any(getattr(i, 'matter_ids', ()) for i in (items or ()))
+        if not has_matters:
+            return
+        subject_id = self.subject_id
+        bound_items = tuple(items or ())
+        async def _bind():
+            try:
+                await asyncio.to_thread(
+                    sayhello.bind_turn_delivery,
+                    subject_id,
+                    reply_id,
+                    bound_items,
+                    watch_refs=watch_refs,
+                )
+            except Exception:
+                logging.getLogger(__name__).warning('Failed to bind SayHello delivery %s', reply_id, exc_info=True)
+        self._background(_bind())
+
     def _settle_sayhello_delivery(self, delivery) -> None:
         sayhello = getattr(self, 'sayhello', None) or getattr(getattr(self, 'process', None), 'sayhello', None)
         if sayhello is None or delivery is None or not getattr(delivery, 'reply_id', ''):
@@ -4415,6 +4438,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             return
         text = "\n".join(i.text for i in items)
         d = self.delivery.begin(text, object_id, items=items)
+        self._bind_sayhello_delivery(d.reply_id, items, turn_key)
         self.redirected_pause = None
         schedule = self.entry_scheduler.schedule
         schedule.add_answer(d.reply_id, schedule.capture().input_version)
@@ -5609,6 +5633,9 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         ledger = getattr(process,'situation_questions',None)
         if ledger:
             await asyncio.to_thread(ledger.acknowledge,subject_id,activity,words,medium='display',receipt_id=activity)
+        sayhello = getattr(process, 'sayhello', None)
+        if sayhello is not None:
+            await asyncio.to_thread(sayhello.settle_web_display, activity, words)
         return web.Response(status=204)
 
     async def text_input(request):
@@ -6562,6 +6589,47 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
         return web.json_response({'enabled':phone_listener is not None, 'phones':phones},
                                  headers={'Cache-Control':'no-store'})
     app.router.add_get('/api/capture-sources', capture_sources)
+
+    async def sayhello_opportunities(request):
+        sayhello = getattr(process, 'sayhello', None)
+        if sayhello is None:
+            return web.json_response({'enabled': False, 'opportunities': []}, headers={'Cache-Control': 'no-store'})
+        state = request.query.get('state') or None
+        try:
+            limit = max(1, min(200, int(request.query.get('limit', '50'))))
+        except ValueError:
+            limit = 50
+        opps = await asyncio.to_thread(sayhello.registry.list_opportunities, subject_id, state=state, limit=limit)
+        return web.json_response(
+            {'enabled': True, 'shadow_mode': sayhello.shadow_mode, 'opportunities': [asdict(o) for o in opps]},
+            headers={'Cache-Control': 'no-store'},
+        )
+
+    async def sayhello_traces(request):
+        sayhello = getattr(process, 'sayhello', None)
+        if sayhello is None:
+            return web.json_response({'enabled': False, 'traces': []}, headers={'Cache-Control': 'no-store'})
+        try:
+            limit = max(1, min(200, int(request.query.get('limit', '30'))))
+        except ValueError:
+            limit = 30
+        traces = await asyncio.to_thread(sayhello.registry.recent_traces, subject_id, limit=limit)
+        return web.json_response(
+            {'enabled': True, 'shadow_mode': sayhello.shadow_mode, 'traces': traces},
+            headers={'Cache-Control': 'no-store'},
+        )
+
+    async def sayhello_explain(request):
+        sayhello = getattr(process, 'sayhello', None)
+        if sayhello is None:
+            return web.json_response({'enabled': False}, status=404, headers={'Cache-Control': 'no-store'})
+        opp_id = request.match_info.get('opportunity_id', '').strip()
+        data = await asyncio.to_thread(sayhello.explain, subject_id, opp_id or None)
+        return web.json_response(data, headers={'Cache-Control': 'no-store'})
+
+    app.router.add_get('/api/sayhello/opportunities', sayhello_opportunities)
+    app.router.add_get('/api/sayhello/traces', sayhello_traces)
+    app.router.add_get('/api/sayhello/explain/{opportunity_id}', sayhello_explain)
     app.router.add_get("/voice", connection)
     app.router.add_get('/voice-enroll', enrollment_page)
     app.router.add_get('/voice-registry', registry)
@@ -6610,6 +6678,11 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                 return conversation.session_id
             return '' if conversation else 'web-text'
         process.visual_field_session = visual_field_session
+        if getattr(process, 'sayhello', None) is not None:
+            if getattr(visual, 'sayhello', None) is None:
+                visual.sayhello = process.sayhello
+            if getattr(visual, 'field_organizer', None) is not None and getattr(visual.field_organizer, 'sayhello', None) is None:
+                visual.field_organizer.sayhello = process.sayhello
         arrival = VisualArrival(process, subject_id, visual, captures, text_wakes=text_page.wakes,
                                 conversation=lambda: active_conversation, busy=lambda: registry_busy,
                                 offer_scene_observation=offer_scene_observation)

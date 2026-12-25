@@ -338,6 +338,53 @@ class SayHelloRegistry:
             ).fetchone()
             return self._row_to_opp(row) if row is not None else None
 
+    def get_by_source(
+        self,
+        subject_id: str,
+        source_kind: SourceKind | str,
+        source_ref: str,
+    ) -> Opportunity | None:
+        kind_val = source_kind.value if isinstance(source_kind, SourceKind) else str(source_kind)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                select * from sayhello_opportunities
+                where subject_id = ? and source_kind = ? and source_ref = ?
+                """,
+                (subject_id, kind_val, str(source_ref)),
+            ).fetchone()
+            return self._row_to_opp(row) if row is not None else None
+
+    def list_opportunities(
+        self,
+        subject_id: str,
+        *,
+        state: str | None = None,
+        limit: int = 50,
+    ) -> list[Opportunity]:
+        with self._lock, self._connect() as conn:
+            if state:
+                rows = conn.execute(
+                    """
+                    select * from sayhello_opportunities
+                    where subject_id = ? and state = ?
+                    order by updated_at desc
+                    limit ?
+                    """,
+                    (subject_id, state, max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    select * from sayhello_opportunities
+                    where subject_id = ?
+                    order by updated_at desc
+                    limit ?
+                    """,
+                    (subject_id, max(1, int(limit))),
+                ).fetchall()
+            return [self._row_to_opp(r) for r in rows]
+
     def list_active(self, subject_id: str) -> list[Opportunity]:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
@@ -882,8 +929,9 @@ class SayHelloRegistry:
                 """,
                 (subject_id, f'%"{opportunity_id}"%', f'%"{opportunity_id}"%', f'%"{opportunity_id}"%', f'%"{opportunity_id}"%'),
             ).fetchall()
+        from dataclasses import asdict
         return {
-            "opportunity": self._row_to_opp(opp_row) if opp_row is not None else None,
+            "opportunity": asdict(self._row_to_opp(opp_row)) if opp_row is not None else None,
             "deliveries": [
                 {
                     "delivery_id": d["delivery_id"],

@@ -942,6 +942,20 @@ class VisionService:
                 from jshi.recognition.photos import PersonPhotos
                 PersonPhotos(self.store.root.parent).note_frame(subject,frame,description)
             self._clear_dirty(key, self.store.frame(frame, subject)['captured'])
+            sayhello = getattr(self, 'sayhello', None)
+            if sayhello is not None:
+                try:
+                    obs_captured = self.store.frame(frame, subject)['captured']
+                    sayhello.record_vision_observation(
+                        subject,
+                        frame_id=frame,
+                        captured_at=obs_captured,
+                        description=description,
+                        detections=detections,
+                        scene_relation=(field.get('scene_relation', 'unknown') if isinstance(field, dict) else 'unknown'),
+                    )
+                except Exception:
+                    pass
         return result
 
     def _schedule_online(self, subject, frame, detections, key, reason, *, capture_id=None, independent=False):

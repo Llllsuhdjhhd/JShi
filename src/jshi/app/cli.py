@@ -280,9 +280,15 @@ def _build_runtime(data_dir, enable_vision):
     )
     if vision:
         vision.store.profiles = process.profiles
+        if getattr(process, "sayhello", None) is not None:
+            vision.sayhello = process.sayhello
+            if getattr(vision, "field_organizer", None) is not None:
+                vision.field_organizer.sayhello = process.sayhello
     space.on_close(lambda: _drain_runtime(process))
     for subject_id in identities.subject_ids():
         process.memory_control.recover(subject_id)
+        if getattr(process, "sayhello", None) is not None:
+            process.sayhello.reconcile_on_restart(subject_id)
     return process, identities, subjects
 
 
