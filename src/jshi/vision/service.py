@@ -361,6 +361,9 @@ class VisionService:
                 yolo = self._yolo_state.get(key)
                 if yolo and (monotonic() - yolo.get('mono', 0.0)) <= 30.0:
                     has_person = bool(yolo.get('has_person'))
+            sayhello = getattr(self, 'sayhello', None)
+            if sayhello is not None and sayhello.has_due_observation(key[0]):
+                return 'observation_demand'
             if has_person is True:
                 interval = max(self.config.local_refresh_seconds, self.config.static_person_refresh_seconds, 2.5 * elapsed)
             elif has_person is False:

@@ -51,6 +51,7 @@ class Delivery:
     generated: bool = False
     reason: str = ""
     targets: tuple[tuple[str, ...], ...] = ()
+    segment_matters: tuple[tuple[str, ...], ...] = ()
     started_at_ms: float | None = None
     reviewed_pause: bool = False
     recipient_pending: bool = False
@@ -67,7 +68,8 @@ class Delivery:
                 "played_text": "".join(t for i, t in enumerate(self.texts) if i in self.completed),
                 "partial_text": self.texts[self.current] if self.current is not None and self.current not in self.completed else "",
                 "pending_text": "".join(t for i, t in enumerate(self.texts) if i not in self.completed and i != self.current),
-                "reason": self.reason, "targets": [list(t) for t in self.targets]}
+                "reason": self.reason, "targets": [list(t) for t in self.targets],
+                "segment_matters": [list(m) for m in self.segment_matters]}
 
 
 class DeliveryTracker:
@@ -83,13 +85,16 @@ class DeliveryTracker:
                 self.previous = self.current.snapshot()
             self.current = Delivery(uuid4().hex, object_id, sentences(text))
             if items is not None:
-                texts, targets = [], []
+                texts, targets, matters = [], [], []
                 for item in items:
+                    item_matters = tuple(getattr(item, "matter_ids", ()) or ())
                     for segment in sentences(item.text):
                         texts.append(segment)
                         targets.append(item.target_ids)
+                        matters.append(item_matters)
                 self.current.texts = tuple(texts)
                 self.current.targets = tuple(targets)
+                self.current.segment_matters = tuple(matters)
             return self.current
 
     def accepts(self, reply_id: str) -> bool:

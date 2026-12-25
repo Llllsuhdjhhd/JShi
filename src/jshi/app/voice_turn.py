@@ -579,6 +579,9 @@ class VoiceTurnMixin:
         await self._start_plan(items, work.owner, turn.epoch, turn.turn_key)
 
     def _schedule_waiting_ack(self, turn, preparation_route):
+        if getattr(turn.envelope, 'source', '') == 'initiative':
+            # Proactive turns must not emit filler waiting acknowledgments before real content is ready.
+            return
         from jshi.voice.wait_ack import ack_context, interrupted_context
         notes = []
         current_ids = turn.current_ids or {turn.envelope.input_id}

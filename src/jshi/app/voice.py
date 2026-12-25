@@ -172,8 +172,10 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         from jshi.voice.direct_reply import reply_state
         self.direct_replies = reply_state(process)
         from jshi.memorycontrol.fast_queue import FastMemoryQueue
+        from jshi.sayhello import SayHelloCoordinator
         repo_path = getattr(getattr(process, 'repository', None), 'path', None)
         self.fast_memory_queue = FastMemoryQueue(repo_path) if repo_path else None
+        self.sayhello = getattr(process, 'sayhello', None) or (SayHelloCoordinator(repo_path) if repo_path else None)
         self._fast_dialogue_meta = {}
         self._fast_settled_played = {}
         self._fast_field_recorded = set()
@@ -4119,7 +4121,22 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             except Exception:
                 logging.getLogger(__name__).warning('Failed to record direct reply into fast memory queue', exc_info=True)
 
+    def _settle_sayhello_delivery(self, delivery) -> None:
+        sayhello = getattr(self, 'sayhello', None) or getattr(getattr(self, 'process', None), 'sayhello', None)
+        if sayhello is None or delivery is None or not getattr(delivery, 'reply_id', ''):
+            return
+        snap = delivery.snapshot()
+        reply_id = delivery.reply_id
+        async def _settle():
+            try:
+                await asyncio.to_thread(sayhello.settle_delivery, reply_id, snap)
+            except Exception:
+                logging.getLogger(__name__).warning('Failed to settle SayHello delivery %s', reply_id, exc_info=True)
+        self._background(_settle())
+
     def _notify_fast_playback(self, delivery, *, final: bool, state: str | None = None) -> None:
+        if final and delivery is not None:
+            self._settle_sayhello_delivery(delivery)
         if delivery is None or delivery.reply_id not in self.direct_reply_ids:
             return
         turn_key = self.reply_epochs.get(delivery.reply_id)
@@ -4707,6 +4724,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                         mentioned_object_ids=targets, objects={t: t for t in targets},
                         response_statuses=('verbal',), state_delta={'voice_reply_id': d.reply_id, 'delivery': 'played'})
                 self._confirm_tool_delivery(key)
+                if d.state == 'completed':
+                    self._settle_sayhello_delivery(d)
 
             if finished and self._watch_turns.pop(key, None):
                 organizer = getattr(self.process.vision, 'field_organizer', None)

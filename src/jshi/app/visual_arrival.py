@@ -81,6 +81,7 @@ class VisualArrival:
         self.space_dwell = getattr(getattr(visual,'config',None),'main_scene_seconds',30)
         self.review_interval = getattr(getattr(visual,'config',None),'recent_scene_seconds',90)
         self.return_face_wait = float(getattr(getattr(visual,'config',None),'return_face_wait_seconds',1.0))
+        self.sayhello = getattr(process, 'sayhello', None)
         self._loop = None
         self._last_live = None
         self._greeted_sessions = set()
@@ -774,9 +775,19 @@ class VisualArrival:
         if live_observation:
             self._last_live = (environment, scope, envelope.input_id)
 
-        primary, context, merged = self._arbitrate_focus(
-            candidates, allow_merge=(presence != 'not_detected'),
-        )
+        sayhello = getattr(self, 'sayhello', None) or getattr(self.process, 'sayhello', None)
+        if sayhello is not None:
+            primary, context, merged = sayhello.arbitrate_visual_focus(
+                self.subject_id,
+                candidates,
+                allow_merge=(presence != 'not_detected'),
+                session_id=getattr(conversation, 'session_id', ''),
+                scene_scope=(scope['field_stream'], scope['start_seq']) if scope else (),
+            )
+        else:
+            primary, context, merged = self._arbitrate_focus(
+                candidates, allow_merge=(presence != 'not_detected'),
+            )
         if observation_only and (primary is None or not primary.allow_observation_only):
             return
         if primary is not None and session and session is self.captures.active and session.accepting:
