@@ -402,16 +402,33 @@ def _run_tier(executor, subject: str, task: dict) -> dict:
                 request_payload = dict(payload, limits=pending_limits)
             else:
                 pending_limits = {t: cap for t, _, cap in over}
-                ratio_num, ratio_den = (3, 4) if attempt == 1 else (2, 3)
-                extra_hint = '，只保留核心边界与例外，删去次要举例' if attempt == 2 else ''
-                over_notes = [
-                    f'{t} 实际 {actual} 字，超出硬上限 {cap} 字，请精简到 {max(1, cap * ratio_num // ratio_den)} 字以内并保持完整句子{extra_hint}'
-                    for t, actual, cap in over
-                ]
+                if attempt == 1:
+                    ratio_num, ratio_den = (2, 3)
+                    cut_notes = [
+                        (
+                            f'{t} 实际 {actual} 字，超出硬上限 {cap} 字，'
+                            f'至少删减 {max(1, actual - cap + max(15, cap // 5))} 字，'
+                            f'请精简到 {max(1, cap * ratio_num // ratio_den)} 字以内并保持完整句子，直接精简「上一稿」'
+                        )
+                        for t, actual, cap in over
+                    ]
+                    base_payload = payload
+                else:
+                    ratio_num, ratio_den = (1, 2)
+                    cut_notes = [
+                        (
+                            f'{t} 实际 {actual} 字，超出硬上限 {cap} 字，'
+                            f'至少删减 {max(1, actual - cap + max(25, cap // 4))} 字，'
+                            f'请精简到 {max(1, cap * ratio_num // ratio_den)} 字以内并保持完整句子，只保留核心边界与例外，删去所有举例与重复解释'
+                        )
+                        for t, actual, cap in over
+                    ]
+                    # 二次复核不再附带冗长原始活跃经验，避免模型重新铺陈导致字数反弹。
+                    base_payload = {k: v for k, v in payload.items() if k != '活跃经验'}
                 request_payload = dict(
-                    payload,
+                    base_payload,
                     limits=pending_limits,
-                    字数复核='上一稿有档位超限：' + '；'.join(over_notes) + '。请保留关键边界与条件并重新输出完整 JSON。',
+                    字数复核='上一稿有档位超限：' + '；'.join(cut_notes) + '。请保留关键边界与条件并重新输出完整 JSON。',
                     上一稿={t: (answer.get(t) or '').strip() for t in pending_limits},
                 )
             answer = executor.ask('experience_budget', subject, request_payload)

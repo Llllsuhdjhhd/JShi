@@ -349,4 +349,9 @@ def test_tier_word_count_review_locks_passing_tiers_and_retries_twice_then_fails
     assert len(seen_payloads) == 3
     assert seen_payloads[1]['limits'] == {'l4': 100}
     assert seen_payloads[2]['limits'] == {'l4': 100}
+    assert '活跃经验' in seen_payloads[1]
+    assert '至少删减' in seen_payloads[1]['字数复核']
+    assert '直接精简「上一稿」' in seen_payloads[1]['字数复核']
+    assert '活跃经验' not in seen_payloads[2]
+    assert '至少删减' in seen_payloads[2]['字数复核']
     assert '只保留核心边界与例外' in seen_payloads[2]['字数复核']
