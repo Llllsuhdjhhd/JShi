@@ -20,6 +20,7 @@ from .delivery import (
 from .models import (
     DecisionTrace,
     MatterForm,
+    ObservationRequest,
     Opportunity,
     OpportunityState,
     PrivacyLevel,
@@ -274,18 +275,21 @@ class SayHelloRegistry:
                 if existing["state"] == OpportunityState.RESOLVED.value and incoming_ver <= existing_ver:
                     return self._row_to_opp(existing)
                 version_changed = incoming_ver > existing_ver
-                next_state = (
-                    opp.state.value
-                    if version_changed
-                    else (
-                        existing["state"]
-                        if existing["state"] in (OpportunityState.CLAIMED.value, OpportunityState.AWAITING_FEEDBACK.value)
-                        else opp.state.value
-                    )
-                )
-                next_delivery = "" if version_changed else existing["delivery_id"]
-                next_claimed_by = "" if version_changed else existing["claimed_by"]
-                next_claimed_at = 0.0 if version_changed else float(existing["claimed_at"])
+                reset = version_changed or opp.state == OpportunityState.RESOLVED
+                next_state = opp.state.value
+                if not reset:
+                    # At a fixed watch revision the source can only advance from
+                    # OPEN to READY. A delayed OPEN cannot undo a promotion.
+                    if (opp.source_kind == SourceKind.WATCH
+                            and opp.state == OpportunityState.WAITING_EVIDENCE
+                            and existing["state"] != OpportunityState.WAITING_EVIDENCE.value):
+                        return self._row_to_opp(existing)
+                    if existing["state"] in (OpportunityState.CLAIMED.value, OpportunityState.AWAITING_FEEDBACK.value,
+                                             OpportunityState.DEFERRED.value):
+                        next_state = existing["state"]
+                next_delivery = "" if reset else existing["delivery_id"]
+                next_claimed_by = "" if reset else existing["claimed_by"]
+                next_claimed_at = 0.0 if reset else float(existing["claimed_at"])
                 keep_dnm = int(bool(existing["do_not_mention"]) or bool(opp.do_not_mention))
                 conn.execute(
                     """
@@ -297,6 +301,7 @@ class SayHelloRegistry:
                         prunable_by_reflection = ?, captured_at = ?, expires_at = ?,
                         session_id = ?, scene_scope = ?, state = ?, activity_score = ?,
                         do_not_mention = ?, delivery_id = ?, claimed_by = ?, claimed_at = ?,
+                        resolution_reason = ?, defer_reason = ?, resume_condition = ?,
                         meta = ?, updated_at = ?
                     where opportunity_id = ?
                     """,
@@ -326,6 +331,9 @@ class SayHelloRegistry:
                         next_delivery,
                         next_claimed_by,
                         next_claimed_at,
+                        opp.resolution_reason if reset else existing["resolution_reason"],
+                        existing["defer_reason"] if next_state == OpportunityState.DEFERRED.value else opp.defer_reason,
+                        existing["resume_condition"] if next_state == OpportunityState.DEFERRED.value else opp.resume_condition,
                         _dumps(opp.meta),
                         ts,
                         existing["opportunity_id"],
@@ -335,6 +343,28 @@ class SayHelloRegistry:
                     "select * from sayhello_opportunities where opportunity_id = ?",
                     (existing["opportunity_id"],),
                 ).fetchone()
+            conn.commit()
+            return self._row_to_opp(row)
+
+    def promote_observation(
+        self, request: ObservationRequest, captured_at: float, *, now: float
+    ) -> Opportunity | None:
+        """Accept a condition once, only while its exact source revision is waiting."""
+        with self._lock, self._connect() as conn:
+            changed = conn.execute(
+                """update sayhello_opportunities set state=?, captured_at=?, updated_at=?
+                   where opportunity_id=? and subject_id=? and source_ref=? and source_version=?
+                   and state=? and (expires_at is null or expires_at>?)
+                   and (target_object_id='' or target_object_id=?)""",
+                (OpportunityState.ELIGIBLE.value, captured_at, now,
+                 request.opportunity_id, request.subject_id, request.source_ref, request.source_version,
+                 OpportunityState.WAITING_EVIDENCE.value, max(captured_at, now), request.required_target),
+            ).rowcount
+            if not changed:
+                return None
+            row = conn.execute(
+                "select * from sayhello_opportunities where opportunity_id=?", (request.opportunity_id,)
+            ).fetchone()
             conn.commit()
             return self._row_to_opp(row)
 
@@ -574,13 +604,15 @@ class SayHelloRegistry:
                     expired_count += 1
                 elif row["state"] in (OpportunityState.CLAIMED.value, OpportunityState.AWAITING_FEEDBACK.value):
                     # Release orphaned in-flight claim from crashed/restarted process.
+                    resume = (OpportunityState.WAITING_EVIDENCE if row["resume_condition"] == "new_evidence"
+                              else OpportunityState.ELIGIBLE)
                     conn.execute(
                         """
                         update sayhello_opportunities
                         set state = ?, claimed_by = '', claimed_at = 0.0, delivery_id = '', updated_at = ?
                         where opportunity_id = ?
                         """,
-                        (OpportunityState.ELIGIBLE.value, ts, oid),
+                        (resume.value, ts, oid),
                     )
                     released_count += 1
             conn.commit()
@@ -592,14 +624,14 @@ class SayHelloRegistry:
         opportunity_ids: Sequence[str],
         *,
         claim_token: str,
+        expected_versions: dict[str, int] | None = None,
         now: float | None = None,
     ) -> list[str]:
-        """Atomically claim opportunities so voice/web/tool/vision never speak twice."""
+        """Claim the entire selected bundle or leave every member untouched."""
         ids = [oid for oid in dict.fromkeys(opportunity_ids) if oid]
         if not ids or not claim_token:
             return []
         ts = float(time() if now is None else now)
-        claimed: list[str] = []
         with self._lock, self._connect() as conn:
             conn.execute("begin immediate")
             for oid in ids:
@@ -609,6 +641,8 @@ class SayHelloRegistry:
                     set state = ?, claimed_by = ?, claimed_at = ?, attempt_count = attempt_count + 1, updated_at = ?
                     where opportunity_id = ? and subject_id = ?
                       and state in (?, ?) and do_not_mention = 0
+                      and (expires_at is null or expires_at > ?)
+                      and source_version = coalesce(?, source_version)
                     """,
                     (
                         OpportunityState.CLAIMED.value,
@@ -619,12 +653,15 @@ class SayHelloRegistry:
                         subject_id,
                         OpportunityState.ELIGIBLE.value,
                         OpportunityState.DEFERRED.value,
+                        ts,
+                        expected_versions[oid] if expected_versions is not None else None,
                     ),
                 )
-                if cur.rowcount > 0:
-                    claimed.append(oid)
+                if cur.rowcount != 1:
+                    conn.rollback()
+                    return []
             conn.commit()
-        return claimed
+        return ids
 
     def release_claim(
         self,
@@ -647,7 +684,7 @@ class SayHelloRegistry:
                 ).fetchone()
                 if row is None or row["state"] != OpportunityState.CLAIMED.value:
                     continue
-                if claim_token and row["claimed_by"] != claim_token:
+                if row["claimed_by"] != claim_token:
                     continue
                 if resolve_instant and row["form"] == MatterForm.INSTANT.value:
                     next_state = OpportunityState.RESOLVED.value
@@ -675,6 +712,7 @@ class SayHelloRegistry:
         self,
         bindings: Sequence[DeliveryBinding],
         *,
+        claim_token: str = "",
         now: float | None = None,
     ) -> int:
         if not bindings:
@@ -684,31 +722,50 @@ class SayHelloRegistry:
         with self._lock, self._connect() as conn:
             conn.execute("begin immediate")
             for b in bindings:
-                conn.execute(
+                if not b.delivery_id:
+                    continue
+                # Insert once: a late or repeated bind must never reset a receipt
+                # to pending, revive a closed item or steal a newer delivery.
+                bound = conn.execute(
                     """
-                    insert or replace into sayhello_deliveries (
+                    insert into sayhello_deliveries (
                         delivery_id, opportunity_id, source_kind, source_ref, source_version,
                         target_object_id, segment_indices, required_semantic, requires_confirmation,
                         settlement_status, played_text, partial_text, reason, updated_at
-                    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', '', '', ?)
+                    )
+                    select ?, opportunity_id, source_kind, source_ref, source_version,
+                           target_object_id, ?, ?, requires_confirmation, 'pending', '', '', '', ?
+                    from sayhello_opportunities
+                    where opportunity_id=? and source_kind=? and source_ref=? and source_version=?
+                      and target_object_id=? and claimed_by=? and state not in (?, ?) and do_not_mention=0
+                      and (expires_at is null or expires_at>?)
+                    on conflict(delivery_id, opportunity_id) do nothing
                     """,
                     (
                         b.delivery_id,
+                        _dumps(list(b.segment_indices)),
+                        b.required_semantic,
+                        ts,
                         b.opportunity_id,
                         b.source_kind,
                         b.source_ref,
                         int(b.source_version),
                         b.target_object_id,
-                        _dumps(list(b.segment_indices)),
-                        b.required_semantic,
-                        int(b.requires_confirmation),
+                        claim_token,
+                        OpportunityState.RESOLVED.value,
+                        OpportunityState.AWAITING_FEEDBACK.value,
                         ts,
                     ),
                 )
+                if not bound.rowcount:
+                    continue
+                # A direct exchange can fulfill a watch early. An aborted attempt
+                # must not turn it into permission to proactively remind someone.
                 conn.execute(
                     """
                     update sayhello_opportunities
-                    set state = ?, delivery_id = ?, updated_at = ?
+                    set state = ?, delivery_id = ?, updated_at = ?,
+                        resume_condition = case when state='waiting_evidence' then 'new_evidence' else '' end
                     where opportunity_id = ? and source_version = ?
                     """,
                     (
@@ -733,6 +790,10 @@ class SayHelloRegistry:
     ) -> DeliverySettlement:
         """Settle all opportunities bound to `delivery_id` atomically and idempotently."""
         ts = float(time() if now is None else now)
+        state = str(delivery_snapshot.get("state") or "")
+        if (not delivery_id or delivery_snapshot.get("reply_id") != delivery_id
+                or state not in ("completed", "stopped", "failed")):
+            return DeliverySettlement(delivery_id, state, ())
         with self._lock, self._connect() as conn:
             conn.execute("begin immediate")
             rows = conn.execute(
@@ -767,11 +828,19 @@ class SayHelloRegistry:
                     )
                 )
                 opp_row = conn.execute(
-                    "select source_version from sayhello_opportunities where opportunity_id = ?",
+                    "select source_version, state, delivery_id from sayhello_opportunities where opportunity_id = ?",
                     (oid,),
                 ).fetchone()
-                if opp_row is not None:
+                if opp_row is None:
+                    already_settled.add(oid)
+                else:
                     current_versions[oid] = int(opp_row["source_version"])
+                    # Restart can release an orphan and rebind the *same* source
+                    # version. Only its current pending delivery may settle it.
+                    if (current_versions[oid] == r["source_version"]
+                            and (opp_row["state"] != OpportunityState.AWAITING_FEEDBACK.value
+                                 or opp_row["delivery_id"] != delivery_id)):
+                        already_settled.add(oid)
 
             settlement = settle_delivery_bindings(
                 bindings,
@@ -804,8 +873,9 @@ class SayHelloRegistry:
                     conn.execute(
                         """
                         update sayhello_opportunities
-                        set state = ?, resolution_reason = ?, claimed_by = '', updated_at = ?
-                        where opportunity_id = ? and source_version = ? and state != ?
+                        set state = ?, resolution_reason = ?, claimed_by = '', claimed_at = 0,
+                            defer_reason = '', resume_condition = '', updated_at = ?
+                        where opportunity_id = ? and source_version = ? and state = ? and delivery_id = ?
                         """,
                         (
                             OpportunityState.RESOLVED.value,
@@ -813,44 +883,35 @@ class SayHelloRegistry:
                             ts,
                             item.opportunity_id,
                             int(item.source_version),
-                            OpportunityState.RESOLVED.value,
+                            OpportunityState.AWAITING_FEEDBACK.value, delivery_id,
                         ),
                     )
-                elif item.status == ITEM_UNPLAYED:
-                    # Unplayed commitments return to ELIGIBLE for recovery; never resurrect resolved/withdrawn items.
+                elif item.status in (ITEM_UNPLAYED, ITEM_PARTIAL_UNKNOWN):
+                    partial = item.status == ITEM_PARTIAL_UNKNOWN
                     conn.execute(
                         """
                         update sayhello_opportunities
                         set state = case
                                 when form = 'instant' then 'resolved'
-                                else 'eligible'
+                                when resume_condition = 'new_evidence' then 'waiting_evidence'
+                                else ?
                             end,
                             resolution_reason = case
                                 when form = 'instant' then 'instant_unplayed_aborted'
                                 else resolution_reason
                             end,
-                            claimed_by = '',
-                            delivery_id = '',
-                            updated_at = ?
-                        where opportunity_id = ? and source_version = ? and state != ?
+                            defer_reason = ?,
+                            resume_condition = case when resume_condition = 'new_evidence' then 'new_evidence' else ? end,
+                            claimed_by = '', claimed_at = 0, delivery_id = '', updated_at = ?
+                        where opportunity_id = ? and source_version = ? and state = ? and delivery_id = ?
                         """,
-                        (ts, item.opportunity_id, int(item.source_version), OpportunityState.RESOLVED.value),
-                    )
-                elif item.status == ITEM_PARTIAL_UNKNOWN:
-                    conn.execute(
-                        """
-                        update sayhello_opportunities
-                        set state = case
-                                when form = 'instant' then 'resolved'
-                                else 'deferred'
-                            end,
-                            defer_reason = 'partial_playback_interrupted',
-                            resume_condition = 'conversation_idle',
-                            claimed_by = '',
-                            updated_at = ?
-                        where opportunity_id = ? and source_version = ? and state != ?
-                        """,
-                        (ts, item.opportunity_id, int(item.source_version), OpportunityState.RESOLVED.value),
+                        (
+                            OpportunityState.DEFERRED.value if partial else OpportunityState.ELIGIBLE.value,
+                            "partial_playback_interrupted" if partial else "",
+                            "conversation_idle" if partial else "",
+                            ts, item.opportunity_id, int(item.source_version),
+                            OpportunityState.AWAITING_FEEDBACK.value, delivery_id,
+                        ),
                     )
             conn.commit()
             return settlement
@@ -927,7 +988,7 @@ class SayHelloRegistry:
             deliveries = conn.execute(
                 "select * from sayhello_deliveries where opportunity_id = ? order by updated_at asc",
                 (opportunity_id,),
-            ).fetchall()
+            ).fetchall() if opp_row is not None else []
             traces = conn.execute(
                 """
                 select * from sayhello_traces

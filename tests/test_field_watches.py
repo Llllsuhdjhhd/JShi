@@ -1,4 +1,5 @@
 """Tests for the generic field_watches (留心 / 待续条件触发) lifecycle."""
+import asyncio
 from types import SimpleNamespace
 from time import time
 
@@ -352,7 +353,7 @@ def test_time_watch_due_promotion_and_visual_arrival_priority(tmp_path):
     arrival._last_live = ({'id': 'snap-1', 'frame': 'frame-1', 'captured': now},
                           {'field_stream': 's1', 'start_seq': 1}, 'inp-1')
     try:
-        arrival._offer_field_question_from_latest('visit')
+        asyncio.run(arrival._offer_field_question_from_latest('visit'))
         assert len(offered) == 1
         kind, _, desc, _ = offered[0]
         assert kind == 'visual_contact'
@@ -528,7 +529,7 @@ def test_field_batch_uses_fast_watch_window_and_enum_coercion(tmp_path):
         job, delay = field_batch.choose(db, 113.0)
         assert job is None and abs(delay - (field_batch.WINDOW - 3.0)) < 0.01
 
-    # With active 留心中 watch -> due after WATCH_WINDOW (2.0s).
+    # With active 留心中 watch -> due exactly at the configured WATCH_WINDOW.
     with store._transaction(write=True) as db:
         watches.apply_actions(
             db, 'stone', 'visit',
@@ -536,7 +537,11 @@ def test_field_batch_uses_fast_watch_window_and_enum_coercion(tmp_path):
             origin='快思考', now=110.0,
         )
     with store._transaction() as db:
-        job, delay = field_batch.choose(db, 113.0)
+        due = 110.0 + field_batch.WATCH_WINDOW
+        assert 0 < field_batch.WATCH_WINDOW < field_batch.WINDOW
+        job, delay = field_batch.choose(db, due - 0.1)
+        assert job is None and abs(delay - 0.1) < 0.01
+        job, delay = field_batch.choose(db, due)
         assert job is not None and delay is None
         assert '留心快速合批' in job[2][0]['batch_reason']
 

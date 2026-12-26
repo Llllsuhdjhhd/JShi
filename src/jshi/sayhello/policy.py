@@ -1,7 +1,7 @@
 """Pure programmatic arbitration, privacy gate, audience check, and routing policy."""
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Callable, Sequence
 
 from .models import (
     ArbitrationResult,
@@ -160,6 +160,7 @@ def select_and_route(
     *,
     now: float,
     max_merged: int = 1,
+    merge_filter: Callable[[Opportunity, Opportunity], bool] | None = None,
     max_open_interests: int = 1,
     allow_multi_confirmable: bool = False,
 ) -> ArbitrationResult:
@@ -208,6 +209,8 @@ def select_and_route(
             open_interest_count=open_interest_count,
             max_open_interests=max_open_interests,
         )
+        if ok and merge_filter is not None and not merge_filter(primary, cand):
+            ok, merge_reason = False, "separate_dispatch"
         if ok:
             merged.append(cand)
             if cand.form == MatterForm.OPEN_INTEREST:

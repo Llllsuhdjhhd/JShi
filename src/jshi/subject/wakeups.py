@@ -15,6 +15,8 @@ class WakeSignal:
     review_anchor: str = ""
     presence_change: bool = False
     urgent: bool = False
+    route: str = ""
+    opportunities: tuple = ()
 
 class WakeQueue:
     def __init__(self, *, clock=monotonic, seconds=None, notify=None):
@@ -27,6 +29,8 @@ class WakeQueue:
         self.next_event_allowed = self.last_review
         self.next_contact_allowed = self.last_review
         self.pending = {}
+        self.audience = None
+        self.audience_at = 0.
         self.last_fingerprints = {}
         self.recent_contacts = {}
         self.quiet_rounds = 0
@@ -46,7 +50,7 @@ class WakeQueue:
             self.pending.pop('visual_contact')
 
     def offer(self, source, key, description, *, fingerprint=None, snapshot="", ttl=0., scene_scope=(), review_anchor="",
-              presence_change=False, urgent=False):
+              presence_change=False, urgent=False, route="", opportunities=()):
         # Evidence itself stays in shared scene; this is only a wakeup marker.
         now = self.clock()
         previous = self.pending.get(source)
@@ -68,7 +72,8 @@ class WakeQueue:
             if previous and previous.expires > now and previous.scene_scope == scene_scope and previous.description == description:
                 first_snapshot = previous.first_snapshot
         self.pending[source] = WakeSignal(source, key, description, snapshot, now+ttl if ttl else 0.,
-                                          first_snapshot, scene_scope, review_anchor, presence_change, urgent)
+                                          first_snapshot, scene_scope, review_anchor, presence_change, urgent,
+                                          route, opportunities)
         if source != 'timer':
             self.quiet_rounds = 0
             self.pending.pop("timer", None)
@@ -80,7 +85,7 @@ class WakeQueue:
         if not self.enabled:
             return ()
         contact = self.pending.get('visual_contact')
-        if contact and now >= contact.expires:
+        if contact and (now >= contact.expires or contact.route == 'speech_only'):
             self.pending.pop('visual_contact')
             contact = None
         # A measured change in who is visible may invalidate active work even

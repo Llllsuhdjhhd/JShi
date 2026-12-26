@@ -33,7 +33,8 @@ def test_watch_is_fulfilled_only_after_browser_completion(process, tmp_path):
         process.vision = SimpleNamespace(field_organizer=port)
         try:
             key = 'jev-hello'
-            c._watch_turns[key] = {1: 1}
+            from jshi.app.voice_receipts import WatchRefs
+            c._watch_turns[key] = WatchRefs({1: 1}, [{'操作': '兑现', '编号': 'W1'}])
             await c._start_plan((ResponseItem('verbal', '欢迎回来。', ('guest',)),), 'guest', c.epoch, key)
             await c.tts_task
             rid = c.delivery.current.reply_id

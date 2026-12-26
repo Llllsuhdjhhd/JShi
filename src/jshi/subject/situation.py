@@ -369,14 +369,12 @@ def apply_main_updates(process, turn):
     organizer = field_port(process, snap) if snap else None
     if organizer and snap and snap.get('session_id'):
         actions = turn.response.watch_updates or ()
-        wake_text = getattr(getattr(turn, 'envelope', None), 'wake_context', '') or ''
-        if wake_text and turn.response.text.strip():
-            from jshi.situation.field_watches import extract_watch_id, parse_watch_id
-            watch_id = extract_watch_id(wake_text)
-            if watch_id:
-                # A voice wakeup is acknowledged by the browser, not by text generation.
-                actions = [a for a in actions if not (a.get('操作') == '兑现'
-                           and parse_watch_id(a.get('编号')) == watch_id)]
+        envelope = getattr(turn, 'envelope', None)
+        if (getattr(turn.current, 'audio_delivery', False)
+                or getattr(envelope, 'session_id', '') in {'web-text', 'web-initiative'}):
+            # Keep edits immediate. Spoken commitments require an actual player/page receipt.
+            from jshi.situation.field_watches import speech_actions
+            actions, _ = speech_actions(actions, snap)
         if actions:
             organizer.apply_watches(
                 turn.subject_id,

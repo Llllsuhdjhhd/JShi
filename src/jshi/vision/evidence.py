@@ -81,6 +81,45 @@ def frame_faces(analysis, frame, captured):
     return [{**f, 'ambiguous': True} if id(f) in conflicts else f for f in faces]
 
 
+def confirmed_object_ids(analysis, frame, captured):
+    """Unambiguous, confirmed identities measured on this frame only."""
+    if not frame or captured is None:
+        return ()
+    return tuple(dict.fromkeys(
+        face['object_id'] for face in frame_faces(analysis, frame, captured)
+        if face.get('object_id') and face.get('identity_status') == 'confirmed'
+        and not face.get('ambiguous') and not face.get('track_disagreement')
+        and face.get('basis') != '人体轨迹延续'
+    ))
+
+
+def observation_verdicts(analysis, frame, captured, requests):
+    """Accept explicit, versioned condition results from same-frame analyzers only."""
+    demands = {req.request_id: req for req in requests if req.evidence_kind == 'structured'}
+    verdicts = {}
+    for row in analysis:
+        if (row.get('frame') != frame or row.get('observed_at') != captured
+                or row.get('status') != 'completed'):
+            continue
+        result = row.get('result')
+        values = result.get('structured_verdicts') if isinstance(result, dict) else None
+        if not isinstance(values, dict):
+            continue
+        for key, value in values.items():
+            req = demands.get(key)
+            if (not req or not isinstance(value, dict) or value.get('source_version') != req.source_version
+                    or value.get('target_object_id', '') != req.required_target):
+                continue
+            observed = value.get('evidence')
+            if type(observed) is not bool:
+                continue
+            if key in verdicts and verdicts[key][0] is not observed:
+                verdicts[key] = (None, 'conflicting_frame_evidence')
+            else:
+                verdicts[key] = (observed, 'structured_frame_evidence')
+    return verdicts
+
+
 def face_basis(face):
     if face.get('track_disagreement'):
         if not face.get('face'):

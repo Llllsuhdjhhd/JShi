@@ -1,7 +1,10 @@
 """Observation demand hub and continuous/cumulative condition verification."""
 from __future__ import annotations
 
+import json
 import threading
+from dataclasses import replace
+from math import isfinite
 from time import time
 
 from .models import (
@@ -11,6 +14,8 @@ from .models import (
     ObservationRequest,
     ObservationSample,
     ObservationTier,
+    Opportunity,
+    OpportunityState,
 )
 
 
@@ -36,7 +41,8 @@ class DurationConditionEvaluator:
             return state.verdict
 
         captured = float(sample.captured_at)
-        if state.last_sample_captured_at is not None and captured <= state.last_sample_captured_at:
+        previous_sample = state.last_sample_captured_at
+        if not isfinite(captured) or (previous_sample is not None and captured <= previous_sample):
             state.reason = "stale_or_non_monotonic_capture"
             return state.verdict
 
@@ -53,7 +59,7 @@ class DurationConditionEvaluator:
                     state, rule, captured, "target_identity_unconfirmed"
                 )
 
-        if sample.evidence is None:
+        if type(sample.evidence) is not bool:
             return DurationConditionEvaluator._handle_insufficient(
                 state, rule, captured, sample.note or "evidence_occluded_or_uncertain"
             )
@@ -95,7 +101,12 @@ class DurationConditionEvaluator:
             state.last_positive_captured_at = captured
         else:
             gap = captured - state.last_positive_captured_at
-            if gap > rule.max_gap_seconds:
+            pause_exceeded = (
+                state.last_negative_captured_at is not None
+                and state.last_negative_captured_at > state.last_positive_captured_at
+                and gap > rule.allow_brief_pause_seconds
+            )
+            if gap > rule.max_gap_seconds or pause_exceeded:
                 if rule.mode == "continuous":
                     # Gap exceeded allowed window: cannot prove continuous duration across gap.
                     state.accumulated_seconds = 0.0
@@ -105,6 +116,11 @@ class DurationConditionEvaluator:
                     state.reason = "gap_exceeded_continuous_reset"
                     return state.verdict
                 # Cumulative: do not count the missing gap, start a fresh supported sub-interval.
+                state.interval_start_at = captured
+                state.last_positive_captured_at = captured
+            elif previous_sample != state.last_positive_captured_at:
+                # A short occlusion or allowed pause preserves supported time
+                # but cannot bridge the two positive samples across it.
                 state.interval_start_at = captured
                 state.last_positive_captured_at = captured
             else:
@@ -153,20 +169,72 @@ class ObservationHub:
     def register(self, request: ObservationRequest) -> None:
         with self._lock:
             existing = self._requests.get(request.request_id)
+            if existing and existing.source_version > request.source_version:
+                return
             if existing is None or existing.source_version != request.source_version:
                 self._trackers[request.request_id] = DurationTrackerState()
+            elif (
+                existing.subject_id != request.subject_id
+                or existing.opportunity_id != request.opportunity_id
+                or existing.source_ref != request.source_ref
+                or existing.target_object_id != request.target_object_id
+                or existing.duration_rule != request.duration_rule
+                or existing.evidence_kind != request.evidence_kind
+            ):
+                raise ValueError("Changing an observation's source or rule requires a new revision")
+            else:
+                request = replace(request, created_at=existing.created_at, last_checked_at=existing.last_checked_at)
             self._requests[request.request_id] = request
 
-    def remove(self, request_id: str) -> None:
+    def sync_watch(
+        self, opp: Opportunity, *, trigger_kinds, condition: str = "", now: float | None = None
+    ) -> None:
+        """Request fresh visual material. Only field_watches decides when the watch matures."""
+        ts = float(time() if now is None else now)
+        if isinstance(trigger_kinds, str):
+            try:
+                trigger_kinds = json.loads(trigger_kinds)
+            except ValueError:
+                trigger_kinds = ()
+        active = opp.state == OpportunityState.WAITING_EVIDENCE and not opp.is_expired(ts)
+        visual = active and isinstance(trigger_kinds, (tuple, list)) and "视觉" in trigger_kinds
         with self._lock:
+            for req in list(self._requests.values()):
+                if req.opportunity_id != opp.opportunity_id:
+                    continue
+                if req.source_version > opp.source_version:
+                    return
+                if not active or req.source_version < opp.source_version or (
+                    req.evidence_kind == "field_watch" and not visual
+                ):
+                    self.remove(req.request_id)
+            if visual:
+                self.register(ObservationRequest(
+                    request_id=f"visual:{opp.opportunity_id}",
+                    subject_id=opp.subject_id, opportunity_id=opp.opportunity_id,
+                    source_ref=opp.source_ref, source_version=opp.source_version,
+                    tier=ObservationTier.VLM_SEMANTIC, evidence_kind="field_watch",
+                    focus_description=condition or opp.goal, interval_seconds=30.0,
+                    created_at=ts, expires_at=opp.expires_at,
+                ))
+
+    def get(self, request_id: str) -> ObservationRequest | None:
+        with self._lock:
+            return self._requests.get(request_id)
+
+    def remove(self, request_id: str, *, version: int | None = None) -> None:
+        with self._lock:
+            req = self._requests.get(request_id)
+            if req is None or version is not None and req.source_version != version:
+                return
             self._requests.pop(request_id, None)
             self._trackers.pop(request_id, None)
 
-    def remove_for_opportunity(self, opportunity_id: str) -> int:
+    def remove_for_opportunity(self, opportunity_id: str, *, version: int | None = None) -> int:
         with self._lock:
             targets = [
                 rid for rid, req in self._requests.items()
-                if req.opportunity_id == opportunity_id
+                if req.opportunity_id == opportunity_id and (version is None or req.source_version == version)
             ]
             for rid in targets:
                 self._requests.pop(rid, None)
@@ -196,7 +264,7 @@ class ObservationHub:
                 req for req in self._requests.values()
                 if req.subject_id == subject_id and (tier is None or req.tier == tier)
             ]
-            items.sort(key=lambda r: (r.interval_seconds, r.created_at))
+            items.sort(key=lambda r: (not r.is_due(ts), r.last_checked_at, r.interval_seconds, r.created_at))
             if tier == ObservationTier.VLM_SEMANTIC:
                 return items[: self._max_vlm_focuses]
             return items
@@ -206,11 +274,12 @@ class ObservationHub:
         subject_id: str,
         *,
         tier: ObservationTier | None = None,
+        include_presence: bool = True,
         now: float | None = None,
     ) -> bool:
         ts = float(time() if now is None else now)
         for req in self.active_requests(subject_id, tier=tier, now=ts):
-            if req.is_due(ts):
+            if req.is_due(ts) and (include_presence or req.evidence_kind != "presence"):
                 return True
         return False
 
@@ -218,45 +287,49 @@ class ObservationHub:
         ts = float(time() if checked_at is None else checked_at)
         with self._lock:
             req = self._requests.get(request_id)
-            if req is not None:
-                self._requests[request_id] = ObservationRequest(
-                    request_id=req.request_id,
-                    subject_id=req.subject_id,
-                    opportunity_id=req.opportunity_id,
-                    source_ref=req.source_ref,
-                    source_version=req.source_version,
-                    tier=req.tier,
-                    target_object_id=req.target_object_id,
-                    focus_description=req.focus_description,
-                    interval_seconds=req.interval_seconds,
-                    expires_at=req.expires_at,
-                    duration_rule=req.duration_rule,
-                    created_at=req.created_at,
-                    last_checked_at=ts,
-                )
+            if req is not None and ts > req.last_checked_at:
+                self._requests[request_id] = replace(req, last_checked_at=ts)
 
     def record_sample(
         self,
         request_id: str,
         sample: ObservationSample,
+        *,
+        expected: ObservationRequest | None = None,
     ) -> tuple[ConditionVerdict, DurationTrackerState | None]:
         with self._lock:
             req = self._requests.get(request_id)
-            if req is None:
+            if req is None or (
+                expected is not None and expected.source_version != req.source_version
+            ) or (
+                sample.source_version is not None and sample.source_version != req.source_version
+            ):
+                return ConditionVerdict.INSUFFICIENT_EVIDENCE, None
+            if not isfinite(sample.captured_at):
                 return ConditionVerdict.INSUFFICIENT_EVIDENCE, None
             if req.is_expired(sample.captured_at):
                 self.remove(request_id)
                 return ConditionVerdict.UNSATISFIED, None
-            self.mark_checked(request_id, sample.captured_at)
-            if req.duration_rule is None:
-                if sample.evidence is True:
-                    return ConditionVerdict.SATISFIED, None
-                if sample.evidence is False:
-                    return ConditionVerdict.UNSATISFIED, None
+
+            state = self._trackers[request_id]
+            if (sample.frame_id and sample.frame_id in state.seen_frame_ids) or (
+                state.last_sample_captured_at is not None and sample.captured_at <= state.last_sample_captured_at
+            ):
+                return ConditionVerdict.INSUFFICIENT_EVIDENCE, state
+            if req.evidence_kind == "field_watch":
+                # A fresh frame satisfies the sampling demand, never the business condition.
+                if sample.captured_at >= req.created_at and req.is_due(sample.captured_at):
+                    self.mark_checked(request_id, sample.captured_at)
                 return ConditionVerdict.INSUFFICIENT_EVIDENCE, None
-            state = self._trackers.setdefault(request_id, DurationTrackerState())
-            verdict = DurationConditionEvaluator.update(state, req.duration_rule, sample)
-            return verdict, state
+
+            self.mark_checked(request_id, sample.captured_at)
+            if req.required_target and (
+                not sample.identity_confirmed or req.required_target != sample.target_object_id
+            ):
+                sample = replace(sample, evidence=None, note="target_identity_unconfirmed")
+            rule = req.duration_rule or DurationRule(target_seconds=0)
+            verdict = DurationConditionEvaluator.update(state, rule, sample)
+            return verdict, state if req.duration_rule else None
 
     def vlm_focus_hints(self, subject_id: str, *, now: float | None = None) -> list[str]:
         """Bounded, deduplicated semantic hints for VLM quick-look without overloading prompts."""

@@ -223,6 +223,13 @@ class ObservationRequest:
     duration_rule: DurationRule | None = None
     created_at: float = field(default_factory=time)
     last_checked_at: float = 0.0
+    # Presence is an explicit predicate. A confirmed person alone cannot prove
+    # an activity. Field watches retain their own structured condition evaluator.
+    evidence_kind: str = "structured"  # structured | presence | field_watch
+
+    @property
+    def required_target(self) -> str:
+        return self.target_object_id or (self.duration_rule.require_target_object_id if self.duration_rule else "")
 
     def is_expired(self, now: float) -> bool:
         return self.expires_at is not None and float(now) >= float(self.expires_at)
@@ -246,6 +253,7 @@ class ObservationSample:
     # True = condition observed, False = explicitly not occurring, None = occluded/uncertain
     evidence: bool | None = None
     note: str = ""
+    source_version: int | None = None
 
 
 @dataclass(frozen=True)

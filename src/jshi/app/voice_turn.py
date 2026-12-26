@@ -32,7 +32,11 @@ class VoiceTurnMixin:
         loop = asyncio.get_running_loop()
         original = envelope
         visual_proof = self.visual_handoffs.get(envelope.input_id)
-        if envelope.source == 'initiative' and envelope.visual_snapshot_id:
+        batch = self.wake_batches.get(envelope.input_id, ((),))[0] if envelope.source == 'initiative' else ()
+        if batch and not await self._visual_batch_current(batch):
+            return ResponsePlan('wait')
+        direct_main = any(signal.route == 'main' for signal in batch)
+        if envelope.source == 'initiative' and envelope.visual_snapshot_id and not direct_main:
             handled, plan, envelope = await self._respond_to_scene(envelope, epoch)
             if handled:
                 return plan
@@ -118,8 +122,12 @@ class VoiceTurnMixin:
         if envelope.wake_context:
             from jshi.situation.field_watches import speech_actions
             _, refs = speech_actions((), None, envelope.wake_context)
+            from .voice_receipts import watch_versions
+            refs.update(watch_versions(batch))
             if refs:
-                self._watch_turns[turn_key] = refs
+                from .voice_receipts import WatchRefs
+                self._watch_turns[turn_key] = WatchRefs(refs)
+        turn.wake_refs = self._watch_turns.get(turn_key)
         self._turn_metrics(turn, preparation_started, preparation_finish_ms)
         plan_ready = self._make_plan_ready(turn)
         self._schedule_waiting_ack(turn, preparation_route)
@@ -579,7 +587,8 @@ class VoiceTurnMixin:
         await self._start_plan(items, work.owner, turn.epoch, turn.turn_key)
 
     def _schedule_waiting_ack(self, turn, preparation_route):
-        if getattr(turn.envelope, 'source', '') == 'initiative':
+        if (getattr(turn.envelope, 'source', '') == 'initiative'
+                or getattr(turn.envelope, 'cognition_mode', '') == 'initiative'):
             # Proactive turns must not emit filler waiting acknowledgments before real content is ready.
             return
         from jshi.voice.wait_ack import ack_context, interrupted_context
@@ -705,6 +714,17 @@ class VoiceTurnMixin:
 
     async def _finish_turn(self, turn, result, response, selected, plan_ready):
         turn.metrics['recall_activity_id'] = result.activity.id
+        if response.watch_updates and result.response_plan.verbal_text():
+            from .voice_receipts import WatchRefs
+            delivery = self.reply_records.get(turn.turn_key)
+            refs = WatchRefs.from_main(self.process, result, response, turn.envelope,
+                                       original=turn.wake_refs, late=delivery is not None)
+            if refs:
+                self._watch_turns[turn.turn_key] = refs
+                # A short streamed answer can already have its final ACK before
+                # the model reports which commitment it fulfilled.
+                if delivery is not None:
+                    self._settle_sayhello_delivery(delivery)
         played = self.question_playback.pop(turn.turn_key,None)
         ledger = getattr(self.process,'situation_questions',None)
         if played and ledger:
@@ -741,15 +761,9 @@ class VoiceTurnMixin:
                 **self.last_debug, 'turn_reply_id': owned.reply_id if owned else None,
                 'response_mode': result.response_plan.mode})
         await self.emit('debug_turn', activity_id=result.activity.id, input=turn.envelope.text[:100])
-        handling = response.tool_handling
-        if not handling and response.tool_consumed and not response.response_plan.unsaid_text():
-            handling = tuple({"task_id": tid, "disposition": "answered", "evidence": response.text,
-                              "work_complete": True} for tid in response.tool_consumed)
-        if handling:
-            ids = tuple(str(item.get('task_id')) for item in handling if item.get('task_id') in selected)
-            self.tool_notice_deliveries[turn.turn_key] = tuple(dict.fromkeys((*self.tool_notice_deliveries.get(turn.turn_key, ()), *ids)))
-            self.tool_handling[turn.turn_key] = (turn.envelope.speaker.object_id, handling, selected,
-                                        response.tool_intent.need if response.tool_intent else "")
+        if selected and result.response_plan.verbal_text():
+            from .voice_receipts import ToolDelivery
+            self.tool_handling[turn.turn_key] = ToolDelivery.for_response(turn.envelope.speaker.object_id, response, result)
             self._confirm_tool_delivery(turn.turn_key)
         if not turn.emitted and (result.action_text or self.slow_work.by_key[turn.turn_key].needs_coverage_review):
             plan_ready(response.response_plan)

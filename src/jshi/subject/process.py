@@ -214,6 +214,7 @@ class AssembledCurrentState:
     current_place_note: str = ""
     situation_snapshot: Mapping | None = None
     question_snapshot: Mapping | None = None
+    tool_versions: tuple[tuple[str, int], ...] = ()  # Receipt metadata only, never sent to the model.
 
 
 @dataclass(frozen=True)
@@ -763,10 +764,20 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             assembly_speaker.object_id if assembly_speaker is not None else ""
         )
         tool_entries: tuple[Mapping[str, object], ...] = ()
+        tool_versions = ()
         if speaker_oid and profile.includes("tool"):
-            tool_entries = self.tool_service.list_tool_related_entries(
-                subject_id, speaker_oid, query=input_text, **({'required_ids': tool_event_ids} if tool_event_ids else {})
-            )
+            from jshi.sayhello import SayHelloCoordinator
+            # The selected task ids and their versions must come from the same read.
+            # A result arriving during generation belongs to a later delivery.
+            store = self.tool_service.hang_store
+            with store.read_snapshot(subject_id):
+                tool_entries = self.tool_service.list_tool_related_entries(
+                    subject_id, speaker_oid, query=input_text, **({'required_ids': tool_event_ids} if tool_event_ids else {})
+                )
+                tool_versions = tuple(
+                    (str(entry["id"]), SayHelloCoordinator.tool_result_version(store.get(str(entry["id"]))))
+                    for entry in tool_entries
+                )
         mark("③工具相关")
         ctx = AssemblyContext(
             subject_id=subject_id,
@@ -811,6 +822,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             # 主路径只呈现【工具相关】；裸 tool_input / 热状态标题不再分两路贴。
             tool_input=tool_related,
             tool_codes=tool_codes,
+            tool_versions=tool_versions,
             work_codes=work_codes,
             tool_hot_state="",
             prompt_level=profile.level,
@@ -876,7 +888,8 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         except TurnCancelled:
             self.tool_service.work_index.retry_interrupted_notices(task_ids)
             raise
-        if not envelope.voice_delivery or not result.response_plan.verbal_text():
+        # Interactive clients acknowledge the actual evidence once displayed/played.
+        if not envelope.voice_delivery and envelope.session_id != 'web-initiative':
             self.tool_service.work_index.acknowledge_notices(task_ids)
         return result
 

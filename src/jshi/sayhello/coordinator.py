@@ -1,6 +1,7 @@
 """High-level SayHelloCoordinator facade bridging perception, watches, tools, reflection, and delivery."""
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from time import time
 from typing import Any, Sequence
@@ -72,6 +73,7 @@ class SayHelloCoordinator:
         session_id: str = "",
         expires_at: float | None = None,
         ready: bool = True,
+        resolution_reason: str = "",
         needs_main_cognition: bool = False,
         urgency: int = 1,
         priority: int = 80,
@@ -99,7 +101,9 @@ class SayHelloCoordinator:
             prunable_by_reflection=False,
             expires_at=expires_at,
             session_id=session_id,
-            state=OpportunityState.ELIGIBLE if ready else OpportunityState.WAITING_EVIDENCE,
+            state=(OpportunityState.RESOLVED if resolution_reason else
+                   OpportunityState.ELIGIBLE if ready else OpportunityState.WAITING_EVIDENCE),
+            resolution_reason=resolution_reason,
         )
         return self.registry.register(opp, now=now)
 
@@ -211,6 +215,13 @@ class SayHelloCoordinator:
         self,
         request: ObservationRequest,
     ) -> None:
+        opp = self.registry.get(request.opportunity_id)
+        if opp is not None and (
+            opp.subject_id != request.subject_id or opp.source_ref != request.source_ref
+            or opp.source_version != request.source_version
+            or opp.state == OpportunityState.RESOLVED
+        ):
+            return
         self.observations.register(request)
 
     def record_observation_sample(
@@ -218,29 +229,34 @@ class SayHelloCoordinator:
         request_id: str,
         sample: ObservationSample,
     ) -> tuple[ConditionVerdict, Any]:
-        verdict, state = self.observations.record_sample(request_id, sample)
-        if verdict == ConditionVerdict.SATISFIED:
-            # Promote linked opportunity from WAITING_EVIDENCE to ELIGIBLE if present.
-            req = self.observations._requests.get(request_id)
-            if req is not None:
-                opp = self.registry.get(req.opportunity_id)
-                if opp is not None and opp.state == OpportunityState.WAITING_EVIDENCE:
-                    self.registry.register(
-                        Opportunity(
-                            **{**opp.__dict__, "state": OpportunityState.ELIGIBLE, "captured_at": sample.captured_at}
-                        ),
-                        now=sample.captured_at,
-                    )
+        req = self.observations.get(request_id)
+        if req is None:
+            return ConditionVerdict.INSUFFICIENT_EVIDENCE, None
+        verdict, state, _ = self._record_sample(req, sample, now=sample.captured_at)
         return verdict, state
+
+    def _record_sample(
+        self, req: ObservationRequest, sample: ObservationSample, *, now: float
+    ) -> tuple[ConditionVerdict, Any, Opportunity | None]:
+        verdict, state = self.observations.record_sample(req.request_id, sample, expected=req)
+        if verdict != ConditionVerdict.SATISFIED:
+            return verdict, state, None
+        promoted = self.registry.promote_observation(req, sample.captured_at, now=now)
+        if promoted is None:
+            self.observations.remove(req.request_id, version=req.source_version)
+            return ConditionVerdict.INSUFFICIENT_EVIDENCE, state, None
+        self.observations.remove_for_opportunity(req.opportunity_id, version=req.source_version)
+        return verdict, state, promoted
 
     def has_due_observation(
         self,
         subject_id: str,
         *,
         tier: ObservationTier | None = None,
+        include_presence: bool = True,
         now: float | None = None,
     ) -> bool:
-        return self.observations.has_due_request(subject_id, tier=tier, now=now)
+        return self.observations.has_due_request(subject_id, tier=tier, include_presence=include_presence, now=now)
 
     # ------------------------------------------------------------------
     # Arbitration, visual focus bridge, delivery & restart recovery
@@ -252,15 +268,18 @@ class SayHelloCoordinator:
         scene: AudienceContext,
         *,
         extra_opportunities: Sequence[Opportunity] = (),
+        include_registered: bool = True,
+        merge_filter=None,
         claim_token: str = "",
         max_merged: int = 1,
         now: float | None = None,
     ) -> ArbitrationResult:
         ts = float(time() if now is None else now)
-        persisted = self.registry.list_active(subject_id)
-        by_id = {opp.opportunity_id: opp for opp in persisted}
+        persisted = self.registry.list_active(subject_id) if include_registered or claim_token else ()
+        by_id = {opp.opportunity_id: opp for opp in persisted} if include_registered else {}
         for extra in extra_opportunities:
-            by_id[extra.opportunity_id] = extra
+            if extra.subject_id == subject_id:
+                by_id.setdefault(extra.opportunity_id, extra)
         pool = list(by_id.values())
 
         result = select_and_route(
@@ -268,28 +287,30 @@ class SayHelloCoordinator:
             scene,
             now=ts,
             max_merged=max_merged,
+            merge_filter=merge_filter,
             allow_multi_confirmable=self.allow_multi_confirmable,
         )
 
         if not self.shadow_mode and claim_token and result.primary is not None:
-            persisted_selected = [
-                o.opportunity_id for o in result.selected_opportunities
-                if o.opportunity_id in {p.opportunity_id for p in persisted}
-            ]
+            persisted_ids = {p.opportunity_id for p in persisted}
+            persisted_selected = {
+                o.opportunity_id: o.source_version for o in result.selected_opportunities
+                if o.opportunity_id in persisted_ids
+            }
             if persisted_selected:
-                claimed = set(
-                    self.registry.claim_opportunities(
-                        subject_id, persisted_selected, claim_token=claim_token, now=ts
-                    )
+                claimed = self.registry.claim_opportunities(
+                    subject_id, list(persisted_selected), claim_token=claim_token,
+                    expected_versions=persisted_selected, now=ts,
                 )
-                if result.primary.opportunity_id in persisted_selected and result.primary.opportunity_id not in claimed:
+                if len(claimed) != len(persisted_selected):
                     result = ArbitrationResult(
                         route=RouteKind.DEFER,
                         primary=None,
                         merged=(),
                         deferred=(
                             *result.deferred,
-                            (result.primary.opportunity_id, "claim_conflict", "retry_if_valid"),
+                            *((o.opportunity_id, "claim_conflict", "retry_if_valid")
+                              for o in result.selected_opportunities),
                         ),
                         dropped=result.dropped,
                         allow_waiting_ack=False,
@@ -332,104 +353,103 @@ class SayHelloCoordinator:
         audience: AudienceContext | None = None,
         now: float | None = None,
     ) -> tuple[Any, str, tuple[Any, ...]]:
-        """Bridge for `VisualArrival._arbitrate_focus` routed through unified `arbitrate()`.
+        """Rank the actual visual cues. Other sources need their own deliverable payloads.
 
-        Converts incoming `FocusItem` candidates into ephemeral `Opportunity` objects and runs
-        the unified SayHello policy engine (privacy gate, audience isolation, social timing,
-        and cross-source arbitration). In `shadow_mode`, logs the unified decision while
-        preserving legacy selection output.
+        A field watch and its registry projection are ONE candidate. The visual cue
+        supplies wording, never an alternative identity, version or privacy policy.
         """
-        ts = float(time() if now is None else now)
+        from .visual import compose_focus, visual_opportunity
+
         if not focus_items:
-            return (None, "", ())
+            return None, "", ()
+        ts = float(time() if now is None else now)
+        scene = audience or AudienceContext(session_id=session_id, scene_scope=tuple(scene_scope))
+        if session_id or scene_scope:
+            scene = replace(scene, session_id=session_id or scene.session_id,
+                            scene_scope=tuple(scene_scope) or scene.scene_scope)
+        items = {}
+        pool = []
+        for idx, item in enumerate(focus_items):
+            opp = visual_opportunity(self.registry, subject_id, item, idx, scene, ts)
+            if opp is not None and opp.opportunity_id not in items:
+                pool.append(opp)
+                items[opp.opportunity_id] = item
 
-        ordered = sorted(focus_items, key=lambda c: c.priority, reverse=True)
-        legacy_primary = ordered[0]
-        legacy_merged: list[Any] = []
-        legacy_context = legacy_primary.text
-        if allow_merge and legacy_primary.kind in ("instant", "initial_greeting"):
-            for cand in ordered[1:]:
-                if not legacy_merged and cand.kind in ("watch", "watch_hint") and cand.summary:
-                    legacy_merged.append(cand)
-                    label = "【顺带一并关注的留心事项】" if cand.kind == "watch" else "【留心中待核对事项】"
-                    hint_tail = (
-                        "\n若时机自然，可在本次回应中顺带一起处理，不必拆成两次开口。"
-                        if cand.kind == "watch"
-                        else "\n该项仍在评估中；结合本次回归与条件判断，若条件已满足可顺带一起提醒，否则只正常打招呼。"
-                    )
-                    legacy_context = legacy_primary.text + "\n" + label + cand.summary + hint_tail
+        def can_compose(primary, other):
+            companion = items[other.opportunity_id]
+            return (primary.form == MatterForm.INSTANT and companion.kind == "watch"
+                    and bool(companion.summary))
 
-        item_by_id: dict[str, Any] = {}
-        ephemerals: list[Opportunity] = []
-        for idx, cand in enumerate(ordered):
-            oid = f"visual:{cand.kind}:{cand.fingerprint or idx}"
-            item_by_id[oid] = cand
-            is_instant = cand.kind in ("instant", "initial_greeting")
-            is_watch = cand.kind in ("watch", "watch_hint")
-            ephemerals.append(
-                Opportunity(
-                    opportunity_id=oid,
-                    subject_id=subject_id,
-                    source_kind=(
-                        SourceKind.PERCEPTION
-                        if is_instant
-                        else (SourceKind.WATCH if is_watch else SourceKind.FIELD)
-                    ),
-                    source_ref=str(cand.fingerprint or idx),
-                    form=MatterForm.INSTANT if is_instant else MatterForm.COMMITMENT,
-                    scope=ScopeKind.MOMENT if is_instant else ScopeKind.SESSION,
-                    privacy=PrivacyLevel.PUBLIC if is_instant else PrivacyLevel.NORMAL,
-                    goal=str(cand.summary or cand.text)[:160],
-                    summary=str(cand.summary or cand.text)[:240],
-                    context_text=str(cand.text),
-                    priority=int(cand.priority),
-                    urgency=2 if getattr(cand, "urgent", False) else (1 if is_watch else 0),
-                    needs_main_cognition=not is_instant and not (is_watch and bool(cand.summary)),
-                    requires_confirmation=is_watch,
-                    prunable_by_reflection=False,
-                    captured_at=ts,
-                    session_id=session_id,
-                    scene_scope=tuple(scene_scope),
-                    state=OpportunityState.ELIGIBLE,
-                )
-            )
-
-        eff_audience = audience or AudienceContext(
-            channel="voice",
-            session_id=session_id,
-            scene_scope=tuple(scene_scope),
-            single_camera_only=True,
-        )
         arb = self.arbitrate(
-            subject_id,
-            eff_audience,
-            extra_opportunities=ephemerals,
-            now=ts,
+            subject_id, scene, extra_opportunities=pool, include_registered=False,
+            max_merged=int(allow_merge), merge_filter=can_compose, now=ts,
         )
         if self.shadow_mode:
-            return (legacy_primary, legacy_context, tuple(legacy_merged))
+            return compose_focus(sorted(focus_items, key=lambda c: c.priority, reverse=True), allow_merge)
+        if arb.primary is None or arb.route in (RouteKind.QUIET, RouteKind.DEFER):
+            return None, "", ()
+        selected = arb.selected_opportunities
+        primary, context, merged = compose_focus([items[o.opportunity_id] for o in selected], allow_merge)
+        if hasattr(primary, "opportunities"):
+            primary = replace(primary, route=arb.route.value, opportunities=selected)
+        return primary, context, merged
 
-        if arb.route in (RouteKind.QUIET, RouteKind.DEFER) or not arb.selected:
-            return (None, "", ())
+    def choose_notices(
+        self, subject_id: str, scene: AudienceContext, owner: str, task_ids: Sequence[str],
+        *, contact: Sequence[Opportunity] = (), now: float | None = None,
+    ) -> tuple[str, ...]:
+        """Only claimed tool results may compete with a ready, deliverable visual cue.
 
-        selected_items = [item_by_id[o.opportunity_id] for o in arb.selected if o.opportunity_id in item_by_id]
-        if not selected_items:
-            return (legacy_primary, legacy_context, tuple(legacy_merged))
-        primary = selected_items[0]
-        merged: list[Any] = []
-        context = primary.text
-        if allow_merge and primary.kind in ("instant", "initial_greeting"):
-            for cand in selected_items[1:]:
-                if not merged and cand.kind in ("watch", "watch_hint") and cand.summary:
-                    merged.append(cand)
-                    label = "【顺带一并关注的留心事项】" if cand.kind == "watch" else "【留心中待核对事项】"
-                    hint_tail = (
-                        "\n若时机自然，可在本次回应中顺带一起处理，不必拆成两次开口。"
-                        if cand.kind == "watch"
-                        else "\n该项仍在评估中；结合本次回归与条件判断，若条件已满足可顺带一起提醒，否则只正常打招呼。"
-                    )
-                    context = primary.text + "\n" + label + cand.summary + hint_tail
-        return (primary, context, tuple(merged))
+        The caller owns the tool-service lease and releases any unselected tasks.
+        A visual cue already has its final wording, so the two channels cannot merge.
+        """
+        if not task_ids:
+            return ()
+        candidates = []
+        for task_id in task_ids:
+            oid = f"tool:{subject_id}:{task_id}"
+            opp = self.registry.get(oid)
+            if opp is None:
+                # Planning errors and older notices may predate the result listener.
+                opp = Opportunity(
+                    oid, subject_id, SourceKind.TOOL, task_id,
+                    form=MatterForm.COMMITMENT, scope=ScopeKind.CROSS_SESSION,
+                    priority=75, needs_main_cognition=True, requires_confirmation=True,
+                    target_object_id=owner, privacy=PrivacyLevel.NORMAL,
+                )
+            if opp.target_object_id and opp.target_object_id != owner:
+                continue
+            candidates.append(replace(opp, target_object_id=owner))
+        result = self.arbitrate(
+            subject_id, scene, extra_opportunities=[*candidates, *contact[:1]],
+            include_registered=False, max_merged=0, now=now,
+        )
+        if self.shadow_mode:
+            return tuple(task_ids)
+        winner = result.primary
+        if winner and winner.source_kind == SourceKind.TOOL:
+            return (winner.source_ref,)
+        return ()
+
+    def visual_current(
+        self, subject_id: str, opportunities: Sequence[Opportunity], scene: AudienceContext,
+        *, now: float | None = None,
+    ) -> bool:
+        """Recheck a queued bundle before forwarding any of its original wording."""
+        from .policy import evaluate_opportunity
+        ts = time() if now is None else now
+        for item in opportunities:
+            if item.subject_id != subject_id:
+                return False
+            if item.source_kind == SourceKind.WATCH:
+                current = self.registry.get(item.opportunity_id)
+                if current is None or current.source_version != item.source_version:
+                    return False
+                # Keep the unique profile ID resolved from this revision's owner.
+                item = replace(current, target_object_id=item.target_object_id or current.target_object_id)
+            if evaluate_opportunity(item, scene, now=ts)[0] != "eligible":
+                return False
+        return True
 
     def bind_delivery(
         self,
@@ -437,6 +457,8 @@ class SayHelloCoordinator:
         opportunities: Sequence[Opportunity],
         *,
         segment_map: dict[str, tuple[int, ...]] | None = None,
+        expected_text: str = "",
+        claim_token: str = "",
         now: float | None = None,
     ) -> int:
         seg_map = segment_map or {}
@@ -449,12 +471,12 @@ class SayHelloCoordinator:
                 source_version=opp.source_version,
                 target_object_id=opp.target_object_id,
                 segment_indices=tuple(seg_map.get(opp.opportunity_id, ())),
-                required_semantic=opp.goal,
+                required_semantic=expected_text or opp.goal,
                 requires_confirmation=opp.requires_confirmation,
             )
             for opp in opportunities
         ]
-        return self.registry.bind_delivery(bindings, now=now)
+        return self.registry.bind_delivery(bindings, claim_token=claim_token, now=now)
 
     def settle_delivery(
         self,
@@ -473,7 +495,7 @@ class SayHelloCoordinator:
         # Clean up observation requests for confirmed items.
         for item in settlement.items:
             if item.status == "confirmed":
-                self.observations.remove_for_opportunity(item.opportunity_id)
+                self.observations.remove_for_opportunity(item.opportunity_id, version=item.source_version)
         return settlement
 
     def reconcile_on_restart(
@@ -522,24 +544,18 @@ class SayHelloCoordinator:
         watch_id = get("id")
         if watch_id is None:
             return None
-        source_ref = f"W{watch_id}"
+        source_ref = str(watch_id) if str(watch_id).startswith("W") else f"W{watch_id}"
         status = str(get("status", "") or "")
         version = int(get("revision", 1) or 1)
-        if status in ("已兑现", "已取消", "已过期", "done", "cancelled", "expired"):
-            self.registry.withdraw(
-                subject_id,
-                SourceKind.WATCH,
-                source_ref,
-                reason=f"watch_{status}",
-                now=now,
-            )
-            return self.registry.get_by_source(subject_id, SourceKind.WATCH, source_ref)
+        # Record terminal rows through the same atomic version check as active
+        # ones. Even a cancellation arriving before its original row is durable.
+        closed = status in ("已兑现", "已取消", "已过期", "done", "cancelled", "expired")
         # Match real field_watches.READY ('待兑现') as well as test aliases.
         ready = status in ("待兑现", "已成熟", "ready")
         goal = str(get("goal", "") or get("condition", "") or source_ref)
         owner = str(get("owner", "") or "")
         expires_at = get("expires_at")
-        return self.register_watch_opportunity(
+        opp = self.register_watch_opportunity(
             subject_id=subject_id,
             watch_id=source_ref,
             goal=goal,
@@ -547,9 +563,23 @@ class SayHelloCoordinator:
             revision=version,
             expires_at=float(expires_at) if expires_at else None,
             ready=ready,
+            resolution_reason=f"watch_{status}" if closed else "",
             session_id=session_id or "",
             now=now,
         )
+        if opp.source_version == version:
+            self.observations.sync_watch(
+                opp, trigger_kinds=get("trigger_kinds"), condition=get("condition", ""), now=now,
+            )
+        return opp
+
+    @staticmethod
+    def tool_result_version(record: Any) -> int:
+        """A task can receive several results. HangStore assigns a monotonic position to each."""
+        positions = getattr(record, "result_positions", None) or {}
+        return max((int(pos) for pos in positions.values()), default=int(
+            getattr(record, "revision", None) or getattr(record, "version", None) or 1
+        ))
 
     def note_tool_result(self, record: Any, items: Sequence[Any] = ()) -> Opportunity | None:
         """Bound-method listener compatible with `hang_store.add_result_listener` (`WeakMethod`)."""
@@ -557,13 +587,14 @@ class SayHelloCoordinator:
             subject_id = getattr(record, "subject_id", "") or ""
             if not subject_id:
                 return None
-            hang_id = str(
-                getattr(record, "hang_id", "")
+            task_id = str(
+                getattr(record, "task_id", "")
+                or getattr(record, "hang_id", "")
                 or getattr(record, "request_id", "")
                 or getattr(record, "id", "")
                 or ""
             )
-            if not hang_id:
+            if not task_id:
                 return None
             object_id = str(getattr(record, "object_id", "") or getattr(record, "target_object_id", "") or "")
             summary = str(getattr(record, "summary", "") or getattr(record, "goal", "") or "")
@@ -575,11 +606,11 @@ class SayHelloCoordinator:
                     or ""
                 )
             if not summary:
-                summary = f"工具任务 {hang_id} 已有结果"
-            version = int(getattr(record, "revision", 1) or getattr(record, "version", 1) or 1)
+                summary = f"工具任务 {task_id} 已有结果"
+            version = self.tool_result_version(record)
             return self.register_tool_opportunity(
                 subject_id=subject_id,
-                task_id=hang_id,
+                task_id=task_id,
                 goal=summary[:240],
                 target_object_id=object_id,
                 version=version,
@@ -593,70 +624,47 @@ class SayHelloCoordinator:
         delivery_id: str,
         items: Sequence[Any],
         *,
-        watch_refs: Sequence[Any] = (),
+        watch_refs: dict[int, int] | None = None,
+        tool_refs: dict[str, int] | None = None,
         segment_matters: Sequence[Sequence[str]] = (),
         now: float | None = None,
     ) -> int:
-        """Bind ResponseItem.matter_ids and legacy watch refs to actual TTS audio segment indices."""
+        """Bind proven segments only, retaining the source versions seen by cognition."""
         if not subject_id or not delivery_id:
             return 0
-        opp_by_id: dict[str, Opportunity] = {}
-        seg_map: dict[str, list[int]] = {}
-
-        def _resolve_opp(token: str) -> Opportunity | None:
-            opp = self.registry.get(token)
-            if opp is not None:
-                return opp
-            ref = f"W{token}" if token.isdigit() else token
-            return self.registry.get_by_source(subject_id, SourceKind.WATCH, ref)
-
-        # Prefer actual TTS-split `segment_matters` from DeliveryTracker.begin(); if absent,
-        # split items with the exact same `sentences()` splitter so indices never drift.
-        if segment_matters:
-            for seg_idx, raw_matters in enumerate(segment_matters):
-                for raw_id in raw_matters or ():
-                    token = str(raw_id or "").strip()
-                    if not token:
+        if not segment_matters:
+            from jshi.voice.delivery import sentences
+            segment_matters = tuple(
+                getattr(item, "matter_ids", ()) for item in items
+                for _ in sentences(item.text)
+            )
+        opportunities = {}
+        segments = {}
+        for index, tokens in enumerate(segment_matters):
+            for token in dict.fromkeys(tokens):
+                token = str(token or "").strip()
+                if not token:
+                    continue
+                opp = self.registry.get(token)
+                if opp is None:
+                    ref = f"W{token}" if token.isdigit() else token
+                    opp = self.registry.get_by_source(subject_id, SourceKind.WATCH, ref)
+                if opp is None or opp.subject_id != subject_id:
+                    continue
+                if opp.source_kind == SourceKind.WATCH and watch_refs is not None:
+                    wid = opp.source_ref.removeprefix("W")
+                    if not wid.isdigit() or watch_refs.get(int(wid)) != opp.source_version:
                         continue
-                    opp = _resolve_opp(token)
-                    if opp is None:
+                if opp.source_kind == SourceKind.TOOL and tool_refs is not None:
+                    if tool_refs.get(opp.source_ref) != opp.source_version:
                         continue
-                    opp_by_id[opp.opportunity_id] = opp
-                    seg_map.setdefault(opp.opportunity_id, []).append(seg_idx)
-        else:
-            from jshi.voice.delivery import sentences as _split_sentences
-            seg_cursor = 0
-            for item in items or ():
-                seg_count = len(_split_sentences(getattr(item, "text", "") or ""))
-                matter_ids = getattr(item, "matter_ids", ()) or ()
-                for raw_id in matter_ids:
-                    token = str(raw_id or "").strip()
-                    if not token:
-                        continue
-                    opp = _resolve_opp(token)
-                    if opp is None:
-                        continue
-                    opp_by_id[opp.opportunity_id] = opp
-                    if seg_count > 0:
-                        seg_map.setdefault(opp.opportunity_id, []).extend(range(seg_cursor, seg_cursor + seg_count))
-                seg_cursor += seg_count
-
-        for ref in watch_refs or ():
-            token = str(ref or "").strip()
-            if not token:
-                continue
-            opp = _resolve_opp(token)
-            if opp is None:
-                continue
-            opp_by_id[opp.opportunity_id] = opp
-
-        if not opp_by_id:
+                opportunities[opp.opportunity_id] = opp
+                segments.setdefault(opp.opportunity_id, set()).add(index)
+        if not opportunities:
             return 0
         return self.bind_delivery(
-            delivery_id,
-            list(opp_by_id.values()),
-            segment_map={k: tuple(v) for k, v in seg_map.items()},
-            now=now,
+            delivery_id, tuple(opportunities.values()),
+            segment_map={k: tuple(sorted(v)) for k, v in segments.items()}, now=now,
         )
 
     def settle_web_display(
@@ -667,19 +675,17 @@ class SayHelloCoordinator:
         target_object_id: str = "",
         now: float | None = None,
     ) -> DeliverySettlement:
-        """Settle a web-text delivery using the same receipt store as voice."""
+        """A page acknowledges a single displayed block with its server-side recipient."""
         snapshot = {
             "reply_id": delivery_id,
             "state": "completed",
+            "completed": [0] if displayed_text else [],
             "played_text": displayed_text or "",
-            "segment_states": ("completed",),
+            "segment_texts": [displayed_text or ""],
         }
-        actual_targets = (target_object_id,) if target_object_id else None
         return self.settle_delivery(
-            delivery_id,
-            snapshot,
-            actual_target_ids=actual_targets,
-            now=now,
+            delivery_id, snapshot,
+            actual_target_ids=(target_object_id,) if target_object_id else (), now=now,
         )
 
     def record_vision_observation(
@@ -693,6 +699,7 @@ class SayHelloCoordinator:
         scene_relation: str = "unknown",
         confirmed_object_ids: Sequence[str] = (),
         structured_verdicts: dict[str, tuple[bool | None, str]] | None = None,
+        requests: Sequence[ObservationRequest] | None = None,
         now: float | None = None,
     ) -> list[Opportunity]:
         """Feed structured vision observation evidence into active observation demands.
@@ -701,34 +708,41 @@ class SayHelloCoordinator:
         like '桌上没有手机') and never fabricates `identity_confirmed` without explicit
         identity confirmation evidence.
         """
-        requests = self.observations.active_requests(subject_id, now=now)
+        ts = float(time() if now is None else now)
+        if requests is None:
+            requests = self.observations.active_requests(subject_id, now=ts)
         if not requests:
             return []
         confirmed_set = {str(oid) for oid in (confirmed_object_ids or ()) if oid}
         verdicts = structured_verdicts or {}
         promoted: list[Opportunity] = []
         for req in requests:
-            if scene_relation == "new" or not (description or "").strip():
+            if req.subject_id != subject_id or req.is_expired(ts):
+                continue
+            target = req.required_target
+            id_ok = bool(target and target in confirmed_set)
+            if scene_relation == "new":
                 evidence: bool | None = None
-                note = "scene_changed" if scene_relation == "new" else "empty_description"
-            elif req.request_id in verdicts:
+                note = "scene_changed"
+            elif req.evidence_kind == "presence":
+                evidence = True if id_ok else None
+                note = "confirmed_present" if id_ok else "target_identity_unconfirmed"
+            elif req.evidence_kind == "structured" and req.request_id in verdicts:
                 evidence, note = verdicts[req.request_id]
             else:
                 # Without an explicit structured verdict, do NOT guess from raw text substrings.
                 evidence = None
                 note = "no_structured_verdict"
-            id_ok = (not req.target_object_id) or (req.target_object_id in confirmed_set)
             sample = ObservationSample(
                 captured_at=captured_at,
                 frame_id=frame_id,
-                target_object_id=req.target_object_id if id_ok else "",
+                target_object_id=target if id_ok else "",
                 identity_confirmed=id_ok,
                 evidence=evidence,
                 note=note,
+                source_version=req.source_version,
             )
-            verdict, _ = self.record_observation_sample(req.request_id, sample)
-            if verdict == ConditionVerdict.SATISFIED:
-                opp = self.registry.get(req.opportunity_id)
-                if opp is not None:
-                    promoted.append(opp)
+            _, _, opp = self._record_sample(req, sample, now=ts)
+            if opp is not None:
+                promoted.append(opp)
         return promoted

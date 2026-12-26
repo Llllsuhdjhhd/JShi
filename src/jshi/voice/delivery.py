@@ -62,6 +62,11 @@ class Delivery:
             return ()
         return self.targets[segment] if self.targets else (self.object_id,)
 
+    def receipt(self) -> dict:
+        """Keep per-segment text private to receipt processing, outside prompt snapshots."""
+        return dict(self.snapshot(), segment_texts=self.texts, current=self.current,
+                    recipient_pending=self.recipient_pending)
+
     def snapshot(self) -> dict:
         return {"reply_id": self.reply_id, "object_id": self.object_id,
                 "state": self.state, "completed": sorted(self.completed),

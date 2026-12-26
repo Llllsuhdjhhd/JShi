@@ -60,171 +60,69 @@ def settle_delivery_bindings(
     already_settled: set[str] | None = None,
     actual_target_ids: Sequence[str] | None = None,
 ) -> DeliverySettlement:
-    """Settle each bound opportunity independently using real player segment receipts.
-
-    Zero-overhead fast path:
-    - When `state == 'completed'`, all version-matching bindings confirm directly.
-    - When `state in ('stopped', 'failed')`, each binding is settled against
-      `completed` segment indices so confirmed earlier items are never repeated
-      and unplayed later items cleanly return for recovery.
-    """
+    """Check the played segments for each item, including on a completed reply."""
     delivery_id = str(delivery_snapshot.get("reply_id") or "")
     state = str(delivery_snapshot.get("state") or "")
-    completed_indices = set(int(i) for i in (delivery_snapshot.get("completed") or ()))
-    played_text = str(delivery_snapshot.get("played_text") or "").strip()
-    partial_text = str(delivery_snapshot.get("partial_text") or "").strip()
-    segment_matters = delivery_snapshot.get("segment_matters") or ()
-    settled_set = already_settled or set()
+    completed = set(delivery_snapshot.get("completed") or ())
+    played = str(delivery_snapshot.get("played_text") or "")
+    partial = str(delivery_snapshot.get("partial_text") or "")
+    texts = delivery_snapshot.get("segment_texts") or ()
+    matters = delivery_snapshot.get("segment_matters") or ()
+    targets = delivery_snapshot.get("targets") or ()
+    default_target = delivery_snapshot.get("object_id")
+    current = delivery_snapshot.get("current", len(completed) if partial else None)
     versions = current_versions or {}
 
-    results: list[ItemSettlement] = []
-    for binding in bindings:
-        if binding.opportunity_id in settled_set:
-            results.append(
-                ItemSettlement(
-                    opportunity_id=binding.opportunity_id,
-                    source_kind=binding.source_kind,
-                    source_ref=binding.source_ref,
-                    source_version=binding.source_version,
-                    status=ITEM_DUPLICATE_IGNORED,
-                    reason="already_settled",
-                )
+    def addressed_to(target, indices):
+        if not target:
+            return True
+        if delivery_snapshot.get("recipient_pending"):
+            return False
+        if actual_target_ids is not None and target not in actual_target_ids:
+            return False
+        if not targets:
+            return target in (actual_target_ids if actual_target_ids is not None else (default_target,))
+        return all(i < len(targets) and target in (targets[i] or (default_target,)) for i in indices)
+
+    def settle(b):
+        def result(status, reason, text="", fragment=""):
+            return ItemSettlement(
+                b.opportunity_id, b.source_kind, b.source_ref, b.source_version,
+                status, played_text=text, partial_text=fragment, reason=reason,
             )
-            continue
+        if b.opportunity_id in (already_settled or ()):
+            return result(ITEM_DUPLICATE_IGNORED, "already_settled")
+        if versions.get(b.opportunity_id, b.source_version) != b.source_version:
+            return result(ITEM_VERSION_MISMATCH, "source_changed")
+        if delivery_id != b.delivery_id:
+            return result(ITEM_UNPLAYED, "wrong_receipt")
+        indices = b.segment_indices or tuple(
+            i for i, ids in enumerate(matters) if b.opportunity_id in ids or b.source_ref in ids
+        )
+        if any(i < 0 or (texts and i >= len(texts)) for i in indices):
+            return result(ITEM_UNPLAYED, "invalid_segment")
+        if not addressed_to(b.target_object_id, indices or completed):
+            return result(ITEM_UNPLAYED, "target_mismatch")
+        if indices:
+            done = [i for i in indices if i in completed]
+            text = "".join(texts[i] for i in done) if texts else played
+            if len(done) < len(indices):
+                if done or (partial and current in indices):
+                    return result(ITEM_PARTIAL_UNKNOWN, "interrupted_mid_item", text,
+                                  partial if current in indices else "")
+                return result(ITEM_UNPLAYED, "item_segments_not_started")
+            if not played.strip() or not text.strip():
+                return result(ITEM_UNPLAYED, "no_played_text")
+            if texts and "".join(t for i, t in enumerate(texts) if i in completed) != played:
+                return result(ITEM_UNPLAYED, "played_text_mismatch")
+            return result(ITEM_CONFIRMED, "all_item_segments_completed", text)
+        # An unmarked reply cannot stand in for every pending commitment.
+        if state != "completed":
+            if played or partial:
+                return result(ITEM_PARTIAL_UNKNOWN, "interrupted_partial_playback", played, partial)
+            return result(ITEM_UNPLAYED, "aborted_before_playback")
+        if b.requires_confirmation and (not played.strip() or played.strip() != b.required_semantic.strip()):
+            return result(ITEM_UNPLAYED, "missing_delivery_evidence")
+        return result(ITEM_CONFIRMED, "delivery_completed", played)
 
-        # Stale version guard: edited/revoked matters must NEVER be confirmed by old receipts.
-        live_version = versions.get(binding.opportunity_id)
-        if live_version is not None and int(live_version) != int(binding.source_version):
-            results.append(
-                ItemSettlement(
-                    opportunity_id=binding.opportunity_id,
-                    source_kind=binding.source_kind,
-                    source_ref=binding.source_ref,
-                    source_version=binding.source_version,
-                    status=ITEM_VERSION_MISMATCH,
-                    reason=f"expected_v{live_version}_got_v{binding.source_version}",
-                )
-            )
-            continue
-
-        # Target mismatch guard when explicit audience is known.
-        if binding.target_object_id and actual_target_ids is not None:
-            if binding.target_object_id not in actual_target_ids:
-                results.append(
-                    ItemSettlement(
-                        opportunity_id=binding.opportunity_id,
-                        source_kind=binding.source_kind,
-                        source_ref=binding.source_ref,
-                        source_version=binding.source_version,
-                        status=ITEM_UNPLAYED,
-                        reason="target_mismatch",
-                    )
-                )
-                continue
-
-        # Determine which segments belong to this binding.
-        seg_ids = tuple(binding.segment_indices)
-        if not seg_ids and segment_matters:
-            matched = [
-                idx for idx, matters in enumerate(segment_matters)
-                if binding.opportunity_id in matters or binding.source_ref in matters
-            ]
-            seg_ids = tuple(matched)
-
-        if state == "completed":
-            if played_text or not binding.requires_confirmation:
-                results.append(
-                    ItemSettlement(
-                        opportunity_id=binding.opportunity_id,
-                        source_kind=binding.source_kind,
-                        source_ref=binding.source_ref,
-                        source_version=binding.source_version,
-                        status=ITEM_CONFIRMED,
-                        played_text=played_text,
-                        reason="delivery_completed",
-                    )
-                )
-            else:
-                results.append(
-                    ItemSettlement(
-                        opportunity_id=binding.opportunity_id,
-                        source_kind=binding.source_kind,
-                        source_ref=binding.source_ref,
-                        source_version=binding.source_version,
-                        status=ITEM_UNPLAYED,
-                        reason="completed_without_played_text",
-                    )
-                )
-            continue
-
-        # Interrupted / failed / stopped path: evaluate segment-by-segment.
-        if seg_ids:
-            done_segs = [idx for idx in seg_ids if idx in completed_indices]
-            if len(done_segs) == len(seg_ids):
-                results.append(
-                    ItemSettlement(
-                        opportunity_id=binding.opportunity_id,
-                        source_kind=binding.source_kind,
-                        source_ref=binding.source_ref,
-                        source_version=binding.source_version,
-                        status=ITEM_CONFIRMED,
-                        played_text=played_text,
-                        reason="all_item_segments_completed",
-                    )
-                )
-            elif done_segs or (partial_text and min(seg_ids) <= len(completed_indices)):
-                results.append(
-                    ItemSettlement(
-                        opportunity_id=binding.opportunity_id,
-                        source_kind=binding.source_kind,
-                        source_ref=binding.source_ref,
-                        source_version=binding.source_version,
-                        status=ITEM_PARTIAL_UNKNOWN,
-                        played_text=played_text,
-                        partial_text=partial_text,
-                        reason="interrupted_mid_item",
-                    )
-                )
-            else:
-                results.append(
-                    ItemSettlement(
-                        opportunity_id=binding.opportunity_id,
-                        source_kind=binding.source_kind,
-                        source_ref=binding.source_ref,
-                        source_version=binding.source_version,
-                        status=ITEM_UNPLAYED,
-                        reason="item_segments_not_started",
-                    )
-                )
-        else:
-            # No segment mapping available (whole-reply fallback).
-            if not played_text and not partial_text:
-                results.append(
-                    ItemSettlement(
-                        opportunity_id=binding.opportunity_id,
-                        source_kind=binding.source_kind,
-                        source_ref=binding.source_ref,
-                        source_version=binding.source_version,
-                        status=ITEM_UNPLAYED,
-                        reason="aborted_before_playback",
-                    )
-                )
-            else:
-                results.append(
-                    ItemSettlement(
-                        opportunity_id=binding.opportunity_id,
-                        source_kind=binding.source_kind,
-                        source_ref=binding.source_ref,
-                        source_version=binding.source_version,
-                        status=ITEM_PARTIAL_UNKNOWN,
-                        played_text=played_text,
-                        partial_text=partial_text,
-                        reason="interrupted_partial_playback",
-                    )
-                )
-
-    return DeliverySettlement(
-        delivery_id=delivery_id,
-        delivery_state=state,
-        items=tuple(results),
-    )
+    return DeliverySettlement(delivery_id, state, tuple(settle(b) for b in bindings))

@@ -446,8 +446,8 @@ class SayHelloAcceptanceTest(unittest.TestCase):
             self.assertEqual(coord2.registry.get(cross.opportunity_id).state, OpportunityState.ELIGIBLE)
 
             # Single-owner claim across voice and web channels.
-            voice_claim = coord2.registry.claim_opportunities("s1", [cross.opportunity_id], claim_token="voice-1")
-            web_claim = coord2.registry.claim_opportunities("s1", [cross.opportunity_id], claim_token="web-1")
+            voice_claim = coord2.registry.claim_opportunities("s1", [cross.opportunity_id], claim_token="voice-1", now=now + 101)
+            web_claim = coord2.registry.claim_opportunities("s1", [cross.opportunity_id], claim_token="web-1", now=now + 101)
             self.assertEqual(voice_claim, [cross.opportunity_id])
             self.assertEqual(web_claim, [])
 
@@ -581,8 +581,8 @@ class SayHelloAcceptanceTest(unittest.TestCase):
             self.assertEqual(by_id[t_opp.opportunity_id], "unplayed")
 
             # Web display receipt settles remaining tool opportunity using unified delivery table
-            coord.bind_delivery("web-act-1", [t_opp], now=1030.0)
-            web_settlement = coord.settle_web_display("web-act-1", "酒店有房。", now=1031.0)
+            coord.bind_delivery("web-act-1", [t_opp], expected_text="酒店有房。", now=1030.0)
+            web_settlement = coord.settle_web_display("web-act-1", "酒店有房。", target_object_id="xiaoming", now=1031.0)
             self.assertEqual(web_settlement.items[0].status, "confirmed")
             self.assertEqual(coord.registry.get(t_opp.opportunity_id).state, OpportunityState.RESOLVED)
 

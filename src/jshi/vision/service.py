@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 from collections import OrderedDict
 from collections.abc import Callable
@@ -125,7 +126,7 @@ class VisionService:
         self._presence_sent = set()
         self._presence_identified = set()
         if self.people is not None:
-            self.people.on_face_evidence = self._presence_update
+            self.people.on_face_evidence = self._face_observation
 
     @property
     def local_model(self):
@@ -262,6 +263,30 @@ class VisionService:
         if event and self.on_update:
             self.on_update(event)
 
+    def _face_observation(self, subject, frame):
+        """Use the completed face measurement without scheduling a semantic look."""
+        self._presence_update(subject, frame)
+        sayhello = getattr(self, 'sayhello', None)
+        if sayhello is None:
+            return
+        demands = [r for r in sayhello.observations.active_requests(subject)
+                   if r.evidence_kind == 'presence']
+        if not demands:
+            return
+        try:
+            from .evidence import confirmed_object_ids
+            view = self.store.frame(frame, subject)
+            if view['source'] == 'photo':
+                return
+            captured = view['captured']
+            analysis = self.store.evidence(frame, subject)
+            sayhello.record_vision_observation(
+                subject, frame_id=frame, captured_at=captured, description='', requests=demands,
+                confirmed_object_ids=confirmed_object_ids(analysis, frame, captured),
+            )
+        except Exception:
+            logging.getLogger(__name__).warning('Failed to process SayHello face evidence', exc_info=True)
+
     def _presence_update(self, subject, frame):
         if not self.on_update:
             return
@@ -362,7 +387,9 @@ class VisionService:
                 if yolo and (monotonic() - yolo.get('mono', 0.0)) <= 30.0:
                     has_person = bool(yolo.get('has_person'))
             sayhello = getattr(self, 'sayhello', None)
-            if sayhello is not None and sayhello.has_due_observation(key[0]):
+            if (sayhello is not None and not sayhello.shadow_mode and key[1] != 'photo'
+                    and monotonic() >= started + max(self.config.local_refresh_seconds, 2.5 * elapsed)
+                    and sayhello.has_due_observation(key[0], include_presence=getattr(self, 'people', None) is None)):
                 return 'observation_demand'
             if has_person is True:
                 interval = max(self.config.local_refresh_seconds, self.config.static_person_refresh_seconds, 2.5 * elapsed)
@@ -883,6 +910,17 @@ class VisionService:
             self.store.publish(subject, frame, description, detections, reason, model,
                                change_degree=degree, change_reason=change_reason, field=field, make_current=False)
         if result:
+            view = self.store.frame(frame, subject)
+            captured = view['captured']
+            sayhello = getattr(self, 'sayhello', None)
+            requests = (sayhello.observations.active_requests(subject)
+                        if sayhello is not None and view['source'] != 'photo' else ())
+            if self.people is not None:
+                requests = [r for r in requests if r.evidence_kind != 'presence']
+            # A newly observed static frame can still be relevant to an open
+            # watch. Share this one sample across all due visual watches.
+            watch_due = any(r.evidence_kind == 'field_watch' and r.created_at <= captured
+                            and r.is_due(captured) and not sayhello.shadow_mode for r in requests)
             if field and view['source'] != 'photo':
                 from jshi.situation.field import PLACE, PEOPLE, EVENTS, QUESTIONS
                 material = {PLACE:field.get('spatial_observation'), PEOPLE:field.get('people_observation') or field.get('contact'),
@@ -935,27 +973,39 @@ class VisionService:
                     and not field.get('contact')
                     and not material.get('urgent')
                 )
-                if not slow_no_change:
+                if watch_due and not any(material.get(part) for part in (PLACE, PEOPLE, EVENTS)):
+                    material[EVENTS] = description
+                if watch_due or not slow_no_change:
                     self._field_material(subject,frame,captured,'慢看',material,place=current_place_id(result))
+                else:
+                    requests = [r for r in requests if r.evidence_kind != 'field_watch']
+            elif watch_due:
+                from jshi.situation.field import EVENTS
+                self._field_material(subject, frame, captured, '慢看',
+                                     {EVENTS: description, 'capture_id': view['capture_id'], 'evidence': [frame]})
             if self.faces.references is not None:
                 self.faces.references.note_frame(subject, frame, description)
                 from jshi.recognition.photos import PersonPhotos
                 PersonPhotos(self.store.root.parent).note_frame(subject,frame,description)
-            self._clear_dirty(key, self.store.frame(frame, subject)['captured'])
-            sayhello = getattr(self, 'sayhello', None)
-            if sayhello is not None:
+            self._clear_dirty(key, captured)
+            if requests:
                 try:
-                    obs_captured = self.store.frame(frame, subject)['captured']
+                    from .evidence import confirmed_object_ids, observation_verdicts
+                    analysis = (self.store.evidence(frame, subject)
+                                if any(r.evidence_kind != 'field_watch' for r in requests) else ())
                     sayhello.record_vision_observation(
                         subject,
                         frame_id=frame,
-                        captured_at=obs_captured,
+                        captured_at=captured,
                         description=description,
                         detections=detections,
                         scene_relation=(field.get('scene_relation', 'unknown') if isinstance(field, dict) else 'unknown'),
+                        confirmed_object_ids=confirmed_object_ids(analysis, frame, captured),
+                        structured_verdicts=observation_verdicts(analysis, frame, captured, requests),
+                        requests=requests,
                     )
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).warning('Failed to process SayHello observation', exc_info=True)
         return result
 
     def _schedule_online(self, subject, frame, detections, key, reason, *, capture_id=None, independent=False):
@@ -1014,14 +1064,14 @@ class VisionService:
             # Recheck replaceable work when MLX grants its slot, not after
             # inference. A completed observation still belongs to its frame.
             replaceable = (shared or self.local_model) and len(ticket) == 3 and reason in (
-                'periodic_refresh', 'change_or_refresh')
+                'periodic_refresh', 'change_or_refresh', 'observation_demand')
             with background_scope(still_needed if replaceable else None):
                 result = self._observe_and_publish(subject, frame, detections, key, reason,
                                                    segmented=bool(shared))
             if result and result['frame'] != frame:
                 result = self.store.prior_observation(subject, frame)
             if result:
-                notify = (reason != 'periodic_refresh' or result.get('change_degree') in ('medium','high')
+                notify = (reason not in ('periodic_refresh', 'observation_demand') or result.get('change_degree') in ('medium','high')
                           or (result.get('field') or {}).get('initiative')
                           or (self.wants_scene_followup and self.wants_scene_followup(result['captured'])))
                 callback = self.on_update if notify else self.on_quiet_observation
