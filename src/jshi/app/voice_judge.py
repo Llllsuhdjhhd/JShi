@@ -169,6 +169,7 @@ class VoiceJudgmentMixin:
                 self.tts_task.cancel()
             self.pending_voice = False
             self.delivery.stop('reviewed_playback')
+            self._notify_fast_playback(self.delivery.current, final=True)
             self.redirected_pause = None
             self._note_interruption(before, '停止本次播放', ids, utterances=utterances, visual=visual)
             self._mark_reply_stopped(reply_id)
@@ -572,6 +573,9 @@ class VoiceJudgmentMixin:
         )
 
         contact = self.wakeups.pending_contact() if judgment.envelope.source == 'voice' else None
+        if contact and any(item.requires_confirmation for item in contact.opportunities):
+            # Keep personal reminders on their own checked delivery path.
+            contact = None
         judgment.envelope = await self._run_prepare_step(
             'pack_input', input_ids, pack_input, judgment.envelope, judgment.visual, self.subject_id,
             contact_snapshots=(contact.first_snapshot, contact.snapshot) if contact else (),
@@ -1174,11 +1178,15 @@ class VoiceJudgmentMixin:
                 record['reviewed_reply_id'] = (judgment.snapshot or {}).get('reply_id', '')
         if record['failure_kind'] == 'stale' or set(attempt.stale_causes) - {'entry_job'}:
             record['stale_causes'] = attempt.stale_causes
+        speech_refs = {}
         if judgment.situation and (result.field_feedback or getattr(result, 'watch_updates', ()) or result.situation_update or result.question_update):
             from jshi.voice.situation import apply_entry, audio_owners
+            from jshi.situation.field_watches import speech_actions
+            edits, speech_refs = speech_actions(result.watch_updates, judgment.situation.snap)
+            for_field = replace(result, watch_updates=tuple(edits))
             def write_situation():
                 owners = audio_owners(judgment.batch,self.code_owner,self.process.profiles,result.items)
-                return apply_entry(judgment.situation,result,attempt.prompt_activity_id,owners=owners,
+                return apply_entry(judgment.situation,for_field,attempt.prompt_activity_id,owners=owners,
                             stale=bool(attempt.stale_causes or attempt.timed_out or attempt.text_fallback))
             receipt = await asyncio.to_thread(write_situation)
             if receipt and receipt.get('place_statement_input'):
@@ -1232,6 +1240,13 @@ class VoiceJudgmentMixin:
         early_degraded = early_handled and any(
             stage.get('overlong_explanations') or stage.get('discarded_annotations')
             for stage in result.stage_records)
+        if (speech_refs and result.judged and result.route == 'self_reply' and result.direct_reply
+                and not (attempt.stale_causes or attempt.timed_out or attempt.text_fallback
+                         or result.model_error or result.routing_error)):
+            from .voice_receipts import WatchRefs
+            key = claim['turn_key'] if early_handled else attempt.prompt_activity_id
+            self._watch_turns[key] = WatchRefs(speech_refs, result.watch_updates, late=early_handled,
+                                               port=judgment.situation.organizer)
         if early_handled:
             self._early_claim = None
             record.update(early_speech_degraded=early_degraded, direct_reply=result.direct_reply,

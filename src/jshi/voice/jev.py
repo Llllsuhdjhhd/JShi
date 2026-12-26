@@ -621,7 +621,9 @@ class VoiceJEV:
                     spoken = without_repeated_question(spoken,data['question_update'])
                     if not spoken:
                         return ResponsePlan('wait',reason=encounter,unsaid=pending)
-                return ResponsePlan('respond', reason=encounter, items=(ResponseItem('verbal', spoken),), unsaid=pending)
+                owner = getattr(self, '_scene_recipient_ids', {}).get(data.get('recipient')) if grounded else None
+                return ResponsePlan('respond', reason=encounter,
+                    items=(ResponseItem('verbal', spoken, (owner,) if owner else ()),), unsaid=pending)
             if route == 'act' and expression in material['可用屏幕动作']:
                 return ResponsePlan('respond', reason=encounter, items=(ResponseItem('embodied', expression),), unsaid=pending)
             if route == 'main' and expression == '':

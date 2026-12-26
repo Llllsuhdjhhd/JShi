@@ -297,6 +297,12 @@ def test_voice_notice_runs_main_and_waits_for_mock_playback_receipt(process):
     async def run():
         sent = []
         async def send(row): sent.append(row)
+        from jshi.models import ModelResponse
+        def answer(request):
+            process.cognition.requests.append(request)
+            return ModelResponse(model='mock', text='策划超时，尚未开始执行。',
+                tool_handling=({'task_id': 'T1', 'disposition': 'answered', 'evidence': '策划超时，尚未开始执行。'},))
+        process.cognition.generate = answer
         conversation = VoiceConversation(process, 'stone', FakeCloud(), send, scene_idle_s=60)
         task = failed_task(process)
         ids = process.tool_service.claim_notices('stone', 'lux-id')
@@ -411,7 +417,8 @@ def test_voice_tool_completion_wakes_without_followup_question(process, monkeypa
         c=VoiceConversation(process,'stone',FakeCloud(),send,scene_idle_s=60)
         try:
             person=SpeakerEvidence('known','lux-id','lux','recognized','voiceprint')
-            c.scene.append(SceneUtterance('帮我查一下',person,0,100))
+            from time import time
+            c.scene.append(SceneUtterance('帮我查一下',person,0,100,received_at_ms=time()*1000))
             task=failed_task(process)
             for _ in range(150):
                 if any(row['type']=='reply' for row in sent):break

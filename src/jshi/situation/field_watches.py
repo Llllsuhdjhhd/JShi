@@ -1,6 +1,7 @@
 """Independent follow-up/watch ledger mounted under EnvironmentField."""
 
 import json
+import logging
 import re
 from time import time
 
@@ -114,7 +115,7 @@ def speech_actions(actions, snapshot, wake_context=''):
         if not isinstance(item, dict):
             continue
         wid = parse_watch_id(item.get('编号'))
-        if item.get('操作') == '兑现':
+        if str(item.get('操作') or '').strip() == '兑现':
             if wid:
                 refs.setdefault(wid, revisions.get(wid, revisions.get(str(wid), 0)))
         else:
@@ -281,6 +282,16 @@ def ready_watches(db, subject, session, *, now=None):
     return [w for w in list_active(db, subject, session, now=ts) if w['status'] == READY]
 
 
+def rows_for_sync(db, subject, session, *, updated_at=None):
+    """Project committed changes, including terminal rows hidden from list_active."""
+    query = "select * from field_watches where subject=? and session=?"
+    args = (subject, session)
+    if updated_at is not None:
+        query += " and updated_at=?"
+        args += (updated_at,)
+    return [_row_to_dict(row) for row in db.execute(query, args)]
+
+
 def recent_speech(db, subject, session, at):
     """Short, same-session receipts. Only include speech completed by the read cutoff."""
     rows = db.execute(
@@ -346,36 +357,50 @@ def _normalize_signals(raw_signals, has_due):
     return signals
 
 
+def speech_rows(db, subject, session, refs, reply_id='', *, reserving=False, now=None):
+    """Read unreserved versions before playback, or exact reservations for a receipt."""
+    ts = time() if now is None else now
+    rows = {}
+    for wid, revision in refs.items():
+        row = db.execute(
+            "select * from field_watches where id=? and subject=? and session=? and revision=? "
+            "and status in (?,?) and expires_at>? and (delivery_id=? or (? and delivery_id=''))",
+            (wid, subject, session, revision, OPEN, READY, ts, reply_id, reserving),
+        ).fetchone()
+        if row:
+            rows[row['id']] = _row_to_dict(row, now=ts)
+    return rows
+
+
 def reserve_speech(db, subject, session, refs, reply_id, *, now=None):
     """Claim all referenced versions in one write transaction, immediately before audio."""
     if not refs or not reply_id:
         return False
-    ts = time() if now is None else now
-    for wid, revision in refs.items():
-        if not db.execute(
-            "select 1 from field_watches where id=? and subject=? and session=? and revision=? "
-            "and status in (?,?) and expires_at>? and delivery_id in ('',?)",
-            (wid, subject, session, revision, OPEN, READY, ts, reply_id),
-        ).fetchone():
-            return False
+    if len(speech_rows(db, subject, session, refs, reply_id, reserving=True, now=now)) != len(refs):
+        return False
     db.executemany('update field_watches set delivery_id=? where id=?', [(reply_id, wid) for wid in refs])
     return True
 
 
-def complete_speech(db, subject, session, reply_id, note='', *, now=None):
+def complete_speech(db, subject, session, reply_id, note='', *, confirmed_ids=None, now=None):
+    """Settle a final receipt. A partial reply releases every unconfirmed reservation."""
     if not reply_id:
         return False
-    rows = db.execute('select id from field_watches where subject=? and session=? and delivery_id=?',
-                      (subject, session, reply_id)).fetchall()
+    rows = db.execute('select id from field_watches where subject=? and session=? and delivery_id=? '
+                      'and status in (?,?)', (subject, session, reply_id, OPEN, READY)).fetchall()
+    confirmed = None if confirmed_ids is None else {parse_watch_id(wid) for wid in confirmed_ids}
     changed = False
     for row in rows:
-        if resolve_watch(db, subject, session, row['id'], note=note, now=now, delivery_id=reply_id):
+        if confirmed is not None and row['id'] not in confirmed:
+            db.execute("update field_watches set delivery_id='' where id=?", (row['id'],))
+        elif resolve_watch(db, subject, session, row['id'], note=note, now=now, delivery_id=reply_id):
             changed = True
     return changed
 
 
 def resolve_watch(db, subject, session, watch_id, *, status=DONE, note='', now=None, delivery_id=''):
     """Transition an active watch to 已兑现 or 已取消. Write transaction required."""
+    watch_id = parse_watch_id(watch_id)
     if not subject or not session or not watch_id or status not in (DONE, CANCELLED):
         return False
     ts = float(time() if now is None else now)
@@ -398,8 +423,7 @@ def apply_actions(db, subject, session, actions, *, origin='', now=None):
     if not subject or not session or not actions:
         return (False, False)
     ts = float(time() if now is None else now)
-    expire_stale(db, subject, session, now=ts)
-    changed = False
+    changed = bool(expire_stale(db, subject, session, now=ts))
     became_ready = False
 
     for raw in actions[:3]:
@@ -573,8 +597,16 @@ def evaluate_watches(store, subject, session, ask, *, batch, metas, field_summar
 
     updated = ready = False
     for start in range(0, len(candidates), PROMPT_LIMIT):
-        changed, matured = _evaluate_page(store, ask, candidates[start:start + PROMPT_LIMIT],
-                                          field_summary, clues, ts, now)
+        try:
+            changed, matured = _evaluate_page(store, ask, candidates[start:start + PROMPT_LIMIT],
+                                              field_summary, clues, ts, now)
+        except Exception:
+            if not updated:
+                raise
+            # Earlier pages have committed. Preserve their promotion and wake
+            # signal even if a later page fails to produce a valid evaluation.
+            logging.getLogger(__name__).warning('Later watch evaluation page failed', exc_info=True)
+            break
         updated |= changed
         ready |= matured
     return updated, ready

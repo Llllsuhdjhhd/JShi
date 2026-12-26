@@ -92,12 +92,13 @@ def test_http_pool_retries_when_response_headers_miss_the_deadline(monkeypatch):
             self.sock = self
 
         def settimeout(self, timeout):
-            timeouts.append(timeout)
+            self.timeout = timeout
 
         def request(self, method, path, body=None, headers=None):
             calls.append(path)
 
         def getresponse(self):
+            timeouts.append(self.timeout)
             if len(calls) == 1:
                 raise TimeoutError('timed out')
             return FakeResp()
@@ -110,7 +111,7 @@ def test_http_pool_retries_when_response_headers_miss_the_deadline(monkeypatch):
     monkeypatch.setattr(http_pool, '_idle', {})
     resp = http_pool.urlopen(http_pool.Request('https://api.deepseek.com/chat/completions', data=b'{}'), timeout=30)
     assert len(calls) == 2
-    assert timeouts == [3.0]
+    assert timeouts == [3.0, 30]  # first header deadline, then full timeout on retry
     assert resp.transport['first_attempt']['cut'] == 'headers_deadline'
     assert resp.transport['first_attempt']['error_phase'] == 'response_headers'
     resp.close()
@@ -506,7 +507,7 @@ def test_initialize_deactivates_dirty_place_profiles_and_folds_generic_place(tmp
         assert kinds == ['所在与所见']
 
 
-def test_brief_contact_submits_urgent_presence_and_gesture_to_field_organizer(tmp_path):
+def test_brief_contact_delivers_presence_directly_and_submits_urgent_gesture(tmp_path):
     from jshi.vision import VisionConfig, VisionService, VisionStore
     from jshi.vision.contact import PresenceChange
 
@@ -516,7 +517,8 @@ def test_brief_contact_submits_urgent_presence_and_gesture_to_field_organizer(tm
     store.set_capture('stone', 'cap1')
     service = VisionService(store, config)
     submitted = []
-    service.on_update = lambda event: None
+    events = []
+    service.on_update = events.append
     service.field_organizer = SimpleNamespace(close=lambda: None)
     service.on_field_material = lambda *args, **kwargs: submitted.append((args, kwargs))
     try:
@@ -525,11 +527,14 @@ def test_brief_contact_submits_urgent_presence_and_gesture_to_field_organizer(tm
         p_leave = PresenceChange(frame, 1002.0, '此前镜头内有人，随后连续2次采样未检出人。', False, 998.0)
         service._brief_contact('stone', frame, p_leave.text, presence=p_leave)
         service._brief_contact('stone', frame, '朝镜头挤眉弄眼')
-        assert len(submitted) == 2
-        (_, _, _, src1, mat1), _ = submitted[0]
-        (_, _, _, src2, mat2), _ = submitted[1]
-        assert src1 == '人物' and mat1['urgent'] is True and mat1['trigger'] == '人物离开画面'
-        assert src2 == '快看' and mat2['urgent'] is True and mat2['trigger'] == '对匠石示意'
+        # The people worker owns track changes. Do not duplicate them as urgent field jobs.
+        departure, gesture = events
+        assert departure['field']['presence_change'] == 'not_detected'
+        assert departure['field']['contact'] == p_leave.text and not departure['field']['initiative']
+        assert gesture['field']['initiative'] == '朝镜头挤眉弄眼'
+        assert len(submitted) == 1
+        (_, _, _, source, material), _ = submitted[0]
+        assert source == '快看' and material['urgent'] is True and material['trigger'] == '对匠石示意'
     finally:
         service.close()
 
@@ -616,6 +621,7 @@ def test_visual_arrival_wakes_on_field_question_even_when_observation_only(tmp_p
     from types import SimpleNamespace
     from unittest.mock import Mock
     from jshi.app.visual_arrival import VisualArrival
+    from jshi.sayhello import SayHelloCoordinator
     from jshi.subject.wakeups import WakeQueue
 
     sit_store = SituationStore(tmp_path / 'sit.db')
@@ -637,7 +643,8 @@ def test_visual_arrival_wakes_on_field_question_even_when_observation_only(tmp_p
     )
     visual = SimpleNamespace(store=vis_store, field_organizer=SimpleNamespace(store=sit_store))
     captures = SimpleNamespace(active=SimpleNamespace(capture_id='cap1', accepting=True))
-    arrival = VisualArrival(Mock(), 'stone', visual, captures,
+    process = Mock(sayhello=SayHelloCoordinator(tmp_path / 'hello.db'))
+    arrival = VisualArrival(process, 'stone', visual, captures,
                             conversation=lambda: conversation, busy=lambda: False, text_wakes=wakes)
 
     def send(frame_id, captured):
@@ -694,6 +701,7 @@ def test_environment_field_on_commit_wakes_visual_arrival_from_background_thread
     from types import SimpleNamespace
     from unittest.mock import Mock
     from jshi.app.visual_arrival import VisualArrival
+    from jshi.sayhello import SayHelloCoordinator
     from jshi.subject.wakeups import WakeQueue
 
     sit_store = SituationStore(tmp_path / 'sit_cb.db')
@@ -714,7 +722,8 @@ def test_environment_field_on_commit_wakes_visual_arrival_from_background_thread
     )
     visual = SimpleNamespace(store=vis_store, field_organizer=SimpleNamespace(store=sit_store))
     captures = SimpleNamespace(active=SimpleNamespace(capture_id='cap1', accepting=True))
-    arrival = VisualArrival(Mock(), 'stone', visual, captures,
+    process = Mock(sayhello=SayHelloCoordinator(tmp_path / 'hello.db'))
+    arrival = VisualArrival(process, 'stone', visual, captures,
                             conversation=lambda: conversation, busy=lambda: False, text_wakes=wakes)
 
     async def scenario():
@@ -796,6 +805,7 @@ def test_contact_context_and_event_driven_initial_greeting(tmp_path, monkeypatch
     from types import SimpleNamespace
     from unittest.mock import Mock
     from jshi.app.visual_arrival import VisualArrival
+    from jshi.sayhello import SayHelloCoordinator
     from jshi.subject.wakeups import WakeQueue
     from jshi.vision.contact import contact_context
 
@@ -825,7 +835,8 @@ def test_contact_context_and_event_driven_initial_greeting(tmp_path, monkeypatch
     )
     visual = SimpleNamespace(store=vis_store, field_organizer=SimpleNamespace(store=sit_store))
     captures = SimpleNamespace(active=SimpleNamespace(capture_id='cap1', accepting=True))
-    arrival = VisualArrival(Mock(), 'stone', visual, captures,
+    process = Mock(sayhello=SayHelloCoordinator(tmp_path / 'hello.db'))
+    arrival = VisualArrival(process, 'stone', visual, captures,
                             conversation=lambda: conversation, busy=lambda: False, text_wakes=wakes)
 
     def send_frame(frame_id, at):
@@ -858,6 +869,7 @@ def test_contact_context_and_event_driven_initial_greeting(tmp_path, monkeypatch
 
 @pytest.mark.parametrize('faces, status, name', [
     ([{'face': 'F1', 'object_id': 'OBJ-lux', 'ambiguous': True}], '未确认', ''),
+    ([{'face': 'F1', 'object_id': 'OBJ-lux', 'identity_status': 'candidate'}], '未确认', ''),
     ([{'face': 'F1', 'object_id': 'OBJ-lux'}], '已确认', 'lux'),
 ])
 def test_event_driven_initial_greeting_identifies_face_without_extra_wait(
@@ -867,6 +879,7 @@ def test_event_driven_initial_greeting_identifies_face_without_extra_wait(
     from types import SimpleNamespace
     from unittest.mock import Mock
     from jshi.app.visual_arrival import VisualArrival
+    from jshi.sayhello import SayHelloCoordinator
     from jshi.subject.wakeups import WakeQueue
 
     now = [3000.0]
@@ -885,7 +898,7 @@ def test_event_driven_initial_greeting_identifies_face_without_extra_wait(
     )
     visual = SimpleNamespace(store=vis_store, field_organizer=SimpleNamespace(store=sit_store))
     captures = SimpleNamespace(active=SimpleNamespace(capture_id='cap1', accepting=True))
-    process = Mock()
+    process = Mock(sayhello=SayHelloCoordinator(tmp_path / 'hello.db'))
     process.profiles = {'OBJ-lux': SimpleNamespace(label='lux')}
     arrival = VisualArrival(process, 'stone', visual, captures,
                             conversation=lambda: conversation, busy=lambda: False, text_wakes=wakes)

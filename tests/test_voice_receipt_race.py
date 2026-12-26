@@ -43,8 +43,13 @@ def test_playback_receipt_keeps_original_reply_during_persistence(process, monke
             if direct:
                 voice.direct_reply_ids.add(old.reply_id)
             if delay == 'watch':
-                voice._watch_turns[key] = ('watch',)
-                organizer = SimpleNamespace(complete_watch_speech=lambda *args: pause())
+                voice._watch_turns[key] = {1: 1}
+                def settle(subject, session, reply, confirmed, words):
+                    assert reply == old.reply_id and confirmed == [1] and words == text
+                    pause()
+                organizer = SimpleNamespace(
+                    watch_speech_rows=lambda *args: {1: dict(id=1, revision=1, goal='旧问题', owner='lux-id', status='待兑现')},
+                    settle_watch_speech=settle)
                 monkeypatch.setattr(process, 'vision', SimpleNamespace(field_organizer=organizer))
                 await voice.acknowledge({'reply_id': old.reply_id, 'segment': 0, 'phase': 'completed'})
 

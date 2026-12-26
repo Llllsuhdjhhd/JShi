@@ -284,14 +284,14 @@ def current_requests(repo, code, text, overview, docs):
     if variants:
         if code == 'P10-20.0':
             for branch in variants:
-                branch['condition'] += '。多图有可复核的随身物时，按物号对照。双图可提请纠正，末图无法判断时只请求待核。'
+                branch['condition'] += '。到期的视觉约定可共用静止画面的新采样，默认每项间隔 30 秒，受本机节流限制。多图有可复核的随身物时，按物号对照。双图可提请纠正，末图无法判断时只请求待核。'
         if code == 'P10-22.0':
             for branch in variants:
                 branch['condition'] += '。画面静止满 30 秒后，快看每 15 秒最多提交一次，五帧窗口保持采样。'
         if code == 'P10-29.0':
             for branch in variants:
                 if '留心事项进展评估' in branch['label']:
-                    branch['condition'] += '。匹配的留心事项每批最多六项，按条件版本复核。'
+                    branch['condition'] += '。匹配的留心事项每批最多六项，按条件版本复核。静止时也可共用新采样。'
                 elif branch['label'].startswith('交谈陈述（'):
                     branch['condition'] += ('。对方原话和发言归属按句提供。同一发言共用话号，图片另编号。'
                                             '只有交谈依据时，普通事实须核对原话作用和逐字引文。提问及匠石回答不能证明对方确认。'
@@ -443,7 +443,7 @@ def current_requests(repo, code, text, overview, docs):
                        part('User · 同一人重新入镜', first(fenced(text, '同一人重新入镜的快速审视')), optional=True),
                        part('System · 等待回应', first(fenced(text, '播完后等对方回应')), optional=True),
                        part('User · 等待回应', last(fenced(text, '播完后等对方回应')), optional=True),
-                       condition='普通视觉审视在用户发言进入判断后让路。在途事项和留心任务单独处理。本轮人脸复核和在途处置分开使用。' + interrupt + '近期原话逐句附发言人、声音归属和语音当时判断。邻近发言须同场且相差不超过两秒。正式回答播完才标已应答，处理中暂不抢答，等待语和撤回不算答完。留心提醒须复核条件版本、时序和身份。按需附本场已播完的约定回应。同一人连续未见后本帧重新确认，优先审视，无须全画面无人。请对方告知地点后，仍在等回答的前20秒内不重复问地点。')]
+                       condition='普通视觉审视在用户发言进入判断后让路。在途事项和留心任务单独处理。本轮人脸复核和在途处置分开使用。' + interrupt + '近期原话逐句附发言人、声音归属和语音当时判断。邻近发言须同场且相差不超过两秒。正式回答播完才标已应答，处理中暂不抢答，等待语和撤回不算答完。问候最多附带一项待兑现提醒，须核对版本、时序、同帧身份和隐私。按实际受话人和播完的分段确认。按需附本场已播完的约定回应。同一人连续未见后本帧重新确认，优先审视，无须全画面无人。请对方告知地点后，仍在等回答的前20秒内不重复问地点。')]
     if code == 'P10-36.0':
         items = blocks(overview)[:4]
         return [pair('续修候选待交付', *items[:2]), pair('旧答已交付后核对原话', *items[2:])] if len(items) == 4 else []

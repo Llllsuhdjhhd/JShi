@@ -435,7 +435,7 @@ def test_visual_learner_consumes_independent_stable_changes_at_review_interval()
         conversation=SimpleNamespace(pending_visual_question=None,wakeups=Mock(),enqueue_turn=Mock())
         captures=SimpleNamespace(active=SimpleNamespace(accepting=True,capture_id='phone'))
         selected=[]
-        gate=VisualArrival(Mock(), 's',SimpleNamespace(store=store,config=SimpleNamespace(recent_scene_seconds=90)),
+        gate=VisualArrival(Mock(sayhello=None), 's',SimpleNamespace(store=store,config=SimpleNamespace(recent_scene_seconds=90)),
                            captures,conversation=lambda:conversation,busy=lambda:False,text_wakes=Mock(),
                            offer_scene_observation=lambda obs,session,iid:selected.append((obs['description'],iid)))
         at=time()-103

@@ -411,19 +411,22 @@ class VoiceSceneResponseMixin:
         envelope = self._initiative_for_wakes(batch)
         epoch = self.epoch
         reviewed = envelope
+        queued = False
+        self.wake_batches[envelope.input_id] = (batch, (), envelope.speaker.object_id)
         try:
             handled, _, reviewed = await self._respond_to_scene(envelope, epoch, during_work=True)
             if not handled and not self.closed and epoch == self.epoch:
                 # The main worker remains serial. Keep the original trigger for
                 # one admission check when it becomes available.
                 original = replace(envelope, jev_calls=reviewed.jev_calls)
-                self.wake_batches[original.input_id] = ((), (), original.speaker.object_id)
                 self.turn_queue.put_nowait((original, epoch))
+                queued = True
         except Exception:
             logging.getLogger(__name__).exception('Visual review during slow thought failed')
             self.record('visual_review_failed', {'input_id': envelope.input_id})
         finally:
-            if envelope.input_id not in self.wake_batches:
+            if not queued:
+                self.wake_batches.pop(envelope.input_id, None)
                 self.visual_handoffs.pop(envelope.input_id, None)
             stale = envelope.input_id in getattr(self, '_stale_visual_reviews', ())
             if stale:
@@ -433,7 +436,8 @@ class VoiceSceneResponseMixin:
             accepted = any('reviewed_work' in c for c in reviewed.jev_calls)
             retry = [replace(signal, presence_change=False) for signal in batch
                      if signal.expires > self.wakeups.clock()]
-            self.wakeups.finish(retry or batch, success=accepted or stale or not retry or self.closed or epoch != self.epoch)
+            if not queued:
+                self.wakeups.finish(retry or batch, success=accepted or stale or not retry or self.closed or epoch != self.epoch)
 
     async def _respond_to_scene(self, envelope, epoch, *, during_work=False):
         if envelope.source != 'initiative' or not envelope.visual_snapshot_id:
@@ -604,6 +608,8 @@ class VoiceSceneResponseMixin:
             gate = self.jev
             if isinstance(gate, VoiceJEV):
                 gate = copy(gate)
+                from .voice_receipts import visual_recipient_ids
+                gate._scene_recipient_ids = visual_recipient_ids(sample, material)
                 gate._scene_address_names = frozenset(self.visual_address_names)
                 if reading:
                     receipts = (reading.snap.get('field_state') or {}).get('watch_receipts')
@@ -654,6 +660,10 @@ class VoiceSceneResponseMixin:
             live = (not watch_only or '可核对的当前观察' in material) and await self._visual_review_live(
                 vision, envelope.visual_snapshot_id, delayed_anchor, reviewed_frame)
             if not live and not watch_only:
+                await _abort(stale=True)
+                return True, None, envelope
+            batch = self.wake_batches.get(envelope.input_id, ((),))[0]
+            if batch and not await self._visual_batch_current(batch):
                 await _abort(stale=True)
                 return True, None, envelope
             current_revision = await asyncio.to_thread(vision.store.annotation_revision, self.subject_id)
@@ -753,12 +763,12 @@ class VoiceSceneResponseMixin:
                     self.record('visual_work_review', {'input_id': envelope.input_id, 'snapshot': envelope.visual_snapshot_id,
                                 'reviewed_frame': reviewed_frame, 'work_updates': updates, 'work_target': target,
                                 'playback': playback_choice, 'mode': plan.mode if plan else 'main', 'ms': model_ms})
-            watch_actions = changes[-1][3] if changes and len(changes[-1]) > 3 else ()
-            speech_refs = {}
-            if plan and plan.verbal_text():
-                from jshi.situation.field_watches import speech_actions
-                watch_actions, speech_refs = speech_actions(
-                    watch_actions, getattr(reading, 'snap', None), envelope.wake_context)
+            from jshi.situation.field_watches import speech_actions
+            actions = changes[-1][3] if changes and len(changes[-1]) > 3 else ()
+            watch_actions, speech_refs = speech_actions(
+                actions, getattr(reading, 'snap', None), envelope.wake_context)
+            from .voice_receipts import watch_versions
+            speech_refs.update(watch_versions(batch))
             if reading and changes:
                 if len(changes[-1])>2 and changes[-1][2]:
                     await asyncio.to_thread(reading.register_feedback, changes[-1][2], '快思考', 'jev-'+envelope.input_id)
@@ -797,9 +807,13 @@ class VoiceSceneResponseMixin:
                         call['passive_visual'] = True
                     if cards and item.channel == 'verbal':
                         call['visual_delivery_check'] = proof
-                    if speech_refs:
-                        self._watch_turns[call['prompt_activity_id']] = speech_refs
-                    await self._direct_reply(item.text, envelope.speaker.object_id, epoch, envelope, (), call,
+                    recipient = envelope.speaker.object_id
+                    if speech_refs and item.channel == 'verbal':
+                        from .voice_receipts import WatchRefs
+                        self._watch_turns[call['prompt_activity_id']] = WatchRefs(speech_refs, actions)
+                        if len(item.target_ids) == 1:
+                            recipient = item.target_ids[0]
+                    await self._direct_reply(item.text, recipient, epoch, envelope, (), call,
                                              channel=item.channel)
                 if not target:
                     return True, plan, envelope

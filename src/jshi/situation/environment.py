@@ -36,7 +36,9 @@ def field_port(process, snapshot):
     if running:
         return running
     if snapshot and 'field_state' in snapshot:
-        return FieldInbox(process.situation)
+        inbox = FieldInbox(process.situation)
+        inbox.sayhello = getattr(process, 'sayhello', None)
+        return inbox
     return None
 
 
@@ -291,13 +293,28 @@ class FieldInbox:
         # Native readers freeze the inbox and the accepted state in the same SQLite transaction.
         return ()
 
+    def _sync_watches_to_sayhello(self, subject, session, *, updated_at=None):
+        sayhello = getattr(self, 'sayhello', None)
+        if sayhello is None or not subject or not session:
+            return
+        try:
+            with self.store._transaction() as db:
+                rows = field_watches.rows_for_sync(db, subject, session, updated_at=updated_at)
+            for row in rows:
+                sayhello.sync_watch_row(subject, session, row)
+        except Exception:
+            logging.getLogger(__name__).warning('Failed to sync field_watches to SayHello', exc_info=True)
+
     def apply_watches(self, subject, session, actions, *, origin=''):
         if not subject or not session or not actions:
             return False
         with self.store._transaction(write=True) as db:
+            ts = time()
             changed, became_ready = field_watches.apply_actions(
-                db, subject, session, actions, origin=origin
+                db, subject, session, actions, origin=origin, now=ts
             )
+        if changed:
+            self._sync_watches_to_sayhello(subject, session, updated_at=ts)
         on_commit = getattr(self, 'on_commit', None)
         if became_ready and on_commit:
             try:
@@ -305,6 +322,10 @@ class FieldInbox:
             except Exception:
                 pass
         return changed
+
+    def watch_speech_rows(self, subject, session, refs, reply_id=''):
+        with self.store._transaction() as db:
+            return field_watches.speech_rows(db, subject, session, refs, reply_id)
 
     def reserve_watch_speech(self, subject, session, refs, reply_id):
         with self.store._transaction(write=True) as db:
@@ -319,14 +340,26 @@ class FieldInbox:
                        (subject, session, reply_id, field_watches.OPEN, field_watches.READY))
 
     def complete_watch_speech(self, subject, session, reply_id, note):
+        return self.settle_watch_speech(subject, session, reply_id, None, note)
+
+    def settle_watch_speech(self, subject, session, reply_id, confirmed_ids, note=''):
         with self.store._transaction(write=True) as db:
-            return field_watches.complete_speech(db, subject, session, reply_id, note)
+            ts = time()
+            changed = field_watches.complete_speech(
+                db, subject, session, reply_id, note, confirmed_ids=confirmed_ids, now=ts)
+        if changed:
+            self._sync_watches_to_sayhello(subject, session, updated_at=ts)
+        return changed
 
     def resolve_watch(self, subject, session, watch_id, *, status=field_watches.DONE, note=''):
         if not subject or not session or not watch_id:
             return False
         with self.store._transaction(write=True) as db:
-            return field_watches.resolve_watch(db, subject, session, watch_id, status=status, note=note)
+            ts = time()
+            ok = field_watches.resolve_watch(db, subject, session, watch_id, status=status, note=note, now=ts)
+        if ok:
+            self._sync_watches_to_sayhello(subject, session, updated_at=ts)
+        return ok
 
 
 class EnvironmentField(FieldInbox):
@@ -650,10 +683,16 @@ class EnvironmentField(FieldInbox):
             ).fetchone()[0]
         if needs_watch_maintenance:
             with self.store._transaction(write=True) as db:
-                field_watches.expire_stale(db, now=now)
+                expired = field_watches.expire_stale(db, now=now)
+                expired_sessions = db.execute(
+                    "select distinct subject,session from field_watches where status=? and updated_at=?",
+                    (field_watches.EXPIRED, now),
+                ).fetchall() if expired else []
                 promoted = field_watches.promote_due_time_watches(db, now=now)
-            if promoted and self.on_commit:
-                for sub, sess in promoted:
+            for sub, sess in set(promoted).union(map(tuple, expired_sessions)):
+                self._sync_watches_to_sayhello(sub, sess, updated_at=now)
+            for sub, sess in promoted:
+                if self.on_commit:
                     try:
                         self.on_commit(sub, sess)
                     except Exception:
@@ -717,7 +756,7 @@ class EnvironmentField(FieldInbox):
         try:
             with self.store._transaction() as db:
                 facts = journal.facts(db, subject, session)
-            return field_watches.evaluate_watches(
+            changed, ready = field_watches.evaluate_watches(
                 self.store,
                 subject,
                 session,
@@ -727,6 +766,9 @@ class EnvironmentField(FieldInbox):
                 field_summary=field_watches.field_summary_for_watches(facts),
                 now=now,
             )
+            if changed:
+                self._sync_watches_to_sayhello(subject, session, updated_at=now)
+            return changed, ready
         except Exception:
             logging.getLogger(__name__).warning('field_watches evaluation failed', exc_info=True)
             return (False, False)

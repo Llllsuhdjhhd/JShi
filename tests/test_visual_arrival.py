@@ -297,7 +297,7 @@ def test_followup_keeps_scope_and_original_capture_deadline(monkeypatch, age, sa
     store = Mock()
     store.frame_is_live.return_value = True
     store._brief_scope.return_value = {'field_stream': 'a' if same_scope else 'b', 'start_seq': 1}
-    process = Mock()
+    process = Mock(sayhello=None)
     session = SimpleNamespace(accepting=True, capture_id='s')
     arrival = VisualArrival(process, 'stone', SimpleNamespace(store=store), SimpleNamespace(active=session),
                             conversation=lambda: conversation, busy=lambda: False, text_wakes=Mock())
@@ -362,7 +362,7 @@ def test_open_observation_reaches_review_once_from_periodic_field(store, interac
         service.model_executor.submit(lambda: None).result(timeout=3)
         _, new_event = updates
         conversation = Mock(pending_visual_question=None, wakeups=WakeQueue())
-        arrival = VisualArrival(Mock(), 'stone', service, SimpleNamespace(active=capture),
+        arrival = VisualArrival(Mock(sayhello=None), 'stone', service, SimpleNamespace(active=capture),
                                 conversation=lambda: conversation, busy=lambda: False, text_wakes=Mock())
         async def deliver():
             await arrival.deliver(event, {})
@@ -387,7 +387,7 @@ def test_open_observation_reaches_review_once_from_periodic_field(store, interac
 def test_recalled_photo_with_a_cue_still_reaches_text_review():
     from jshi.subject.wakeups import WakeQueue
     wakes = WakeQueue()
-    arrival = VisualArrival(Mock(), 'stone', SimpleNamespace(store=Mock()), SimpleNamespace(active=None),
+    arrival = VisualArrival(Mock(sayhello=None), 'stone', SimpleNamespace(store=Mock()), SimpleNamespace(active=None),
                             conversation=lambda: None, busy=lambda: False, text_wakes=wakes)
     asyncio.run(arrival.deliver({
         'id':'recalled', 'frame':'old-photo', 'description':'旧照片里有人举起照片',
@@ -413,7 +413,7 @@ def test_quiet_repeated_background_reaches_the_field_writer_without_waking_speec
     service.on_update = foreground.append
     service.on_quiet_observation = quiet.append
     writer, conversation = Mock(), Mock()
-    arrival = VisualArrival(Mock(),'stone',service,SimpleNamespace(active=capture),conversation=lambda:conversation,
+    arrival = VisualArrival(Mock(sayhello=None),'stone',service,SimpleNamespace(active=capture),conversation=lambda:conversation,
                             offer_scene_observation=writer,busy=lambda:False,text_wakes=Mock())
     start = time()-6
     try:
@@ -451,7 +451,7 @@ def space_arrival(monkeypatch):
     store = SimpleNamespace(frame_is_live=lambda *args: True,
         _brief_scope=lambda subject, frame: {'field_stream':'camera', 'start_seq':frame.split('-')[0]})
     captures = SimpleNamespace(active=SimpleNamespace(capture_id='phone', accepting=True))
-    arrival = VisualArrival(Mock(), 'stone', SimpleNamespace(store=store), captures,
+    arrival = VisualArrival(Mock(sayhello=None), 'stone', SimpleNamespace(store=store), captures,
         conversation=lambda:conversation, busy=lambda:False, text_wakes=None)
 
     def deliver(offset, *, scene='room', relation='same', status='unknown', lag=2., detail=True,
@@ -517,7 +517,7 @@ def test_text_owner_saves_live_observation_without_another_perception_after_expi
     now = [100.]
     monkeypatch.setattr('jshi.app.visual_arrival.time', lambda: now[0])
     wakes = WakeQueue(clock=lambda: now[0])
-    process, store = Mock(), Mock()
+    process, store = Mock(sayhello=None), Mock()
     store._brief_scope.return_value = {'field_stream':'cam', 'start_seq':1}
     # The voice connection disappears between waiting for readiness and the
     # live-frame check finishing. The active capture still owns this frame.
@@ -577,19 +577,19 @@ def test_field_question_not_burned_when_skipped_or_blocked(tmp_path, monkeypatch
     )
     session = SimpleNamespace(accepting=True, capture_id='cam')
     arrival = VisualArrival(
-        Mock(), 'stone', visual, SimpleNamespace(active=session),
+        Mock(sayhello=None), 'stone', visual, SimpleNamespace(active=session),
         conversation=lambda: conversation, busy=lambda: False, text_wakes=wakes,
     )
     arrival._last_live = ({'id': 'snap1', 'frame': 'f1', 'captured': now[0]}, {'field_stream': 'cam', 'start_seq': 1}, 'in1')
 
     # Blocked by pending_contact -> question must NOT be marked seen
-    arrival._offer_field_question_from_latest('sess-q')
+    asyncio.run(arrival._offer_field_question_from_latest('sess-q'))
     assert arrival._woken_field_questions[1] == {}
 
     # Claim/expire the blocking contact and retry -> now it is offered and marked seen
     wakes.claim(allow_timer=False)
     wakes.cover_contact(SimpleNamespace(snapshot='snap-old'))
-    arrival._offer_field_question_from_latest('sess-q')
+    asyncio.run(arrival._offer_field_question_from_latest('sess-q'))
     sig = wakes.pending_contact()
     assert sig is not None and '眼前看着我的男士' in sig.description
     assert len(arrival._woken_field_questions[1]) == 1
@@ -613,7 +613,7 @@ def test_person_return_while_main_turn_is_busy_wakes_fast_thinking():
         record=lambda kind, payload: recorded.append((kind, payload)),
     )
     arrival = VisualArrival(
-        Mock(), 'stone', visual, SimpleNamespace(active=session),
+        Mock(sayhello=None), 'stone', visual, SimpleNamespace(active=session),
         conversation=lambda: conversation, busy=lambda: True, text_wakes=None,
         offer_scene_observation=lambda *args: offered.append(args),
     )

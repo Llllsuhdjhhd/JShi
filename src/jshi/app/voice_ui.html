@@ -1847,12 +1847,12 @@ for(const id of ['debug-part','debug-purpose']) $(id).onchange=()=>requestDebug(
 $('debug-extra').onchange=()=>{if($('debug-extra').value)requestDebug($('debug-extra').value);};
 $('debug-copy').onclick=async()=>{try{await navigator.clipboard.writeText($('debug-content').textContent);$('debug-title').textContent='已复制当前内容';}catch(e){$('debug-title').textContent='复制失败：'+e.message;}};
 let textSending=false,pendingTyped=null;
-function acknowledgeShownQuestion(activity,text,row){
- if(!activity||!text||!row)return;
+function acknowledgeShownQuestion(activity,text,row,owner){
+ if(!activity||!text||!row||!owner)return;
  function acknowledge(){
-   if(document.hidden||!row.isConnected)return;
+   if(document.hidden||!row.isConnected||$('text-person').value!==owner)return;
    fetch('/question-displayed',{method:'POST',headers:{'Content-Type':'application/json'},
-     body:JSON.stringify({activity_id:activity,text})}).catch(()=>{});
+     body:JSON.stringify({activity_id:activity,text,object_id:owner})}).catch(()=>{});
  }
  if(document.hidden)document.addEventListener('visibilitychange',()=>requestAnimationFrame(acknowledge),{once:true});
  else requestAnimationFrame(acknowledge);
@@ -1863,7 +1863,7 @@ setInterval(async()=>{
  const owner=$('text-person').value;initiativePolling=true;
  try{
   const response=await fetch('/initiative-results',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({object_id:owner,screen_avatar:avatarVisible()})});
-  if(response.ok){const data=await response.json();if(owner===$('text-person').value){const row=data.reply?log(data.reply,'reply',Date.now(),null,'匠石'):null;showActions(data.actions,row);if(row)acknowledgeShownQuestion(data.activity_id,data.reply,row);}}
+  if(response.ok){const data=await response.json();if(owner===$('text-person').value){const row=data.reply?log(data.reply,'reply',Date.now(),null,'匠石'):null;showActions(data.actions,row);if(row)acknowledgeShownQuestion(data.activity_id,data.reply,row,owner);}}
  }catch{}finally{initiativePolling=false;}
 },1000);
 
@@ -1921,7 +1921,7 @@ $('composer').onsubmit=async event=>{
   if(d.type==='waiting_ack'){log(d.text,'reply',null,null,'匠石 → '+(d.label||actor));phase='匠石正在处理';$('text-status').textContent=phase;return;}
   if(d.reply&&!shown){replyRow=log(d.reply,'reply',null,null,'匠石 → '+(d.label||actor));shown=true;shownWords=d.reply;}
   if(d.type==='reply'){phase=shown?'回复已显示，正在完成本轮处理':'正在完成本轮处理';badge.textContent='已接收';$('text-status').textContent=phase;}
-  if(d.type==='complete'){if(shown)acknowledgeShownQuestion(d.activity_id,shownWords,replyRow);modelProgress(row,'已完成',true);if(d.timing&&timingSummary(d.timing)){modelHistory(row,'服务端耗时：'+timingSummary(d.timing));updateModelPanel(row);}detailLine(extra,(d.route==='self_reply'?'JEV直接回答，未进入主认知。':d.route==='control'?'入口判断结束，本轮未进入主认知。':d.jev_fallback?'入口判断失败后，已转交主认知处理。':'已进入主认知。')+(d.timing&&timingSummary(d.timing)?'\n'+timingSummary(d.timing):''));showActions(d.actions,replyRow);complete=true;badge.hidden=shown;badge.textContent=d.route==='self_reply'?'JEV直接回答':d.route==='control'?'未进入主认知':'已处理';phase=d.route==='self_reply'?'短时聊天，本轮未进入主流程和记忆写入。':(shown?'':'本轮已完成，未开口（'+d.mode+'）。')+(d.scene_write==='background'?'记忆在后台整理，可继续发送。':'');}
+  if(d.type==='complete'){if(shown)acknowledgeShownQuestion(d.activity_id,shownWords,replyRow,object_id);modelProgress(row,'已完成',true);if(d.timing&&timingSummary(d.timing)){modelHistory(row,'服务端耗时：'+timingSummary(d.timing));updateModelPanel(row);}detailLine(extra,(d.route==='self_reply'?'JEV直接回答，未进入主认知。':d.route==='control'?'入口判断结束，本轮未进入主认知。':d.jev_fallback?'入口判断失败后，已转交主认知处理。':'已进入主认知。')+(d.timing&&timingSummary(d.timing)?'\n'+timingSummary(d.timing):''));showActions(d.actions,replyRow);complete=true;badge.hidden=shown;badge.textContent=d.route==='self_reply'?'JEV直接回答':d.route==='control'?'未进入主认知':'已处理';phase=d.route==='self_reply'?'短时聊天，本轮未进入主流程和记忆写入。':(shown?'':'本轮已完成，未开口（'+d.mode+'）。')+(d.scene_write==='background'?'记忆在后台整理，可继续发送。':'');}
  }
  try{const r=await textRequest;if(!r.ok)throw Error(await r.text());
   if((r.headers.get('Content-Type')||'').includes('application/x-ndjson')){const reader=r.body.getReader(),decoder=new TextDecoder();let buffer='';while(true){const chunk=await reader.read();if(chunk.done)break;buffer+=decoder.decode(chunk.value,{stream:true});let end;while((end=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,end);buffer=buffer.slice(end+1);if(line.trim())eventReceived(JSON.parse(line));}}buffer+=decoder.decode();if(buffer.trim())eventReceived(JSON.parse(buffer));if(!complete)throw Error('连接中断，未收到处理完成确认');}

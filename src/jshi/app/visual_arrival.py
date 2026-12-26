@@ -1,6 +1,6 @@
 """Deliver a completed observation to the session that owns its capture."""
 import asyncio
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import json
 from time import monotonic, time
 
@@ -53,6 +53,8 @@ class FocusItem:
     extend_stale_ttl: bool = False
     summary: str = ''
     raw: object = None
+    route: str = field(default="", compare=False)
+    opportunities: tuple = field(default=(), compare=False, repr=False)
 
 
 async def prepare_scene_review(envelope, vision, subject_id, environment_scene, interaction_store):
@@ -81,6 +83,7 @@ class VisualArrival:
         self.space_dwell = getattr(getattr(visual,'config',None),'main_scene_seconds',30)
         self.review_interval = getattr(getattr(visual,'config',None),'recent_scene_seconds',90)
         self.return_face_wait = float(getattr(getattr(visual,'config',None),'return_face_wait_seconds',1.0))
+        self.sayhello = getattr(process, 'sayhello', None)
         self._loop = None
         self._last_live = None
         self._greeted_sessions = set()
@@ -137,6 +140,7 @@ class VisualArrival:
         named = [
             face for face in faces
             if face.get('face') and face.get('object_id') and not face.get('ambiguous')
+            and face.get('identity_status', 'confirmed') == 'confirmed'
         ]
         if len(faces) != 1 or len(named) != 1:
             return 'unknown', ''
@@ -229,34 +233,50 @@ class VisualArrival:
         seen[watch['id']] = (ver, monotonic(), count)
 
     def _next_ready_watch(self, session_id, *, mark_woken=True):
+        items = self._ready_watch_items(session_id)
+        if not items:
+            return None, '', ''
+        first = items[0]
+        if mark_woken:
+            self._mark_ready_watch_woken(session_id, first.raw)
+        return first.raw, first.text, first.fingerprint
+
+    def _ready_watch_items(self, session_id):
         organizer = getattr(self.visual, 'field_organizer', None)
         if organizer is None or not session_id:
-            return (None, '', '')
+            return []
         from jshi.situation.field_watches import ready_watches
         with organizer.store._transaction() as db:
             ready = ready_watches(db, self.subject_id, session_id)
-        if not ready:
-            return (None, '', '')
         sess, seen = getattr(self, '_woken_ready_watches', ('', {}))
         if sess != session_id:
             seen = {}
             self._woken_ready_watches = (session_id, seen)
+        items = []
         now_m = monotonic()
-        watch = None
-        attempt = 1
-        ver = 0.0
-        for cand in ready:
-            prev = seen.get(cand['id'])
-            ver = round(float(cand.get('updated_at') or 0.0), 3)
+        for watch in ready:
+            prev = seen.get(watch['id'])
+            ver = round(float(watch.get('updated_at') or 0.0), 3)
             if prev and prev[0] == ver and (now_m - prev[1]) < 15.0:
                 continue
             attempt = (prev[2] + 1) if (prev and len(prev) >= 3 and prev[0] == ver) else 1
-            watch = cand
-            break
-        if watch is None:
-            return (None, '', '')
-        if mark_woken:
-            self._mark_ready_watch_woken(session_id, watch)
+            if self.sayhello is not None and not self.sayhello.shadow_mode:
+                # Recover an existing field row if the listener was installed later.
+                from jshi.sayhello import SourceKind
+                if not self.sayhello.registry.get_by_source(self.subject_id, SourceKind.WATCH, f"W{watch['id']}"):
+                    self.sayhello.sync_watch_row(self.subject_id, session_id, watch)
+            owner = watch.get('owner')
+            profiles = getattr(self.process, 'profiles', None)
+            if (owner and self.sayhello and profiles and not profiles.get(owner)
+                    and callable(getattr(profiles, 'find_by_names', None))):
+                matches = profiles.find_by_names(owner)
+                if len(matches) == 1 and matches[0].status != 'rejected':
+                    watch = {**watch, 'audience_id': matches[0].object_id}
+            items.append(self._watch_focus(watch, ver, attempt))
+        return items
+
+    @staticmethod
+    def _watch_focus(watch, ver, attempt):
         notes = [p.get('note') for p in (watch.get('progress') or ()) if isinstance(p, dict) and p.get('note')]
         payload = {
             '留心编号': f'W{watch["id"]}',
@@ -272,7 +292,14 @@ class VisualArrival:
             + '\n先用新观察核对这个条件和已收集进展。'
               '条件未齐、进展矛盾、已经兑现或不便打断时选 quiet，仍需兑现且证据齐备时再自然接话。'
         )
-        return (watch, cue_text, f'field_watch:{watch["id"]}:{ver}:{attempt}')
+        summary = f"W{watch['id']}：{watch['goal']}"
+        if watch.get('condition'):
+            summary += f"（条件：{watch['condition']}）"
+        return FocusItem(
+            kind='watch', priority=80, text=cue_text, fingerprint=f'field_watch:{watch["id"]}:{ver}:{attempt}',
+            urgent=True, allow_observation_only=True, min_ttl=max(float(VISUAL_CONTACT_SECONDS), 20.0),
+            extend_stale_ttl=True, summary=summary, raw=watch,
+        )
 
     def _active_watch_companions(self, session_id):
         """Return brief summaries of active '留心中' watches to surface on instant return."""
@@ -293,7 +320,7 @@ class VisualArrival:
             summary = f"W{w['id']}：{goal}" + (f"（条件：{cond}）" if cond else '')
             items.append(FocusItem(
                 kind='watch_hint', priority=75, text='',
-                summary=summary, raw=None,
+                summary=summary, raw=w,
             ))
         return items
 
@@ -367,11 +394,11 @@ class VisualArrival:
         if loop is None or loop.is_closed():
             return
         try:
-            loop.call_soon_threadsafe(self._offer_field_question_from_latest, session_id)
+            loop.call_soon_threadsafe(lambda: loop.create_task(self._offer_field_question_from_latest(session_id)))
         except RuntimeError:
             pass
 
-    def _offer_field_question_from_latest(self, session_id):
+    async def _offer_field_question_from_latest(self, session_id):
         if self.busy():
             return
         session = self.captures.active
@@ -383,54 +410,96 @@ class VisualArrival:
         space_wakes = getattr(conversation, 'wakeups', None)
         if space_wakes is None or space_wakes.pending_contact():
             return
-        ready_watch, w_cue, w_fp = self._next_ready_watch(session_id, mark_woken=False)
-        last_live = getattr(self, '_last_live', None)
-        if w_cue:
-            env = scope = input_id = None
-            if last_live and time() - last_live[0]['captured'] <= max(VISUAL_CONTACT_SECONDS, 60):
-                env, scope, input_id = last_live
-            elif hasattr(self.store, 'input_observation'):
-                completed, _ = self.store.input_observation(self.subject_id)
-                if completed:
-                    env = completed
-                    scope = None
-                    input_id = f'watch-{ready_watch["id"]}-{int(time() * 1000)}'
-            if env is None:
+        candidates = await asyncio.to_thread(self._ready_watch_items, session_id)
+        last_live = self._last_live
+        if last_live and time() - last_live[0]['captured'] <= max(VISUAL_CONTACT_SECONDS, 60):
+            env, scope, input_id = last_live
+        elif candidates and hasattr(self.store, 'input_observation'):
+            env, _ = await asyncio.to_thread(self.store.input_observation, self.subject_id)
+            if not env:
                 return
-            if scope is None:
-                brief_scope = getattr(self.store, '_brief_scope', None)
-                if brief_scope:
-                    scope = brief_scope(self.subject_id, env['frame'])
-            space_wakes.offer(
-                'visual_contact', input_id, w_cue,
-                fingerprint=w_fp, snapshot=env['id'], ttl=max(float(VISUAL_CONTACT_SECONDS), 20.0),
-                scene_scope=(scope['field_stream'], scope['start_seq']) if scope else (),
-                urgent=True,
-            )
-            pending = getattr(space_wakes, 'pending', None)
-            if not isinstance(pending, dict) or getattr(pending.get('visual_contact'), 'description', None) == w_cue:
-                self._mark_ready_watch_woken(session_id, ready_watch)
+            scope = None
+            input_id = f'watch-{candidates[0].raw["id"]}-{int(time() * 1000)}'
+        else:
             return
-        if not last_live:
+        if scope is None and callable(getattr(self.store, '_brief_scope', None)):
+            scope = await asyncio.to_thread(self.store._brief_scope, self.subject_id, env['frame'])
+        primary, context, _ = await self._choose_focus(candidates, conversation, env, scope, allow_merge=False)
+        if primary is None and last_live and env is last_live[0]:
+            question = await self._question_focus(session_id)
+            if question:
+                primary, context, _ = await self._choose_focus([question], conversation, env, scope, allow_merge=False)
+        if (primary is None or session is not self.captures.active or not session.accepting
+                or conversation is not self.conversation() or self.busy() or space_wakes.pending_contact()
+                or last_live is not self._last_live):
             return
-        env, scope, input_id = last_live
-        if time() - env['captured'] > max(VISUAL_CONTACT_SECONDS, 60):
-            return
-        question, q_cue, q_fp = self._next_field_question(session_id, mark_seen=False)
-        if not q_cue:
-            return
-        if scope is None:
-            brief_scope = getattr(self.store, '_brief_scope', None)
-            if brief_scope:
-                scope = brief_scope(self.subject_id, env['frame'])
         space_wakes.offer(
-            'visual_contact', input_id, q_cue,
-            fingerprint=q_fp, snapshot=env['id'], ttl=float(VISUAL_CONTACT_SECONDS),
+            'visual_contact', input_id, context, fingerprint=primary.fingerprint, snapshot=env['id'],
+            ttl=max(float(VISUAL_CONTACT_SECONDS), primary.min_ttl), urgent=primary.urgent,
             scene_scope=(scope['field_stream'], scope['start_seq']) if scope else (),
+            route=primary.route, opportunities=primary.opportunities,
         )
         pending = getattr(space_wakes, 'pending', None)
-        if not isinstance(pending, dict) or getattr(pending.get('visual_contact'), 'description', None) == q_cue:
-            self._mark_field_question_seen(session_id, question)
+        if not isinstance(pending, dict) or getattr(pending.get('visual_contact'), 'description', None) == context:
+            if primary.kind == 'watch':
+                self._mark_ready_watch_woken(session_id, primary.raw)
+            else:
+                self._mark_field_question_seen(session_id, primary.raw)
+
+    async def _question_focus(self, session_id):
+        question, cue, fp = await asyncio.to_thread(self._next_field_question, session_id, mark_seen=False)
+        if question and cue:
+            return FocusItem(kind='question', priority=50, text=cue, fingerprint=fp,
+                             allow_observation_only=True, extend_stale_ttl=True, raw=question)
+
+    async def _choose_focus(self, candidates, conversation, environment, scope, *, allow_merge):
+        if self.sayhello is None:
+            return self._arbitrate_focus(candidates, allow_merge=allow_merge)
+        from jshi.sayhello import AudienceContext
+        from jshi.vision.evidence import confirmed_object_ids, frame_faces
+
+        session_id = getattr(conversation, 'session_id', '')
+        captured = environment['captured']
+        analysis = environment.get('analysis') or ()
+        frame = environment['frame']
+        present = (environment.get('field') or {}).get('presence_change') != 'not_detected'
+        fresh = present and 0 <= time() - captured <= VISUAL_CONTACT_SECONDS
+        ids = confirmed_object_ids(analysis, frame, captured) if fresh else ()
+        count = len(frame_faces(analysis, frame, captured)) if fresh else 0
+        if fresh:
+            for row in analysis:
+                if (row.get('module') == 'local_detection' and row.get('frame') == frame
+                        and row.get('observed_at') == captured and row.get('status') == 'completed'):
+                    count = max(count, (row.get('result') or {}).get('raw_person_count') or 0)
+        speaking = getattr(conversation, 'speech_active', None)
+        audience = AudienceContext(
+            channel='voice' if conversation is not None else 'web_text',
+            session_id=session_id, scene_scope=(scope['field_stream'], scope['start_seq']) if scope else (),
+            visible_person_count=count, identified_object_ids=ids, identity_confirmed=bool(ids),
+            unknown_person_present=count > len(ids),
+            user_speaking=bool(callable(speaking) and speaking()),
+            # Paused audio may be waiting for a *visual* resume signal.
+            # Only an actual user pause request is a social-timing constraint.
+            recently_paused=getattr(conversation, 'recently_paused', False) is True,
+            in_call_or_side_talk=getattr(conversation, 'in_call_or_side_talk', False) is True,
+        )
+        wakes = getattr(conversation, 'wakeups', None)
+        if (environment.get('reason') not in {'recall_image', 'observation_result'}
+                and wakes is not None and captured >= getattr(wakes, 'audience_at', 0.)):
+            wakes.audience, wakes.audience_at = audience, captured
+        if not candidates:
+            return None, '', ()
+        result = await asyncio.to_thread(
+            self.sayhello.arbitrate_visual_focus, self.subject_id, candidates, allow_merge=allow_merge,
+            session_id=session_id, scene_scope=audience.scene_scope, audience=audience,
+        )
+        if not result[0] and audience.user_speaking:
+            # Preserve a co-occurring gesture for the current speech judgment only.
+            # It must not become a delayed autonomous greeting or carry any watch.
+            cue = next((item for item in candidates if item.kind == 'instant'), None)
+            if cue:
+                return replace(cue, route='speech_only'), cue.text, ()
+        return result
 
     def _new_review_sample(self, snapshot):
         from jshi.vision.jev_field import current_sample_material, has_current_observation, jev_field
@@ -586,6 +655,7 @@ class VisualArrival:
         # Only that case reads the conversation early; other deliveries keep the
         # original number of lookups.
         returning = False
+        already_greeted = False
         if presence_change in ('detected', 'recognized_again'):
             conversation_now = self.conversation()
             returning = bool(getattr(conversation_now, 'wakeups', None) or self.text_wakes)
@@ -615,8 +685,8 @@ class VisualArrival:
                         self._cancel_return_window()
                         self._mark_return_dispatched(rkey)
                     elif (monotonic() - dispatched.get(rkey, -1e9)) < VISUAL_CONTACT_SECONDS:
-                        # Same return episode already dispatched by the fallback timer; avoid double greeting.
-                        return
+                        # Keep the later face evidence and targeted reminders, not a second greeting.
+                        already_greeted = True
                     else:
                         self._mark_return_dispatched(rkey)
         if returning:
@@ -641,10 +711,10 @@ class VisualArrival:
         envelope = visual_envelope(environment, received_at_ms=time() * 1000)
         observation, = envelope.current_utterances
         live_observation = environment.get('reason') not in {'recall_image', 'observation_result'}
-        cue = visual_cue(environment) if live_observation else ''
+        cue = visual_cue(environment) if live_observation and not already_greeted else ''
         scope = None
         conversation = self.conversation()
-        if returning and conversation is not None and callable(getattr(conversation, 'record', None)):
+        if returning and not already_greeted and conversation is not None and callable(getattr(conversation, 'record', None)):
             conversation.record('person_return_cue', {
                 'frame': environment.get('frame'),
                 'captured': environment.get('captured'),
@@ -654,6 +724,9 @@ class VisualArrival:
         # Loss of a visible person can invalidate an answer being prepared.
         # The original measurement has already entered the recognition field.
         if (environment.get('field') or {}).get('presence_change') == 'not_detected':
+            self._last_live = None
+            if self.sayhello is not None:
+                await self._choose_focus((), conversation, environment, None, allow_merge=False)
             work = getattr(conversation, 'slow_work', None)
             if not work or not work.active():
                 return
@@ -709,7 +782,7 @@ class VisualArrival:
                 urgent=bool(returning), presence_change=bool(presence),
             ))
 
-        if independent and space_wakes is not None and self.space_review.due(
+        if independent and not already_greeted and space_wakes is not None and self.space_review.due(
                 scope, environment, dwell=self.space_dwell, horizon=self.review_interval):
             feedback = getattr(conversation, 'interaction_feedback', None)
             asked_here = [q for q in feedback.snapshot()['questions']
@@ -730,53 +803,39 @@ class VisualArrival:
         if (live_observation and conversation and space_wakes is not None
                 and presence != 'not_detected'
                 and (returning or not space_wakes.pending_contact())):
-            ready_watch, w_cue, w_fp = await asyncio.to_thread(
-                self._next_ready_watch, getattr(conversation, 'session_id', ''), mark_woken=False
-            )
-            if w_cue and ready_watch is not None:
-                w_summary = f"W{ready_watch['id']}：{ready_watch['goal']}"
-                if ready_watch.get('condition'):
-                    w_summary += f"（条件：{ready_watch['condition']}）"
-                candidates.append(FocusItem(
-                    kind='watch', priority=80, text=w_cue, fingerprint=w_fp,
-                    urgent=True, allow_observation_only=True,
-                    min_ttl=max(float(VISUAL_CONTACT_SECONDS), 20.0),
-                    extend_stale_ttl=True, summary=w_summary, raw=ready_watch,
-                ))
-            elif returning:
+            ready = await asyncio.to_thread(self._ready_watch_items, getattr(conversation, 'session_id', ''))
+            candidates.extend(ready)
+            if not ready and returning and (self.sayhello is None or self.sayhello.shadow_mode):
                 hints = await asyncio.to_thread(
                     self._active_watch_companions, getattr(conversation, 'session_id', ''),
                 )
                 candidates.extend(hints)
 
-        has_high_priority = any(c.kind in ('instant', 'watch') for c in candidates)
-        has_space = any(c.kind == 'space' for c in candidates)
-        if (live_observation and not has_high_priority and not has_space
-                and conversation and space_wakes is not None and not space_wakes.pending_contact()):
-            field_question, q_cue, q_fp = await asyncio.to_thread(
-                self._next_field_question, getattr(conversation, 'session_id', ''), mark_seen=False
-            )
-            if q_cue and field_question is not None:
-                candidates.append(FocusItem(
-                    kind='question', priority=50, text=q_cue, fingerprint=q_fp,
-                    allow_observation_only=True, extend_stale_ttl=True, raw=field_question,
-                ))
-
-        if (live_observation and not candidates
-                and conversation and space_wakes is not None and not space_wakes.pending_contact()):
-            g_cue, g_fp = await asyncio.to_thread(self._initial_greeting_cue, conversation, environment)
-            if g_cue:
-                candidates.append(FocusItem(
-                    kind='initial_greeting', priority=90, text=g_cue, fingerprint=g_fp,
-                    allow_observation_only=True, extend_stale_ttl=True,
-                ))
-
-        if live_observation:
+        if live_observation and (not self._last_live or environment['captured'] >= self._last_live[0]['captured']):
             self._last_live = (environment, scope, envelope.input_id)
 
-        primary, context, merged = self._arbitrate_focus(
-            candidates, allow_merge=(presence != 'not_detected'),
+        primary, context, merged = await self._choose_focus(
+            candidates, conversation, environment, scope, allow_merge=(presence != 'not_detected'),
         )
+        # A reminder for someone else must not suppress a question or the
+        # ordinary first greeting for the person who actually arrived.
+        if (primary is None and live_observation and not already_greeted and not returning
+                and presence != 'not_detected' and conversation and space_wakes is not None
+                and not space_wakes.pending_contact() and not any(c.kind == 'instant' for c in candidates)):
+            fallback = await self._question_focus(getattr(conversation, 'session_id', ''))
+            if fallback is None:
+                cue, fp = await asyncio.to_thread(self._initial_greeting_cue, conversation, environment)
+                if cue:
+                    fallback = FocusItem(kind='initial_greeting', priority=90, text=cue, fingerprint=fp,
+                                         allow_observation_only=True, extend_stale_ttl=True)
+            if fallback:
+                candidates.append(fallback)
+                primary, context, merged = await self._choose_focus(
+                    [fallback], conversation, environment, scope, allow_merge=False,
+                )
+        if already_greeted and not primary:
+            self.process.note_entry_background(self.subject_id, observation)
+            return
         if observation_only and (primary is None or not primary.allow_observation_only):
             return
         if primary is not None and session and session is self.captures.active and session.accepting:
@@ -795,9 +854,10 @@ class VisualArrival:
                 transition = {'presence_change': True} if primary.presence_change else {}
                 is_urgent = primary.urgent or any(m.urgent for m in merged)
                 watch_urgent = {'urgent': True} if is_urgent else {}
+                routing = dict(route=primary.route, opportunities=primary.opportunities) if primary.route else {}
                 wakes.offer('visual_contact', envelope.input_id, context,
                             fingerprint=primary.fingerprint, snapshot=environment['id'], ttl=ttl,
-                            **transition, **watch_urgent,
+                            **routing, **transition, **watch_urgent,
                             scene_scope=(scope['field_stream'], scope['start_seq']) if scope else ())
                 pending = getattr(wakes, 'pending', None)
                 accepted = (
@@ -829,7 +889,7 @@ class VisualArrival:
         # down the generic perception path would wake the subject a second time.
         field = environment.get('field') or {}
         review_evidence = field.get('initiative') is not None and (field.get('contact') or field.get('next_check'))
-        if live_observation and (primary is not None or review_evidence):
+        if live_observation and (primary is not None or review_evidence or (self.sayhello and candidates)):
             self.process.note_entry_background(self.subject_id, observation)
         elif conversation is not None:
             conversation.enqueue_turn(envelope)
@@ -841,22 +901,5 @@ class VisualArrival:
     @staticmethod
     def _arbitrate_focus(candidates, *, allow_merge=True):
         """Select the highest-priority focus and merge at most one ready watch companion."""
-        if not candidates:
-            return (None, '', ())
-        ordered = sorted(candidates, key=lambda c: c.priority, reverse=True)
-        primary = ordered[0]
-        merged = []
-        context = primary.text
-        if allow_merge and primary.kind in ('instant', 'initial_greeting'):
-            for cand in ordered[1:]:
-                if cand.kind in ('watch', 'watch_hint') and cand.summary:
-                    merged.append(cand)
-                    label = '【顺带一并关注的留心事项】' if cand.kind == 'watch' else '【留心中待核对事项】'
-                    hint_tail = (
-                        '\n若时机自然，可在本次回应中顺带一起处理，不必拆成两次开口。'
-                        if cand.kind == 'watch'
-                        else '\n该项仍在评估中；结合本次回归与条件判断，若条件已满足可顺带一起提醒，否则只正常打招呼。'
-                    )
-                    context = primary.text + '\n' + label + cand.summary + hint_tail
-                    break
-        return (primary, context, tuple(merged))
+        from jshi.sayhello.visual import compose_focus
+        return compose_focus(sorted(candidates, key=lambda c: c.priority, reverse=True), allow_merge)

@@ -815,11 +815,12 @@ class SubjectTurnMixin:
                               "disposition": "deferred" if response.response_plan.unsaid_text() else "answered",
                               "evidence": response.response_plan.verbal_text(),
                               "work_complete": True} for task_id in consumed)
-        if current.audio_delivery or turn.silent_operation:
-            # Generated text is not yet delivered speech. The voice host can
-            # confirm answered items once the player finishes the full reply.
+        page_delivery = turn.envelope and turn.envelope.session_id in {'web-initiative', 'web-text'}
+        if current.audio_delivery or page_delivery or turn.silent_operation:
+            # The host confirms only evidence actually played or displayed.
             handling = tuple({**item, "disposition": "deferred", "work_complete": False,
-                              "reason": "silent_operation_not_delivered" if turn.silent_operation else "awaiting_voice_delivery"}
+                              "reason": ("silent_operation_not_delivered" if turn.silent_operation else
+                                         "awaiting_page_display" if page_delivery else "awaiting_voice_delivery")}
                              if item.get("disposition") == "answered" else item for item in handling)
         if turn.action_allowed is not None and not turn.action_allowed():
             handling, consumed = (), ()
@@ -845,7 +846,7 @@ class SubjectTurnMixin:
             acquaintance_store(self).provenance(subject_id,turn.activity.id,
                 [item['input_id'] for item in current.input_items if item.get('input_id')])
         if hasattr(self.tool_service, 'work_index'):
-            if current.audio_delivery and response.response_plan.verbal_text():
+            if current.audio_delivery or page_delivery:
                 self.tool_service.work_index.attempt_notices(handled_ids)
             else:
                 self.tool_service.work_index.acknowledge_notices(handled_ids)

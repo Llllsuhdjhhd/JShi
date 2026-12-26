@@ -170,6 +170,7 @@ class ResponseItem:
     channel: str  # verbal | embodied
     text: str = ""
     target_ids: tuple[str, ...] = ()
+    matter_ids: tuple[str, ...] = ()
 
 
 # 片场里未说出口念头的固定前缀（程序追加；提示词同文）。

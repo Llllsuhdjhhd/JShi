@@ -23,6 +23,23 @@ const ctx=vm.createContext({document:{getElementById:node,createElement:()=>new 
 });
 require('./helpers/browser_environment.cjs')(ctx);
 vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1],ctx);
+{
+  const originalFetch=ctx.fetch,originalFrame=ctx.requestAnimationFrame,receipts=[];
+  let paint;
+  ctx.requestAnimationFrame=callback=>{paint=callback;};
+  ctx.fetch=async(url,request)=>receipts.push([url,JSON.parse(request.body)]);
+  node('text-person').value='A';
+  const show=()=>vm.runInContext("acknowledgeShownQuestion('event','提醒',{isConnected:true},'A')",ctx);
+  show();
+  node('text-person').value='B';
+  paint();
+  assert.equal(receipts.length,0);
+  node('text-person').value='A';
+  show();paint();
+  assert.deepEqual(receipts,[['/question-displayed',{activity_id:'event',text:'提醒',object_id:'A'}]]);
+  node('text-person').value='';
+  ctx.fetch=originalFetch;ctx.requestAnimationFrame=originalFrame;
+}
 assert.match(html, /<details id="situation-more" hidden><summary>更多现场线索<\/summary>/);
 vm.runInContext(`const situationView={revision:1,fields:[{group:'本次现场线索',name:'所处空间',value:'展厅'}],
   detail_fields:[{group:'本次会话较早所见',name:'交往',value:'有人递来图纸'}],questions:[]};renderSituation(situationView);`,ctx);
