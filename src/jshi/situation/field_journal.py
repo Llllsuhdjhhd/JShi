@@ -1,6 +1,7 @@
 """Durable evidence, versioned facts, and request-local views. All writes use the subject DB."""
 
 import json
+import logging
 import re
 from hashlib import sha256
 from time import time
@@ -121,8 +122,260 @@ def initialize(db):
         db.executemany("update field_profiles set active=0 where id=?", [(pid,) for pid in polluted])
 
 
+def _has_table(db, name):
+    return bool(db.execute("select 1 from sqlite_master where type='table' and name=?", (name,)).fetchone())
+
+
+def _protected_frames(db):
+    """Collect frame references that must never be evicted from the field pixel pool."""
+    protected = set()
+    if _has_table(db, 'field_place_views'):
+        for subj, frame in db.execute('select subject, frame from field_place_views'):
+            if frame:
+                protected.add((subj, frame))
+    if _has_table(db, 'field_portrait_jobs'):
+        for subj, frame in db.execute('select subject, frame from field_portrait_jobs'):
+            if frame:
+                protected.add((subj, frame))
+    if _has_table(db, 'field_place_evidence'):
+        for subj, raw in db.execute('select subject, originals from field_place_evidence'):
+            try:
+                items = json.loads(raw or '[]')
+            except (TypeError, ValueError):
+                continue
+            for item in items:
+                if isinstance(item, dict) and item.get('frame'):
+                    protected.add((subj, item['frame']))
+    protected_inputs = set()
+    if _has_table(db, 'field_place_assignments'):
+        for subj, ident in db.execute('select subject, input_id from field_place_assignments'):
+            protected_inputs.add((subj, ident))
+    if _has_table(db, 'field_place_statements'):
+        for subj, ident in db.execute(
+            'select subject, target from field_place_statements where target is not null'
+        ):
+            protected_inputs.add((subj, ident))
+    if _has_table(db, 'field_place_offers'):
+        for subj, ident in db.execute(
+            'select subject, target from field_place_offers where target is not null'
+        ):
+            protected_inputs.add((subj, ident))
+    if _has_table(db, 'field_experiences') and _has_table(db, 'field_profiles'):
+        for subj, raw in db.execute(
+            """select p.subject, e.basis from field_experiences e
+               join field_profiles p on p.id=e.profile where e.active=1"""
+        ):
+            try:
+                for ident in json.loads(raw or '[]'):
+                    if type(ident) is int:
+                        protected_inputs.add((subj, ident))
+            except (TypeError, ValueError):
+                continue
+    if _has_table(db, 'field_facts'):
+        for subj, raw in db.execute('select subject, sources from field_facts where active=1'):
+            try:
+                for ident in json.loads(raw or '[]'):
+                    if type(ident) is int:
+                        protected_inputs.add((subj, ident))
+            except (TypeError, ValueError):
+                continue
+    if _has_table(db, 'field_inputs'):
+        latest_sessions = {
+            subj: sess
+            for subj, sess in db.execute(
+                """select subject, session from field_inputs fi
+                   where not exists(
+                       select 1 from field_inputs newer
+                       where newer.subject=fi.subject and (newer.received, newer.id)>(fi.received, fi.id)
+                   )"""
+            )
+        }
+        review_inputs = set()
+        if _has_table(db, 'field_review_items') and _has_table(db, 'field_versions'):
+            for subj, version, idx in db.execute(
+                """select subject, version, change_idx from field_review_items
+                   where status in ('待处理','失败待复核','待补证')"""
+            ):
+                row = db.execute(
+                    'select changes from field_versions where subject=? and version=?',
+                    (subj, version),
+                ).fetchone()
+                if not row:
+                    continue
+                try:
+                    changes = json.loads(row[0] or '[]')
+                    if 0 <= idx < len(changes):
+                        for ident in changes[idx].get('依据', ()):
+                            if type(ident) is int:
+                                review_inputs.add((subj, ident))
+                except (TypeError, ValueError):
+                    continue
+        protected_inputs.update(review_inputs)
+        max_captured = {}
+        for subj, cap in db.execute('select subject, max(captured) from field_inputs group by subject'):
+            if cap is not None:
+                max_captured[subj] = float(cap)
+        for ident, subj, sess, cap, done, meta_raw in db.execute(
+            'select id, subject, session, captured, done, meta from field_inputs'
+        ):
+            is_protected = (
+                not done
+                or (subj, ident) in protected_inputs
+                or sess == latest_sessions.get(subj)
+                or (subj in max_captured and cap >= max_captured[subj] - 7200.0)
+            )
+            if not is_protected:
+                continue
+            try:
+                meta = json.loads(meta_raw or '{}')
+            except (TypeError, ValueError):
+                continue
+            for ref in (meta.get('sample_frame'), *(meta.get('evidence') or ())):
+                if isinstance(ref, str) and ref:
+                    protected.add((subj, ref))
+    if _has_table(db, 'field_place_observations'):
+        latest_obs_sessions = {
+            subj: sess
+            for subj, sess in db.execute(
+                """select subject, session from field_place_observations o
+                   where not exists(
+                       select 1 from field_place_observations newer
+                       where newer.subject=o.subject and (newer.captured, newer.input_id)>(o.captured, o.input_id)
+                   )"""
+            )
+        }
+        max_obs = {
+            subj: float(cap)
+            for subj, cap in db.execute('select subject, max(captured) from field_place_observations group by subject')
+            if cap is not None
+        }
+        for subj, sess, ident, frame, cap in db.execute(
+            'select subject, session, input_id, frame, captured from field_place_observations'
+        ):
+            if not frame:
+                continue
+            if (
+                sess == latest_obs_sessions.get(subj)
+                or (subj in max_obs and cap >= max_obs[subj] - 7200.0)
+                or (subj, ident) in protected_inputs
+            ):
+                protected.add((subj, frame))
+    return protected
+
+
+def _reclaim_unreferenced_pixels(db, needed, limit):
+    """Evict oldest unreferenced pixels from finished sessions when the cap is reached."""
+    used = db.execute('SELECT bytes FROM field_pixel_usage').fetchone()[0]
+    cushion = min(limit // 8, 8 * 1024 * 1024)
+    target = max(0, limit - needed - cushion)
+    if used <= target:
+        return 0
+    protected = _protected_frames(db)
+    protected_hashes = set()
+    candidates = []
+    obs_time = {}
+    if _has_table(db, 'field_place_observations'):
+        for subj, frame, cap in db.execute(
+            'select subject, frame, min(captured) from field_place_observations group by subject, frame'
+        ):
+            obs_time[(subj, frame)] = float(cap or 0.0)
+    if _has_table(db, 'field_inputs'):
+        for subj, cap, meta_raw in db.execute('select subject, captured, meta from field_inputs'):
+            try:
+                frame = json.loads(meta_raw or '{}').get('sample_frame')
+            except (TypeError, ValueError):
+                frame = None
+            if frame:
+                key = (subj, frame)
+                prev = obs_time.get(key)
+                if prev is None or float(cap or 0.0) < prev:
+                    obs_time[key] = float(cap or 0.0)
+    for rowid, subj, frame, digest in db.execute(
+        'select rowid, subject, frame, hash from field_frames'
+    ).fetchall():
+        if (subj, frame) in protected:
+            protected_hashes.add(digest)
+        else:
+            candidates.append((obs_time.get((subj, frame), 0.0), rowid, subj, frame, digest))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    sizes = {
+        digest: size
+        for digest, size in db.execute('select hash, length(data) from field_pixels')
+    }
+    evict_frames = []
+    evict_hashes = set()
+    freed = 0
+    for _, _, subj, frame, digest in candidates:
+        if digest in protected_hashes:
+            continue
+        evict_frames.append((subj, frame))
+        if digest not in evict_hashes:
+            evict_hashes.add(digest)
+            freed += sizes.get(digest, 0)
+        if used - freed <= target:
+            break
+    if not evict_frames:
+        return 0
+    db.executemany('delete from field_frames where subject=? and frame=?', evict_frames)
+    # Also drop any remaining unreferenced frame aliases pointing at evicted hashes
+    # before deleting pixel blobs, only for hashes confirmed not protected.
+    removed = 0
+    for digest in evict_hashes:
+        if not db.execute('select 1 from field_frames where hash=? limit 1', (digest,)).fetchone():
+            cur = db.execute('delete from field_pixels where hash=?', (digest,))
+            if cur.rowcount:
+                removed += sizes.get(digest, 0)
+    return removed
+
+
+def backfill_pixels(db, subject, frames, original_reader):
+    """Read missing, non-withdrawn originals back from the vision store into field_pixels."""
+    unique = [f for f in dict.fromkeys(frames) if isinstance(f, str) and f]
+    if not unique:
+        return []
+    withdrawn = set()
+    if _has_table(db, 'withdrawn_frames'):
+        withdrawn = {
+            r[0]
+            for r in db.execute(
+                'select frame from withdrawn_frames where subject=? and frame in (select value from json_each(?))',
+                (subject, pack(unique)),
+            )
+        }
+    present = {
+        r[0]
+        for r in db.execute(
+            """select f.frame from field_frames f join field_pixels p on p.hash=f.hash
+               where f.subject=? and f.frame in (select value from json_each(?))""",
+            (subject, pack(unique)),
+        )
+    }
+    missing = [f for f in unique if f not in present and f not in withdrawn]
+    if not missing or not original_reader:
+        return [f for f in unique if f not in present]
+    recovered = {}
+    for frame in missing:
+        try:
+            data = original_reader(subject, frame)
+        except Exception:
+            data = None
+        if data:
+            recovered[frame] = data
+    if recovered:
+        save_pixels(db, subject, recovered)
+    still_present = {
+        r[0]
+        for r in db.execute(
+            """select f.frame from field_frames f join field_pixels p on p.hash=f.hash
+               where f.subject=? and f.frame in (select value from json_each(?))""",
+            (subject, pack(unique)),
+        )
+    }
+    return [f for f in unique if f not in still_present]
+
+
 def save_pixels(db, subject, frames):
-    """Cap new evidence, never delete a shared image to make room for another."""
+    """Cap new evidence, reclaiming unreferenced history before refusing a new image."""
     import os
     if not frames:
         return
@@ -144,8 +397,16 @@ def save_pixels(db, subject, frames):
             continue
         digest = sha256(image).hexdigest()
         if not db.execute("SELECT 1 FROM field_pixels WHERE hash=?", (digest,)).fetchone():
-            if db.execute("SELECT bytes FROM field_pixel_usage").fetchone()[0] + len(image) > limit:
+            used = db.execute("SELECT bytes FROM field_pixel_usage").fetchone()[0]
+            if used + len(image) > limit:
+                _reclaim_unreferenced_pixels(db, len(image), limit)
+                used = db.execute("SELECT bytes FROM field_pixel_usage").fetchone()[0]
+            if used + len(image) > limit:
                 db.execute("UPDATE field_pixel_usage SET rejected=rejected+1")
+                logging.getLogger(__name__).warning(
+                    'field_pixels 已达上限（%s/%s 字节），回收后仍无法写入新原图 %s（%s 字节）',
+                    used, limit, frame, len(image),
+                )
                 continue
             db.execute('INSERT OR IGNORE INTO field_pixels VALUES(?,?)', (digest, image))
         db.execute('INSERT OR IGNORE INTO field_frames VALUES(?,?,?)', (subject, frame, digest))
@@ -1345,9 +1606,10 @@ def _remember_identity_claim(db, subject, session, fact_id, item, cited=()):
 
 
 def _remember_late_introduction(db, subject, session, fact, item, cited):
-    """Keep an introduction from a delayed batch without updating today's person or linking their face."""
+    """Keep a self-report or introduction from a delayed batch without updating today's pose or linking a face."""
+    source = (item.get('称呼来源') or '').strip()
     name = (item.get('称呼') or '').strip()
-    if not name or name == (item.get('介绍人') or '').strip():
+    if not name or (source != '自述' and name == (item.get('介绍人') or '').strip()):
         return
     statements = []
     for row in cited:
@@ -1361,12 +1623,12 @@ def _remember_late_introduction(db, subject, session, fact, item, cited):
         return
     statement = statements[0]
     # Recheck after the whole batch. A later dialogue about that person, a
-    # withdrawal or an existing decision takes precedence over this old turn.
+    # withdrawal or an existing identical name claim takes precedence over this old turn.
     if not db.execute(
         """select 1 from field_facts f
            where f.id=? and f.subject=? and f.session=? and active=1 and kind='人物现况'
            and not exists (select 1 from field_identity_claims c
-               where c.subject=f.subject and c.session=f.session and c.kind='person' and (c.fact=f.id or c.name=?))""",
+               where c.subject=f.subject and c.session=f.session and c.kind='person' and c.name=?)""",
         (fact, subject, session, name),
     ).fetchone():
         return
@@ -1674,7 +1936,7 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                         continue
                 if not current['active'] or stamp < current['captured'] or (later_sighting and not can_fill):
                     if (current['active'] and current['kind'] == '人物现况' and op in ('刷新', '修正', '补充')
-                            and item.get('称呼来源') == '他人介绍'):
+                            and item.get('称呼来源') in ('他人介绍', '自述')):
                         late_introductions.append((target['id'], item, cited))
                     receipt[-1]['处置'] = '补记当时'
                     changes.append(

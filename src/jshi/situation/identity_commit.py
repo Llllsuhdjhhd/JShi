@@ -26,8 +26,8 @@ def guard(claim, decision, codes):
     """Raise ValueError when the decision contradicts evidence the program already has."""
     evidence = _loads(claim.get('evidence'), {})
     speaker = statement_speaker(evidence)
-    # An identified introducer is not necessarily a voiceprint match.
-    recognized = (speaker if evidence.get('speaker_status') == 'recognized'
+    # An identified introducer is not necessarily a confirmed/voiceprint match.
+    recognized = (speaker if evidence.get('speaker_status') in ('recognized', 'confirmed')
                   and claim.get('kind') == 'person' and claim.get('source') == '自述' else '')
     choice = decision.get('决定')
     target = _target_id(decision, codes)
@@ -90,7 +90,7 @@ def _promote(repo, profile, claim):
     return False
 
 
-def apply(db, repo, decisions, claims, codes, *, bind_face=None, acquaintance=None, subject=''):
+def apply(db, repo, decisions, claims, codes, *, bind_face=None, acquaintance=None, subject='', deferred_writes=None):
     """Execute accepted decisions. A guard failure is recorded on that claim and does not raise out."""
     by_code = {c['code']: c for c in claims}
     done = {}
@@ -118,7 +118,8 @@ def apply(db, repo, decisions, claims, codes, *, bind_face=None, acquaintance=No
         try:
             if claim.get('kind') == 'person':
                 result = _apply_person(db, repo, claim, decision, codes, bind_face=bind_face,
-                                        acquaintance=acquaintance, subject=subject)
+                                        acquaintance=acquaintance, subject=subject,
+                                        deferred_writes=deferred_writes)
             else:
                 result = _apply_place(db, claim, decision, codes)
         except ValueError as exc:
@@ -131,8 +132,9 @@ def apply(db, repo, decisions, claims, codes, *, bind_face=None, acquaintance=No
     return done
 
 
-def _apply_person(db, repo, claim, decision, codes, *, bind_face, acquaintance, subject):
+def _apply_person(db, repo, claim, decision, codes, *, bind_face, acquaintance, subject, deferred_writes=None):
     spelling = (decision.get('写法') or claim.get('name') or '').strip()
+    similar_to_verified = ''
     if decision.get('决定') == '新建':
         profile = repo.create(ObjectProfile(
             object_id=new_object_id(), label=spelling or claim['name'], source='field_identity', status='provisional',
@@ -143,15 +145,34 @@ def _apply_person(db, repo, claim, decision, codes, *, bind_face, acquaintance, 
         if not object_id:
             raise ValueError('对应已有缺少档案代号。')
         profile = repo.get(object_id)
-        if profile and spelling and spelling != profile.label and spelling not in profile.aliases:
-            repo.add_alias(object_id, spelling)
-            profile = repo.get(object_id)
+        # Do not solidify an ASR homophone (e.g. "陆兴" vs verified "陆信") as
+        # a confirmed alias on an existing person; route it to spelling review.
+        if (profile and spelling and claim.get('source') == '自述'
+                and acquaintance is not None and spelling != profile.label and spelling not in profile.aliases):
+            ctx = acquaintance.context(subject or claim['subject'], object_id)
+            verified = (ctx.get('confirmed_name_spelling') or '').strip()
+            if verified and spelling != verified:
+                from jshi.recognition.name_sound import similar_spoken_name
+                if similar_spoken_name(verified, spelling):
+                    similar_to_verified = verified
+        if (profile and spelling and not similar_to_verified
+                and spelling != profile.label and spelling not in profile.aliases):
+            if deferred_writes is not None:
+                deferred_writes.append(lambda oid=object_id, sp=spelling: repo.add_alias(oid, sp))
+            else:
+                repo.add_alias(object_id, spelling)
+                profile = repo.get(object_id)
     if acquaintance is not None and spelling and claim.get('session'):
-        acquaintance.record_name_claim(
+        recorded_name = spelling if similar_to_verified else (profile.label if profile else spelling)
+        claim_args = (
             subject or claim['subject'], claim['session'], f"field-identity-{claim['id']}",
-            profile.label if profile else spelling, spelling, 'field_identity',
-            person=object_id, certainty='possible',
+            recorded_name, spelling, 'field_identity',
         )
+        claim_kwargs = {'person': object_id, 'certainty': 'possible'}
+        if deferred_writes is not None:
+            deferred_writes.append(lambda a=claim_args, kw=claim_kwargs: acquaintance.record_name_claim(*a, **kw))
+        else:
+            acquaintance.record_name_claim(*claim_args, **claim_kwargs)
     bound = []
     for face in decision.get('绑定面孔') or []:
         info = (codes.get('faces') or {}).get(face) or {}
@@ -162,7 +183,10 @@ def _apply_person(db, repo, claim, decision, codes, *, bind_face, acquaintance, 
     promoted = False
     if bound or (profile and any(c.kind == 'voiceprint' for c in profile.carriers)):
         if claim.get('source') in ('自述', '他人介绍'):
-            repo.update_status(object_id, 'confirmed')
+            if deferred_writes is not None:
+                deferred_writes.append(lambda oid=object_id: repo.update_status(oid, 'confirmed'))
+            else:
+                repo.update_status(object_id, 'confirmed')
             promoted = True
     return {'object_id': object_id, '绑定面孔': bound, '已确认': promoted}
 

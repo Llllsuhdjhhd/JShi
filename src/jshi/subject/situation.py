@@ -228,6 +228,15 @@ def inspect_unattached_sample(process, current, sample):
     for row in (*state.get('current_view', ()), *state.get('earlier_views', ())):
         if row.get('frame') == anchor and row.get('independent') is True and row.get('text'):
             return current
+    # Reuse a very recent independent single-frame view (<=3s) unless the frame
+    # reports a major scene change, avoiding a duplicate synchronous 4B call.
+    if visual.get('change_degree') != 'major':
+        sample_at = sample.get('captured') or 0
+        for row in state.get('current_view', ()):
+            row_at = row.get('captured') or 0
+            if (row.get('independent') is True and row.get('text')
+                    and row_at > 0 and 0 <= sample_at - row_at <= 3.0):
+                return current
     inspect = getattr(process.vision, 'inspect_sample', None)
     if not inspect:
         return current

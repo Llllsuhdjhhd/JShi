@@ -268,10 +268,13 @@ def _claim_codes(claims, repo):
         speaker = statement_speaker(evidence)
         if claim['kind'] == 'person':
             candidates = list(evidence.get('name_candidates') or name_candidates(repo, claim.get('name')))
-            if speaker and evidence.get('speaker_status') == 'recognized' and claim['source'] == '自述' and repo is not None:
+            if speaker and evidence.get('speaker_status') in ('recognized', 'confirmed') and claim['source'] == '自述' and repo is not None:
                 known = repo.get(speaker)
                 if known:
-                    candidates.insert(0, {'object_id': speaker, 'label': known.label, '方式': '本句发言人'})
+                    entry = {'object_id': speaker, 'label': known.label, '方式': '本句发言人'}
+                    if known.aliases:
+                        entry['凭据'] = '已有别名：' + '、'.join(known.aliases)
+                    candidates.insert(0, entry)
         for cand in candidates:
             if speaker and claim['source'] == '他人介绍' and cand['object_id'] == speaker:
                 continue
@@ -321,7 +324,7 @@ def _review_sources(versions, sources):
                      for i, row in sources.items() if i in used}
 
 
-def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=None, preferred_lane=''):
+def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=None, preferred_lane='', original=None, acquaintance=None):
     with store._transaction(write=True) as db:
         # Durable intake must keep up even while an identity is under review.
         archive.enroll(db, subject)
@@ -332,7 +335,7 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
                     archive.page(db, subject, max_items or REVIEW_BATCH_LIMIT, preferred_lane=preferred_lane))
     if claims:
         try:
-            return _identify(store, subject, ask, claims, profile_repo, bind_face)
+            return _identify(store, subject, ask, claims, profile_repo, bind_face, acquaintance=acquaintance)
         except (ValueError, RuntimeError, OSError) as exc:
             # Keep the claims intact and allow unrelated text jobs on the next pass.
             with store._transaction(write=True) as db:
@@ -343,8 +346,8 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
         return place_evidence.review(store, subject, ask)
     try:
         if jobs[0]['lane'] == 'portrait':
-            return _portrait(store, subject, ask, jobs[0])
-        return _review_page(store, subject, ask, jobs)
+            return _portrait(store, subject, ask, jobs[0], original=original)
+        return _review_page(store, subject, ask, jobs, original=original)
     except (ValueError, RuntimeError) as exc:
         from jshi.models.mlx_scheduler import LocalQueueBusy
         from jshi.models.routing import ProviderFailure
@@ -354,7 +357,7 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
         archive.split_or_isolate(store, jobs, exc)
 
 
-def _identify(store, subject, ask, claims, repo, bind_face):
+def _identify(store, subject, ask, claims, repo, bind_face, *, acquaintance=None):
     from . import identity_commit
     packed, codes = _claim_codes(claims, repo)
     block = protocol.identity_schema([k for k, _ in packed], codes['profiles'], codes['faces'], codes['places'])
@@ -364,16 +367,27 @@ def _identify(store, subject, ask, claims, repo, bind_face):
          '上次未采纳的原因': c.get('last_error') or ''} for key, c in packed]}
     answer = checked(ask, protocol.ARCHIVE_IDENTITY, material,
                      protocol.contract('environment_experience', {'身份认定': block}))
+    deferred_writes = []
     with store._transaction(write=True) as db:
         # A new introduction can replace evidence while the model is in flight.
         current = [{**c, 'code': k} for k, c in packed if db.execute(
             """select 1 from field_identity_claims where id=? and status='pending' and attempts=0
                and evidence=? and faces=? and place_units=? and updated=?""",
             (c['id'], c['evidence'], c['faces'], c['place_units'], c['updated'])).fetchone()]
-        identity_commit.apply(db, repo, answer['身份认定'], current, codes, bind_face=bind_face, subject=subject)
+        if acquaintance is None:
+            from pathlib import Path
+            from jshi.recognition.acquaintance import AcquaintanceStore
+            db_path = getattr(store, 'path', None)
+            if db_path and Path(db_path).exists():
+                acquaintance = AcquaintanceStore(db_path)
+        identity_commit.apply(db, repo, answer['身份认定'], current, codes, bind_face=bind_face,
+                              acquaintance=acquaintance, subject=subject, deferred_writes=deferred_writes)
+    # Run secondary SQLite writes only after the primary write transaction commits.
+    for write_op in deferred_writes:
+        write_op()
 
 
-def _review_page(store, subject, ask, jobs):
+def _review_page(store, subject, ask, jobs, *, original=None):
     lane = jobs[0]['lane']
     versions = {f'V{n}':job['change'] for n, job in enumerate(jobs,1)}
     projected, segments = {}, {}
@@ -386,6 +400,14 @@ def _review_page(store, subject, ask, jobs):
                 (subject, pack(sorted(ids))),
             )
         }
+        if lane == 'place' and original:
+            from . import field_journal as journal
+            frames = [
+                f for r in sources.values()
+                if r['source'] in place_evidence.VISUAL and (f := place_evidence.frame_of(r))
+            ]
+            if frames:
+                journal.backfill_pixels(db, subject, frames, original)
         if lane == 'place':
             projected = {i: place_admission.projection(db, subject, r) for i, r in sources.items()}
             ready = []
@@ -836,8 +858,9 @@ def _review_page(store, subject, ask, jobs):
                    (subject, jobs[-1]['version'], pack(answer)))
 
 
-def _portrait(store, subject, ask, job):
+def _portrait(store, subject, ask, job, *, original=None):
     from jshi.vision.scene import encoded_view
+    from . import field_journal as journal
     with store._transaction(write=True) as db:
         for row in db.execute('select * from field_inputs where subject=? and id in (select value from json_each(?))',
                               (subject, pack(job['change']['依据']))):
@@ -853,6 +876,9 @@ def _portrait(store, subject, ask, job):
                           (subject, owner, row['captured'])).fetchone():
                 continue
             pixels = place_recall.image(db, subject, frame)
+            if not pixels and original:
+                journal.backfill_pixels(db, subject, [frame], original)
+                pixels = place_recall.image(db, subject, frame)
             if pixels:
                 break
         else:

@@ -544,6 +544,7 @@ class EnvironmentField(FieldInbox):
                             max_items=4 if getattr(self.ask, '_local_mlx', False) else None,
                             profile_repo=self.profile_repo,
                             bind_face=self.bind_face,
+                            original=self.original,
                         )
                     self.experience_failures = 0
                 elif kind == 'portrait':
@@ -953,6 +954,30 @@ class EnvironmentField(FieldInbox):
                         if r['session_id'] == session and r.get('value')
                     }
                 )
+            if self.original:
+                missing_obs = [
+                    r[0]
+                    for r in db.execute(
+                        """select distinct o.frame from field_place_observations o
+                           where o.subject=? and o.session=? and o.captured>=?
+                             and o.frame<>'' and not exists(
+                                 select 1 from field_frames f join field_pixels p on p.hash=f.hash
+                                 where f.subject=o.subject and f.frame=o.frame
+                             )
+                           order by o.captured desc limit 32""",
+                        (subject, session, latest - 120),
+                    )
+                ]
+                batch_frames = [
+                    ref
+                    for row, m in zip(batch.values(), metas.values())
+                    for ref in (m.get('sample_frame'), *(m.get('evidence') or ()))
+                    if row['source'] in ('快看', '慢看', '固定场景', '人物') and isinstance(ref, str) and ref
+                ]
+                candidates = list(dict.fromkeys([*batch_frames, *missing_obs]))
+                if candidates:
+                    with self.store._transaction(write=True) as wdb:
+                        journal.backfill_pixels(wdb, subject, candidates, self.original)
             from . import place_grounding
             pointing = place_grounding.prepare(db, subject, session, batch)
         # The organizer pulls trajectories as of the observation, even between scheduled updates.

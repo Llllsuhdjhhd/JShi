@@ -1145,11 +1145,13 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         if isinstance(preparation, dict) and entry['route'] == 'prepare':
             text_field = 'reply' if preparation.get('route') == 'self_reply' else 'waiting_reply'
             reviewed_expression = (preparation.get(text_field) or '').strip()
+        work_error = ''
         try:
             updates, target, work_playback, links, coverage = read_work(
                 entry, handoff, can_target=entry['route'] == 'prepare', input_refs=input_refs, speaking=bool(reviewed_expression))
         except ValueError as exc:
-            stages[-1].setdefault('work_error', str(exc))
+            work_error = str(exc)
+            stages[-1].setdefault('work_error', work_error)
             updates, target, work_playback, links, coverage = {}, '', '', {}, {}
         for key in ('work_updates', 'work_target', 'work_playback', 'work_links', 'work_coverage'):
             entry.pop(key, None)
@@ -1295,7 +1297,10 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         short, waiting = snapshot['short_chat'], snapshot['waiting']
         selected_items = [i for i in accepted.items if f'I{i.n}' in selected]
 
-        floor_available = (bool(updates) and snapshot['state'].get('state') == 'thinking'
+        # A malformed handoff over an unrelated background card must not leave
+        # a direct simple invitation/greeting muted while the old card stays untouched.
+        floor_available = ((bool(updates) or bool(work_error) and control == 'keep' and entry['interaction'] == 'direct')
+                           and snapshot['state'].get('state') == 'thinking'
                            or work_playback in ('pause', 'stop'))
 
         needs_visual_check = bool(visual_check_refs & selected)

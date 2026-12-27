@@ -7,6 +7,7 @@ from . import field_tracks, field_watches
 
 WINDOW = 10.0
 WATCH_WINDOW = 6.0
+DIALOGUE_WINDOW = 2.5
 ROUND_LIMIT = {'快看': 5, '慢看': 1}
 CARRY_LIMIT = 16
 
@@ -72,16 +73,26 @@ def choose(db, now):
                 "and id<? and lane='field' limit 1", (subject,session,first['id'])).fetchone() if not visual else None
             bootstrap = not initialized and (visual or family == '专项' and not has_earlier)
             effective_window = WINDOW
+            reason = f'普通材料等待{int(WINDOW)}秒'
             if not bootstrap:
                 visit = subject, session
                 if visit not in watching:
                     watching[visit] = _open_signals(db, subject, session, now)
                 if watching[visit] & field_watches.batch_signals(rows):
                     effective_window = WATCH_WINDOW
+                    reason = f'留心快速合批（{int(WATCH_WINDOW)}秒）'
+                if any(
+                    r['source'] == '交谈陈述'
+                    and not str(r.get('event', '')).startswith('played:')
+                    and json.loads(r.get('meta') or '{}').get('speaker_words')
+                    for r in rows
+                ):
+                    if DIALOGUE_WINDOW < effective_window:
+                        effective_window = DIALOGUE_WINDOW
+                        reason = f'交谈陈述合批（{DIALOGUE_WINDOW:g}秒）'
             deadline = first['received'] + (0 if bootstrap else effective_window)
-            reason = ('首轮建立现场' if bootstrap else
-                      (f'留心快速合批（{int(WATCH_WINDOW)}秒）' if effective_window == WATCH_WINDOW
-                       else f'普通材料等待{int(WINDOW)}秒'))
+            if bootstrap:
+                reason = '首轮建立现场'
             trigger = next((row for row in rows if row['source'] in ROUND_LIMIT), first) if bootstrap else first
         is_latest_sess = 0 if (latest_session.get(subject) or (None, ''))[1] == session else 1
         options.append((is_latest_sess, 0 if urgent else 1, deadline, first['id'], reason, family, rows, trigger))

@@ -508,10 +508,16 @@ class VoiceSceneResponseMixin:
     async def _review_new_scene(self, envelope, epoch, cards, settle, during_work, *, review_state=None):
         if review_state is None:
             review_state = {'aborted': False, 'stale': False}
-        async def _abort(*, stale=False):
+        async def _abort(*, stale=False, reason=''):
             review_state['aborted'] = True
             if stale:
                 review_state['stale'] = True
+            self.record('visual_review_aborted', {
+                'input_id': envelope.input_id,
+                'stale': stale,
+                'reason': reason or ('stale' if stale else 'aborted'),
+                'watch_id': watch_id,
+            })
             if cards:
                 await settle({}, clear_missing=True)
         from jshi.situation.field_watches import extract_watch_id
@@ -528,7 +534,7 @@ class VoiceSceneResponseMixin:
         while True:
             vision = getattr(self.process, 'vision', None)
             if not vision:
-                await _abort()
+                await _abort(reason='no_vision')
                 return True, None, envelope
             try:
                 revision = await asyncio.wait_for(
@@ -546,14 +552,14 @@ class VoiceSceneResponseMixin:
                         asyncio.to_thread(vision.store.contact_is_live, self.subject_id, envelope.visual_snapshot_id),
                         timeout=SCENE_PREPARE_TIMEOUT_S,
                     ):
-                        await _abort(stale=True)
+                        await _abort(stale=True, reason='contact_not_live')
                         return True, None, envelope
                     observation = await asyncio.wait_for(
                         asyncio.to_thread(vision.store.snapshot, envelope.visual_snapshot_id, self.subject_id),
                         timeout=SCENE_PREPARE_TIMEOUT_S,
                     )
                 if not observation:
-                    await _abort(stale=True)
+                    await _abort(stale=True, reason='observation_missing')
                     return True, None, envelope
                 presence = (observation.get('field') or {}).get('presence_change')
                 return_wake = presence in ('detected', 'recognized_again')
@@ -569,7 +575,7 @@ class VoiceSceneResponseMixin:
                     from jshi.vision.jev_field import current_sample_material
                     current_field = current_sample_material(material.get('视觉观察与新采样') or {})
                     if not has_current_observation(current_field):
-                        await _abort(stale=True)
+                        await _abort(stale=True, reason='delayed_observation_stale')
                         return True, None, envelope
                     material['视觉观察与新采样'] = current_field
                     if observation.get('prior_contact'):
@@ -589,7 +595,7 @@ class VoiceSceneResponseMixin:
                     )
             except asyncio.TimeoutError:
                 self.record('scene_review_prepare_timeout', {'envelope_id': envelope.input_id})
-                await _abort()
+                await _abort(reason='prepare_timeout')
                 return True, None, envelope
             # Material assembly can outlast the start of playback. Freeze the player
             # and its associated work together, immediately before model dispatch.
@@ -598,7 +604,7 @@ class VoiceSceneResponseMixin:
             if cards:
                 live_cards = self.slow_work.material((envelope.input_id,))
                 if {k:v['版本'] for k,v in cards.items()} != {k:v['版本'] for k,v in live_cards.items()}:
-                    await _abort(stale=True)
+                    await _abort(stale=True, reason='work_card_version_changed')
                     return True, None, envelope
                 material['slow_work'] = live_cards
                 protected = {ref for ref in cards if self.slow_work.current[ref].origin_source in _CONVERSATION_SOURCES}
@@ -671,11 +677,11 @@ class VoiceSceneResponseMixin:
             live = (not watch_only or '可核对的当前观察' in material) and await self._visual_review_live(
                 vision, envelope.visual_snapshot_id, delayed_anchor, reviewed_frame)
             if not live and not watch_only:
-                await _abort(stale=True)
+                await _abort(stale=True, reason='not_live_after_model')
                 return True, None, envelope
             batch = self.wake_batches.get(envelope.input_id, ((),))[0]
             if batch and not await self._visual_batch_current(batch):
-                await _abort(stale=True)
+                await _abort(stale=True, reason='batch_stale')
                 return True, None, envelope
             current_revision = await asyncio.to_thread(vision.store.annotation_revision, self.subject_id)
             proof = envelope.visual_snapshot_id, delayed_anchor, reviewed_frame, current_revision
@@ -686,10 +692,20 @@ class VoiceSceneResponseMixin:
                     or (not cards and (self.entry_scheduler.schedule.blocks_start()
                         or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}))
                     or monotonic() >= deadline):
-                await _abort()
+                reason = ('yielded' if review_state.get('yielded') else
+                          'epoch_changed' if epoch != self.epoch else
+                          'speech_revised' if speech_revised else
+                          'closed' if self.closed else
+                          'speech_active' if self.speech_active() else
+                          'judging' if self.judging else
+                          'input_busy' if not self.input_idle.is_set() else
+                          'pending_voice' if self.pending_voice else
+                          'deadline' if monotonic() >= deadline else
+                          'delivery_busy')
+                await _abort(reason=reason)
                 return True, None, envelope
             if any(q['at_ms'] > read_at*1000 for q in self.interaction_feedback.snapshot()['questions']):
-                await _abort()
+                await _abort(reason='new_interaction_question')
                 return True, None, envelope
             if revision != current_revision:
                 continue
@@ -725,7 +741,7 @@ class VoiceSceneResponseMixin:
             held = {ref for ref in protected if (w := self.slow_work.current.get(ref))
                     and (w.disposition == 'hold' or w.revision_paused)}
             if effect != 'resume' and any(updates.get(ref) == 'keep' for ref in held):
-                await _abort()
+                await _abort(reason='held_work_kept_without_resume')
                 return True, ResponsePlan('wait'), envelope
             if playback_choice == 'continue' and playback.get('state') == 'paused' and effect != 'resume':
                 playback_choice = ''
@@ -737,7 +753,7 @@ class VoiceSceneResponseMixin:
                 self.record('visual_interrupt_rejected', {
                     'input_id': envelope.input_id, 'reply_id': playback.get('reply_id'),
                     'reason': '播放已变化' if not unchanged else '缺少本轮有效的打断决定或观察引用'})
-                await _abort()
+                await _abort(reason='visual_interrupt_rejected')
                 return True, ResponsePlan('wait'), envelope
             interrupt_proof = intervention if interrupt else None
             if (during_work and plan is not None and plan.items
@@ -749,7 +765,7 @@ class VoiceSceneResponseMixin:
                     for ref in cards
                 )
                 if has_kept_voice_work and not interrupt and effect != 'respond':
-                    await _abort()
+                    await _abort(reason='kept_voice_work_blocks_verbal')
                     return True, ResponsePlan('wait'), envelope
             reason = (plan.reason if plan else '') or material.get('观察到的互动') or material.get('关注线索') or ''
             cue = _scene_cue(observation.get('field') or {}, envelope.wake_context)

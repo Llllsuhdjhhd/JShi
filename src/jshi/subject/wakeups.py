@@ -37,6 +37,7 @@ class WakeQueue:
         self.recent_contacts = {}
         self.last_spoken_return = ()
         self.quiet_rounds = 0
+        self._aborted_contact_snapshot = None
 
     @property
     def interval(self):
@@ -94,8 +95,15 @@ class WakeQueue:
             self.pending.pop('visual_contact')
             contact = None
         # A measured change in who is visible may invalidate active work even
-        # if another social cue was reviewed only moments ago.
-        if contact and (now >= self.next_contact_allowed or contact.urgent or only_contact and contact.presence_change):
+        # if another social cue was reviewed only moments ago. A newer snapshot
+        # may also retry immediately after an earlier review aborted without speaking.
+        newer_after_abort = bool(
+            contact and self._aborted_contact_snapshot is not None
+            and contact.snapshot and contact.snapshot != self._aborted_contact_snapshot
+        )
+        if contact and (now >= self.next_contact_allowed or contact.urgent
+                        or newer_after_abort
+                        or only_contact and contact.presence_change):
             self.pending.pop('visual_contact')
             self.pending.pop('perception', None)
             self.next_contact_allowed = now + 12
@@ -143,10 +151,16 @@ class WakeQueue:
         self.next_event_allowed = self.next_allowed
         if success:
             self.last_review = now
+            if any(signal.source == 'visual_contact' for signal in batch):
+                self._aborted_contact_snapshot = None
             unchanged = all(x.source == 'timer' for x in batch) and not self.pending
             self.quiet_rounds = min(self.quiet_rounds + 1, 16) if quiet and unchanged else 0
         else:
             for signal in batch:
+                if signal.source == 'visual_contact':
+                    # Keep the cooldown for the same failed frame (avoid tight
+                    # retry loops), but allow a newer snapshot to re-evaluate immediately.
+                    self._aborted_contact_snapshot = signal.snapshot or ''
                 if signal.source == 'timer' and now - self.last_review < self.interval:
                     continue  # A newer human turn/result has already reset this timer.
                 self.pending.setdefault(signal.source, signal)

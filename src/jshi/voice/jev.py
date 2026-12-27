@@ -206,28 +206,38 @@ class BatchDecision:
 def explicit_name(text: str) -> str:
     from jshi.recognition.name_sound import spoken_letters
     from .identity import normalize_reported_name
-    # Match the speaker's own opening declaration, never a name quoted later in a sentence.
-    match = re.match(r"\s*(?:(?:你好|您好|哈[啰喽]|hello|hi)[\s，,。！!]*)*"
-                     r"(?P<intro>我(?:就)?叫(?!你|您)|我(?:就)?是|我的名字是)\s*"
-                     r"([^，,。！？!?\n]{1,30})(?:[，,。！!\n]|$)", text, re.I)
-    if not match:
+    # Support opening declarations as well as self-introductions after a clause
+    # boundary (e.g. "嗯，Lex跟陆兴是同一个人，我又叫陆兴啊，我的中文名字叫陆兴呀").
+    pattern = re.compile(
+        r"(?:^|[，,。；;！!\n]\s*)"
+        r"(?:(?:你好|您好|哈[啰喽]|嗯|哦|对|啊|hello|hi)[\s，,。！!]*)*"
+        r"(?P<intro>我(?:又|也|就)?叫(?!你|您)|我(?:就)?是|我的(?:中文|英文)?名(?:字)?(?:叫|是))\s*"
+        r"([^，,。！？!?\n]{1,30})(?:[，,。！？!?\n]|$)",
+        re.I,
+    )
+    matches = list(pattern.finditer(text))
+    if not matches:
         return ""
-    name = normalize_reported_name(re.split(r"你好|您好|大家好|我想|我在", match[2], maxsplit=1)[0])
-    # Predicate phrases and occupations are not explicit personal names. This
-    # extraction remains a provisional claim, never an identity confirmation.
-    if re.match(r'^(?:这么|那么|这样|那样|说|做|在|觉得|认为|知道|不知道|不|没有|来找|来问|一个|第一次|想问)', name):
-        return ''
-    if match['intro'].endswith('是') and re.match(r'^(?:你|您|他|她|你们|他们|她们)(?:的|爹|爸|妈|哥|姐|弟|妹|儿子|女儿|朋友|同事|老师)', name):
-        return ''
-    if name.endswith(('的', '吗', '么', '了')):
-        return ''
-    if any(word in name for word in ('觉得', '认为', '说的', '做销售', '工程师', '程序员', '工作人员')):
-        return ''
-    if match['intro'].endswith('是') and re.search(r'(?:老师|学生|医生|的朋友|的人|国人|成年人)$', name):
-        return ''
-    if not re.fullmatch(r'[\u4e00-\u9fff]{1,6}|[A-Za-z][A-Za-z\s]{0,29}', name):
-        return ''
-    return spoken_letters(name)
+    for match in matches:
+        raw = re.split(r"你好|您好|大家好|我想|我在", match[2], maxsplit=1)[0]
+        raw = re.sub(r'[啊呀哦呢嘛啦吧]+$', '', raw.strip())
+        name = normalize_reported_name(raw)
+        # Predicate phrases and occupations are not explicit personal names. This
+        # extraction remains a provisional claim, never an identity confirmation.
+        if not name or re.match(r'^(?:这么|那么|这样|那样|说|做|在|觉得|认为|知道|不知道|不|没有|来找|来问|一个|第一次|想问)', name):
+            continue
+        if match['intro'].endswith('是') and re.match(r'^(?:你|您|他|她|你们|他们|她们)(?:的|爹|爸|妈|哥|姐|弟|妹|儿子|女儿|朋友|同事|老师)', name):
+            continue
+        if name.endswith(('的', '吗', '么', '了')):
+            continue
+        if any(word in name for word in ('觉得', '认为', '说的', '做销售', '工程师', '程序员', '工作人员')):
+            continue
+        if match['intro'].endswith('是') and re.search(r'(?:老师|学生|医生|的朋友|的人|国人|成年人)$', name):
+            continue
+        if not re.fullmatch(r'[\u4e00-\u9fff]{1,6}|[A-Za-z][A-Za-z\s]{0,29}', name):
+            continue
+        return spoken_letters(name)
+    return ""
 
 
 from jshi.capabilities import SCREEN_ACTIONS, available_screen_actions, bind_gate

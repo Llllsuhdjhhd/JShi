@@ -17,7 +17,8 @@ POINTING = (
     '近义但用字不同的词不要列。较早单图不代表现在。确实指认了地方但无法判断所指时才选待核。'
     '原话逐字摘录完整断言，保留否定和指向；口语停顿、语气词和句末追问不取消前面明确的说明。'
     '无画面只确认家或离家选口述住宅。住宅明确是说话人的家填本人家，未说且在继续参观填沿用，明确否认或离开选离开或否认。'
-    '关系仅住宅只用于没介绍房间的家；本处是介绍当前地点，明确说另一个或接着展示不同地方一律选另一处（包括房间和相邻通道），同一处须明确承接旧地点。'
+    '关系仅住宅只用于没介绍房间的家；本处是介绍当前地点，明确说另一个或接着展示不同地方一律选另一处（包括房间和相邻通道），同一处须明确承接旧地点；'
+    '用户明确纠正某区域不算独立房间（如“洗手台在过道边上，这不算一个房间”）时选非独立房间，场所名词填被否定的区域词（如洗手台/卫浴区），称呼留空、称呼作用无。'
     '场所名词摘录能独立指认的地方，人、墙和家具不算。泛称或大小特征都不是名字，称呼留空、称呼作用无；功能名、特定描述可以是名称，别名和更正须明确。'
     '例如回答已播问题“这算我家的一间屋子呢”填'
     '{"指向":"回答已播问题","原话":"这算我家的一间屋子呢","回指图":"无","参照词":[],"住宅":"本人家","关系":"本处","场所名词":"屋子","称呼":"","称呼作用":"无"}。'
@@ -61,6 +62,33 @@ def prepare(db, subject, session, batch):
             continue
         meta = json.loads(row['meta'])
         speaker = journal.statement_speaker(meta)
+        provisional_speaker = False
+        if not speaker or speaker.startswith(('scene:', 'input:')) or not meta.get('speaker_words'):
+            # During a single-person walkthrough (e.g. lights turned off), carry
+            # forward the lone recently confirmed speaker within 45s and let the
+            # model decide whether the utterance grounds a place.
+            if meta.get('speaker_words') and meta.get('speaker_status') != 'rejected' and not meta.get('conflicts'):
+                recent_owners = set()
+                for (rmeta,) in db.execute(
+                    """select meta from field_inputs
+                       where subject=? and session=? and source='交谈陈述'
+                         and captured between ? and ? and id<>?
+                       order by captured desc limit 24""",
+                    (subject, session, row['captured'] - 45.0, row['captured'], row['id']),
+                ):
+                    try:
+                        parsed = json.loads(rmeta or '{}')
+                    except (TypeError, ValueError):
+                        continue
+                    if parsed.get('conflicts'):
+                        recent_owners.clear()
+                        break
+                    for oid in (parsed.get('owners') or {}):
+                        if oid and not oid.startswith(('scene:', 'input:')):
+                            recent_owners.add(oid)
+                if len(recent_owners) == 1:
+                    speaker = next(iter(recent_owners))
+                    provisional_speaker = True
         if not speaker or speaker.startswith(('scene:', 'input:')) or not meta.get('speaker_words'):
             continue
         at = row['captured']
@@ -80,6 +108,7 @@ def prepare(db, subject, session, batch):
             if prior['category']:
                 description['地点'] = prior['name'] or prior['category']
         speakers[key] = dict(speaker=speaker, question=question, current=current, at=at, prior=description,
+                             provisional_speaker=provisional_speaker,
                              state=current and place_dialogue._target_state(db, subject, current['input_id']))
     if not speakers:
         return None
@@ -185,7 +214,9 @@ def _apply(db, subject, session, row, ctx, claim, committed):
     meta = json.loads(row['meta'])
     scope, quote = claim['指向'], claim['原话'].strip()
     label, noun = claim['称呼'].strip(), claim['场所名词'].strip()
-    if not quote or quote not in words or journal.statement_speaker(meta) != speaker:
+    if not quote or quote not in words:
+        raise ValueError('缺少对应发言原话')
+    if not state.get('provisional_speaker') and journal.statement_speaker(meta) != speaker:
         raise ValueError('缺少对应发言原话')
     if scope == '待核':
         raise ValueError('所指待核')
@@ -193,6 +224,12 @@ def _apply(db, subject, session, row, ctx, claim, committed):
             or bool(label) != (claim['称呼作用'] != '无')
             or any(places.suspect(s, '', places.person_names(db, subject)) for s in (label, noun) if s)):
         raise ValueError('场所概念或称呼缺少依据')
+    if claim['关系'] == '非独立房间':
+        # Allow a retrospective correction ("洗手台在过道边上，不算房间") even
+        # after the camera moved back into another room.
+        if not (noun or label):
+            raise ValueError('未说明被否定的区域')
+        return places.deny_room(db, subject, session, ident, noun, label, at, words=words)
     name = meta.get('owners', {}).get(speaker)
     visit, segment = places.visit_context(db, subject, session, speaker, ident, at)
     if scope == '回指':

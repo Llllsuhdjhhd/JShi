@@ -153,6 +153,22 @@ def settle_speech(process, coordinator, subject, session, snapshot, refs, *, web
                     indices = matches
                 elif (len(refs) == 1 and wid in getattr(refs, 'explicit', ())
                       and (web or not refs.expected or refs.expected == ''.join(texts))):
+                    # Do not let a pure greeting/welcome-back reply close a
+                    # non-greeting watch (e.g. verifying a moved computer).
+                    is_greeting_watch = bool(re.search(r'招呼|问候', goal))
+                    played = ''.join(texts)
+                    if not is_greeting_watch and return_greeting(played):
+                        goal_terms = {
+                            m.group(0)
+                            for m in re.finditer(r'[\u4e00-\u9fff]{2,}', goal)
+                            if m.group(0) not in ('核对', '确认', '看看', '回复', '回答', '提醒', '告知', '说明', '继续', '回来')
+                        }
+                        if goal_terms and not any(
+                            term[i:i+2] in played
+                            for term in goal_terms
+                            for i in range(max(1, len(term) - 1))
+                        ):
+                            continue
                     indices = range(len(texts))
             for i in indices:
                 tags[i].append(opp.opportunity_id)

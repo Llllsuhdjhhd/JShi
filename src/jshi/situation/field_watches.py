@@ -510,14 +510,22 @@ def apply_actions(db, subject, session, actions, *, origin='', now=None):
             changed_terms |= new_due != row['due_at'] or set(new_signals) != set(_loads_list(row['trigger_kinds']))
             prog = _append_progress([] if changed_terms else _loads_list(row['progress']), note, ts)
             expires_at = max(float(row['expires_at']), ts + DEFAULT_TTL_SECONDS, (new_due + 300.0) if new_due else 0.0)
-            new_status = OPEN if changed_terms else row['status']
+            # When a conversational/visual reviewer updates a READY watch with a
+            # note instead of fulfilling/cancelling it, return it to OPEN so live
+            # observation continues. Unattributed programmatic updates keep READY.
+            reopen = changed_terms or (
+                row['status'] == READY
+                and bool(note)
+                and origin in ('主认知', '快思考', '视觉快思考')
+            )
+            new_status = OPEN if reopen else row['status']
             if new_due is not None and new_due <= ts:
                 new_status = READY
             db.execute(
                 "update field_watches set owner=?, goal=?, condition=?, trigger_kinds=?, due_at=?, progress=?, "
                 "status=?, updated_at=?, expires_at=?, revision=revision+?, delivery_id=? where id=?",
                 (new_owner, new_goal, new_cond, _pack(new_signals), new_due, _pack(prog), new_status, ts, expires_at,
-                 int(changed_terms), '' if changed_terms else row['delivery_id'], wid),
+                 int(changed_terms), '' if reopen else row['delivery_id'], wid),
             )
             if new_status == READY and row['status'] != READY:
                 became_ready = True
@@ -626,6 +634,7 @@ def evaluate_watches(store, subject, session, ask, *, batch, metas, field_summar
         if not text:
             continue
         clues.append({
+            'captured': float(row['captured']),
             '来源': row.get('source', ''),
             '相对批末秒': round(float(row['captured']) - latest, 1),
             '内容': text[:300],
@@ -635,9 +644,25 @@ def evaluate_watches(store, subject, session, ask, *, batch, metas, field_summar
 
     updated = ready = False
     for start in range(0, len(candidates), PROMPT_LIMIT):
+        page = candidates[start:start + PROMPT_LIMIT]
+        # Exclude observations captured before the watch existed so an earlier
+        # frame cannot prematurely mark a "wait until leave and return" watch READY.
+        min_created = min(float(w['created_at']) for w in page)
+        page_clues = [
+            {k: v for k, v in c.items() if k != 'captured'}
+            for c in clues
+            if c['captured'] >= min_created - 0.5
+        ]
+        if not page_clues:
+            continue
+        # When evaluating a mixed page, keep only watches whose creation time
+        # precedes at least one clue in this batch.
+        eligible = [w for w in page if any(c['captured'] >= float(w['created_at']) - 0.5 for c in clues)]
+        if not eligible:
+            continue
         try:
-            changed, matured = _evaluate_page(store, ask, candidates[start:start + PROMPT_LIMIT],
-                                              field_summary, clues, ts, now)
+            changed, matured = _evaluate_page(store, ask, eligible,
+                                              field_summary, page_clues, ts, now)
         except Exception:
             if not updated:
                 raise

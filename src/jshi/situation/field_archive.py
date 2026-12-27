@@ -23,10 +23,15 @@ def initialize(db):
 def _classify(c, sources):
     kind = c.get('类别')
     lane = 'place' if kind in _ROOM_KINDS else 'person' if kind else 'import'
-    if kind == TRACK_KIND or c.get('处置') in ('刷新','补记当时','不写','待核','已解决') or kind == '疑问':
+    if kind == TRACK_KIND or c.get('处置') in ('刷新','不写','待核','已解决') or kind == '疑问':
         return lane, '无可归档增量'
     if not sources or not all(sources):
         return lane, '原始依据缺失'
+    # A late observation only skips stale visual poses; a confirmed human
+    # statement carries durable personal information even when a newer frame arrived first.
+    has_human_speech = any(r['source'] == '交谈陈述' and speaker_words(r) for r in sources)
+    if c.get('处置') == '补记当时' and not (lane == 'person' and has_human_speech):
+        return lane, '无可归档增量'
     if lane == 'place' and all(r['source'] == '人物' for r in sources):
         return lane, '人物轨迹不能证明地点'
     if not any(r['source'] != '交谈陈述' or speaker_words(r) for r in sources):

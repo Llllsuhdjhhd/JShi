@@ -240,6 +240,118 @@ def visit_context(db, subject, session, speaker, input_id, at):
     return visit, segment
 
 
+_NON_ROOM_GROUPS = (
+    ('洗手台', '卫浴', '卫浴区', '浴室', '卫生间', '洗手间', '盥洗'),
+    ('走廊', '过道', '通道'),
+    ('阳台', '露台'),
+)
+
+
+def _matching_region_terms(noun, label):
+    terms = {t.strip() for t in (noun, label) if t and t.strip()}
+    for group in _NON_ROOM_GROUPS:
+        if any(tok in t for t in terms for tok in group):
+            terms.update(group)
+    return terms
+
+
+def deny_room(db, subject, session, input_id, noun, label, at, *, words=''):
+    """Honor an explicit user correction that a visible feature/area is not a standalone room.
+
+    Unnamed profiles created in the same session are deactivated; named or older
+    profiles are quarantined so historical records stay intact while recall stops.
+    """
+    terms = _matching_region_terms(noun, label)
+    if not terms:
+        return None
+    db.execute("""create table if not exists field_place_quarantine(
+        subject text, profile integer, reason text, primary key(subject,profile,reason))""")
+    candidates = db.execute("""
+        select p.id, p.name, p.category,
+               exists(select 1 from field_profiles c where c.parent=p.id and c.active=1) as has_children
+        from field_profiles p
+        where p.subject=? and p.kind='place' and p.active=1
+          and p.category!='住宅' and p.anchor not like 'home:%'
+        order by p.id desc
+    """, (subject,)).fetchall()
+    matched = []
+    for row in candidates:
+        if row['has_children']:
+            continue
+        blob = f"{row['name']} {row['category']}"
+        exp_rows = db.execute(
+            "select content, basis from field_experiences where profile=? and active=1",
+            (row['id'],),
+        ).fetchall()
+        exp_text = ' '.join(r['content'] for r in exp_rows)
+        if not any(t in blob or t in exp_text for t in terms):
+            continue
+        in_session = False
+        basis_ids = [
+            ident for r in exp_rows
+            for ident in (json.loads(r['basis'] or '[]') if r['basis'] else ())
+            if type(ident) is int
+        ]
+        if basis_ids:
+            in_session = bool(db.execute(
+                """select 1 from field_inputs where subject=? and session=?
+                   and id in (select value from json_each(?)) limit 1""",
+                (subject, session, json.dumps(basis_ids)),
+            ).fetchone())
+        if not in_session:
+            in_session = bool(db.execute(
+                """select 1 from field_place_assignments a
+                   join field_place_observations o on o.subject=a.subject and o.input_id=a.input_id
+                   where a.subject=? and a.profile=? and o.session=? limit 1""",
+                (subject, row['id'], session),
+            ).fetchone())
+        if in_session or (not row['name'] and basis_ids):
+            matched.append((row, in_session))
+    if not matched:
+        return None
+    affected = None
+    for row, in_session in matched:
+        pid = row['id']
+        if in_session and not row['name']:
+            db.execute("update field_profiles set active=0 where subject=? and id=?", (subject, pid))
+            db.execute(
+                "insert or ignore into field_place_quarantine values(?,?,'user_denied_room')",
+                (subject, pid),
+            )
+            db.execute(
+                """update field_experiences set active=0 where profile=? and active=1""",
+                (pid,),
+            )
+        else:
+            db.execute(
+                "insert or ignore into field_place_quarantine values(?,?,'user_denied_room')",
+                (subject, pid),
+            )
+        # Release assignments pointing at this denied room in the current session.
+        obs_rows = db.execute(
+            """select distinct a.input_id, o.segment from field_place_assignments a
+               join field_place_observations o on o.subject=a.subject and o.input_id=a.input_id
+               where a.subject=? and o.session=? and a.profile=?""",
+            (subject, session, pid),
+        ).fetchall()
+        for obs in obs_rows:
+            cur = segments.owner(db, subject, obs['input_id']) or {}
+            if cur.get('room') == pid:
+                db.execute(
+                    """insert into field_place_assignments(subject,input_id,revision,profile,tentative,basis,reason,created_at)
+                       values(?,?,?,?,0,?,'用户否认非独立房间',?)""",
+                    (subject, obs['input_id'], int(cur.get('revision') or 0) + 1, None,
+                     json.dumps([input_id], ensure_ascii=False), at),
+                )
+        affected = pid
+    segment = segments.active(db, subject, session, at)
+    db.execute(
+        'insert or ignore into field_place_statements values(?,?,?,?,?,0)',
+        (input_id, subject, segment['id'] if segment else 0, None, words),
+    )
+    return affected
+
+
 def leave(db, subject, session, speaker, input_id, at, visit):
     if visit:
         segments.start(db, subject, session, at, input_id, '否认原地点')

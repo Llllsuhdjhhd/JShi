@@ -311,13 +311,47 @@ def admit(db, subject, action, rows, owners, names):
     seen = ''.join(original_text(r) for r in observations)
     if not _FIXTURE.search(seen):
         raise ValueError('缺少可复认的固定结构')
+    has_direct_user = any(r['source'] == '交谈陈述' and _direct(r['text'], concept)
+                          and _same_visit(visuals[0], r, owners) for r in rows)
     if reason == '独立围合空间':
         if not (_BOUNDARY.search(seen) and len(set(_FIXTURE.findall(seen)) - {'墙'}) >= 2 and _RELATION.search(seen)):
             raise ValueError('独立围合空间缺少边界与布局依据')
+        if not has_direct_user:
+            # A room seen through an open doorway or reflected in a mirror is an
+            # adjacent sightline, not evidence that the camera occupies it.
+            stripped = re.sub(
+                r'(?:门后|门外|门内|门框(?:内|后|外)|透过[^，。；\n]{0,6}门|远处|镜中|镜面(?:反射|映出))[^，。；\n]*',
+                '',
+                seen,
+            )
+            concept_terms = [
+                group for group in (
+                    ('卫浴', '浴室', '卫生间', '洗手间', '洗手台', '盥洗'),
+                    ('走廊', '过道', '通道'),
+                    ('厨房',),
+                    ('阳台', '露台'),
+                )
+                if any(term in concept for term in group)
+            ]
+            for group in concept_terms:
+                if any(term in seen for term in group) and not any(term in stripped for term in group):
+                    raise ValueError('透过门框或镜面望见的相邻区域不能单列为当前所在地')
     elif reason == '多次独立活动功能区':
         if not _repeated_area(db, subject, observations, owners):
             raise ValueError('缺少不同次活动的独立依据')
-    elif not any(r['source'] == '交谈陈述' and _direct(r['text'], concept)
-                 and _same_visit(visuals[0], r, owners) for r in rows):
+    elif not has_direct_user:
         raise ValueError('缺少指向本处的用户原话')
+    # Refuse to create a text-only shell profile without an original in field_pixels.
+    has_original = False
+    for obs in observations:
+        frame = place_evidence.frame_of(obs)
+        if frame and not place_evidence.withdrawn(db, subject, frame):
+            if db.execute(
+                'select 1 from field_frames f join field_pixels p on p.hash=f.hash where f.subject=? and f.frame=?',
+                (subject, frame),
+            ).fetchone():
+                has_original = True
+                break
+    if not has_original:
+        raise ValueError('新空间缺少可核验的原图')
     return concept, homes.pop()
