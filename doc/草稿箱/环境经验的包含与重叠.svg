@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1320" height="560" viewBox="0 0 1320 560" role="img" aria-labelledby="title desc">
+<title id="title">场所之间可以重叠</title>
+<desc id="desc">家包含客厅和餐厅。共用吧台属于两边，电视和餐具柜各有自己的归属。</desc>
+<g font-family="PingFang SC, Hiragino Sans GB, STHeiti, sans-serif">
+<rect x="0" y="0" width="1320" height="560" rx="0" fill="#f5f6f1" stroke="none" stroke-width="1"/>
+<text x="50" y="64" font-size="32" font-weight="650" fill="#193436" text-anchor="start">同一个家，客厅和餐厅可以有一块共用的地方</text>
+<text x="50" y="105" font-size="19" font-weight="400" fill="#526969" text-anchor="start">下图表示事物归属，没有给真实房间划地理边界。</text>
+<rect x="50" y="141" width="703" height="373" rx="22" fill="#ffffff" stroke="#d3dfda" stroke-width="1"/>
+<text x="80" y="187" font-size="25" font-weight="650" fill="#193436" text-anchor="start">家</text>
+<ellipse cx="301" cy="328" rx="202" ry="138" fill="#d9eee7" stroke="#438e7f" stroke-width="2.5"/>
+<ellipse cx="502" cy="328" rx="202" ry="138" fill="#dbe5f9" fill-opacity="0.75" stroke="#557aab" stroke-width="2.5"/>
+<ellipse cx="301" cy="328" rx="202" ry="138" fill="none" stroke="#438e7f" stroke-width="2.5"/>
+<text x="214" y="311" font-size="27" font-weight="650" fill="#096d62" text-anchor="middle">客厅</text>
+<text x="214" y="359" font-size="21" font-weight="500" fill="#193436" text-anchor="middle">电视、沙发</text>
+<text x="405" y="311" font-size="21" font-weight="600" fill="#193436" text-anchor="middle">共用部分</text>
+<text x="405" y="359" font-size="25" font-weight="650" fill="#193436" text-anchor="middle">吧台</text>
+<text x="581" y="311" font-size="27" font-weight="650" fill="#355987" text-anchor="middle">餐厅</text>
+<text x="581" y="359" font-size="21" font-weight="500" fill="#193436" text-anchor="middle">餐具柜</text>
+<text x="795" y="184" font-size="22" font-weight="650" fill="#096d62" text-anchor="start">包含</text>
+<text x="795" y="219" font-size="19" font-weight="400" fill="#526969" text-anchor="start">在客厅，也在家。家的概况可以提到客厅。</text>
+<text x="795" y="277" font-size="22" font-weight="650" fill="#355987" text-anchor="start">重叠</text>
+<text x="795" y="312" font-size="19" font-weight="400" fill="#526969" text-anchor="start">共用吧台只记一份依据，两边都能查到。</text>
+<text x="795" y="370" font-size="22" font-weight="650" fill="#096d62" text-anchor="start">别名</text>
+<text x="795" y="405" font-size="19" font-weight="400" fill="#526969" text-anchor="start">家人也把整个客厅叫作起居室，沿用同一档。</text>
+<text x="795" y="463" font-size="22" font-weight="650" fill="#355987" text-anchor="start">不确定</text>
+<text x="795" y="498" font-size="19" font-weight="400" fill="#526969" text-anchor="start">看不出一把椅子属于哪边，暂时不归给两边。</text>
+</g></svg>

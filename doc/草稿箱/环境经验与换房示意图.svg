@@ -70,12 +70,12 @@
 <text x="70" y="842" font-size="18" font-weight="400" fill="#526969" text-anchor="start">看不到不等于不存在。</text>
 <rect x="358" y="692" width="296" height="182" rx="16" fill="#ffffff" stroke="#d3dfda" stroke-width="1"/>
 <text x="378" y="729" font-size="18" font-weight="600" fill="#355987" text-anchor="start">本次停留</text>
-<text x="378" y="771" font-size="22" font-weight="650" fill="#193436" text-anchor="start">过界就结束上一段</text>
-<text x="378" y="813" font-size="18" font-weight="400" fill="#526969" text-anchor="start">先知道已经离开 A，</text>
+<text x="378" y="771" font-size="22" font-weight="650" fill="#193436" text-anchor="start">离开 A，仍在家中</text>
+<text x="378" y="813" font-size="18" font-weight="400" fill="#526969" text-anchor="start">保留这次换房的经过，</text>
 <text x="378" y="842" font-size="18" font-weight="400" fill="#526969" text-anchor="start">可以稍后再认出 B。</text>
 <rect x="666" y="692" width="296" height="182" rx="16" fill="#ffffff" stroke="#d3dfda" stroke-width="1"/>
-<text x="686" y="729" font-size="18" font-weight="600" fill="#096d62" text-anchor="start">长期空间</text>
-<text x="686" y="771" font-size="22" font-weight="650" fill="#193436" text-anchor="start">复认后才关联</text>
+<text x="686" y="729" font-size="18" font-weight="600" fill="#096d62" text-anchor="start">环境经验</text>
+<text x="686" y="771" font-size="22" font-weight="650" fill="#193436" text-anchor="start">一个家，两间房</text>
 <text x="686" y="813" font-size="18" font-weight="400" fill="#526969" text-anchor="start">保存各自的结构和布局，</text>
 <text x="686" y="842" font-size="18" font-weight="400" fill="#526969" text-anchor="start">另记两间怎么相通。</text>
 <rect x="974" y="692" width="296" height="182" rx="16" fill="#ffffff" stroke="#d3dfda" stroke-width="1"/>
