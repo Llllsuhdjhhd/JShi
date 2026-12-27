@@ -2526,6 +2526,11 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             self.defer_environment(envelope)
             return
         call = envelope.jev_calls[-1] if envelope.jev_calls else {}
+        # A later input can already be judging this same work. Keep the
+        # revision with its version until that judgment releases or replaces
+        # it. Avoid preparing an obsolete turn for every spoken fragment.
+        if call.get('work_target') and self._defer_pending_revision(envelope, self.epoch):
+            return
         if (call.get('judged') and call.get('route') == 'main' and call.get('reviewed_work')
                 and not call.get('work_target') and not call.get('legacy_single_gate')
                 and envelope.input_id not in self.queued_work):
@@ -4023,7 +4028,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 self.schedule_person_review(current, items)
                 plan = await self._respond(envelope, epoch)
                 if plan is None:
-                    outcome = 'cancelled'
+                    outcome = 'deferred' if consumer_id in self.waiting_revisions else 'cancelled'
                     continue
                 if fast_handoff_versions and self.fast_memory_queue is not None:
                     try:
@@ -4063,6 +4068,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                             self.stamp_pipeline(iid, turn_complete_at_ms=self.last_settled_at_ms)
                     await self.publish_pipeline(complete_ids)
                     await self.emit('turn_complete', input_ids=complete_ids, outcome=outcome, at_ms=self.last_settled_at_ms)
+                    self._trace_turn_consumer = None
                     self._resume_waiting_revisions()
                     self.trace_voice_stage('main_queue_release', input_ids=queued_inputs,
                         envelope_id=consumer_id, outcome=outcome)
@@ -4346,12 +4352,12 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         at = time()
         key = self.reply_epochs.get(delivery.reply_id)
         measured = self.voice_timings.get(key)
-        target = measured[1].get('place_target', ()) if measured else None
+        anchor = {'place_target': measured[1].get('place_target', ())} if measured else {}
         async def write():
             try:
                 await asyncio.to_thread(organizer.record_dialogue_turn, self.subject_id,
                                         self.session_id, delivery.reply_id, at, reply_text=played,
-                                        playback_confirmed=True, place_target=target)
+                                        playback_confirmed=True, **anchor)
             except Exception:
                 logging.getLogger(__name__).warning('Failed to record main playback', exc_info=True)
         self._background(write())

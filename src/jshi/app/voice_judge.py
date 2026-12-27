@@ -190,6 +190,30 @@ class VoiceJudgmentMixin:
             self.slow_work.finish(self.reply_epochs.get(reply_id), calculation=False)
             await self.emit('stop', reply_id=reply_id, reason_id='reviewed_playback')
 
+    def _stalled_followup(self, record, ids, links, updates):
+        """Return the single reviewed answer that cannot deliver its linked question."""
+        if (record.get('route') != 'main' or record.get('interaction') != 'direct'
+                or record.get('utterance_complete') != 'complete' or record.get('pending_refs')
+                or record.get('control') not in ('keep', 'redirect') or record.get('work_target')
+                or record.get('work_playback') in ('continue', 'stop') or record.get('silent_operation')
+                or set(ids) != links.keys() or len(set(links.values())) != 1):
+            return
+        ref = next(iter(links.values()))
+        work = self.slow_work.current.get(ref)
+        if (not work or work.closed or work.delivered or work.coverage or not work.calculation_done
+                or work.disposition not in ('keep', 'hold') or updates.get(ref) != 'keep'
+                or record['reviewed_work'].get(ref) != work.version):
+            return
+        # A player's pause and a work's keep are separate decisions. A keeper
+        # cannot satisfy this new request while the same player must stay silent.
+        reply = record.get('reviewed_reply_id')
+        if (record.get('work_playback') == 'pause' and self.delivery.accepts(reply)
+                and self.reply_epochs.get(reply) == work.key):
+            return ref
+        if work.output_done or (work.disposition == 'hold' and work.needs_coverage_review
+                                and (work.key, 'plan') in self.slow_candidates):
+            return ref
+
     async def _settle_judgment(self, current, decision, record, items, *, origin):
         """Apply semantic control before the caller handles playback and queue ownership."""
         control = record.get('control')
@@ -239,6 +263,15 @@ class VoiceJudgmentMixin:
                               s.get('stage') == 'interaction_grounding' and s.get('status') == 'background'
                               for s in record.get('stages', ())))
             updates = dict(record.get('work_updates', {})) if valid else {}
+            if valid and not coverage and not any(u.overlap for u in current):
+                if ref := self._stalled_followup(record, ids, links, updates):
+                    # Reuse the normal revision path and playback receipts. Merely
+                    # unpausing would replay stale speech, dropping the links would
+                    # lose the old question and who was waiting for it.
+                    updates[ref] = 'revise'
+                    record['work_target'] = ref
+                    record['work_updates'] = updates.copy()
+                    record['linked_revision'] = 'delivery_blocked'
             # Listening for an unfinished continuation is not a release of older
             # deferred speech. Preserve explicit revisions, links and cancellations.
             from jshi.voice.slow_work import STALE_HOLD_SECONDS

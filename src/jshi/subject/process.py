@@ -356,7 +356,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                     if len(raw) <= 3500:
                         return raw
                     props = schema.get('properties') or {}
-                    keys = list(props)
+                    keys = [k for k in props if k != '地点指认']
                     if not keys:
                         return raw
                     sample = props[keys[0]]
@@ -411,6 +411,8 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                             'maxItems': spec.get('maxItems', 8),
                             'items': item_spec,
                         }
+                    if '地点指认' in props:
+                        compact_props = {'地点指认':props['地点指认'], **compact_props}
                     compact = {
                         'type': 'object',
                         '$defs': defs,
@@ -424,7 +426,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                 archive_workers = getattr(vision.model, 'archive_workers', {})
 
                 def field_ask(instruction, *, material, response_schema, images=()):
-                    with field_trace(schema=response_schema.get('name', ''), budget_review='字数复核' in material):
+                    with field_trace(schema=(response_schema or {}).get('name', ''), budget_review='字数复核' in material):
                         return run_field_request(instruction, material, response_schema, images)
 
                 def run_field_request(instruction, material, response_schema, images):
@@ -434,14 +436,11 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                                                       response_schema=response_schema, images=images)
                     # Pure-text field organization (P10-29.0) runs on the configured online model
                     # with thinking disabled (effort='off') to free the local MLX GPU for vision;
-                    # image-bearing calls (place_recall / portrait review) and provider/network
-                    # failures automatically fall back to vision.model.background_json.
-                    if not images and hasattr(cognition, '_skill'):
-                        from jshi.models.routing import ProviderFailure, ProviderModel, RoutedModel
-                        routed = getattr(cognition._skill, '_model', None)
-                        chain = routed._snapshot() if isinstance(routed, RoutedModel) else ()
-                        online = [m for m in chain if isinstance(m, ProviderModel)
-                                  and (m.service or {}).get('protocol') != 'mlx']
+                    # A failed online batch is retried by its durable inbox. Do not
+                    # hand an expired request to the local camera's inference queue.
+                    if not images and response_schema:
+                        from jshi.models.routing import ProviderFailure, ProviderModel
+                        online = online_text_models()
                         if online:
                             import json
                             from jshi.core.contracts import SubjectState
@@ -465,6 +464,11 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                                 )
                             else:
                                 schema_guide = '严格按以下 JSON Schema 填齐全部 required 字段且不增多余字段，数组无内容时填 []：\n'
+                            if schema_name == 'environment_field' and '地点指认' in schema.get('properties', {}):
+                                schema_guide = (
+                                    '先按各发言E号填写地点指认对象。普通材料E号仍各输出1至8条操作的数组，'
+                                    '不写时输出[{"操作":"不写","依据":["本条键名"]}]。按各自分支填写全部必填项，不增多余字段。\n'
+                                )
                             sys_text = (
                                 instruction + '\n' + LANGUAGE_RULE
                                 + '\n只输出符合以下 JSON Schema 的单个 JSON 对象，不要输出任何额外解释。'
@@ -474,22 +478,26 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                             req = ModelRequest(purpose='field_organizer', input_text=body, persona_user_text=body,
                                                system_extra=sys_text, subject_state=SubjectState('', '', ''),
                                                json_output=True, output_schema=schema)
-                            last_validation_error = None
+                            deadline = time.monotonic() + 9.0
                             for base_model in online:
                                 proto = (base_model.service or {}).get('protocol')
                                 fast_effort = (('low' if base_model.name == 'gemini-3.8-flash' else 'minimal')
                                                if proto == 'gemini' and base_model.name.startswith('gemini-3') else 'off')
-                                worker = ProviderModel(base_model.service, base_model.name, fast_effort,
-                                                       max_tokens=3000, timeout=min(base_model.timeout, 30.0),
-                                                       route='field_organizer')
                                 cur_req = req
                                 for attempt in range(2):
+                                    remaining = deadline - time.monotonic()
+                                    if remaining <= 0:
+                                        raise TimeoutError('环境场在线整理已超过本轮时限')
+                                    worker = ProviderModel(base_model.service, base_model.name, fast_effort,
+                                                           max_tokens=3000, timeout=min(base_model.timeout, remaining),
+                                                           route='field_organizer')
                                     try:
                                         with field_trace(schema_retry=attempt > 0):
                                             generated = worker.generate(cur_req)
                                         raw_text = generated.text
-                                    except (ProviderFailure, OSError, TimeoutError, RuntimeError):
-                                        last_validation_error = None
+                                    except (ProviderFailure, OSError, RuntimeError):
+                                        if base_model is online[-1]:
+                                            raise
                                         break
                                     if (getattr(generated, 'metadata', None) or {}).get('finish_reason') in ('length', 'MAX_TOKENS'):
                                         # Never accept a repaired prefix as a completed batch.
@@ -504,7 +512,6 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                                         validate(parsed, schema)
                                         return parsed
                                     except ValueError as exc:
-                                        last_validation_error = exc
                                         if attempt == 0:
                                             if schema_name == 'environment_visual_facts':
                                                 field_hint = visual_enum_hint(parsed, schema) if str(exc) == 'schema_enum' else ''
@@ -516,7 +523,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                                             elif schema_name == 'environment_field':
                                                 hint = (
                                                     f'\n\n【上一次输出未通过严格Schema校验：{exc}】'
-                                                    f'请严格核对：1)顶层必须包含全部键{list((schema.get("properties") or {}).keys())}且每键为1-8条数组；'
+                                                    f'请严格核对：1)顶层必须包含全部键{list((schema.get("properties") or {}).keys())}且每个普通E号为1-8条数组；地点指认若有此键，逐句填写对象；'
                                                     '2)不写只填{"操作":"不写","依据":["该E号"]}；'
                                                     '3)操作=新增时目标只能为"新"，操作=补充/修正/刷新/撤回/已解决时目标只能为对应类别的已有F/Q代号；'
                                                     '4)必须填齐分支所有required字段且无多余字段。请直接重新输出合法JSON。'
@@ -534,16 +541,23 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                                             continue
                                         # Validation failure on online model must not slam local MLX GPU.
                                         raise
-                            if last_validation_error is not None:
-                                raise last_validation_error
                     return vision.model.background_json(instruction, material=material,
                                                         response_schema=response_schema, images=images)
 
                 field_ask._local_mlx = 'text' in archive_workers or bool(
                     getattr(getattr(vision.model, 'config', None), 'local_mlx', False))
-                # An image worker is not evidence that text review competes with the camera.
-                field_ask._local_archive_text = 'text' in archive_workers or (
-                    field_ask._local_mlx and not hasattr(cognition, '_skill'))
+
+                def online_text_models():
+                    from jshi.models.routing import ProviderModel, RoutedModel
+                    routed = getattr(getattr(cognition, '_skill', None), '_model', None)
+                    chain = routed._snapshot() if isinstance(routed, RoutedModel) else ()
+                    return [m for m in chain if isinstance(m, ProviderModel)
+                            and (m.service or {}).get('protocol') != 'mlx']
+
+                # Model settings can replace the chain after the camera starts.
+                field_ask._local_archive_text = lambda: 'text' in archive_workers or (
+                    field_ask._local_mlx and not online_text_models())
+
                 def bind_identified_face(person_subject, frame, face, object_id):
                     vision.associate_face(
                         person_subject, frame, face, object_id,

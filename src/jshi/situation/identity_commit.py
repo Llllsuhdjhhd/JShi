@@ -107,11 +107,8 @@ def apply(db, repo, decisions, claims, codes, *, bind_face=None, acquaintance=No
             continue
         choice = decision.get('决定')
         if choice == '暂缓':
-            attempts = (claim.get('attempts') or 0) + 1
             note = decision.get('理由') or '暂缓'
-            if attempts >= 3:
-                note = note + '。已暂缓三次，需要向用户问清。'
-            _mark(db, claim['id'], status='pending', decision=decision, error=note, attempts=attempts)
+            _mark(db, claim['id'], status='pending', decision=decision, error=note, attempts=1)
             done[code] = {'status': 'pending'}
             continue
         if choice == '不建档':

@@ -377,3 +377,50 @@ def test_real_face_store_accepts_the_identity_basis(tmp_path):
         pass
     except ValueError as exc:
         assert 'explicit visual identity' not in str(exc)
+
+
+def test_deferred_identity_waits_for_new_evidence_and_rejects_an_obsolete_verdict(tmp_path):
+    from jshi.situation import field_experience
+
+    store = SituationStore(tmp_path / 'field.db')
+    item = {'类别':'地点识别', '称呼':'家', '称呼来源':'自述'}
+    first = {'id':1, 'source':'交谈陈述', 'text':'对方说：这是我家。', 'meta':'{}', 'captured':1}
+    second = dict(first, id=2, text='对方说：对，是我家。', captured=2)
+    third = dict(first, id=3, text='对方说：这里也是我家。', captured=3)
+    calls = []
+    def introduce(row):
+        with store._transaction(write=True) as db:
+            journal.initialize(db)
+            db.execute("""insert or ignore into field_inputs
+                (id,subject,session,source,event,part,captured,received,text,meta,lane,urgent,done)
+                values(?,'stone','s','交谈陈述',?,'近期经过',?,?,?,'{}','field',0,1)""",
+                (row['id'], str(row['id']), row['captured'], row['captured'], row['text']))
+            journal._remember_identity_claim(db, 'stone', 's', 1, item, [row])
+    def ask(prompt, **kw):
+        calls.append(kw['material'])
+        if len(calls) == 2:
+            introduce(third)  # supersede the second introduction during inference
+        return {'身份认定': {'C1': {
+            '决定': '不建档' if len(calls) == 2 else '暂缓', '档案': '无', '写法': '家',
+            '绑定面孔': [], '上级': '无', '并入': [], '理由': '需要独立确认',
+        }}}
+    introduce(first)
+    for _ in range(4):
+        field_experience.review(store, 'stone', ask)
+        introduce(first)
+        with store._transaction(write=True) as db:
+            journal._remember_identity_claim(db, 'stone', 's', 2, item, [first])
+    assert len(calls) == 1
+    introduce(second)
+    field_experience.review(store, 'stone', ask)
+    introduce(first)  # delayed older receipt
+    field_experience.review(store, 'stone', ask)
+    with store._transaction(write=True) as db:
+        journal._remember_identity_claim(db, 'stone', 's', 1, item, [third, first])
+    field_experience.review(store, 'stone', ask)
+    assert len(calls) == 3
+    with store._transaction() as db:
+        saved, = db.execute('select * from field_identity_claims').fetchall()
+        assert saved['status'] == 'pending' and saved['attempts'] == 1
+        assert json.loads(saved['evidence']) == {'input':3}
+        assert not field_experience._pending_claims(db, 'stone')

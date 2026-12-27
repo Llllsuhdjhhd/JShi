@@ -209,8 +209,8 @@ def ready():
 
 def review_effort(root):
     """Honor an explicit local review choice without importing any connection settings."""
-    from jshi.app.model_settings import default_effort, effective_effort, effort_options, restored_profile
-    default = default_effort('mlx', MODEL, 'introspection')
+    from jshi.app.model_settings import effective_effort, effort_options, restored_profile
+    default = 'high'  # Offline historical review has no live interaction budget.
     try:
         path = checked_path(root, 'model_settings.local.json')
         if not path.exists():

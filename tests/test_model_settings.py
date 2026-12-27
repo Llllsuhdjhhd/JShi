@@ -728,6 +728,46 @@ def test_archive_instances_send_to_selected_local_services(tmp_path, monkeypatch
         camera.close()
 
 
+def test_online_field_fallback_and_schema_retry_share_budget_and_never_spill_to_camera(tmp_path, monkeypatch):
+    from jshi.subject import SubjectProcess
+    from jshi.vision import VisionConfig, VisionService, VisionStore
+    from tests.test_write_zone_split import ReplyModel, runtime
+
+    monkeypatch.delenv('JSHI_VISION_ARCHIVE_TEXT_INSTANCE', raising=False)
+    monkeypatch.setenv('JSHI_MLX_SLOW_ENDPOINT', 'http://127.0.0.1:18768/v1')
+    thinking = ReplyModel()
+    route = RoutedModel(thinking)
+    initial, repo = runtime(tmp_path, thinking, None)
+    thinking._skill = SimpleNamespace(_model=route)
+    cfg = VisionConfig.from_env()
+    camera = VisionService(VisionStore(tmp_path/'vision', cfg), cfg)
+    clock, calls = [0], []
+    def generate(model, request):
+        assert model.route == 'field_organizer'
+        calls.append((model.name, model.timeout))
+        if len(calls) == 1:
+            clock[0] += 3
+            return ModelResponse(model=model.name, text='{"x":"wrong"}')
+        clock[0] += 2
+        raise TimeoutError('连接失败')
+
+    try:
+        SubjectProcess(repo, initial.identities, thinking, vision=camera)
+        monkeypatch.setattr('jshi.subject.process.time', SimpleNamespace(monotonic=lambda: clock[0]))
+        monkeypatch.setattr(ProviderModel, 'generate', generate)
+        monkeypatch.setattr(camera.model, 'background_json', lambda *a, **k: pytest.fail('camera fallback'))
+        ask = camera.field_organizer.ask
+        assert ask._local_archive_text()
+        route.replace([ProviderModel(services()['deepseek'], n, timeout=30) for n in ('first','second')])
+        assert not ask._local_archive_text()
+        with pytest.raises(TimeoutError):
+            ask('整理', material={}, response_schema={'name':'environment_experience',
+                'schema':{'type':'object', 'properties':{'x':{'type':'string','enum':['ok']}},'required':['x']}})
+        assert calls == [('first',9),('first',6),('second',4)]
+    finally:
+        camera.close()
+
+
 def test_launcher_restores_native_level_without_changing_other_routes(tmp_path, monkeypatch):
     from jshi.app.model_settings import effort_options
     from jshi.core.skillconfig import SkillConfigStore
@@ -751,7 +791,7 @@ def test_launcher_restores_native_level_without_changing_other_routes(tmp_path, 
     settings = load()
     rows = settings.save({'name':'all','profile':profile})['rows']
     assert rows['introspection']['label'] == '思考'
-    assert rows['introspection']['effective_effort'] == 'high'
+    assert rows['introspection']['effective_effort'] == 'low'
     assert rows['cognition']['effective_effort'] == rows['write_zone']['effective_effort'] == 'off'
     assert list(effort_options('deepseek', 'deepseek-v4-flash')) == ['off','low','high','max']
     assert list(effort_options('mlx', q4)) == ['off','minimal','low','native_low','high','xhigh']
@@ -762,7 +802,7 @@ def test_launcher_restores_native_level_without_changing_other_routes(tmp_path, 
         assert saved['profiles']['introspection']['effort'] == 'off'  # older checkout reads this
         settings = load()
         state = settings.public()
-        assert state['services']['mlx']['defaults']['introspection'][q4] == 'high'
+        assert state['services']['mlx']['defaults']['introspection'][q4] == 'low'
         assert state['rows']['introspection']['effective_effort'] == key
         assert state['rows']['cognition']['effective_effort'] == 'off'
         assert state['rows']['write_zone']['effective_effort'] == 'off'
@@ -782,3 +822,42 @@ def test_native_level_never_leaks_to_another_model_or_provider(tmp_path, monkeyp
     assert effective_effort('deepseek','deepseek-v4-flash','introspection',{'effort':'off','effort_explicit':True})=='off'
     with pytest.raises(ValueError,match='不支持'):
         settings._chain(dict(profile,choices=[dict(service='deepseek',model='deepseek-v4-flash')]),services(),'cognition')
+
+
+def test_only_background_place_conflicts_yield_to_main_writer(tmp_path, monkeypatch):
+    from io import BytesIO
+    from jshi.vision import VisionConfig, VisionService, VisionStore
+    from jshi.vision.config import BRIEF_MLX_MODEL, MLX_ENDPOINT
+    from jshi.situation import field_protocol, place_recall
+    from jshi.models.mlx_scheduler import LocalQueueBusy, background_slot, background_scope
+
+    large = 'mlx-community/Qwen4-35B-A3B-4bit'
+    monkeypatch.setenv('JSHI_MLX_MODEL', large)
+    monkeypatch.setenv('JSHI_MLX_ENDPOINT', MLX_ENDPOINT)
+    monkeypatch.setenv('JSHI_MLX_SLOW_ENDPOINT', 'http://127.0.0.1:18768/v1')
+    monkeypatch.delenv('JSHI_VISION_ARCHIVE_IMAGE_INSTANCE', raising=False)
+    cfg = VisionConfig.from_env()
+    runtime = process(tmp_path)
+    runtime.vision = VisionService(VisionStore(tmp_path/'vision', cfg), cfg)
+    calls = []
+    def send(self, request):
+        payload = json.loads(request.data)
+        calls.append((payload['model'], payload['stream'], payload['enable_thinking']))
+        if payload['stream']:
+            return BytesIO(b'data: {"choices":[{"delta":{"content":"{}"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+        return BytesIO(b'{"choices":[{"message":{"content":"{}"}}]}')
+    monkeypatch.setattr(ProviderModel, '_open', send)
+    try:
+        ModelSettings(tmp_path, runtime, None)
+        def submit(schema):
+            runtime.vision.model.background_json('核验', images=[('图1', b'pixel')], response_schema=schema)
+        with background_scope(None, queue_wait=0), background_slot(MLX_ENDPOINT, priority=10):
+            with pytest.raises(LocalQueueBusy):
+                submit(field_protocol.place_image_schema(1))
+            submit(place_recall.recognition_schema(['L1']))
+        submit(field_protocol.place_image_schema(1))
+        portrait = field_protocol.contract('environment_experience', {'肖像所见':field_protocol.string(32)})
+        submit(portrait)
+        assert calls == [(BRIEF_MLX_MODEL, False, False), (large, True, False), (BRIEF_MLX_MODEL, True, False)]
+    finally:
+        runtime.vision.close()

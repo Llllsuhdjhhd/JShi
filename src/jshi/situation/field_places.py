@@ -140,8 +140,8 @@ def new_unit(db, subject, *, anchor=None, category='空间', parent=None):
                       (subject, anchor or 'unit-' + uuid4().hex, category, parent)).lastrowid
 
 
-# Keep a self-report local to the visit. A camera pan or a failed image match
-# cannot revoke it. A new session does not inherit a current-location claim.
+# Compatibility reader for synchronous, model-less legacy inboxes only.
+# Live dialogue goes through place_grounding and never invokes this parser.
 _HOME = re.compile(r'(?:这里|这儿|这边|这间房(?:间)?|这个房间|这|此处|现在)(?:也|就|确实|仍然|还|依然|其实|都|正|，|、| ){0,6}是我(?:们)?家(?:里)?(?=$|[，。！、,.\s]|这|另|的(?:另|一间|小房间|房间|书房|卧室|客厅))')
 _OTHER = re.compile(r'另(?:外)?一(?:个|间)(?:小|大)?房间|换了?(?:一)?(?:个|间)房间')
 _DENIAL = re.compile(r'(?:这|现在|这里|这儿).{0,5}(?:不是|不在)我(?:们)?家|(?:已|刚|现在).{0,3}(?:离开家|出家门|到外面)')
@@ -161,29 +161,14 @@ def played_question(db, subject, session, ident, at, words, *, place_target=None
     place_dialogue.played(db, subject, session, ident, at, words, place_target=place_target)
 
 
-def record_visit(db, subject, session, speaker, name, words, input_id, at, *, more_speech=False, speech_breaks=()):
+def record_legacy_visit(db, subject, session, speaker, name, words, input_id, at, *, more_speech=False, speech_breaks=()):
     if not speaker or speaker.startswith(('scene:', 'input:')) or not input_id or not session:
-        return
-    visit = db.execute("select * from field_place_visits where subject=? and session=? and speaker=? order by confirmed_at desc,last_input desc limit 1",
-                       (subject, session, speaker)).fetchone()
-    if visit and (at,input_id) <= (visit['confirmed_at'],visit['last_input']):
         return
     if re.search(r'吗|[?？]|照片|视频|如果|假如|他说|她说|打算|想换|要去|要换|可能|好像|也许', words):
         return
-    if visit and visit['home'] is None and visit['room'] is None:
-        visit = None
+    visit, segment = visit_context(db, subject, session, speaker, input_id, at)
     if _DENIAL.search(words):
-        if visit:
-            segments.start(db, subject, session, at, input_id, '否认原地点')
-            db.execute("insert into field_place_visits values(?,?,?,null,null,?,?,1,'')",
-                       (subject, session, speaker, input_id, at))
-            db.execute("""update field_facts set active=0 where subject=? and session=? and active=1
-                       and kind in ('地点识别','所在与所见','物品与状况','布局与地标') and captured<?""",
-                       (subject, session, at))
-        return
-    segment = segments.active(db, subject, session, at)
-    if visit and segment and segment['started'] > visit['confirmed_at'] and segment['reason'] == '采集重启':
-        visit = None
+        return leave(db, subject, session, speaker, input_id, at, visit)
     original = words
     question = place_dialogue.pending(db, subject, session, segment, at, speaker, input_id, speech_breaks)
     if question and question['prefix']:
@@ -225,7 +210,6 @@ def record_visit(db, subject, session, speaker, name, words, input_id, at, *, mo
         label = _DESCRIPTIVE.fullmatch(words)
         if label and not re.search('有人|男人|女人|男生|女生|出现|经过|刚才|现在|可能|不是|不在', label[1]):
             match = label
-    observed = (view and segments.owner(db, subject, view['input_id'])) or {}
     # A plain room statement can precede any knowledge of its parent.
     if not (stated_home or match or visit and other or prior and choice == 'same'):
         return
@@ -233,75 +217,126 @@ def record_visit(db, subject, session, speaker, name, words, input_id, at, *, mo
         return
     if match and not stated_home and not other and re.search('不是|不在', words) and not re.search('不是.{1,8}是', words):
         return
-    home = visit['home'] if visit else None
-    if stated_home:
-        anchor = 'home:' + speaker
-        existing = db.execute("select id from field_profiles where subject=? and kind='place' and anchor=? and active=1",
-                              (subject, anchor)).fetchone()
-        home = existing[0] if existing else new_unit(db, subject, anchor=anchor, category='住宅')
-        label = name if name and not name.startswith(('已确认','本句已确认')) else '说话人'
-        bind(db, subject, home, label + '家', [input_id])
+
+    naming = ('别名' if re.search('也叫|又叫|别名', words) else
+              '更正' if re.search('说错|改称|纠正|叫错|不是.{1,6}是', words) else '名称')
+    return record_visit(db, subject, session, speaker, name, input_id, at, original,
+                        visit=visit, segment=segment, question=question, view=view,
+                        stated_home=stated_home, room_stated=bool(match), other=other,
+                        choice=choice, label=match[1] if match else '', naming=naming,
+                        repeated=not re.search('又换|再换|刚换', words))
+
+
+def visit_context(db, subject, session, speaker, input_id, at):
+    visit = db.execute("select * from field_place_visits where subject=? and session=? and speaker=? order by confirmed_at desc,last_input desc limit 1",
+                       (subject, session, speaker)).fetchone()
+    if visit and (at,input_id) <= (visit['confirmed_at'],visit['last_input']):
+        raise ValueError('地点陈述已由更新的输入处理')
+    if visit and visit['home'] is None and visit['room'] is None:
+        visit = None
+    segment = segments.active(db, subject, session, at)
+    if visit and segment and segment['started'] > visit['confirmed_at'] and segment['reason'] == '采集重启':
+        visit = None
+    return visit, segment
+
+
+def leave(db, subject, session, speaker, input_id, at, visit):
+    if visit:
+        segments.start(db, subject, session, at, input_id, '否认原地点')
+        db.execute("insert into field_place_visits values(?,?,?,null,null,?,?,1,'')",
+                   (subject, session, speaker, input_id, at))
+        db.execute("""update field_facts set active=0 where subject=? and session=? and active=1
+                   and kind in ('地点识别','所在与所见','物品与状况','布局与地标') and captured<?""",
+                   (subject, session, at))
+
+
+def household(db, subject, speaker, name, input_id):
+    anchor = 'home:' + speaker
+    existing = db.execute("select id from field_profiles where subject=? and kind='place' and anchor=? and active=1",
+                          (subject, anchor)).fetchone()
+    home = existing[0] if existing else new_unit(db, subject, anchor=anchor, category='住宅')
+    label = name if name and not name.startswith(('已确认','本句已确认')) else '说话人'
+    bind(db, subject, home, label + '家', [input_id])
+    return home
+
+
+def record_visit(db, subject, session, speaker, name, input_id, at, original, *,
+                 visit, segment, question, view, stated_home, room_stated, other,
+                 choice, label, naming, repeated=False, explicit=False, category='房间'):
+    # Only consume grounded decisions. Names never establish visual identity.
+    prior = question['context'].get('prior') if question and question['context']['kind'] == 'compare' else None
+    observed = (view and segments.owner(db, subject, view['input_id'])) or {}
+    home = household(db, subject, speaker, name, input_id) if stated_home else visit['home'] if visit else None
     previous = visit['room'] if visit else None
     same = bool(visit and (not segment or segment['started'] <= visit['confirmed_at']))
-    room = previous if same else None
-    if stated_home and not (match or other or view):
+    room = previous if same or explicit and choice == 'same' else None
+    if stated_home and not (room_stated or other or view):
         room = None
+    if explicit and observed and not observed.get('tentative'):
+        if observed.get('held') or home and observed.get('home') not in (None, home):
+            return
+        if choice == 'same' and room and observed.get('room') not in (None, room):
+            return
     if observed.get('room') and observed.get('home') in (None, home):
         if not observed.get('tentative'):
             room = observed['room']
-        elif match and not other and not room:
+        elif label and not other and not room:
             tentative = unit(db, subject, observed['room'])
-            if match[1] in (tentative['name'], *json.loads(tentative['aliases'])):
+            if label in (tentative['name'], *json.loads(tentative['aliases'])):
                 room = tentative['id']
-    if prior and (choice == 'same' or match and not other and match[1] in (prior['name'], *prior['aliases'])):
+    if prior and (choice == 'same' or label and not other and label in (prior['name'], *prior['aliases'])):
         if room and room != prior['room']:
             return
         room = prior['room']
     if prior and other and observed.get('room') == prior['room'] and not observed.get('tentative'):
         return
-    if (other and same and previous and not prior and not match and not re.search('又换|再换|刚换', words)
+    if (other and same and previous and not prior and not label and repeated and not explicit
             and db.execute("""select 1 from field_place_visits v join field_place_statements s
                 on v.last_input=s.input_id and v.subject=s.subject
                 where v.subject=? and v.session=? and v.speaker=? and v.room=? and s.other=1 and s.segment=?""",
                 (subject, session, speaker, previous, segment['id'])).fetchone()):
         # A second rendition of the same "another room" isn't evidence of a second move.
         other = False
-    if (other and same and prior and view and prior.get('frame') and
-            view['captured'] > prior['captured'] and (not observed.get('room') or observed.get('tentative'))):
+    split_after = (prior['captured'] if prior and prior.get('frame') else
+                   visit['confirmed_at'] if explicit and visit and previous else None)
+    if (other and same and view and split_after is not None and view['captured'] > split_after
+            and (not observed.get('room') or observed.get('tentative'))):
         # A previously smooth pan has now been explicitly identified as a
         # move. Split at the asked picture, not at the answer several frames later.
         segment_id = segments.start(db, subject, session, view['captured'], input_id, '明确换房')
     elif not segment or other and same and (previous or not view):
+        if explicit and other:
+            return  # Never invent a second room by reusing the previous view.
         segment_id = segments.start(db, subject, session, at, input_id, '明确换房' if other else '现场自述')
         view = None
     else:
         segment_id = segment['id']
     if other and room == previous:
         room = None
-    if not room and (other or match):
-        room = new_unit(db, subject, category='房间')
+    if not room and (other or room_stated):
+        room = new_unit(db, subject, category=category)
     if room and home and not unit(db, subject, room)['parent']:
         bind(db, subject, room, '', [input_id], parent=home, relation='inside')
     compared = prior['room'] if prior else previous
     if other and compared and room and room != compared:
         distinguish(db, subject, compared, room, [input_id])
     conflict = ''
-    if match:
+    if label:
         old = unit(db, subject, room)
         if not old['name']:
-            bind(db, subject, room, match[1], [input_id])
-        elif match[1] != old['name'] and match[1] not in json.loads(old['aliases']):
-            if re.search('也叫|又叫|别名', words):
-                bind(db, subject, room, match[1], [input_id], relation='alias')
-            elif re.search('说错|改称|纠正|叫错|不是.{1,6}是', words):
-                bind(db, subject, room, match[1], [input_id], relation='correction')
+            bind(db, subject, room, label, [input_id])
+        elif label != old['name'] and label not in json.loads(old['aliases']):
+            if naming == '别名':
+                bind(db, subject, room, label, [input_id], relation='alias')
+            elif naming == '更正':
+                bind(db, subject, room, label, [input_id], relation='correction')
             else:
-                conflict = f'这里之前叫{old["name"]}，现在说的{match[1]}是同一间还是另一间？'
+                conflict = f'这里之前叫{old["name"]}，现在说的{label}是同一间还是另一间？'
     if other and not view:
         db.execute("""update field_facts set active=0 where subject=? and session=? and active=1
             and kind in ('所在与所见','物品与状况','布局与地标') and captured<?""", (subject, session, at))
     # Confirming the household alone is not evidence for a new room view.
-    target = room if room and (match or other or choice == 'same') else home
+    target = room if room and (room_stated or other or choice == 'same') else home
     if view and not conflict and not observed.get('held') and target:
         # Scope the statement to its frame. Do not sweep adjacent old frames into the room.
         if (observed.get('room') or observed.get('home')) in (None, target, home) or (

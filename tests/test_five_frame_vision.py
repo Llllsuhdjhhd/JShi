@@ -58,7 +58,7 @@ def test_three_camera_clocks_keep_their_own_cadence_under_load(tmp_path, monkeyp
     at = time()-4
     monkeypatch.setattr(service, '_schedule_online', lambda *args, **kwargs: observations.append(args[1]))
     monkeypatch.setattr(service.brief_worker, '_deadline', lambda *args, **kwargs: None)
-    monkeypatch.setattr(service, '_local_reason', lambda *args: 'periodic_refresh')
+    monkeypatch.setattr(service, '_local_reason', lambda *args, has_person=None: 'periodic_refresh')
     raw = image()
     try:
         for i in range(31):

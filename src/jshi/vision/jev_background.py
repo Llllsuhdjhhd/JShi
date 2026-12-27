@@ -134,10 +134,18 @@ class BriefWorker:
             return
         names = {} if window else self.store.known_visual_names()
         if window:
-            prepared = prepare_window(self.store, subject, window)
-        elif self.field_summary:
-            prepared = prepare_brief_inputs(self.store, subject, frame, scope, names, live_only=True)
-        else:
+            prepared = prepare_window(self.store, subject, window, include_previous=not self.field_summary)
+            if self.field_summary and prepared:
+                from .slow_views import adjacent_change
+                if any(adjacent_change(a['image'], b['image']) is True
+                       for a, b in zip(prepared.images, prepared.images[1:])):
+                    # A five-frame action clip straddled a camera cut. Keep
+                    # the latest frame without the clip, even if it means
+                    # forgoing a gesture comparison for this sample.
+                    window = ()
+        if not window and self.field_summary:
+            prepared = prepare_brief_inputs(self.store, subject, frame, scope, names, current_only=True)
+        elif not window:
             prepared = prepare_brief_inputs(self.store, subject, frame, scope, names)
         remaining = deadline - monotonic()
         if prepared is None or self.closed or remaining <= 0:
@@ -157,7 +165,6 @@ class BriefWorker:
                             prepared.context['同期人体轨迹']=single_frame_tracks(tracks)
             if self.field_summary:
                 prepared.context['结构化观察'] = True
-                prepared.context['环境场检查摘要'] = self.field_summary(subject, scope['captured'],scope['capture_id'],scope['place_start'])
             if isinstance(self.model, BriefModel) and not self.field_summary:
                 place = self.store.brief_place(subject, frame)
                 if place:
@@ -175,8 +182,9 @@ class BriefWorker:
         if structured:
             from .look_result import parse_look
             anchors = tuple(group for group in ((frame,), tuple(prepared.frames[:-1])) if group) if not window else ()
-            text, material, contact_text, review = parse_look(text, window, anchors=anchors,
-                                                             summary=prepared.context.get('环境场检查摘要'))
+            text, material, contact_text, review = parse_look(text, window, anchors=anchors)
+            if material.get('look'):
+                material['look']['place_start'] = scope['place_start']
         else:
             contact = text.strip().startswith(CONTACT_MARK)
             text = text.strip().removeprefix(CONTACT_MARK).removeprefix('观察：').strip()[:self.config.brief_text_chars]
@@ -197,7 +205,10 @@ class BriefWorker:
             if review and self.on_track_review:
                 self.on_track_review(subject, frame, review)
             if self.on_material and prepared.kind != 'same' and (structured or text != '未见明显变化'):
-                summary = prepared.context.get('环境场检查摘要')
+                # An old fact can suppress a duplicate, never describe the
+                # image or supply a target for an unseen comparison.
+                summary = (self.field_summary(subject, scope['captured'],scope['capture_id'],scope['place_start'])
+                           if self.field_summary and material and material.get('suggestion') == '无' else None)
                 has_field = bool(getattr(summary, 'facts', None))
                 no_change = (
                     isinstance(material, dict)
@@ -222,7 +233,7 @@ class BriefWorker:
                         self._last_submitted_text[subject] = (text, scope['captured'], scope['field_stream'])
                         independent = bool(
                             structured and prepared.kind == 'scene' and prepared.frames == [frame]
-                            and not summary and not prepared.context.get('相邻采样的人物检测变化')
+                            and not prepared.context.get('相邻采样的人物检测变化')
                             and not prepared.context.get('本次地点线索') and list(material['evidence']) == [frame])
                         self.on_material(subject, frame, scope['captured'], '快看', {
                             **material, 'capture_id': scope['capture_id'], 'observed_since': prepared.since,

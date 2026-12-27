@@ -636,7 +636,8 @@ class VoiceJEV:
                                                 type(exc).__name__, source.name, source.lineno)
         return fallback
 
-    def review_remaining(self, subject_id, *, goal, remaining, delivered, candidate, recipient, on_request=None):
+    def review_remaining(self, subject_id, *, goal, remaining, delivered, candidate, recipient,
+                         followups=(), uncertain='', on_request=None):
         """Review one partial replacement's actual receipts before delivering a revised answer."""
         if self.model is None or not goal or not remaining:
             return None
@@ -648,6 +649,10 @@ class VoiceJEV:
             return None
         material = {'原目标': goal, '仍需处理': remaining, '当前受话人': recipient,
                     '已确认交付': receipts, '候选慢答': {str(i): t for i, t in enumerate(segments, 1)}}
+        if followups:
+            material['后续交代'] = list(followups)
+        if uncertain:
+            material['已开播但未确认播完'] = uncertain
         schema = {'type': 'object', 'properties': {
             'action': {'type': 'string', 'enum': ['keep', 'covered', 'hold']},
             'keep_segments': refs_schema(range(1, len(segments) + 1), 'integer'),

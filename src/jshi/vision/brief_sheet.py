@@ -22,7 +22,7 @@ class BriefInputs:
     history_frame: str | None
 
 
-def _references(store, subject, frame, scope, names, *, live_only):
+def _references(store, subject, frame, scope, names, *, live_only, current_only):
     with store.db() as conn:
         conn.execute('begin')
         current = conn.execute('select id as frame, rowid as seq, * from frames where id=? and subject=?',
@@ -31,6 +31,8 @@ def _references(store, subject, frame, scope, names, *, live_only):
             return None
         people = (_frame_people(frame_evidence(conn, subject, frame), current, names.get, {})
                   if store.config.face_enabled else [])
+        if current_only:
+            return current, people, None, None, None
         previous = history = None
         if current['source'] != 'photo':
             # A camera switch ends a stream, but its formed field can still be
@@ -88,8 +90,9 @@ def _interval(seconds):
     return (f'{days}天' if days else '') + f'{hours}小时{minutes}分'
 
 
-def prepare_brief_inputs(store, subject, frame, scope, names, *, max_bytes=MAX_BRIEF_BYTES, live_only=False):
-    refs = _references(store, subject, frame, scope, names, live_only=live_only)
+def prepare_brief_inputs(store, subject, frame, scope, names, *, max_bytes=MAX_BRIEF_BYTES, live_only=False,
+                         current_only=False):
+    refs = _references(store, subject, frame, scope, names, live_only=live_only, current_only=current_only)
     if refs is None:
         return None
     current, people, previous, history, presence = refs

@@ -411,16 +411,23 @@ class VisualArrival:
         def about_place(row):
             return place_segments.is_place_question(row.get('owner'), row.get('text'), row.get('details'))
 
+        def about_earlier_view(row):
+            return json.loads(row.get('details') or '{}').get('核对旧图')
+
         fresh = [
             r for r in sorted(rows, key=lambda r: (r.get('captured') or 0, r.get('id') or 0), reverse=True)
             if r.get('kind') == '疑问' and (r.get('text') or '').strip()
             and not internal_question(r) and not already_seen(r)
-            and not (blocked and about_place(r))
+            and (0 <= now - r['captured'] <= 90 if about_earlier_view(r) else not (blocked and about_place(r)))
         ]
         if not fresh and not missing:
             return (None, '', '')
         question = fresh[0] if fresh else missing
-        if ref and (question.get('inferred') or about_place(question)):
+        if about_earlier_view(question):
+            # The subject is an earlier observation. Never bind a short reply
+            # to the picture being watched at the time of this follow-up.
+            question = {**question, 'target_object_id': json.loads(question['details'])['空间核对']}
+        elif ref and (question.get('inferred') or about_place(question)):
             question = {**question, 'place_offer':ref, 'target_object_id':ref['context']['speaker'] or ''}
         q_text = (question.get('text') or '').strip()
         if mark_seen:

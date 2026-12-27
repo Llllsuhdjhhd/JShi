@@ -28,6 +28,17 @@ class VoiceTurn:
 
 
 class VoiceTurnMixin:
+    def _defer_pending_revision(self, envelope, epoch, *, original=None, visual_proof=None):
+        work = self.slow_work.revision_for(envelope)
+        if not work or not (work.pending or work.revision_paused):
+            return False
+        wake = self.wake_batches.pop(envelope.input_id, None)
+        handoff = self.visual_handoffs.pop(envelope.input_id, None) or visual_proof
+        if original is not None:
+            envelope = replace(original, jev_calls=envelope.jev_calls)
+        self.waiting_revisions[envelope.input_id] = work, envelope, epoch, wake, handoff
+        return True
+
     async def _respond(self, envelope, epoch: int) -> ResponsePlan | None:
         loop = asyncio.get_running_loop()
         original = envelope
@@ -44,12 +55,7 @@ class VoiceTurnMixin:
             from .visual_arrival import prepare_scene_review
             envelope = await prepare_scene_review(envelope, getattr(self.process, 'vision', None),
                                                   self.subject_id, self.environment_scene, self.jev_scene_store)
-        work = self.slow_work.revision_for(envelope)
-        if work and (work.pending or work.revision_paused):
-            wake = self.wake_batches.pop(envelope.input_id, None)
-            handoff = self.visual_handoffs.pop(envelope.input_id, None) or visual_proof
-            self.waiting_revisions[envelope.input_id] = (
-                work, replace(original, jev_calls=envelope.jev_calls), epoch, wake, handoff)
+        if self._defer_pending_revision(envelope, epoch, original=original, visual_proof=visual_proof):
             return None
         self.visual_handoffs.pop(envelope.input_id, None)
         work = self.queued_work.pop(envelope.input_id, None)
@@ -306,6 +312,25 @@ class VoiceTurnMixin:
                         for oid in ((delivery.targets[i] if delivery.targets else ()) or (delivery.object_id,)) if oid))
                 for i in sorted(delivery.completed)]
 
+    def _review_followups(self, work):
+        # A revision's input often doubles as a waiter. Pass its latest words
+        # once, in intake order, without serializing the session's input IDs.
+        additions = work.history.additions
+        sources = dict.fromkeys((*additions, *work.waiters))
+        ordered = sorted(sources, key=lambda iid: self.slow_work.reviewed.get(iid, 0))
+        lines = []
+        if len(ordered) > 12:
+            lines.append(f'较早{len(ordered)-12}项省略')
+        for iid in ordered[-12:]:
+            if iid in work.waiters:
+                label, text, *identity = work.waiters[iid]
+                recipient = self._recipient_reference(identity[0]) if identity and identity[0] else label
+                line = f'关联发言 {recipient or "身份待定"}：{text}'
+            else:
+                line = '补充或更正 ' + additions[iid]
+            lines.append(line if len(line) <= 200 else line[:200] + '（后文省略）')
+        return lines
+
     async def _review_remaining_plan(self, turn, work, actions, items):
         from jshi.voice.delivery import sentences
         segments = [ResponseItem(item.channel, s, item.target_ids) for item in items for s in sentences(item.text)]
@@ -324,16 +349,15 @@ class VoiceTurnMixin:
             addresses = ['、'.join(self._recipient_reference(t) for t in (s.target_ids or (work.owner,)))
                          for s in segments]
             destination = f'委托人 {work.history.original_recipient or work.recipient}，本版受话人 {self._recipient_reference(work.owner)}'
-            if addresses:
+            if addresses and len(set(addresses)) == 1:
+                destination += '。候选各段均说给 ' + addresses[0]
+            elif addresses:
                 destination += '。候选各段依次说给 ' + ' / '.join(addresses)
-            remaining = work.remaining
-            uncertain = work.card(full=True).get('已开播但未确认播完')
-            if uncertain:
-                remaining += '\n有起播记录、尚未确认播完的内容：' + uncertain
+            uncertain = work.card(full=True).get('已开播但未确认播完', '')
             try:
                 decision = await asyncio.to_thread(review, self.subject_id, goal=work.question,
-                    remaining=remaining, delivered=delivered, candidate=candidates,
-                    recipient=destination, on_request=record_request)
+                    remaining=work.remaining, uncertain=uncertain, delivered=delivered, candidate=candidates,
+                    recipient=destination, followups=self._review_followups(work), on_request=record_request)
             except Exception:
                 logging.getLogger(__name__).exception('Remaining answer review failed')
         if self.closed or turn.epoch != self.epoch or work.closed or self.slow_work.current.get(work.ref) is not work:

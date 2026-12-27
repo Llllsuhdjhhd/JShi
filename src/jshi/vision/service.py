@@ -814,14 +814,19 @@ class VisionService:
             view = self.store.frame(frame, subject)
             captured = view['captured']
             recent = self.store.recent_field(subject, anchor_frame=frame, include_anchor=False)
+            current_view = dict(recent['anchor_context'],frame=frame)
+            if self.field_organizer:
+                summarize = getattr(self.field_organizer, 'vision_summary', self.field_organizer.summary)
+                current_view['field_summary'] = summarize(subject,captured,view['capture_id'],recent.get('place_start',0))
             if view['source'] == 'photo':
                 pages = [{'frame':frame, 'captured':captured, 'description':'', 'image':self.store.image(frame,subject)}]
             else:
-                group = slow_views.prepare_group(self.store, subject, view)
+                segment_since = getattr(current_view.get('field_summary'), 'segment_since', None)
+                group = slow_views.prepare_group(self.store, subject, view, live_field=bool(self.field_organizer),
+                                                 segment_since=segment_since)
                 if group is None:
                     return None
                 pages = group.views
-            current_view = dict(recent['anchor_context'],frame=frame)
             if self.people:
                 for page in pages:
                     if page['frame'].startswith('video-'):
@@ -836,21 +841,24 @@ class VisionService:
                 since = pages[0]['captured'] if len(pages) > 1 else None
                 if summary := trajectory.compact_summary(self.store, subject, frame, since=since):
                     current_view['trajectory_summary'] = summary
-            if self.field_organizer:
-                summarize = getattr(self.field_organizer, 'vision_summary', self.field_organizer.summary)
-                current_view['field_summary'] = summarize(subject,captured,view['capture_id'],recent.get('place_start',0))
             def still_current():
                 return not self.closed and (view['source'] == 'photo' or
                                             self.store.frame_is_live(subject, frame, view['capture_id']))
             brief_scope = self.store._brief_scope(subject, frame) if group else None
-            quick = slow_views.window_notes(self.store, subject, frame, group.previous, scope=brief_scope) if brief_scope else []
-            observed = self.model.observe_group(pages, current_view, quick=quick,
-                                                shared=segmented, still_current=still_current)
+            quick = slow_views.window_notes(self.store, subject, frame, group.previous, scope=brief_scope,
+                                            since=pages[0]['captured'] if self.field_organizer else None) if brief_scope else []
+            if group and self.field_organizer:
+                observed = slow_views.observe_live(self.model, group, current_view, quick=quick,
+                                                    shared=segmented, still_current=still_current,
+                                                    local=self.local_model)
+            else:
+                observed = self.model.observe_group(pages, current_view, quick=quick,
+                                                    shared=segmented, still_current=still_current)
             if not still_current():
                 return None
             if group and len(pages) == slow_views.CAPACITY:
                 group.retire = pages[observed['retire_image']-1]['frame']
-            compared = pages[observed['reference_image']-1]['frame'] if len(pages) > 1 else ''
+            compared = pages[observed['reference_image']-1]['frame'] if len(pages) > 1 and observed.get('reference_image') else ''
             description = observed['description']
             relation = observed['scene_relation']
             change_reason = observed['change_reason']
@@ -866,7 +874,7 @@ class VisionService:
             check = observed.get('next_check')
             check = check.strip()[:240] if isinstance(check, str) else ''
             field = {'contact': contact,
-                     'independent_view': len(pages) == 1 and observed.get('independent_view') is True,
+                     'independent_view': observed.get('independent_view') is True,
                      'scene_relation': relation, 'change_degree': within_scene,
                      'previous_frame':compared,
                      'next_check': '' if check.rstrip('。') == '无' else check}
@@ -965,6 +973,15 @@ class VisionService:
                 # used to produce this observation. Keep both clocks.
                 material['observation_since'] = min(
                     [pages[0]['captured'], *(note['since'] for note in quick if note.get('since'))])
+                if field['independent_view']:
+                    if field.get('scene_account'):
+                        material['_process_window'] = {
+                            'observation_frames': material['observation_frames'],
+                            'observation_since': material['observation_since'],
+                            'observed_since': material['observed_since'],
+                            'independent_view': False,
+                        }
+                    material.update(observation_frames=[frame], observation_since=captured, observed_since=captured)
                 material['scene_relation'] = relation
                 material['place_relation'] = place_relation
                 material['field_stream'] = view.get('field_stream', '')

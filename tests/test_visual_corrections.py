@@ -79,6 +79,10 @@ def test_slow_correction_reaches_existing_card_and_stays_out_of_current_context(
     def transport(payload):
         schema = payload['response_format']['json_schema']['schema']['properties']
         if '现场衔接' not in schema:
+            if len(stamps) > 1:
+                # The second observation has its own independent latest-image
+                # request before the comparison rechecks the old hat label.
+                return model_reply(payload, 眼前环境='白墙，吊灯固定在天花板。', 眼前人物='中间的人站在桌前。', 末图人物可见='可见')
             return model_reply(payload, 眼前环境='白墙。', 眼前人物='戴红边帽的人站在中间。', 末图人物可见='可见')
         messages = payload['messages'][0]['content']
         assert messages[-1]['text'].startswith('待复核旧项 ')

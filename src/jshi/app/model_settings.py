@@ -111,8 +111,8 @@ def effort_options(service, model, purpose=None):
 def default_effort(service, model, purpose=None):
     levels = effort_options(service, model, purpose)
     if purpose == 'introspection':
-        if service == 'mlx' and is_qwen4(model):
-            return 'high'
+        # Keep the live local default bounded (256 tokens). A user-selected
+        # native level still takes precedence in effective_effort.
         if 'low' in levels:
             return 'low'
     return next(iter(levels))
@@ -198,10 +198,22 @@ class ModelSettings:
             vision_route = RoutedModel(initial)
             visual.model.route = vision_route
             self.routes['vision'] = vision_route
+            # Only the independent queue for disputed originals uses the main
+            # local model. Its environment_experience stream yields to write_zone
+            # and live camera work (priority 20). Explicit archive workers win.
+            place_review = None
+            if (getattr(visual.config, 'local_mlx', False) and visual.config.model == BRIEF_MLX_MODEL
+                    and visual.config.endpoint != mlx_endpoint and '35b' in self.mlx_model.lower()
+                    and not getattr(visual.config, 'archive_image_instance', '')):
+                place_review = ProviderModel({'protocol':'mlx', 'label':'本机 MLX', 'endpoint':mlx_endpoint},
+                                             self.mlx_model, 'off', timeout=self.vision_timeout, route='vision')
             def send(payload):
                 fmt = payload.get('response_format', {})
                 options = {'response_format': fmt if 'json_schema' in fmt else fmt['type']} if fmt else {}
-                result=vision_route.chat(payload['messages'],payload.get('max_tokens'), **options)
+                schema = fmt.get('json_schema', {})
+                route = (place_review if place_review and schema.get('name') == 'environment_experience'
+                         and '空间关系' in schema.get('schema', {}).get('properties', {}) else vision_route)
+                result=route.chat(payload['messages'],payload.get('max_tokens'), **options)
                 return {'model':result.model, 'choices':[{'message':{'content':result.text},
                                                          'finish_reason':(result.metadata or {}).get('finish_reason')}]}
             visual.model.transport=send

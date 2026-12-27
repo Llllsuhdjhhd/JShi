@@ -51,7 +51,8 @@ def test_remaining_plan_uses_actual_greeting_receipt_before_speaking(decision, s
             await conversation._present_slow_plan(turn, actions, (ResponseItem('verbal',text,('lux-id',)),))
             assert len(captured) == 1
             if started_only:
-                assert not captured[0]['delivered'] and '你好。' in captured[0]['remaining']
+                assert not captured[0]['delivered'] and captured[0]['uncertain'] == '你好。'
+                assert '你好。' not in captured[0]['remaining']
             else:
                 assert '你好。' in str(captured[0]['delivered']) and 'lux' in str(captured[0]['delivered'])
             replies = [m for m in sent if m['type'] == 'reply']

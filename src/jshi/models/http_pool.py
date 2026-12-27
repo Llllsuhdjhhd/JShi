@@ -22,6 +22,7 @@ _FRESH_S = 15.0
 _IDLE_DROP_S = 30.0
 # Give a slow first response a fresh socket only if we shortened the caller's timeout.
 _HEADERS_DEADLINE_S = 3.0
+_FIELD_REUSED_HEADERS_S = 5.0
 # Bound TCP+TLS handshake so a blackholed socket fails over quickly instead of burning 45s.
 _CONNECT_DEADLINE_S = 3.0
 _CONNECT_RETRY_DEADLINE_S = 5.0
@@ -38,13 +39,31 @@ class TransportTimeout(TimeoutError):
 
 
 class _PooledResponse:
-    def __init__(self, key, conn, response, url, transport=None):
+    def __init__(self, key, conn, response, url, transport=None, *, deadline=None):
         self._key, self._conn, self._response, self.url = key, conn, response, url
         self.status = self.code = response.status
         self.reason, self.headers = response.reason, response.headers
         self.transport = transport or {}
+        self._deadline = deadline
 
     def read(self, *args):
+        # Field responses are non-streaming JSON. Recheck the end time on
+        # successive reads so a trickle of bytes cannot restart the budget.
+        if self._deadline is not None and (not args or args == (-1,)) and hasattr(self._response, 'read1'):
+            chunks = []
+            while not self._response.isclosed():
+                remaining = self._deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('环境整理读取正文超时')
+                if self._conn.sock is not None:
+                    self._conn.sock.settimeout(remaining)
+                block = self._response.read1(65536)
+                if not block:
+                    if getattr(self._response, 'length', None):
+                        raise http.client.IncompleteRead(b''.join(chunks), self._response.length)
+                    break
+                chunks.append(block)
+            return b''.join(chunks)
         return self._response.read(*args)
 
     def readline(self, *args):
@@ -193,7 +212,14 @@ def _urlopen_local(request: Request, timeout: float = 60):
     send_attempts = 0
     stale = False
     first_attempt = None
+    deadline = getattr(request, 'field_deadline', None)
     for attempt in range(2):
+        if deadline is not None:
+            timeout = deadline - monotonic()
+            if timeout <= 0:
+                raise TransportTimeout('环境整理请求超时', {
+                    'send_attempts':send_attempts, 'first_attempt':first_attempt,
+                    'error_phase':'connect', 'stale_retry':stale})
         # The retry never takes another idle connection: it may be just as stale.
         conn, reused, idle_s = _connection(key, timeout) if attempt == 0 else (_new_connection(key, timeout), False, None)
         connect_ms = None
@@ -208,7 +234,11 @@ def _urlopen_local(request: Request, timeout: float = 60):
                     connect_limited = True
                 conn.connect()
                 connect_ms = round((monotonic() - phase_started) * 1000, 1)
-                if connect_limited:
+                if deadline is not None:
+                    timeout = deadline - monotonic()
+                    if timeout <= 0:
+                        raise TimeoutError('环境整理连接超时')
+                if connect_limited or deadline is not None:
                     conn.timeout = timeout
                     if conn.sock is not None:
                         conn.sock.settimeout(timeout)
@@ -219,13 +249,22 @@ def _urlopen_local(request: Request, timeout: float = 60):
             phase, phase_started = 'response_headers', monotonic()
             # Only the first attempt is cut short. The fresh retry keeps the caller's timeout,
             # and local MLX never reaches this pool (it is plain HTTP).
-            if (retry_slow_headers and attempt == 0
+            if deadline is not None and conn.sock is not None:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('环境整理请求已超时')
+                headers_limited = bool(replay and reused and attempt == 0
+                                       and remaining > _FIELD_REUSED_HEADERS_S)
+                conn.sock.settimeout(_FIELD_REUSED_HEADERS_S if headers_limited else remaining)
+            elif (retry_slow_headers and attempt == 0
                     and conn.sock is not None and timeout is not None and timeout > _HEADERS_DEADLINE_S):
                 conn.sock.settimeout(_HEADERS_DEADLINE_S)
                 headers_limited = True
             response = conn.getresponse()
             headers_ms = round((monotonic() - sent) * 1000, 1)
-            if headers_limited and conn.sock is not None:
+            if deadline is not None and conn.sock is not None:
+                conn.sock.settimeout(max(0.001, deadline - monotonic()))
+            elif headers_limited and conn.sock is not None:
                 conn.sock.settimeout(timeout)
         except (OSError, http.client.HTTPException) as exc:
             conn.close()
@@ -259,7 +298,7 @@ def _urlopen_local(request: Request, timeout: float = 60):
                      'idle_s': round(idle_s, 1) if idle_s is not None else None, 'stale_retry': stale}
         if first_attempt:
             transport['first_attempt'] = first_attempt
-        wrapped = _PooledResponse(key, conn, response, request.full_url, transport)
+        wrapped = _PooledResponse(key, conn, response, request.full_url, transport, deadline=deadline)
         if response.status >= 400:
             raise HTTPError(request.full_url, response.status, response.reason, response.headers, wrapped)
         return wrapped

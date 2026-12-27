@@ -84,10 +84,14 @@ def portrait_candidate(meta):
         return t
 
 
+# A rejected person edit with a known fact must not block every future
+# observation of that person. Preserve the old owner guard for unknown facts
+# and for place jobs, where separate observations can reassign one room.
 _READY = """ from field_review_items j where j.status='待处理' and not exists(
     select 1 from field_review_items bad where bad.subject=j.subject and bad.lane=j.lane
     and bad.status='失败待复核' and (bad.version,bad.change_idx)<(j.version,j.change_idx)
-    and (bad.fact=j.fact or (bad.owner<>'' and bad.owner=j.owner)))"""
+    and (bad.fact=j.fact or (bad.owner<>'' and bad.owner=j.owner
+         and (j.lane<>'person' or coalesce(bad.fact,0)<=0 or coalesce(j.fact,0)<=0))))"""
 
 
 def due(db):
@@ -95,9 +99,10 @@ def due(db):
             or place_evidence.due(db))
 
 
-def page(db, subject, limit):
+def page(db, subject, limit, *, preferred_lane=''):
     jobs = db.execute("select j.*" + _READY + """ and j.subject=?
-        order by j.lane='portrait',j.version,j.change_idx limit ?""", (subject, limit)).fetchall()
+        order by j.lane=? desc,j.lane='portrait',j.version,j.change_idx limit ?""",
+        (subject, preferred_lane, limit)).fetchall()
     result = []
     if jobs and jobs[0]['lane'] != 'import':
         limit = min(limit, 5)
@@ -108,7 +113,7 @@ def page(db, subject, limit):
                              (subject, job['version'])).fetchone()
         c = json.loads(changes[0])[job['change_idx']]
         if obsolete(db, subject, job['version'], c):
-            finish(db, job, '已跳过', '已撤回或已纠正')
+            finish(db, dict(job), '已跳过', '已撤回或已纠正')
             continue
         result.append({**job, 'change': c})
         if job['lane'] == 'portrait':

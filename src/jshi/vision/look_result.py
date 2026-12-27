@@ -34,9 +34,10 @@ IMAGE_LOOK_FIELDS = {key:LOOK_FIELDS[key] for key in ('画面人物','所见位�
 
 class LookSummary(dict):
     """The model sees short references. Hold their bindings for this request."""
-    def __init__(self, checks, facts, place_start=0):
+    def __init__(self, checks, facts, place_start=0, *, segment_since=None):
         super().__init__(checks)
         self.place_start = place_start
+        self.segment_since = segment_since
         # Keep capture times and database keys off the model-facing dict.
         self.facts = tuple(facts)
         self.targets = {i:(row['event'],row['section']) for i,row in enumerate(facts,1)}

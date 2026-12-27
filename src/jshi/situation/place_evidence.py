@@ -446,8 +446,10 @@ def review(store, subject, ask):
         usable = any(facts[f'图{i+1}']['固定参照'] for i in range(len(originals)))
         state, data, detail = ('已核验', pack(facts), '') if usable else ('待补证', None, '画面不足以核验')
     except (LocalQueueBusy, BackgroundSuperseded):
-        state, data, detail = ('待处理' if row['attempts'] < 2 else '失败待复核'), None, '本机模型繁忙'
-        retry = time() + 30 * (2 ** row['attempts'])
+        # No conclusion was returned. Yield to live work without ever turning
+        # contention into a terminal judgement on the evidence.
+        state, data, detail = '待处理', None, '本机模型繁忙'
+        retry = time() + 10 * (2 ** min(4, row['attempts']))
     except (ValueError, TypeError, OSError, RuntimeError, KeyError) as exc:
         state, data, detail = '失败待复核', None, type(exc).__name__
     with store._transaction(write=True) as db:

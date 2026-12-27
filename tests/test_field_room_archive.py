@@ -147,6 +147,19 @@ def test_isolated_failure_blocks_only_its_dependency_and_transient_keeps_queue(t
             '失败待复核','待处理','已跳过']
 
 
+def test_retracted_after_enrollment_does_not_block_the_next_page(tmp_path):
+    store = engine(tmp_path, None).store
+    with store._transaction(write=True) as db:
+        evidence(db)
+        add_version(db, 1, [change(1), change(2)])
+        queue.enroll(db,'stone')
+        db.execute("""insert into field_changes(subject,session,version,fact,op)
+                      values('stone','s',2,1,'撤回')""")
+        job, = queue.page(db, 'stone', 4)
+        assert job['fact'] == 2
+        assert db.execute('select status from field_review_items where fact=1').fetchone()[0] == '已跳过'
+
+
 def test_incomplete_request_not_a_watch_and_no_forced_voice_condition():
     action = dict(操作='新增', 要做的事='跟我打个招呼', 触发条件='回来并开口', 关注信号=['视觉','对话'])
     fn = field_watches.completed_actions

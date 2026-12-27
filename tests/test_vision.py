@@ -403,7 +403,8 @@ def test_visual_packet_uses_existing_jev_schema():
     assert not hasattr(VoiceJEV,'decide_environment')
 
 
-def test_main_uses_environment_and_keeps_raw_speech_separate(store, tmp_path):
+@pytest.mark.parametrize('explicit_photo', [False, True])
+def test_main_uses_environment_and_keeps_raw_speech_separate(store, tmp_path, explicit_photo):
     from jshi.identity import IdentityRepository, IdentityProfile
     from jshi.subject.repository import SubjectRepository
     from jshi.subject.process import SubjectProcess
@@ -416,7 +417,11 @@ def test_main_uses_environment_and_keeps_raw_speech_separate(store, tmp_path):
     identities.create(IdentityProfile('stone','匠石','测试','我是匠石'))
     model=Cognition(); vision=VisionService(store,store.config,Model(),Detector())
     p=SubjectProcess(SubjectRepository(tmp_path/'subject.sqlite3'),identities,model,vision=vision)
-    s=snapshot(store)
+    if explicit_photo:
+        frame=store.add_frame('stone', image(), time(), 'photo')
+        s=store.publish('stone', frame, '客厅里有一个人。', change_degree='high')
+    else:
+        s=snapshot(store)
     e=InputEnvelope('test','text',(InputPart('text','你好'),),SpeakerEvidence('text','p1','来客','unknown'))
     try:
         result=p.experience('stone','你好',envelope=e)
@@ -426,7 +431,11 @@ def test_main_uses_environment_and_keeps_raw_speech_separate(store, tmp_path):
         facts=p.repository.list_history('stone',kind=HistoryKind.FACT)
         raw=next(r for r in facts if r.event_type=='external_input')
         assert raw.content['text']=='你好'
-        assert store.associated('stone',[raw.id])[0]['id']==s['id']
+        # Only explicitly supplied photos are attached to the utterance.
+        if explicit_photo:
+            assert store.associated('stone',[raw.id])[0]['id']==s['id']
+        else:
+            assert not store.associated('stone',[raw.id])
     finally: vision.close()
 
 
@@ -1211,9 +1220,10 @@ def test_actual_visual_request_keeps_expression_evidence_separate_from_emotion(s
     from jshi.vision.model import VisionModel
     value=VisionModel(store.config,transport).observe(image())
     content=seen[0]['messages'][0]['content']
-    assert '表情可见特征' in content[0]['text']
+    assert '只有正面清晰且幅度明显的表情' in content[0]['text']
     assert '不推断心理状态' in content[0]['text']
-    assert '脸部过小、遮挡或模糊' in content[0]['text']
+    assert '脸部偏小、侧脸、遮挡或模糊时留作未知' in content[0]['text']
+    assert '不要照抄上一帧的表情描述' in content[0]['text']
     assert [p['type'] for p in content]==['text','image_url']
     assert value['change_degree']=='unknown'
 

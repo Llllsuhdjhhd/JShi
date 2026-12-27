@@ -21,7 +21,8 @@ def engine(tmp_path, ask):
     repo = ObjectProfileRepository(store.path)
     for name in ('lux', 'luguang'):
         repo.create(ObjectProfile('OBJ-' + name, name, status='confirmed'))
-    worker = EnvironmentField(store, ask, None, profile_repo=repo)
+    # Old synchronous journal fixtures explicitly opt into the pre-model reader.
+    worker = EnvironmentField(store, ask, None, profile_repo=repo, legacy_places=ask is None)
     worker.close()
     return worker
 

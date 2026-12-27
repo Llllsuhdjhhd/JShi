@@ -1,4 +1,5 @@
 """Choose complementary confirmed views without changing evidence or attribution."""
+import json
 from math import dist, sqrt
 from statistics import median
 
@@ -19,6 +20,69 @@ def _visible(boxes, width=16, height=12):
                        for left, top, right, bottom in boxes)}
 
 
+def inspectable(db, subject, frame):
+    """Reject unreadable or featureless originals before accepting a new referent."""
+    from . import place_alignment, place_recall, place_view_audit
+    from PIL import Image
+    data = place_recall.image(db, subject, frame)
+    if not data:
+        return False
+    boxes = place_view_audit.frame_boxes(db, subject, [frame])[frame]
+    try:
+        edges = place_alignment.gradients(data, boxes)
+    except (ValueError, OSError, Image.DecompressionBombError):
+        return False
+    # OpenCV is optional. Other gallery checks still apply without it.
+    return edges is None or bool(place_alignment.supported(edges, edges))
+
+
+def _corroborated_margin(db, subject, frame, boxes):
+    """A narrow visible margin needs distributed matches on a second original.
+
+    The neighbouring image tests the quality of the *visible* background. It
+    receives neither the attribution nor a place in the gallery.
+    """
+    from . import place_alignment, place_evidence, place_recall, place_view_audit
+    from .place_read import independent_view
+    from PIL import Image
+    first = place_recall.image(db, subject, frame)
+    if not first:
+        return False
+    try:
+        edges = place_alignment.gradients(first, boxes)
+    except (ValueError, OSError, Image.DecompressionBombError):
+        return False
+    if edges is None or not place_alignment.supported(edges, edges):
+        return False
+    pairs = db.execute("""select b.input_id, b.frame, b.source, i.meta
+        from field_place_observations a join field_place_observations b
+          on b.subject=a.subject and b.session=a.session and b.segment=a.segment
+        join field_inputs i on i.subject=b.subject and i.id=b.input_id
+        join field_frames f on f.subject=a.subject and f.frame=a.frame
+        join field_frames g on g.subject=b.subject and g.frame=b.frame
+        where a.subject=? and a.frame=? and b.captured between a.captured-6 and a.captured+6
+          and g.hash<>f.hash and a.capture=b.capture and a.stream=b.stream
+          and json_extract(i.meta,'$.independent_view')=1
+        order by abs(b.captured-a.captured), b.input_id limit 4""", (subject, frame))
+    for ident, key, source, raw in pairs:
+        meta = json.loads(raw)
+        other = place_segments.owner(db, subject, ident)
+        if (not independent_view(source, key, meta) or not other or other['held']
+                or other['room'] or place_evidence.withdrawn(db, subject, key)):
+            continue
+        pixels = place_recall.image(db, subject, key)
+        if not pixels:
+            continue
+        mask = place_view_audit.frame_boxes(db, subject, [key])[key] | place_view_audit.track_boxes(meta)
+        try:
+            ref = place_alignment.gradients(pixels, mask)
+        except (ValueError, OSError, Image.DecompressionBombError):
+            continue
+        if place_alignment.supported(edges, ref) and place_alignment.supported(ref, edges):
+            return True
+    return False
+
+
 def adds_background(db, subject, frame, boxes, current):
     """Reject small exposure/noise changes only on the common visible background.
 
@@ -27,7 +91,7 @@ def adds_background(db, subject, frame, boxes, current):
     """
     visible = _visible(boxes)
     if len(visible) < 48:
-        return False
+        return bool(not current and len(visible) >= 32 and _corroborated_margin(db, subject, frame, boxes))
     if not current:
         return True
     now = place_segments._samples(db, subject, frame)

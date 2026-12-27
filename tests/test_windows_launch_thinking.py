@@ -34,11 +34,11 @@ def test_launch_options_keep_current_model_and_show_effective_thinking(monkeypat
     assert "dummy_private_value" not in json.dumps(config)
     assert config["visionModels"]["mlx"] == config["models"]["mlx"] == [LOCAL]
     info = config["thinking"]
-    assert info["introspection"]["current"] == "high"
+    assert info["introspection"]["current"] == "low"
     assert info["cognition"]["current"] == info["voice_jev"]["current"] == "off"
     assert info["write_zone"]["current"] == "native_low"
     for name, route in info.items():
-        assert route["models"]["mlx|"+LOCAL]["default"] == ("high" if name == "introspection" else "off")
+        assert route["models"]["mlx|"+LOCAL]["default"] == ("low" if name == "introspection" else "off")
         assert set(route["models"]["mlx|"+LOCAL]["levels"]) == {"off", "minimal", "low", "native_low", "high", "xhigh"}
         assert set(route["models"]["deepseek|"+REMOTE]["levels"]) == {"off", "low", "high", "max"}
     assert json.loads(path.read_text()) == saved
@@ -100,7 +100,7 @@ def test_launch_changes_model_and_effort_together(saved_changes):
 def test_change_model_only_enables_thinking_for_introspection(saved_changes):
     services.apply_models("", "", "", {"introspection": "mlx|"+LOCAL, "cognition": "mlx|"+LOCAL})
     assert {item["name"]: item["profile"]["effort"] for item in saved_changes} == {
-        "introspection": "high", "cognition": "off"}
+        "introspection": "low", "cognition": "off"}
 
 
 def test_effort_only_follows_new_global_model_and_is_saved_first(saved_changes):

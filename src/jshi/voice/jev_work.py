@@ -117,6 +117,49 @@ def handoff_instruction(material, schema, *, input_refs, speech=False):
     return ''.join('\n\n' + note for note in notes)
 
 
+def reconcile_wait(data, material, input_refs, *, before=()):
+    """Resolve contradictory waits only when the whole current speech scope is known."""
+    pending = data.get('pending_refs')
+    links = data.get('work_links', {})
+    updates = data.get('work_updates')
+    target = data.get('work_target')
+    cards = material.get('在途慢思考')
+    refs = data.get('decision_refs')
+    if (data.get('route') != 'wait' or data.get('interaction') != 'direct'
+            or data.get('process_refs') != [] or data.get('work_coverage') or not cards
+            or not isinstance(pending, list) or not pending or not isinstance(refs, list)
+            or not all(isinstance(ref, str) and ref in input_refs for ref in pending)
+            or len(set(pending)) != len(pending) or not isinstance(links, dict)
+            or not isinstance(updates, dict) or updates.keys() != cards.keys()
+            or not all(isinstance(ref, str) and ref in cards for ref in links.values())
+            or set(pending) | links.keys() != set(input_refs)
+            or not all(ref in refs for ref in input_refs)):
+        return data, ''
+    complete = data.get('utterance_complete')
+    state = material.get('待判断的播放状态')
+    if (state == '已暂停' and data.get('work_playback') == 'pause'
+            and data.get('control') in ('redirect', 'keep') and complete == 'complete'
+            and target == '' and not set(before).intersection(input_refs)
+            and all(action in ('keep', 'hold') for action in updates.values())):
+        # A held answer cannot own a follow-up. Keep the pause and explicit
+        # holds, but let the complete question proceed to the normal handoff.
+        valid = {iid: ref for iid, ref in links.items() if updates[ref] == 'keep'}
+        return {**data, 'route': 'prepare', 'pending_refs': [], 'process_refs': list(input_refs),
+                'work_links': valid}, 'complete_speech_during_pause'
+    if (not state and not data.get('work_playback') and data.get('control') == 'keep'
+            and isinstance(target, str) and updates.get(target) == 'revise'
+            and all(action in ('keep', 'hold') for ref, action in updates.items() if ref != target)
+            and pending == list(input_refs) and all(ref == target for ref in links.values())):
+        if complete == 'incomplete':
+            # No revision can start while the speaker still owns the floor.
+            return {**data, 'work_updates': {**updates, target: 'hold'}, 'work_target': '',
+                    'work_links': {}}, 'unfinished_revision_waits_for_speech'
+        if complete == 'complete' and links.keys() == set(input_refs):
+            return {**data, 'route': 'prepare', 'pending_refs': [],
+                    'process_refs': pending}, 'complete_inputs_revise_work'
+    return data, ''
+
+
 def read_work(data, material, *, can_target, input_refs, speaking=False):
     """Only a complete decision over this request's work references can update them."""
     cards = material.get('在途慢思考')
@@ -169,12 +212,16 @@ def read_work(data, material, *, can_target, input_refs, speaking=False):
 REMAINING_TASK = (
     '你是匠石的快思考。先前的快答已部分交付，慢思考现在把同一件事交回来，请在开口前核对这笔待办。'
     '从原目标、当前受话人和仍欠的事项还原谁需要得到什么。委托人可能请你向另一人行动。'
+    '有后续交代时按先后合读补充、更正和关联发言，区分说明和实际请求。关联本身不代表对方要求逐项回答。'
+    '原问题已经答过，后来的追问仍可能需要新回答。'
+    '已播回执只证明实际说出的部分，未确认播完的旧句不妨碍交付有依据的新内容。'
     '逐条比较实际已播原话、收到这句话的人和候选慢答。只引用这次提供的D号回执；同名或身份未明时保留不确定。'
     '仅开始播放的原话保留为未知。没有确认已播的回执时仍可交付有依据的新内容；候选只是整段复述且缺少新依据时选hold。'
     '若回执足以证明目标已向相应的人全部完成，选covered，引用直接证明它的回执，保持安静。'
     '若仍欠目标而候选中有能办到的新内容，选keep，按原顺序列出需要交付的完整段号。'
-    '预演保留段都实际播完：若你仍承接原目标、对方仍在等结果，after_delivery_remaining写这个尚欠的具体目标；'
-    '若所求已交代完毕或只是礼貌收尾，填空串。明确承诺还会给结果时要保留待办。'
+    '填after_delivery_remaining时假设保留段已经全部播完，先扣除其中已回应的请求，只写匠石仍承担的具体未办目标。'
+    '说明不知道或请对方补充，若未承诺继续办理，也算已经回应。未确认播完的旧句、核对提示、对方介绍的细节或礼貌收尾不产生待办。'
+    '没有仍承担的目标就填空串。明确承诺还会给结果时要保留待办。'
     '若仍欠目标而候选为空、都已说过或未能解决，就选hold并写清仍待核的事。'
     '只作交付判断，reason简述依据。'
 )

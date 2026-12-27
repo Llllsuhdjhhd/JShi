@@ -285,3 +285,61 @@ def test_l3_request_turns_thinking_off_without_changing_the_prompt(tmp_path, mon
     gemini = ProviderModel({'label': 'G', 'protocol': 'gemini', 'endpoint': 'https://g', 'api_key': 'k'},
                            'gemini-3.8-flash', 'high')
     assert gemini._for_request(SimpleNamespace(thinking_off=True)).effort == 'low'
+
+
+@pytest.mark.parametrize('replay', [True, False])
+def test_field_reused_headers_share_a_deadline_with_one_fresh_retry(pool, monkeypatch, replay):
+    """Replay the stale pooled socket, without touching real network or time."""
+    import jshi.models.routing as routing
+    clock = [100.]
+    monkeypatch.setattr(http_pool, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(routing, 'monotonic', lambda: clock[0])
+    timeouts = []
+    records = []
+    monkeypatch.setattr(call_log, 'record', records.append)
+
+    def connect(conn):
+        conn.sock = io.BytesIO()
+        conn.sock.settimeout = lambda v: setattr(conn, 'wait', v)
+    monkeypatch.setattr(FakeConnection, 'connect', connect)
+    call()
+
+    def respond(conn):
+        timeouts.append(conn.wait)
+        if len(timeouts) == 1:
+            clock[0] += conn.wait
+            raise TimeoutError('no headers')
+        return FakeResponse(b'{"choices":[{"message":{"content":"ok"}}]}')
+
+    monkeypatch.setattr(FakeConnection, 'getresponse', respond)
+    model = ProviderModel({'protocol':'chat','label':'测试','api_key':'test','endpoint':'https://api.deepseek.com',
+                           'retry_after_send': replay}, 'deepseek-v4-flash', timeout=9, route='field_organizer')
+    if replay:
+        assert model.chat([{'role':'user','content':'test'}]).text == 'ok'
+        assert timeouts == [5., 4.]
+        assert records[-1]['first_attempt_cut'] == 'headers_deadline'
+        assert records[-1]['send_attempts'] == 2 and len(FakeConnection.opened) == 2
+    else:
+        with pytest.raises(routing.ProviderTimeout):
+            model.chat([{'role':'user','content':'test'}])
+        assert timeouts == [9.] and len(FakeConnection.opened) == 1
+    assert FakeConnection.opened[0].sock is None
+
+
+def test_field_body_progress_cannot_extend_its_time_limit(pool, monkeypatch):
+    import jshi.models.routing as routing
+    clock = [100.]
+    monkeypatch.setattr(http_pool, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(routing, 'monotonic', lambda: clock[0])
+
+    class Endless(FakeResponse):
+        def read1(self, n):
+            clock[0] += 1
+            return b' '
+    monkeypatch.setattr(FakeConnection, 'getresponse', lambda conn: Endless(b'...'))
+    model = ProviderModel({'protocol':'chat','label':'测试','api_key':'test','endpoint':'https://api.deepseek.com'},
+                          'deepseek-v4-flash', timeout=9, route='field_organizer')
+    with pytest.raises(routing.ProviderTimeout) as exc:
+        model.chat([{'role':'user','content':'test'}])
+    assert exc.value.phase == 'response_body' and clock[0] == 109
+    assert len(FakeConnection.opened) == 1 and FakeConnection.opened[0].sock is None

@@ -13,7 +13,7 @@ from jshi.core import SubjectState
 from jshi.models import ModelRequest
 from jshi.skill.base import parse_json_object, SkillError
 from .jev_material import build_snapshot, entry_text, preparation_text, blocks, SHORT_REPLY_LEVELS, support_for_main
-from .jev_work import THINKING_TURN, handoff_instruction, handoff_material, read_work
+from .jev_work import THINKING_TURN, handoff_instruction, handoff_material, read_work, reconcile_wait
 from .jev_prompts import ENTRY_INSTRUCTION, PREPARATION_INSTRUCTION, ENTRY_OUTPUT_RULES, PREPARATION_OUTPUT_RULES
 from .jev_errors import JEVStaleError, failure_details
 from .interaction import current_place_question, explicit_person_review, requires_visual_grounding, unverified_record_claim
@@ -751,6 +751,12 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                         record['normalization'] = 'uncovered_expression_deferred_to_main'
                         speaking = False
                     original_route = data
+                    if (mode == 'split' and data.get('route') == 'wait' and detail is None
+                            and not overlap and all(r.get('source') != 'visual_environment' for r in batch)):
+                        before = snapshot['state'].get('expression_under_review', {}).get('before_playback', ())
+                        data, resolved = reconcile_wait(data, handoff, input_refs, before=before)
+                        if resolved:
+                            record['normalization'] = resolved
                     links, pending = data.get('work_links'), data.get('pending_refs')
                     if (not speaking and data.get('route') == 'wait' and data.get('control') in ('keep', 'redirect')
                             and data.get('utterance_complete') == 'complete' and not data.get('process_refs')

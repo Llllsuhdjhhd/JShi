@@ -18,6 +18,7 @@ INSPECTOR = Path(__file__).resolve().parents[1] / 'tools/debug_inspector'
 
 def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(INSPECTOR))
+    monkeypatch.delenv('JSHI_VISION_PROCESSING_MODE', raising=False)
     from build import collect_prompts, prompt_usage_states
 
     rows = {row['code']: row for row in collect_prompts(0)[0]}
@@ -171,12 +172,16 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     assert '本轮只整理交往片场。' in writer['parts'][0]['text']
     assert '当前环境场' in writer['parts'][1]['text']
 
-    variants = rows['P10-22.0']['current']
-    assert len(variants) == 1
-    five = variants[0]['parts']
+    current_quick, = rows['P10-22.0']['current']
+    assert current_quick['label'] == '结构化 · 只有当前图'
+    assert '仅送当前图' in current_quick['condition']
+    assert '当前图（此刻的完整视野）' in current_quick['parts'][0]['text']
+    five_variant, *other_quick = rows['P10-22.0']['otherModes']
+    five = five_variant['parts']
     assert FIVE_FRAME_TASK in five[0]['text']
+    assert '五帧已合成为1张拼图' in five[0]['text']
     assert json.loads(five[1]['text']) == look_schema(5)
-    legacy_quick = rows['P10-22.0']['otherModes']
+    legacy_quick = [current_quick, *other_quick]
     assert len(legacy_quick) == 6
     for variant, image_count in zip(legacy_quick[:3], [1, 2, 1]):
         assert json.loads(variant['parts'][1]['text']) == look_schema(image_count)
@@ -184,6 +189,11 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
         for variant, task in zip(group, (OBSERVATION, FIELD_COMPARISON, FIELD_COMPARISON)):
             assert task in variant['parts'][0]['text']
     assert all(LOOK_FORMAT in v['parts'][0]['text'] for v in legacy_quick[:3])
+    with monkeypatch.context() as context:
+        context.setenv('JSHI_VISION_PROCESSING_MODE', 'five_frame')
+        selected = next(row for row in collect_prompts(0)[0] if row['code'] == 'P10-22.0')
+        assert selected['current'] == [five_variant]
+        assert selected['otherModes'] == legacy_quick
     assert {'P10-21.0', 'P10-23.0', 'P10-24.0'} <= rows.keys()
     single, rolling, full = rows['P10-20.0']['current']
     for variant, size in ((single, 1), (rolling, 3), (full, 12)):
@@ -243,7 +253,10 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     assert field_protocol.FIELD in general['parts'][0]['text']
     assert field_protocol.FIRST_VIEW in first_view['parts'][0]['text']
     assert field_protocol.PLACE_ANSWER in place['parts'][0]['text']
+    from jshi.situation import place_grounding
     for variant in (online_talk, local_talk):
+        assert place_grounding.POINTING in variant["parts"][0]["text"]
+        assert "回指" in variant["condition"]
         assert (field_protocol.FIELD + field_protocol.DIALOGUE_PROOF) in variant['parts'][0]['text']
         assert '话号' in variant['condition']
     assert field_protocol.DIALOGUE_PROOF not in general['parts'][0]['text']
@@ -253,7 +266,7 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     assert statement['原描述'] == '{对方本句原话}' and statement['共同出处'] == ['话1']
     assert statement['发言归属']['代号'] == 'A1'
     assert json.loads(local_talk['parts'][1]['text'])['json_schema'] == field_protocol.field_schema(
-        {'E1': {'source': '交谈陈述'}}, {})
+        {'E1': {'source': '交谈陈述'}}, {}, pointing=place_grounding.Context({'E1':{}}, {}))
     dispute, fallback = rows['P20-65.0']['current']
     assert field_protocol.SLOW in dispute['parts'][0]['text']
     assert json.loads(fallback['parts'][1]['text'])['当时依据'][0]['原描述'] == statement['原描述']

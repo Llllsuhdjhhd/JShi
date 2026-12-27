@@ -1,11 +1,16 @@
 """The slow observer's chronological selection, separate from place/experience retention."""
 
 from dataclasses import dataclass
+from hashlib import sha256
 import json
+import logging
 import re
 
 WINDOW = 90
 CAPACITY = 12
+PROCESS_WINDOW = 12
+PROCESS_CAPACITY = 4
+PROCESS_QUEUE_SECONDS = 0.25
 
 
 @dataclass
@@ -41,8 +46,11 @@ class SlowGroup:
         return True
 
 
-def prepare_group(store, subject, view):
+def prepare_group(store, subject, view, *, live_field=False, segment_since=None):
     at, frame = view['captured'], view['id']
+    since = at - (PROCESS_WINDOW if live_field else WINDOW)
+    if live_field and segment_since is not None:
+        since = max(since, segment_since)
     scope = json.dumps(
         [view['source'], view['capture_id'], view['field_stream'] if view['capture_id'] else '']
     )
@@ -58,10 +66,10 @@ def prepare_group(store, subject, view):
             for r in db.execute(
                 '''select frame,captured,description,image,retiring from slow_views
                       where subject=? and scope=? and captured between ? and ? order by captured''',
-                (subject, scope, at - WINDOW, at),
+                (subject, scope, since, at),
             )
         ]
-    if not members:
+    if not members and not live_field:
         window = store.video_window(subject, frame, slow=True)
         if window:
             samples = sorted(window.uniform_history(CAPACITY), key=lambda pair: pair[0])
@@ -85,13 +93,25 @@ def prepare_group(store, subject, view):
                             'image': image,
                         }
                     )
-    elif len(members) == CAPACITY:
+    elif not live_field and len(members) == CAPACITY:
         # Each full group was committed with precisely one stable source-frame nomination.
         members.remove(next(r for r in members[:4] if r['retiring']))
     members.append(
         {'frame': frame, 'captured': at, 'description': '', 'image': store.image(frame, subject)}
     )
+    if live_field:
+        # The field already retains the long chronology. Keep the process
+        # comparison local even on upgrade from an old, full 90-second window.
+        members = members[-PROCESS_CAPACITY:]
     return SlowGroup(scope, prior['frame'] if prior else '', members)
+
+
+def adjacent_change(earlier, latest):
+    """Same perimeter check as the field journal. A cut says nothing about room ownership."""
+    from jshi.situation.place_segments import _thumbnail, _view_change
+    if earlier == latest:
+        return False
+    return _view_change(*(_thumbnail(sha256(image).hexdigest(), image) for image in (earlier, latest)))
 
 
 MAX_WINDOW_NOTES = 10
@@ -162,23 +182,24 @@ def _cap_window_notes(notes, latest, *, max_notes=None, max_chars=None, targets=
     return collapsed
 
 
-def window_notes(store, subject, frame, previous, *, scope=None):
+def window_notes(store, subject, frame, previous, *, scope=None, since=None):
     """Recover each quick observation once and carry grounded changes from the last slow round."""
     scope = scope or store._brief_scope(subject, frame)
     if not scope:
         return []
     at = scope['captured']
+    start = max(at-WINDOW, since) if since is not None else at-WINDOW
     with store.db() as db:
         rows = db.execute(
             """select * from slow_quick_notes where subject=? and stream=? and revision=?
                and captured between ? and ? order by captured,frame""",
-            (subject, scope['field_stream'], json.dumps(scope['revision']), at-WINDOW, at)).fetchall()
+            (subject, scope['field_stream'], json.dumps(scope['revision']), start, at)).fetchall()
         prior = db.execute(
             """select s.field_record from snapshots s join frames f on f.id=s.frame
                where s.subject=? and f.field_stream=? and s.frame=? and s.frame=s.description_frame
                and s.field_record is not null and f.captured between ? and ?
                order by s.completed desc limit 1""",
-            (subject,scope['field_stream'],previous,at-WINDOW,at)).fetchone() if previous else None
+            (subject,scope['field_stream'],previous,start,at)).fetchone() if previous else None
         referenced = list(dict.fromkeys(f for row in rows for f in json.loads(row['frames'])))
         times = dict(db.execute('select id,captured from frames where subject=? and id in '
                                 '(select value from json_each(?))', (subject,json.dumps(referenced))))
@@ -190,7 +211,7 @@ def window_notes(store, subject, frame, previous, *, scope=None):
         # A quick comparison can cite a much older image. Its end time
         # alone does not turn it into a note from this observation window.
         refs = json.loads(row['frames'])
-        if row['since'] < at - WINDOW or any(times.get(ref, at) < at - WINDOW for ref in refs):
+        if row['since'] < start or any(not start <= times.get(ref, at) <= at for ref in refs):
             continue
         notes.append({'kind':'快看','since':row['since'],'at':row['captured'],'text':row['observation'],
                       'sources':[{'frame':ref, **({'captured':times[ref]} if ref in times else {})} for ref in refs]})
@@ -198,7 +219,8 @@ def window_notes(store, subject, frame, previous, *, scope=None):
         record = json.loads(prior[0])
         if record.get('notes_revision') == list(scope['revision']):
             for change in record.get('scene_changes', ()):
-                if 'since' in change and at-WINDOW <= change['since'] <= change['at'] <= at:
+                if ('since' in change and start <= change['since'] <= change['at'] <= at
+                        and all(start <= ref.get('captured', at) <= at for ref in change['sources'])):
                     notes.append({'kind':'前轮慢看','text':change['observation'],'since':change['since'],
                                   'at':change['at'],'sources':change['sources']})
     return _cap_window_notes(notes, at)
@@ -530,7 +552,6 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
         }[link]
         if crossed:
             place_rel = 'changed'
-        cited_old = [i for item in raw['过程变化'] for i in item.get('images', ()) if 1 <= i < count]
         answer.update(
             scene_relation=relation,
             change_degree=degree,
@@ -539,7 +560,9 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
             arrival_detail=crossed,
             **({'observer_motion': '平移'} if crossed else {}),
             change_reason=link + (f'：{crossed}' if crossed else ''),
-            reference_image=min(cited_old) if cited_old else 1,
+            # An event may refer to a much older frame. Its evidence is
+            # recorded by change_record and cannot choose the room anchor.
+            reference_image=count - 1,
             现场衔接=link,
             changes=raw['过程变化'],
         )
@@ -550,10 +573,79 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
     if '淘汰旧图' in raw:
         answer['retire_image'] = raw['淘汰旧图']
     result = model.validate_observation(answer, has_history=count > 1)
+    if result.get('place_relation') == 'changed':
+        # A documented crossing can span an obscured intermediate frame.
+        # This preserves the departure evidence, without reconnecting it.
+        departure = [i for item in result.get('changes', ()) for i in item['images'] if i < count]
+        if departure:
+            result['reference_image'] = min(departure)
     # Do not infer independence from which images the model happened to
     # cite. Even an uncited comparison or old item can bias the caption.
     result['independent_view'] = bool(count == 1 and not (quick or targets or traj or label.get('地点')))
     return result
+
+
+def observe_live(model, group, current, *, quick, shared, still_current, local):
+    """Only an isolated reading supplies the current description. History supplies transitions."""
+    from jshi.models.mlx_scheduler import BackgroundSuperseded, LocalQueueBusy, background_scope
+    from jshi.models.routing import ProviderFailure
+    from .people import single_frame_tracks
+
+    pages = group.views
+    latest = pages[-1]
+    single = dict(latest, aligned_tracks=single_frame_tracks(latest.get('aligned_tracks') or ()))
+    here = {key: current[key] for key in ('source', 'captured', 'people') if key in current}
+    kwargs = dict(shared=shared, still_current=still_current)
+    now = model.observe_group([single], here, **kwargs)
+    if len(pages) < 2 or not still_current():
+        return now
+    change = adjacent_change(pages[-2]['image'], latest['image'])
+    if change is True:
+        # Do not call the sequence observer across an optical cut. In
+        # particular, intervening frames cannot vouch for a doorway crossing.
+        group.views = [latest]
+        now.update(scene_relation='new', change_reason='相邻取景的外围背景中断。', 现场衔接='疑似换场')
+        return now
+
+    now['reference_image'] = len(pages) - 1
+    if change is False:
+        now.update(scene_relation='same', place_relation='same', change_degree='low',
+                   change_reason='相邻画面的外围背景稳定。')
+    targets = (now.get('画面人物') == '可见' and
+               _review_targets(current.get('field_summary'), pages[0]['captured'], latest['captured']))
+    # Avoid an extra remote request. In a stable view, amortise the process
+    # pass over several observations, except when a carried object needs review.
+    if not local:
+        if change is None:
+            group.views = [latest]
+        return now
+    if change is False and len(pages) < PROCESS_CAPACITY and not targets:
+        return now
+    try:
+        with background_scope(None, queue_wait=PROCESS_QUEUE_SECONDS):
+            process = model.observe_group(pages, current, quick=quick, **kwargs)
+    except (BackgroundSuperseded, LocalQueueBusy, ProviderFailure, OSError, ValueError) as exc:
+        logging.getLogger(__name__).info('过程复核未完成，保留独立单图观察：%s', type(exc).__name__)
+        group.views = [latest]
+        return now
+    for key in ('现场衔接', 'scene_relation', 'change_degree', 'change_reason', 'place_relation',
+                'arrival_kind', 'arrival_detail', 'observer_motion', 'changes'):
+        if key in process:
+            now[key] = process[key]
+    if change is not False and now['place_relation'] == 'same':
+        now['place_relation'] = 'unknown'
+    for key in ('visual_correction', 'visual_recheck'):
+        review = process.get(key)
+        if (review and now['画面人物'] == '可见' and now['people_observation']
+                and review['old'] not in now['people_observation']
+                and (not review['new'] or review['new'] in now['spatial_observation'])):
+            # The group may qualify the attribution, never supply a missing
+            # object or rewrite the current caption.
+            now[key] = review
+            now['independent_view'] = False
+    if len(pages) == PROCESS_CAPACITY or now['place_relation'] != 'same' or now['scene_relation'] != 'same':
+        group.views = [latest]
+    return now
 
 
 def change_record(changes, views, budget, notes=()):

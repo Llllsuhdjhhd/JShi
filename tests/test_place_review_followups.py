@@ -17,7 +17,7 @@ def inbox(tmp_path):
     store = SituationStore(tmp_path / 'test.db')
     with store._transaction(write=True) as db:
         field_journal.initialize(db)
-    return FieldInbox(store)
+    return FieldInbox(store, legacy_places=True)  # Synchronous archive from before model grounding.
 
 
 def view(inbox, at, color='green', *, session='one', source='慢看', **meta):

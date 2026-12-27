@@ -91,6 +91,13 @@ def initialize(db):
         last_error text not null default '', attempts integer not null default 0,
         created real not null, updated real not null)''')
     db.execute('create index if not exists field_identity_pending on field_identity_claims(subject,status)')
+    # A deferred claim sleeps on its current evidence across process restarts.
+    # Only new grounded inputs, not a clock tick or prior verdict, re-arm it.
+    db.execute("""create trigger if not exists field_identity_more_evidence
+        after update of evidence,faces,place_units on field_identity_claims
+        when new.status='pending' and (old.evidence<>new.evidence or old.faces<>new.faces
+                                      or old.place_units<>new.place_units)
+        begin update field_identity_claims set attempts=0 where id=new.id; end""")
     db.execute('''create table if not exists field_portrait_jobs(subject text,person text,frame text,
         captured real,box text,traits text,description text,done integer default 0,primary key(subject,person,frame))''')
     db.execute(
@@ -1280,12 +1287,7 @@ def _remember_identity_claim(db, subject, session, fact_id, item, cited=()):
             speech.append(row)
     if not speech:
         return
-    existing = db.execute(
-        "select id from field_identity_claims where subject=? and session=? and fact=? and name=? and status='pending'",
-        (subject, session, fact_id, name),
-    ).fetchone()
-    if existing:
-        return
+    speech.sort(key=lambda row: (dict(row).get('captured', 0), row['id']))
     now = time()
     if len(speech) == 1:
         meta = json.loads(speech[0]['meta'])
@@ -1296,6 +1298,8 @@ def _remember_identity_claim(db, subject, session, fact_id, item, cited=()):
         evidence = {'inputs': [row['id'] for row in speech]}
     units = []
     if item['类别'] == '地点识别':
+        if any(json.loads(r['meta']).get('place_decision') for r in speech):
+            return  # Same words already handled or explicitly deferred by grounded place processing.
         from .field_places import current_visit, home_statement
         visit = current_visit(db, subject, session, max(dict(r).get('captured', 0) for r in speech))
         if visit and any(home_statement(speaker_words(r)) for r in speech) and name in ('我家','家',visit['home_name']):
@@ -1304,10 +1308,38 @@ def _remember_identity_claim(db, subject, session, fact_id, item, cited=()):
             return
         if visit and visit['room']:
             units.append({'id': visit['room'], 'name': visit['room_name'] or '本场未命名房间'})
+    kind = 'person' if item['类别'] == '人物现况' else 'place'
+    # One introduction can be cited by several facts or replayed after a
+    # verdict. Neither creates another independent source of confirmation.
+    if db.execute("""select 1 from field_identity_claims where subject=? and session=?
+        and kind=? and name=? and evidence=? and place_units=? limit 1""",
+        (subject, session, kind, name, pack(evidence), pack(units))).fetchone():
+        return
+    existing = db.execute(
+        """select id,evidence,place_units from field_identity_claims
+           where subject=? and session=? and fact=? and name=? and status='pending'""",
+        (subject, session, fact_id, name),
+    ).fetchone()
+    if existing:
+        prior = json.loads(existing['evidence'])
+        refs = prior.get('inputs') or [prior.get('input')]
+        latest = db.execute("""select captured,id from field_inputs where subject=? and session=?
+            and id in (select value from json_each(?)) order by captured desc,id desc limit 1""",
+            (subject, session, pack(refs))).fetchone()
+        if latest:
+            tip = (dict(speech[-1]).get('captured', 0), speech[-1]['id'])
+            if tuple(latest) > tip or (tuple(latest) == tip and existing['place_units'] == pack(units)
+                                       and ('inputs' in prior or 'inputs' in evidence)):
+                return  # Reordering or regrouping prior words adds no evidence.
+        db.execute("""update field_identity_claims set source=?,name_kind=?,introducer=?,evidence=?,
+                      place_units=?,updated=? where id=?""",
+                   (source, (item.get('称呼性质') or '').strip(), (item.get('介绍人') or '').strip(),
+                    pack(evidence), pack(units), now, existing['id']))
+        return
     db.execute(
         '''insert into field_identity_claims(subject,session,kind,fact,name,name_kind,source,introducer,evidence,created,updated,place_units)
            values(?,?,?,?,?,?,?,?,?,?,?,?)''',
-        (subject, session, 'person' if item['类别'] == '人物现况' else 'place', fact_id, name,
+        (subject, session, kind, fact_id, name,
          (item.get('称呼性质') or '').strip(), source, (item.get('介绍人') or '').strip(), pack(evidence), now, now, pack(units)),
     )
 
@@ -1416,6 +1448,12 @@ def _place_guard(db, subject, session, item, target, cited, stamp):
     # a cross-boundary place caption. A label adds no independent evidence.
     if kind not in _ROOM_KINDS and not place_question and not (only_place and kind in ('经过', '疑问')):
         return ''
+    if kind in _ROOM_KINDS and any(
+            r['source'] == '交谈陈述' and 'meta' in r.keys() and
+            (decision := json.loads(r['meta']).get('place_decision'))
+            and (decision.get('pending') or decision['scope'] in ('回指', '仅提及', '待核')
+                 or kind == '地点识别' and decision['scope'] == '无指认') for r in cited):
+        return '回指、提及或所指待核不能重写当前现场'
     if all(r['source'] == '人物' for r in cited):
         return '人物轨迹不证明房间布局或地点'
     from .field_places import current_visit, last_boundary
@@ -1868,28 +1906,41 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
             continue
         visit = db.execute("""select * from field_place_visits where subject=? and session=? and last_input=?""",
                            (subject, session, origin['id'])).fetchone()
+        meta = json.loads(origin['meta'])
+        decision = meta.get('place_decision', {})
+        past_question = decision.get('scope') == '回指'
         if not visit:
-            continue
+            if not (decision.get('question') or past_question and decision.get('target')) or not statement_speaker(meta):
+                continue
+            visit = dict(confirmed_at=origin['captured'], speaker=statement_speaker(meta),
+                         conflict=decision.get('question', ''), boundary=False)
         stamp, question = visit['confirmed_at'], visit['conflict']
         from .field_places import last_boundary
         if stamp < (last_boundary(db, subject, session, time()) or 0):
             continue
         opened = db.execute("""select id,text from field_facts where subject=? and session=? and active=1
-                            and kind='疑问' and json_extract(details,'$.空间核对')=?""",
-                            (subject, session, visit['speaker'])).fetchall()
+                            and kind='疑问' and json_extract(details,'$.空间核对')=?
+                            and coalesce(json_extract(details,'$.核对旧图'),0)=?""",
+                            (subject, session, visit['speaker'], int(past_question))).fetchall()
         if question and any(row['text'] == question for row in opened):
             continue
-        if opened and (question or visit['boundary'] or re.search('也叫|又叫|改称|说错|纠正', speaker_words(origin))
+        if opened and (question or past_question or visit['boundary'] or decision.get('naming') in ('别名', '更正')
+                       or not decision and re.search('也叫|又叫|改称|说错|纠正', speaker_words(origin))
                        or db.execute("select 1 from field_place_answers where reply=? and subject=?",
                                      (origin['id'], subject)).fetchone()):
             db.executemany('update field_facts set active=0,version=? where id=?', [(number,r['id']) for r in opened])
         if not question:
             continue
+        details = {'空间核对': visit['speaker']}
+        if past_question:
+            details['核对旧图'] = True
+        owner = '先前地点' if past_question else '当前房间'
         ident = db.execute("""insert into field_facts(subject,session,version,kind,owner,text,gap,captured,sources,active,details)
-            values(?,?,?,'疑问','当前房间',?,'本场出现两个不同称呼',?,?,1,?)""",
-            (subject, session, number, question, stamp, pack([origin['id']]), pack({'空间核对': visit['speaker']}))).lastrowid
+            values(?,?,?,'疑问',?,?,?,?,?,1,?)""",
+            (subject, session, number, owner, question, decision.get('pending', '本场出现两个不同称呼'),
+             stamp, pack([origin['id']]), pack(details))).lastrowid
         db.execute('insert into field_fact_evidence values(?,?)',(ident,origin['id']))
-        changes.append({'事实':ident,'处置':'待核','类别':'疑问','对象':'当前房间','内容':question,
+        changes.append({'事实':ident,'处置':'待核','类别':'疑问','对象':owner,'内容':question,
                         '时刻':stamp,'依据':[origin['id']]})
     for ident, ref in links:
         related = [targets[ref]['id']] if ref in targets else event_ids.get(ref, [])

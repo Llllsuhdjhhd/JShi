@@ -225,3 +225,110 @@ def test_archive_does_not_wait_behind_new_quick_look(engine, monkeypatch):
     assert not state.background
     with mlx.background_slot(ENDPOINT, priority=20):
         pass
+
+
+def test_continuous_dialogue_gives_online_review_a_bounded_slot(engine, monkeypatch):
+    from jshi.situation import environment, field_experience
+    now = time()
+    monkeypatch.setattr(environment, 'time', lambda: now)
+    engine.ask._local_archive_text = False
+    with engine.store._transaction(write=True) as db:
+        for v in range(1, 57):
+            db.execute('insert into field_versions values(?,?,?,?,?,?)',
+                       ('stone', v, 's', now - 60 + v, '[]', '[]'))
+        db.execute("""insert into field_inputs
+            (subject,session,source,event,part,captured,received,text,meta,lane,urgent,done)
+            values('stone','s','交谈陈述','e','近期经过',?,?,'对方说：你好','{}','field',0,1)""", (now,now))
+    slots = []
+    for t in range(40):
+        with engine.store._transaction(write=True) as db:
+            db.execute('update field_inputs set received=?', (now,))
+        if engine._next('review')[0]:
+            slots.append(t)
+            field_experience.review(engine.store, 'stone', engine.ask)
+        now += 1
+    assert slots == [6,12,18,24,30,36]
+    with engine.store._transaction() as db:
+        assert db.execute('select version from field_review_cursor').fetchone()[0] == 56
+
+
+def test_single_online_tail_version_does_not_require_silence_or_ten_versions(engine, monkeypatch):
+    from jshi.situation import environment, field_experience
+    now = time()
+    monkeypatch.setattr(environment, 'time', lambda: now)
+    engine.ask._local_archive_text = lambda: False
+    with engine.store._transaction(write=True) as db:
+        db.execute('insert into field_versions values(?,?,?,?,?,?)', ('stone', 1, 's', now, '[]', '[]'))
+        db.execute("""insert into field_inputs
+            (subject,session,source,event,part,captured,received,text,meta,lane,urgent,done)
+            values('stone','s','交谈陈述','e','近期经过',?,?,'对方说：你好','{}','field',0,1)""", (now,now))
+        assert not field_experience.due(db, now+14.9, online=True)
+        assert not field_experience.due(db, now+15)
+        assert field_experience.due(db, now+15, online=True)
+    now += 15
+    assert engine._next('review')[0] is None
+    now += 6
+    assert engine._next('review')[0] == ('experience', 'stone', [])
+
+
+@pytest.mark.parametrize(('lane','failed_fact','fact','owner','ready'), [
+    ('person', 741, 751, '甲', True),
+    ('person', 741, 741, '甲', False),
+    ('person', 741, 741, '乙', False),
+    ('person', 741, None, '甲', False),
+    ('person', None, 751, '甲', False),
+    ('place', 741, 751, '甲', False),
+])
+def test_old_failure_only_blocks_dependent_jobs(engine, lane, failed_fact, fact, owner, ready):
+    from jshi.situation import field_archive
+    with engine.store._transaction(write=True) as db:
+        db.executemany("""insert into field_review_items
+            (subject,lane,version,change_idx,fact,owner,status,detail)
+            values('stone',?,?,0,?,?,?,'')""", [
+            (lane,1339,failed_fact,'甲','失败待复核'), (lane,1384,fact,owner,'待处理')])
+        assert bool(field_archive.due(db)) == ready
+
+
+def test_review_cycle_serves_old_and_new_independent_jobs_in_order(engine, monkeypatch):
+    from jshi.situation import field_experience, field_archive
+    with engine.store._transaction(write=True) as db:
+        for v, lane in enumerate(('import','portrait','person','place','person','place'), 1):
+            db.execute('insert into field_versions values(?,?,?,?,?,?)',
+                       ('stone', v, 's', time(), '[{}]', '[]'))
+            db.execute("""insert into field_review_items
+                (subject,lane,version,change_idx,owner,status,detail)
+                values('stone',?,?,0,'','待处理','')""", (lane,v))
+        db.execute("insert into field_review_cursor values('stone',6)")
+        db.execute("""insert into field_place_evidence(subject,input_ids,originals,status,detail,updated)
+            values('stone','[]','[]','待处理','',0)""")
+    visited = []
+
+    def consume(store, subject, ask, jobs):
+        job, = jobs
+        visited.append((job['lane'],job['version']))
+        with store._transaction(write=True) as db:
+            field_archive.finish(db, job, '已跳过', '')
+
+    monkeypatch.setattr(field_experience, '_review_page', consume)
+    monkeypatch.setattr(field_experience, '_portrait', lambda s, p, a, job: consume(s,p,a,[job]))
+    monkeypatch.setattr(field_experience.place_evidence, 'review', lambda *args: visited.append(('image',0)))
+    for lane in field_experience.REVIEW_TURNS:
+        field_experience.review(engine.store, 'stone', engine.ask, preferred_lane=lane, max_items=1)
+    assert visited == [('place',4),('person',3),('image',0),('portrait',2),('import',1)]
+
+
+def test_model_timeout_does_not_freeze_the_entire_inbox(engine, monkeypatch):
+    now = time()
+    monkeypatch.setattr('jshi.situation.environment.time', lambda: now)
+    engine.submit('stone', 'visit', '快看', 'old', now, {PEOPLE:'有人在走廊'})
+    def timeout(subject, rows):
+        raise TimeoutError('等响应头超时')
+    engine._settle = timeout
+    engine._worker('field')
+    with engine.store._transaction() as db:
+        old = db.execute("select * from field_inputs where event='old'").fetchone()
+        assert old['attempts'] == 0 and old['retry'] == now + 5
+        assert old['captured'] == now and old['done'] == 0
+    engine.submit('stone','visit','纠正','fresh',now,{PEOPLE:'这是阿青','feedback':{'target':1}})
+    job, _ = engine._next('field')
+    assert [r['event'] for r in job[2]] == ['fresh']

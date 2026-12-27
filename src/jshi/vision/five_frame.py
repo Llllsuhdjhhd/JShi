@@ -91,11 +91,11 @@ def sample_material(sample, names=None):
             'YOLO人体':people, '人脸状态':face_status, '人脸':measured}
 
 
-def prepare_window(store, subject, samples):
+def prepare_window(store, subject, samples, *, include_previous=True):
     from PIL import Image
 
     anchor = samples[-1]
-    old = store.jev_background(subject, anchor.frame)
+    old = store.jev_background(subject, anchor.frame) if include_previous else None
     context = {'五帧连续观察': True, '当前采样':frame_time(anchor.captured)}
     if old:
         context.update({'旧场截止':frame_time(old['captured']),

@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shutil
@@ -319,7 +320,14 @@ def collect_prompts(versions, roots=()):
         if review is None and not code.startswith(('P40-', 'P70-', 'P75-')) and code not in ('P80-30.0', 'P80-40.0'):
             raise ValueError(f'{code} 缺少逐项评审，请同步 doc/提示词/逐项评审.md')
         other_modes = []
-        if code in ('P10-30.0', 'P10-22.0') and current:
+        if code == 'P10-22.0' and current:
+            # Mirror VisionConfig without requiring the application or its
+            # model dependencies in the standalone documentation builder.
+            mode = os.environ.get('JSHI_VISION_PROCESSING_MODE', 'standard')
+            active = '五帧连续观察' if mode == 'five_frame' else '结构化 · 只有当前图'
+            other_modes = [v for v in current if v['label'] != active]
+            current = [v for v in current if v['label'] == active]
+        elif code == 'P10-30.0' and current:
             first_step, *other_modes = current
             current = [first_step]
         elif code == 'P80-70.0' and current:

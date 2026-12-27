@@ -14,8 +14,12 @@ from .field_protocol import EXPERIENCE, checked, experience_schema
 
 PLACE_LIMIT = 100
 REVIEW_SECONDS = 600
+ONLINE_REVIEW_SECONDS = 15
 REVIEW_VERSIONS = 10
 REVIEW_BATCH_LIMIT = 12
+# Alternate across independent queues, keeping FIFO within each. The unassigned
+# turn covers the oldest text job, including imports. Empty turns are borrowed.
+REVIEW_TURNS = ('place', 'person', 'image', 'portrait', '')
 FIELD_PERSON_CATEGORIES = frozenset({'身份与肖像', '活动与习惯', '概况'})
 GENERIC_PLACE_NAMES = frozenset({
     '白墙室内空间', '白墙室内', '室内空间', '室内房间', '室内近景', '室内场所',
@@ -55,13 +59,13 @@ def profile_warnings(db):
         yield {'档案': row['id'], '名称': row['name'], '待核原因': reason}
 
 
-def due(db, now):
+def due(db, now, *, online=False):
     return archive.due(db) or db.execute(
         """select v.subject,min(v.created) as first,count(*) as n
         from field_versions v left join field_review_cursor c on c.subject=v.subject
         where v.version>coalesce(c.version,0) group by v.subject
         having count(*)>=? or min(v.created)<=? order by first limit 1""",
-        (REVIEW_VERSIONS, now - REVIEW_SECONDS),
+        (REVIEW_VERSIONS, now - (ONLINE_REVIEW_SECONDS if online else REVIEW_SECONDS)),
     ).fetchone()
 
 
@@ -237,7 +241,7 @@ def recall(db, subject, identities, *, layer='all'):
 def _pending_claims(db, subject):
     try:
         return [dict(r) for r in db.execute(
-            """select * from field_identity_claims where subject=? and status='pending' and attempts<3
+            """select * from field_identity_claims where subject=? and status='pending' and attempts=0
                and not exists(select 1 from field_review_backoff b where b.subject=field_identity_claims.subject
                               and b.lane='identity' and b.retry>?) order by id limit 6""",
             (subject, time()),
@@ -317,12 +321,15 @@ def _review_sources(versions, sources):
                      for i, row in sources.items() if i in used}
 
 
-def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=None):
+def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=None, preferred_lane=''):
     with store._transaction(write=True) as db:
+        # Durable intake must keep up even while an identity is under review.
+        archive.enroll(db, subject)
         claims = _pending_claims(db, subject)
         if not claims:
-            archive.enroll(db, subject)
-            jobs = archive.page(db, subject, max_items or REVIEW_BATCH_LIMIT)
+            image = place_evidence.due(db) if preferred_lane == 'image' else None
+            jobs = ([] if image and image['subject'] == subject else
+                    archive.page(db, subject, max_items or REVIEW_BATCH_LIMIT, preferred_lane=preferred_lane))
     if claims:
         try:
             return _identify(store, subject, ask, claims, profile_repo, bind_face)
@@ -358,8 +365,12 @@ def _identify(store, subject, ask, claims, repo, bind_face):
     answer = checked(ask, protocol.ARCHIVE_IDENTITY, material,
                      protocol.contract('environment_experience', {'身份认定': block}))
     with store._transaction(write=True) as db:
-        identity_commit.apply(db, repo, answer['身份认定'], [{**c, 'code': k} for k, c in packed],
-                              codes, bind_face=bind_face, subject=subject)
+        # A new introduction can replace evidence while the model is in flight.
+        current = [{**c, 'code': k} for k, c in packed if db.execute(
+            """select 1 from field_identity_claims where id=? and status='pending' and attempts=0
+               and evidence=? and faces=? and place_units=? and updated=?""",
+            (c['id'], c['evidence'], c['faces'], c['place_units'], c['updated'])).fetchone()]
+        identity_commit.apply(db, repo, answer['身份认定'], current, codes, bind_face=bind_face, subject=subject)
 
 
 def _review_page(store, subject, ask, jobs):

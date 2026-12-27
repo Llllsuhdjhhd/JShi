@@ -264,6 +264,10 @@ class ProviderModel:
     def _open(self, request):
         request.retry_after_send = self.service.get("retry_after_send", True)
         request.retry_slow_headers = retry_slow_headers_for(self.name)
+        if self.route == 'field_organizer' and self.service['protocol'] != 'mlx':
+            # The field writer has a short, shared budget. Only this replaceable
+            # inference may abandon a reused connection after five seconds.
+            request.field_deadline = monotonic() + self.timeout
         try:
             return urlopen(request, timeout=self.timeout)
         except HTTPError as exc:

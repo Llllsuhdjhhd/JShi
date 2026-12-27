@@ -121,7 +121,7 @@ DIALOGUE_PROOF = (
 )
 
 
-def field_schema(inputs, targets, predecessors=()):
+def field_schema(inputs, targets, predecessors=(), *, pointing=None):
     basis = ['目击', '识别结果', '推测', '历史经验', '待核']
     if not all(row['source'] in ('快看', '慢看', '人物', '固定场景') for row in inputs.values()):
         basis.append('自述')
@@ -188,6 +188,29 @@ def field_schema(inputs, targets, predecessors=()):
     for key in inputs:
         skipped = obj({'操作':choices(('不写',)), '依据':array(choices((key,)),1,1)})
         fields[key] = array({'anyOf':[*branches, skipped]},8,1)
+    if pointing:
+        skip = obj({'指向': choices(('无指认', '仅提及'))})
+        decisions = {}
+        for key, state in pointing.speakers.items():
+            options = ['待核', '眼前' if state.get('current') else '口述住宅']
+            if state.get('question'):
+                options.append('回答已播问题')
+            views = [k for k, v in pointing.views.items() if 0 < state['at'] - v['captured'] <= 120]
+            if views:
+                options.append('回指')
+            finding = obj({
+                '指向': choices(options),
+                '原话': string(240),
+                '回指图': choices(('无', *views)),
+                '参照词': array(string(18), 3),
+                '住宅': choices(('本人家', '沿用', '无关', '离开或否认')),
+                '关系': choices(('仅住宅', '本处', '另一处', '同一处')),
+                '场所名词': string(20),
+                '称呼': string(64),
+                '称呼作用': choices(('名称', '别名', '更正', '无')),
+            })
+            decisions[key] = {'anyOf': [skip, finding]}
+        fields = {'地点指认': obj(decisions), **fields}
     return contract('environment_field', fields)
 
 
@@ -465,6 +488,11 @@ def coerce_to_schema(data, schema, *, schema_name=''):
     if schema_name == 'environment_field':
         out = {}
         for key, pschema in props.items():
+            if key == '地点指认':
+                # Old callers have no grounding output. Never repair an invalid
+                # positive finding by manufacturing a reference or an affirmative.
+                out[key] = data.get(key, {k: {'指向': '无指认'} for k in pschema['properties']})
+                continue
             if pschema.get('type') == 'object':
                 raw_obj = data.get(key)
                 out[key] = _coerce_object(raw_obj, pschema) if isinstance(raw_obj, dict) else raw_obj

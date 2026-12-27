@@ -344,21 +344,27 @@ def test_short_scene_view_selects_the_relevant_passage_from_a_long_observation()
     assert notes[1] == '距本帧约2秒：' + excerpt
 
 
-def test_live_room_question_can_retain_photo_without_a_comparison(store, process):
+@pytest.mark.parametrize('explicit', [False, True])
+def test_room_question_retains_a_photo_only_when_supplied(store, process, explicit):
     now = time() - 2
     store.set_capture('stone', 'phone')
     frame = store.add_frame('stone', image(), now, 'phone-camera', capture_id='phone')
-    seen = store.publish('stone', frame, '白墙和圆吸顶灯', reason='periodic_refresh')
+    seen = store.publish('stone', frame, '白墙和圆吸顶灯', reason='main_image' if explicit else 'periodic_refresh')
     process.vision = SimpleNamespace(config=store.config, store=store)
     e, ids = envelope(process, '下次看到这个环境还能记起来吗？')
     process.experience('stone', e.text, envelope=e, resolved_speaker=ids.candidate(e.speaker),
                        visual_snapshot=seen)
     req = next(r for r in process.cognition.requests if r.purpose == 'subject_activity')
-    assert '照片候选暂存' in req.transport_context
-    assert store.memory_view('stone',frame)
+    if explicit:
+        assert '照片候选暂存' in req.transport_context
+        assert store.memory_view('stone',frame)
+    else:
+        assert '本轮尚未为这段输入保留照片候选' in req.transport_context
     second = store.add_frame('stone',image('blue'),now+1,'phone-camera',capture_id='phone')
     shot = store.publish('stone',second,'同一房间',reason='periodic_refresh')
-    assert not store.bind('stone','next',shot['id'],scene_candidate=True)
+    # The same capture can still offer its first representative if the
+    # previous view was merely camera context and never bound as a photo.
+    assert store.bind('stone','next',shot['id'],scene_candidate=True) is (not explicit)
 
 
 @pytest.mark.parametrize(('answer','reply','receipt','expected'), [

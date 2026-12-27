@@ -12,6 +12,9 @@ from jshi.models.mlx_scheduler import LocalQueueBusy, background_scope
 from . import budget, field_batch, field_experience, field_journal as journal, field_tracks, field_watches, place_segments
 
 EXPERIENCE_IDLE_SECONDS = 25.0
+# During a long conversation, issue at most one ordinary background batch
+# per interval. Activity changes must not move this deadline into the future.
+ACTIVE_REVIEW_INTERVAL = 6.0
 LOOK_LIFETIME = {'快看': 15.0, '慢看': 35.0}
 from .field import EVENTS, PEOPLE, PLACE, feedback_schema, open_refs
 from .field_protocol import (COLUMN, DIALOGUE_PROOF, FIELD, FIRST_VIEW, SLOW, checked, choices, contract,
@@ -45,7 +48,8 @@ def field_port(process, snapshot):
 class FieldInbox:
     """A frozen reading can return evidence even when the background model is stopped."""
 
-    def __init__(self, store, *, original=None):
+    def __init__(self, store, *, original=None, legacy_places=False):
+        self.legacy_places = legacy_places
         self.store = store
         self.original = original
         self.condition = Condition()
@@ -62,10 +66,13 @@ class FieldInbox:
         place_target = meta.pop('_place_target', None)
         more_speech = meta.pop('_more_speech', False)
         speech_breaks = meta.pop('_speech_breaks', ())
+        if source == '交谈陈述' and more_speech and not self.legacy_places:
+            meta['more_speech'] = True
         meta.setdefault('evidence', [event])
         if source in ('快看','慢看','固定场景','人物'):
             meta.setdefault('sample_frame',event)
         by_part = meta.pop('evidence_by_part', {})
+        process_window = meta.pop('_process_window', None)
         key = meta.get('material_id', event)
         lane = meta.pop('lane', 'field')
         images = {}
@@ -90,6 +97,8 @@ class FieldInbox:
             journal.save_pixels(db, subject, images)
             for part, text in parts.items():
                 part_meta = {**meta, 'evidence': by_part[part]} if part in by_part else meta
+                if part == EVENTS and process_window:
+                    part_meta = {**part_meta, **process_window}
                 inserted = db.execute(
                     """insert or ignore into field_inputs(subject,session,source,event,part,captured,
                     received,text,meta,lane,urgent,done) values(?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -125,13 +134,23 @@ class FieldInbox:
                     from .field_places import played_question
                     played_question(db, subject, session, inserted.lastrowid, at, meta.get('played_words', ''),
                                     place_target=place_target)
-                if (inserted.rowcount and source == '交谈陈述' and meta.get('speaker_object')
+                if (not self.legacy_places and inserted.rowcount and source == '交谈陈述'
+                        and meta.get('speaker_words') and journal.statement_speaker(meta)):
+                    from . import place_dialogue
+                    # Freeze the played question, not unrelated background speech or its times.
+                    question = place_dialogue.pending(db, subject, session, place_segments.active(db, subject, session, at),
+                                                      at, journal.statement_speaker(meta), inserted.lastrowid, speech_breaks)
+                    if question or speech_breaks:
+                        part_meta['place_receipt'] = question['question'] if question else None
+                        db.execute("update field_inputs set meta=?,urgent=max(urgent,?) where id=?",
+                                   (journal.pack(part_meta), int(bool(question) and not more_speech), inserted.lastrowid))
+                if (self.legacy_places and inserted.rowcount and source == '交谈陈述' and meta.get('speaker_object')
                         and meta.get('speaker_words') and meta.get('speaker_status') in ('recognized', 'confirmed', 'introduced')):
-                    from .field_places import record_visit
+                    from .field_places import record_legacy_visit
                     speaker = meta['speaker_object']
                     db.execute('savepoint visit')
                     try:
-                        record_visit(db, subject, session, speaker, meta.get('owners', {}).get(speaker),
+                        record_legacy_visit(db, subject, session, speaker, meta.get('owners', {}).get(speaker),
                                      meta['speaker_words'], inserted.lastrowid, at, more_speech=more_speech,
                                      speech_breaks=speech_breaks)
                     except ValueError:
@@ -413,8 +432,8 @@ class FieldInbox:
 
 
 class EnvironmentField(FieldInbox):
-    def __init__(self, store, ask, slow_ask, *, original=None, session_for_time=None, on_error=None, trajectory_reader=None, on_commit=None, profile_repo=None, bind_face=None):
-        super().__init__(store, original=original)
+    def __init__(self, store, ask, slow_ask, *, original=None, session_for_time=None, on_error=None, trajectory_reader=None, on_commit=None, profile_repo=None, bind_face=None, legacy_places=False):
+        super().__init__(store, original=original, legacy_places=legacy_places and ask is None)
         self.trajectory_reader = trajectory_reader
         self.on_commit = on_commit
         self.ask, self.slow_ask = ask, slow_ask
@@ -422,7 +441,6 @@ class EnvironmentField(FieldInbox):
         self.session_for_time, self.on_error = session_for_time, on_error
         self.closed = False
         self.threads = []
-        self.field_retry = 0
         self.review_retry = 0
         self.experience_failures = 0
         with store._transaction(write=True) as db:
@@ -442,6 +460,7 @@ class EnvironmentField(FieldInbox):
 
         session = self.session_for_time(at) if self.session_for_time else ''
         with self.store._transaction() as db:
+            segment = place_segments.active(db, subject, session, at) if for_vision else None
             rows = db.execute(
                 """with past as (
                 select h.*,row_number() over(partition by fact order by captured desc,version desc) as n
@@ -461,7 +480,7 @@ class EnvironmentField(FieldInbox):
                 continue
             facts.append({'event': str(item['id']), 'section': item['kind'], 'text': item['text'],
                           'captured': item['captured'], 'basis': item.get('basis_type')})
-        return LookSummary({}, facts, place_start)
+        return LookSummary({}, facts, place_start, segment_since=segment['started'] if segment else None)
 
     def vision_summary(self, subject, at, capture='', place_start=0):
         return self.summary(subject, at, capture, place_start, for_vision=True)
@@ -514,10 +533,14 @@ class EnvironmentField(FieldInbox):
                     # A live request may have arrived since review selection.
                     # Archive only in a free MLX slot; never queue ahead of it.
                     with background_scope(None, queue_wait=0):
+                        turns = field_experience.REVIEW_TURNS
+                        turn = getattr(self, 'review_turn', 0)
+                        self.review_turn = (turn + 1) % len(turns)
                         field_experience.review(
                             self.store,
                             subject,
                             self.ask,
+                            preferred_lane=turns[turn],
                             max_items=4 if getattr(self.ask, '_local_mlx', False) else None,
                             profile_repo=self.profile_repo,
                             bind_face=self.bind_face,
@@ -575,17 +598,16 @@ class EnvironmentField(FieldInbox):
                 else:
                     ids = [i for r in rows for i in r.get('members', [r['id']])]
                     from jshi.skill.base import SkillError
+                    from jshi.models.routing import ProviderFailure
                     isolate = isinstance(exc, (ValueError, SkillError))
+                    transient = isinstance(exc, OSError) or (isinstance(exc, ProviderFailure) and exc.retryable)
                     with self.store._transaction(write=True) as db:
                         db.execute(
-                            """update field_inputs set attempts=attempts+1,last_error=?,isolated_retry=max(isolated_retry,?),
-                            retry=?+min(30,3*(attempts+1)) where done=0 and id in
+                            """update field_inputs set attempts=attempts+?,last_error=?,isolated_retry=max(isolated_retry,?),
+                            retry=?+case when ? then 5 else min(30,3*(attempts+1)) end where done=0 and id in
                             (select value from json_each(?))""",
-                            (str(exc)[:240], int(isolate), time(), journal.pack(ids)),
+                            (int(not transient), str(exc)[:240], int(isolate), time(), transient, journal.pack(ids)),
                         )
-                        from jshi.models.routing import ProviderFailure
-                        if kind == 'field' and isinstance(exc, (ProviderFailure, OSError, TimeoutError)):
-                            self.field_retry = time() + 30
                 if self.on_error:
                     self.on_error(subject, exc)
             finally:
@@ -666,8 +688,6 @@ class EnvironmentField(FieldInbox):
     def _next(self, lane):
         now = time()
         if lane == 'field':
-            if now < self.field_retry:
-                return None, self.field_retry - now
             with self.store._transaction(write=True) as db:
                 self.prune_stale(db, now)
         needs_watch_maintenance = False
@@ -707,6 +727,8 @@ class EnvironmentField(FieldInbox):
             # Keep local archive calls behind outstanding live observations.
             local = getattr(getattr(self, 'ask', None), '_local_mlx', False)
             local = getattr(getattr(self, 'ask', None), '_local_archive_text', local)
+            if callable(local):
+                local = local()
             if review_ready and local:
                 busy = db.execute(
                     """select 1 from field_inputs where done=0 and lane='field'
@@ -717,13 +739,13 @@ class EnvironmentField(FieldInbox):
                     delay = min(1.0, delay) if delay is not None else 1.0
             if review_ready:
                 claim = db.execute(
-                    """select subject from field_identity_claims where status='pending' and attempts<3
+                    """select subject from field_identity_claims where status='pending' and attempts=0
                     and not exists(select 1 from field_review_backoff b where b.subject=field_identity_claims.subject
                                     and b.lane='identity' and b.retry>?) order by id limit 1""", (now,)
                 ).fetchone()
                 if claim:
                     return ('experience', claim['subject'], []), None
-            if review_ready and (row := field_experience.due(db, now)):
+            if review_ready and (row := field_experience.due(db, now, online=not local)):
                 latest_active = db.execute(
                     """select max(received) from field_inputs where subject=?
                        and (source='交谈陈述' or (urgent=1 and source not in ('快看','慢看','人物'))
@@ -734,8 +756,16 @@ class EnvironmentField(FieldInbox):
                 ).fetchone()[0]
                 if latest_active is not None and 0 <= now - latest_active < EXPERIENCE_IDLE_SECONDS:
                     wait_s = max(0.05, EXPERIENCE_IDLE_SECONDS - (now - latest_active))
+                    if not local:
+                        if getattr(self, '_active_review_after', None) is None:
+                            self._active_review_after = now + ACTIVE_REVIEW_INTERVAL
+                        if now >= self._active_review_after:
+                            self._active_review_after = now + ACTIVE_REVIEW_INTERVAL
+                            return ('experience', row['subject'], []), None
+                        wait_s = min(wait_s, self._active_review_after - now)
                     delay = min(delay, wait_s) if delay is not None else wait_s
                 else:
+                    self._active_review_after = None
                     return ('experience', row['subject'], []), None
             retry = db.execute(
                 'select min(retry) from field_inputs where lane=? and done=0 and retry>?', (kind, now)
@@ -923,6 +953,8 @@ class EnvironmentField(FieldInbox):
                         if r['session_id'] == session and r.get('value')
                     }
                 )
+            from . import place_grounding
+            pointing = place_grounding.prepare(db, subject, session, batch)
         # The organizer pulls trajectories as of the observation, even between scheduled updates.
         paths = {}
         for key, row in batch.items():
@@ -1070,6 +1102,9 @@ class EnvironmentField(FieldInbox):
         old_field = {k: journal.describe_fact(r) for k, r in targets.items()}
         field_limit = params.environment_field_budget_chars()
         material = {'旧场': old_field, '新材料': evidence}
+        claims = {}
+        if pointing and (prior_views := pointing.describe(evidence, latest)):
+            material['较早单图（只供回指）'] = prior_views
         material['环境场字数'] = budget.field_budget_summary(old_field, field_limit)
         material['近半小时变化'] = period
         if fulfilled:
@@ -1096,11 +1131,11 @@ class EnvironmentField(FieldInbox):
                     vis_mat = {**mat, '新材料': {k: dict(v) for k, v in mat['新材料'].items()}}
                     return field_visual.settle(
                         self.ask, vis_mat, batch, targets, segments=segments, predecessors=predecessors
-                    )
+                    ), {}
             else:
                 from .field_protocol import PLACE_ANSWER, place_answer_schema, place_answer_actions
 
-                schema = field_schema(batch, targets, predecessors)
+                schema = field_schema(batch, targets, predecessors, pointing=pointing)
                 place_answers = {}
                 for key, item in evidence.items():
                     feedback = item.get('反馈', {})
@@ -1115,8 +1150,12 @@ class EnvironmentField(FieldInbox):
                 dialogue = any(row['source'] == '交谈陈述' for row in batch.values())
                 instruction = FIELD + (DIALOGUE_PROOF if dialogue else '') + (PLACE_ANSWER if place_answers else '')
 
+                if pointing:
+                    instruction += place_grounding.POINTING
+
                 def _ask_once(mat):
                     result = checked(self.ask, instruction, dict(mat), schema)
+                    extracted = result.pop('地点指认', {})
                     for key, feedback in place_answers.items():
                         result[key] = place_answer_actions(key, batch[key], feedback, result[key], targets)
                     for items in result.values():
@@ -1124,9 +1163,9 @@ class EnvironmentField(FieldInbox):
                             prior = predecessors.get(item.pop('接续前段', None))
                             if prior and prior['at'] <= max(batch[k]['captured'] for k in item['依据']):
                                 item['前段'] = prior['id']
-                    return result
+                    return result, extracted
 
-            answer = _ask_once(material)
+            answer, claims = _ask_once(material)
             proj_total, _ = budget.projected_field_chars(old_field, answer)
             # An old over-budget view must not cause a second round for
             # every no-op, timestamp refresh or already shrinking batch.
@@ -1145,10 +1184,11 @@ class EnvironmentField(FieldInbox):
                     },
                 }
                 try:
-                    retry_answer = _ask_once(retry_mat)
+                    retry_answer, retry_claims = _ask_once(retry_mat)
                     retry_total, _ = budget.projected_field_chars(old_field, retry_answer)
                     if retry_total < proj_total:
                         answer = retry_answer
+                        claims = retry_claims
                 except Exception:
                     pass
         if not any(COLUMN[r['kind']] == PLACE for r in facts) and not any(
@@ -1178,6 +1218,8 @@ class EnvironmentField(FieldInbox):
                     db.execute(
                         'update field_inputs set meta=? where id=?', (journal.pack(meta), batch[key]['id'])
                     )
+                if pointing and claims and journal.version(db, subject) == base:
+                    place_grounding.commit(db, subject, session, batch, pointing, claims)
                 committed = bool(journal.commit_field(
                     db, subject, session, batch, targets, answer, base, labels=labels
                 ))

@@ -13,6 +13,7 @@ def _worker(pipe, spec, timeout):
         request = Request(spec[0], data=spec[1], headers=spec[2], method=spec[3])
         request.retry_after_send = spec[4]
         request.retry_slow_headers = spec[5]
+        request.field_deadline = spec[6]
         pipe.send(("ready", None))
         try:
             response = _urlopen_local(request, timeout=timeout)
@@ -51,7 +52,8 @@ class CancellableResponse:
         self.pipe, child = context.Pipe()
         self.process = context.Process(target=_worker, args=(child,
             (request.full_url, request.data, dict(request.header_items()), request.get_method(),
-             getattr(request, "retry_after_send", None), getattr(request, "retry_slow_headers", True)),
+             getattr(request, "retry_after_send", None), getattr(request, "retry_slow_headers", True),
+             getattr(request, "field_deadline", None)),
              timeout), daemon=True)
         self.closed = False
         self.url = request.full_url
