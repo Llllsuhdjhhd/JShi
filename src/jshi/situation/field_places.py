@@ -4,7 +4,7 @@ import re
 from time import time
 from uuid import uuid4
 
-from . import place_dialogue, place_segments as segments
+from . import place_dialogue, place_resolution, place_segments as segments
 
 
 def initialize(db):
@@ -227,6 +227,17 @@ def record_legacy_visit(db, subject, session, speaker, name, words, input_id, at
                         repeated=not re.search('又换|再换|刚换', words))
 
 
+def _restart(db, subject, session, since, at):
+    return db.execute("""select 1 from field_place_segments where subject=? and session=?
+        and started>? and started<=? and reason='采集重启' limit 1""", (subject,session,since,at)).fetchone()
+
+
+def available(db, subject, room):
+    return db.execute("""select 1 from field_profiles p where subject=? and id=? and active=1
+        and not exists(select 1 from field_place_quarantine q where q.profile=p.id and q.subject=p.subject)""",
+        (subject,room)).fetchone() is not None
+
+
 def visit_context(db, subject, session, speaker, input_id, at):
     visit = db.execute("select * from field_place_visits where subject=? and session=? and speaker=? order by confirmed_at desc,last_input desc limit 1",
                        (subject, session, speaker)).fetchone()
@@ -235,24 +246,11 @@ def visit_context(db, subject, session, speaker, input_id, at):
     if visit and visit['home'] is None and visit['room'] is None:
         visit = None
     segment = segments.active(db, subject, session, at)
-    if visit and segment and segment['started'] > visit['confirmed_at'] and segment['reason'] == '采集重启':
+    if visit and _restart(db, subject, session, visit['confirmed_at'], at):
         visit = None
+    if visit and visit['room'] and not available(db, subject, visit['room']):
+        visit = dict(visit, room=None, conflict='')
     return visit, segment
-
-
-_NON_ROOM_GROUPS = (
-    ('洗手台', '卫浴', '卫浴区', '浴室', '卫生间', '洗手间', '盥洗'),
-    ('走廊', '过道', '通道'),
-    ('阳台', '露台'),
-)
-
-
-def _matching_region_terms(noun, label):
-    terms = {t.strip() for t in (noun, label) if t and t.strip()}
-    for group in _NON_ROOM_GROUPS:
-        if any(tok in t for t in terms for tok in group):
-            terms.update(group)
-    return terms
 
 
 def deny_room(db, subject, session, input_id, noun, label, at, *, words=''):
@@ -261,89 +259,58 @@ def deny_room(db, subject, session, input_id, noun, label, at, *, words=''):
     Unnamed profiles created in the same session are deactivated; named or older
     profiles are quarantined so historical records stay intact while recall stops.
     """
-    terms = _matching_region_terms(noun, label)
+    terms = {s.strip() for s in (noun, label) if s.strip()}
     if not terms:
         return None
     db.execute("""create table if not exists field_place_quarantine(
         subject text, profile integer, reason text, primary key(subject,profile,reason))""")
-    candidates = db.execute("""
-        select p.id, p.name, p.category,
-               exists(select 1 from field_profiles c where c.parent=p.id and c.active=1) as has_children
-        from field_profiles p
+    # A word in a description may be a sightline into a neighbouring space.
+    # Only an entity itself, backed by this visit, can be the correction target.
+    matched = []
+    for row in db.execute("""
+        select p.id,p.name,p.category,p.aliases from field_profiles p
         where p.subject=? and p.kind='place' and p.active=1
           and p.category!='住宅' and p.anchor not like 'home:%'
-        order by p.id desc
-    """, (subject,)).fetchall()
-    matched = []
-    for row in candidates:
-        if row['has_children']:
+          and not exists(select 1 from field_profiles c where c.parent=p.id and c.active=1)
+          and not exists(select 1 from field_place_quarantine q where q.subject=p.subject and q.profile=p.id)
+        """, (subject,)):
+        labels = {row['name'], row['category'], *json.loads(row['aliases'] or '[]')}
+        # For an unnamed functional zone, require an original observation of
+        # the denied feature. Never expand "sink" to "bathroom" by synonym.
+        if not labels.intersection(terms) and not (
+                not row['name'] and row['category'].endswith('区') and noun and db.execute("""
+                select 1 from field_experiences e join json_each(e.basis) b
+                join field_inputs i on i.id=b.value where e.profile=? and e.active=1
+                and i.subject=? and i.session=? and i.captured<=? and instr(i.text,?)>0 limit 1""",
+                (row['id'],subject,session,at,noun)).fetchone()):
             continue
-        blob = f"{row['name']} {row['category']}"
-        exp_rows = db.execute(
-            "select content, basis from field_experiences where profile=? and active=1",
-            (row['id'],),
-        ).fetchall()
-        exp_text = ' '.join(r['content'] for r in exp_rows)
-        if not any(t in blob or t in exp_text for t in terms):
-            continue
-        in_session = False
-        basis_ids = [
-            ident for r in exp_rows
-            for ident in (json.loads(r['basis'] or '[]') if r['basis'] else ())
-            if type(ident) is int
-        ]
-        if basis_ids:
-            in_session = bool(db.execute(
-                """select 1 from field_inputs where subject=? and session=?
-                   and id in (select value from json_each(?)) limit 1""",
-                (subject, session, json.dumps(basis_ids)),
-            ).fetchone())
-        if not in_session:
-            in_session = bool(db.execute(
-                """select 1 from field_place_assignments a
-                   join field_place_observations o on o.subject=a.subject and o.input_id=a.input_id
-                   where a.subject=? and a.profile=? and o.session=? limit 1""",
-                (subject, row['id'], session),
-            ).fetchone())
-        if in_session or (not row['name'] and basis_ids):
-            matched.append((row, in_session))
-    if not matched:
-        return None
-    affected = None
-    for row, in_session in matched:
         pid = row['id']
-        if in_session and not row['name']:
-            db.execute("update field_profiles set active=0 where subject=? and id=?", (subject, pid))
-            db.execute(
-                "insert or ignore into field_place_quarantine values(?,?,'user_denied_room')",
-                (subject, pid),
-            )
-            db.execute(
-                """update field_experiences set active=0 where profile=? and active=1""",
-                (pid,),
-            )
-        else:
-            db.execute(
-                "insert or ignore into field_place_quarantine values(?,?,'user_denied_room')",
-                (subject, pid),
-            )
-        # Release assignments pointing at this denied room in the current session.
-        obs_rows = db.execute(
-            """select distinct a.input_id, o.segment from field_place_assignments a
-               join field_place_observations o on o.subject=a.subject and o.input_id=a.input_id
-               where a.subject=? and o.session=? and a.profile=?""",
-            (subject, session, pid),
-        ).fetchall()
-        for obs in obs_rows:
-            cur = segments.owner(db, subject, obs['input_id']) or {}
-            if cur.get('room') == pid:
-                db.execute(
-                    """insert into field_place_assignments(subject,input_id,revision,profile,tentative,basis,reason,created_at)
-                       values(?,?,?,?,0,?,'用户否认非独立房间',?)""",
-                    (subject, obs['input_id'], int(cur.get('revision') or 0) + 1, None,
-                     json.dumps([input_id], ensure_ascii=False), at),
-                )
-        affected = pid
+        refs = {r['input_id']:r['revision'] for r in db.execute("""
+            select a.input_id,a.revision from field_place_assignments a
+            join field_place_observations o on o.subject=a.subject and o.input_id=a.input_id
+            where a.subject=? and o.session=? and o.captured<=? and a.profile=? and a.tentative=0
+              and a.revision=(select max(revision) from field_place_assignments
+                    where subject=a.subject and input_id=a.input_id)""", (subject, session, at, pid))
+            if segments.owner(db, subject, r['input_id'])['room'] == pid}
+        sessions = {r[0] for r in db.execute("""select distinct i.session from field_experiences e
+            join json_each(e.basis) b join field_inputs i on i.id=b.value
+            where e.profile=? and i.subject=? and e.active=1 and i.captured<=?""", (pid,subject,at))}
+        if refs or session in sessions:
+            matched.append((row, refs, sessions))
+    if len(matched) != 1:
+        raise ValueError('被否定的区域没有唯一的本场依据')
+    row, refs, sessions = matched[0]
+    affected = row['id']
+    if refs:
+        segments.revise(db, subject, refs, None, [input_id], '用户否认非独立房间')
+    db.execute("insert or ignore into field_place_quarantine values(?,?,'user_denied_room')",
+               (subject, affected))
+    older = db.execute("""select 1 from field_place_assignments a
+        join field_place_observations o on o.input_id=a.input_id and o.subject=a.subject
+        where a.subject=? and a.profile=? and o.session<>? limit 1""", (subject, affected, session)).fetchone()
+    if not row['name'] and not sessions - {session} and not older:
+        db.execute("update field_profiles set active=0 where subject=? and id=?", (subject, affected))
+        db.execute("update field_experiences set active=0 where profile=? and active=1", (affected,))
     segment = segments.active(db, subject, session, at)
     db.execute(
         'insert or ignore into field_place_statements values(?,?,?,?,?,0)',
@@ -372,6 +339,14 @@ def household(db, subject, speaker, name, input_id):
     return home
 
 
+def refine_category(db, subject, room, category):
+    """Only specialize generic concepts. Keep names and existing specific concepts intact."""
+    if category and category not in ('地方', '空间'):
+        db.execute("""update field_profiles set category=? where id=? and subject=?
+            and (category in ('地方','空间') or category='房间' and ?<>'房间')""",
+            (category,room,subject,category))
+
+
 def record_visit(db, subject, session, speaker, name, input_id, at, original, *,
                  visit, segment, question, view, stated_home, room_stated, other,
                  choice, label, naming, repeated=False, explicit=False, category='房间'):
@@ -392,16 +367,33 @@ def record_visit(db, subject, session, speaker, name, input_id, at, original, *,
     if observed.get('room') and observed.get('home') in (None, home):
         if not observed.get('tentative'):
             room = observed['room']
-        elif label and not other and not room:
+        elif not explicit and label and not other and not room:
             tentative = unit(db, subject, observed['room'])
             if label in (tentative['name'], *json.loads(tentative['aliases'])):
                 room = tentative['id']
+    matched = None
+    if explicit and view and room_stated:
+        matched = place_resolution.match(db, subject, view, home)
+        if matched:
+            found = matched[0]
+            if (other and found == previous or choice == 'same' and previous and found != previous
+                    or observed.get('room') and not observed['tentative'] and observed['room'] != found):
+                raise ValueError(place_resolution.AMBIGUOUS)
+            room = found
+        if other and observed.get('room') == previous and previous and not observed['tentative']:
+            raise ValueError(place_resolution.AMBIGUOUS)
+        if (not room and not other and previous and not question and not same
+                and (segment['reason'] == '视角中断'
+                     or not label and category == unit(db, subject, previous)['category'])):
+            raise ValueError(place_resolution.UNCERTAIN)
     if prior and (choice == 'same' or label and not other and label in (prior['name'], *prior['aliases'])):
         if room and room != prior['room']:
             return
         room = prior['room']
     if prior and other and observed.get('room') == prior['room'] and not observed.get('tentative'):
         return
+    if room and not available(db, subject, room):
+        raise ValueError(place_resolution.AMBIGUOUS)
     if (other and same and previous and not prior and not label and repeated and not explicit
             and db.execute("""select 1 from field_place_visits v join field_place_statements s
                 on v.last_input=s.input_id and v.subject=s.subject
@@ -412,7 +404,7 @@ def record_visit(db, subject, session, speaker, name, input_id, at, original, *,
     split_after = (prior['captured'] if prior and prior.get('frame') else
                    visit['confirmed_at'] if explicit and visit and previous else None)
     if (other and same and view and split_after is not None and view['captured'] > split_after
-            and (not observed.get('room') or observed.get('tentative'))):
+            and (not observed.get('room') or observed.get('tentative') or observed['room'] != previous)):
         # A previously smooth pan has now been explicitly identified as a
         # move. Split at the asked picture, not at the answer several frames later.
         segment_id = segments.start(db, subject, session, view['captured'], input_id, '明确换房')
@@ -427,6 +419,8 @@ def record_visit(db, subject, session, speaker, name, input_id, at, original, *,
         room = None
     if not room and (other or room_stated):
         room = new_unit(db, subject, category=category)
+    if explicit and room and room_stated:
+        refine_category(db, subject, room, category)
     if room and home and not unit(db, subject, room)['parent']:
         bind(db, subject, room, '', [input_id], parent=home, relation='inside')
     compared = prior['room'] if prior else previous
@@ -453,7 +447,9 @@ def record_visit(db, subject, session, speaker, name, input_id, at, original, *,
         # Scope the statement to its frame. Do not sweep adjacent old frames into the room.
         if (observed.get('room') or observed.get('home')) in (None, target, home) or (
                 observed.get('tentative') and target == room):
-            parts = question['parts'] if question else []
+            parts = list(question['parts']) if question else []
+            if matched:
+                parts.append(matched[1])
             segments.attach(db, subject, [view['input_id']], target, basis=[view['input_id'], *parts, input_id],
                             reason='现场回答' if question else '现场自述')
     if question:
@@ -488,8 +484,17 @@ def current_visit(db, subject, session, at):
         return None
     result = dict(rows[0])
     segment = segments.active(db, subject, session, at)
+    if _restart(db, subject, session, result['confirmed_at'], at):
+        return None
+    if result['room'] and not available(db, subject, result['room']):
+        result.update(room=None, room_anchor=None, room_name=None, conflict='')
     if segment and segment['started'] > result['confirmed_at']:
-        if segment['reason'] == '采集重启' or not result['home']:
+        view = segments.last_view(db, subject, segment['id'], at)
+        owner = view and segments.owner(db, subject, view['input_id'])
+        if (owner and owner['room'] and owner['room'] == result['room']
+                and not owner['tentative'] and not owner['held']):
+            return result
+        if not result['home']:
             return None
         result.update(room=None, room_anchor=None, room_name=None, conflict='')
     elif segment:

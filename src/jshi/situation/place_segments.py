@@ -13,6 +13,9 @@ from threading import Lock
 from time import time
 
 
+GROWTH = '多视角原图核对'
+
+
 def initialize(db):
     db.execute("""create table if not exists field_place_segments(
         id integer primary key, subject text not null, session text not null,
@@ -25,6 +28,8 @@ def initialize(db):
         segment integer not null, captured real not null, frame text not null,
         capture text not null, marker integer not null, source text not null, original text not null,
         stream text not null)""")
+    db.execute("""create index if not exists place_session_time on
+        field_place_observations(subject,session,captured)""")
     db.execute("""create index if not exists place_segment_observations on
         field_place_observations(subject,segment,captured,input_id)""")
     db.execute("""create index if not exists place_frame_observations on
@@ -319,6 +324,20 @@ def _tentative(assignment):
     return bool(assignment['tentative'] if 'tentative' in assignment.keys() else assignment['reason'] == '原图复认')
 
 
+def _supported(db, subject, assignment):
+    """An automatically linked angle must not survive a correction of its sole anchor."""
+    if assignment['reason'] != GROWTH:
+        return True
+    from .place_evidence import withdrawn
+    origin = json.loads(assignment['basis'])[0]
+    ref = db.execute("""select o.frame,a.revision,a.profile,a.tentative,a.reason
+        from field_place_observations o join field_place_assignments a
+          on a.input_id=o.input_id and a.subject=o.subject
+        where o.subject=? and o.input_id=? order by a.revision desc limit 1""", (subject,origin)).fetchone()
+    return (ref and ref['revision'] < assignment['revision'] and ref['profile'] == assignment['profile']
+            and not ref['tentative'] and ref['reason'] != GROWTH and not withdrawn(db,subject,ref['frame']))
+
+
 def owner(db, subject, input_id):
     obs = db.execute("select segment,frame from field_place_observations where subject=? and input_id=?",
                      (subject, input_id)).fetchone()
@@ -332,7 +351,7 @@ def owner(db, subject, input_id):
         result['tentative'] = _tentative(assignment)
         p = db.execute("""select * from field_profiles where id=? and subject=? and active=1 and kind='place'""",
                        (assignment['profile'], subject)).fetchone()
-        if not p:
+        if not p or not _supported(db, subject, assignment):
             result['held'] = True
         else:
             if p['category'] != '住宅':
@@ -349,7 +368,8 @@ def owner(db, subject, input_id):
 
 def eligible(db, subject, input_id, profile_id):
     current = _latest(db, subject, input_id)
-    return current is None or (current['profile'] == profile_id and not _tentative(current))
+    return current is None or (current['profile'] == profile_id and not _tentative(current)
+                               and _supported(db, subject, current))
 
 
 def frame_status(db, subject, frame, profile_id):
@@ -364,7 +384,7 @@ def frame_status(db, subject, frame, profile_id):
         if _tentative(row):
             if status == 'legacy':
                 status = 'tentative'
-        elif row['profile'] != profile_id:
+        elif row['profile'] != profile_id or not _supported(db, subject, row):
             return 'conflict'
         else:
             status = 'confirmed'

@@ -15,7 +15,8 @@ def record(store, item, run, people):
     """Keep recent measurements in the vision store; publishing never consumes them."""
     samples = [
         [p['track'], p['segment_start'], p['first_position'], center(p['box']),
-         p['identity_status'], p['first_frame'], p.get('object_id') if p['identity_status']=='confirmed' else None]
+         p['identity_status'], p['first_frame'], p.get('object_id') if p['identity_status']=='confirmed' else None,
+         bool(p.get('identity_pending')), p.get('object_id') if p['identity_status']=='candidate' else None]
         for p in people if p['presence'] == 'present'
     ]
     with store.db() as db:
@@ -53,9 +54,11 @@ def read(store, subject, frame, since=None):
         for sample in json.loads(r['samples']):
             track, start, origin, point, status, first_frame = sample[:6]
             owner = sample[6] if len(sample) > 6 else None
+            pending = len(sample) > 7 and sample[7]
+            candidate = sample[8] if len(sample) > 8 and status == 'candidate' else None
             key = (track, start)
             visible.add(key)
-            paths[key].append((r['captured'], r['frame'], point, origin, status, first_frame, owner))
+            paths[key].append((r['captured'], r['frame'], point, origin, status, first_frame, owner, pending, candidate))
     descriptions, refs, segments = [], [], []
     for (track, start), points in paths.items():
         last = points[-1]
@@ -83,11 +86,18 @@ def read(store, subject, frame, since=None):
             middle = max(covered, key=deviation)
             samples = [covered[0], middle, covered[-1]] if deviation(middle) >= 25 else [covered[0], covered[-1]]
             owners = {p[6] for p in covered if p[6]}
+            # A segment often includes the preceding delivery. A fresh
+            # downgrade must supersede that delivery's positive measurement.
+            conflict = len(owners)>1 or any(p[4]=='conflict' for p in covered)
+            pending = last[7] or last[4] == 'candidate'
+            candidate = last[8] if not conflict and last[0] == at and (not owners or last[8] in owners) else None
             segments.append({'run':end['run'], 'track':track, 'start':start, 'from':covered[0][0],
                              'to':covered[-1][0], 'points':[p[2] for p in samples],
                              'frames':list(dict.fromkeys(p[1] for p in samples)),
-                             'confirmed_owner':next(iter(owners)) if len(owners)==1 else None,
-                             'conflict':len(owners)>1 or any(p[4]=='conflict' for p in covered)})
+                             'confirmed_owner':last[6] if last[4]=='confirmed' and len(owners)==1 and not pending else None,
+                             **({'identity_pending':True} if pending else {}),
+                             **({'candidate_owner':candidate} if candidate else {}),
+                             'conflict':conflict})
         def region(point):
             x, y = point
             horizontal = '左侧' if x < 34 else '右侧' if x > 66 else '中部'
@@ -121,6 +131,8 @@ def compact_summary(store, subject, frame, since=None):
         move = '→'.join(v for i, v in enumerate(dirs) if i == 0 or v != dirs[i - 1])
         owner = names.get(seg['confirmed_owner'], '') if seg.get('confirmed_owner') else ''
         who = f"已确认:{owner}" if owner else ('发生交叉待核' if seg.get('conflict') else '身份未知')
+        if not owner and not seg.get('conflict') and (candidate := names.get(seg.get('candidate_owner'))):
+            who = f"候选:{candidate}"
         note = '，发生交叉归属待核' if seg.get('conflict') and owner else ''
         lines.append(f"T{seg['track']}({seg['from']-at:+.1f}至{seg['to']-at:+.1f}秒 {move} {who}{note})")
     return '；'.join(lines)

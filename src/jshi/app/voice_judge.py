@@ -421,6 +421,7 @@ class VoiceJudgmentMixin:
         """Give a stale snapshot or malformed active-work decision one fresh judgment."""
         self.judging = getattr(self, 'judging', 0) + 1
         try:
+            generation = getattr(self, 'input_generation', None)
             decision, record, items = await self._judge_once(utterances, speaker, overlap, envelope, retry_labels)
             causes = set(record.get('stale_causes') or ())
             own_stop = record.get('control_applied') and record.get('applied_epoch') == self.epoch
@@ -429,15 +430,27 @@ class VoiceJudgmentMixin:
                                and not any(s.get('status') == 'retried' for s in record.get('stages', ()))
                                and any(u.input_id not in self.unsettled_work_inputs for u in utterances)
                                and (record.get('work_error') or record.get('failure_kind') == 'output_schema'))
-            if (not self.closed and (invalid_handoff or causes and causes <= {'generation', 'epoch', 'playback'}
+            if (not self.closed and generation == getattr(self, 'input_generation', None)
+                    and (invalid_handoff or causes and causes <= {'generation', 'epoch', 'playback'}
                     and ('epoch' not in causes or own_stop))):
                 if invalid_handoff:
                     causes.add('work_handoff')
                 self.record('voice_jev_stale_retry', {'input_ids': record.get('input_ids', []),
                     'causes': sorted(causes), 'first_activity_id': record.get('prompt_activity_id', '')})
                 applied = record.get('applied_epoch') if record.get('control_applied') else None
+                # A stop applied by this same entry can invalidate its own snapshot.
+                # Unlike a new entry this retry does not call begin_attempt().
+                prior = self.entry_scheduler.schedule.current() if own_stop and utterances else None
                 decision, record, items = await self._judge_once(utterances, speaker, overlap, envelope, retry_labels)
                 record['stale_retry_of'] = sorted(causes)
+                if (prior and prior.cancelled and not invalid_handoff and not self.closed
+                        and applied == self.epoch and generation == self.input_generation
+                        and not self.judge_pending and record.get('judged')
+                        and decision.action == 'respond' and record.get('route') in {'main', 'self_reply'}
+                        and record.get('control') == 'keep' and not record.get('stale_causes')
+                        and not record.get('failure_kind') and not record.get('timed_out')
+                        and not record.get('model_error') and not record.get('work_error')):
+                    self.entry_scheduler.schedule.open_after_cancel(prior)
                 if applied is not None and not record.get('control_applied'):
                     record.update(control_applied=True, applied_epoch=applied)
             return decision, record, items
@@ -523,6 +536,9 @@ class VoiceJudgmentMixin:
     async def _judge_playback(self, judgment: JudgeMaterial):
         judgment.snapshot = self.delivery.snapshot()
         active = self.active_turn
+        yielded = bool(active and active.get('yielded_to_user'))
+        if yielded:
+            active = None
         review = (active or {}).get('visual_review')
         if review is not None and judgment.utterances and not self.slow_work.active():
             # Remember the collision even if this judgment ends before the
@@ -555,7 +571,8 @@ class VoiceJudgmentMixin:
         if judgment.state in {'failed', 'stopped'}:
             judgment.state = 'idle'
         from jshi.subject.cognition_runtime import runtime_for
-        if runtime_for(self.process, self.subject_id).state != "idle" and judgment.state in {"idle", "completed"}:
+        if (not yielded and runtime_for(self.process, self.subject_id).state != "idle"
+                and judgment.state in {"idle", "completed"}):
             judgment.state = "thinking"
         playing = self.delivery.current if judgment.state in {'playing', 'paused', 'queued'} else None
         targets = [self.assign_code(oid, '') for oid in playing.segment_targets()

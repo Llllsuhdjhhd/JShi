@@ -12,6 +12,12 @@ from .evidence import EvidenceModules, VisualEvidence
 from .faces import _face_overlap, same_face_identity
 
 
+# A hint lives for at most two uninterrupted camera gaps after the last
+# direct comparison. Anonymous hits and new body boxes never renew it.
+TRACK_GAP = 4.5
+CANDIDATE_TTL = 2 * TRACK_GAP
+
+
 def single_frame_tracks(tracks):
     """A spatial aid for one image. Temporal track references stay with sequences."""
     return [{key: value for key, value in track.items() if key != '轨迹'} for track in tracks]
@@ -32,6 +38,16 @@ class Track:
     support: dict = field(default_factory=dict)
     unknown_image: bytes = b''
     disputed_frames: tuple = ()
+    needs_confirmation: bool = False
+
+    def expire_candidate(self, at, single):
+        if self.match.get('identity_status') != 'candidate':
+            return
+        if self.present and at - self.checked <= CANDIDATE_TTL and (single or not self.needs_confirmation):
+            return
+        self.match.clear()
+        self.support.clear()
+        self.checked = 0
 
 
 class PeopleWorker:
@@ -66,7 +82,7 @@ class PeopleWorker:
         with self.lock:
             if self.closed or (scope == self.scope and now <= self.at):
                 return
-            if scope != self.scope or now - self.at > 4.5:
+            if scope != self.scope or now - self.at > TRACK_GAP:
                 self._reset()
                 self.run = item.frame
             self.scope, self.at = scope, now
@@ -78,6 +94,7 @@ class PeopleWorker:
             absent = {key for key,row in self.tracks.items() if not row.present}
             for key, row in self.tracks.items():
                 row.present = key in bodies
+                row.expire_candidate(now, len(bodies) == 1 and raw_count in (None, 1))
                 if key in overlap and key not in self.overlap:
                     self._dispute(row, now)
                 if not row.present and not row.disputed and any(_face_overlap(row.box, box) >= .08 for box in bodies.values()):
@@ -91,6 +108,7 @@ class PeopleWorker:
                     row.checked = 0
                     row.support.clear()
                     row.unknown_image = b''
+                    row.needs_confirmation = False
                 if key in absent or row.disputed == now or key in self.overlap - overlap:
                     row.segment_start, row.first_position, row.first_frame = now, tuple(center(box)), item.frame
                 row.box, row.seen, row.present = box, now, True
@@ -144,12 +162,13 @@ class PeopleWorker:
         row.disputed_frames=tuple(row.support.values()) or row.disputed_frames
         row.support.clear()
         row.unknown_image=b''
+        row.needs_confirmation = False
 
     def review(self, subject, source, capture, first, at, box):
         """Apply a camera observation to tracks at the cited time and position."""
         scope = (subject, source, capture)
         with self.lock:
-            if self.scope != scope or at > self.at or self.at - at > 4.5:
+            if self.scope != scope or at > self.at or self.at - at > TRACK_GAP:
                 return
             stamp, candidates = next(((t, bodies) for t, bodies in reversed(self.history) if first <= t <= at), (at, {}))
             changed = False
@@ -199,7 +218,8 @@ class PeopleWorker:
             if self.collect_unknown and self.collect_unknown() and len(findings)==1 and raw_count==1:
                 candidate=findings[0]
                 track=self._track_at(candidate.get('track'), now)
-                if (track and track.present and not track.disputed and not track.match and not self.overlap and
+                if (track and track.present and not track.disputed and not track.needs_confirmation
+                        and not track.match and not self.overlap and
                         not candidate.get('face') and not candidate.get('ambiguous') and not candidate.get('reason')):
                     enroll=bool(track.unknown_image and fingerprint!=track.unknown_image)
                     track.unknown_image=fingerprint
@@ -238,14 +258,36 @@ class PeopleWorker:
                 if not row or key in self.overlap or counts[key] != 1 or now <= row.disputed or now < row.checked:
                     finding.update(face='', object_id='', ambiguous=True)
                     continue
+                single = (raw_count in (None, 1) and len(findings) == 1
+                          and sum(t.present for t in self.tracks.values()) == 1)
+                earlier = row.match.get('face')
+                match = finding.get('object_id')
+                prior_owner = row.match.get('object_id')
+                status = row.match.get('identity_status')
                 if finding.get('ambiguous') or not finding.get('face'):
-                    if not row.disputed and not row.match.get('face') and finding.get('object_id'):
+                    # An anonymous cluster should not hide a fresh weak
+                    # comparison against a named reference in a lone track.
+                    if (not row.disputed and row.present and match and not prior_owner
+                            and (not earlier or single) and self.at - now <= CANDIDATE_TTL):
+                        row.support.clear()
                         row.match = {**finding, 'identity_status':'candidate'}
                         row.checked = now
                     continue
-                earlier = row.match.get('face')
-                match = finding.get('object_id')
-                if earlier and not same_face_identity(row.match, finding) and row.match.get('identity_status') != 'candidate':
+                if prior_owner and not match and not finding.get('candidate_object_id'):
+                    # A privately numbered, unbound face is not a second known
+                    # person. Keep its raw evidence separate from the last name.
+                    finding['identity_status'] = 'familiar' if finding.get('score') is not None else 'unknown'
+                    row.needs_confirmation = True
+                    if status == 'confirmed':
+                        row.match['from_confirmation'] = True
+                    row.match['identity_status'] = 'candidate'
+                    row.expire_candidate(self.at, single)
+                    continue
+                # Only a direct hit can replace an anonymous number. Two
+                # incompatible known owners still require an explicit dispute.
+                newly_named = match and not prior_owner and not row.match.get('candidate_object_id') and single
+                if (earlier and not same_face_identity(row.match, finding)
+                        and not newly_named and (status != 'candidate' or row.match.get('from_confirmation'))):
                     self._dispute(row, now)
                     finding.update(face='', object_id='', ambiguous=True, track_disagreement=True)
                     continue
@@ -268,6 +310,8 @@ class PeopleWorker:
                 if len(row.support) > 4:
                     del row.support[next(iter(row.support))]
                 row.match, row.checked, row.disputed = dict(finding), now, 0
+                if match:
+                    row.needs_confirmation = False
                 row.disputed_owner = ''
                 row.disputed_frames = ()
             if any(self._track_at(key, now) for key in measured):
@@ -310,13 +354,18 @@ class PeopleWorker:
                 return None
             for stamp, sample in reversed(self.timeline):
                 if stamp <= at:
-                    if at-stamp > 4.5:
+                    if at-stamp > TRACK_GAP:
                         return None
                     if read_frame:
                         self.reads.append({'frame':read_frame,'captured_at':stamp,
                                            'completed_at':sample['completed_at'],'read_at':time()})
                     from copy import deepcopy
-                    return deepcopy(sample)
+                    result = deepcopy(sample)
+                    for person in result['result']:
+                        if (person['identity_status'] == 'candidate'
+                                and at - (person['identity_at'] or 0) > CANDIDATE_TTL):
+                            person.update(identity_status='unknown', object_id='', identity_at=None)
+                    return result
             return None
 
     def at_frame(self,subject,frame):
@@ -350,7 +399,9 @@ class PeopleWorker:
                  'presence': 'present' if row.present else 'not_seen',
                  'identity_at': row.checked or None, 'conflicted_at':row.disputed or None,
                  'withheld_object_id':row.disputed_owner,'disputed_frames':list(row.disputed_frames),
-                 'identity_evidence':list(row.support.values()),'before_crossing':row.match.get('before_crossing'),
+                 'identity_evidence':[] if row.needs_confirmation else list(row.support.values()),
+                 'before_crossing':None if row.needs_confirmation else row.match.get('before_crossing'),
+                 **({'identity_pending':True} if row.needs_confirmation else {}),
                  'identity_status': 'conflict' if row.disputed else row.match.get('identity_status','unknown'),
                  'object_id': row.match.get('object_id', '') if not row.disputed else ''}
                 for key, row in self.tracks.items()], self.completed))

@@ -5,7 +5,7 @@ import re
 import sqlite3
 from uuid import uuid4
 from . import field_archive as archive, field_places, field_protocol as protocol, place_recall
-from . import place_admission, place_evidence, place_segments, place_view_audit
+from . import place_admission, place_evidence, place_resolution, place_segments, place_view_audit
 from time import time
 from datetime import datetime
 
@@ -696,6 +696,10 @@ def _review_page(store, subject, ask, jobs, *, original=None):
                             'id':None, 'kind':'place', 'anchor':'unit-'+uuid4().hex, 'name':'',
                             'category':concept, 'parent':home, 'proof':(a['场所概念词'], a['单列理由'], cited),
                         }
+                        existing = place_resolution.archive_room(db, subject, visual, home)
+                        if existing:
+                            field_places.refine_category(db, subject, existing, concept)
+                            p.update(dict(field_places.unit(db, subject, existing)))
                         a['地点类型'] = concept
                     place_admission.require_content(a, visual)
                 elif selected.startswith('新地点'):
@@ -758,18 +762,22 @@ def _review_page(store, subject, ask, jobs, *, original=None):
                             'insert into field_profiles(subject,kind,anchor,name) values(?,?,?,?)',
                             (subject, 'place', parent['anchor'], parent['name']),
                         ).lastrowid
-                    p['id'] = db.execute(
-                        'insert into field_profiles(subject,kind,anchor,name,category,parent,relation) values(?,?,?,?,?,?,?)',
-                        (
-                            subject,
-                            p['kind'],
-                            p['anchor'],
-                            label,
-                            a['地点类型'],
-                            parent['id'] if parent else p.get('parent'),
-                            a['位置关系'],
-                        ),
-                    ).lastrowid
+                    if lane == 'place':
+                        p['id'] = field_places.new_unit(db, subject, anchor=p['anchor'],
+                                                        category=p['category'], parent=p.get('parent'))
+                    else:
+                        p['id'] = db.execute(
+                            'insert into field_profiles(subject,kind,anchor,name,category,parent,relation) values(?,?,?,?,?,?,?)',
+                            (
+                                subject,
+                                p['kind'],
+                                p['anchor'],
+                                label,
+                                a['地点类型'],
+                                parent['id'] if parent else p.get('parent'),
+                                a['位置关系'],
+                            ),
+                        ).lastrowid
                     if lane == 'place' and p.get('parent'):
                         field_places.bind(db, subject, p['id'], '', cited, parent=p['parent'],
                                           source='视觉观察', relation='inside')

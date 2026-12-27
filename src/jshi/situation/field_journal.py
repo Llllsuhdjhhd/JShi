@@ -328,11 +328,11 @@ def _reclaim_unreferenced_pixels(db, needed, limit):
     return removed
 
 
-def backfill_pixels(db, subject, frames, original_reader):
-    """Read missing, non-withdrawn originals back from the vision store into field_pixels."""
+def _pixel_state(db, subject, frames):
+    """Separate absent frames from withdrawn ones before consulting the image store."""
     unique = [f for f in dict.fromkeys(frames) if isinstance(f, str) and f]
     if not unique:
-        return []
+        return [], set(), set()
     withdrawn = set()
     if _has_table(db, 'withdrawn_frames'):
         withdrawn = {
@@ -350,9 +350,14 @@ def backfill_pixels(db, subject, frames, original_reader):
             (subject, pack(unique)),
         )
     }
+    return unique, present, withdrawn
+
+
+def fetch_missing(db, subject, frames, original_reader):
+    unique, present, withdrawn = _pixel_state(db, subject, frames)
     missing = [f for f in unique if f not in present and f not in withdrawn]
     if not missing or not original_reader:
-        return [f for f in unique if f not in present]
+        return {}
     recovered = {}
     for frame in missing:
         try:
@@ -361,17 +366,16 @@ def backfill_pixels(db, subject, frames, original_reader):
             data = None
         if data:
             recovered[frame] = data
+    return recovered
+
+
+def backfill_pixels(db, subject, frames, original_reader):
+    """Read missing, non-withdrawn originals back from the vision store into field_pixels."""
+    recovered = fetch_missing(db, subject, frames, original_reader)
     if recovered:
         save_pixels(db, subject, recovered)
-    still_present = {
-        r[0]
-        for r in db.execute(
-            """select f.frame from field_frames f join field_pixels p on p.hash=f.hash
-               where f.subject=? and f.frame in (select value from json_each(?))""",
-            (subject, pack(unique)),
-        )
-    }
-    return [f for f in unique if f not in still_present]
+    unique, present, _ = _pixel_state(db, subject, frames)
+    return [f for f in unique if f not in present]
 
 
 def save_pixels(db, subject, frames):
@@ -667,6 +671,10 @@ def _visual_identity(binding, labels=None, previous=None, previous_owner=None):
     which utterance belongs to whom) must not turn a confirmed visible person
     into an unknown one.
     """
+    if isinstance(binding, dict) and (binding.get('segment') or {}).get('identity_pending'):
+        # The track itself withdrew its positive ID. This differs from
+        # uncertainty over whose voice was heard near a still-identified face.
+        return None
     if not isinstance(binding, dict) or binding.get('alternatives'):
         return previous if isinstance(previous, dict) and previous.get('称呼') else None
     segment = binding.get('segment') or {}
@@ -682,6 +690,24 @@ def _visual_identity(binding, labels=None, previous=None, previous_owner=None):
     if not label:
         return None
     return {'称呼': label, '状态': '已确认'}
+
+
+def _withdrawn_identity(binding, cited):
+    """The general organizer cannot author a binding. Honor a track's own downgrade."""
+    previous = binding.get('segment') or {}
+    if not previous.get('run') or binding.get('state') != '本段对应' or binding.get('alternatives'):
+        return None
+    for row in sorted(cited, key=lambda r: (r['captured'], r['id']), reverse=True):
+        if row['source'] != '人物':
+            continue
+        for segment in json.loads(row['meta']).get('segments', ()):
+            if (segment.get('to') == row['captured']
+                    and all(previous.get(k) == segment.get(k) for k in ('run', 'track', 'start'))):
+                if segment.get('identity_pending') and not segment.get('conflict'):
+                    return {'state': '本段对应', 'segment': segment, 'reason': '同段人体仍可见，当前身份待核。',
+                            'withdrawn_owner': _binding_owner(binding) or binding.get('withdrawn_owner')}
+                return None
+    return None
 
 
 def visible_person(row):
@@ -710,6 +736,10 @@ def _conversation_rows(facts):
             continue
         if row.get('kind') == '人物现况':
             binding = json.loads(row.get('track_binding') or 'null') or {}
+            if (binding.get('segment') or {}).get('identity_pending'):
+                # Keep the historical card, but the old label is no longer a
+                # positive measurement of the currently visible person.
+                row = {**row, 'owner': '画面人物（身份待核）', 'basis': '待核', 'basis_type': '待核'}
             if not _saved_visual_identity(row) and binding.get('state') == '待核':
                 if not visible_person(row) and row['owner'] in confirmed:
                     continue
@@ -1782,6 +1812,13 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
             if item is None:
                 receipt[-1].update(操作='不写', 原因='缺少与本项对应的对方陈述原话')
                 continue
+            if (item['类别'] in ('人物现况', '经过', '地点识别')
+                    and (item['依据性质'] == '自述' or item.get('称呼来源') in ('自述', '他人介绍'))):
+                quotes = {q.get('input') for q in item.get('选中原句', ()) if q.get('input')}
+                if any(r['source'] == '交谈陈述' and (not quotes or r['id'] in quotes)
+                       and json.loads(r['meta']).get('speaker_candidate') for r in cited):
+                    receipt[-1].update(操作='不写', 原因='发言人仍是候选，不能据此认定自述或介绍')
+                    continue
             if (item['类别'] == '经过' and op in ('新增', '待核', '刷新', '修正', '补充')
                     and all(r['source'] in ('人物', '快看', '慢看', '固定场景') for r in cited)):
                 text = target['text'] if target and op == '刷新' else item.get('内容', '')
@@ -1918,6 +1955,9 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                 if current['kind'] == item['类别'] == '人物现况' and op not in ('撤回', '已解决'):
                     current_binding = json.loads(current['track_binding'] or 'null') or {}
                     next_binding = item.get('轨迹对应') or {}
+                    if not next_binding and (downgrade := _withdrawn_identity(current_binding, cited)):
+                        item = {**item, '轨迹对应': downgrade}
+                        next_binding = downgrade
                     prior = _binding_owner(current_binding)
                     incoming = _binding_owner(next_binding)
                     if (later_sighting and incoming and incoming == prior and item['实见人体']
@@ -2083,7 +2123,12 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                                 visual = None
                                 break
                 visual_changed = False
-                if visual:
+                if ((effective_binding or {}).get('segment') or {}).get('identity_pending'):
+                    withdrawn = visual_details.pop('视觉身份', None) or prior_visual or {}
+                    if withdrawn and isinstance(withdrawn, dict) and withdrawn.get('称呼') == visual_details.get('身份'):
+                        visual_details['身份'] = '待核'
+                    visual_changed = bool(withdrawn)
+                elif visual:
                     if visual_details.get('视觉身份') != visual:
                         visual_details['视觉身份'] = visual
                         visual_changed = True

@@ -144,7 +144,8 @@ def settle_speech(process, coordinator, subject, session, snapshot, refs, *, web
                 goal = row['goal'].strip().rstrip('。！？!?')
                 matches = [i for i, text in enumerate(texts)
                            if goal and text.strip().rstrip('。！？!?') == goal]
-                if re.search(r'招呼|问候', goal) and re.search(r'回来|返回|回到|重新出现', row.get('condition','') + goal):
+                is_greeting_watch = bool(re.search(r'招呼|问候|问好$', goal))
+                if is_greeting_watch and re.search(r'回来|返回|回到|重新出现|复见', row.get('condition','') + goal):
                     # Do not let a later "先这样" ACK an earlier, undelivered greeting.
                     greetings = [i for i, text in enumerate(texts) if return_greeting(text)]
                     if len(greetings) == 1 and len(refs) == 1 and wid in getattr(refs, 'explicit', ()):
@@ -155,7 +156,6 @@ def settle_speech(process, coordinator, subject, session, snapshot, refs, *, web
                       and (web or not refs.expected or refs.expected == ''.join(texts))):
                     # Do not let a pure greeting/welcome-back reply close a
                     # non-greeting watch (e.g. verifying a moved computer).
-                    is_greeting_watch = bool(re.search(r'招呼|问候', goal))
                     played = ''.join(texts)
                     if not is_greeting_watch and return_greeting(played):
                         goal_terms = {

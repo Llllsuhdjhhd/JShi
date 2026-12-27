@@ -85,6 +85,9 @@ if TYPE_CHECKING:
 
 
 AUTONOMOUS_POLL_SECONDS = .5
+# Interim ASR can go quiet while local speaker alignment finishes. Hold only
+# speculative reviews for two poll intervals, never user turns or playback.
+AUTONOMOUS_ASR_GRACE_S = 2 * AUTONOMOUS_POLL_SECONDS
 
 
 class MainTurnQueue(asyncio.Queue):
@@ -155,7 +158,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self.entry_scheduler = EntryScheduler(self.decisions, self.record, self.stop)
         self.entry_scheduler.on_ready = self._release_deferred_entry
         self.entry_scheduler.work_busy = lambda: not self.slow_work.active() and (
-            self.active_turn is not None or self.turn_busy or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'})
+            self._response_in_progress() or (self.turn_busy and self.active_turn is None)
+            or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'})
         self.entry_scheduler.work_context = lambda: tuple(self.scene)[-12:]
         self.entry_scheduler.on_effect = self.apply_schedule_effect
         self.premise_changed = False
@@ -164,6 +168,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self.preparation = PreparationManager(self)
         self.feedback = FeedbackArbiter()
         self.speech_active = lambda: False
+        self._autonomous_asr_until = 0.
         self.local_speakers = local_speakers
         self.sample_source = sample_source
         from jshi.voice.utterance_organizer import UtteranceOrganizer
@@ -940,6 +945,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             iid = uuid4().hex
             _note_review_input(self.process)
             self.record('response_input', {'input_id': iid, 'channel': 'typed', 'received_at_ms': at})
+            self._yield_autonomous_review('typed_input')
             self.slow_work.begin_review((iid,))
             self._schedule_waiter_reviews(retry=True)
             start = max((u.end_ms for u in self.scene), default=0)
@@ -990,7 +996,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 return
             envelope = envelope_sources.typed_envelope(self.session_id, text, evidence,
                                                        utterance=utterance, scene=self.scene)
-            if self.active_turn is not None or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}:
+            if self._response_in_progress() or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}:
                 try:
                     input_epoch = self.epoch
                     decision, record, items = await self._judge((utterance,), evidence, False, envelope)
@@ -1286,6 +1292,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         previous = self.speech_input_at.get(speech_key, self.last_input_at)
         gap_before = max(0, received - previous) if previous else 0
         self.last_input_at = received
+        self._autonomous_asr_until = monotonic() + AUTONOMOUS_ASR_GRACE_S
         if self.continuation_check:
             self.continuation_check.cancel()
             self.continuation_check = None
@@ -1297,6 +1304,9 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         if transcript.final:
             iid = transcript.input_id or uuid4().hex
             if iid not in self.input_records:
+                # Retire the silent initiative before this input captures pending
+                # work. An ASR revision or regrouping must never do this twice.
+                self._yield_autonomous_review('typed_input' if typed_input else 'asr_final')
                 self.record('response_input', {'input_id': iid,
                     'channel': 'typed' if typed_input else 'voice', 'received_at_ms': received_wall,
                     **({} if typed_input else {'start_ms': transcript.start_ms, 'end_ms': transcript.end_ms})})
@@ -2333,7 +2343,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
 
     def _autonomous_blocked(self, *, reviewing_work=False):
         from jshi.subject.cognition_runtime import runtime_for
-        if (self.closed or self.speech_active() or not self.input_idle.is_set() or not self.queue.empty()
+        if (self.closed or self.speech_active() or monotonic() < self._autonomous_asr_until
+                or not self.input_idle.is_set() or not self.queue.empty()
                 or self.judging or self.output_disconnected or self.judge_pending or self.pending_voice):
             return True
         if reviewing_work:
@@ -2578,23 +2589,37 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         for _ in range(drained):
             self.turn_queue.task_done()
 
+    def _response_in_progress(self):
+        # A cancelled worker can still be unwinding. Its remaining I/O does not
+        # constitute an answer that the next speech needs to interrupt.
+        return self.active_turn is not None and not self.active_turn.get('yielded_to_user')
+
     def _yield_autonomous_review(self, reason: str) -> bool:
-        """Cancel a silent autonomous review immediately when a real human turn enters main_queue."""
+        """Yield an unspoken initiative as soon as a new utterance is accepted."""
         active = self.active_turn
-        delivery_state = (self.delivery.snapshot() or {}).get('state')
         if (
             not active
             or not active.get('autonomous_review')
+            or active.get('yielded_to_user')
             or active.get('state') != 'thinking'
-            or delivery_state in {'playing', 'paused', 'queued'}
+            or (self.delivery.snapshot() or {}).get('state') in {'playing', 'paused', 'queued'}
         ):
+            return False
+        turn_key = active.get('turn_key')
+        ledger = getattr(self, 'slow_work', None)
+        work = ledger.by_key.get(turn_key) if ledger else None
+        if work and (work.origin_source != 'initiative' or work.version != 1 or work.waiters
+                     or work.pending or work.coverage or turn_key in self._watch_turns):
             return False
         active['yielded_to_user'] = True
         review = active.get('visual_review')
         if isinstance(review, dict):
             review['yielded'] = True
             review['aborted'] = True
-        turn_key = active.get('turn_key')
+        if work:
+            # No question or listener is waiting on this work. Mark it finished
+            # before the interrupted worker can leave a failed W for the next JEV.
+            ledger.finish(turn_key)
         if turn_key is not None and turn_key not in self.retired_turns:
             self.retired_turns[turn_key] = reason
             while len(self.retired_turns) > 64:
@@ -3209,7 +3234,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                         continue
                     while not self.queue.empty() and len(batch) < 64:
                         batch.append(self.queue.get_nowait())
-                active_control = self.active_turn is not None or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}
+                active_control = self._response_in_progress() or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}
                 collection_trigger = 'active_control' if active_control else 'ready'
                 expression_complete = False if active_control else None
                 queued_count = len(batch)
@@ -3465,11 +3490,12 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         # can still process the oldest original group without losing task counts.
         pending = self.judge_pending.copy()
         group = take_group(pending, names=names)
-        # Keep a failed handoff with its words until fresh input gives the one
-        # quick judge another opportunity. Respect the ordinary six-row batch.
+        # Keep unanswered handoffs with their original words. Once an answer
+        # starts playing it must not be added to the next group for a replay.
         current_ids = {u.input_id for u in group['current']}
         starts = [u.recorded_start_at_ms for u in group['current'] if u.recorded_start_at_ms]
         unresolved = [u for iid, u in self.unsettled_work_inputs.items() if iid not in current_ids
+                      and not self._handoff_already_handled(iid)
                       and not (starts and u.recorded_end_at_ms and min(starts) - u.recorded_end_at_ms > 30000)]
         retry = unresolved[:max(0, 6 - len(group['current']))]
         if retry:
@@ -3486,14 +3512,31 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self.judge_pending.extend(pending)
         return group
 
+    def _handoff_already_handled(self, iid):
+        state = self.input_records.get(iid, {})
+        if state.get('answered') or state.get('superseded_by') or state.get('answer_reused_from'):
+            return True
+        return any(iid in ids and (reply := self.reply_records.get(key))
+                   and (reply.started_at_ms is not None or reply.completed) and not self._is_waiting_ack(key)
+                   for key, ids in getattr(self, 'reply_input_ids', {}).items())
+
     def _requeue_unsettled_speech(self, current, group, record, input_epoch):
+        # A handoff can time out *after* the entry chose to answer. In this case
+        # timed_out is false and failure_stage identifies the failed sub-request.
+        timeout = (record.get('failure_kind') == 'timeout' and record.get('failure_stage') == 'voice_jev_handoff'
+                   and record.get('reviewed_work') and record.get('judged')
+                   and record.get('interaction') == 'direct' and record.get('action') == 'respond'
+                   and record.get('route') == 'main' and record.get('control') in {'keep', 'redirect'})
         if (self.closed or input_epoch != self.epoch or self.judge_pending
-                or 'work_handoff' not in record.get('stale_retry_of', ())):
+                or record.get('stale_causes') or record.get('fast_expression_handled')
+                or record.get('played_early_reply_id') or record.get('control') == 'stop'
+                or not (timeout or 'work_handoff' in record.get('stale_retry_of', ()))):
             return
         retry = []
         for u in current:
             state = self.input_records.get(u.input_id)
-            if state is None or not u.recorded_end_at_ms or u.input_id not in self.unsettled_work_inputs:
+            if (state is None or not u.recorded_end_at_ms or u.input_id not in self.unsettled_work_inputs
+                    or self._handoff_already_handled(u.input_id)):
                 continue
             version = state.get('revision_version', 0)
             if state.get('handoff_recovery_version') != version:
@@ -3598,8 +3641,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 if not current:
                     continue
                 evidence = current[-1].speaker
-                active = self.delivery.snapshot().get("state") in {"playing", "paused", "queued"} or self.active_turn is not None
-                busy = self.active_turn is not None
+                busy = self._response_in_progress()
+                active = busy or self.delivery.snapshot().get("state") in {"playing", "paused", "queued"}
                 judged_sources = tuple(current)
                 judged_versions = {u.input_id: self.input_records.get(u.input_id, {}).get('revision_version', 0)
                                    for u in current}
@@ -3653,7 +3696,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 await self._publish_attribution(current, items, record)
                 jev_calls = (record,)
                 # Background snapshots must not race ahead of this batch's entry judgment.
-                if collection_trigger != 'silence_recheck':
+                if collection_trigger not in {'silence_recheck', 'handoff_recheck'}:
                     await asyncio.to_thread(self.process.tool_service.observe_utterances, self.subject_id, current)
                 if generation != self.input_generation:
                     continue
@@ -3847,6 +3890,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                         and not envelope.current_utterances
                         and not envelope.tool_event_ids
                     )
+                    if autonomous_review and self._autonomous_blocked(reviewing_work=True):
+                        continue  # The queue may have been claimed just before ASR arrived.
                     self.active_turn = {"state": "thinking", "input": "自主审视或内部事项", "pending_text": "尚未生成回应",
                                         "idle_review": envelope.source == 'initiative' and not envelope.visual_snapshot_id,
                                         "autonomous_review": autonomous_review}
@@ -6467,6 +6512,9 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                         from jshi.voice.latency import provider_final_timing
                         async for transcripts, final, received_mono, received_at_ms in buffered_results(asr, report=conversation.record):
                             for transcript in transcripts:
+                                if (not transcript.replaces and not transcript.replaces_input_ids
+                                        and any(ch.isalnum() for ch in transcript.text)):
+                                    conversation._autonomous_asr_until = monotonic() + AUTONOMOUS_ASR_GRACE_S
                                 report_safely(conversation.record, 'voice_input_stage', {
                                     'stage': 'asr_row_consumed', 'backend': backend,
                                     'source_start_ms': transcript.start_ms, 'source_end_ms': transcript.end_ms,

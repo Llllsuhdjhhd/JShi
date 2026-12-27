@@ -73,8 +73,14 @@ def confirmed_presence(batch, metas, targets):
         target, fact = people[0]
         prior = json.loads(fact.get('track_binding') or 'null') or {}
         previous = prior.get('segment') or {}
+        # A withdrawn name is only a constraint on which old card can be
+        # refreshed. Require a fresh direct hit on the very frame being used.
+        rechecked = (previous.get('identity_pending') and prior.get('withdrawn_owner') == owner
+                     and checked == at and at > previous.get('to', at)
+                     and meta.get('sample_frame') in person['identity_evidence'])
         if (prior.get('state') != '本段对应' or previous.get('conflict')
-                or journal._binding_owner(prior) != owner or max(fact['captured'], fact.get('last_seen') or 0) > at
+                or (journal._binding_owner(prior) != owner and not rechecked)
+                or max(fact['captured'], fact.get('last_seen') or 0) > at
                 or any(previous.get(k) != segment[k] for k in ('run', 'track', 'start'))
                 or json.loads(fact['details']).get('在场') != '可见'):
             return None

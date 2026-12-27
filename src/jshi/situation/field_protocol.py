@@ -205,6 +205,7 @@ def field_schema(inputs, targets, predecessors=(), *, pointing=None):
                 '参照词': array(string(18), 3),
                 '住宅': choices(('本人家', '沿用', '无关', '离开或否认')),
                 '关系': choices(('仅住宅', '本处', '另一处', '同一处', '非独立房间')),
+                '换处原话': string(80),
                 '场所名词': string(20),
                 '称呼': string(64),
                 '称呼作用': choices(('名称', '别名', '更正', '无')),

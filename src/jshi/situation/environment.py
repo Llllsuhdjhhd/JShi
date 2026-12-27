@@ -216,6 +216,8 @@ class FieldInbox:
         sid = str(speaker_id or '').strip()
         confirmed = bool(u_clean and sid and not sid.startswith('input:')
                          and speaker_status in ('recognized', 'confirmed', 'introduced'))
+        candidate = bool(u_clean and sid and not sid.startswith(('input:', 'scene:'))
+                         and speaker_status == 'provisional')
         who = journal.speaker_label(speaker_label, sid)
         if speaker_status and not confirmed:
             who = ''
@@ -238,6 +240,7 @@ class FieldInbox:
              '_place_target': place_target, '_more_speech': more_speech, '_speech_breaks': speech_breaks,
              'speaker_words': u_clean[:240],
              **({'played_words': r_clean} if event.startswith('played:') else {}),
+             **({'speaker_candidate': sid} if candidate else {}),
              'speaker_status': speaker_status, 'speaker_object': sid if owners else ''},
         )
 
@@ -443,6 +446,7 @@ class EnvironmentField(FieldInbox):
         self.threads = []
         self.review_retry = 0
         self.experience_failures = 0
+        self._anchor_check = {}
         with store._transaction(write=True) as db:
             journal.initialize(db)
         from .field_upgrade import import_existing
@@ -904,6 +908,8 @@ class EnvironmentField(FieldInbox):
                 m.update(verified.get(identity, {'place_recall': 'busy'}))
                 batch[key] = {**row, 'meta': journal.pack(m)}
         latest = max(r['captured'] for r in rows)
+        from . import place_grounding, place_resolution
+        recovered = {}
         with self.store._transaction() as db:
             base = journal.version(db, subject)
             facts = journal.facts(db, subject, session)
@@ -974,11 +980,22 @@ class EnvironmentField(FieldInbox):
                     for ref in (m.get('sample_frame'), *(m.get('evidence') or ()))
                     if row['source'] in ('快看', '慢看', '固定场景', '人物') and isinstance(ref, str) and ref
                 ]
-                candidates = list(dict.fromkeys([*batch_frames, *missing_obs]))
-                if candidates:
-                    with self.store._transaction(write=True) as wdb:
-                        journal.backfill_pixels(wdb, subject, candidates, self.original)
-            from . import place_grounding
+                # Avoid scanning old sessions every turn or reading the camera
+                # store while holding the writer lock. The save rechecks withdrawal.
+                if (self._anchor_check.get(subject) != session
+                        and any(r['source']=='慢看' for r in batch.values())):
+                    missing_obs.extend(place_resolution.missing_anchors(db, subject))
+                    self._anchor_check[subject] = session
+                recovered = journal.fetch_missing(db, subject, [*batch_frames, *missing_obs], self.original)
+        if recovered:
+            with self.store._transaction(write=True) as wdb:
+                journal.save_pixels(wdb, subject, recovered)
+        # Backfill commits on another connection. Start a fresh snapshot so
+        # the pointing proof includes the pixels just restored.
+        with self.store._transaction() as db:
+            growth = place_resolution.prepare_growth(db, subject, [
+                r['id'] for r in batch.values() if r['source'] == '慢看' and not r.get('carry')
+            ][-1:])
             pointing = place_grounding.prepare(db, subject, session, batch)
         # The organizer pulls trajectories as of the observation, even between scheduled updates.
         paths = {}
@@ -1051,6 +1068,15 @@ class EnvironmentField(FieldInbox):
                     item['发言归属'] = {'代号': code, **({'称呼': name} if name else {})}
                 else:
                     item['发言归属'] = '待核'
+                    # Only expose a name for context. A-codes and ownership
+                    # lookups are reserved for confirmed speakers.
+                    candidate = meta.get('speaker_candidate')
+                    if candidate and meta.get('speaker_status') == 'provisional' and self.profile_repo:
+                        profile = self.profile_repo.get(candidate)
+                        if profile and profile.status != 'rejected':
+                            name = journal.speaker_label(profile.label, candidate)
+                            if name:
+                                item['发言候选'] = {'称呼': name, '限制': '仅供衔接，不证明发言或画面归属'}
             if key in by_input:
                 item['同期可选轨迹段'] = by_input[key]
             if row.get('carry'):
@@ -1250,6 +1276,10 @@ class EnvironmentField(FieldInbox):
                 ))
                 if committed:
                     from . import place_segments
+                    if growth:
+                        recognized = next((metas[k].get('recognized_unit') for k, r in batch.items()
+                                           if r['id'] == growth[0]), '')
+                        place_resolution.grow(db, subject, growth, recognized=recognized)
                     for key, meta in metas.items():
                         if meta.get('recognized_unit') and not batch[key].get('carry'):
                             place_segments.recognize(db, subject, batch[key]['id'], meta['recognized_unit'])

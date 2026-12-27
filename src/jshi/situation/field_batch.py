@@ -60,6 +60,9 @@ def choose(db, now):
         first = rows[0]
         urgent = next((row for row in rows if row['urgent']), None)
         retry = next((row for row in rows if row['attempts']), None)
+        dialogue = next((r for r in rows if r['source'] == '交谈陈述'
+                         and not r['event'].startswith('played:')
+                         and json.loads(r['meta']).get('speaker_words')), None)
         if urgent or retry:
             trigger = urgent or retry
             deadline = trigger['retry'] if trigger['attempts'] else trigger['received']
@@ -81,21 +84,24 @@ def choose(db, now):
                 if watching[visit] & field_watches.batch_signals(rows):
                     effective_window = WATCH_WINDOW
                     reason = f'留心快速合批（{int(WATCH_WINDOW)}秒）'
-                if any(
-                    r['source'] == '交谈陈述'
-                    and not str(r.get('event', '')).startswith('played:')
-                    and json.loads(r.get('meta') or '{}').get('speaker_words')
-                    for r in rows
-                ):
-                    if DIALOGUE_WINDOW < effective_window:
-                        effective_window = DIALOGUE_WINDOW
-                        reason = f'交谈陈述合批（{DIALOGUE_WINDOW:g}秒）'
+                if dialogue and DIALOGUE_WINDOW < effective_window:
+                    effective_window = DIALOGUE_WINDOW
+                    reason = f'交谈陈述合批（{DIALOGUE_WINDOW:g}秒）'
             deadline = first['received'] + (0 if bootstrap else effective_window)
             if bootstrap:
                 reason = '首轮建立现场'
             trigger = next((row for row in rows if row['source'] in ROUND_LIMIT), first) if bootstrap else first
         is_latest_sess = 0 if (latest_session.get(subject) or (None, ''))[1] == session else 1
-        options.append((is_latest_sess, 0 if urgent else 1, deadline, first['id'], reason, family, rows, trigger))
+        # Once due, a person's words compete by time with urgent visual events.
+        # Keep them in the bounded batch even after many played receipts.
+        due_words = dialogue and dialogue['received'] + DIALOGUE_WINDOW <= now
+        if due_words:
+            deadline = min(deadline, dialogue['received'] + DIALOGUE_WINDOW)
+            if not urgent:
+                trigger = dialogue
+            elif dialogue is not trigger:
+                rows = [dialogue, *(r for r in rows if r is not dialogue)]
+        options.append((is_latest_sess, 0 if urgent or due_words else 1, deadline, first['id'], reason, family, rows, trigger))
     due = [option for option in options if option[2] <= now]
     if not due:
         return None, min((o[2]-now for o in options), default=None)

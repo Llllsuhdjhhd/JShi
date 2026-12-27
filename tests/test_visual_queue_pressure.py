@@ -303,14 +303,14 @@ def test_review_cycle_serves_old_and_new_independent_jobs_in_order(engine, monke
             values('stone','[]','[]','待处理','',0)""")
     visited = []
 
-    def consume(store, subject, ask, jobs):
+    def consume(store, subject, ask, jobs, *, original=None):
         job, = jobs
         visited.append((job['lane'],job['version']))
         with store._transaction(write=True) as db:
             field_archive.finish(db, job, '已跳过', '')
 
     monkeypatch.setattr(field_experience, '_review_page', consume)
-    monkeypatch.setattr(field_experience, '_portrait', lambda s, p, a, job: consume(s,p,a,[job]))
+    monkeypatch.setattr(field_experience, '_portrait', lambda s, p, a, job, *, original=None: consume(s,p,a,[job],original=original))
     monkeypatch.setattr(field_experience.place_evidence, 'review', lambda *args: visited.append(('image',0)))
     for lane in field_experience.REVIEW_TURNS:
         field_experience.review(engine.store, 'stone', engine.ask, preferred_lane=lane, max_items=1)

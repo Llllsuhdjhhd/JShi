@@ -10,7 +10,7 @@ from tests.test_place_recall_independence import picture
 
 def finding(words, scope='眼前', noun='房间', name='', home='沿用', relation='本处',
             code='无', terms=(), key='E1', naming=None):
-    return {'发言':key, '原话':words, '指向':scope, '场所名词':noun, '称呼':name, '住宅':home,
+    return {'发言':key, '原话':words, '换处原话':words if relation == '另一处' else '', '指向':scope, '场所名词':noun, '称呼':name, '住宅':home,
             '称呼作用': naming or ('名称' if name else '无'), '关系':relation, '回指图':code, '参照词':list(terms)}
 
 

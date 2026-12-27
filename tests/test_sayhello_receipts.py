@@ -58,6 +58,25 @@ def status(port):
         return [tuple(row) for row in db.execute('select status,delivery_id from field_watches order by id')]
 
 
+@pytest.mark.parametrize('goal, words, done', [
+    ('向他问好', '欢迎回来。', True),
+    ('问好', '先这样。', False),
+    ('核对搬来的电脑', '欢迎回来。', False),
+])
+def test_return_greeting_receipt_matches_only_the_declared_watch(process, watches, goal, words, done):
+    from jshi.app.voice_receipts import settle_speech
+    watches.apply_watches('stone', 's', [{'操作': '新增', '要做的事': goal, '触发条件': '复见'}])
+    refs = WatchRefs({1: 1}, [{'操作': '兑现', '编号': 'W1'}], port=watches)
+    tracker = DeliveryTracker()
+    delivery = tracker.begin(words, 'lux-id')
+    rid = delivery.reply_id
+    assert watches.reserve_watch_speech('stone', 's', refs, rid)
+    tracker.generated(rid)
+    tracker.acknowledge(rid, 0, 'completed')
+    settle_speech(process, process.sayhello, 'stone', 's', delivery.receipt(), refs)
+    assert status(watches) == ([(field_watches.DONE, rid)] if done else [(field_watches.OPEN, '')])
+
+
 def _existing_watch(process, session):
     from time import time
     with process.situation._transaction(write=True) as db:

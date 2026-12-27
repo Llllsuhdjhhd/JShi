@@ -119,6 +119,13 @@ class TurnSchedule:
         self.current_id = matter.matter_id
         return matter
 
+    def open_after_cancel(self, previous):
+        """Give the rejudged input a fresh permit, preserving the cancelled answer."""
+        if (previous is self.current() and previous.closed and previous.cancelled
+                and not previous.pending and not previous.reasons
+                and not previous.asr_pending and not previous.unclear and not previous.persist_failed):
+            return self.open_matter()
+
     def _matter(self, matter_id=None):
         if matter_id:
             return self.matters.get(matter_id)

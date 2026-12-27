@@ -55,6 +55,8 @@ class VoiceTurnMixin:
             from .visual_arrival import prepare_scene_review
             envelope = await prepare_scene_review(envelope, getattr(self.process, 'vision', None),
                                                   self.subject_id, self.environment_scene, self.jev_scene_store)
+        if (self.active_turn or {}).get('yielded_to_user'):
+            return None
         if self._defer_pending_revision(envelope, epoch, original=original, visual_proof=visual_proof):
             return None
         self.visual_handoffs.pop(envelope.input_id, None)
@@ -70,6 +72,9 @@ class VoiceTurnMixin:
             work = self.slow_work.open(turn_key, envelope)
             if work is None:
                 return None
+        if self.active_turn is not None:
+            # Make the work identifiable while preparation is still awaiting I/O.
+            self.active_turn['turn_key'] = turn_key
         for ack_key, ids in self.reply_input_ids.items():
             if (set(ids) == set(work.source_ids) and ack_key not in self.slow_ack_owners
                     and self.voice_timings.get(ack_key, (None, {}))[1].get('route') == 'waiting_ack'):
@@ -92,7 +97,7 @@ class VoiceTurnMixin:
             self.slow_work.finish(turn_key, failed=True)
             raise
         preparation_finish_ms = round((monotonic() - preparation_started) * 1000)
-        if self.closed or epoch != self.epoch:
+        if self.closed or epoch != self.epoch or (self.active_turn or {}).get('yielded_to_user'):
             self.slow_work.finish(turn_key)
             return
         from jshi.voice.transcripts import equivalent_input_revision
@@ -119,12 +124,6 @@ class VoiceTurnMixin:
             self.answer_status.pop(old_key, None)
             self.slow_ack_owners.pop(old_key, None)
         turn = VoiceTurn(envelope, epoch, turn_key, loop, feedback_revision)
-        if self.active_turn is not None:
-            self.active_turn['turn_key'] = turn_key
-            if self.active_turn.get('yielded_to_user'):
-                self.retired_turns[turn_key] = 'user_turn_queued'
-                self.slow_work.finish(turn_key, failed=True)
-                return None
         if envelope.wake_context:
             from jshi.situation.field_watches import speech_actions
             _, refs = speech_actions((), None, envelope.wake_context)

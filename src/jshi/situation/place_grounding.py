@@ -3,29 +3,33 @@
 from dataclasses import dataclass
 import json
 
-from . import field_journal as journal, field_places as places, place_dialogue, place_evidence, place_segments as segments
+from . import field_journal as journal, field_places as places, place_dialogue, place_evidence, place_resolution, place_segments as segments
 from .place_read import independent_view
 
 
 POINTING = (
     '【地点指认】先按新材料中有发言归属的每个E号，判断对方是否正在告诉你一处实际地点是什么。'
     '这是听懂对方的说明，无须先靠画面猜中地点。即使后续环境操作选不写，这一步也要填。'
+    '同一人连续说话会被分成几条。标有“接续前句”时合起来理解，逐条只引用本条原话。说明已经搬到新地方、正在展示所在的一个房间，即使没起名字也算地点指认。'
+    '例如“我带你到了一个新的地方”接“这就是你所在的屋子”，前句眼前另一处，换处原话“带你到了一个新的地方”，后句眼前本处，场所名词“屋子”。'
     '先排除没有介绍地方的句子。“这个屋子有点暗”“这房间见过没”“带你去看其他地方”都是无指认，不能把指示词后提到的房间当成一次命名或确认。'
     '普通问话、打算、假设、介绍物件或描述房间整洁程度填{"指向":"无指认"}，只提到别处而没指认画面填{"指向":"仅提及"}。'
-    '介绍正在展示的地方选眼前，不必在较早单图找相似物。直接回答所附已播地点问题选回答已播问题。'
+    '介绍正在展示的地方选眼前，回指图必须为无，参照词为空数组。只摘眼前这段，不把路过的地方写进来。直接回答所附已播地点问题选回答已播问题。'
     '先前看过的地方叫什么、移过镜头前那里是哪，均选回指，尤其是眼前取景为无时。同一观察段多图可选证据最全的一张；参照词只列原话和该图文字一字不差共有的具体特征，'
     '近义但用字不同的词不要列。较早单图不代表现在。确实指认了地方但无法判断所指时才选待核。'
     '原话逐字摘录完整断言，保留否定和指向；口语停顿、语气词和句末追问不取消前面明确的说明。'
     '无画面只确认家或离家选口述住宅。住宅明确是说话人的家填本人家，未说且在继续参观填沿用，明确否认或离开选离开或否认。'
-    '关系仅住宅只用于没介绍房间的家；本处是介绍当前地点，明确说另一个或接着展示不同地方一律选另一处（包括房间和相邻通道），同一处须明确承接旧地点；'
+    '仅住宅用于只介绍家。本处是介绍当前地点，明确承接旧地点用同一处。观察段只代表取景，镜头转向、出现新物件或称呼改变都不证明换了房间。'
+    '“有点像个杂物间”只是形容，填{"指向":"无指认"}，不命名。只在原话明确转到另一处时选另一处，换处原话逐字摘出表明转场的短语，不能只填地名，其他关系填空串。'
+    '“现在带你到另外一个房间了，刚刚只是路过洗手台”指眼前另一处房间，换处原话为“带你到另外一个房间了”，洗手台是路过的地方。不能确定是否换处时选待核。'
     '用户明确纠正某区域不算独立房间（如“洗手台在过道边上，这不算一个房间”）时选非独立房间，场所名词填被否定的区域词（如洗手台/卫浴区），称呼留空、称呼作用无。'
-    '场所名词摘录能独立指认的地方，人、墙和家具不算。泛称或大小特征都不是名字，称呼留空、称呼作用无；功能名、特定描述可以是名称，别名和更正须明确。'
+    '场所名词摘录能独立指认的地方，人、墙和家具不算。地方、房间、屋子等泛称只填场所名词，称呼留空、称呼作用无。功能名、特定描述可以是名称，别名和更正须明确。'
     '例如回答已播问题“这算我家的一间屋子呢”填'
-    '{"指向":"回答已播问题","原话":"这算我家的一间屋子呢","回指图":"无","参照词":[],"住宅":"本人家","关系":"本处","场所名词":"屋子","称呼":"","称呼作用":"无"}。'
+    '{"指向":"回答已播问题","原话":"这算我家的一间屋子呢","回指图":"无","参照词":[],"住宅":"本人家","关系":"本处","换处原话":"","场所名词":"屋子","称呼":"","称呼作用":"无"}。'
     '带看时“接下来这儿是厨房，边上有锅”填'
-    '{"指向":"眼前","原话":"接下来这儿是厨房，边上有锅","回指图":"无","参照词":[],"住宅":"沿用","关系":"另一处","场所名词":"厨房","称呼":"厨房","称呼作用":"名称"}。'
+    '{"指向":"眼前","原话":"接下来这儿是厨房，边上有锅","回指图":"无","参照词":[],"住宅":"沿用","关系":"另一处","换处原话":"接下来这儿","场所名词":"厨房","称呼":"厨房","称呼作用":"名称"}。'
     '“刚才有鱼缸的那边是餐厅”若景2有鱼缸，填'
-    '{"指向":"回指","原话":"刚才有鱼缸的那边是餐厅","回指图":"景2","参照词":["鱼缸"],"住宅":"沿用","关系":"另一处","场所名词":"餐厅","称呼":"餐厅","称呼作用":"名称"}。'
+    '{"指向":"回指","原话":"刚才有鱼缸的那边是餐厅","回指图":"景2","参照词":["鱼缸"],"住宅":"沿用","关系":"本处","换处原话":"","场所名词":"餐厅","称呼":"餐厅","称呼作用":"名称"}。'
 )
 
 
@@ -40,6 +44,8 @@ class Context:
                 evidence[key]['已播地点问题'] = q['words']
                 if q['prefix']:
                     evidence[key]['同人紧邻短答'] = q['prefix']
+            if previous := state.get('continued'):
+                evidence[key]['接续前句'] = previous
             if prior := state.get('prior'):
                 evidence[key]['同人上次指认（不证明仍在）'] = prior
             evidence[key]['眼前取景'] = '有' if state['current'] else '无'
@@ -62,33 +68,8 @@ def prepare(db, subject, session, batch):
             continue
         meta = json.loads(row['meta'])
         speaker = journal.statement_speaker(meta)
-        provisional_speaker = False
-        if not speaker or speaker.startswith(('scene:', 'input:')) or not meta.get('speaker_words'):
-            # During a single-person walkthrough (e.g. lights turned off), carry
-            # forward the lone recently confirmed speaker within 45s and let the
-            # model decide whether the utterance grounds a place.
-            if meta.get('speaker_words') and meta.get('speaker_status') != 'rejected' and not meta.get('conflicts'):
-                recent_owners = set()
-                for (rmeta,) in db.execute(
-                    """select meta from field_inputs
-                       where subject=? and session=? and source='交谈陈述'
-                         and captured between ? and ? and id<>?
-                       order by captured desc limit 24""",
-                    (subject, session, row['captured'] - 45.0, row['captured'], row['id']),
-                ):
-                    try:
-                        parsed = json.loads(rmeta or '{}')
-                    except (TypeError, ValueError):
-                        continue
-                    if parsed.get('conflicts'):
-                        recent_owners.clear()
-                        break
-                    for oid in (parsed.get('owners') or {}):
-                        if oid and not oid.startswith(('scene:', 'input:')):
-                            recent_owners.add(oid)
-                if len(recent_owners) == 1:
-                    speaker = next(iter(recent_owners))
-                    provisional_speaker = True
+        # A recent speaker or a partial face can guide the conversation,
+        # but cannot authorize a home binding, correction or archive write.
         if not speaker or speaker.startswith(('scene:', 'input:')) or not meta.get('speaker_words'):
             continue
         at = row['captured']
@@ -97,21 +78,32 @@ def prepare(db, subject, session, batch):
         current = segment and segments.last_view(db, subject, segment['id'], at)
         if current and at - current['captured'] > 12:
             current = None
-        prior = db.execute("""select v.home, r.name, r.category from field_place_visits v
+        prior = db.execute("""select v.home,v.room,v.confirmed_at,r.name,r.category from field_place_visits v
             left join field_profiles r on r.id=v.room and r.subject=v.subject and r.active=1
             where v.subject=? and v.session=? and v.speaker=? and v.confirmed_at<=?
             order by confirmed_at desc,last_input desc limit 1""", (subject,session,speaker,at)).fetchone()
         description = {}
-        if prior and not (segment and segment['reason'] == '采集重启'):
+        if prior and not places._restart(db,subject,session,prior['confirmed_at'],at):
             if prior['home']:
                 description['住宅'] = '本人家'
-            if prior['category']:
+            if prior['category'] and places.available(db,subject,prior['room']):
                 description['地点'] = prior['name'] or prior['category']
+                description['距本句秒'] = round(at - prior['confirmed_at'], 1)
         speakers[key] = dict(speaker=speaker, question=question, current=current, at=at, prior=description,
-                             provisional_speaker=provisional_speaker,
                              state=current and place_dialogue._target_state(db, subject, current['input_id']))
     if not speakers:
         return None
+    keys = {row['id']: k for k, row in batch.items()}
+    for key, state in speakers.items():
+        row = batch[key]
+        prev = db.execute("""select id,meta,text from field_inputs where subject=? and session=?
+            and source='交谈陈述' and captured>=? and (captured,id)<(?,?)
+            order by captured desc,id desc limit 1""", (subject,session,state['at']-2.5,state['at'],row['id'])).fetchone()
+        if prev:
+            meta = json.loads(prev['meta'])
+            if (meta.get('more_speech') and journal.statement_speaker(meta) == state['speaker']
+                    and not json.loads(row['meta']).get('speech_breaks')):
+                state['continued'] = keys.get(prev['id']) or journal.speaker_words(prev)[-80:]
     # Only independent captions can identify a past frame. Exclude composite
     # descriptions even if their last-frame citation happens to be unique.
     latest = max(batch[key]['captured'] for key in speakers)
@@ -180,6 +172,11 @@ def _past(db, subject, session, row, ctx, claim, visit, speaker, name):
     if not inspectable(db, subject, ref['frame']):
         raise ValueError('这张原图缺少可分辨的背景')
     label = claim['称呼'].strip()
+    pair = place_resolution.match(db, subject, place_resolution.observation(db, subject, ref['ident']), home, retrospective=True)
+    if pair:
+        if room and room != pair[0] or visit and visit['room'] == pair[0] and claim['关系'] == '另一处':
+            raise ValueError(place_resolution.AMBIGUOUS)
+        room = pair[0]
     if not room:
         if claim['关系'] == '同一处' or not claim['场所名词'] or claim['称呼作用'] not in ('名称', '无'):
             raise ValueError('回指对象不明确')
@@ -190,6 +187,8 @@ def _past(db, subject, session, row, ctx, claim, visit, speaker, name):
         room = places.new_unit(db, subject, category=claim['场所名词'])
         if visit and visit['room'] and claim['关系'] == '另一处':
             places.distinguish(db, subject, visit['room'], room, [ident])
+    if not places.available(db, subject, room):
+        raise ValueError(place_resolution.AMBIGUOUS)
     profile = places.unit(db, subject, room)
     if home and not profile['parent']:
         places.bind(db, subject, room, '', [ident], parent=home, relation='inside')
@@ -216,8 +215,12 @@ def _apply(db, subject, session, row, ctx, claim, committed):
     label, noun = claim['称呼'].strip(), claim['场所名词'].strip()
     if not quote or quote not in words:
         raise ValueError('缺少对应发言原话')
-    if not state.get('provisional_speaker') and journal.statement_speaker(meta) != speaker:
+    if journal.statement_speaker(meta) != speaker:
         raise ValueError('缺少对应发言原话')
+    change = claim.get('换处原话', '').strip()
+    if claim['关系'] == '另一处':
+        if not change or change not in quote or change in (label, noun):
+            raise ValueError(place_resolution.UNCERTAIN)
     if scope == '待核':
         raise ValueError('所指待核')
     if ((label and label not in quote) or (noun and noun not in quote)
@@ -235,7 +238,12 @@ def _apply(db, subject, session, row, ctx, claim, committed):
     if scope == '回指':
         return _past(db, subject, session, row, ctx, claim, visit, speaker, name)
     if claim['回指图'] != '无' or claim['参照词']:
-        raise ValueError('当前指向不能借用旧图')
+        # A single utterance may name both the new room and a landmark
+        # passed earlier. Use only the independently grounded current clause.
+        if not (scope == '眼前' and claim['关系'] == '另一处' and noun and noun in change
+                and not label and claim['住宅'] == '沿用'
+                and all(t and t not in change for t in claim['参照词'])):
+            raise ValueError('当前指向不能借用旧图')
     q = state['question']
     if q and scope == '回答已播问题':
         if _pending(db, row, speaker, segment) != q:
@@ -251,12 +259,18 @@ def _apply(db, subject, session, row, ctx, claim, committed):
             proof = place_dialogue._target_state(db, subject, view['input_id'])
             if not segment or not proof or not state['state'] or proof[0] != segment['id']:
                 raise ValueError('现场原件已变化')
-            # An earlier utterance in this same commit may have split a
-            # continuous pan. Only that segment index may change, never the
-            # selected pixels or assignment revision.
-            if proof != state['state'] and not (
-                    segment['first_input'] in committed and proof[1:] == state['state'][1:]):
-                raise ValueError('现场原件已变化')
+            if proof != state['state']:
+                original = state['state']
+                # Allow an earlier split in this batch or a first independent
+                # archive assignment while the model was running. Never follow
+                # changed pixels, a new guess or any later correction.
+                archived = (not original[1] and proof[1] and db.execute('''
+                    select 1 from field_place_assignments where subject=? and input_id=?
+                    and revision=? and previous=0 and tentative=0 and reason='原件确认' ''',
+                    (subject, view['input_id'], proof[1])).fetchone())
+                if (original[2] != proof[2] or original[0] != proof[0] and segment['first_input'] not in committed
+                        or original[1] != proof[1] and not archived):
+                    raise ValueError('现场原件已变化')
     if claim['住宅'] == '离开或否认':
         places.leave(db, subject, session, speaker, ident, at, visit)
         return None
@@ -277,10 +291,6 @@ def _apply(db, subject, session, row, ctx, claim, committed):
         from .place_gallery import inspectable
         if not inspectable(db, subject, view['frame']):
             raise ValueError('这张原图缺少可分辨的背景')
-        if (not q and visit and visit['room'] and not label and relation == '本处'
-                and segment['started'] > visit['confirmed_at']
-                and noun == places.unit(db, subject, visit['room'])['category']):
-            raise ValueError('新视角只重复了此前的场所名词')
     context = q['context'] if q else {}
     if context.get('kind') == 'alias':
         if relation != '同一处':
@@ -293,7 +303,7 @@ def _apply(db, subject, session, row, ctx, claim, committed):
         raise ValueError('未说明场所概念')
     if relation == '同一处' and not (visit and visit['room'] or context.get('prior')):
         raise ValueError('缺少此前确认的房间')
-    if not q and meta.get('more_speech') and not noun and not home:
+    if not q and meta.get('more_speech') and not noun and not home and relation != '另一处':
         raise ValueError('等待完整发言')
     places.record_visit(db, subject, session, speaker, name, ident, at, words,
                         visit=visit, segment=segment, question=q, view=view, stated_home=home,
@@ -306,6 +316,50 @@ def _apply(db, subject, session, row, ctx, claim, committed):
     return result[0]
 
 
+def _continued_view(db, subject, batch, ctx, claims, key, target):
+    """A split sentence can identify both explicitly selected views, never the frames between."""
+    prev = ctx.speakers[key].get('continued')
+    if not target or prev not in claims or prev not in ctx.speakers or claims[key].get('关系') != '本处':
+        return
+    before, after = claims[prev], claims[key]
+    if (before['指向'] != '眼前' or after['指向'] != '眼前' or before.get('关系') != '本处'
+            or not after.get('场所名词') or before.get('场所名词') or before.get('称呼')):
+        return
+    row = batch[prev]
+    decision = json.loads(row['meta']).get('place_decision', {})
+    if decision.get('pending') != '未说明场所概念':
+        return
+    state = ctx.speakers[prev]
+    view = state['current']
+    owner = segments.owner(db, subject, target)
+    if not view or not owner or not owner['room'] or owner['tentative'] or owner['held']:
+        return
+    ident = view['input_id']
+    if (ident == target or not state['state'] or state['state'][1] or not state['state'][2]
+            or view['segment'] != owner['segment']
+            or place_dialogue._target_state(db, subject, ident) != state['state']
+            or segments.frame_status(db, subject, view['frame'], owner['room']) != 'legacy'):
+        return
+    from .place_gallery import inspectable
+    if not inspectable(db, subject, view['frame']):
+        return
+    try:
+        other = place_resolution.match(db, subject, view)
+    except ValueError:
+        return
+    if other and other[0] != owner['room']:
+        return
+    segments.attach(db, subject, [ident], owner['room'], reason='现场自述',
+                    basis=[ident, row['id'], target, batch[key]['id']])
+    updated = json.loads(row['meta'])
+    decision.pop('pending')
+    decision.update(target=ident, completed_by=batch[key]['id'])
+    updated['place_decision'] = decision
+    row['meta'] = journal.pack(updated)
+    db.execute('update field_inputs set meta=? where subject=? and id=?', (row['meta'], subject, row['id']))
+    return ident
+
+
 def commit(db, subject, session, batch, ctx, claims):
     """Consume verified findings in capture order in the same transaction as the field."""
     committed = set()
@@ -315,11 +369,22 @@ def commit(db, subject, session, batch, ctx, claims):
         meta = json.loads(row['meta'])
         if 'place_decision' in meta:
             continue
+        if claim.get('称呼作用') == '名称' and claim.get('称呼') in ('房间', '屋子', '地方', '空间'):
+            claim.update(称呼='', 称呼作用='无')
         decision = dict(scope=claim['指向'], quote=claim.get('原话',''), naming=claim.get('称呼作用','无'))
         db.execute('savepoint pointing')
         try:
             if claim['指向'] not in ('仅提及', '无指认'):
                 decision['target'] = _apply(db, subject, session, row, ctx, claim, committed)
+                if ctx.speakers[key].get('continued'):
+                    db.execute('savepoint continuation')
+                    try:
+                        if extra := _continued_view(db, subject, batch, ctx, claims, key, decision['target']):
+                            decision['continued_target'] = extra
+                    except ValueError:
+                        db.execute('rollback to continuation')
+                    finally:
+                        db.execute('release continuation')
                 committed.add(row['id'])
         except ValueError as exc:
             db.execute('rollback to pointing')
@@ -328,9 +393,9 @@ def commit(db, subject, session, batch, ctx, claims):
                 reference = ctx.views.get(claim['回指图'], {})
                 terms = _confirmed_terms(claim, reference.get('text', ''))
                 label = (claim['称呼'] or claim['场所名词']).strip()
-                if terms and label and label in claim['原话']:
+                if claim['指向'] == '回指' and terms and label and label in claim['原话']:
                     decision['question'] = f"刚才看到{'和'.join(terms)}的地方是{label}吗？"
-                elif decision['pending'] == '新视角只重复了此前的场所名词':
+                elif decision['pending'] in (place_resolution.UNCERTAIN, place_resolution.AMBIGUOUS):
                     decision['question'] = '这里还是刚才那一间，还是换到另一间了？'
                 elif decision['pending'] == '所指待核' and label and label in claim['原话']:
                     decision['question'] = f'刚才说的{label}是镜头前的地方，还是之前看到的另一处？'
