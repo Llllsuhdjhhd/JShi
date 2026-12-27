@@ -18,7 +18,7 @@
 <rect x="804" y="189" width="466" height="142" rx="15" fill="#ffffff" stroke="#d3dfda" stroke-width="1"/>
 <text x="827" y="225" font-size="18" font-weight="600" fill="#096d62" text-anchor="start">03　得到介绍</text>
 <text x="827" y="267" font-size="23" font-weight="600" fill="#193436" text-anchor="start">“这是我家的另外一个房间。”</text>
-<text x="827" y="304" font-size="18" font-weight="400" fill="#526969" text-anchor="start">认下这间房，也知道它和家的关系</text>
+<text x="827" y="304" font-size="18" font-weight="400" fill="#526969" text-anchor="start">把回答接回刚才看到的房间特征</text>
 <path d="M378 260h23" stroke="#096d62" stroke-width="2" fill="none" stroke-linejoin="round" stroke-linecap="round" />
 <path d="M402 260l-11 -6v12Z" stroke="#096d62" stroke-width="1" fill="#096d62" stroke-linejoin="round" stroke-linecap="round" />
 <path d="M772 260h23" stroke="#096d62" stroke-width="2" fill="none" stroke-linejoin="round" stroke-linecap="round" />
@@ -30,27 +30,27 @@
 <text x="79" y="467" font-size="29" font-weight="650" fill="#ffffff" text-anchor="start">这个家的整体经验</text>
 <path d="M409 407V476" stroke="#65928b" stroke-width="1.5" fill="none" stroke-linejoin="round" stroke-linecap="round" />
 <text x="445" y="428" font-size="23" font-weight="600" fill="#ffffff" text-anchor="start">我在这个家里见过两间不同的房，今天看到的是另一间。</text>
-<text x="445" y="468" font-size="18" font-weight="400" fill="#d2e6df" text-anchor="start">用一句话说明关系，保留通往各间经验的引用。没走过的路线先留空。</text>
+<text x="445" y="468" font-size="18" font-weight="400" fill="#d2e6df" text-anchor="start">分别关联甲和乙的经验。知道同属一家，仍可能不知道两间怎么走。</text>
 <path d="M350 557V530H970V557 M660 503V530" stroke="#668985" stroke-width="2.5" fill="none" stroke-linejoin="round" stroke-linecap="round" />
 <circle cx="660" cy="530" r="4" fill="#668985" stroke="none" stroke-width="1"/>
 <rect x="50" y="557" width="600" height="271" rx="19" fill="#ffffff" stroke="#d3dfda" stroke-width="1"/>
 <text x="75" y="594" font-size="18" font-weight="600" fill="#096d62" text-anchor="start">名词性概念　/　房间</text>
-<text x="75" y="640" font-size="26" font-weight="650" fill="#193436" text-anchor="start">先前认识的这一间</text>
+<text x="75" y="640" font-size="26" font-weight="650" fill="#193436" text-anchor="start">甲　·　先前认识的那间</text>
 <text x="75" y="680" font-size="18" font-weight="500" fill="#526969" text-anchor="start">实际观察</text>
-<text x="181" y="680" font-size="20" font-weight="500" fill="#193436" text-anchor="start">曾见到多种杂物和收纳箱</text>
+<text x="181" y="680" font-size="20" font-weight="500" fill="#193436" text-anchor="start">曾见到吊灯，墙上挂着地图画像</text>
 <path d="M75 704h550" stroke="#d3dfda" stroke-width="1.5" fill="none" stroke-linejoin="round" stroke-linecap="round" />
 <text x="75" y="746" font-size="18" font-weight="500" fill="#526969" text-anchor="start">匠石取名</text>
-<text x="181" y="746" font-size="23" font-weight="650" fill="#096d62" text-anchor="start">有各种杂物的房间</text>
-<text x="75" y="796" font-size="18" font-weight="400" fill="#526969" text-anchor="start">杂物收走，原房间的经历仍保留。</text>
+<text x="181" y="746" font-size="23" font-weight="650" fill="#096d62" text-anchor="start">有吊灯和地图画像挂墙上的房间</text>
+<text x="75" y="796" font-size="18" font-weight="400" fill="#526969" text-anchor="start">后来知道这是客厅，仍沿用原档。</text>
 <rect x="670" y="557" width="600" height="271" rx="19" fill="#ffffff" stroke="#d3dfda" stroke-width="1"/>
 <text x="695" y="594" font-size="18" font-weight="600" fill="#355987" text-anchor="start">名词性概念　/　房间</text>
-<text x="695" y="640" font-size="26" font-weight="650" fill="#193436" text-anchor="start">这次认识的另一间</text>
+<text x="695" y="640" font-size="26" font-weight="650" fill="#193436" text-anchor="start">乙　·　这次认识的另一间</text>
 <text x="695" y="680" font-size="18" font-weight="500" fill="#526969" text-anchor="start">实际观察</text>
-<text x="801" y="680" font-size="20" font-weight="500" fill="#193436" text-anchor="start">曾见到吊灯，墙上挂着地图画像</text>
+<text x="801" y="680" font-size="20" font-weight="500" fill="#193436" text-anchor="start">曾见到多种杂物和收纳箱</text>
 <path d="M695 704h550" stroke="#d3dfda" stroke-width="1.5" fill="none" stroke-linejoin="round" stroke-linecap="round" />
 <text x="695" y="746" font-size="18" font-weight="500" fill="#526969" text-anchor="start">匠石取名</text>
-<text x="801" y="746" font-size="23" font-weight="650" fill="#355987" text-anchor="start">有吊灯和地图画像挂墙上的房间</text>
-<text x="695" y="796" font-size="18" font-weight="400" fill="#526969" text-anchor="start">后来家人也叫它“小书房”，仍可沿用原档。</text>
+<text x="801" y="746" font-size="23" font-weight="650" fill="#355987" text-anchor="start">有各种杂物的房间</text>
+<text x="695" y="796" font-size="18" font-weight="400" fill="#526969" text-anchor="start">杂物收走，原房间的经历仍保留。</text>
 <text x="50" y="889" font-size="23" font-weight="650" fill="#096d62" text-anchor="start">下次再见</text>
 <text x="205" y="889" font-size="22" font-weight="500" fill="#193436" text-anchor="start">按眼前特征认回具体房间，再找到它所属的家。</text>
 <text x="50" y="936" font-size="23" font-weight="650" fill="#355987" text-anchor="start">叫法有歧义</text>
