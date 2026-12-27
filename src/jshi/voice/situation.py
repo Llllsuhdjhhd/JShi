@@ -121,7 +121,11 @@ class Reading:
             if 'field_state' in self.snap:
                 from jshi.situation.field_experience import filter_experience
                 from jshi.situation.field_journal import uncovered, view as field_view
-                state = self.snap['field_state']
+                from jshi.situation.place_read import field_for_question, sight_scope
+                query = ' '.join(r.text for k, r in self.refs.items() if k.startswith('I') and r.text)
+                frame = self.snap.get('visual_anchor') or next(iter(getattr(self.refs.get('V1'), 'related', ())), '')
+                scope = sight_scope(query)
+                state, observations = field_for_question(self.snap['field_state'], scope, frame)
                 fast_view = field_view(state, min(self.snap['view_limit'], 2000), max_events=4)
                 if self.organizer:
                     self.snap['environment_fact_refs'] = visible_facts(fast_view)
@@ -143,14 +147,14 @@ class Reading:
                     }
                 else:
                     compact_period = None
-                return {'当前环境场':fast_view,'环境场版本':state['version'],
-                        '待整理证据':uncovered(state,getattr(self.refs.get('V1'),'related',()),
-                                              max_items=5 if initialized else 8,
-                                              max_chars=800 if initialized else 1200),
-                        '本轮可引用材料':list(self.refs),
+                pending = uncovered(state, getattr(self.refs.get('V1'),'related',()),
+                                    max_items=5 if initialized else 8, max_chars=800 if initialized else 1200)
+                shown = {row.get('引用') for row in pending}
+                codes = [code for code in self.refs if not scope or not code.startswith('D') or code in shown]
+                return {'当前环境场':fast_view,'环境场版本':state['version'], **observations,
+                        '待整理证据':pending, '本轮可引用材料':codes,
                         **({'近半小时变化':compact_period} if compact_period else {}),
                         **({'历史经验':field_exp} if field_exp else {}),
-                        **({'地点经验（历史参照）':list(self.place_experiences)} if self.place_experiences else {}),
                         **({'相关人物的以往经验':list(self.person_experiences)} if self.person_experiences else {})}
             view = sections({**self.snap,'context':fields},question_context(self.questions,labels_by_id or {}),limit=self.snap['view_limit'])
             if self.organizer:
@@ -345,7 +349,7 @@ def read(process, subject_id, session_id, refs, *, interaction_frame=None, visua
         query = ' '.join(row.text for row in refs.values() if row.text and not row.visual)
         notes = []
         memory = getattr(process,'reflection_memory',None)
-        if memory:
+        if memory and 'field_state' not in snap:
             for place in sorted(places):
                 selected = memory.situation_experiences(subject_id, 'place', place, people=(), places=(place,))
                 for item in for_turn(selected, query):
@@ -435,6 +439,8 @@ def read_entry(process, subject, envelope, utterances, environment, owners=None)
         if abs(at-observed['V1'].at)>interval:
             observed = {}
     reading = read(process, subject, envelope.session_id, {**refs, **observed})
+    if reading and getattr(envelope, 'visual_field_anchor', None):
+        reading.snap['visual_anchor'] = envelope.visual_field_anchor
     if reading and reading.organizer and refs and envelope.source in ('microphone','web_text'):
         at = max(ref.at for ref in refs.values())
         people = {owner for ref in refs.values() for owner in ref.people}
@@ -448,7 +454,8 @@ def read_entry(process, subject, envelope, utterances, environment, owners=None)
         text = '收到当轮交谈。交谈对象已确认：' + speaker.label if speaker else '收到当轮交谈，发言者身份待确认。'
         reading.organizer.conversation(subject, envelope.session_id, envelope.input_id, at, text,
                                        tuple(ref.material_id for ref in refs.values()))
-    if reading and observed and (environment.get('environment_experience') or {}).get('status') == 'candidate':
+    if (reading and 'field_state' not in reading.snap and observed
+            and (environment.get('environment_experience') or {}).get('status') == 'candidate'):
         candidate = environment.get('previous_place_candidate') or environment.get('place_scope_id')
         memory = getattr(process,'reflection_memory',None)
         if candidate and memory and candidate != observed['V1'].place:

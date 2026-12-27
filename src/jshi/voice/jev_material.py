@@ -60,6 +60,28 @@ def blocks(parts):
                         for title, value in parts if value not in (None, '', [], {}))
 
 
+def _visual_for_question(snapshot, delivery):
+    """Project once, before entry, handoff and preparation read the frozen sample."""
+    if '当前环境场' not in (delivery.get('_situation_material') or {}):
+        return
+    from jshi.situation.place_read import sight_scope
+    text = ' '.join(row.get('text') or '' for row in snapshot['lines']
+                    if row.get('source') != 'visual_environment')
+    if sight_scope(text) != 'current':
+        return
+    visual = snapshot.get('visual_field') or {}
+    allowed = ('最新采样时间', '最新采样距今秒数', '最新本地检测', '最新人物轨迹',
+               '待判断的视觉线索', '本轮可供主认知核对的采样')
+    if (visual.get('背景依据') or {}).get('范围') == '包含本次最新采样':
+        allowed += ('本帧所见', '快看结果', '背景依据')
+    snapshot['visual_field'] = {k: visual[k] for k in allowed if k in visual}
+    # Never fall back to a completed description of an earlier picture while
+    # waiting for this anchor. The organizer supplied the exact frame evidence.
+    if isinstance(snapshot.get('environment'), dict):
+        env = snapshot['environment']
+        snapshot['environment'] = {k: env[k] for k in ('status', 'image_available') if k in env}
+
+
 def build_snapshot(payload, batch, delivery, *, source_ids=None):
     """Payload has already been compacted ONCE; both stages reuse its aliases."""
     lines, evidence, shared, first_of = [], [], {}, {}
@@ -189,6 +211,7 @@ def build_snapshot(payload, batch, delivery, *, source_ids=None):
         now, at = delivery.get('now'), origin.get('at_ms')
         if type(now) in (int, float) and type(at) in (int, float):
             snapshot['state']['interaction_origin']['age_seconds'] = round(max(0, now-at)/1000)
+    _visual_for_question(snapshot, delivery)
     return snapshot
 
 

@@ -269,6 +269,13 @@ SCENE_FACE_CONDITION = (
 
 
 def current_requests(repo, code, text, overview, docs):
+    if code == 'P10-29.5.0':
+        return [choice('地点视觉回认', part('User · 当前图与候选', first(fenced(text, 'P10-29.5.2 user'))),
+                       part('传输 Schema', first(fenced(text, '输出 Schema'))),
+                       condition='慢看或固定场景有合格参考图时核对至多三个地点。换场或参考失效重新核实，名称不参与比较。')]
+    if code == 'P80-74.0':
+        return [pair('地点归属反思', first(fenced(text, 'P80-74.1 system')), first(fenced(text, 'P80-74.2 user')),
+                     condition='原图已核验，300 在空闲时归因。只作建议，原图或归属版本失效时停用。')]
     prefix = code + ' 请求 · '
     variants = []
     for heading in headings(text):
@@ -282,6 +289,9 @@ def current_requests(repo, code, text, overview, docs):
         variants.append(choice(label, part('User · 依次发送', body),
                                part('传输 Schema', first(schema), optional=True), condition=label))
     if variants:
+        if code == 'P80-72.0':
+            for branch in variants:
+                branch['condition'] += '。地点归属冲突时，空闲归档仅发原图及图序，撤回或缺原图时停用。'
         if code in ('P10-20.0','P10-22.0'):
             for branch in variants:
                 branch['condition'] += '。环境场检查摘要只传人物现况，不回灌旧房间陈设'
@@ -333,7 +343,7 @@ def current_requests(repo, code, text, overview, docs):
         local, schema = fenced(text, '回顾旧交谈陈述（本机）')
         lanes = ('身份与地点认定','人物文字经验','空间特征经验','肖像按需选图')
         triggers = ('只取本条申请候选，介绍人与被介绍人分开，迟到介绍不绑定当前面孔。',
-                    '已确认的 P 档案，纯文字。','L 档案或无名新空间，人物轨迹不能证明房间。',
+                    '已确认的 P 档案，纯文字。','L 档案或无名新空间，人物轨迹不能证明房间。新地点必须有场所概念词和单列理由。',
                     '仅单人同帧确认证据和有效裁切图，近期已选图则略过。')
         current = [choice(label, part('任务', first(fenced(text,label))),
                           condition=trigger+'本机归档预留 2400 token。'+condition)

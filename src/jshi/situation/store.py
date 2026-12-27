@@ -248,6 +248,10 @@ class SituationStore:
             if 'retry_count' not in cols:
                 c.execute('alter table situation_place_confirmations add column retry_count integer not null default 0')
             review.initialize(c)
+            # Opening a previous native journal may precede camera startup.
+            if c.execute("select 1 from sqlite_master where type='table' and name='field_inputs'").fetchone():
+                from . import field_places
+                field_places.initialize(c)
         try:
             with closing(sqlite3.connect(self.path, timeout=30)) as c:
                 c.execute('pragma journal_mode=wal')
@@ -344,24 +348,48 @@ class SituationStore:
                     grounded_history = here if key == SPATIAL_SCOPE else familiar and not field['live']
                     if same_visit or grounded_history:
                         view[key] = field
-            context, visible, _ = self._shared_view(c, subject_id, view, session_id, now, people, places, field_chars, interaction_frame)
+            environment = self._environment(c,subject_id,head['process_id'],session_id)
+            if 'field_state' in environment:
+                # The native field owns the location. Neither legacy reflections
+                # nor previous visits are independent observations of this frame.
+                view = {k:v for k,v in view.items() if k != SPATIAL_SCOPE}
+                context, visible = _compact(view, session_id, now, set(people), set(places),
+                                            field_chars, interaction_frame)
+            else:
+                context, visible, _ = self._shared_view(c, subject_id, view, session_id, now,
+                                                       people, places, field_chars, interaction_frame)
             extras = review.material(c,subject_id,head['process_id'],session_id,visible,fields,now=now,chars=review_chars,
                                      excluded=() if VISUAL_INTERACTION in visible else (VISUAL_INTERACTION,),
                                      visual_initiative=visual_initiative)
-            environment = self._environment(c,subject_id,head['process_id'],session_id)
             if 'field_state' in environment:
                 from .field_experience import recall
                 from .field_journal import coverage
                 environment['field_state']['coverage']=coverage(c,subject_id,session_id,evidence_refs)
-                latest=c.execute("select meta from field_inputs where subject=? and session=? and source in ('慢看','固定场景') and done=1 order by captured desc,id desc limit 1",(subject_id,session_id)).fetchone()
-                m=json.loads(latest[0]) if latest else {}
-                anchors = [('place',v) for v in (m.get('place'),m.get('recognized_unit')) if v]+[('person',p) for p in people] + [('place',p) for p in places]
+                from . import place_segments as segments
                 from .field_places import current_visit
-                if visit := current_visit(c, subject_id, session_id, now):
-                    anchors = [('person', p) for p in people]
-                    if visit['room_anchor']:
-                        anchors.append(('place', visit['room_anchor']))
-                    anchors.append(('place', 'home:' + visit['speaker']))
+                anchors = [('person', p) for p in people]
+                visit = current_visit(c, subject_id, session_id, now) or {}
+                segment = segments.active(c, subject_id, session_id, now)
+                latest = segment and segments.last_view(c, subject_id, segment['id'], now)
+                observed = (latest and segments.owner(c, subject_id, latest['input_id'])) or {}
+                room = visit.get('room_anchor')
+                if observed.get('held'):
+                    room = None
+                elif observed.get('room_anchor'):
+                    if visit.get('home') and observed['home'] != visit['home']:
+                        room = None
+                    elif room and room != observed['room_anchor']:
+                        room = None
+                    else:
+                        room = observed['room_anchor']
+                if room:
+                    anchors.append(('place', room))
+                home = visit.get('home_anchor') or observed.get('home_anchor')
+                if home:
+                    anchors.append(('place', home))
+                if not segment and not visit:
+                    # Legacy sessions have no segment or assignment ledger.
+                    anchors.extend(('place', p) for p in places)
                 environment['field_state']['experience'] = recall(c,subject_id,anchors)
             if visual_initiative and 'environment_material' in environment:
                 environment['environment_material'] = [r for r in environment['environment_material'] if r['session']==session_id]

@@ -103,6 +103,14 @@ class FieldInbox:
                         int(receipt_only),
                     ),
                 )
+                if inserted.rowcount and source in ('快看', '慢看', '固定场景') and (
+                        part == PLACE or part == next(iter(parts)) and PLACE not in parts and meta.get('原描述')):
+                    from . import place_segments
+                    place_segments.observe(db, subject, session, inserted.lastrowid, at, source,
+                                           meta['sample_frame'], text, meta)
+                if inserted.rowcount and receipt_only:
+                    from .field_places import played_question
+                    played_question(db, subject, session, inserted.lastrowid, at, meta.get('played_words', ''))
                 if (inserted.rowcount and source == '交谈陈述' and meta.get('speaker_object')
                         and meta.get('speaker_words') and meta.get('speaker_status') in ('recognized', 'confirmed', 'introduced')):
                     from .field_places import record_visit
@@ -190,6 +198,7 @@ class FieldInbox:
             at,
             {EVENTS: text, 'evidence': [str(event_id)], 'owners': owners,
              'speaker_words': u_clean[:240],
+             **({'played_words': r_clean} if event.startswith('played:') else {}),
              'speaker_status': speaker_status, 'speaker_object': sid if owners else ''},
         )
 
@@ -987,7 +996,7 @@ class EnvironmentField(FieldInbox):
             if meta.get('room_anchor') is not None:
                 item['已有房间关联'] = meta['room_anchor']
             if 'unit_basis' in meta:
-                item['地点复核'] = {'所在单位': meta.get('unit_name') or '待辨',
+                item['地点复核'] = {'所在单位': '原图相符' if meta.get('recognized_unit') else '待辨',
                                   '依据': '参考图支持地点关联，陈设以本次观察为准' if meta.get('recognized_unit')
                                   else _compact_place_basis(meta)}
                 if earlier := corrections.pop(meta.get('recognized_unit'), None):
@@ -1144,6 +1153,11 @@ class EnvironmentField(FieldInbox):
                 committed = bool(journal.commit_field(
                     db, subject, session, batch, targets, answer, base, labels=labels
                 ))
+                if committed:
+                    from . import place_segments
+                    for key, meta in metas.items():
+                        if meta.get('recognized_unit') and not batch[key].get('carry'):
+                            place_segments.recognize(db, subject, batch[key]['id'], meta['recognized_unit'])
         _, watch_ready = self._evaluate_watches(subject, session, batch, metas, latest)
         if (committed or watch_ready) and self.on_commit:
             try:

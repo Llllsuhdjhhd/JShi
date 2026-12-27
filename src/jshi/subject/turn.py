@@ -307,6 +307,10 @@ class SubjectTurnMixin:
         turn.profile = select_profile((u.input_id for u in turn.envelope.current_utterances), turn.envelope.jev_calls) if turn.envelope is not None else PromptProfile()
         if turn.internal_tool:
             turn.profile = PromptProfile(level=1, recall_memory=False)
+        elif getattr(self.vision, 'field_organizer', None):
+            from jshi.situation.place_read import sight_scope
+            if sight_scope(turn.text) == 'current':
+                turn.profile = replace(turn.profile, recall_memory=False, recall_query='')
         turn.activity_id = new_id()
         turn.recall_request = self._recall_request(subject_id, turn.text, turn.speaker, turn.envelope, turn.profile, turn.activity_id, turn.fact.id)
         if turn.recall_request is not None:
@@ -403,7 +407,6 @@ class SubjectTurnMixin:
         speaker = turn.speaker
         fact = turn.fact
         envelope = turn.envelope
-        from jshi.core.prompt_profile import PromptProfile
         turn.phase('assemble')
         # 组装只读；清理超时策划与僵尸记挂放在组装之前，由主流程显式做。
         self._tool_reap_stale(subject_id, speaker.object_id)
@@ -427,7 +430,9 @@ class SubjectTurnMixin:
         modes = tuple(dict.fromkeys(str(mode).strip() for mode in turn.processing_modes if str(mode).strip()))
         turn.current = replace(turn.current, processing_modes=modes or ("interaction",),
                           screen_avatar=bool(envelope and envelope.screen_avatar))
-        turn.current = self._visual_material(turn.current, turn.observed_environment, subject_id, turn.text, turn.profile, turn.object_codes, turn.retained)
+        turn.current = self._visual_material(turn.current, turn.observed_environment, subject_id, turn.text,
+                                             turn.profile, turn.object_codes, turn.retained,
+                                             visual_anchor=envelope.visual_field_anchor if envelope else None)
         archives = getattr(self.vision, 'archive_experience', None)
         if archives and speaker.status=='confirmed' and speaker.object_id:
             archived = archives.note(subject_id,'person',speaker.object_id)
@@ -457,8 +462,7 @@ class SubjectTurnMixin:
                               transport_context='\n'.join(filter(None, (turn.current.transport_context, envelope.delivery_context, entry_context, scene_note))),
                               interaction_scene=envelope.interaction_scene,
                               object_codes=tuple((turn.object_codes or {}).items()))
-            from jshi.core.prompt_profile import select_profile
-            turn.profile = PromptProfile(level=1, recall_memory=False) if turn.internal_tool else select_profile((u.input_id for u in envelope.current_utterances), envelope.jev_calls)
+            # Keep the exact profile that determined this turn's recall and prefetch.
             turn.current = replace(turn.current, prompt_level=turn.profile.level, prompt_modules=turn.profile.modules, recall_memory=turn.profile.recall_memory,
                               main_image=turn.profile.main_image, media_context=envelope.session_id,
                               media_source_ids=(fact.id,), force_image_review=bool(re.search(r'(?:重新|重|再)(?:看|检查|观察).{0,12}(?:图|照片|画面)|(?:图|照片|画面).{0,12}(?:重新|再)(?:看|检查|观察)', turn.text)))
@@ -466,7 +470,7 @@ class SubjectTurnMixin:
         visual_initiative = bool(envelope and envelope.source == 'initiative'
                                  and (envelope.visual_snapshot_id or envelope.visual_field_anchor))
         turn.current = freeze_situation(self, turn.current, visual_initiative=visual_initiative,
-            visual_frame=envelope.visual_field_anchor if visual_initiative else None)
+            visual_frame=envelope.visual_field_anchor if envelope else None)
         clock.sub("③输入与视觉整理")
         self.repository.add_history(
             HistoryRecord(

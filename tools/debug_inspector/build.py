@@ -25,7 +25,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 BEIJING = timezone(timedelta(hours=8))
 PROMPT_DIR = Path('doc/提示词')
-CODE = r'P\d{2}-\d{2,3}\.0'
+CODE = r'P\d{2}-\d{2,3}(?:\.\d+)*\.0'
 GROUPS = {'P10': '输入与现场判断', 'P20': '主认知', 'P30': '语音表达', 'P40': '工具',
           'P50': '人格片场', 'P60': '交往片场', 'P70': '人物肖像',
           'P75': '外部记忆', 'P80': '自省与回顾', 'P90': '模型工具'}
@@ -293,6 +293,13 @@ def collect_prompts(versions, roots=()):
             content = document_section(content, code, anchor) or content
         current = [] if code in retired else current_requests(REPO, code, content, overview, doc_texts)
         current = [variant for variant in current if variant['parts']]
+        for variant in current:
+            if code == 'P10-27.0':
+                variant['condition'] += '地点问题排队只限频，完整播出才算已问。原生环境场不另读旧地点反思。'
+            elif code in ('P10-30.0', 'P10-35.0', 'P10-80.0', 'P10-90.0',
+                          'P20-10.0', 'P20-20.0', 'P20-50.0', 'P20-60.0'):
+                variant['condition'] += '原生环境场按问题区分本帧所见与本段较早所见。只问眼前时不附旧地点经验。'
+
         review = reviews.pop(code, None)
         if review is None and not code.startswith(('P40-', 'P70-', 'P75-')) and code not in ('P80-30.0', 'P80-40.0'):
             raise ValueError(f'{code} 缺少逐项评审，请同步 doc/提示词/逐项评审.md')

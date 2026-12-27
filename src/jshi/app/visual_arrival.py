@@ -18,16 +18,34 @@ class SpaceReview:
     first: float = 0.
     last: float = 0.
     covered: bool = False
+    retry_at: float = 0.
 
-    def due(self, scope, observation, *, dwell, horizon):
+    @staticmethod
+    def _key(scope):
+        return scope['field_stream'], scope.get('place_start', scope['start_seq'])
+
+    def offered(self, wakes, input_id, scope, stamp, *, dwell, horizon):
+        # Enqueueing can be followed by silence, preemption, expiry or a different question.
+        # Only throttle a signal actually accepted for this scope.
+        pending = getattr(wakes, 'pending', None)
+        if isinstance(pending, dict) and getattr(pending.get('visual_contact'), 'key', None) != input_id:
+            return
+        if scope and self.scope == self._key(scope):
+            self.retry_at = max(self.retry_at, stamp + max(dwell, horizon))
+
+    def due(self, scope, observation, *, dwell, horizon, questions=()):
         stamp = observation['captured']
         if not scope or stamp <= self.last:
             return False
-        key = (scope['field_stream'], scope.get('place_start',scope['start_seq']))
+        key = self._key(scope)
         field = observation.get('field') or {}
         continuous = field.get('place_relation',field.get('scene_relation')) == 'same' and bool(field.get('previous_frame'))
         if key != self.scope:
-            self.scope, self.started, self.first, self.covered = key, stamp, 0., False
+            self.scope, self.started, self.first, self.covered, self.retry_at = key, stamp, 0., False, 0.
+        # InteractionFeedback receives completed playback segments only. Read them even
+        # during the cooldown, before the rolling playback window expires.
+        if any(q['at_ms'] >= self.started * 1000 and asks_current_place(q['text']) for q in questions):
+            self.covered = True
         if not continuous or stamp - self.last > horizon:
             self.first = 0.
         self.last = stamp
@@ -36,7 +54,7 @@ class SpaceReview:
         if not self.first:
             self.first = stamp
         known = (observation.get('environment_experience') or {}).get('status') in ('reported','consistent')
-        return continuous and not known and stamp - self.first >= dwell
+        return continuous and not known and stamp - self.first >= dwell and stamp >= self.retry_at
 
 
 @dataclass(frozen=True)
@@ -793,23 +811,22 @@ class VisualArrival:
                 allow_observation_only=returning and presence == 'recognized_again',
             ))
 
-        if independent and not already_greeted and space_wakes is not None and self.space_review.due(
-                scope, environment, dwell=self.space_dwell, horizon=self.review_interval):
-            feedback = getattr(conversation, 'interaction_feedback', None)
-            asked_here = [q for q in feedback.snapshot()['questions']
-                          if q['at_ms'] >= self.space_review.started * 1000] if feedback else []
-            if any(asks_current_place(q['text']) for q in asked_here):
-                self.space_review.covered = True
-            elif not space_wakes.pending_contact() and environment['captured'] <= time():
-                space_cue = ('几次独立观察已接成同一处空间。本次想弄清自己身在什么地方。'
-                             '把已认出的特征和地点经验对起来。若地点称呼或用途仍影响理解，'
-                             '眼前的人也方便回答，顺着正在进行的交往问清。时机不合适可以安静。')
-                if asked_here:
-                    space_cue += '这段交往中你已有问题完整播出。结合随后确实收到的回应，决定现在是否该等对方。'
-                candidates.append(FocusItem(
-                    kind='space', priority=40, text=space_cue,
-                    fingerprint=environment['frame'], allow_observation_only=True,
-                ))
+        check_space = independent and not already_greeted and space_wakes is not None
+        feedback = getattr(conversation, 'interaction_feedback', None) if check_space else None
+        snapshot = feedback.snapshot() if feedback else {}
+        questions = snapshot.get('questions', ()) if isinstance(snapshot, dict) else ()
+        if (check_space and self.space_review.due(scope, environment, dwell=self.space_dwell,
+                                                  horizon=self.review_interval, questions=questions)
+                and not space_wakes.pending_contact() and environment['captured'] <= time()):
+            space_cue = ('几次独立观察已接成同一处空间。本次想弄清自己身在什么地方。'
+                         '把已认出的特征和地点经验对起来。若地点称呼或用途仍影响理解，'
+                         '眼前的人也方便回答，顺着正在进行的交往问清。时机不合适可以安静。')
+            if any(q['at_ms'] >= self.space_review.started * 1000 for q in questions):
+                space_cue += '这段交往中你已有问题完整播出。结合随后确实收到的回应，决定现在是否该等对方。'
+            candidates.append(FocusItem(
+                kind='space', priority=40, text=space_cue,
+                fingerprint=environment['frame'], allow_observation_only=True,
+            ))
 
         if (live_observation and conversation and space_wakes is not None
                 and presence != 'not_detected'
@@ -885,7 +902,8 @@ class VisualArrival:
                         elif item.kind == 'question' and item.raw is not None:
                             self._mark_field_question_seen(sess_id, item.raw)
                         elif item.kind == 'space':
-                            self.space_review.covered = True
+                            self.space_review.offered(wakes, envelope.input_id, scope, environment['captured'],
+                                                      dwell=self.space_dwell, horizon=self.review_interval)
             elif independent and conversation and scope:
                 current = await asyncio.to_thread(self._new_review_sample, environment['id'])
                 if current and self.captures.active is session and session.accepting and self.conversation() is conversation:
@@ -896,7 +914,9 @@ class VisualArrival:
                             fingerprint=environment['frame'], snapshot=environment['id'], ttl=ttl,
                             scene_scope=(scope['field_stream'], scope['start_seq']), review_anchor=current['frame'])
                         if primary.kind == 'space':
-                            self.space_review.covered = True
+                            self.space_review.offered(conversation.wakeups, envelope.input_id, scope,
+                                                      current['captured'], dwell=self.space_dwell,
+                                                      horizon=self.review_interval)
         # A completed structured observation may contribute only background
         # (e.g. an unchanged interaction already reviewed). Sending that frame
         # down the generic perception path would wake the subject a second time.

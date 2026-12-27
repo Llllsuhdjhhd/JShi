@@ -224,6 +224,7 @@ class VisionService:
         location = ('相机所在房间已确认：' + review['place'] if review['status'] == 'confirmed' else
                     '已到达新的空间，地点名称待确认' if review['status'] == 'new' else '所在位置待确认')
         self._field_material(subject, frame, captured, '固定场景', {
+            '原描述': review['seen'],
             PLACE:location + '。复核依据：' + '；'.join(review['basis']) + '。画面看到：' + review['seen'],
             'suggestion':'刷新' if review.get('change') == '无新增' else '新增',
             'evidence':[view['frame'] for view in review['views']], 'capture_id':review.get('capture_id',''),'place_name':review.get('place','')
@@ -955,6 +956,9 @@ class VisionService:
                 if field.get('scene_since') is not None:
                     material['observed_since'] = min(material['observed_since'],field['scene_since'])
                 material['原描述'] = description
+                material['scene_relation'] = relation
+                material['place_relation'] = place_relation
+                material['field_stream'] = view.get('field_stream', '')
                 has_field = bool(getattr(current_view.get('field_summary'), 'facts', None))
                 stale_refresh = bool(
                     has_field

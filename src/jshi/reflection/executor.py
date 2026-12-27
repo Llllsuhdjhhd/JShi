@@ -19,7 +19,7 @@ from .thoughts import (
     RecallReprocessingThought,
     SituationReviewThought,
 )
-from . import experience_budget, situation as situation_review, inquiry, retention, outcome_prompt
+from . import place_review, experience_budget, situation as situation_review, inquiry, retention, outcome_prompt
 from .result_evaluation import ReflectionResultEvaluator
 from .inner_runtime import InnerActivityRuntime
 
@@ -44,6 +44,7 @@ class ReflectionExecutor:
             'evaluate': RecallEvaluationThought(model),
             'reprocess': RecallReprocessingThought(model),
             'situation': SituationReviewThought(model),
+            'place_review': place_review.PlaceReviewThought(model),
             'experience_budget': ExperienceBudgetThought(model),
             'compare': self.result_evaluator.comparison_skill(model),
         }
@@ -270,6 +271,12 @@ class ReflectionExecutor:
                     self.inner.drain(subject_id, checkpoint=self.checkpoint)
                     return True
                 return False
+            if (has_field_organizer and getattr(scene, 'environment_field', None) and not task and not generic
+                    and not self.store.pending_projection(subject_id)
+                    and (place_task := place_review.pending(scene, subject_id, now))):
+                self.checkpoint()
+                self.store.ran(subject_id, now)
+                return place_review.review(self, scene, subject_id, place_task, now)
             if now >= self._next_index.get(subject_id, 0):
                 self._next_index[subject_id] = now + 60
                 retention.maintain(self.store, subject_id, now)
@@ -546,14 +553,14 @@ class ReflectionExecutor:
             if next_slot is not None:
                 self._inquiry_resume[subject] = next_slot
                 raise ReviewDeferred('inquiry_hourly_limit')
-        if mode not in ('inquiry', 'evaluate', 'reprocess') and callable(state_fn):
+        if mode not in ('inquiry', 'evaluate', 'reprocess', 'place_review') and callable(state_fn):
             state = state_fn(subject)
         else:
             from jshi.core.contracts import SubjectState, Provenance
             state = SubjectState(subject_id=subject, identity_summary='', current_stance='',
                                  provenance=Provenance(source='introspection'))
         from jshi.capabilities import bind, historical
-        past = '' if mode == 'inquiry' else historical(
+        past = '' if mode in ('inquiry', 'place_review') else historical(
             self.process, subject, (getattr(self, '_record_activity_id', ''),), activity_only=True)
         request = bind(ModelRequest(purpose='introspection', input_text=text, subject_state=state,
                                     cognition_mode={'situation':'situation_review', 'inquiry':'recall_inquiry'}.get(mode, 'conversation'),

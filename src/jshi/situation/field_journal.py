@@ -284,7 +284,9 @@ def snapshot(db, subject, session):
     as_of = max((float(r.get('captured') or 0.0) for r in rows.values()), default=0.0)
     from .field_places import current_visit
     visit = current_visit(db, subject, session, now)
-    return {'period':period, 'version': version(db, subject), 'facts': rows,
+    from . import place_segments
+    return {**place_segments.views(db, subject, session, now),
+            'period':period, 'version': version(db, subject), 'facts': rows,
             **({'stated_place': visit['home_name'], 'stated_room':visit['room_name']} if visit else {}),
             'pending': unprocessed, 'pending_refs':bindings, 'captured_at': now, 'as_of': as_of,
             'watches': watches_view,
@@ -448,7 +450,7 @@ def clarity_header(state):
     """One-line situational clarity header so fast/slow thinking knows its grounding confidence."""
     facts_rows = [row for _, row in _conversation_rows(state.get('facts') or {})]
     watches = state.get('watches') or {}
-    if not facts_rows and not state.get('stated_place'):
+    if not facts_rows and not (state.get('stated_place') or state.get('stated_room')):
         if watches:
             return f'地点：未知；人物：暂无在场记录；未解疑问：无；留心：{len(watches)}项'
         return ''
@@ -456,6 +458,8 @@ def clarity_header(state):
     if state.get('stated_place'):
         room = state.get('stated_room') or '具体房间未命名'
         place_text = f"自述确认（{state['stated_place']}，{room}）"
+    elif state.get('stated_room'):
+        place_text = f"自述确认（{state['stated_room']}）"
     elif places and any(r.get('basis') != '待核' and not r.get('gap') for r in places):
         place_text = '已确认（' + next(r['owner'] for r in places if r.get('basis') != '待核' and not r.get('gap')) + '）'
     elif places or any(r.get('kind') in ('所在与所见', '布局与地标') for r in facts_rows):
@@ -1163,11 +1167,18 @@ def _ground_scene_text(item, cited):
     text = _place_description(item['内容'])
     if item.get('依据性质') != '目击':
         return text
-    sources = {r['id']:r['text'] for r in cited if r['source'] in ('快看','慢看','固定场景')}
+    from .place_segments import fixed_seen
+    sources = {r['id']: (fixed_seen(r['text'], json.loads(r['meta'])) if r['source'] == '固定场景' and 'meta' in r.keys()
+                         else r['text']) for r in cited if r['source'] in ('快看','慢看','固定场景')}
     excerpts = [q['原句'] for q in item.get('选中原句', ())
                 if q.get('原句') and q['原句'] in sources.get(q.get('input'), '')]
     if not excerpts:
-        return text
+        if not sources:
+            return text
+        # An omitted or unverified quote cannot authorize a room-sized expansion.
+        excerpts = [s for s in sources.values() if s]
+        if not excerpts:
+            return ''
     # Keep paraphrases, but fall back to the cited observation when extra clauses
     # have no lexical grounding. Do not copy the room from an old full snapshot.
     evidence = ''.join(excerpts)
@@ -1363,7 +1374,8 @@ def _place_guard(db, subject, session, item, target, cited, stamp):
         return '人物轨迹不证明房间布局或地点'
     from .field_places import current_visit, last_boundary
     boundary = last_boundary(db, subject, session, time())
-    if boundary and (stamp < boundary or target and target['captured'] < boundary and kind != '地点识别'):
+    if boundary and (stamp < boundary or any(r['captured'] < boundary for r in cited if 'captured' in r.keys())
+                     or target and target['captured'] < boundary and kind != '地点识别'):
         return '房间切换前的材料不得重写当前现场'
     visit = current_visit(db, subject, session, stamp)
     visual = all(r['source'] in ('人物', '快看', '慢看', '固定场景') for r in cited)
@@ -1809,7 +1821,9 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                             (subject, session, visit['speaker'])).fetchall()
         if question and any(row['text'] == question for row in opened):
             continue
-        if opened and (question or visit['boundary'] or re.search('也叫|又叫|改称|说错|纠正', speaker_words(origin))):
+        if opened and (question or visit['boundary'] or re.search('也叫|又叫|改称|说错|纠正', speaker_words(origin))
+                       or db.execute("select 1 from field_place_answers where reply=? and subject=?",
+                                     (origin['id'], subject)).fetchone()):
             db.executemany('update field_facts set active=0,version=? where id=?', [(number,r['id']) for r in opened])
         if not question:
             continue

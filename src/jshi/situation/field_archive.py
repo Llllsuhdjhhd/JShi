@@ -4,9 +4,11 @@ from hashlib import sha256
 
 from .field_journal import _ROOM_KINDS, pack, speaker_words
 from .field_protocol import TRACK_KIND
+from . import place_evidence
 
 
 def initialize(db):
+    place_evidence.initialize(db)
     db.execute("""create table if not exists field_review_backoff(
         subject text, lane text, retry real, reason text, primary key(subject,lane))""")
     db.execute("""create table if not exists field_review_items(
@@ -89,7 +91,8 @@ _READY = """ from field_review_items j where j.status='待处理' and not exists
 
 
 def due(db):
-    return db.execute("select j.subject,0 as first,1 as n" + _READY + " order by j.version limit 1").fetchone()
+    return (db.execute("select j.subject,0 as first,1 as n" + _READY + " order by j.version limit 1").fetchone()
+            or place_evidence.due(db))
 
 
 def page(db, subject, limit):
