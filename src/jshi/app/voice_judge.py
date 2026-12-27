@@ -309,10 +309,18 @@ class VoiceJudgmentMixin:
                                (record.get('interaction') == 'direct' and (
                                    len(current) == 1 or f'I{n}' in record.get('process_refs', ())
                                    or f'I{n}' in record.get('pending_refs', ())))))
+            # A side conversation can interrupt a spoken place question. Keep
+            # only its timing here, never send those words to the field.
+            included = {u.input_id for u in spoken}
+            for u in current:
+                if u.input_id not in included and u.speaker.method != 'visual_scene' and u.text.strip():
+                    end = u.recorded_end_at_ms or u.received_at_ms
+                    self._place_speech_breaks.append(end / 1000 if end else time())
             if spoken:
                 try:
                     await asyncio.to_thread(organizer.record_dialogue_turn, self.subject_id,
-                                            self.session_id, spoken[0].input_id, time(), utterances=spoken)
+                                            self.session_id, spoken[0].input_id, time(), utterances=spoken,
+                                            speech_breaks=tuple(self._place_speech_breaks))
                 except Exception:
                     logging.getLogger(__name__).warning('Failed to record attributed speech', exc_info=True)
         if origin == 'typed':

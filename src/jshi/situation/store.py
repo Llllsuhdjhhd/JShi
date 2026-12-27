@@ -373,6 +373,14 @@ class SituationStore:
                 latest = segment and segments.last_view(c, subject_id, segment['id'], now)
                 observed = (latest and segments.owner(c, subject_id, latest['input_id'])) or {}
                 room = visit.get('room_anchor')
+                if observed.get('tentative') and not observed.get('held'):
+                    # A visual match can retrieve a place's history only while
+                    # an independent reference is still eligible. Never let
+                    # the matched image serve as its own historical witness.
+                    from .place_view_audit import references
+                    if not any(v['profile'] == observed['room'] and not v['reasons'] and v['frame'] != latest['frame']
+                               for v in references(c, subject_id, profile=observed['room'])):
+                        observed = {}
                 if observed.get('held'):
                     room = None
                 elif observed.get('room_anchor'):

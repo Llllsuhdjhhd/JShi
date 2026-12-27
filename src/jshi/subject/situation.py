@@ -167,6 +167,85 @@ def freeze_situation(process, current, *, visual_initiative=False, visual_frame=
     return replace(current, situation_snapshot=snap, question_snapshot=frozen)
 
 
+def live_sample(process, subject, anchor):
+    """Check the capture and the field's withdrawal record before using its pixels or text."""
+    from time import time
+    from jshi.situation.place_evidence import withdrawn
+    from jshi.vision.store import image_current
+    store = process.vision.store
+    try:
+        sample = store.frame(anchor, subject)
+        if not image_current(sample, time()) or not store.frame_is_live(subject, anchor, sample['capture_id']):
+            return None
+    except KeyError:
+        return None
+    if getattr(process, 'situation', None):
+        with process.situation._transaction() as db:
+            if withdrawn(db, subject, anchor):
+                return None
+    return sample
+
+
+def current_sample(process, current):
+    """Select the frozen shot, including a handoff that overtook the last slow snapshot."""
+    snapshot = current.situation_snapshot
+    subject = current.subject_state.subject_id
+    visual = current.visual_snapshot or {}
+    anchor = snapshot.get('visual_anchor') or visual.get('frame') or next((
+        p['reference'] for p in reversed(current.input_parts) if 'handoff_at' in p and p.get('reference')), '')
+    if not anchor:
+        return current, None
+    sample = live_sample(process, subject, anchor)
+    live = sample is not None
+    if not live:
+        state = dict(snapshot['field_state'])
+        for key in ('current_view', 'earlier_views'):
+            state[key] = [r for r in state.get(key, ()) if r.get('frame') != anchor]
+        snapshot = {**snapshot, 'field_state': state}
+
+    def keep(parts):
+        return tuple(p for p in parts if p.get('kind') != 'image' or live and p.get('reference') == anchor)
+
+    parts = keep(current.input_parts)
+    items = tuple({**r, 'parts': keep(r['parts'])} if 'parts' in r else r for r in current.input_items)
+    if live and not any(p.get('kind') == 'image' for p in parts):
+        parts = ({'kind': 'image', 'reference': anchor, 'captured': sample['captured']}, *parts)
+    current = replace(current, input_parts=parts, input_items=items,
+                      situation_snapshot={**snapshot, 'visual_anchor': anchor},
+                      visual_snapshot=visual if live and visual.get('frame') == anchor else None,
+                      main_image='include' if live else 'omit', force_image_review=bool(live))
+    return current, sample
+
+
+def inspect_unattached_sample(process, current, sample):
+    """Text-only main cognition can ask the visual worker once, outside the field transaction."""
+    import logging
+    snap = current.situation_snapshot
+    anchor, state = snap['visual_anchor'], snap['field_state']
+    visual = current.visual_snapshot or {}
+    if visual.get('independent_view') is True and visual.get('description'):
+        return current
+    for row in (*state.get('current_view', ()), *state.get('earlier_views', ())):
+        if row.get('frame') == anchor and row.get('independent') is True and row.get('text'):
+            return current
+    inspect = getattr(process.vision, 'inspect_sample', None)
+    if not inspect:
+        return current
+    try:
+        text = inspect(current.subject_state.subject_id, anchor, current.input_text)
+    except Exception:
+        logging.getLogger(__name__).debug('Single-frame inspection unavailable', exc_info=True)
+        return current
+    if not text or not live_sample(process, current.subject_state.subject_id, anchor):
+        return current
+    seen = dict(source='单图核对', frame=anchor, text=text, captured=sample['captured'], independent=True)
+    earlier = [r for r in (*state.get('current_view', ()), *state.get('earlier_views', ()))
+               if r.get('captured', 0) < sample['captured']]
+    projected = {**state, 'current_view': [seen], 'earlier_views': earlier}
+    return replace(current, situation_snapshot={**snap, 'field_state': projected},
+                   visual_material_note='本轮采样的独立单图核对')
+
+
 def situation_material(process, current):
     snap = current.situation_snapshot
     native = snap is not None and 'field_state' in snap

@@ -28,7 +28,9 @@ class PlaceReviewThought(MemoryThought):
 
 
 def _materials(db, subject, ident):
-    facts = place_evidence.read(db, subject, ident)
+    if place_evidence.resolved(db, subject, ident):
+        return None
+    facts = place_evidence.review_facts(db, subject, ident)
     if not facts:
         return None
     ids = db.execute("select input_ids from field_place_evidence where subject=? and id=?",
@@ -45,16 +47,25 @@ def _materials(db, subject, ident):
         # Only speech actually used as evidence for this frame, never nearby
         # conversation, generated descriptions, or the model's unplayed draft.
         statements = []
-        for row in db.execute("""select json_extract(i.meta,'$.speaker_words') words,q.words question
+        # A short answer may span several inputs. Use its joined verbatim
+        # statement once, before limiting the number of independent quotes.
+        for row in db.execute("""select coalesce(s.words,json_extract(i.meta,'$.speaker_words')) words,
+                q.words question
             from field_place_assignments a join field_inputs i on i.subject=a.subject
               and i.id in (select value from json_each(a.basis))
-            left join field_place_answers q on q.subject=i.subject and q.reply=i.id and q.segment=?
-            where a.subject=? and a.revision=? and i.source='交谈陈述'
-              and json_extract(i.meta,'$.speaker_object')!='' order by i.captured,i.id limit 2""",
-            (owner.get('segment'), subject, revision)):
+            left join field_place_answers q on q.subject=i.subject and q.session=i.session and q.reply=i.id
+              and q.target=a.input_id and q.segment=?
+            left join field_place_statements s on s.subject=q.subject and s.input_id=q.reply
+              and s.target=q.target and s.segment=q.segment
+            where a.subject=? and a.input_id=? and a.revision=? and i.source='交谈陈述'
+              and json_extract(i.meta,'$.speaker_object')!='' and json_extract(i.meta,'$.speaker_words')!=''
+            order by q.question is null, i.captured,i.id limit 2""",
+            (owner.get('segment'), subject, key, revision)):
             if row['words']:
                 statements.append({**({'已播问题': row['question'][:80]} if row['question'] else {}),
                                    '原话': row['words'][:120]})
+                if row['question']:
+                    break
         if statements:
             obs['对应交谈'] = statements
         observations[f'图{i}'] = obs
@@ -65,8 +76,13 @@ def pending(scene, subject, now):
     with scene._transaction() as db:
         for row in db.execute("""select e.id from field_place_evidence e
             left join field_place_proposals p on p.subject=e.subject and p.evidence=e.id
-            where e.subject=? and e.status='已核验' and p.result is null
-              and coalesce(p.attempts,0)<3 and coalesce(p.retry,0)<=? order by e.id""", (subject, now)):
+            left join field_place_followups f on f.subject=e.subject and f.evidence=e.id and f.status='已确认'
+            where e.subject=? and e.status='已核验' and (
+              (f.evidence is null and p.result is null and coalesce(p.attempts,0)<3 and coalesce(p.retry,0)<=?)
+              or exists (select 1 from json_each(coalesce(f.versions,p.versions)) v where v.value != coalesce((
+                select max(a.revision) from field_place_assignments a
+                where a.subject=e.subject and a.input_id=cast(v.key as integer)),0)))
+            order by e.id""", (subject, now)):
             if material := _materials(db, subject, row[0]):
                 return row[0], *material
 
@@ -74,7 +90,8 @@ def pending(scene, subject, now):
 def read(db, subject, ident):
     row = db.execute("""select result,versions from field_place_proposals
         where subject=? and evidence=? and result is not null""", (subject, ident)).fetchone()
-    if row and (material := _materials(db, subject, ident)) and json.loads(row['versions']) == material[1]:
+    if (row and place_evidence.read(db, subject, ident)
+            and (material := _materials(db, subject, ident)) and json.loads(row['versions']) == material[1]):
         return json.loads(row['result'])
 
 
@@ -89,14 +106,25 @@ def review(executor, scene, subject, task, now):
         raise
     except Exception:
         with scene._transaction(write=True) as db:
-            db.execute("""insert into field_place_proposals(subject,evidence,attempts,retry) values(?,?,1,?)
-                on conflict(subject,evidence) do update set attempts=attempts+1,retry=excluded.retry
-                where result is null""", (subject, ident, now + 300))
+            if _materials(db, subject, ident) == (payload, versions):
+                # Undoing a confirmation reopens the check. Its obsolete
+                # version must not bypass the backoff for the new attempt.
+                db.execute("""delete from field_place_followups where subject=? and evidence=?
+                    and status='已确认'""", (subject, ident))
+                db.execute("""insert into field_place_proposals(subject,evidence,versions,attempts,retry)
+                    values(?,?,?,1,?) on conflict(subject,evidence) do update set
+                    attempts=case when versions=excluded.versions then attempts+1 else 1 end,
+                    retry=excluded.retry,versions=excluded.versions,result=null
+                    where result is null or versions is not excluded.versions""",
+                    (subject, ident, json.dumps(versions), now + 300))
         raise
     with scene._transaction(write=True) as db:
         if _materials(db, subject, ident) != (payload, versions):
             return False
-        db.execute("""insert into field_place_proposals(subject,evidence,versions,result) values(?,?,?,?)
-            on conflict(subject,evidence) do update set versions=excluded.versions,result=excluded.result
-            where result is null""", (subject, ident, json.dumps(versions), json.dumps(result, ensure_ascii=False)))
-    return True
+        saved = db.execute("""insert into field_place_proposals(subject,evidence,versions,result) values(?,?,?,?)
+            on conflict(subject,evidence) do update set versions=excluded.versions,result=excluded.result,
+            attempts=0,retry=0 where result is null or versions is not excluded.versions""",
+            (subject, ident, json.dumps(versions), json.dumps(result, ensure_ascii=False)))
+        if saved.rowcount:
+            place_evidence.record_action(db, subject, ident, payload['视觉复核'], result['判断'])
+        return bool(saved.rowcount)

@@ -388,6 +388,9 @@ def _review_page(store, subject, ask, jobs):
                     archive.finish(db, job, '已跳过', '观察已撤回、暂停使用或缺少依据')
                     continue
                 place_admission.conflict(db, subject, [sources[i] for i in refs], projected)
+                if any(place_admission.tentative(sources[i], projected[i]) for i in refs):
+                    archive.finish(db, job, '待补证', '仅有视觉复认，等待独立归属依据')
+                    continue
                 ready.append(job)
                 changes[f'V{len(ready)}'] = {**change, '依据':refs}
             if not ready:
@@ -592,6 +595,11 @@ def _review_page(store, subject, ask, jobs):
                 reason = '已撤回的内容不能重新登记'
             elif lane == 'place' and a['操作'] not in ('跳过','沿用') and stale.intersection(cited):
                 reason = '原始依据或地点归属已改变'
+            elif (lane == 'import' and (selected.startswith('新地点') or p and p['kind'] == 'place')
+                  and a['操作'] not in ('跳过','沿用')
+                  and any(place_admission.tentative(r, place_segments.owner(db, subject, r['id']) or {})
+                          for r in visual)):
+                reason = '旧资料仅有视觉复认，等待独立归属依据'
             elif (lane == 'person' and p and a['操作'] not in ('跳过','沿用')
                   and any(('person',p['anchor']) not in anchors(meta[i] for i in versions[k]['依据'])
                           for k in a['依据'])):
@@ -634,6 +642,10 @@ def _review_page(store, subject, ask, jobs):
                     rejected_places.add(selected)
                 continue
             if a['操作'] in ('跳过', '沿用'):
+                if lane == 'place' and a['操作'] == '沿用' and not stale.intersection(cited):
+                    for r in visual:
+                        if room := projected[r['id']].get('room'):
+                            place_admission.supplement(db, subject, room, [r['id']])
                 continue
             db.execute('savepoint archive_action')
             original_ids = [(profile, profile['id']) for profile in (*owners.values(), *new_places.values())]
@@ -754,9 +766,15 @@ def _review_page(store, subject, ask, jobs):
                             if any(not place_segments.frame_eligible(db, subject, frame, p['id'])
                                    for r in visual if (frame := place_evidence.frame_of(r))):
                                 raise ValueError('同帧其他观察已暂停或归属不同房间')
-                        place_recall.remember(db, p['id'], subject, [
-                            r for r in visual if place_segments.eligible(db, subject, r['id'], p['id'])
-                            and not place_evidence.withdrawn(db, subject, place_evidence.frame_of(r))])
+                        registered = [r['id'] for r in visual if place_segments.owner(db, subject, r['id'])]
+                        if registered:
+                            place_admission.supplement(db, subject, p['id'], registered)
+                        # Old imports with an explicit key have no segment ledger.
+                        legacy = [r for r in visual if r['id'] not in registered
+                                  and not place_evidence.withdrawn(db, subject, place_evidence.frame_of(r))]
+                        if legacy:
+                            place_recall.remember(db, p['id'], subject, legacy)
+                            place_view_audit.compact(db, subject, p['id'])
                 if a['操作'] == '新增':
                     duplicate = db.execute(
                         'select id,basis,profile from field_experiences where profile=? and category=? and content=? and active=1 limit 1',

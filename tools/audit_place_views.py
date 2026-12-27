@@ -8,6 +8,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from jshi.situation.place_view_audit import audit
+from jshi.situation.place_evidence import followups
 
 
 def report(snapshot, subject):
@@ -20,7 +21,7 @@ def report(snapshot, subject):
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute('pragma query_only=on')
-        return audit(db, subject)
+        return {**audit(db, subject), 'followups': followups(db, subject)}
 
 
 def main():

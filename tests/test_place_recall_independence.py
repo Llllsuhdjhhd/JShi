@@ -12,9 +12,9 @@ from jshi.vision.model import VisionModel
 from tools.audit_place_views import report
 
 
-def picture(left=False, top=False):
+def picture(left=False, top=False, *, dark=20):
     # The centre is 75% of the frame. Peripheral panels vary independently of that foreground.
-    im = Image.new('L', (128, 128), 20)
+    im = Image.new('L', (128, 128), dark)
     im.paste(225, (0, 0, 16, 128) if left else (112, 0, 128, 128))
     im.paste(225, (16, 0, 112, 64) if top else (16, 64, 112, 128))
     buf = BytesIO()
@@ -55,7 +55,7 @@ def recall(store, ask, *, at=10, text='有吊灯和地图画像的房间', **met
 
 
 def first(*args, **kwargs):
-    return {'所在': 'L1', '支持与反证': '墙角、窗框相对位置吻合'}
+    return {'首图范围': '室内', '所在': 'L1', '证据判断': '支持', '支持与反证': '墙角、窗框相对位置吻合'}
 
 
 def unexpected(*args, **kwargs):
@@ -67,7 +67,7 @@ def test_renaming_parent_room_or_alias_does_not_change_transport_or_invalidate_c
         home = field_places.new_unit(db, 's', category='住宅')
         field_places.bind(db, 's', home, '张家', [1])
         room = reference(db, parent=home)
-        reference(db, 'room2', label='红灯书房', frame='ref2', desc='旧称红灯书房，张家南边', pixels=picture(True))
+        reference(db, 'room2', label='红灯书房', frame='ref2', desc='旧称红灯书房，张家南边', pixels=picture(dark=45))
     payloads = []
 
     def transport(payload):
@@ -98,7 +98,7 @@ def test_confirmed_home_prioritizes_its_rooms_but_keeps_an_outside_candidate(sto
         home = field_places.new_unit(db, 's', category='住宅')
         reference(db, 'other', label='同名', frame='outside')
         for i in range(3):
-            reference(db, f'inside{i}', label='同名', parent=home, pixels=picture(True), frame=f'old{i}')
+            reference(db, f'inside{i}', label='同名', parent=home, pixels=picture(dark=45), frame=f'old{i}')
     assert recall(store, first)['recognized_unit'] == 'other'
     with store._transaction(write=True) as db:
         db.execute("""insert into field_place_visits(subject,session,speaker,home,last_input,confirmed_at)
@@ -106,9 +106,9 @@ def test_confirmed_home_prioritizes_its_rooms_but_keeps_an_outside_candidate(sto
 
     def compare(prompt, *, material, images, response_schema):
         assert list(material['候选地点']) == ['L1', 'L2', 'L3']
-        assert images[1][1] == images[2][1] == picture(True)
+        assert images[1][1] == images[2][1] == picture(dark=45)
         assert images[3][1] == picture()
-        return {'所在': 'L3', '支持与反证': '上级之外的布局与当前图吻合'}
+        return {'首图范围': '室内', '所在': 'L3', '证据判断': '支持', '支持与反证': '上级之外的布局与当前图吻合'}
 
     assert recall(store, compare, at=12)['recognized_unit'] == 'other'
 
@@ -125,7 +125,7 @@ def test_large_foreground_is_downweighted_without_dropping_or_changing_originals
             input_row(db, 'now', '人物', tracks=tracks)
 
     def compare(prompt, *, material, images, response_schema):
-        assert [data for _, data in images] == [picture(), picture(False, True), picture(True, False)]
+        assert [data for _, data in images] == [picture(), picture(False, True)]
         return first()
 
     result = recall(store, compare, tracks=tracks if where == 'current' else [])
@@ -147,7 +147,7 @@ def test_change_invalidates_cache_even_if_comparison_does_not_finish(store, chan
 
     with pytest.raises(TimeoutError):
         recall(store, busy, at=11, **change)
-    unknown = lambda *_, **__: {'所在': '未知', '支持与反证': '仅有相似的门板'}
+    unknown = lambda *_, **__: {'首图范围': '室内', '所在': '未知', '证据判断': '不足', '支持与反证': '仅有相似的门板'}
     assert recall(store, unknown, at=12)['place_recall'] == 'unknown'
 
 
@@ -219,3 +219,61 @@ def test_reassignment_and_withdrawal_while_waiting_for_model_invalidate_result(s
 
     assert recall(store, withdraw, urgent=True) == {'place_recall': 'stale'}
     assert recall(store, unexpected) == {'place_recall': 'no_reference'}
+
+
+@pytest.mark.parametrize('scope', ['远景', '不清楚'])
+def test_distant_or_unclear_view_cannot_identify_a_room_even_when_code_is_positive(store, scope):
+    with store._transaction(write=True) as db:
+        reference(db)
+
+    def compare(*args, **kwargs):
+        return {'首图范围': scope, '证据判断': '支持', '支持与反证': '同一处，远处建筑轮廓吻合', '所在': 'L1'}
+
+    result = recall(store, compare)
+    assert result['place_recall'] == 'unknown' and not result['recognized_unit']
+
+
+def test_rejected_group_is_absent_even_when_home_priority_would_put_it_first(store):
+    with store._transaction(write=True) as db:
+        home = field_places.new_unit(db, 's', category='住宅')
+        reference(db, 'inside', parent=home, pixels=picture(True), desc='门框旁边有窗户')
+        reference(db, 'outside', frame='other', desc='入口旁边有楼梯')
+        db.execute("""insert into field_place_visits(subject,session,speaker,home,last_input,confirmed_at)
+                   values('s','visit','speaker',?,8,5)""", (home,))
+
+    def compare(prompt, *, material, images, response_schema):
+        assert material == {'候选地点': {'L1': {'原描述': ['入口旁边有楼梯']}}}
+        assert [label for label, _ in images] == ['当前原图', 'L1 参考图1']
+        assert 'L2' not in json.dumps(response_schema)
+        return first()
+
+    assert recall(store, compare)['recognized_unit'] == 'outside'
+
+
+def test_stationary_fallback_rejects_blank_or_completely_masked_views(store, monkeypatch):
+    monkeypatch.setattr(place_recall.place_alignment, 'gradients', lambda *args: None)
+    with store._transaction(write=True) as db:
+        reference(db)
+        buf = BytesIO()
+        Image.new('RGB', (40, 40), 'pink').save(buf, 'PNG')
+        journal.save_pixels(db, 's', {'blank': buf.getvalue()})
+    assert recall(store, unexpected, tracks=[{'box': [0, 0, 1, 1]}])['place_recall'] == 'unknown'
+    assert recall(store, unexpected, evidence=['blank'])['place_recall'] == 'unknown'
+    assert recall(store, first)['place_recall'] == 'matched'
+
+
+def test_cached_candidate_revalidated_after_alignment(store, monkeypatch):
+    with store._transaction(write=True) as db:
+        reference(db)
+    assert recall(store, first)['recognized_unit'] == 'room1'
+    check = place_recall._corroborated
+
+    def withdraw(*args):
+        result = check(*args)
+        with store._transaction(write=True) as db:
+            db.execute("delete from field_frames where frame='ref1'")
+        return result
+
+    monkeypatch.setattr(place_recall, '_corroborated', withdraw)
+    assert recall(store, unexpected, at=12) == {'place_recall': 'stale'}
+    assert recall(store, unexpected, at=13) == {'place_recall': 'no_reference'}

@@ -186,6 +186,10 @@ def attach_events(db, subject, session, rows):
 
 def snapshot(db, subject, session):
     from datetime import datetime
+    from .field import PEOPLE
+    from .field_places import current_visit, last_boundary
+    now = time()
+    boundary = last_boundary(db, subject, session, now)
     rows = aliases(facts(db, subject, session))
     proof_ids = {json.loads(r['sources'])[-1] for r in rows.values() if json.loads(r['sources'])}
     proof = {
@@ -230,6 +234,12 @@ def snapshot(db, subject, session):
 
     for row in pending:
         evidence = json.loads(row['meta'])
+        # Keep the queue intact for the organizer, but never present pending
+        # observations from a previous scene as the current surroundings.
+        if (row['source'] in ('快看', '慢看', '固定场景') and row['part'] != PEOPLE
+                and (boundary and row['captured'] < boundary
+                     or _foreign_view(db, subject, session, evidence, boundary))):
+            continue
         text = row['text']
         if row['source'] == '人物' and not evidence.get('trajectory') and field_tracks.anonymous(evidence):
             text = field_tracks.observation(evidence['tracks'])
@@ -256,7 +266,6 @@ def snapshot(db, subject, session):
         else:
             last_signature = None
         unprocessed.append(item)
-    now = time()
     from . import field_watches
     active_watches = field_watches.list_active(db, subject, session, now=now)
     watches_view = field_watches.format_for_prompt(active_watches, now=now)
@@ -282,7 +291,6 @@ def snapshot(db, subject, session):
         unprocessed = [item for item in unprocessed if not item.get('引用') or item['引用'] in kept]
     period, _ = continuity.recent(db, subject, session, now, rows)
     as_of = max((float(r.get('captured') or 0.0) for r in rows.values()), default=0.0)
-    from .field_places import current_visit
     visit = current_visit(db, subject, session, now)
     from . import place_segments
     return {**place_segments.views(db, subject, session, now),
@@ -1183,7 +1191,10 @@ def _ground_scene_text(item, cited):
     # have no lexical grounding. Do not copy the room from an old full snapshot.
     evidence = ''.join(excerpts)
     for part in re.split(r'[，。；、,]', text):
-        if len(part) >= 4 and not any(part[i:i+2] in evidence for i in range(len(part)-1)):
+        # One shared prefix cannot support additional objects in the same clause.
+        if (len(part) >= 4 and not any(part[i:i+2] in evidence for i in range(len(part)-1))
+                or item.get('类别', '所在与所见') == '所在与所见'
+                and any(x not in evidence and y not in evidence for x, y in zip(part, part[1:]))):
             return _place_description(evidence)[:260]
     if len(text) > len(evidence) * 1.5 + 8:
         return _place_description(evidence)[:260]
@@ -1364,11 +1375,46 @@ _EMPTY_VIEW = re.compile(
 _ROOM_KINDS = ('所在与所见', '布局与地标', '物品与状况', '地点识别')
 
 
+def _foreign_view(db, subject, session, meta, boundary):
+    """A new receipt may still cite only a past frame, or span two segments."""
+    frame = meta.get('sample_frame')
+    refs = meta.get('evidence') or []
+    if not refs:
+        return False
+    if frame and frame not in refs:
+        return True
+    # PLACE citations commonly contain only the final image even when the
+    # observer saw a sequence. Check the actual window before the single-frame
+    # shortcut. observed_since in legacy receipts can predate the visible cut.
+    window = meta.get('observation_frames') or ()
+    since = meta.get('observation_since', meta.get('observed_since'))
+    if (boundary and isinstance(since, (int, float)) and 0 < since < boundary
+            and ('observation_since' in meta or len(window) != 1 or len(refs) > 1)):
+        return True
+    others = [ref for ref in (*refs, *window) if ref != frame]
+    if not others:
+        return False
+    return bool(db.execute("""select 1 from field_place_observations
+            where subject=? and frame in (select value from json_each(?))
+            and (session<>? or captured<?) limit 1""",
+            (subject, pack(others), session, boundary or 0)).fetchone())
+
+
 def _place_guard(db, subject, session, item, target, cited, stamp):
+    from .place_segments import anonymous_scene_item, is_place_question
+    from .field import PLACE
     kind = item['类别']
     text = (target or {}).get('text', '') + item.get('内容', '') + item.get('对象', '')
-    place_question = kind == '疑问' and re.search(r'室内|房间|地点|家里|家中|谁家|在家|哪里|所在|为.{0,10}家', text)
-    if kind not in _ROOM_KINDS and not place_question:
+    only_place = all(
+        r['source'] in ('快看', '慢看', '固定场景') and 'part' in r.keys() and r['part'] == PLACE
+        for r in cited)
+    local = only_place and anonymous_scene_item(kind, (target or {}).get('owner') or item.get('对象'))
+    place_question = kind == '疑问' and (local or
+        is_place_question(item.get('对象'), item.get('内容'), item.get('细项'))
+        or target and is_place_question(target.get('owner'), target.get('text'), target.get('details')))
+    # A model may add a person's label to an event it inferred solely from
+    # a cross-boundary place caption. A label adds no independent evidence.
+    if kind not in _ROOM_KINDS and not place_question and not (only_place and kind in ('经过', '疑问')):
         return ''
     if all(r['source'] == '人物' for r in cited):
         return '人物轨迹不证明房间布局或地点'
@@ -1376,7 +1422,11 @@ def _place_guard(db, subject, session, item, target, cited, stamp):
     boundary = last_boundary(db, subject, session, time())
     if boundary and (stamp < boundary or any(r['captured'] < boundary for r in cited if 'captured' in r.keys())
                      or target and target['captured'] < boundary and kind != '地点识别'):
-        return '房间切换前的材料不得重写当前现场'
+        return '先前观察段的材料不得重写当前现场'
+    if item.get('操作') not in ('撤回', '已解决') and any(
+            r['source'] in ('快看', '慢看', '固定场景') and 'meta' in r.keys()
+            and _foreign_view(db, subject, session, json.loads(r['meta']), boundary) for r in cited):
+        return '跨段或未引用本帧的视觉材料不能证明当前现场'
     visit = current_visit(db, subject, session, stamp)
     visual = all(r['source'] in ('人物', '快看', '慢看', '固定场景') for r in cited)
     if visual:
@@ -1415,7 +1465,12 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
             cited = [batch[c] for c in dict.fromkeys(item['依据'])]
             if key not in item['依据']:
                 raise ValueError('处置须引用本条材料')
-            basis = list(dict.fromkeys(i for r in cited for i in r.get('members', [r['id']])))
+            if item.get('类别') in _ROOM_KINDS:
+                # field_batch.members also contains earlier quick passes that
+                # were merely consumed. They receive receipts, not attribution.
+                basis = list(dict.fromkeys(r['id'] for r in cited))
+            else:
+                basis = list(dict.fromkeys(i for r in cited for i in r.get('members', [r['id']])))
             stamp = max(r['captured'] for r in cited)
             receipt.append({'操作': op, '目标': target['id'] if target else None, '依据': basis})
             if op == '不写':
@@ -1816,6 +1871,9 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
         if not visit:
             continue
         stamp, question = visit['confirmed_at'], visit['conflict']
+        from .field_places import last_boundary
+        if stamp < (last_boundary(db, subject, session, time()) or 0):
+            continue
         opened = db.execute("""select id,text from field_facts where subject=? and session=? and active=1
                             and kind='疑问' and json_extract(details,'$.空间核对')=?""",
                             (subject, session, visit['speaker'])).fetchall()

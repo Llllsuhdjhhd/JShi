@@ -1492,9 +1492,17 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         return self._finish_cognition(current, request, response, media, activity_id, visible, reference_map)
 
     def _prepare_media(self, current):
+        from jshi.situation.place_read import sight_scope
+        from .situation import current_sample, inspect_unattached_sample
         photo_refs = {}
         pictures = {}
-        current = self._recall_media(current, photo_refs)
+        scope = (sight_scope(current.input_text) if self.vision
+                 and 'field_state' in (current.situation_snapshot or {}) else '')
+        sample = None
+        if scope in ('current', 'mixed'):
+            current, sample = current_sample(self, current)
+        if scope != 'current':
+            current = self._recall_media(current, photo_refs)
         media_context = current.media_context or self._media_context
         media_tokens, media_references = (), ()
         delivered_overviews, delivered_recent = [], []
@@ -1505,7 +1513,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
             anchor = next((p.get('reference') for p in reversed(parts) if 'handoff_at' in p), None)
             if not anchor and current.visual_snapshot:
                 anchor = current.visual_snapshot['frame']
-            if (anchor and getattr(self.vision.store, 'video_window', None)
+            if (scope != 'current' and anchor and getattr(self.vision.store, 'video_window', None)
                     and (self.vision.config.cognition_images or getattr(self.vision, 'describe_pixels', None)
                          and self.vision.config.cloud_enabled)):
                 video_window = self.vision.store.video_window(current.subject_state.subject_id, anchor)
@@ -1525,6 +1533,8 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                 max_images=2 if handoff else None,
                 delivered_overviews=delivered_overviews, delivered_recent=delivered_recent,
                 pictures=pictures)
+            if sample and current.situation_snapshot['visual_anchor'] not in media_references:
+                current = inspect_unattached_sample(self, current, sample)
             if (current.visual_snapshot and current.visual_snapshot['frame'] in media_references
                     and sum(part.get('role') == 'current' for part in parts) == 1):
                 focus_frames['细看视觉焦点'] = current.visual_snapshot['frame']

@@ -3,27 +3,55 @@ from datetime import datetime
 import re
 
 
+def independent_view(source, frame, meta):
+    """A final-frame citation alone doesn't say what else the observer saw."""
+    return bool(frame and source in ('快看', '慢看') and meta.get('independent_view') is True
+                and meta.get('sample_frame') == frame and meta.get('evidence') == [frame]
+                and meta.get('observation_frames', [frame]) == [frame]
+                and not meta.get('visual_correction') and not meta.get('visual_recheck'))
+
+
 # A location question ("这里是哪里") needs recognition. Only a request to
 # inspect what is visible needs an observation-only view. A recall request
 # can coexist with a visual question, including in another utterance.
+_POSITION = (
+    r'(?:镜头|画面|眼前|面前|周围|旁边|附近|左边|右边|上面|下面|前面|后面|身后|背后|头顶|'
+    r'天花板|墙面|角落|门口|这个房间|这间屋|房间里|屋里|这里|这儿|那里|那儿|这边|那边)'
+)
+_DETAIL = (
+    r'(?:有(?:没有|哪些|什么|多少|几|啥)|有.{1,12}(?:吗|没[？?。]?$|[？?])|'
+    r'是(?:什么|啥)(?!地方|地点|场所|房间|屋子|区域|名字|称呼)|什么样|什么东西|什么颜色|'
+    r'(?:放|摆|挂|贴|立|坐|站|装)(?:了|着|的))'
+)
 _SIGHT = re.compile(
     r'(?:看到|看见|看得见|看得到|看不看得见|能不能看见|看清|看得清)(?:了|楚)?'
     r'(?:吗|么|没|没有|不|什么|啥|哪|几|有|我|这|那|它|他|她)'
     r'|(?:你|您|现在|此刻|眼前|还能|能否|能不能|有没有|有没).{0,6}(?:看到|看见|看得到|看得见|看清)'
-    r'|(?:镜头[里中内前]|画面[里中上]|眼前|面前|周围|旁边|桌上|墙上|身后|背后|屋里|房间里|这里|这儿|头顶|天花板|手里|手上)'
-    r'.{0,12}(?:有什么|有啥|有没有|有几|有多少|是什么|是啥|什么样|什么东西|什么颜色|放着什么|挂着什么|摆着什么|有.{1,10}吗)'
+    rf'|{_POSITION}.{{0,12}}{_DETAIL}'
+    # Match spatial grammar ("…上有没有…", "…旁放着什么") independently of the object's name.
+    rf'|[\u3400-\u9fff](?:上|下|侧|旁|前|后|里|外)(?:面|边|方|头|侧)?(?:还|都|又|现在)?{_DETAIL}'
     r'|(?:描述|看看|看下|看一下|看一眼|说说).{0,8}(?:画面|镜头|眼前|周围|身后|房间|环境|这里|手里|手上)'
+    r'|(?:看到|看见|看得到|看得见|看清楚?).{1,16}(?:吗|没有|了没|[？?])'
+    r'|(?:摆设|陈设|布局|布置|摆放|放着|挂着|摆着).{0,10}(?:怎样|如何|什么|怎么样|哪些|哪种|[？?])'
 )
 _NOW = re.compile(r'现在|此刻|目前|眼前|这会儿|这一刻|这次|本帧|当下')
 _RECENT = re.compile(r'刚才|刚刚|方才|上一帧|上一间|前一间|上个房间|转身前')
 _PAST = re.compile(r'之前|以前|从前|上次|那次|昨天|前天|原来|当时|曾经|记得|记忆|回忆|回顾|回看|历史|过去|平时|通常|照片|录像|视频里')
 _LATER = re.compile(r'(?:下次|以后|如果|等你|一旦).{0,8}(?:看见|看到)|(?:看到|看见).{0,8}(?:以后|之后|的时候|时|就)(?:你|请|要|记得|再|先|就)*(?:提醒|告诉|叫|说|打招呼)')
-_REQUEST = re.compile(r'[?？]|吗|么|没|什么|啥|哪|几|多少|能否|能不能|有没有|看不看|看得|看一|看看|看下|描述|说说|不[。！!]*$')
+_VISUAL_CONDITION = re.compile(
+    r'(?:看见|看到|认出)我(?:时|以后|之后|的时候)?(?:你)?(?:就|要|请|能不能|记得|直接|先|马上|立刻)*'
+    r'(?:跟我|和我|向我)?(?:打(?:个)?招呼|问好|提醒我|叫我)')
+_REQUEST = re.compile(r'[?？]|吗|么|什么|啥|哪|几|多少|如何|怎样|能否|能不能|有没有|看不看|看得|看一|看看|看下|描述|说说|(?:没(?:有)?|不)[。！!]*$')
+
+
+def without_visual_condition(text):
+    """A greeting or reminder triggered by a future sighting is not a request to look now."""
+    return _VISUAL_CONDITION.sub('', text)
 
 
 def sight_scope(text):
     """Return the time range of an explicit visual question, or '' for normal reading."""
-    text = re.sub(r'\s+', '', text or '')
+    text = without_visual_condition(re.sub(r'\s+', '', text or ''))
     text = re.sub(r'转(?:身|过来)之前', '转身前', text)
     recent = _RECENT.search(text)
     if not _REQUEST.search(text) or _LATER.search(text):
@@ -37,13 +65,16 @@ def sight_scope(text):
     return 'current'
 
 
-def _observations(rows, frame=None):
+def _observations(rows, frame=None, *, as_of=None):
+    from jshi.vision.store import image_current
     result = []
     for row in rows:
         if frame is not None and (not frame or row.get('frame') != frame):
             continue
         stamp = row.get('captured')
-        if not row.get('text') or not stamp:
+        if row.get('independent') is not True or not row.get('text') or not stamp:
+            continue
+        if as_of and not image_current(row, as_of):
             continue
         result.append({'来源': row['source'], '采集': datetime.fromtimestamp(stamp).strftime('%m-%d %H:%M:%S'),
                        '所见': row['text']})
@@ -55,6 +86,7 @@ def field_for_question(state, scope, frame=''):
     if not scope:
         return state, {}
     from .field_journal import _ROOM_KINDS
+    from .place_segments import is_place_question
     reading = {}
     current = state.get('current_view', ())
     earlier = state.get('earlier_views', ())
@@ -65,17 +97,25 @@ def field_for_question(state, scope, frame=''):
             current, earlier = [row], earlier[i+1:]
             break
     if scope != 'recent':
-        reading['本帧所见'] = _observations(current, frame) or '本帧暂无可核对的空间描述'
+        reading['本帧所见'] = _observations(current, frame, as_of=state.get('captured_at')) or '本帧暂无可核对的空间描述'
+        reading['本帧依据'] = ('只据本帧所见或本轮实际附上的当前图回答。能看清的先说，'
+                             '具体物件或陈设缺少依据时保留不确定。未提到不等于不存在，问法和旧说法都不是目击。')
     if scope != 'current' and earlier:
-        reading['本段较早所见'] = _observations(earlier)
+        if observations := _observations(earlier):
+            reading['本段较早所见'] = observations
     # The working card may combine observations with different source times.
     # Retain reference codes for other facts. Never relabel the card as an observation.
-    projected = {**state, 'period': {},
-                 'facts': {k: {key: value for key, value in v.items() if key != 'events'}
-                           for k, v in state['facts'].items()
-                           if v['kind'] not in _ROOM_KINDS and v['kind'] != '经过'},
-                 'pending': [r for r in state['pending'] if r.get('涉及') == '现场人物与关系'
-                             or r.get('来源') not in ('快看', '慢看', '固定场景')]}
+    facts = {}
+    for code, fact in state['facts'].items():
+        if fact['kind'] in _ROOM_KINDS or fact['kind'] == '经过':
+            continue
+        if fact['kind'] == '疑问' and is_place_question(fact.get('owner'), fact.get('text'), fact.get('details')):
+            continue
+        # A person can be identified without resending the whole room caption
+        # from which the person was originally extracted.
+        facts[code] = {k: v for k, v in fact.items() if k not in ('events', 'proof')}
+    projected = {**state, 'period': {}, 'facts': facts,
+                 'pending': [r for r in state['pending'] if r.get('来源') not in ('快看', '慢看', '固定场景')]}
     projected.pop('stated_room', None)
     projected.pop('stated_place', None)
     if scope != 'mixed':

@@ -19,7 +19,7 @@ import subprocess
 import tempfile
 import wave
 
-from prompt_catalog import current_requests, native_entry, prompt_usage, section
+from prompt_catalog import current_requests, fenced, native_entry, part, prompt_usage, section
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -295,10 +295,25 @@ def collect_prompts(versions, roots=()):
         current = [variant for variant in current if variant['parts']]
         for variant in current:
             if code == 'P10-27.0':
-                variant['condition'] += '地点问题排队只限频，完整播出才算已问。原生环境场不另读旧地点反思。'
+                variant['condition'] += ('有人在场时优先选已有疑问。同段多次慢看达到停留时长仍未认回时，可临时询问地点、住宅内哪一间或与前一间的关系。'
+                                         '临时询问不带问题编号。已确认房间没有专名也不追问。已选问题优先于原画面的唤醒线索。'
+                                         '同段新角度稳定且明显有别于已确认原图时可比较。需复核的最新慢看原图在 30 秒内、同源不同图像达到停留时长且未确认房间时，也可询问。旧推断和猜测的档名不入问题。'
+                                         '用户说话、尚在播报或已有紧急唤醒时让位。排队只限频，静默后可凭新图重试。完整播出才核对实际问句和原图。'
+                                         '回执携带原提议的观察段和目标时，采图至播出上限为 90 秒。过期或换段不得改绑新图。'
+                                         '历史经验排除暂认、撤回及冲突依据。暂认只在另有合格参考时可取可靠旧档，不补成当前目击。'
+                                         '原生环境场不另读旧地点反思，切换观察段后不沿用旧房间卡和地点疑问。无单独对象且只据本地环境画面的疑问和经过随段到期，引文号不算对象。')
             elif code in ('P10-30.0', 'P10-35.0', 'P10-80.0', 'P10-90.0',
                           'P20-10.0', 'P20-20.0', 'P20-50.0', 'P20-60.0'):
-                variant['condition'] += '原生环境场按问题区分本帧所见与本段较早所见。只问眼前时不附旧地点经验。'
+                variant['condition'] += ('原生环境场按问题区分本帧所见与本段较早所见，均须有独立单帧依据。'
+                                         '问及眼前时附本帧依据，过期观察、地点疑问和卡片原文不作目击。只问眼前时不附旧地点经验。')
+                if code.startswith('P20-'):
+                    variant['condition'] += '当前图未随请求发出且缺少独立描述时，可调用 P10-10.0 核对本轮有效原图。省去冲突的无描述提示，返回时再查原图有效性。'
+                else:
+                    variant['condition'] += '入口不另附快慢看旧文字、待判断线索和语音所附的画面描述。'
+                labels = ('本帧与较早所见（按提问时段选用）', '本帧描述缺失时替换前两项')
+                blocks = fenced(content, '新版环境场中的地点经验与本轮目击')
+                variant['parts'].extend(part('User · ' + label, body, optional=True)
+                                        for label, body in zip(labels, blocks))
 
         review = reviews.pop(code, None)
         if review is None and not code.startswith(('P40-', 'P70-', 'P75-')) and code not in ('P80-30.0', 'P80-40.0'):

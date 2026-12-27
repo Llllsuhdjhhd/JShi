@@ -9,7 +9,7 @@ from time import time
 
 from jshi.core import params
 from jshi.models.mlx_scheduler import LocalQueueBusy, background_scope
-from . import budget, field_batch, field_experience, field_journal as journal, field_tracks, field_watches
+from . import budget, field_batch, field_experience, field_journal as journal, field_tracks, field_watches, place_segments
 
 EXPERIENCE_IDLE_SECONDS = 25.0
 LOOK_LIFETIME = {'快看': 15.0, '慢看': 35.0}
@@ -59,6 +59,9 @@ class FieldInbox:
         if not parts or not session or not event or not isfinite(at) or at <= 0:
             return
         meta = {k: v for k, v in material.items() if k not in (PLACE, PEOPLE, EVENTS)}
+        place_target = meta.pop('_place_target', None)
+        more_speech = meta.pop('_more_speech', False)
+        speech_breaks = meta.pop('_speech_breaks', ())
         meta.setdefault('evidence', [event])
         if source in ('快看','慢看','固定场景','人物'):
             meta.setdefault('sample_frame',event)
@@ -67,12 +70,13 @@ class FieldInbox:
         lane = meta.pop('lane', 'field')
         images = {}
         if self.original and source in ('快看', '慢看', '固定场景', '人物'):
-            for ref in dict.fromkeys(
-                [*meta['evidence'], *([meta['sample_frame']] if meta.get('sample_frame') else [])]
-            ):
+            for ref in dict.fromkeys([
+                *meta['evidence'], *(ref for part in parts for ref in by_part.get(part, ())),
+                *([meta['sample_frame']] if meta.get('sample_frame') else [])]):
                 image = self.original(subject, ref)
                 if image:
                     images[ref] = image
+        place_segments.prepare_view(source, meta, images.get(meta.get('sample_frame')))
         urgent = bool(meta.get('feedback') or meta.get('urgent') or
                       meta.get('conflicts') and not (source == '人物' and field_tracks.anonymous(meta)))
         receipt_only = source == '交谈陈述' and meta.get('speaker_words') == '' and event.startswith('played:')
@@ -85,6 +89,7 @@ class FieldInbox:
                 urgent = urgent and not already_urgent
             journal.save_pixels(db, subject, images)
             for part, text in parts.items():
+                part_meta = {**meta, 'evidence': by_part[part]} if part in by_part else meta
                 inserted = db.execute(
                     """insert or ignore into field_inputs(subject,session,source,event,part,captured,
                     received,text,meta,lane,urgent,done) values(?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -97,20 +102,29 @@ class FieldInbox:
                         at,
                         time(),
                         text,
-                        journal.pack({**meta,'evidence':by_part[part]} if part in by_part else meta),
+                        journal.pack(part_meta),
                         lane,
                         int(urgent),
                         int(receipt_only),
                     ),
                 )
-                if inserted.rowcount and source in ('快看', '慢看', '固定场景') and (
-                        part == PLACE or part == next(iter(parts)) and PLACE not in parts and meta.get('原描述')):
-                    from . import place_segments
+                if (inserted.rowcount and source in ('快看', '慢看', '固定场景')
+                        and part == (PLACE if PLACE in parts else next(iter(parts)))
+                        and (part == PLACE or meta.get('原描述') or meta.get('look')
+                             or meta.get('place_relation') == 'changed' or meta.get('trigger') in ('突然换场', '紧急切换')
+                             or meta.get('scene_relation') in ('new', 'changed', 'uncertain'))):
+                    original = text if part == PLACE else ''
+                    if source == '快看' and meta['sample_frame'] not in part_meta['evidence']:
+                        # Retain the account with its own citations in field_inputs.
+                        # Only the boundary belongs to the uncited last sample.
+                        original = ''
+                        part_meta = {**part_meta, '原描述': ''}
                     place_segments.observe(db, subject, session, inserted.lastrowid, at, source,
-                                           meta['sample_frame'], text, meta)
+                                           meta['sample_frame'], original, part_meta)
                 if inserted.rowcount and receipt_only:
                     from .field_places import played_question
-                    played_question(db, subject, session, inserted.lastrowid, at, meta.get('played_words', ''))
+                    played_question(db, subject, session, inserted.lastrowid, at, meta.get('played_words', ''),
+                                    place_target=place_target)
                 if (inserted.rowcount and source == '交谈陈述' and meta.get('speaker_object')
                         and meta.get('speaker_words') and meta.get('speaker_status') in ('recognized', 'confirmed', 'introduced')):
                     from .field_places import record_visit
@@ -118,7 +132,8 @@ class FieldInbox:
                     db.execute('savepoint visit')
                     try:
                         record_visit(db, subject, session, speaker, meta.get('owners', {}).get(speaker),
-                                     meta['speaker_words'], inserted.lastrowid, at)
+                                     meta['speaker_words'], inserted.lastrowid, at, more_speech=more_speech,
+                                     speech_breaks=speech_breaks)
                     except ValueError:
                         db.execute('rollback to visit')
                     finally:
@@ -145,6 +160,8 @@ class FieldInbox:
         reply_text='',
         utterances=(),
         playback_confirmed=False,
+        place_target=None,
+        speech_breaks=(),
     ):
         """Keep the evidence for each utterance separate, including inside a single answer."""
         spoken = [u for u in (utterances or ()) if u.text.strip() and u.speaker.method != 'visual_scene']
@@ -161,16 +178,18 @@ class FieldInbox:
                     end / 1000 if end else at,
                     u.input_id or event_id, speaker.label, speaker.object_id, status,
                     u.text, reply_text if i == len(spoken) - 1 else '',
+                    more_speech=i+1 < len(spoken), speech_breaks=speech_breaks,
                 )
             return
         if utterances:
             user_text = ''
         event = f'played:{event_id}' if playback_confirmed and not user_text else f'turn:{event_id}'
         self._record_statement(subject, session, event, at, event_id,
-                               speaker_label, speaker_id, speaker_status, user_text, reply_text)
+                               speaker_label, speaker_id, speaker_status, user_text, reply_text, place_target=place_target)
 
     def _record_statement(self, subject, session, event, at, event_id, speaker_label,
-                          speaker_id, speaker_status, user_text, reply_text):
+                          speaker_id, speaker_status, user_text, reply_text, *, place_target=None, more_speech=False,
+                          speech_breaks=()):
         u_clean = ' '.join((user_text or '').split())
         r_clean = ' '.join((reply_text or '').split())
         if not subject or not session or not event_id or (not u_clean and not r_clean):
@@ -197,6 +216,7 @@ class FieldInbox:
             event,
             at,
             {EVENTS: text, 'evidence': [str(event_id)], 'owners': owners,
+             '_place_target': place_target, '_more_speech': more_speech, '_speech_breaks': speech_breaks,
              'speaker_words': u_clean[:240],
              **({'played_words': r_clean} if event.startswith('played:') else {}),
              'speaker_status': speaker_status, 'speaker_object': sid if owners else ''},
@@ -840,6 +860,10 @@ class EnvironmentField(FieldInbox):
                 if row['source'] not in ('慢看', '固定场景') or row.get('carry'):
                     continue
                 m = metas[key]
+                # A failed/late comparison must not inherit the answer of an
+                # earlier attempt on the same input (including replayed rows).
+                for field in ('recognized_unit', 'unit_name', 'unit_basis', 'place_recall', 'overlap_input'):
+                    m.pop(field, None)
                 identity = (row['event'], row['source'])
                 if identity not in verified and not busy:
                     try:
@@ -847,6 +871,7 @@ class EnvironmentField(FieldInbox):
                     except LocalQueueBusy:
                         busy = True
                 m.update(verified.get(identity, {'place_recall': 'busy'}))
+                batch[key] = {**row, 'meta': journal.pack(m)}
         latest = max(r['captured'] for r in rows)
         with self.store._transaction() as db:
             base = journal.version(db, subject)
@@ -1146,6 +1171,9 @@ class EnvironmentField(FieldInbox):
                 (journal.pack([r['id'] for r in rows]),),
             ).fetchone()[0] == len(rows):
                 journal.save_pixels(db, subject, path_images)
+                if path_images:
+                    from . import place_admission
+                    place_admission.arrivals(db, subject, path_images)
                 for key, meta in metas.items():
                     db.execute(
                         'update field_inputs set meta=? where id=?', (journal.pack(meta), batch[key]['id'])

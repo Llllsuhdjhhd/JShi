@@ -18,6 +18,7 @@ class WakeSignal:
     route: str = ""
     opportunities: tuple = ()
     return_key: tuple = ()
+    place_target: tuple = ()
 
 class WakeQueue:
     def __init__(self, *, clock=monotonic, seconds=None, notify=None):
@@ -52,7 +53,7 @@ class WakeQueue:
             self.pending.pop('visual_contact')
 
     def offer(self, source, key, description, *, fingerprint=None, snapshot="", ttl=0., scene_scope=(), review_anchor="",
-              presence_change=False, urgent=False, route="", opportunities=(), return_key=()):
+              presence_change=False, urgent=False, route="", opportunities=(), return_key=(), place_target=()):
         # Evidence itself stays in shared scene; this is only a wakeup marker.
         now = self.clock()
         if return_key and return_key == self.last_spoken_return:
@@ -77,7 +78,7 @@ class WakeQueue:
                 first_snapshot = previous.first_snapshot
         self.pending[source] = WakeSignal(source, key, description, snapshot, now+ttl if ttl else 0.,
                                           first_snapshot, scene_scope, review_anchor, presence_change, urgent,
-                                          route, opportunities, return_key)
+                                          route, opportunities, return_key, place_target)
         if source != 'timer':
             self.quiet_rounds = 0
             self.pending.pop("timer", None)

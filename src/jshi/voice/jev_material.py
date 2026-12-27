@@ -67,14 +67,13 @@ def _visual_for_question(snapshot, delivery):
     from jshi.situation.place_read import sight_scope
     text = ' '.join(row.get('text') or '' for row in snapshot['lines']
                     if row.get('source') != 'visual_environment')
-    if sight_scope(text) != 'current':
+    if not sight_scope(text):
         return
     visual = snapshot.get('visual_field') or {}
-    allowed = ('最新采样时间', '最新采样距今秒数', '最新本地检测', '最新人物轨迹',
-               '待判断的视觉线索', '本轮可供主认知核对的采样')
-    if (visual.get('背景依据') or {}).get('范围') == '包含本次最新采样':
-        allowed += ('本帧所见', '快看结果', '背景依据')
+    allowed = ('最新采样时间', '最新采样距今秒数', '最新本地检测', '最新人物轨迹', '本轮可供主认知核对的采样')
     snapshot['visual_field'] = {k: visual[k] for k in allowed if k in visual}
+    for row in snapshot.get('evidence', ()):
+        row.get('voice', {}).pop('frame_observation', None)
     # Never fall back to a completed description of an earlier picture while
     # waiting for this anchor. The organizer supplied the exact frame evidence.
     if isinstance(snapshot.get('environment'), dict):

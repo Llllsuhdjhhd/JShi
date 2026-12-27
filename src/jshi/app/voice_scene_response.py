@@ -18,6 +18,17 @@ _RETURN_FACE_POLL_S = 0.05
 _CONVERSATION_SOURCES = {'microphone', 'voice', 'text', 'web_text'}
 
 
+def _scene_cue(field, wake_context):
+    # A chosen field question may reuse a snapshot whose original initiative
+    # was already handled. Drop the generic review_reason preface, if present.
+    marker = '【环境场待回应处境问题】{'
+    context = wake_context or ''
+    question = context if context.startswith(marker) else context.partition('\n')[2]
+    if question.startswith(marker):
+        return question
+    return field.get('initiative') or context
+
+
 def _has_face_evidence(rows, target_frame):
     return any(r.get('module') == 'face' and r.get('frame') == target_frame for r in (rows or ()))
 
@@ -173,7 +184,7 @@ class VoiceSceneResponseMixin:
         visual_field, image_parts = await asyncio.to_thread(
             jev_field, vision, self.subject_id, anchor, label=labels.get, include_familiarity=False)
         field = observation.get('field') or {}
-        cue = field.get('initiative') or envelope.wake_context
+        cue = _scene_cue(field, envelope.wake_context)
         material = {
             '视觉观察与新采样': visual_field,
             '可用屏幕动作': list(available_screen_actions(self.process, self.screen_avatar)),
@@ -741,7 +752,7 @@ class VoiceSceneResponseMixin:
                     await _abort()
                     return True, ResponsePlan('wait'), envelope
             reason = (plan.reason if plan else '') or material.get('观察到的互动') or material.get('关注线索') or ''
-            cue = (observation.get('field') or {}).get('initiative') or envelope.wake_context
+            cue = _scene_cue(observation.get('field') or {}, envelope.wake_context)
             claim = 'jev-' + envelope.input_id if coverage and plan and plan.verbal_text() else None
             if not await settle(updates, reason, links={envelope.input_id: links['V1']} if 'V1' in links else {},
                                 inputs={envelope.input_id: ('现场', cue)}, coverage=coverage if claim else {},

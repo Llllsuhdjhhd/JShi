@@ -7,8 +7,9 @@ from time import monotonic, time
 from jshi.core.envelope_sources import visual_envelope
 from jshi.core.inputpack import pack_input, packet
 from jshi.core.media import VISUAL_CONTACT_SECONDS
+from jshi.situation import place_dialogue, place_segments
 from jshi.vision.contact import contact_context, visual_cue
-from jshi.vision.scene import asks_current_place, interaction_observation, recognized_place, spatial_observation
+from jshi.vision.scene import interaction_observation, recognized_place, spatial_observation
 
 
 @dataclass
@@ -44,7 +45,7 @@ class SpaceReview:
             self.scope, self.started, self.first, self.covered, self.retry_at = key, stamp, 0., False, 0.
         # InteractionFeedback receives completed playback segments only. Read them even
         # during the cooldown, before the rolling playback window expires.
-        if any(q['at_ms'] >= self.started * 1000 and asks_current_place(q['text']) for q in questions):
+        if any(q['at_ms'] >= self.started * 1000 and place_dialogue.is_question(q['text']) for q in questions):
             self.covered = True
         if not continuous or stamp - self.last > horizon:
             self.first = 0.
@@ -110,7 +111,8 @@ class VisualArrival:
         # an anonymous review that never made it to playback.
         self._return_window = None
         self._dispatched_returns = {}
-        # Each open field question wakes a review at most once per text revision per session.
+        # Ordinary questions wake once per revision. Place questions have their
+        # own view, retry and playback records.
         self._woken_field_questions = ('', {})
         self._woken_ready_watches = ('', {})
 
@@ -349,21 +351,46 @@ class VisualArrival:
         q_text = (question.get('text') or '').strip()
         if not q_text:
             return
+        if ref := question.get('place_offer'):
+            # Queue acceptance is not playback. Preserve the intended view for
+            # the receipt and allow another attempt after a quiet decision.
+            with self.visual.field_organizer.store._transaction(write=True) as db:
+                place_dialogue.offered(db, self.subject_id, session_id, ref, time())
+            return
         session, seen = getattr(self, '_woken_field_questions', ('', {}))
         if session != session_id or isinstance(seen, set):
             seen = {fid: '' for fid in seen} if session == session_id and isinstance(seen, set) else {}
             self._woken_field_questions = (session_id, seen)
         seen[question['id']] = (self._question_key(question), question.get('captured') or 0)
 
+    @staticmethod
+    def _place_routing(*items):
+        for item in items:
+            if item.kind == 'question' and (ref := (item.raw or {}).get('place_offer')):
+                return {'place_target': (ref['segment'], ref['target'])}
+        return {}
+
     def _next_field_question(self, session_id, *, mark_seen=True):
         organizer = getattr(self.visual, 'field_organizer', None)
         if organizer is None or not session_id:
             return (None, '', '')
         from jshi.situation.field_journal import facts as field_facts, internal_question, visible_person
+        now = time()
+        live = getattr(self, '_last_live', None)
+        env = live[0] if live and now-live[0]['captured'] <= VISUAL_CONTACT_SECONDS else {}
+        if (env.get('field') or {}).get('presence_change') == 'not_detected':
+            return (None, '', '')
+        listener = any(mod.get('frame') == env.get('frame') and mod.get('observed_at') == env.get('captured')
+                       and mod.get('status') == 'completed' and (
+                           mod.get('module') == 'local_detection' and (mod.get('result') or {}).get('raw_person_count')
+                           or mod.get('module') == 'face' and (mod.get('result') or {}).get('faces'))
+                       for mod in env.get('analysis') or ())
         with organizer.store._transaction() as db:
             rows = field_facts(db, self.subject_id, session_id)
-        if not any(visible_person(r) for r in rows):
-            return (None, '', '')
+            if not listener and not any(visible_person(r) for r in rows):
+                return (None, '', '')
+            blocked, ref, missing = place_dialogue.candidate(
+                db, self.subject_id, session_id, now, getattr(self, 'space_dwell', 30))
         session, seen = getattr(self, '_woken_field_questions', ('', {}))
         if session != session_id:
             seen = {}
@@ -381,21 +408,27 @@ class VisualArrival:
                     return True
             return False
 
+        def about_place(row):
+            return place_segments.is_place_question(row.get('owner'), row.get('text'), row.get('details'))
+
         fresh = [
             r for r in sorted(rows, key=lambda r: (r.get('captured') or 0, r.get('id') or 0), reverse=True)
             if r.get('kind') == '疑问' and (r.get('text') or '').strip()
             and not internal_question(r) and not already_seen(r)
+            and not (blocked and about_place(r))
         ]
-        if not fresh:
+        if not fresh and not missing:
             return (None, '', '')
-        question = fresh[0]
+        question = fresh[0] if fresh else missing
+        if ref and (question.get('inferred') or about_place(question)):
+            question = {**question, 'place_offer':ref, 'target_object_id':ref['context']['speaker'] or ''}
         q_text = (question.get('text') or '').strip()
         if mark_seen:
             self._mark_field_question_seen(session_id, question)
         owner = (question.get('owner') or '').strip()
         gap = (question.get('gap') or '').strip()
         payload = {
-            '问题编号': f'Q{question["id"]}',
+            **({} if question.get('inferred') else {'问题编号': f'Q{question["id"]}'}),
             '涉及对象': owner,
             '当前处境问题': q_text[:160],
             **({'为何在意': gap[:100]} if gap else {}),
@@ -406,10 +439,23 @@ class VisualArrival:
             + '\n请结合当前环境场、现场清晰度与近期交往，像人一样判断此刻是否适合自然开口回应、打招呼或问清；'
               '时机不合适、刚问过或对方正在旁聊时选 quiet 安静等待。'
         )
-        return (question, cue_text, f'field_q:{question["id"]}:{q_text}')
+        # WakeQueue remembers its last fingerprint even after a quiet review.
+        # A new view can justify retrying the same question after the cooldown.
+        target = (question.get('place_offer') or {}).get('target')
+        fingerprint = f'field_q:{question["id"]}:{q_text}'
+        return (question, cue_text, f'{fingerprint}:{target}' if target else fingerprint)
 
     def _field_question_cue(self, session_id):
         return self._next_field_question(session_id)[1]
+
+    def _field_handles_place(self, session_id):
+        """Keep the generic space review from asking over an anchored opportunity."""
+        organizer = getattr(self.visual, 'field_organizer', None)
+        if not session_id or organizer is None:
+            return False
+        with organizer.store._transaction() as db:
+            blocked, _, missing = place_dialogue.candidate(db, self.subject_id, session_id, time(), self.space_dwell)
+        return blocked or bool(missing)
 
     def on_field_committed(self, subject, session_id):
         if subject != self.subject_id or not session_id:
@@ -454,6 +500,7 @@ class VisualArrival:
             if question:
                 primary, context, _ = await self._choose_focus([question], conversation, env, scope, allow_merge=False)
         if (primary is None or session is not self.captures.active or not session.accepting
+                or self._defer_place_question(primary, conversation)
                 or conversation is not self.conversation() or self.busy() or space_wakes.pending_contact()
                 or last_live is not self._last_live):
             return
@@ -461,14 +508,23 @@ class VisualArrival:
             'visual_contact', input_id, context, fingerprint=primary.fingerprint, snapshot=env['id'],
             ttl=max(float(VISUAL_CONTACT_SECONDS), primary.min_ttl), urgent=primary.urgent,
             scene_scope=(scope['field_stream'], scope['start_seq']) if scope else (),
-            route=primary.route, opportunities=primary.opportunities,
+            route=primary.route, opportunities=primary.opportunities, **self._place_routing(primary),
         )
         pending = getattr(space_wakes, 'pending', None)
         if not isinstance(pending, dict) or getattr(pending.get('visual_contact'), 'description', None) == context:
             if primary.kind == 'watch':
                 self._mark_ready_watch_woken(session_id, primary.raw)
             else:
-                self._mark_field_question_seen(session_id, primary.raw)
+                await asyncio.to_thread(self._mark_field_question_seen, session_id, primary.raw)
+
+    @staticmethod
+    def _defer_place_question(primary, conversation):
+        if primary.kind != 'question' or not (primary.raw or {}).get('place_offer'):
+            return False
+        # A non-urgent question should not occupy the queue during speech or a
+        # pending delivery. Live gestures and interruption reviews are separate.
+        blocked = getattr(conversation, '_autonomous_blocked', None)
+        return bool(callable(blocked) and blocked())
 
     async def _question_focus(self, session_id):
         question, cue, fp = await asyncio.to_thread(self._next_field_question, session_id, mark_seen=False)
@@ -817,7 +873,8 @@ class VisualArrival:
         questions = snapshot.get('questions', ()) if isinstance(snapshot, dict) else ()
         if (check_space and self.space_review.due(scope, environment, dwell=self.space_dwell,
                                                   horizon=self.review_interval, questions=questions)
-                and not space_wakes.pending_contact() and environment['captured'] <= time()):
+                and not space_wakes.pending_contact() and environment['captured'] <= time()
+                and not await asyncio.to_thread(self._field_handles_place, getattr(conversation, 'session_id', ''))):
             space_cue = ('几次独立观察已接成同一处空间。本次想弄清自己身在什么地方。'
                          '把已认出的特征和地点经验对起来。若地点称呼或用途仍影响理解，'
                          '眼前的人也方便回答，顺着正在进行的交往问清。时机不合适可以安静。')
@@ -871,6 +928,9 @@ class VisualArrival:
                 scope = await asyncio.to_thread(self.store._brief_scope, self.subject_id, environment['frame'])
             if session is not self.captures.active or not session.accepting:
                 return
+            if self._defer_place_question(primary, conversation):
+                self.process.note_entry_background(self.subject_id, observation)
+                return
             ttl = VISUAL_CONTACT_SECONDS - max(0., time() - environment['captured'])
             if primary.extend_stale_ttl and ttl <= 0 and time() - environment['captured'] <= 60:
                 ttl = float(VISUAL_CONTACT_SECONDS)
@@ -883,6 +943,7 @@ class VisualArrival:
                 is_urgent = primary.urgent or any(m.urgent for m in merged)
                 watch_urgent = {'urgent': True} if is_urgent else {}
                 routing = dict(route=primary.route, opportunities=primary.opportunities) if primary.route else {}
+                routing.update(self._place_routing(primary, *merged))
                 if returning and conversation and primary.kind == 'instant' and not merged:
                     routing['return_key'] = rkey
                 wakes.offer('visual_contact', envelope.input_id, context,
@@ -900,7 +961,7 @@ class VisualArrival:
                         if item.kind == 'watch' and item.raw is not None:
                             self._mark_ready_watch_woken(sess_id, item.raw)
                         elif item.kind == 'question' and item.raw is not None:
-                            self._mark_field_question_seen(sess_id, item.raw)
+                            await asyncio.to_thread(self._mark_field_question_seen, sess_id, item.raw)
                         elif item.kind == 'space':
                             self.space_review.offered(wakes, envelope.input_id, scope, environment['captured'],
                                                       dwell=self.space_dwell, horizon=self.review_interval)

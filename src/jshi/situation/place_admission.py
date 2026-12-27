@@ -3,7 +3,7 @@
 import json
 import re
 
-from . import field_places, field_protocol, place_evidence, place_segments
+from . import field_places, field_protocol, place_evidence, place_gallery, place_segments
 
 
 def projection(db, subject, row):
@@ -14,6 +14,13 @@ def projection(db, subject, row):
     if owner is not None:
         return owner
     return field_places.current_visit(db, subject, row['session'], row['captured']) or {}
+
+
+def tentative(row, owner):
+    """A pre-ledger recognition is still a guess. A later, explicit assignment supersedes it."""
+    if owner.get('revision'):
+        return owner.get('tentative', False)
+    return bool(row['source'] in place_evidence.VISUAL and json.loads(row['meta']).get('recognized_unit'))
 
 
 def project(meta, owner, source):
@@ -37,9 +44,20 @@ def entry_valid(db, subject, entry):
             return False
         row = db.execute("select source,meta from field_inputs where subject=? and id=?",
                          (subject, ident)).fetchone()
-        if row and row['source'] in place_evidence.VISUAL and place_evidence.withdrawn(
-                db, subject, place_evidence.frame_of(row)):
-            return False
+        if row and row['source'] in place_evidence.VISUAL:
+            owner = place_segments.owner(db, subject, ident) or {}
+            frame = place_evidence.frame_of(row)
+            if owner.get('held') or tentative(row, owner) or place_evidence.withdrawn(db, subject, frame):
+                return False
+            if frame:
+                status = place_segments.frame_status(db, subject, frame, entry['profile'])
+                if status in ('conflict', 'tentative'):
+                    return False
+                if status == 'legacy' and db.execute("""select 1 from field_place_views v join field_profiles p
+                        on p.id=v.profile and p.subject=v.subject and p.active=1
+                        where v.subject=? and v.frame=? and v.profile<>? limit 1""",
+                        (subject, frame, entry['profile'])).fetchone():
+                    return False
     return True
 
 
@@ -67,26 +85,102 @@ def conflict(db, subject, rows, owners):
 
 
 def _frame_owners(db, subject, frame):
-    """Catch repeated imports of a frame under another identifier as well."""
-    return db.execute("""select v.profile,v.frame from field_place_views v join field_profiles p
-        on v.profile=p.id and p.active=1 and p.subject=v.subject
-        where v.subject=? and (v.frame=? or v.frame in
-          (select f.frame from field_frames f join field_frames original
-           on original.hash=f.hash and original.subject=f.subject
-           where f.subject=? and original.frame=?))""", (subject, frame, subject, frame))
+    """Only eligible originals can reserve a view. A guess cannot veto new evidence."""
+    from .place_view_audit import references
+    for row in references(db, subject, same_pixels_as=frame):
+        if not row['reasons'] or row['reasons'] == ['conflicting_owners']:
+            yield row['profile'], row['frame']
+
+
+def _assigned_elsewhere(db, subject, frame, profile):
+    """A redundant photo omitted from retrieval may still have a confirmed owner."""
+    from .place_view_audit import profile_flags
+    for copy, other in db.execute("""select distinct f.frame,a.profile from field_frames original
+            join field_frames f on f.subject=original.subject and f.hash=original.hash and f.frame<>original.frame
+            join field_place_observations o on o.subject=f.subject and o.frame=f.frame
+            join field_place_assignments a on a.revision=(select max(revision) from field_place_assignments
+                where subject=o.subject and input_id=o.input_id)
+            join field_profiles p on p.subject=f.subject and p.id=a.profile and p.active=1 and p.kind='place'
+            where original.subject=? and original.frame=? and a.profile is not ?
+            and p.category!='住宅' and p.anchor not like 'home:%'
+            and not exists(select 1 from field_place_views v where v.subject=f.subject
+                           and v.profile=a.profile and v.frame=f.frame)""", (subject, frame, profile)):
+        if (place_segments.frame_status(db, subject, copy, other) == 'confirmed'
+                and not place_evidence.withdrawn(db, subject, copy)
+                and not profile_flags(db, subject).get(other)):
+            return True
+    return False
+
+
+def _reservation(db, subject, row, profile):
+    frame = place_evidence.frame_of(row)
+    if not frame:
+        return None
+    owners = {other for other, _ in _frame_owners(db, subject, frame)}
+    if owners - {profile} or _assigned_elsewhere(db, subject, frame, profile):
+        place_evidence.queue(db, subject, [row['id']])
+        return 'other'
+    return 'same' if profile in owners else None
 
 
 def duplicate(db, subject, rows, profile):
     """Never transfer the same picture through a second active archive."""
-    for row in rows:
-        frame = place_evidence.frame_of(row)
-        if not frame:
+    return any(_reservation(db, subject, row, profile) == 'other' for row in rows)
+
+
+def arrivals(db, subject, frames):
+    """Pixels may arrive after an answer. Never infer an owner from a neighbouring frame."""
+    if not frames:
+        return
+    for ident, in db.execute("""select input_id from field_place_observations where subject=?
+            and frame in (select value from json_each(?))""", (subject, json.dumps(list(frames)))):
+        owner = place_segments.owner(db, subject, ident)
+        if owner['room'] and not owner['tentative']:
+            supplement(db, subject, owner['room'], [ident])
+
+
+def supplement(db, subject, profile, inputs):
+    """A confirmed view can teach a new angle without inventing a text change.
+
+    Resolve the original again under the journal transaction. The caller supplies
+    observation ids, never a description, a guessed location or a nearby image.
+    """
+    from . import place_recall, place_view_audit
+    unit = field_places.unit(db, subject, profile)
+    if (unit['category'] == '住宅' or unit['anchor'].startswith('home:')
+            or place_view_audit.profile_flags(db, subject).get(profile)):
+        return
+    for ident in inputs:
+        row = db.execute("""select i.id,i.source,i.meta,o.frame from field_inputs i
+            join field_place_observations o on o.input_id=i.id and o.subject=i.subject
+            join field_frames f on f.subject=o.subject and f.frame=o.frame
+            where i.subject=? and i.id=?""", (subject, ident)).fetchone()
+        if not row or not row['frame'] or row['frame'] != place_evidence.frame_of(row):
             continue
-        for other, original in _frame_owners(db, subject, frame):
-            if other != profile and place_segments.frame_eligible(db, subject, original, other):
-                place_evidence.queue(db, subject, [row['id']])
-                return True
-    return False
+        owner = place_segments.owner(db, subject, ident)
+        if (owner['room'] != profile or owner['tentative'] or owner['held']
+                or place_segments.frame_status(db, subject, row['frame'], profile) != 'confirmed'
+                or _reservation(db, subject, row, profile)):
+            continue
+        current = [v for v in place_view_audit.references(db, subject, profile=profile)
+                   if v['profile'] == profile and not v['reasons']]
+        # The text of a previous answer or an inferred place is not a visual cue.
+        meta = dict(sample_frame=row['frame'], tracks=json.loads(row['meta']).get('tracks'))
+        boxes = place_view_audit.frame_boxes(db, subject, [row['frame']])[row['frame']]
+        boxes.update(place_view_audit.track_boxes(meta))
+        if not place_gallery.adds_background(db, subject, row['frame'], boxes, current):
+            continue
+        spare = set()
+        if len(current) >= place_gallery.VIEW_LIMIT:
+            values = place_recall.vector(place_recall.image(db, subject, row['frame']), side=8)
+            if not values:
+                continue
+            spare = place_gallery.overflow([*current, dict(frame=row['frame'], features=values, boxes=boxes)])
+            if row['frame'] in spare:
+                continue
+        place_recall.remember(db, profile, subject, [
+            dict(source=row['source'], meta=json.dumps(meta), text='')])
+        place_gallery.shelve(db, subject, profile, spare)
 
 
 def _existing(db, subject, row, owner):
@@ -141,8 +235,11 @@ def supports(profile, visuals, owners):
                             and json.loads(r['meta']).get('place') == profile['anchor'] for r in visuals))
     # Grouping two citations in a request does not place the second one
     # in the first one's room, even if the camera never disconnected.
-    return all(not (o := owners[r['id']]).get('segment') or o.get('room') == profile['id']
-               for r in visuals)
+    for row in visuals:
+        owner = owners[row['id']]
+        if tentative(row, owner) or owner.get('segment') and owner.get('room') != profile['id']:
+            return False
+    return True
 
 
 def original_text(row):

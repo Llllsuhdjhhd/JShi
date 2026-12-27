@@ -330,7 +330,12 @@ class SubjectTurnMixin:
             if turn.envelope and turn.envelope.visual_snapshot_id:
                 turn.observed_environment = self.vision.store.snapshot(turn.envelope.visual_snapshot_id, subject_id)
             elif not (turn.envelope and turn.envelope.visual_context_fixed):
-                turn.observed_environment = self.vision.store.latest_completed(subject_id)
+                from jshi.situation.place_read import sight_scope
+                if (getattr(self.vision, 'field_organizer', None)
+                        and sight_scope(turn.text) in ('current', 'mixed')):
+                    turn.observed_environment = self.vision.store.latest_sample(subject_id, read_only=True)
+                else:
+                    turn.observed_environment = self.vision.store.latest_completed(subject_id)
         explicit_photo = bool(
             (turn.observed_environment and (
                 turn.observed_environment.get('reason') == 'main_image'

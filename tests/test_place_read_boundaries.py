@@ -26,8 +26,8 @@ def scene():
         'stated_place': '橱柜之家', 'stated_room': '红吊灯房',
         'experience': [{'档案类型': '人物', '称呼': '晓明'},
                        {'档案类型': '地点', '称呼': '红吊灯房', '经验条目': [{'内容': '灯下有地图'}]}],
-        'current_view': [{'frame': 'frame-B', 'source': '慢看', 'captured': t, 'text': '浅木门'}],
-        'earlier_views': [{'frame': 'frame-A', 'source': '慢看', 'captured': t-2, 'text': '窗前书桌'}],
+        'current_view': [{'frame': 'frame-B', 'source': '慢看', 'captured': t, 'text': '浅木门', 'independent': True}],
+        'earlier_views': [{'frame': 'frame-A', 'source': '慢看', 'captured': t-2, 'text': '窗前书桌', 'independent': True}],
     }}
 
 
@@ -136,6 +136,8 @@ def test_split_handoff_does_not_restore_old_observation():
     query = '匠石，现在看到了吗？'
     field = reading(scene(), query)
     old = {'慢看结果': '历史灰帘', '较早采样的快看结果': '过去的柜子',
+           '快看结果': '错配的窗帘', '背景依据': {'范围': '包含本次最新采样'},
+           '待判断的视觉线索': {'观察': '错误的架子'},
            '此前的视觉观察': {'描述': '之前的灯'}, '最新本地检测': {'检出人数': 1}}
     model = Model([entry(front=None), main_preparation()])
     decision = VoiceJEV(model, mode='split', fallback_models=[]).decide_batch(
@@ -144,7 +146,8 @@ def test_split_handoff_does_not_restore_old_observation():
     assert decision.judged and len(model.requests) == 2
     for request in model.requests:
         assert '浅木门' in request.input_text and '检出人数' in request.input_text
-        assert not any(word in request.input_text for word in ('历史灰帘', '过去的柜子', '之前的灯', '红吊灯房'))
+        assert not any(word in request.input_text for word in (
+            '历史灰帘', '过去的柜子', '之前的灯', '红吊灯房', '错配的窗帘', '错误的架子'))
 
 
 def test_hidden_pending_observation_is_not_a_feedback_reference():
@@ -170,7 +173,7 @@ def test_main_visual_description_must_match_exact_sample():
         {'kind': 'image', 'reference': 'frame-B', 'handoff_at': 2}))
     stamp = time()
     visual = {'frame': 'frame-B', 'captured': stamp, 'described_at': stamp, 'description': '木门',
-              'field': {'scene_account': '窗前红灯', 'scene_since': stamp-1}, 'detections': [],
+              'field': {'scene_account': '窗前红灯', 'scene_since': stamp-1, 'independent_view': True}, 'detections': [],
               'analysis': [{'module': 'fixed_room', 'result': {'place': '地图房'}}],
               'environment_experience': {'status': 'candidate', 'place': '窗帘房'}}
     for source in ('frame-A', 'frame-B'):

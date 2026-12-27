@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 import json
 from math import isfinite
 
-from . import field_places, place_segments
+from . import field_places, place_gallery, place_segments
 
 
 def _has(db, table):
@@ -12,6 +12,10 @@ def _has(db, table):
 
 
 def initialize(db):
+    db.execute("create index if not exists field_place_same_pixels on field_frames(subject,hash)")
+    db.execute("create index if not exists field_place_same_frame on field_place_views(subject,frame)")
+    db.execute("""create table if not exists field_place_spare_views(
+        subject text, profile integer, frame text, primary key(subject,profile,frame)) without rowid""")
     db.execute("""create table if not exists field_place_quarantine(
         subject text, profile integer, reason text, primary key(subject,profile,reason))""")
     db.execute("""create table if not exists field_place_view_masks(
@@ -23,10 +27,28 @@ def initialize(db):
     db.execute("""create index if not exists field_view_past_names on field_inputs(
         subject,json_extract(meta,'$.recognized_unit'),json_extract(meta,'$.unit_name'))
         where json_valid(meta) and json_extract(meta,'$.recognized_unit') is not null""")
+    db.execute("""create index if not exists field_view_guess_frame on field_inputs(
+        subject,coalesce(nullif(json_extract(meta,'$.sample_frame'),''),json_extract(meta,'$.evidence[0]')))
+        where json_valid(meta) and json_extract(meta,'$.recognized_unit') is not null
+        and json_extract(meta,'$.recognized_unit')!=''""")
     # The journal adds aliases later on first creation. An empty journal needs no backfill.
     if 'aliases' in {r[1] for r in db.execute('pragma table_info(field_profiles)')}:
         for subject, in db.execute('select distinct subject from field_place_views'):
             preserve_flags(db, subject)
+            compact(db, subject)
+
+
+def compact(db, subject, profile=None):
+    """Persist the bounded selection only on migration or legacy imports."""
+    if not db.execute("""select 1 from field_place_views v where v.subject=? and (? is null or v.profile=?)
+            and not exists(select 1 from field_place_spare_views x where x.subject=v.subject
+                           and x.profile=v.profile and x.frame=v.frame)
+            group by v.profile having count(*)>? limit 1""",
+            (subject, profile, profile, place_gallery.VIEW_LIMIT)).fetchone():
+        return
+    for row in references(db, subject, profile=profile):
+        if row['reasons'] == ['gallery_capacity'] and (profile is None or profile == row['profile']):
+            place_gallery.shelve(db, subject, row['profile'], [row['frame']])
 
 
 def profile_flags(db, subject):
@@ -95,25 +117,67 @@ def frame_boxes(db, subject, frames):
     return boxes
 
 
-def references(db, subject):
+def references(db, subject, *, profile=None, same_pixels_as=None, audit_all=False):
     """Shared eligibility for comparison and read-only audit, including pre-migration snapshots."""
+    scope = ''
+    args = [subject]
+    spare_join, spare_flag = '', '0'
+    if same_pixels_as is None and _has(db, 'field_place_spare_views'):
+        spare_join = """ left join field_place_spare_views x on x.subject=v.subject
+                        and x.profile=v.profile and x.frame=v.frame"""
+        spare_flag = 'x.frame is not null'
+        if not audit_all:
+            # A second legacy owner can reference a shelved frame. Both must
+            # still take part in the conflict check before gallery selection.
+            scope += """ and (x.frame is null or exists(select 1 from field_place_views peer
+                where peer.subject=v.subject and peer.frame=v.frame and peer.profile<>v.profile))"""
+    if profile is not None:
+        # Keep conflicting owners of the same frame visible to this audit.
+        scope += ' and v.frame in (select frame from field_place_views where profile=? and subject=?)'
+        args.extend((profile, subject))
+    if same_pixels_as is not None:
+        # Apply exactly the same eligibility tests to duplicate imports at admission.
+        scope += """ and (v.frame=? or v.frame in
+            (select f.frame from field_frames f join field_frames original
+              on original.hash=f.hash and original.subject=f.subject
+              where f.subject=? and original.frame=?))"""
+        args.extend((same_pixels_as, subject, same_pixels_as))
+    rows = [dict(r) for r in db.execute("""
+        select v.profile,v.frame,v.vector,v.description,p.name,p.anchor,p.parent,p.active,p.category,
+               f.hash,exists(select 1 from field_pixels where hash=f.hash) as available,
+               """ + spare_flag + """ as spare
+        from field_place_views v""" + spare_join + """
+          left join field_profiles p on p.id=v.profile and p.subject=v.subject and p.kind='place'
+          left join field_frames f on f.subject=v.subject and f.frame=v.frame
+        where v.subject=?""" + scope + ' order by v.profile,v.frame', args)]
+    if not rows:
+        return
     flags = profile_flags(db, subject)
     withdrawn = set()
     if _has(db, 'withdrawn_frames'):
         withdrawn = {r[0] for r in db.execute('select frame from withdrawn_frames where subject=?', (subject,))}
-    rows = [dict(r) for r in db.execute("""
-        select v.profile,v.frame,v.vector,v.description,p.name,p.anchor,p.parent,p.active,
-               f.hash,exists(select 1 from field_pixels where hash=f.hash) as available
-        from field_place_views v left join field_profiles p on p.id=v.profile and p.subject=v.subject
-          and p.kind='place' left join field_frames f on f.subject=v.subject and f.frame=v.frame
-        where v.subject=? order by v.profile,v.frame""", (subject,))]
     boxes = frame_boxes(db, subject, (row['frame'] for row in rows))
+    # Before the assignment ledger, a location guessed by a recognizer could
+    # be copied into its own reference set. Read these traces without changing
+    # old records or discarding unrelated, clean views of the same room.
+    guesses = {r[0] for r in db.execute("""select coalesce(nullif(json_extract(meta,'$.sample_frame'),''),
+            json_extract(meta,'$.evidence[0]')) from field_inputs where subject=? and json_valid(meta)
+            and json_extract(meta,'$.recognized_unit') is not null and json_extract(meta,'$.recognized_unit')!=''
+            and source in ('慢看','快看','固定场景')
+            and coalesce(nullif(json_extract(meta,'$.sample_frame'),''),json_extract(meta,'$.evidence[0]'))
+                in (select value from json_each(?))""", (subject, json.dumps([row['frame'] for row in rows])))}
+    accepted = defaultdict(set)
     for row in rows:
         reasons = set(flags.get(row['profile'], ()))
         if not row['active'] or not row['anchor']:
             reasons.add('inactive_or_missing_profile')
-        if not place_segments.frame_eligible(db, subject, row['frame'], row['profile']):
+        if row['category'] == '住宅' or (row['anchor'] or '').startswith('home:'):
+            reasons.add('parent_only')
+        status = place_segments.frame_status(db, subject, row['frame'], row['profile'])
+        if status == 'conflict':
             reasons.add('suspended_or_reassigned')
+        elif status == 'tentative' or status == 'legacy' and row['frame'] in guesses:
+            reasons.add('unverified_attribution')
         if row['frame'] in withdrawn:
             reasons.add('withdrawn')
         elif not row['available']:
@@ -128,14 +192,33 @@ def references(db, subject):
             reasons.add('invalid_vector')
         row['reasons'] = sorted(reasons)
         row['boxes'] = tuple(sorted(boxes[row['frame']]))
-        yield row
+        if not reasons:
+            accepted[row['frame']].add(row['profile'])
+    eligible = defaultdict(list)
+    for row in rows:
+        if not row['reasons'] and len(accepted[row['frame']]) > 1:
+            row['reasons'].append('conflicting_owners')
+        if row.pop('spare'):
+            row['reasons'].append('gallery_capacity')
+        if not row['reasons']:
+            eligible[row['profile']].append(row)
+    # Keep the same bound for a read-only snapshot predating gallery maintenance.
+    # Ownership checks, in contrast, must see every matching original.
+    if same_pixels_as is None:
+        for group in eligible.values():
+            if len(group) > place_gallery.VIEW_LIMIT:
+                excluded = place_gallery.overflow(group)
+                for row in group:
+                    if row['frame'] in excluded:
+                        row['reasons'].append('gallery_capacity')
+    yield from rows
 
 
 def audit(db, subject):
     """Return anonymous, local codes only. A readable image still requires an independent review of attribution."""
     from .place_recall import image, vector
     profiles, frames, pictures, items = {}, {}, {}, []
-    for row in references(db, subject):
+    for row in references(db, subject, audit_all=True):
         profile = profiles.setdefault(row['profile'], f'L{len(profiles) + 1}')
         frame = frames.setdefault(row['frame'], f'F{len(frames) + 1}')
         reasons = row['reasons']

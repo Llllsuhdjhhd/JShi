@@ -90,6 +90,8 @@ class VisionService:
         self.model_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='vision-model')
         self.lock = Lock()
         self.ingress_lock = Lock()
+        self._inspection_lock = Lock()
+        self._last_inspection = None
         self.sample_clocks = {}
         from .archive import ArchiveExperience
         self.archive_experience = ArchiveExperience(self)
@@ -864,6 +866,7 @@ class VisionService:
             check = observed.get('next_check')
             check = check.strip()[:240] if isinstance(check, str) else ''
             field = {'contact': contact,
+                     'independent_view': len(pages) == 1 and observed.get('independent_view') is True,
                      'scene_relation': relation, 'change_degree': within_scene,
                      'previous_frame':compared,
                      'next_check': '' if check.rstrip('。') == '无' else check}
@@ -956,6 +959,12 @@ class VisionService:
                 if field.get('scene_since') is not None:
                     material['observed_since'] = min(material['observed_since'],field['scene_since'])
                 material['原描述'] = description
+                material['independent_view'] = field['independent_view']
+                material['observation_frames'] = [page['frame'] for page in pages]
+                # The ongoing scene can predate every image and note actually
+                # used to produce this observation. Keep both clocks.
+                material['observation_since'] = min(
+                    [pages[0]['captured'], *(note['since'] for note in quick if note.get('since'))])
                 material['scene_relation'] = relation
                 material['place_relation'] = place_relation
                 material['field_stream'] = view.get('field_stream', '')
@@ -1131,6 +1140,27 @@ class VisionService:
         if not self.local_model and not self.store.claim_call(subject):
             raise RuntimeError('视觉模型达到每小时调用上限')
         return self.model.describe(image, question=question)
+
+    def inspect_sample(self, subject, frame, question):
+        """Reuse just one exact, live inspection. Never publish it as a new camera event."""
+        from .store import image_current
+        with self._inspection_lock:
+            sample = self.store.frame(frame, subject)
+            if (self.closed or not self.config.cloud_enabled or not image_current(sample, time())
+                    or not self.store.frame_is_live(subject, frame, sample['capture_id'])):
+                return ''
+            key = (subject, frame, sample['asset'], question[:1000])
+            if self._last_inspection and self._last_inspection[0] == key:
+                return self._last_inspection[1]
+            with background_scope(lambda: not self.closed and image_current(sample, time())
+                                  and self.store.frame_is_live(subject, frame, sample['capture_id']), queue_wait=1.0):
+                result = self.describe_pixels(subject, self.store.image(frame, subject), key[-1])
+            if (not isinstance(result, str) or not result.strip() or self.closed
+                    or not image_current(sample, time())
+                    or not self.store.frame_is_live(subject, frame, sample['capture_id'])):
+                return ''
+            self._last_inspection = (key, result.strip()[:240])
+            return self._last_inspection[1]
 
     def compare_images(self, subject, previous_frame, current_frame):
         if not self.config.cloud_enabled:
@@ -1423,6 +1453,7 @@ class VisionService:
     def close(self):
         with self.ingress_lock, self.lock:
             self.closed = True
+            self._last_inspection = None
             self.submitted_views.clear()
             for item in self.pending.values():
                 self.store.protect(item.frame, False)

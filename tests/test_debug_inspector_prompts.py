@@ -29,9 +29,16 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
 
     from jshi.reflection.thoughts import RecallEvaluationThought
     from jshi.reflection.place_review import PlaceReviewThought
-    from jshi.situation.place_recall import TASK as place_task
-    recognition, = rows['P10-29.5.0']['current']
-    assert recognition['parts'][0]['text'].startswith(place_task)
+    from jshi.situation.place_recall import TASK as place_task, SERIES, recognition_schema
+    recognition, supplement = rows['P10-29.5.0']['current']
+    assert recognition['parts'][0]['text'].splitlines()[0] == place_task
+    assert supplement['parts'][0]['text'].splitlines()[0] == place_task + SERIES
+    assert '当前原图\n同段补图\nL1 参考图1' in supplement['parts'][0]['text']
+    for item, codes in [(recognition, ['未知','L1','L2','L3']), (supplement, ['未知','L1'])]:
+        schema = json.loads(item['parts'][1]['text'])['json_schema']['schema']
+        assert schema['properties']['所在']['enum'] == codes
+        assert schema == recognition_schema(codes[1:])['schema']
+    assert '跨视角' in recognition['condition'] and '人体遮挡' in supplement['condition']
     assert '名称不参与比较' in recognition['condition']
     assert '完整播出' in rows['P10-27.0']['current'][0]['condition']
     assert '本帧所见' in rows['P20-10.0']['current'][0]['condition']
