@@ -235,6 +235,41 @@ def test_arrival_only_deduplicates_greeting_not_late_face_confirmation(coord):
     assert voice.wakeups.audience.identified_object_ids == ('wang',)
 
 
+@pytest.mark.parametrize('heard', ['never', 'before_face', 'after_face'])
+def test_late_face_replaces_unspoken_return_only(coord, heard):
+    from unittest.mock import Mock
+
+    async def run():
+        voice = SimpleNamespace(wakeups=WakeQueue(), session_id='visit', pending_visual_question=None)
+        process = SimpleNamespace(sayhello=coord, note_entry_background=Mock())
+        store = SimpleNamespace(frame_is_live=lambda *args: True, _brief_scope=lambda *args: None)
+        arrival = VisualArrival(process, 's', SimpleNamespace(store=store),
+            SimpleNamespace(active=SimpleNamespace(accepting=True, capture_id='cam')),
+            conversation=lambda: voice, busy=lambda: False, text_wakes=None)
+        since = time()-2
+        field = dict(presence_change='detected', presence_since=since, initiative='有人入镜', contact='有人')
+        env = dict(id='first', frame='first', captured=since, reason='brief_contact', model='local',
+                   description='有人', field=field)
+        await arrival.deliver(env, {'observation_recorded':True, '_return_fallback':True})
+        first, = voice.wakeups.claim()
+        assert first.return_key == arrival._return_key(voice, env)
+        if heard == 'before_face':
+            voice.wakeups.return_started(first.return_key)
+        face = dict(snapshot('wang'), reason='brief_contact', model='local', description='认出小王',
+                    field=dict(field, presence_change='recognized_again', initiative='认出小王'))
+        await arrival.deliver(face, {'observation_recorded':True, 'observation_only':True})
+        if heard == 'after_face':
+            voice.wakeups.return_started(first.return_key)
+        if heard == 'never':
+            second, = voice.wakeups.claim()
+            assert second.snapshot == face['id'] and second.return_key == first.return_key
+        else:
+            assert not voice.wakeups.pending_contact()
+        assert voice.wakeups.audience.identified_object_ids == ('wang',)
+
+    asyncio.run(run())
+
+
 def test_unrelated_ready_watch_does_not_hide_first_greeting(coord):
     from unittest.mock import Mock
 

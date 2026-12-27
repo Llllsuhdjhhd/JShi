@@ -39,7 +39,11 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     assert '知识缺口' in rows['P80-10.0']['review']['advice']
     assert '人工确认' in rows['P80-10.0']['current'][0]['condition']
     assert '快答也重计空闲时间' in recall['current'][0]['condition']
-    archive = rows['P80-70.0']['current'][0]
+    lanes = rows['P80-70.0']['current']
+    assert [x['parts'][0]['text'] for x in lanes] == [
+        field_protocol.ARCHIVE_IDENTITY, field_protocol.ARCHIVE_PERSON,
+        field_protocol.ARCHIVE_PLACE, field_protocol.ARCHIVE_PORTRAIT]
+    archive = rows['P80-70.0']['otherModes'][0]
     assert field_protocol.EXPERIENCE in archive['parts'][0]['text']
     assert '2400 token' in archive['condition']
     assert '介绍人与被介绍人' in archive['condition']
@@ -71,6 +75,12 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
         assert any('上次输出未通过校验' in item['text'] and item['optional'] for item in mode['parts'])
     for mode in (first, combined, native):
         assert any('当面介绍第三人' in part['text'] for part in mode['parts'])
+        assert any('典故不能证明取名动机' in part['text'] for part in mode['parts'])
+        assert '快答不能声称已检索' in mode['condition']
+        assert '静默 1.2 秒' in mode['condition']
+    assert any('内部引文和轨迹核对问题不主动询问' in item['condition']
+               for item in rows['P10-27.0']['current'])
+    assert '分开核对创建者、取名人和取名原因' in rows['P10-35.0']['current'][0]['parts'][0]['text']
     assert '明确指认或记人请求不生成短答' in native['condition']
     assert '待播、播放中或暂停' in first['parts'][0]['text']
     assert '相邻原话' in first['parts'][0]['text']
@@ -197,6 +207,10 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     repair, tracks = rows['P10-29.0']['otherModes']
     assert field_watches.WATCH_EVAL_INSTRUCTION in watch_eval['parts'][0]['text']
     assert '最多六项' in watch_eval['condition']
+    assert '同批地点复核共享 1 秒排队时限' in visual['condition']
+    assert all('未播草稿' in item['condition'] for item in (online_talk, local_talk))
+    assert all('匹配待观察的留心信号' in item['condition'] and '比旧场更长' in item['condition']
+               for item in (visual, history, general, online_talk, local_talk, place))
     assert all('本场已播完的约定回应' in item['condition'] for item in (visual, history, general))
     assert all('上次会话已结束的约定' in item['condition'] for item in (visual, history, general, place))
     assert all('发言归属' in item['condition'] for item in (general, place))
@@ -222,7 +236,7 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     dispute, fallback = rows['P20-65.0']['current']
     assert field_protocol.SLOW in dispute['parts'][0]['text']
     assert json.loads(fallback['parts'][1]['text'])['当时依据'][0]['原描述'] == statement['原描述']
-    _, online_review, local_review = rows['P80-70.0']['current']
+    _, online_review, local_review = rows['P80-70.0']['otherModes']
     for variant in (online_review, local_review):
         assert field_protocol.EXPERIENCE in variant['parts'][0]['text'] and '自身 V 号' in variant['condition']
     review = json.loads(online_review['parts'][1]['text'])

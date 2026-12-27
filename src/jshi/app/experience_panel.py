@@ -57,9 +57,13 @@ def place_catalog(process, subject):
             places.setdefault(key, 0)
     with process.situation._transaction() as db:
         if db.execute("select 1 from sqlite_master where name='field_profiles'").fetchone():
-            for anchor,name in db.execute("select anchor,name from field_profiles where subject=? and kind='place' and active=1",(subject,)):
+            from jshi.situation.field_places import person_names, suspect
+            people = person_names(db, subject)
+            for anchor,name,category in db.execute("select anchor,name,category from field_profiles where subject=? and kind='place' and active=1",(subject,)):
+                if suspect(name, category, people):
+                    continue
                 places.setdefault(anchor,0)
-                names[anchor]=name
+                names[anchor]=name or '未命名空间单元'
     # A grounded unnamed visit remains in the audit trail under its original key.
     for visit, _, _ in process.situation.named_visits(subject):
         places.pop(visit, None)

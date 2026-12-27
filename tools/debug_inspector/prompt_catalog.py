@@ -180,7 +180,7 @@ def fast_thinking(text, docs):
                part('单句点名快答 · System 替换段', system[1] if len(system) > 1 else '', optional=True),
                part('DeepSeek 单句点名快答 · 替换直答顺序示例', system[2] if len(system) > 2 else '', optional=True),
                *additions, retry,
-               condition=playback + '用户先说完、视觉主动提问后开播时，确认 redirect 已让位且通过快答复核后才直答。下列模板展示 DeepSeek。直答时把 front 放在第一项。常规版用对象示范 JSON 开头，单句点名快答版替换为字符串示例，其他模型省略示例。提示词要求先写 front，程序也支持它在其他字段之后出现。直答获准后首句完整即可播，后续逐句追加。结合相邻原话区分补充与新请求。有在途事项时按原条件判断是否修订。许可范围内的简单约定可直接确认。旧播放已结束时，按同一输入的开播回执核对早答，后续新输入仍可打断。已明确向匠石问当前地点但地点未确认时，先查地点经验。介绍第三人或要求记人时交主认知核对。已说完且明确要求停止旧播放并续修同一项时按续修处理。普通语音入口格式错误、尚未开口且材料与预算允许时只重试一次。仍未通过时不自动转主认知。'),
+               condition=playback + '用户先说完、视觉主动提问后开播时，确认 redirect 已让位且通过快答复核后才直答。下列模板展示 DeepSeek。直答时把 front 放在第一项。常规版用对象示范 JSON 开头，单句点名快答版替换为字符串示例，其他模型省略示例。提示词要求先写 front，程序也支持它在其他字段之后出现。普通直答获准后首句完整即可播，后续逐句追加。取名缘由、创建者或“我再想想”等开头等快答正文收齐再核对。结合相邻原话区分补充与新请求。有在途事项时按原条件判断是否修订。许可范围内的简单约定可直接确认。旧播放已结束时，按同一输入的开播回执核对早答，后续新输入仍可打断。已明确向匠石问当前地点但地点未确认时，先查地点经验。介绍第三人或要求记人时交主认知核对。已说完且明确要求停止旧播放并续修同一项时按续修处理。普通语音入口格式错误、尚未开口且材料与预算允许时只重试一次。仍未通过时不自动转主认知。'),
         choice('合并模式',
                part('System', first(fenced(text, r'P10-30\.1\.1 · .*'))),
                part('User', combined_user), face, *additions, retry,
@@ -282,6 +282,9 @@ def current_requests(repo, code, text, overview, docs):
         variants.append(choice(label, part('User · 依次发送', body),
                                part('传输 Schema', first(schema), optional=True), condition=label))
     if variants:
+        if code in ('P10-20.0','P10-22.0'):
+            for branch in variants:
+                branch['condition'] += '。环境场检查摘要只传人物现况，不回灌旧房间陈设'
         if code == 'P10-20.0':
             for branch in variants:
                 branch['condition'] += '。到期的视觉约定可共用静止画面的新采样，默认每项间隔 30 秒，受本机节流限制。多图有可复核的随身物时，按物号对照。双图可提请纠正，末图无法判断时只请求待核。'
@@ -290,6 +293,13 @@ def current_requests(repo, code, text, overview, docs):
                 branch['condition'] += '。画面静止满 30 秒后，快看每 15 秒最多提交一次，五帧窗口保持采样。'
         if code == 'P10-29.0':
             for branch in variants:
+                if any(key in branch['label'] for key in ('合批', '交谈或专项材料', '交谈陈述（', '单条原话解答')):
+                    branch['condition'] += ('。普通批次等 10 秒，仅匹配待观察的留心信号时缩至 6 秒。'
+                                            '首轮和紧急变化可提前。预计超限且比旧场更长时才做一次字数复核')
+                if branch['label'].startswith('视觉'):
+                    branch['condition'] += '。只给地点比对结论，房间陈设须有当时观察。人物轨迹不证明房间。同批地点复核共享 1 秒排队时限。枚举失败时原有重试标明具体栏目和字段'
+                if branch['label'].startswith('交谈'):
+                    branch['condition'] += '。原话按输入去重，内部改答说明与未播草稿不作为对方陈述'
                 if '留心事项进展评估' in branch['label']:
                     branch['condition'] += '。匹配的留心事项每批最多六项，按条件版本复核。静止时也可共用新采样。'
                 elif branch['label'].startswith('交谈陈述（'):
@@ -321,7 +331,14 @@ def current_requests(repo, code, text, overview, docs):
                      '清空旧修订的对象与内容。匠石回复和对方提问不能当作对方确认。')
         online = fenced(text, '回顾旧交谈陈述（在线）')
         local, schema = fenced(text, '回顾旧交谈陈述（本机）')
-        return [choice('增量回顾', part('User · 任务', first(blocks(overview))),
+        lanes = ('身份与地点认定','人物文字经验','空间特征经验','肖像按需选图')
+        triggers = ('只取本条申请候选，介绍人与被介绍人分开，迟到介绍不绑定当前面孔。',
+                    '已确认的 P 档案，纯文字。','L 档案或无名新空间，人物轨迹不能证明房间。',
+                    '仅单人同帧确认证据和有效裁切图，近期已选图则略过。')
+        current = [choice(label, part('任务', first(fenced(text,label))),
+                          condition=trigger+'本机归档预留 2400 token。'+condition)
+                   for label,trigger in zip(lanes,triggers)]
+        return current + [choice('无类别旧格式导入', part('User · 任务', first(blocks(overview))),
                        condition='本机忙于处理现场时让位。跳过已失效的旧随身物说法。待核命名可单独触发，介绍人与被介绍人分开。排除已确认的介绍人，迟到介绍不绑定当前面孔。定时或达到版本批量后按游标回顾。约 1000 字，可略超。本机预留 2400 token，完整 JSON 才进入校验。' + condition),
                 pair('回顾旧交谈陈述（在线）', *online, condition=condition),
                 choice('回顾旧交谈陈述（本机）', part('User · 依次发送', local),
@@ -329,7 +346,9 @@ def current_requests(repo, code, text, overview, docs):
     if code == 'P10-30.0':
         entries = fast_thinking(text, docs)
         for entry in entries:
-            entry['condition'] += '多人同批时逐句核对交谈指向。声音归属待定和语音现场共用的临时身份只可按通用许可快答，不带个人材料或历史。'
+            entry['condition'] += '未完成的发言不登记约定。同一已确认声纹近期直接交谈的入口失败可交主认知复核。直接发言判续听后静默 1.2 秒，只对仍待续听的原话复判一次。新发言优先。待播候选答语供核对，不能算作已播。'
+            entry['condition'] += '已知姓名可直答。创建者、取名原因及旧约定缺证时交主认知核实。快答不能声称已检索或无记录。'
+            entry['condition'] += '须看图核实且本轮没见原图时不抢播。见面招呼的约定仍按普通许可判断。未说完时先续听，单独核对让位。多人同批时逐句核对交谈指向。声音归属待定和语音现场共用的临时身份只可按通用许可快答，不带个人材料或历史。'
         return entries
     rendered = []
     for heading in headings(text):
@@ -341,6 +360,7 @@ def current_requests(repo, code, text, overview, docs):
         branches = fenced(text, '同轮接话与修订')
         interruptions = fenced(text, '语音会话中的近期中断')
         for item in rendered:
+            item['condition'] += '现场人数只取可见记录，已确认的交谈身份与候选视觉归属分开。'
             item['condition'] += '语音会话按需附最近 120 秒内最多两次中断，视觉依据保留当时的观察原文，不推定对方听到。'
             item['condition'] += '此前反思的经验按对象、当轮输入和预算选择。自身经验优先匹配情境短语，正文也可命中。'
             item['parts'].append(part('User · 此前反思的经验', first(fenced(text, '已复核经验的情境取材')), optional=True))
@@ -443,7 +463,7 @@ def current_requests(repo, code, text, overview, docs):
                        part('User · 同一人重新入镜', first(fenced(text, '同一人重新入镜的快速审视')), optional=True),
                        part('System · 等待回应', first(fenced(text, '播完后等对方回应')), optional=True),
                        part('User · 等待回应', last(fenced(text, '播完后等对方回应')), optional=True),
-                       condition='普通视觉审视在用户发言进入判断后让路。在途事项和留心任务单独处理。本轮人脸复核和在途处置分开使用。' + interrupt + '近期原话逐句附发言人、声音归属和语音当时判断。邻近发言须同场且相差不超过两秒。正式回答播完才标已应答，处理中暂不抢答，等待语和撤回不算答完。问候最多附带一项待兑现提醒，须核对版本、时序、同帧身份和隐私。按实际受话人和播完的分段确认。按需附本场已播完的约定回应。同一人连续未见后本帧重新确认，优先审视，无须全画面无人。请对方告知地点后，仍在等回答的前20秒内不重复问地点。')]
+                       condition='内部引文和轨迹核对问题不主动询问。仅有暂不可见或在场未知的旧记录不唤起提问。回场时匿名问候尚未起播，确认帧仍可触发审视。普通视觉审视在用户发言进入判断后让路。在途事项和留心任务单独处理。本轮人脸复核和在途处置分开使用。' + interrupt + '近期原话逐句附发言人、声音归属和语音当时判断。邻近发言须同场且相差不超过两秒。正式回答播完才标已应答，处理中暂不抢答，等待语和撤回不算答完。问候最多附带一项待兑现提醒，须核对版本、时序、同帧身份和隐私。按实际受话人和播完的分段确认。按需附本场已播完的约定回应。同一人连续未见后本帧重新确认，优先审视，无须全画面无人。请对方告知地点后，仍在等回答的前20秒内不重复问地点。')]
     if code == 'P10-36.0':
         items = blocks(overview)[:4]
         return [pair('续修候选待交付', *items[:2]), pair('旧答已交付后核对原话', *items[2:])] if len(items) == 4 else []
@@ -475,7 +495,8 @@ def current_requests(repo, code, text, overview, docs):
         return variants
     if code == 'P10-35.0':
         handoff = documented_pair(text, code)
-        handoff['condition'] = '第一步已选原话但还需补齐交接条件。较晚开播的视觉主动提问已让位且快答获准时跳过本步。同一早答已开播且第一步复核通过时不重复交接。沿用已播回执和受审表达，不重复带入中断列表。简单确认省去过渡语，后句只补充动作或速度时沿用原时机。当前地点依据不足时补上记忆检索意图。'
+        handoff['condition'] = '第一步已选原话但还需补齐交接条件。纯寒暄已获直答许可，或二档接话重复已起播直答的开头且完整答语通过复核时，跳过本步。较晚开播的视觉主动提问已让位且快答获准时跳过本步。同一早答已开播且第一步复核通过时不重复交接。沿用已播回执和受审表达，不重复带入中断列表。简单确认省去过渡语，后句只补充动作或速度时沿用原时机。当前地点依据不足时补上记忆检索意图。'
+        handoff['condition'] += '追问沿用原问题，创建者、取名人和取名原因分别核实。'
         return [handoff]
     if code == 'P60-10.0':
         entries = rendered + [documented_pair(text, code)]
@@ -616,7 +637,7 @@ USAGE = {
     'P80-60.0': '按地点、人物、行程或匠石自身复核经验，决定保留、修订、撤回或跳过。',
     'P80-65.0': '对多条或超阈值经验按需维护对象级 L0–L4 五档视图（5000/2000/800/300/100 字）；单类经验超长期字节预算时由匠石自主决定保留、压缩或退场。',
     'P90-10.0': '点测试首选连接时向所选模型发送固定短句。',
-    'P90-20.0': '启动本机 MLX 时为实际启用的用途预热。同一脚本另起快看 4B，文字前缀只发给 35B。System 取对应用途的固定前缀，User 是一个句号。',
+    'P90-20.0': '启动本机 MLX 时为实际启用的用途预热。同一脚本另起快看 4B，文字前缀只发给 35B。System 取对应用途的固定前缀，快思考同步身份核实与检索权限。User 是一个句号。',
 }
 
 

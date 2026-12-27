@@ -51,8 +51,20 @@ class PlaybackEcho:
         if self.openings and self.openings[-1].reply_id == reply_id and self.openings[-1].end_ms is None:
             self.openings[-1].end_ms = capture_ms
 
-    def possible_recovered_echo(self, row):
-        """Only the speculative ASR branch calls this. Keep independent final packets eligible."""
+    def confirmed_playback_echo(self, row):
+        # Independent finals are stronger than speculative fragments. Require
+        # continuous render coverage with no unexplained near-end speech.
+        if (row.replaces or row.replaces_input_ids or not row.final
+                or row.end_ms - row.start_ms > 1500
+                or sum(c.isalnum() for c in row.text) < 4):
+            return
+        match = self.possible_recovered_echo(row, final=True)
+        if (match and not match['unexplained_mic_ms']
+                and match['echo_evidence_ms'] >= .8 * (row.end_ms - row.start_ms)
+                and match['reference_ms'] >= .6 * (row.end_ms - row.start_ms)):
+            return match
+
+    def possible_recovered_echo(self, row, *, final=False):
         if row.overlap or row.voiceprint_id or row.audio_kind != 'original':
             return
         words = ''.join(c for c in row.text.casefold() if c.isalnum())
@@ -64,7 +76,7 @@ class PlaybackEcho:
             # The room filter covers up to 400 ms. Match the opening itself,
             # never arbitrary earlier text or a phrase later in an unplayed segment.
             onset = row.start_ms - opening.start_ms
-            max_onset = 600 if short_fragment else 400
+            max_onset = 600 if short_fragment or final else 400
             if not -20 <= onset <= max_onset or row.end_ms - opening.start_ms > 3000:
                 continue  # Only short opening fragments are ambiguous enough to defer.
             if opening.end_ms is not None and row.end_ms > opening.end_ms + 400:
@@ -76,7 +88,8 @@ class PlaybackEcho:
                 continue
             frames = [f for f in self.render_evidence if opening.start_ms <= f[0] < row.end_ms
                       and f[0] >= row.start_ms - 400]
-            rendered = sum(f[1] for f in frames if opening.end_ms is None or f[0] < opening.end_ms)
+            rendered = sum(f[1] for f in frames if (not final or f[0]+20 > row.start_ms)
+                           and (opening.end_ms is None or f[0] < opening.end_ms))
             coherent = sum(f[2] for f in frames if f[0]+20 > row.start_ms)
             near = sum(f[3] for f in frames if f[0]+20 > row.start_ms)
             max_near = 3 if short_fragment else 5
@@ -121,7 +134,10 @@ class PlaybackEcho:
         samples = array('h', pcm)
         if not samples:
             return None
-        if sum(v*v for v in samples) >= (.02 * 32768)**2 * len(samples):
+        # A loud residual coherent with the rendered speaker is not a
+        # second speaker. Preserve double-talk and native-AEC near speech.
+        echo_only = self.tail and self.path.echo_evidence > 0 and not self.path.unexplained_mic
+        if not echo_only and sum(v*v for v in samples) >= (.02 * 32768)**2 * len(samples):
             self.quiet = 0
             self.loud += len(samples)
             if not self.speech or (self.speech == 'short' and self.loud >= 6400):

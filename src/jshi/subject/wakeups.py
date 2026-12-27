@@ -17,6 +17,7 @@ class WakeSignal:
     urgent: bool = False
     route: str = ""
     opportunities: tuple = ()
+    return_key: tuple = ()
 
 class WakeQueue:
     def __init__(self, *, clock=monotonic, seconds=None, notify=None):
@@ -33,6 +34,7 @@ class WakeQueue:
         self.audience_at = 0.
         self.last_fingerprints = {}
         self.recent_contacts = {}
+        self.last_spoken_return = ()
         self.quiet_rounds = 0
 
     @property
@@ -50,9 +52,11 @@ class WakeQueue:
             self.pending.pop('visual_contact')
 
     def offer(self, source, key, description, *, fingerprint=None, snapshot="", ttl=0., scene_scope=(), review_anchor="",
-              presence_change=False, urgent=False, route="", opportunities=()):
+              presence_change=False, urgent=False, route="", opportunities=(), return_key=()):
         # Evidence itself stays in shared scene; this is only a wakeup marker.
         now = self.clock()
+        if return_key and return_key == self.last_spoken_return:
+            return
         previous = self.pending.get(source)
         pending = previous and (not previous.expires or now < previous.expires)
         if (source == 'visual_contact' and pending and previous.urgent and previous.presence_change
@@ -73,7 +77,7 @@ class WakeQueue:
                 first_snapshot = previous.first_snapshot
         self.pending[source] = WakeSignal(source, key, description, snapshot, now+ttl if ttl else 0.,
                                           first_snapshot, scene_scope, review_anchor, presence_change, urgent,
-                                          route, opportunities)
+                                          route, opportunities, return_key)
         if source != 'timer':
             self.quiet_rounds = 0
             self.pending.pop("timer", None)
@@ -116,6 +120,15 @@ class WakeQueue:
     def pending_contact(self):
         signal = self.pending.get('visual_contact')
         return signal if signal and not signal.review_anchor and self.clock() < signal.expires else None
+
+    def return_started(self, key):
+        """A later face can replace an unspoken detection, never a heard greeting."""
+        if not key:
+            return
+        self.last_spoken_return = key
+        pending = self.pending_contact()
+        if pending and pending.return_key == key:
+            self.cover_contact(pending)
 
     def cover_contact(self, signal):
         if signal is not None and self.pending_contact() is signal:

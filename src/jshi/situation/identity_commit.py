@@ -171,37 +171,32 @@ def _apply_person(db, repo, claim, decision, codes, *, bind_face, acquaintance, 
 
 
 def _apply_place(db, claim, decision, codes):
+    from . import field_places as units
     places = codes.get('places') or {}
-    if decision.get('决定') == '新建':
-        anchor = 'unit-' + new_object_id()
-        name = (decision.get('写法') or claim.get('name') or '').strip()
-        row = db.execute(
-            '''insert into field_profiles(subject,kind,anchor,name,category,relation,aliases,active)
-               values(?,?,?,?,?,?,?,1)''',
-            (claim['subject'], 'place', anchor, name, '场所', '', '[]'),
-        )
-        profile_id = row.lastrowid
-    else:
-        chosen = places.get(decision.get('档案')) or {}
-        profile_id = chosen.get('id')
-        if not profile_id:
-            raise ValueError('对应已有的地点单元不存在。')
-        current = db.execute('select name, aliases from field_profiles where id=?', (profile_id,)).fetchone()
-        aliases = _loads(current['aliases'], [])
-        old = current['name']
-        name = (decision.get('写法') or claim.get('name') or old).strip()
-        if old and old != name and old not in aliases:
-            aliases.append(old)
-        db.execute('update field_profiles set name=?, aliases=? where id=?', (name, pack(aliases), profile_id))
-    for code in decision.get('并入') or []:
-        child = places.get(code) or {}
-        if child.get('id') and child['id'] != profile_id:
-            db.execute('update field_profiles set parent=? where id=?', (profile_id, child['id']))
-    parent_code = decision.get('上级') or ''
-    if parent_code not in ('', '无', '新'):
-        parent = places.get(parent_code) or {}
-        if parent.get('id'):
-            db.execute('update field_profiles set parent=? where id=?', (parent['id'], profile_id))
+    subject = claim['subject']
+    evidence = _loads(claim.get('evidence'), {}) or {'claim': claim['id']}
+    name = (decision.get('写法') or claim.get('name') or '').strip()
+    db.execute('savepoint naming')
+    try:
+        if decision.get('决定') == '新建':
+            profile_id = units.new_unit(db, subject, category='场所')
+        else:
+            profile_id = (places.get(decision.get('档案')) or {}).get('id')
+        parent = decision.get('上级')
+        parent_id = None
+        if parent not in ('', None, '无', '新'):
+            parent_id = units.unit(db, subject, (places.get(parent) or {}).get('id'))['id']
+        relation = {'别名': 'alias', '外号': 'alias', '纠正': 'correction'}.get(claim.get('name_kind'), 'name')
+        units.bind(db, subject, profile_id, name, evidence, parent=parent_id,
+                   relation=relation, source=claim['source'])
+        for code in decision.get('并入') or []:
+            child = (places.get(code) or {}).get('id')
+            units.bind(db, subject, child, '', evidence, parent=profile_id, relation='inside')
+    except Exception:
+        db.execute('rollback to naming')
+        raise
+    finally:
+        db.execute('release naming')
     return {'profile_id': profile_id}
 
 

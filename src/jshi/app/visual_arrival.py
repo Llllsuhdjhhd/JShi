@@ -88,8 +88,8 @@ class VisualArrival:
         self._last_live = None
         self._greeted_sessions = set()
         self._first_person_seen = ('', 0.0)
-        # Short return-greeting window: coalesce YOLO 'detected' with imminent face confirmation
-        # so a single return fires fast-thinking at most once.
+        # Coalesce imminent face confirmation. Late confirmation may rescue
+        # an anonymous review that never made it to playback.
         self._return_window = None
         self._dispatched_returns = {}
         # Each open field question wakes a review at most once per text revision per session.
@@ -111,14 +111,10 @@ class VisualArrival:
                 return True
         organizer = getattr(self.visual, 'field_organizer', None)
         if organizer is not None and session_id:
-            from jshi.situation.field_journal import facts as field_facts
+            from jshi.situation.field_journal import facts as field_facts, visible_person
             with organizer.store._transaction() as db:
                 rows = field_facts(db, self.subject_id, session_id)
-            if any(
-                r.get('kind') == '人物现况'
-                and json.loads(r.get('details') or '{}').get('在场') != '确认离场'
-                for r in rows
-            ):
+            if any(visible_person(r) for r in rows):
                 return True
         return False
 
@@ -324,6 +320,11 @@ class VisualArrival:
             ))
         return items
 
+    @staticmethod
+    def _question_key(question):
+        return ((question.get('owner') or '').strip(),
+                (question.get('text') or '').strip().rstrip('？?。'))
+
     def _mark_field_question_seen(self, session_id, question):
         if not session_id or not question:
             return
@@ -334,21 +335,16 @@ class VisualArrival:
         if session != session_id or isinstance(seen, set):
             seen = {fid: '' for fid in seen} if session == session_id and isinstance(seen, set) else {}
             self._woken_field_questions = (session_id, seen)
-        seen[question['id']] = q_text
+        seen[question['id']] = (self._question_key(question), question.get('captured') or 0)
 
     def _next_field_question(self, session_id, *, mark_seen=True):
         organizer = getattr(self.visual, 'field_organizer', None)
         if organizer is None or not session_id:
             return (None, '', '')
-        from jshi.situation.field_journal import facts as field_facts
+        from jshi.situation.field_journal import facts as field_facts, internal_question, visible_person
         with organizer.store._transaction() as db:
             rows = field_facts(db, self.subject_id, session_id)
-        present_people = [
-            r for r in rows
-            if r.get('kind') == '人物现况'
-            and json.loads(r.get('details') or '{}').get('在场') != '确认离场'
-        ]
-        if not present_people:
+        if not any(visible_person(r) for r in rows):
             return (None, '', '')
         session, seen = getattr(self, '_woken_field_questions', ('', {}))
         if session != session_id:
@@ -357,17 +353,27 @@ class VisualArrival:
         elif isinstance(seen, set):
             seen = {fid: '' for fid in seen}
             self._woken_field_questions = (session_id, seen)
+        # The organizer may replace the row while keeping the same open
+        # question. Do not suppress the same words in a later encounter.
+        def already_seen(row):
+            key, at = self._question_key(row), row.get('captured') or 0
+            for fid, previous in seen.items():
+                if previous and previous[0] == key and (
+                        fid == row['id'] or at and previous[1] and abs(at - previous[1]) <= VISUAL_CONTACT_SECONDS):
+                    return True
+            return False
+
         fresh = [
             r for r in sorted(rows, key=lambda r: (r.get('captured') or 0, r.get('id') or 0), reverse=True)
             if r.get('kind') == '疑问' and (r.get('text') or '').strip()
-            and seen.get(r['id']) != (r.get('text') or '').strip()
+            and not internal_question(r) and not already_seen(r)
         ]
         if not fresh:
             return (None, '', '')
         question = fresh[0]
         q_text = (question.get('text') or '').strip()
         if mark_seen:
-            seen[question['id']] = q_text
+            self._mark_field_question_seen(session_id, question)
         owner = (question.get('owner') or '').strip()
         gap = (question.get('gap') or '').strip()
         payload = {
@@ -676,7 +682,10 @@ class VisualArrival:
                         self._return_window = {'key': rkey, 'task': task}
                         return
                     self._cancel_return_window()
-                    self._mark_return_dispatched(rkey)
+                    # Voice may still be waiting for a model, or discard a stale
+                    # image. Only the player can confirm the anonymous greeting.
+                    if conversation_now is None or self._face_identity_state(environment)[0] == 'confirmed':
+                        self._mark_return_dispatched(rkey)
                 elif presence_change == 'recognized_again':
                     win = getattr(self, '_return_window', None)
                     dispatched = getattr(self, '_dispatched_returns', None) or {}
@@ -684,7 +693,8 @@ class VisualArrival:
                         # Face confirmed within the return window: cancel fallback and fire immediately.
                         self._cancel_return_window()
                         self._mark_return_dispatched(rkey)
-                    elif (monotonic() - dispatched.get(rkey, -1e9)) < VISUAL_CONTACT_SECONDS:
+                    elif (getattr(getattr(conversation_now, 'wakeups', None), 'last_spoken_return', ()) == rkey
+                          or (monotonic() - dispatched.get(rkey, -1e9)) < VISUAL_CONTACT_SECONDS):
                         # Keep the later face evidence and targeted reminders, not a second greeting.
                         already_greeted = True
                     else:
@@ -780,6 +790,7 @@ class VisualArrival:
             candidates.append(FocusItem(
                 kind='instant', priority=100, text=instant_text, fingerprint=instant_fp,
                 urgent=bool(returning), presence_change=bool(presence),
+                allow_observation_only=returning and presence == 'recognized_again',
             ))
 
         if independent and not already_greeted and space_wakes is not None and self.space_review.due(
@@ -855,6 +866,8 @@ class VisualArrival:
                 is_urgent = primary.urgent or any(m.urgent for m in merged)
                 watch_urgent = {'urgent': True} if is_urgent else {}
                 routing = dict(route=primary.route, opportunities=primary.opportunities) if primary.route else {}
+                if returning and conversation and primary.kind == 'instant' and not merged:
+                    routing['return_key'] = rkey
                 wakes.offer('visual_contact', envelope.input_id, context,
                             fingerprint=primary.fingerprint, snapshot=environment['id'], ttl=ttl,
                             **routing, **transition, **watch_urgent,

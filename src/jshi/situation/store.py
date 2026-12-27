@@ -356,6 +356,12 @@ class SituationStore:
                 latest=c.execute("select meta from field_inputs where subject=? and session=? and source in ('慢看','固定场景') and done=1 order by captured desc,id desc limit 1",(subject_id,session_id)).fetchone()
                 m=json.loads(latest[0]) if latest else {}
                 anchors = [('place',v) for v in (m.get('place'),m.get('recognized_unit')) if v]+[('person',p) for p in people] + [('place',p) for p in places]
+                from .field_places import current_visit
+                if visit := current_visit(c, subject_id, session_id, now):
+                    anchors = [('person', p) for p in people]
+                    if visit['room_anchor']:
+                        anchors.append(('place', visit['room_anchor']))
+                    anchors.append(('place', 'home:' + visit['speaker']))
                 environment['field_state']['experience'] = recall(c,subject_id,anchors)
             if visual_initiative and 'environment_material' in environment:
                 environment['environment_material'] = [r for r in environment['environment_material'] if r['session']==session_id]

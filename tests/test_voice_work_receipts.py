@@ -20,6 +20,81 @@ class FirstSynthesisFails(FakeCloud):
             yield part
 
 
+@pytest.mark.parametrize('outcome', ['noise', 'semantic_pause', 'replacement'])
+def test_sustained_phone_interruption_only_resumes_its_own_temporary_pause(process, outcome):
+    async def run():
+        messages = []
+        async def send(message):
+            messages.append(message)
+        c = VoiceConversation(process, 'stone', FakeCloud(), send)
+        try:
+            c.entry_scheduler.schedule.asr_wait_s = .01
+            old = c.delivery.begin('说到一半。', 'lux')
+            c.delivery.acknowledge(old.reply_id, 0, 'started')
+            await c.phone_speech(True)
+            assert old.state == 'paused' and not old.reviewed_pause
+            await c.phone_speech(False)
+            if outcome == 'semantic_pause':
+                await c.apply_reviewed_playback(old.reply_id, 'pause')
+            elif outcome == 'replacement':
+                c.delivery.stop()
+                new = c.delivery.begin('下一句。', 'lux')
+                c.delivery.pause()
+            await asyncio.wait_for(c._phone_pause_task, 1)
+            controls = [m['type'] for m in messages if m['type'] in {'pause', 'resume', 'stop'}]
+            assert controls == (['pause', 'resume'] if outcome == 'noise' else ['pause'])
+            if outcome == 'noise':
+                assert old.state == 'playing' and old.current == 0
+            elif outcome == 'replacement':
+                assert new.state == 'paused'
+            else:
+                assert old.state == 'paused' and old.reviewed_pause
+        finally:
+            await c.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['queued', 'playing', 'watch'])
+def test_idle_speech_yields_to_real_answer_without_stopping_reminders(process, case):
+    from jshi.subject.wakeups import WakeSignal
+    from time import monotonic
+
+    async def run():
+        messages = []
+        async def send(message):
+            messages.append(message)
+        c = VoiceConversation(process, 'stone', FakeCloud(), send)
+        try:
+            key = (c.epoch, 1)
+            batch = (WakeSignal('timer', 'timer', '交谈间隙'),)
+            envelope = c._initiative_for_wakes(batch)
+            c.wake_batches[envelope.input_id] = (batch, (), '')
+            metrics = {}
+            c._tag_initiative(envelope, metrics, passive=True)
+            c.voice_timings[key] = (monotonic(), metrics)
+            if case == 'watch':
+                c._watch_turns[key] = {}
+            if case == 'queued':
+                c.last_input_at = monotonic() + .01
+            await c._start_plan((ResponseItem('verbal', '接着聊吗？'),), 'lux', c.epoch, key)
+            if case == 'queued':
+                assert key in c.retired_turns and not c.delivery.current
+                return
+            old = c.delivery.current
+            c.delivery.acknowledge(old.reply_id, 0, 'started')
+            new = (c.epoch, 2)
+            c.reply_input_ids[new] = ['new-question']
+            await c._start_plan((ResponseItem('verbal', '我看到了。'),), 'lux', c.epoch, new)
+            if case == 'watch':
+                assert old.state == 'playing' and c.pending_plans
+            else:
+                assert old.state == 'stopped' and not c.pending_plans
+                assert c.delivery.current.texts == ('我看到了。',)
+        finally:
+            await c.close()
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('outcome', ['full', 'partial', 'failed', 'wait'])
 def test_incoming_followup_and_older_answer_share_one_delivery_owner(process, outcome):
     async def run():

@@ -59,6 +59,22 @@ def test_transport_reports_new_then_reused_connection(pool):
     assert len(FakeConnection.opened) == 1
 
 
+def test_field_traces_separate_watch_budget_and_schema_retries(monkeypatch):
+    rows = []
+    monkeypatch.setattr(call_log, '_log', type('Log', (), {'write':rows.append})())
+    with call_log.field_trace(dispatch=17):
+        with call_log.field_trace(schema='environment_field', budget_review=True):
+            with call_log.field_trace(schema_retry=True):
+                call_log.record({})
+        with call_log.field_trace(schema='field_watch_evaluation'):
+            call_log.record({})
+    call_log.record({})
+    assert rows[0]['field_budget_review'] and rows[0]['field_schema_retry']
+    assert rows[1]['field_dispatch_id'] == rows[0]['field_dispatch_id'] == 17
+    assert not rows[1]['field_budget_review'] and rows[1]['field_schema'] == 'field_watch_evaluation'
+    assert set(rows[2]) == {'at_ms'}
+
+
 def test_reused_socket_takes_the_next_routes_timeout(pool):
     call()
     observed = []
@@ -66,19 +82,19 @@ def test_reused_socket_takes_the_next_routes_timeout(pool):
     response = http_pool.urlopen(http_pool.Request('https://api.deepseek.com/chat/completions', data=b'{}'), timeout=45)
     response.read()
     response.close()
-    assert observed == [45, 3.0, 45] and FakeConnection.opened[0].timeout == 45
+    assert observed == [45] and FakeConnection.opened[0].timeout == 45
     response = http_pool.urlopen(http_pool.Request('https://api.deepseek.com/chat/completions', data=b'{}'), timeout=7)
     response.read()
     response.close()
-    assert observed == [45, 3.0, 45, 7, 3.0, 7] and FakeConnection.opened[0].timeout == 7
+    assert observed == [45, 7] and FakeConnection.opened[0].timeout == 7
 
 
 @pytest.mark.parametrize('method,phase,limit,tries', [
-    ('connect', 'connect', 7, 1), ('request', 'request_send', 7, 1),
+    ('connect', 'connect', 7, 2), ('request', 'request_send', 7, 1),
     ('getresponse', 'response_headers', 2, 1), ('getresponse', 'response_headers', 3, 1),
-    ('getresponse', 'response_headers', 7, 2),
+    ('getresponse', 'response_headers', 7, 1),
 ])
-def test_open_timeout_retries_only_a_shortened_header_wait(pool, monkeypatch, method, phase, limit, tries):
+def test_deepseek_does_not_replay_a_sent_request_on_timeout(pool, monkeypatch, method, phase, limit, tries):
     from jshi.models.routing import ProviderTimeout
     records = []
     monkeypatch.setattr(call_log, 'record', records.append)
@@ -97,9 +113,37 @@ def test_open_timeout_retries_only_a_shortened_header_wait(pool, monkeypatch, me
     assert records[0]['error_phase'] == phase and records[0]['failed_stage_ms'] >= 0
     assert records[0]['reused'] == (method != 'connect' and tries == 1)
     assert records[0]['stale_retry'] == (tries == 2)
-    if tries == 2:
-        assert records[0]['first_attempt_reused'] is True
-        assert records[0]['first_attempt_cut'] == 'headers_deadline'
+    if method == 'connect':
+        assert records[0]['first_attempt_cut'] == 'connect_deadline'
+        assert records[0]['send_attempts'] == 0
+
+
+@pytest.mark.parametrize('reuse', [False, True])
+@pytest.mark.parametrize('disconnect', [False, True])
+def test_deepseek_waits_for_slow_headers_but_reconnects_on_disconnect(pool, monkeypatch, reuse, disconnect):
+    import http.client
+    if reuse:
+        call()
+    waits = []
+    def connect(conn):
+        conn.sock = io.BytesIO()
+        conn.sock.settimeout = lambda v: setattr(conn, 'wait', v)
+    if reuse:
+        connect(FakeConnection.opened[0])
+    def response(conn):
+        waits.append(conn.wait)
+        if conn.wait < 3.5:
+            raise TimeoutError()
+        if disconnect and len(waits) == 1:
+            raise http.client.RemoteDisconnected()
+        return FakeResponse(b'{"choices":[{"message":{"content":"ok"}}]}')
+    monkeypatch.setattr(FakeConnection, 'connect', connect)
+    monkeypatch.setattr(FakeConnection, 'getresponse', response)
+    endpoint = 'https://api.deepseek.com' if reuse else 'https://gateway.example'
+    model = ProviderModel({'protocol':'chat','label':'测试','api_key':'test','endpoint':endpoint},
+                          'vendor/deepseek-v4-flash', timeout=7)
+    model.chat([{'role':'user','content':'文字'}])
+    assert waits == ([7, 7] if disconnect else [7])
 
 
 def test_chinese_payload_is_compact_utf8_and_preserves_arbitrary_text():

@@ -117,6 +117,13 @@ class RecoveryIntake:
     def final_owns(self, start, end):
         return end > start and any(a <= start and end <= b for a, b in self.final_scopes)
 
+    def claim_playback_echo(self, start, end):
+        """Block later speculative ASR of just this echo, never a main-stream correction."""
+        if end <= start or self.covered_fraction(start, end) > 0:
+            return False
+        self.final_scopes.append((start, end))
+        return True
+
     def note_interim(self, transcript):
         """Keep the latest word-timed partial text from the main stream."""
         if transcript.final or not transcript.words:

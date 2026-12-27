@@ -529,7 +529,17 @@ def test_field_batch_uses_fast_watch_window_and_enum_coercion(tmp_path):
         job, delay = field_batch.choose(db, 113.0)
         assert job is None and abs(delay - (field_batch.WINDOW - 3.0)) < 0.01
 
-    # With active 留心中 watch -> due exactly at the configured WATCH_WINDOW.
+    # An unrelated dialogue watch must not speed up every camera batch.
+    with store._transaction(write=True) as db:
+        watches.apply_actions(
+            db, 'stone', 'visit',
+            [{'操作':'新增', '要做的事':'告知结论', '触发条件':'聊到约定', '关注信号':['对话']}],
+            origin='快思考', now=110.0,
+        )
+        job, delay = field_batch.choose(db, 113.0)
+        assert job is None and delay == field_batch.WINDOW - 3.0
+
+    # With a matching visual watch -> due exactly at the configured WATCH_WINDOW.
     with store._transaction(write=True) as db:
         watches.apply_actions(
             db, 'stone', 'visit',

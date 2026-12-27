@@ -8,6 +8,24 @@ from time import time
 
 _log = None
 _voice_trace = ContextVar('model_call_voice_trace', default=None)
+_field_trace = ContextVar('model_call_field_trace', default=None)
+
+
+@contextmanager
+def field_trace(*, dispatch=None, schema=None, budget_review=False, schema_retry=None):
+    """Distinguish several field calls within one dispatch without logging their contents."""
+    fields = dict(_field_trace.get() or {})
+    if dispatch is not None:
+        fields['field_dispatch_id'] = dispatch
+    if schema is not None:
+        fields.update(field_schema=schema, field_budget_review=budget_review, field_schema_retry=False)
+    if schema_retry is not None:
+        fields['field_schema_retry'] = schema_retry
+    token = _field_trace.set(fields)
+    try:
+        yield
+    finally:
+        _field_trace.reset(token)
 
 
 @contextmanager
@@ -50,4 +68,4 @@ def record(row: dict) -> None:
     log = _log
     if log is None:
         return
-    log.write({'at_ms': round(time() * 1000), **(_voice_trace.get() or {}), **row})
+    log.write({'at_ms': round(time() * 1000), **(_voice_trace.get() or {}), **(_field_trace.get() or {}), **row})

@@ -29,10 +29,30 @@ def current_place_question(text, names=()):
     return bool(_PLACE_QUESTION.fullmatch(words))
 
 
+# The entry model has no search tool. Inspect its proposed speech, never
+# classify a user's topic by matching a name or a question word.
+_RECORD_CLAIM = re.compile(
+    r'我(?:这边|这里|这儿)?(?:确实|也|还|并|暂时|目前|刚才)?'
+    r'(?:没(?:有)?(?:查到|找到)?|找不到|查不到)(?:可靠|相关|明确|任何|这方面)?的?记录(?!功能)'
+    r'|(?:^|[，。！？,\s]|我(?:这边|这里)?的)(?:记录|档案)(?:里|中|上)?(?:并|确实|也)?'
+    r'(?:没有|没(?:写|记载|提到|记下|留下|显示|注明)|未(?:写明|记载|提到))'
+    r'|我(?:刚才|刚刚|已经|刚|也)?(?:查|翻|检索)(?:了|过)(?:一下)?(?:我的|相关的?)?(?:记录|档案|记忆|历史)'
+)
+
+
+def unverified_record_claim(text):
+    """Reject an unsupported search receipt, not an attributed quotation."""
+    return bool(_RECORD_CLAIM.search(re.sub(r'“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"', '', text or '')))
+
+
 _VISUAL_GROUNDING = re.compile(
     r'(?:'
-    r'(?:周围|旁边|身后|背后|屋里|房间里?|这间房|这个房间|墙上|桌上|天花板|头顶|门口|镜头里|画面里|图[片里]|照片里|屏幕里)'
-    r'|(?:(?:现在|此刻|刚才|到底)?(?:看到|看见|看得见|看得到|认得|认出)(?:了)?(?:吗|没有|啥|什么|这里|这儿|我|他|她))'
+    r'(?:看清|看得清|看不清|看得到|看得出)(?:楚|了)?(?:我|他|她|脸|表情|吗|没)'
+    r'|(?:我|他|她)(?:的|是)?(?:眼睛|眼皮|单眼皮|双眼皮|表情|脸色).{0,14}(?:有没|还是|吗|什么|怎样|怎么样)'
+    r'|(?:看到不|看到了没|看得清不)$'
+    r'|(?:周围|旁边|身后|背后|屋里|房间里?|这间房|这个房间|墙上|桌上|天花板|头顶|门口|镜头里|画面里|图[片里]|照片里|屏幕里)'
+    r'|(?:(?:现在|此刻|刚才|到底)?(?:看到|看见|看得见|看得到|认出)(?:了)?(?:吗|没有|啥|什么|这里|这儿|我|他|她))'
+    r'|认得(?:这里|这儿|他|她)'
     r'|(?:(?:你|帮我)?(?:看看|看一下|瞧瞧|看一眼)(?:我|这里|这儿|周围|后面|前面|手里|脸上|这个|那个|画面|照片|图片))'
     r'|(?:(?:我|他|她)(?:手里|脸上|头上|身上|现在)(?:拿|戴|穿|做|是|有).{0,6}(?:什么|啥|吗|样|表情|动作|颜色))'
     r'|(?:什么表情|表情是什么|什么颜色|长什么样|这是什么(?:东西|地方|房间|字|图|照片))'
@@ -52,6 +72,10 @@ def requires_visual_grounding(text, names=()):
         if isinstance(name, str) and name and words.startswith(name):
             words = words[len(name):]
             break
+    # A future action conditional on seeing a person does not ask for a
+    # judgement about the image. Keep other visual questions in the same turn.
+    words = re.sub(r'(?:看见|看到|认出)我(?:时|以后|之后|的时候)?(?:你)?(?:就|要|请|能不能|记得|直接|先|马上|立刻)*'
+                   r'(?:跟我|和我|向我)?(?:打(?:个)?招呼|问好|提醒我|叫我)', '', words)
     return bool(_VISUAL_GROUNDING.search(words))
 
 

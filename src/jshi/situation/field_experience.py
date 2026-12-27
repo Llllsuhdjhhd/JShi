@@ -1,20 +1,20 @@
-"""Incremental, sourced person and place experience. The cursor and changes commit together."""
+"""Independent identity decisions, text review and portrait selection over durable per-change jobs."""
 
 import json
 import re
+import sqlite3
 from uuid import uuid4
-from . import place_recall
+from . import field_archive as archive, field_places, field_protocol as protocol, place_recall
 from time import time
 from datetime import datetime
 
 from .field_journal import pack, speaker_words, statement_speaker
-from .field_protocol import EXPERIENCE, TRACK_KIND, checked, experience_schema
+from .field_protocol import EXPERIENCE, checked, experience_schema
 
 PLACE_LIMIT = 100
 REVIEW_SECONDS = 600
 REVIEW_VERSIONS = 10
 REVIEW_BATCH_LIMIT = 12
-PER_VERSION_LIMIT = 5
 FIELD_PERSON_CATEGORIES = frozenset({'身份与肖像', '活动与习惯', '概况'})
 GENERIC_PLACE_NAMES = frozenset({
     '白墙室内空间', '白墙室内', '室内空间', '室内房间', '室内近景', '室内场所',
@@ -47,7 +47,7 @@ def profile_warnings(db):
             reason = '人物称呼为程序占位语'
         elif row['kind'] == 'place' and _base_label(row['category']) in PERSON_CATEGORIES:
             reason = '地点使用人物类别'
-        elif row['kind'] == 'place' and is_generic_or_person_place(row['name']):
+        elif row['kind'] == 'place' and row['name'] and is_generic_or_person_place(row['name']):
             reason = '描述性地点，需核对实际范围'
         else:
             continue
@@ -55,7 +55,7 @@ def profile_warnings(db):
 
 
 def due(db, now):
-    return db.execute(
+    return archive.due(db) or db.execute(
         """select v.subject,min(v.created) as first,count(*) as n
         from field_versions v left join field_review_cursor c on c.subject=v.subject
         where v.version>coalesce(c.version,0) group by v.subject
@@ -65,6 +65,8 @@ def due(db, now):
 
 
 def active_profiles(db, subject):
+    from .field_places import person_names, suspect
+    names = person_names(db, subject)
     return [
         dict(r)
         for r in db.execute(
@@ -76,6 +78,7 @@ def active_profiles(db, subject):
         from field_profiles p where subject=? and active=1 order by id''',
             (subject,),
         )
+        if r['kind'] != 'place' or not suspect(r['name'], r['category'], names)
     ]
 
 
@@ -167,8 +170,10 @@ def place_corrections(db, subject, unit, at):
 
 
 def recall(db, subject, identities, *, layer='all'):
-    """Load place/person experience. layer='field' keeps full place hierarchy + visible person cues only."""
+    """Recall direct evidence. Ancestors contribute names, never sibling furnishings."""
     result = []
+    from .field_places import person_names, suspect
+    names = person_names(db, subject)
     visited = set()
     for kind, anchor in identities:
         row = db.execute(
@@ -177,9 +182,13 @@ def recall(db, subject, identities, *, layer='all'):
         ).fetchone()
         while row and row['id'] not in visited:
             visited.add(row['id'])
-            if row['kind'] == 'place' and _base_label(row['category']) in PERSON_CATEGORIES:
+            if row['kind'] == 'place' and suspect(row['name'], row['category'], names):
                 break
             entries = profile_entries(db, row['id'])
+            if row['kind'] == 'place':
+                entries = [e for e in entries if e['category'] not in (FIELD_PERSON_CATEGORIES - {'概况'}) | PERSON_CATEGORIES | {'关系','交往经验'}]
+                if row['anchor'] != anchor or row['anchor'].startswith('home:'):
+                    entries = []
             if layer == 'field' and row['kind'] == 'person':
                 entries = [e for e in entries if e.get('category') in FIELD_PERSON_CATEGORIES]
             parent = (
@@ -213,8 +222,10 @@ def recall(db, subject, identities, *, layer='all'):
 def _pending_claims(db, subject):
     try:
         return [dict(r) for r in db.execute(
-            "select * from field_identity_claims where subject=? and status='pending' and attempts<3 order by id limit 6",
-            (subject,),
+            """select * from field_identity_claims where subject=? and status='pending' and attempts<3
+               and not exists(select 1 from field_review_backoff b where b.subject=field_identity_claims.subject
+                              and b.lane='identity' and b.retry>?) order by id limit 6""",
+            (subject, time()),
         )]
     except Exception:
         return []
@@ -284,7 +295,7 @@ def _review_sources(versions, sources):
         if mixed.intersection(refs) or len(refs) != len(change['依据']):
             # Reassess the original human words and any independent observations.
             # Neither a generated conclusion nor its inferred owner is evidence.
-            change = {**change, '对象': '', '内容': '', '依据': refs}
+            change = {**change, '对象': '', '内容': '', '本次增量': '', '依据': refs}
         cleaned[f'V{len(cleaned)+1}'] = change
     used = {i for change in cleaned.values() for i in change['依据']}
     return cleaned, {i: {**row, 'text': human[i]} if i in human else row
@@ -292,47 +303,54 @@ def _review_sources(versions, sources):
 
 
 def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=None):
-    batch_limit = max_items if max_items is not None else REVIEW_BATCH_LIMIT
-    per_version_limit = min(PER_VERSION_LIMIT, batch_limit)
-    with store._transaction() as db:
-        cursor = db.execute('select version from field_review_cursor where subject=?', (subject,)).fetchone()
-        base = cursor[0] if cursor else 0
-        rows = db.execute(
-            'select * from field_versions where subject=? and version>? order by version limit 10',
-            (subject, base),
-        ).fetchall()
+    with store._transaction(write=True) as db:
         claims = _pending_claims(db, subject)
-        if not rows and not claims:
-            return
-        identity_claims = claims
-        # A delayed archive pass may read both the mistaken attribution and
-        # its correction. Ignore superseded wording even across page boundaries.
-        withdrawn = {}
-        for fact, version, term in db.execute(
-                "select fact,version,retracted from field_changes where subject=? and version>? and retracted<>''",
-                (subject, base)):
-            withdrawn.setdefault(fact, []).append((version, term))
-        versions = {}
-        through = base
-        for row in rows:
-            raw_changes = [
-                c for c in json.loads(row['changes'])
-                if c.get('类别') != TRACK_KIND and c.get('处置') not in ('刷新', '补记当时', '不写')
-                and not any(version >= row['version'] and (term in c['内容'] or term in c.get('对象', ''))
-                            for version, term in withdrawn.get(c.get('事实'), ()))
-            ]
-            # Deduplicate repeated edits to the same (kind, owner) within one version and cap oversized imports.
-            dedup = {}
-            for c in raw_changes:
-                dedup[(c.get('类别', ''), c.get('对象', ''))] = c
-            changes = list(dedup.values())[-per_version_limit:]
-            if versions and len(versions) + len(changes) > batch_limit:
-                break
-            through = row['version']
-            for change in changes:
-                if len(versions) >= batch_limit:
-                    break
-                versions['V' + str(len(versions) + 1)] = change
+        if not claims:
+            archive.enroll(db, subject)
+            jobs = archive.page(db, subject, max_items or REVIEW_BATCH_LIMIT)
+    if claims:
+        try:
+            return _identify(store, subject, ask, claims, profile_repo, bind_face)
+        except (ValueError, RuntimeError, OSError) as exc:
+            # Keep the claims intact and allow unrelated text jobs on the next pass.
+            with store._transaction(write=True) as db:
+                db.execute('insert or replace into field_review_backoff values(?,?,?,?)',
+                           (subject, 'identity', time()+90, str(exc)[:240]))
+            raise
+    if not jobs:
+        return
+    try:
+        if jobs[0]['lane'] == 'portrait':
+            return _portrait(store, subject, ask, jobs[0])
+        return _review_page(store, subject, ask, jobs)
+    except (ValueError, RuntimeError) as exc:
+        from jshi.models.mlx_scheduler import LocalQueueBusy
+        from jshi.models.routing import ProviderFailure
+        if isinstance(exc, (LocalQueueBusy, ProviderFailure)) or not (isinstance(exc, ValueError) or
+                re.search('length|截断|长度上限|重复输出|schema_|max_tokens|token上限', str(exc), re.I)):
+            raise
+        archive.split_or_isolate(store, jobs, exc)
+
+
+def _identify(store, subject, ask, claims, repo, bind_face):
+    from . import identity_commit
+    packed, codes = _claim_codes(claims, repo)
+    block = protocol.identity_schema([k for k, _ in packed], codes['profiles'], codes['faces'], codes['places'])
+    material = {'身份认定': [
+        {'代号': key, '种类': c['kind'], '称呼': c['name'], '来源': c['source'], '候选': c['candidates'],
+         **({'介绍人': c['introducer']} if c.get('introducer') else {}),
+         '上次未采纳的原因': c.get('last_error') or ''} for key, c in packed]}
+    answer = checked(ask, protocol.ARCHIVE_IDENTITY, material,
+                     protocol.contract('environment_experience', {'身份认定': block}))
+    with store._transaction(write=True) as db:
+        identity_commit.apply(db, repo, answer['身份认定'], [{**c, 'code': k} for k, c in packed],
+                              codes, bind_face=bind_face, subject=subject)
+
+
+def _review_page(store, subject, ask, jobs):
+    lane = jobs[0]['lane']
+    versions = {f'V{n}':job['change'] for n, job in enumerate(jobs,1)}
+    with store._transaction() as db:
         ids = {n for c in versions.values() for n in c['依据']}
         sources = {
             r['id']: dict(r)
@@ -342,16 +360,26 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
             )
         }
         versions, sources = _review_sources(versions, sources)
-        if not versions and not identity_claims:
-            with store._transaction(write=True) as wdb:
-                wdb.execute('insert or replace into field_review_cursor values(?,?)', (subject, through))
-            return
+        if len(versions) != len(jobs):
+            raise ValueError('原始依据已失效')
         meta = {i: json.loads(r['meta']) for i, r in sources.items()}
+        if lane == 'place':
+            for i, m in meta.items():
+                visit = field_places.current_visit(db, subject, sources[i]['session'], sources[i]['captured'])
+                if sources[i]['source'] == '人物':
+                    m.update(place='', recognized_unit='')
+                elif visit and visit['room_anchor']:
+                    m.update(place=visit['room_anchor'], place_name=visit['room_name'] or '',
+                             recognized_unit='')
         linked = anchors(meta.values())
+        if lane != 'import':
+            linked = {k:v for k,v in linked.items() if k[0] == lane}
         profiles = active_profiles(db, subject)
         known = {(r['kind'], r['anchor']): r for r in profiles if r['anchor']}
         for (kind, anchor), name in linked.items():
-            if (kind, anchor) not in known:
+            if (kind, anchor) not in known and not db.execute(
+                    'select 1 from field_profiles where subject=? and kind=? and anchor=? and active=1',
+                    (subject,kind,anchor)).fetchone():
                 profiles.append(
                     {
                         'id': None,
@@ -365,8 +393,12 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
                 )
         owners = {}
         counts = {'place': 0, 'person': 0}
+        names = field_places.person_names(db, subject)
         for p in profiles:
-            if p['kind'] == 'place' and _base_label(p['category']) in PERSON_CATEGORIES:
+            if lane != 'import' and (p['kind'],p['anchor']) not in linked:
+                continue
+            if p['kind'] == 'place' and (field_places.suspect(p['name'], p['category'], names)
+                                          or p['anchor'].startswith('home:')):
                 continue
             if p['kind'] == 'person' and ('person', p['anchor']) not in linked:
                 continue
@@ -395,7 +427,7 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
                     '变化': c['处置'],
                     '类别': c.get('类别', '经过'),
                     '对象': c.get('对象', ''),
-                    '内容': c['内容'],
+                    '内容': c.get('本次增量', c['内容']) if lane != 'place' or not c.get('快照') else c.get('本次增量', ''),
                     '依据': [codes[i] for i in c['依据']],
                 }
                 for k, c in versions.items()
@@ -406,7 +438,7 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
                     '采集月份': datetime.fromtimestamp(r['captured']).strftime('%Y-%m'),
                     '内容': (r['text'] if r['source'] in ('慢看', '交谈陈述') else
                            (meta[r['id']].get('原描述') or r['text']))[:200],
-                    '已关联档案': [owner_ref(*a) for a in anchors([meta[r['id']]])],
+                    '已关联档案': [ref for a in anchors([meta[r['id']]]) if (ref := owner_ref(*a))],
                 }
                 for k, r in evidence.items()
             },
@@ -430,59 +462,49 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
                 '在用': sum(p['kind'] == 'place' and p['id'] is not None for p in profiles),
             },
         }
-        portraits = []
-        for k, r in evidence.items():
-            m = meta[r['id']]
-            tracks = [
-                t
-                for t in m.get('tracks', [])
-                if t['presence'] == 'present' and t['identity_status'] == 'confirmed'
-            ]
-            if len(tracks) != 1 or not m.get('evidence') or len(portraits) >= 3:
-                continue
-            t = tracks[0]
-            person = owner_ref('person', t['object_id'])
-            pixels = place_recall.image(db, subject, m['evidence'][0])
-            if person and pixels:
-                from jshi.vision.scene import encoded_view
-
-                portraits.append(
-                    (k + ' · ' + person + ' 当帧人体区域', encoded_view(pixels, t['box'], side=400))
-                )
     new_places = {}
     places = {k: p for k, p in owners.items() if p['kind'] == 'place'}
-    send = (lambda p, **kwargs: ask(p, images=portraits, **kwargs)) if portraits else ask
-    packed_claims, identity_codes = _claim_codes(identity_claims, profile_repo) if identity_claims else ([], {})
-    schema = experience_schema(versions, owners, places, old) if versions else None
-    if packed_claims:
-        from .field_protocol import identity_schema
-        block = identity_schema(
-            [code for code, _ in packed_claims],
-            identity_codes.get('profiles', {}),
-            identity_codes.get('faces', {}),
-            identity_codes.get('places', {}),
-        )
-        if schema is None:
-            from .field_protocol import contract
-            schema = contract('environment_experience', {'身份认定': block})
-        else:
-            schema['schema']['properties']['身份认定'] = block
-            schema['schema']['required'].append('身份认定')
-        material = {**material, '身份认定': [
-            {'代号': code, '种类': claim.get('kind'), '称呼': claim.get('name'),
-             '来源': claim.get('source'), '候选': claim['candidates'],
-             **({'介绍人': claim['introducer']} if claim.get('introducer') else {}),
-             '上次未采纳的原因': claim.get('last_error') or ''}
-            for code, claim in packed_claims
-        ]}
-    answer = checked(send, EXPERIENCE, material, schema) if schema is not None else {}
-    identity_answer = answer.pop('身份认定', None) if isinstance(answer, dict) else None
+    if lane == 'import':
+        # Old, untyped imports can contain an explicit hierarchy.
+        schema = experience_schema(versions, owners, places, old)
+        archive.request_fingerprint(jobs, EXPERIENCE, material, schema)
+        answer = checked(ask, EXPERIENCE, material, schema)
+    else:
+        material.pop('地点容量', None)
+        schema = protocol.archive_schema(lane, versions, owners, old)
+        prompt = protocol.ARCHIVE_PERSON if lane == 'person' else protocol.ARCHIVE_PLACE
+        def send(prompt, **kw):
+            raw = ask(prompt, **kw)
+            # Older workers can still return the full shape. Discard unsupported write permissions.
+            if not isinstance(raw, dict) or not all(isinstance(v, list) for v in raw.values()):
+                raise ValueError('归档结果需要逐项操作数组')
+            for actions in raw.values():
+                for a in actions:
+                    if not isinstance(a, dict):
+                        continue
+                    if a.get('操作') in ('跳过','沿用'):
+                        keep = ('操作','依据')
+                    else:
+                        keep = ('操作','档案','目标','类别','内容','依据')
+                        if lane == 'place' and field_places.suspect(a.get('称呼',''), a.get('地点类型',''), names):
+                            a['操作'] = '跳过'
+                            keep = ('操作','依据')
+                    for k in list(a):
+                        if k not in keep:
+                            del a[k]
+            return raw
+        archive.request_fingerprint(jobs, prompt, material, schema)
+        answer = checked(send, prompt, material, schema)
+        for actions in answer.values():
+            for a in actions:
+                a.update(上级='无', 地点类型='', 位置关系='', 替换地点='无', 称呼='')
+                a.setdefault('档案','无')
     with store._transaction(write=True) as db:
-        previous = db.execute(
-            'select version from field_review_cursor where subject=?', (subject,)
-        ).fetchone()
-        if (previous[0] if previous else 0) != base:
+        if not all(archive.pending(db, job) for job in jobs):
             return
+        for key, job in zip(versions, jobs):
+            if archive.obsolete(db, subject, job['version'], job['change']):
+                answer[key] = [dict(操作='跳过', 依据=[key], 档案='无', 上级='无')]
         pending = [(key, a) for key, actions in answer.items() for a in actions]
         rejected_places = set()
         while pending:
@@ -503,12 +525,19 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
             selected = a['档案']
             p = owners.get(selected)
             cited = list(dict.fromkeys(i for code in a['依据'] for i in versions[code]['依据']))
-            attached = anchors(meta[i] for i in cited)
+            attached = anchors(meta[i] for i in versions[key]['依据'])
+            cited_places = {name for kind, name in anchors(meta[i] for i in cited) if kind == 'place'}
             # Never invent a missing citation or roll back independent revisions.
             # Keep the rejected action in the same transaction as the review receipt.
             reason = ''
             if key not in a['依据']:
                 reason = '经验处置未对应当前修订'
+            elif versions[key]['处置'] == '撤回' and a['操作'] not in ('撤回','跳过','沿用'):
+                reason = '已撤回的内容不能重新登记'
+            elif (lane == 'person' and p and a['操作'] not in ('跳过','沿用')
+                  and any(('person',p['anchor']) not in anchors(meta[i] for i in versions[k]['依据'])
+                          for k in a['依据'])):
+                reason = '引用了其他人物的依据'
             elif a['操作'] == '新增' and (a['目标'] != '新' or not a['内容'].strip()):
                 reason = '新增目标指向已有事实' if a['目标'] != '新' else '新增经验缺少事实'
             elif p and p['kind'] == 'person' and ('person', p['anchor']) not in attached:
@@ -516,173 +545,209 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
             elif (p and p['kind'] == 'place' and a['操作'] not in ('跳过', '沿用')
                   and ('place', p['anchor']) not in attached):
                 reason = '地点经验缺少本次回认或所在依据'
+            elif (lane == 'place' and a['操作'] not in ('跳过','沿用')
+                  and cited_places - ({p['anchor']} if p else set())):
+                reason = '本项引用了其他房间的依据'
+            elif a['操作'] not in ('新增','跳过','沿用'):
+                prior = old.get(a['目标'])
+                if (not prior or prior[0] != selected or not p or not p['id'] or not db.execute(
+                        'select 1 from field_experiences where id=? and profile=? and content=? and active=1',
+                        (prior[1]['id'], p['id'], prior[1]['content'])).fetchone()):
+                    reason = '目标条目已失效或不属于所选档案'
+                elif a['操作'] != '撤回' and not a['内容'].strip():
+                    reason = '修订内容为空'
+            if p and p['id'] and not db.execute(
+                    'select 1 from field_profiles where subject=? and id=? and anchor=? and active=1',
+                    (subject, p['id'], p['anchor'])).fetchone():
+                reason = '档案已失效'
             if reason:
                 a.update(原操作=a['操作'], 操作='跳过', 拒绝原因=reason)
                 if selected.startswith('新地点') and selected not in new_places:
                     rejected_places.add(selected)
                 continue
-            if a['肖像所见'] and p and p['kind'] == 'person':
-                for i in cited:
-                    m = meta[i]
-                    visible = [
-                        t
-                        for t in m.get('tracks', [])
-                        if t['identity_status'] == 'confirmed'
-                        and t['object_id'] == p['anchor']
-                        and t['presence'] == 'present'
-                    ]
-                    if len(visible) != 1 or not m.get('evidence'):
-                        continue
-                    frame = m['evidence'][0]
-                    if not db.execute(
-                        'select 1 from field_frames where subject=? and frame=?', (subject, frame)
-                    ).fetchone():
-                        continue
-                    db.execute(
-                        '''insert or ignore into field_portrait_jobs(subject,person,frame,captured,box,traits,description)
-                        values(?,?,?,?,?,?,?)''',
-                        (
-                            subject,
-                            p['anchor'],
-                            frame,
-                            sources[i]['captured'],
-                            pack(visible[0]['box']),
-                            pack(a['肖像所见']),
-                            m.get('原描述') or sources[i]['text'],
-                        ),
-                    )
             if a['操作'] in ('跳过', '沿用'):
                 continue
-            if selected.startswith('新地点'):
-                if not a['称呼'] or a['操作'] != '新增':
-                    raise ValueError('新增地点缺少称呼或事实')
-                if a['上级'] in rejected_places or is_generic_or_person_place(a['称呼'], a.get('地点类型', '')):
-                    rejected_places.add(selected)
-                    continue
-                p = new_places.setdefault(
-                    selected,
-                    {'id': None, 'kind': 'place', 'anchor': 'unit-' + uuid4().hex, 'name': a['称呼']},
-                )
-            if not p:
-                raise ValueError('经验缺少档案')
-            label = a['称呼'].strip() or p['name']
-            if p['kind'] == 'place':
-                if a['上级'] in rejected_places or is_generic_or_person_place(label, a['地点类型'] or p.get('category')):
-                    continue
-                parent = places.get(a['上级']) or new_places.get(a['上级'])
-                if parent and not parent['id'] and is_generic_or_person_place(parent['name'], parent.get('category')):
-                    continue
-            elif label in OWNER_MARKERS or not label:
-                label = p['name'] if p['name'] not in OWNER_MARKERS else ''
-                if not label and not p['id']:
-                    continue
-            if not p['id']:
-                if (
-                    p['kind'] == 'place'
-                    and db.execute(
-                        "select count(*) from field_profiles where subject=? and kind='place' and active=1",
-                        (subject,),
-                    ).fetchone()[0]
-                    >= PLACE_LIMIT
-                ):
-                    victim = places.get(a['替换地点'])
-                    if (
-                        not victim
-                        or not victim['id']
-                        or a['替换地点'] == a['上级']
-                        or not db.execute(
-                            '''update field_profiles set active=0 where subject=? and id=? and active=1
-                            and not exists(select 1 from field_profiles child where child.parent=field_profiles.id and child.active=1)''',
-                            (subject, victim['id']),
-                        ).rowcount
-                    ):
-                        raise ValueError('地点容量已满，需明确替换目标')
-                parent = places.get(a['上级']) or new_places.get(a['上级'])
-                if parent is p:
-                    raise ValueError('地点不能挂在自身下')
-                if parent and not parent['id']:
-                    if ('place', parent['anchor']) not in attached:
-                        raise ValueError('上级地点缺少归属依据')
-                    occupied = db.execute(
-                        "select count(*) from field_profiles where subject=? and kind='place' and active=1",
-                        (subject,),
-                    ).fetchone()[0]
-                    if occupied + 2 > PLACE_LIMIT:
-                        raise ValueError('地点与新上级需要两个名额')
-                    parent['id'] = db.execute(
-                        'insert into field_profiles(subject,kind,anchor,name) values(?,?,?,?)',
-                        (subject, 'place', parent['anchor'], parent['name']),
-                    ).lastrowid
-                p['id'] = db.execute(
-                    'insert into field_profiles(subject,kind,anchor,name,category,parent,relation) values(?,?,?,?,?,?,?)',
-                    (
-                        subject,
-                        p['kind'],
-                        p['anchor'],
-                        label,
-                        a['地点类型'],
-                        parent['id'] if parent else None,
-                        a['位置关系'],
-                    ),
-                ).lastrowid
-            if p['kind'] == 'place':
-                parent = places.get(a['上级']) or new_places.get(a['上级'])
-                parent_id = parent['id'] if parent else None
-                if (
-                    parent_id
-                    and db.execute(
-                        '''with recursive ancestors(id) as (values(?) union
-                        select p.parent from field_profiles p join ancestors a on p.id=a.id where p.parent is not null)
-                        select 1 from ancestors where id=?''',
-                        (parent_id, p['id']),
-                    ).fetchone()
-                ):
-                    raise ValueError('地点的上级关系成环')
-                db.execute(
-                    '''update field_profiles set name=coalesce(nullif(?,''),name),
-                    category=coalesce(nullif(?,''),category),parent=coalesce(?,parent),
-                    relation=coalesce(nullif(?,''),relation) where id=?''',
-                    (a['称呼'], a['地点类型'], parent_id, a['位置关系'], p['id']),
-                )
-                place_recall.remember(db, p['id'], subject, [sources[i] for i in cited])
-            if a['操作'] == '新增':
-                duplicate = db.execute(
-                    'select id,basis from field_experiences where profile=? and category=? and content=? and active=1 limit 1',
-                    (p['id'], a['类别'], a['内容']),
-                ).fetchone()
-                if duplicate is not None:
-                    basis = list(dict.fromkeys(json.loads(duplicate['basis']) + cited))
-                    db.execute('update field_experiences set basis=? where id=?', (pack(basis), duplicate['id']))
-                else:
-                    db.execute(
-                        'insert into field_experiences(profile,category,content,basis) values(?,?,?,?)',
-                        (p['id'], a['类别'], a['内容'], pack(cited)),
+            db.execute('savepoint archive_action')
+            original_ids = [(profile, profile['id']) for profile in (*owners.values(), *new_places.values())]
+            try:
+                if selected.startswith('新地点') and lane == 'place':
+                    if a['操作'] != '新增' or not any(sources[i]['source'] in ('慢看','固定场景') for i in cited):
+                        raise ValueError('新空间缺少独立视觉观察')
+                    p = new_places.setdefault(key, {'id':None, 'kind':'place', 'anchor':'unit-'+uuid4().hex, 'name':''})
+                elif selected.startswith('新地点'):
+                    if not a['称呼'] or a['操作'] != '新增':
+                        raise ValueError('新增地点缺少称呼或事实')
+                    if a['上级'] in rejected_places or is_generic_or_person_place(a['称呼'], a.get('地点类型', '')):
+                        rejected_places.add(selected)
+                        raise ValueError('经验缺少有效的目标或归属')
+                    p = new_places.setdefault(
+                        selected,
+                        {'id': None, 'kind': 'place', 'anchor': 'unit-' + uuid4().hex, 'name': a['称呼']},
                     )
-            else:
-                prior = old.get(a['目标'])
-                if not prior or prior[0] != selected:
-                    continue
-                current = db.execute(
-                    'select * from field_experiences where id=? and active=1', (prior[1]['id'],)
-                ).fetchone()
-                if current is None:
-                    continue
-                basis = list(dict.fromkeys(json.loads(current['basis']) + cited))
-                db.execute(
-                    'update field_experiences set content=?,basis=?,active=? where id=?',
-                    (a['内容'] or current['content'], pack(basis), int(a['操作'] != '撤回'), current['id']),
-                )
-        if rows:
-            db.execute('insert into field_review_receipts values(?,?,?)', (subject, through, pack(answer)))
-            db.execute('insert or replace into field_review_cursor values(?,?)', (subject, through))
-    if identity_answer and packed_claims:
-        from . import identity_commit
-        with store._transaction(write=True) as db:
-            identity_commit.apply(
-                db, profile_repo, identity_answer,
-                [{**claim, 'code': code} for code, claim in packed_claims],
-                identity_codes, bind_face=bind_face, subject=subject,
-            )
+                if not p:
+                    raise ValueError('经验缺少档案')
+                label = a['称呼'].strip() or p['name']
+                if p['kind'] == 'place':
+                    if a['上级'] in rejected_places or field_places.suspect(label, a['地点类型'] or p.get('category'), names):
+                        raise ValueError('经验缺少有效的目标或归属')
+                    parent = places.get(a['上级']) or new_places.get(a['上级'])
+                    if parent and not parent['id'] and is_generic_or_person_place(parent['name'], parent.get('category')):
+                        raise ValueError('经验缺少有效的目标或归属')
+                elif label in OWNER_MARKERS or not label:
+                    label = p['name'] if p['name'] not in OWNER_MARKERS else ''
+                    if not label and not p['id']:
+                        raise ValueError('经验缺少有效的目标或归属')
+                if not p['id']:
+                    if (
+                        p['kind'] == 'place'
+                        and db.execute(
+                            "select count(*) from field_profiles where subject=? and kind='place' and active=1",
+                            (subject,),
+                        ).fetchone()[0]
+                        >= PLACE_LIMIT
+                    ):
+                        victim = places.get(a['替换地点'])
+                        if (
+                            not victim
+                            or not victim['id']
+                            or a['替换地点'] == a['上级']
+                            or not db.execute(
+                                '''update field_profiles set active=0 where subject=? and id=? and active=1
+                                and not exists(select 1 from field_profiles child where child.parent=field_profiles.id and child.active=1)''',
+                                (subject, victim['id']),
+                            ).rowcount
+                        ):
+                            raise ValueError('地点容量已满，需明确替换目标')
+                    parent = places.get(a['上级']) or new_places.get(a['上级'])
+                    if parent is p:
+                        raise ValueError('地点不能挂在自身下')
+                    if parent and not parent['id']:
+                        if ('place', parent['anchor']) not in attached:
+                            raise ValueError('上级地点缺少归属依据')
+                        occupied = db.execute(
+                            "select count(*) from field_profiles where subject=? and kind='place' and active=1",
+                            (subject,),
+                        ).fetchone()[0]
+                        if occupied + 2 > PLACE_LIMIT:
+                            raise ValueError('地点与新上级需要两个名额')
+                        parent['id'] = db.execute(
+                            'insert into field_profiles(subject,kind,anchor,name) values(?,?,?,?)',
+                            (subject, 'place', parent['anchor'], parent['name']),
+                        ).lastrowid
+                    p['id'] = db.execute(
+                        'insert into field_profiles(subject,kind,anchor,name,category,parent,relation) values(?,?,?,?,?,?,?)',
+                        (
+                            subject,
+                            p['kind'],
+                            p['anchor'],
+                            label,
+                            a['地点类型'],
+                            parent['id'] if parent else None,
+                            a['位置关系'],
+                        ),
+                    ).lastrowid
+                if p['kind'] == 'place':
+                    parent = places.get(a['上级']) or new_places.get(a['上级'])
+                    parent_id = parent['id'] if parent else None
+                    if (
+                        parent_id
+                        and db.execute(
+                            '''with recursive ancestors(id) as (values(?) union
+                            select p.parent from field_profiles p join ancestors a on p.id=a.id where p.parent is not null)
+                            select 1 from ancestors where id=?''',
+                            (parent_id, p['id']),
+                        ).fetchone()
+                    ):
+                        raise ValueError('地点的上级关系成环')
+                    if lane == 'import':
+                        db.execute(
+                            '''update field_profiles set name=coalesce(nullif(?,''),name),
+                            category=coalesce(nullif(?,''),category),parent=coalesce(?,parent),
+                            relation=coalesce(nullif(?,''),relation) where id=?''',
+                            (a['称呼'], a['地点类型'], parent_id, a['位置关系'], p['id']),
+                        )
+                    place_recall.remember(db, p['id'], subject, [sources[i] for i in cited])
+                if a['操作'] == '新增':
+                    duplicate = db.execute(
+                        'select id,basis from field_experiences where profile=? and category=? and content=? and active=1 limit 1',
+                        (p['id'], a['类别'], a['内容']),
+                    ).fetchone()
+                    if duplicate is not None:
+                        basis = list(dict.fromkeys(json.loads(duplicate['basis']) + cited))
+                        db.execute('update field_experiences set basis=? where id=?', (pack(basis), duplicate['id']))
+                    else:
+                        db.execute(
+                            'insert into field_experiences(profile,category,content,basis) values(?,?,?,?)',
+                            (p['id'], a['类别'], a['内容'], pack(cited)),
+                        )
+                else:
+                    prior = old.get(a['目标'])
+                    if not prior or prior[0] != selected:
+                        raise ValueError('经验缺少有效的目标或归属')
+                    current = db.execute(
+                        'select * from field_experiences where id=? and active=1', (prior[1]['id'],)
+                    ).fetchone()
+                    if current is None:
+                        raise ValueError('经验缺少有效的目标或归属')
+                    basis = list(dict.fromkeys(json.loads(current['basis']) + cited))
+                    db.execute(
+                        'update field_experiences set content=?,basis=?,active=? where id=?',
+                        (a['内容'] or current['content'], pack(basis), int(a['操作'] != '撤回'), current['id']),
+                    )
+            except (ValueError, sqlite3.IntegrityError) as exc:
+                db.execute('rollback to archive_action')
+                for profile, previous in original_ids:
+                    profile['id'] = previous
+                a.update(原操作=a['操作'], 操作='跳过', 拒绝原因=str(exc))
+                if selected.startswith('新地点'):
+                    rejected_places.add(selected)
+                    new_places.pop(selected if lane == 'import' else key, None)
+            finally:
+                db.execute('release archive_action')
+        for job, key in zip(jobs, versions):
+            actions = answer[key]
+            status = next(('已'+a['操作'] for a in actions if a['操作'] not in ('沿用','跳过')),
+                          '失败待复核' if any(a.get('拒绝原因') for a in actions) else
+                          '已沿用' if any(a['操作']=='沿用' for a in actions) else '已跳过')
+            archive.finish(db, job, status, pack(actions))
+        db.execute('insert or replace into field_review_receipts values(?,?,?)',
+                   (subject, jobs[-1]['version'], pack(answer)))
+
+
+def _portrait(store, subject, ask, job):
+    from jshi.vision.scene import encoded_view
+    with store._transaction(write=True) as db:
+        for row in db.execute('select * from field_inputs where subject=? and id in (select value from json_each(?))',
+                              (subject, pack(job['change']['依据']))):
+            meta = json.loads(row['meta'])
+            track = archive.portrait_candidate(meta)
+            if not track:
+                continue
+            frame = meta['evidence'][0]
+            if frame not in track['identity_evidence']:
+                continue
+            owner = track['object_id']
+            if db.execute('select 1 from field_portrait_jobs where subject=? and person=? and abs(captured-?)<60',
+                          (subject, owner, row['captured'])).fetchone():
+                continue
+            pixels = place_recall.image(db, subject, frame)
+            if pixels:
+                break
+        else:
+            archive.finish(db, job, '已跳过', '没有可核的独立当帧裁切图或近期已选图')
+            return
+    image = encoded_view(pixels, track['box'], side=400)
+    schema = protocol.contract('environment_experience', {'肖像所见':protocol.array(protocol.string(32),4)})
+    archive.request_fingerprint([job], protocol.ARCHIVE_PORTRAIT, {'frame':frame}, schema)
+    answer = checked(lambda p, **kw:ask(p, images=[('P1 当帧人体区域', image)], **kw),
+                     protocol.ARCHIVE_PORTRAIT, {'人物':'P1'}, schema)
+    with store._transaction(write=True) as db:
+        if not answer['肖像所见'] or archive.obsolete(db, subject, job['version'], job['change']):
+            archive.finish(db, job, '已跳过', '没有新增或证据已撤回')
+        elif archive.finish(db, job, '已新增', pack(answer)):
+            db.execute('''insert or ignore into field_portrait_jobs(subject,person,frame,captured,box,traits,description)
+                        values(?,?,?,?,?,?,?)''', (subject, owner, frame, row['captured'], pack(track['box']),
+                        pack(answer['肖像所见']), meta.get('原描述') or row['text']))
 
 
 def deliver_portrait(store, job):

@@ -300,6 +300,8 @@ def collect_prompts(versions, roots=()):
         if code in ('P10-30.0', 'P10-22.0') and current:
             first_step, *other_modes = current
             current = [first_step]
+        elif code == 'P80-70.0' and current:
+            current, other_modes = current[:4], current[4:]
         elif code == 'P10-29.0' and current:
             frozen_29 = {'仅有匿名轨迹', '核对人物原词和出处'}
             other_modes = [v for v in current if v['label'] in frozen_29]

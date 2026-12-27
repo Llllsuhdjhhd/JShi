@@ -420,9 +420,14 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                     }
                     return json.dumps(compact, ensure_ascii=False, separators=(',', ':'))
 
+                from jshi.models.call_log import field_trace
                 archive_workers = getattr(vision.model, 'archive_workers', {})
 
                 def field_ask(instruction, *, material, response_schema, images=()):
+                    with field_trace(schema=response_schema.get('name', ''), budget_review='字数复核' in material):
+                        return run_field_request(instruction, material, response_schema, images)
+
+                def run_field_request(instruction, material, response_schema, images):
                     worker = archive_workers.get('image' if images else 'text')
                     if worker is not None:
                         return worker.background_json(instruction, material=material,
@@ -444,7 +449,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                             from jshi.simplified import LANGUAGE_RULE, simplify_data
                             from jshi.skill.base import parse_json_object
                             from jshi.models.schema_check import validate
-                            from jshi.situation.field_protocol import coerce_to_schema
+                            from jshi.situation.field_protocol import coerce_to_schema, visual_enum_hint
                             body = json.dumps(material, ensure_ascii=False, separators=(',', ':'))
                             schema = response_schema['schema']
                             schema_name = response_schema.get('name', '')
@@ -480,7 +485,8 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                                 cur_req = req
                                 for attempt in range(2):
                                     try:
-                                        generated = worker.generate(cur_req)
+                                        with field_trace(schema_retry=attempt > 0):
+                                            generated = worker.generate(cur_req)
                                         raw_text = generated.text
                                     except (ProviderFailure, OSError, TimeoutError, RuntimeError):
                                         last_validation_error = None
@@ -489,6 +495,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                                         # Never accept a repaired prefix as a completed batch.
                                         from jshi.skill.base import SkillError
                                         raise SkillError('环境场输出达到长度上限，未提交截断结果')
+                                    parsed = None
                                     try:
                                         parsed = coerce_to_schema(
                                             simplify_data(parse_json_object(raw_text)),
@@ -500,8 +507,9 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                                         last_validation_error = exc
                                         if attempt == 0:
                                             if schema_name == 'environment_visual_facts':
+                                                field_hint = visual_enum_hint(parsed, schema) if str(exc) == 'schema_enum' else ''
                                                 hint = (
-                                                    f'\n\n【上一次输出未通过严格Schema校验：{exc}】'
+                                                    f'\n\n【上一次输出未通过严格Schema校验：{exc}】{field_hint}'
                                                     f'请严格核对：1)顶层必须包含全部键{list((schema.get("properties") or {}).keys())}，无内容填[]（不要填不写对象）；'
                                                     '2)每条必须填齐required全部字段且不要多余字段，缺口/位置/活动无内容填""，关联经过无内容填[]。请直接重新输出合法JSON。'
                                                 )
@@ -533,6 +541,9 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
 
                 field_ask._local_mlx = 'text' in archive_workers or bool(
                     getattr(getattr(vision.model, 'config', None), 'local_mlx', False))
+                # An image worker is not evidence that text review competes with the camera.
+                field_ask._local_archive_text = 'text' in archive_workers or (
+                    field_ask._local_mlx and not hasattr(cognition, '_skill'))
                 def bind_identified_face(person_subject, frame, face, object_id):
                     vision.associate_face(
                         person_subject, frame, face, object_id,
@@ -545,7 +556,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                                                          session_for_time=lambda at:self.visual_field_session(at),
                                                          profile_repo=self.profiles, bind_face=bind_identified_face)
                 if vision.brief_worker:
-                    vision.brief_worker.field_summary = vision.field_organizer.summary
+                    vision.brief_worker.field_summary = vision.field_organizer.vision_summary
             def record_field(subject, frame, at, source, material, *, place=''):
                 if getattr(vision, 'field_organizer', None):
                     if source in ('慢看','固定场景'):

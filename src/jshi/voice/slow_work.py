@@ -151,6 +151,12 @@ class SlowAnswer:
             records.append(record)
         return records
 
+    def note_candidate(self, items):
+        spoken = ' '.join(item.text.strip() for item in items
+                          if getattr(item, 'channel', '') == 'verbal' and item.text).strip()
+        if spoken:
+            self.candidate_reply = spoken[:160]
+
     def card(self, *, full=False):
         row = {'版本':self.version, '为谁处理':self.recipient,
                '问题和条件':self.question if full else _preview(self.question, 400),

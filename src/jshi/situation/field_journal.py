@@ -57,6 +57,10 @@ def initialize(db):
     from .place_recall import initialize as initialize_places
 
     initialize_places(db)
+    from . import field_places
+    field_places.initialize(db)
+    from . import field_archive
+    field_archive.initialize(db)
     if 'last_error' not in {r[1] for r in db.execute('pragma table_info(field_inputs)')}:
         db.execute("alter table field_inputs add column last_error text not null default ''")
     if 'isolated_retry' not in {r[1] for r in db.execute('pragma table_info(field_inputs)')}:
@@ -104,7 +108,7 @@ def initialize(db):
     polluted = [
         r['id']
         for r in db.execute("select id, name, category from field_profiles where active=1 and kind='place'")
-        if (r['category'] or '').strip() in ('人物', '人') or _is_generic_place(r['name'])
+        if (r['category'] or '').strip() in ('人物', '人', '人物档案') or (r['name'] and _is_generic_place(r['name']))
     ]
     if polluted:
         db.executemany("update field_profiles set active=0 where id=?", [(pid,) for pid in polluted])
@@ -278,7 +282,10 @@ def snapshot(db, subject, session):
         unprocessed = [item for item in unprocessed if not item.get('引用') or item['引用'] in kept]
     period, _ = continuity.recent(db, subject, session, now, rows)
     as_of = max((float(r.get('captured') or 0.0) for r in rows.values()), default=0.0)
+    from .field_places import current_visit
+    visit = current_visit(db, subject, session, now)
     return {'period':period, 'version': version(db, subject), 'facts': rows,
+            **({'stated_place': visit['home_name'], 'stated_room':visit['room_name']} if visit else {}),
             'pending': unprocessed, 'pending_refs':bindings, 'captured_at': now, 'as_of': as_of,
             'watches': watches_view,
             'watch_receipts': field_watches.recent_speech(db, subject, session, now),
@@ -399,29 +406,77 @@ def _visual_identity(binding, labels=None, previous=None, previous_owner=None):
     return {'称呼': label, '状态': '已确认'}
 
 
+def visible_person(row):
+    return (row.get('kind') == '人物现况'
+            and json.loads(row.get('details') or '{}').get('在场', '可见') == '可见')
+
+
+def internal_question(row):
+    """Only the organizer can reconcile citations, tracks or camera continuity."""
+    details = json.loads(row.get('details') or '{}')
+    if details.get('仅内部核对') or details.get('候选轨迹段'):
+        return True
+    text = row.get('text', '')
+    # Legacy entries and camera-only questions rewritten by a later settlement.
+    return (any(word in text for word in ('所引原句', '对应哪段轨迹', '单独指向一人及其轨迹'))
+            or (any(word in text for word in ('画面', '镜头', '可见人体', '背对', '门框', '门内', '人影'))
+                and any(word in text for word in ('仍在附近', '是否已离开画面', '是否即', '是否为同一人', '是否就是此前', '是否仍在镜头外', '是否进入门后', '已进入门后'))))
+
+
+def _conversation_rows(facts):
+    """Keep source records intact. Do not count past or unresolved tracks as extra people."""
+    confirmed = {_saved_visual_identity(r) for r in facts.values() if r.get('kind') == '人物现况'}
+    confirmed.discard('')
+    for ref, row in facts.items():
+        if row.get('kind') == '疑问' and internal_question(row):
+            continue
+        if row.get('kind') == '人物现况':
+            binding = json.loads(row.get('track_binding') or 'null') or {}
+            if not _saved_visual_identity(row) and binding.get('state') == '待核':
+                if not visible_person(row) and row['owner'] in confirmed:
+                    continue
+                details = json.loads(row.get('details') or '{}')
+                if (row['owner'] in confirmed or
+                        details.get('身份') == row['owner'] and not _is_unknown_identity(row['owner'])):
+                    # A label guessed in free text is not a newly verified face.
+                    row = {**row, 'owner': '画面人物（身份待核）',
+                           'details': pack({**details, '身份': '待核'})}
+        yield ref, row
+
+
 def clarity_header(state):
     """One-line situational clarity header so fast/slow thinking knows its grounding confidence."""
-    facts_rows = list((state.get('facts') or {}).values())
+    facts_rows = [row for _, row in _conversation_rows(state.get('facts') or {})]
     watches = state.get('watches') or {}
-    if not facts_rows:
+    if not facts_rows and not state.get('stated_place'):
         if watches:
             return f'地点：未知；人物：暂无在场记录；未解疑问：无；留心：{len(watches)}项'
         return ''
     places = [r for r in facts_rows if r.get('kind') == '地点识别']
-    if places and any(r.get('basis') != '待核' and not r.get('gap') for r in places):
+    if state.get('stated_place'):
+        room = state.get('stated_room') or '具体房间未命名'
+        place_text = f"自述确认（{state['stated_place']}，{room}）"
+    elif places and any(r.get('basis') != '待核' and not r.get('gap') for r in places):
         place_text = '已确认（' + next(r['owner'] for r in places if r.get('basis') != '待核' and not r.get('gap')) + '）'
     elif places or any(r.get('kind') in ('所在与所见', '布局与地标') for r in facts_rows):
         place_text = '待确认'
     else:
         place_text = '未知'
-    people = [r for r in facts_rows if r.get('kind') == '人物现况']
+    people = [r for r in facts_rows if visible_person(r)]
     if people:
         known, unknown_count = [], 0
+        confirmed_owners = set()
         for row in people:
             label = _saved_visual_identity(row)
+            binding = json.loads(row.get('track_binding') or 'null') or {}
             if label:
+                owner = _binding_owner(binding)
+                if owner and owner in confirmed_owners:
+                    continue
+                confirmed_owners.add(owner)
                 known.append(label)
-            elif row.get('basis') != '待核' and not row.get('gap'):
+            elif (row.get('basis_type', row.get('basis')) != '待核' and not row.get('gap')
+                  and binding.get('state') != '待核'):
                 known.append(row['owner'])
             else:
                 unknown_count += 1
@@ -443,7 +498,7 @@ def view(state, limit, *, max_events=None):
     header = clarity_header(state)
     watches = state.get('watches') or {}
     grouped = {k: [] for k in COLUMNS}
-    for ref, row in state['facts'].items():
+    for ref, row in _conversation_rows(state['facts']):
         grouped[COLUMN[row['kind']]].append((ref, row))
     if max_events is not None and len(grouped['近期经过']) > max_events:
         keep_ids = {
@@ -858,6 +913,8 @@ def _find_matching_question(db, subject, session, item):
         "order by captured desc, id desc",
         (subject, session),
     ).fetchall()
+    internal = internal_question({'text': q_text, 'details': pack(item.get('细项') or {})})
+    active_questions = [row for row in active_questions if internal_question(dict(row)) == internal]
     for row in active_questions:
         if owner and row['owner'] == owner:
             return row
@@ -938,6 +995,9 @@ def _ground_dialogue_change(item, cited, origin):
     if not observed and not any(speaker_words(row) for row in statements):
         return None
     if item['类别'] in ('人物现况', '关系'):
+        # A question or an assistant answer alone cannot rewrite a visual identity.
+        if not observed and item.get('原话作用') == '提问或其他':
+            return None
         return item
     quote = (item.get('对方原话') or '').strip()
     role = item.get('原话作用')
@@ -1076,6 +1136,63 @@ _PLACE_NOUN = re.compile(r'我家|我们家|的家|客厅|书房|卧室|厨房|�
 _NOT_THIS_PLACE = ('我家那边', '跟我家', '像我家', '不指当前')
 
 
+_PERSON_DESCRIPTION = re.compile(
+    r'(?:身穿|身着|穿着|黑色短发|短黑发|留有胡|身披|微张|嘴唇|胡茬|穿[^，。；]{1,14}的(?:人|男|女)|'
+    r'(?:男子|女子|男性|女性|人物|男孩|女孩|黑衣人).{0,16}(?:镜头|头发|脸|外套|衣服)|'
+    r'(?:有人|一人).{0,12}(?:镜头|站立|坐着))'
+)
+
+
+def _place_description(text):
+    """Keep the quoted source intact, split off human observations in the place summary."""
+    sentences = []
+    for clause in re.split(r'(?<=[。；])', text):
+        clause = clause.strip()
+        if not clause:
+            continue
+        if _PERSON_DESCRIPTION.search(clause):
+            parts = re.split(r'[，,]', clause)
+            clause = '，'.join(p for p in parts if not _PERSON_DESCRIPTION.search(p))
+        if clause.rstrip('。；') and clause.rstrip('。；') not in {s.rstrip('。；') for s in sentences}:
+            sentences.append(clause)
+    return ''.join(sentences).rstrip('；')
+
+
+def _ground_scene_text(item, cited):
+    """No unsupported elaboration from a comparison photo in an eyewitness update."""
+    text = _place_description(item['内容'])
+    if item.get('依据性质') != '目击':
+        return text
+    sources = {r['id']:r['text'] for r in cited if r['source'] in ('快看','慢看','固定场景')}
+    excerpts = [q['原句'] for q in item.get('选中原句', ())
+                if q.get('原句') and q['原句'] in sources.get(q.get('input'), '')]
+    if not excerpts:
+        return text
+    # Keep paraphrases, but fall back to the cited observation when extra clauses
+    # have no lexical grounding. Do not copy the room from an old full snapshot.
+    evidence = ''.join(excerpts)
+    for part in re.split(r'[，。；、,]', text):
+        if len(part) >= 4 and not any(part[i:i+2] in evidence for i in range(len(part)-1)):
+            return _place_description(evidence)[:260]
+    if len(text) > len(evidence) * 1.5 + 8:
+        return _place_description(evidence)[:260]
+    return text
+
+
+def _append_place(original, addition):
+    # A model sometimes repeats the existing description before the actual
+    # addition. Only collapse a restatement if all the original detail survives.
+    def core(s):
+        return re.sub(r'[，。；、, ]|室内为?', '', s.replace('可复见','有').replace('可见','有').replace('与','和'))
+    previous = _place_description(original)
+    parts = [s for s in re.split(r'[。；]', _place_description(addition)) if s]
+    for part in parts:
+        if core(part) and core(part) in core(previous):
+            continue
+        previous = previous.rstrip('。') + ('。' if previous else '') + part + '。'
+    return previous
+
+
 def _clean_fact_text(text):
     cleaned = _sanitize_question_text(text)
     cleaned = _BOILERPLATE.sub('', cleaned)
@@ -1155,11 +1272,21 @@ def _remember_identity_claim(db, subject, session, fact_id, item, cited=()):
             evidence.update(speaker_status=meta.get('speaker_status') or 'confirmed', speaker_object=speaker)
     else:
         evidence = {'inputs': [row['id'] for row in speech]}
+    units = []
+    if item['类别'] == '地点识别':
+        from .field_places import current_visit, home_statement
+        visit = current_visit(db, subject, session, max(dict(r).get('captured', 0) for r in speech))
+        if visit and any(home_statement(speaker_words(r)) for r in speech) and name in ('我家','家',visit['home_name']):
+            return  # Already recorded against the speaker; do not create a second home.
+        if visit and (visit['conflict'] or name == visit['room_name']):
+            return
+        if visit and visit['room']:
+            units.append({'id': visit['room'], 'name': visit['room_name'] or '本场未命名房间'})
     db.execute(
-        '''insert into field_identity_claims(subject,session,kind,fact,name,name_kind,source,introducer,evidence,created,updated)
-           values(?,?,?,?,?,?,?,?,?,?,?)''',
+        '''insert into field_identity_claims(subject,session,kind,fact,name,name_kind,source,introducer,evidence,created,updated,place_units)
+           values(?,?,?,?,?,?,?,?,?,?,?,?)''',
         (subject, session, 'person' if item['类别'] == '人物现况' else 'place', fact_id, name,
-         (item.get('称呼性质') or '').strip(), source, (item.get('介绍人') or '').strip(), pack(evidence), now, now),
+         (item.get('称呼性质') or '').strip(), source, (item.get('介绍人') or '').strip(), pack(evidence), now, now, pack(units)),
     )
 
 
@@ -1223,6 +1350,32 @@ _EMPTY_VIEW = re.compile(
 )
 
 
+_ROOM_KINDS = ('所在与所见', '布局与地标', '物品与状况', '地点识别')
+
+
+def _place_guard(db, subject, session, item, target, cited, stamp):
+    kind = item['类别']
+    text = (target or {}).get('text', '') + item.get('内容', '') + item.get('对象', '')
+    place_question = kind == '疑问' and re.search(r'室内|房间|地点|家里|家中|谁家|在家|哪里|所在|为.{0,10}家', text)
+    if kind not in _ROOM_KINDS and not place_question:
+        return ''
+    if all(r['source'] == '人物' for r in cited):
+        return '人物轨迹不证明房间布局或地点'
+    from .field_places import current_visit, last_boundary
+    boundary = last_boundary(db, subject, session, time())
+    if boundary and (stamp < boundary or target and target['captured'] < boundary and kind != '地点识别'):
+        return '房间切换前的材料不得重写当前现场'
+    visit = current_visit(db, subject, session, stamp)
+    visual = all(r['source'] in ('人物', '快看', '慢看', '固定场景') for r in cited)
+    if visual:
+        if kind == '地点识别' and (visit or (target and target.get('basis_type') == '自述')):
+            return '视觉片段不能撤销本场地点自述'
+        if (visit and place_question and item['操作'] not in ('已解决','撤回')
+                and re.search(r'仍.{0,10}家|是否.{0,10}家|谁家|这里是哪里', text)):
+            return '本场已有地点自述'
+    return ''
+
+
 def commit_field(db, subject, session, batch, targets, actions, base_version, *, labels=None):
     if version(db, subject) != base_version:
         return False
@@ -1255,6 +1408,9 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
             receipt.append({'操作': op, '目标': target['id'] if target else None, '依据': basis})
             if op == '不写':
                 continue
+            if reason := _place_guard(db, subject, session, item, target, cited, stamp):
+                receipt[-1].update(操作='不写', 原因=reason)
+                continue
             item = _ground_dialogue_change(item, cited, origin)
             if item is None:
                 receipt[-1].update(操作='不写', 原因='缺少与本项对应的对方陈述原话')
@@ -1273,6 +1429,12 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                 if item['依据性质'] == '自述' or item['类别'] == '人物现况':
                     raise ValueError('匠石自己说过的话不能当成当事人自述，也不能单独作为看见了人物外观的依据。')
             item = {**item, '内容': _clean_fact_text(item.get('内容', ''))}
+            if (item['类别'] in ('所在与所见', '布局与地标', '物品与状况')
+                    and op in ('新增', '补充', '修正', '待核') and item['内容']):
+                item['内容'] = _ground_scene_text(item, cited)
+                if not item['内容']:
+                    receipt[-1].update(操作='不写', 原因='人物观察不能单独作为房间描述')
+                    continue
             if item['类别'] == '所在与所见' and '人形' in (item.get('内容') or ''):
                 raise ValueError('所在与所见不写人物。人物写到人物现况。')
             if item.get('称呼来源') == '他人介绍' and item.get('介绍人') and item.get('介绍人') == item.get('对象'):
@@ -1292,6 +1454,15 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
             if item['类别'] == '人物现况' and op in ('新增', '补充', '修正', '待核') and only_track_number(item['对象']):
                 raise ValueError('人物对象须有外观、位置或有据的称呼。只有轨迹代号时可不写。')
             if not target and item['类别'] == '人物现况' and all(r['source'] in ('快看', '慢看') for r in cited):
+                # A detached, no-longer-visible segment is not evidence of a
+                # second namesake. Retain its raw observation, not another card.
+                if (op == '待核' and not item['实见人体']
+                        and item['细项'].get('在场') in ('暂不可见', '未知')
+                        and not _binding_owner(item.get('轨迹对应'))
+                        and any(_saved_visual_identity(r) == item['对象'] for r in targets.values()
+                                if r['kind'] == '人物现况' and item['对象'])):
+                    receipt[-1].update(操作='不写', 原因='旧人物已确认，断轨未实见，不新增同名人物')
+                    continue
                 if item['细项'].get('在场') == '确认离场' and len(frame_refs(cited)) < 2:
                     raise ValueError('新出现的人物只有一帧视觉依据，无法确认其已经离场。')
                 phrase = item['对象'].strip()
@@ -1316,6 +1487,7 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                 sanitized_q = _sanitize_question_text(item.get('内容', ''))
                 if sanitized_q != item.get('内容', ''):
                     item = {**item, '内容': sanitized_q}
+            delta = item['内容']
             if target is None and op in ('新增', '待核'):
                 existing = None
                 kind = item['类别']
@@ -1349,7 +1521,7 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                             item = {**item, '类别': existing['kind'], '对象': existing['owner'], '内容': old_text}
                             op = '刷新'
                         elif new_text and new_text not in old_text:
-                            combined = old_text.rstrip('。') + '。' + new_text
+                            combined = _append_place(old_text, new_text)
                             item = {**item, '类别': existing['kind'], '对象': existing['owner'], '内容': combined[:260]}
                             op = '修正'
                         else:
@@ -1442,7 +1614,8 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                     addition = text.strip()
                     text = current['text']
                     if addition and addition not in text:
-                        text = text.rstrip('。') + '。' + addition
+                        text = (_append_place(text, addition) if current['kind'] == '所在与所见'
+                                else text.rstrip('。') + '。' + addition)
                         if len(text) > 260:
                             raise ValueError('追加后的事实超过260字，请用修正提交保留已有要点的完整短句')
                 owner = item['对象'] if updated else current['owner']
@@ -1609,6 +1782,7 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                     '类别': saved['kind'],
                     '对象': saved['owner'],
                     '内容': saved['text'],
+                    '本次增量': delta if op != '刷新' else '',
                     '缺口': saved['gap'],
                     '依据': basis,
                     '时刻': stamp,
@@ -1621,6 +1795,30 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
             "update field_inputs set done=1,receipt=?,last_error='',retry=0 where id=?",
             [(pack(receipt), i) for i in origin.get('members', [origin['id']])],
         )
+    # Ordinary field questions already participate in SayHello deduplication and delivery.
+    for origin in batch.values():
+        if origin['source'] != '交谈陈述':
+            continue
+        visit = db.execute("""select * from field_place_visits where subject=? and session=? and last_input=?""",
+                           (subject, session, origin['id'])).fetchone()
+        if not visit:
+            continue
+        stamp, question = visit['confirmed_at'], visit['conflict']
+        opened = db.execute("""select id,text from field_facts where subject=? and session=? and active=1
+                            and kind='疑问' and json_extract(details,'$.空间核对')=?""",
+                            (subject, session, visit['speaker'])).fetchall()
+        if question and any(row['text'] == question for row in opened):
+            continue
+        if opened and (question or visit['boundary'] or re.search('也叫|又叫|改称|说错|纠正', speaker_words(origin))):
+            db.executemany('update field_facts set active=0,version=? where id=?', [(number,r['id']) for r in opened])
+        if not question:
+            continue
+        ident = db.execute("""insert into field_facts(subject,session,version,kind,owner,text,gap,captured,sources,active,details)
+            values(?,?,?,'疑问','当前房间',?,'本场出现两个不同称呼',?,?,1,?)""",
+            (subject, session, number, question, stamp, pack([origin['id']]), pack({'空间核对': visit['speaker']}))).lastrowid
+        db.execute('insert into field_fact_evidence values(?,?)',(ident,origin['id']))
+        changes.append({'事实':ident,'处置':'待核','类别':'疑问','对象':'当前房间','内容':question,
+                        '时刻':stamp,'依据':[origin['id']]})
     for ident, ref in links:
         related = [targets[ref]['id']] if ref in targets else event_ids.get(ref, [])
         for event in related:

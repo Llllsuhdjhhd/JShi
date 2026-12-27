@@ -140,6 +140,9 @@ def test_first_recognized_frame_reaches_fast_model_once_while_normal_delivery_wa
             assert '不必等慢看' in requests[0].system_extra
             assert c._direct_reply.await_count == 1 and not c.wakeups.pending_contact()
             assert c.delivery.current.texts == ('lux，欢迎回来！',)
+            assert not c.wakeups.last_spoken_return
+            await c.acknowledge(dict(reply_id=c.delivery.current.reply_id, segment=0, phase='started'))
+            assert c.wakeups.last_spoken_return[0] == c.session_id
         finally:
             await c.close()
             await app.cleanup()

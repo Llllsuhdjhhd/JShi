@@ -76,6 +76,10 @@ def recent(db, subject, session, at, targets=None, *, char_limit=None):
     cap = period_change_chars() if char_limit is None else char_limit
     rows = list(db.execute('''select * from field_changes where subject=? and session=? and at between ? and ?
                               and kind!='人体轨迹取样' order by at,id''', (subject,session,at-WINDOW,at)))
+    from .field_places import last_boundary
+    from .field_journal import _ROOM_KINDS
+    if rows and (boundary := last_boundary(db, subject, session, at)):
+        rows = [r for r in rows if r['at'] >= boundary or r['kind'] not in _ROOM_KINDS]
     total = len(rows)
     # Apply only corrections already known at this cutoff. Historical reads
     # before the correction and other facts mentioning the same object survive.

@@ -1,6 +1,7 @@
 """Match model-declared actions to actual voice segments or a displayed text block."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from jshi.core.tool_handling import parse_tool_handling
@@ -47,6 +48,27 @@ def visual_recipient_ids(sample, material):
     offered = material.get('受话对象依据') or {}
     return {face['face']: face['object_id'] for face in frame_faces(*args)
             if face.get('face') in offered and face.get('object_id') in confirmed}
+
+
+def return_greeting(text):
+    return bool(re.search(r'回来[啦了喽啊哟]|欢迎回来|又见面|嗨[，！!。]|你好[，！!。]', text)
+                and not re.search(r'等你|等他|下次|等会|到时|回来再', text))
+
+
+def lone_greeting_recipient(sample, offered):
+    from jshi.vision.evidence import frame_faces
+    analysis = sample.get('analysis') or ()
+    faces = list(frame_faces(analysis, sample.get('frame'), sample.get('captured')))
+    if len(faces) != 1 or len(offered) != 1:
+        return None
+    for row in analysis:
+        if (row.get('module') == 'local_detection' and row.get('status') == 'completed'
+                and row.get('frame') == sample.get('frame') and row.get('observed_at') == sample.get('captured')):
+            body = row.get('result') or {}
+            people = [d for d in body.get('detections', ()) if d.get('class') == 'person']
+            if len(people) == 1 and body.get('raw_person_count', 1) == 1:
+                return offered.get(faces[0]['face'])
+    return None
 
 
 def _covering_indices(texts, evidence):
@@ -122,7 +144,12 @@ def settle_speech(process, coordinator, subject, session, snapshot, refs, *, web
                 goal = row['goal'].strip().rstrip('。！？!?')
                 matches = [i for i, text in enumerate(texts)
                            if goal and text.strip().rstrip('。！？!?') == goal]
-                if len(matches) == 1:
+                if re.search(r'招呼|问候', goal) and re.search(r'回来|返回|回到|重新出现', row.get('condition','') + goal):
+                    # Do not let a later "先这样" ACK an earlier, undelivered greeting.
+                    greetings = [i for i, text in enumerate(texts) if return_greeting(text)]
+                    if len(greetings) == 1 and len(refs) == 1 and wid in getattr(refs, 'explicit', ()):
+                        indices = greetings
+                elif len(matches) == 1:
                     indices = matches
                 elif (len(refs) == 1 and wid in getattr(refs, 'explicit', ())
                       and (web or not refs.expected or refs.expected == ''.join(texts))):

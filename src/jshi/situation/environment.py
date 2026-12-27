@@ -75,6 +75,7 @@ class FieldInbox:
                     images[ref] = image
         urgent = bool(meta.get('feedback') or meta.get('urgent') or
                       meta.get('conflicts') and not (source == '人物' and field_tracks.anonymous(meta)))
+        receipt_only = source == '交谈陈述' and meta.get('speaker_words') == '' and event.startswith('played:')
         with self.store._transaction(write=True) as db:
             if meta.get('trigger') and meta.get('sample_frame'):
                 already_urgent = db.execute("""select 1 from field_inputs where subject=? and session=?
@@ -84,9 +85,9 @@ class FieldInbox:
                 urgent = urgent and not already_urgent
             journal.save_pixels(db, subject, images)
             for part, text in parts.items():
-                db.execute(
+                inserted = db.execute(
                     """insert or ignore into field_inputs(subject,session,source,event,part,captured,
-                    received,text,meta,lane,urgent) values(?,?,?,?,?,?,?,?,?,?,?)""",
+                    received,text,meta,lane,urgent,done) values(?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         subject,
                         session,
@@ -99,8 +100,23 @@ class FieldInbox:
                         journal.pack({**meta,'evidence':by_part[part]} if part in by_part else meta),
                         lane,
                         int(urgent),
+                        int(receipt_only),
                     ),
                 )
+                if (inserted.rowcount and source == '交谈陈述' and meta.get('speaker_object')
+                        and meta.get('speaker_words') and meta.get('speaker_status') in ('recognized', 'confirmed', 'introduced')):
+                    from .field_places import record_visit
+                    speaker = meta['speaker_object']
+                    db.execute('savepoint visit')
+                    try:
+                        record_visit(db, subject, session, speaker, meta.get('owners', {}).get(speaker),
+                                     meta['speaker_words'], inserted.lastrowid, at)
+                    except ValueError:
+                        db.execute('rollback to visit')
+                    finally:
+                        db.execute('release visit')
+        if receipt_only:
+            return
         with self.condition:
             self.condition.notify_all()
 
@@ -120,6 +136,7 @@ class FieldInbox:
         user_text='',
         reply_text='',
         utterances=(),
+        playback_confirmed=False,
     ):
         """Keep the evidence for each utterance separate, including inside a single answer."""
         spoken = [u for u in (utterances or ()) if u.text.strip() and u.speaker.method != 'visual_scene']
@@ -132,14 +149,16 @@ class FieldInbox:
                         or u.overlap and speaker.method not in ('manual_annotation', 'user_selected')):
                     status = 'unknown'
                 self._record_statement(
-                    subject, session, f'turn:{event_id}:{i}', end / 1000 if end else at,
+                    subject, session, f'speech:{u.input_id}' if u.input_id else f'turn:{event_id}:{i}',
+                    end / 1000 if end else at,
                     u.input_id or event_id, speaker.label, speaker.object_id, status,
                     u.text, reply_text if i == len(spoken) - 1 else '',
                 )
             return
         if utterances:
             user_text = ''
-        self._record_statement(subject, session, f'turn:{event_id}', at, event_id,
+        event = f'played:{event_id}' if playback_confirmed and not user_text else f'turn:{event_id}'
+        self._record_statement(subject, session, event, at, event_id,
                                speaker_label, speaker_id, speaker_status, user_text, reply_text)
 
     def _record_statement(self, subject, session, event, at, event_id, speaker_label,
@@ -156,10 +175,12 @@ class FieldInbox:
             who = ''
         parts = []
         if u_clean:
-            parts.append(f'{who or "对方"}说：{u_clean[:100]}')
+            parts.append(f'{who or "对方"}说：{u_clean[:240]}')
         if r_clean:
             parts.append(f'匠石回复：{r_clean[:120]}')
-        text = '；'.join(parts)[:240]
+        # Preserve the same 240 characters as speaker_words. Truncating the
+        # prefixed line would make the verbatim evidence check reject long speech.
+        text = '；'.join(parts)
         owners = {sid: who or '已确认发言人'} if confirmed else {}
         self.submit(
             subject,
@@ -168,7 +189,7 @@ class FieldInbox:
             event,
             at,
             {EVENTS: text, 'evidence': [str(event_id)], 'owners': owners,
-             'speaker_words': u_clean[:100],
+             'speaker_words': u_clean[:240],
              'speaker_status': speaker_status, 'speaker_object': sid if owners else ''},
         )
 
@@ -233,11 +254,11 @@ class FieldInbox:
                         subject,
                         session,
                         '交谈陈述',
-                        utterance.material_id + ':' + row['摘录'],
+                        f'speech:{utterance.material_id}',
                         utterance.at,
                         {
-                            EVENTS: (who or '对方') + '说：' + row['摘录'],
-                            'speaker_words': row['摘录'],
+                            EVENTS: (who or '对方') + '说：' + utterance.text[:240],
+                            'speaker_words': utterance.text[:240],
                             'evidence': [utterance.material_id],
                             'owners': owners,
                             'speaker_object': sid,
@@ -387,7 +408,7 @@ class EnvironmentField(FieldInbox):
             self.threads.append(thread)
             thread.start()
 
-    def summary(self, subject, at, capture='', place_start=0):
+    def summary(self, subject, at, capture='', place_start=0, *, for_vision=False):
         from jshi.vision.look_result import LookSummary
 
         session = self.session_for_time(at) if self.session_for_time else ''
@@ -407,9 +428,14 @@ class EnvironmentField(FieldInbox):
         facts = []
         for row in rows:
             item = json.loads(row['snapshot'])
+            if for_vision and item['kind'] != '人物现况':
+                continue
             facts.append({'event': str(item['id']), 'section': item['kind'], 'text': item['text'],
                           'captured': item['captured'], 'basis': item.get('basis_type')})
         return LookSummary({}, facts, place_start)
+
+    def vision_summary(self, subject, at, capture='', place_start=0):
+        return self.summary(subject, at, capture, place_start, for_vision=True)
 
     def stale_for_refresh(self, subject, at, *, max_idle_s=60.0, min_dialogue_chars=120):
         """Allow a calm periodic refresh when idle too long or enough dialogue accumulated."""
@@ -491,7 +517,8 @@ class EnvironmentField(FieldInbox):
                         # Avoid spending a full queue timeout on a batch whose
                         # newest observation would already be expired by then.
                         wait = max(r['captured'] + LOOK_LIFETIME[r['source']] for r in looks) - time()
-                    with self.store.writers.writing(subject, '环境场整理', sources, rows[0]['text']), \
+                    from jshi.models.call_log import field_trace
+                    with field_trace(dispatch=dispatch), self.store.writers.writing(subject, '环境场整理', sources, rows[0]['text']), \
                             background_scope(None, queue_wait=wait):
                         self._settle(subject, rows)
             except Exception as exc:
@@ -648,10 +675,9 @@ class EnvironmentField(FieldInbox):
                 ).fetchone()
                 if portrait:
                     return ('portrait', portrait['subject'], [dict(portrait)]), None
-            # A pending identity claim uses the same archive request as a
-            # periodic review. Neither should take a local slot from live
-            # observations, including those still within their batching window.
+            # Keep local archive calls behind outstanding live observations.
             local = getattr(getattr(self, 'ask', None), '_local_mlx', False)
+            local = getattr(getattr(self, 'ask', None), '_local_archive_text', local)
             if review_ready and local:
                 busy = db.execute(
                     """select 1 from field_inputs where done=0 and lane='field'
@@ -662,16 +688,20 @@ class EnvironmentField(FieldInbox):
                     delay = min(1.0, delay) if delay is not None else 1.0
             if review_ready:
                 claim = db.execute(
-                    "select subject from field_identity_claims where status='pending' and attempts<3 "
-                    "order by id limit 1"
+                    """select subject from field_identity_claims where status='pending' and attempts<3
+                    and not exists(select 1 from field_review_backoff b where b.subject=field_identity_claims.subject
+                                    and b.lane='identity' and b.retry>?) order by id limit 1""", (now,)
                 ).fetchone()
                 if claim:
                     return ('experience', claim['subject'], []), None
             if review_ready and (row := field_experience.due(db, now)):
                 latest_active = db.execute(
                     """select max(received) from field_inputs where subject=?
-                       and (source='交谈陈述' or urgent=1 or (? and source in ('快看','慢看')))""",
-                    (row['subject'], bool(local)),
+                       and (source='交谈陈述' or (urgent=1 and source not in ('快看','慢看','人物'))
+                           or (? and source in ('快看','慢看')))""",
+                    # A continuous stream of completed observations must not starve
+                    # a backlog. Pending local work still has priority above.
+                    (row['subject'], bool(local and row['n'] < 10 and row['first'])),
                 ).fetchone()[0]
                 if latest_active is not None and 0 <= now - latest_active < EXPERIENCE_IDLE_SECONDS:
                     wait_s = max(0.05, EXPERIENCE_IDLE_SECONDS - (now - latest_active))
@@ -793,13 +823,21 @@ class EnvironmentField(FieldInbox):
         from . import field_continuity as continuity
 
         verified = {}
-        for key, row in batch.items():
-            m = metas[key]
-            if row['source'] in ('慢看', '固定场景') and not row.get('carry'):
+        # One shared queue deadline for optional comparisons, even when a camera
+        # move produced several frames. Do not retry a busy GPU for every frame.
+        busy = False
+        with background_scope(None, queue_wait=1.0):
+            for key, row in batch.items():
+                if row['source'] not in ('慢看', '固定场景') or row.get('carry'):
+                    continue
+                m = metas[key]
                 identity = (row['event'], row['source'])
-                if identity not in verified:
-                    verified[identity] = recognize(self.store, subject, row, m, self.ask) or {}
-                m.update(verified[identity])
+                if identity not in verified and not busy:
+                    try:
+                        verified[identity] = recognize(self.store, subject, row, m, self.ask) or {}
+                    except LocalQueueBusy:
+                        busy = True
+                m.update(verified.get(identity, {'place_recall': 'busy'}))
         latest = max(r['captured'] for r in rows)
         with self.store._transaction() as db:
             base = journal.version(db, subject)
@@ -814,7 +852,14 @@ class EnvironmentField(FieldInbox):
             journal.attach_events(db, subject, session, targets)
             period, predecessors = continuity.recent(db, subject, session, latest, targets)
             fulfilled = field_watches.recent_speech(db, subject, session, latest)
-            history = field_experience.recall(db, subject, field_experience.anchors(metas.values()), layer='field')
+            people = [k for k in field_experience.anchors(metas.values()) if k[0] == 'person']
+            history = field_experience.recall(db, subject, people, layer='field')
+            # Do not hand the observer a description it could reproduce as fresh evidence.
+            from .field_places import current_visit
+            visit = current_visit(db, subject, session, latest)
+            if visit:
+                history.append({'档案类型': '地点', '本场自述': visit['home_name'],
+                                '房间': visit['room_name'] or '未命名'})
             corrections = {}
             for key, meta in metas.items():
                 unit = meta.get('recognized_unit')
@@ -830,7 +875,7 @@ class EnvironmentField(FieldInbox):
                 if prior:
                     past['上次会话末次记录'] = [
                         journal.describe_fact(r) for r in journal.facts(db, subject, prior['session'])
-                        if r['captured'] <= latest
+                        if r['captured'] <= latest and r['kind'] not in journal._ROOM_KINDS
                     ][:6]
                     closures = field_watches.prior_closures(db, subject, prior['session'], latest)
                     if closures:
@@ -942,7 +987,9 @@ class EnvironmentField(FieldInbox):
             if meta.get('room_anchor') is not None:
                 item['已有房间关联'] = meta['room_anchor']
             if 'unit_basis' in meta:
-                item['地点复核'] = {'所在单位': meta.get('unit_name') or '待辨', '依据': _compact_place_basis(meta)}
+                item['地点复核'] = {'所在单位': meta.get('unit_name') or '待辨',
+                                  '依据': '参考图支持地点关联，陈设以本次观察为准' if meta.get('recognized_unit')
+                                  else _compact_place_basis(meta)}
                 if earlier := corrections.pop(meta.get('recognized_unit'), None):
                     item['地点复核']['同处旧观察被修正时的原话'] = earlier
             if meta.get('tracks') and not (meta.get('trajectory') and field_tracks.anonymous(meta)):
@@ -1047,7 +1094,9 @@ class EnvironmentField(FieldInbox):
 
             answer = _ask_once(material)
             proj_total, _ = budget.projected_field_chars(old_field, answer)
-            if proj_total > field_limit:
+            # An old over-budget view must not cause a second round for
+            # every no-op, timestamp refresh or already shrinking batch.
+            if proj_total > max(field_limit, material['环境场字数']['当前总字数']):
                 retry_mat = {
                     **material,
                     '字数复核': {

@@ -11,7 +11,7 @@ from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
-from jshi.models.http_pool import urlopen
+from jshi.models.http_pool import retry_slow_headers_for, urlopen
 
 logger = logging.getLogger(__name__)
 
@@ -744,6 +744,7 @@ class OpenAICompatibleModel:
             },
             method="POST",
         )
+        http_request.retry_slow_headers = retry_slow_headers_for(self._model)
         with _urlopen_chat(http_request, timeout=60) as response:
             result = json.loads(response.read().decode("utf-8"))
         content = result["choices"][0]["message"]["content"]
@@ -783,6 +784,7 @@ class OpenAICompatibleModel:
             },
             method="POST",
         )
+        http_request.retry_slow_headers = retry_slow_headers_for(self._model)
         with _urlopen_chat(http_request, timeout=60) as response:
             for line in response:
                 raw = line.decode("utf-8") if isinstance(line, bytes) else str(line)

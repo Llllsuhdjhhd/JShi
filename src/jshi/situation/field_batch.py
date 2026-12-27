@@ -3,7 +3,7 @@ import json
 import sqlite3
 from collections import defaultdict
 
-from . import field_tracks
+from . import field_tracks, field_watches
 
 WINDOW = 10.0
 WATCH_WINDOW = 6.0
@@ -11,14 +11,11 @@ ROUND_LIMIT = {'快看': 5, '慢看': 1}
 CARRY_LIMIT = 16
 
 
-def _has_open_watch(db, subject, session, now):
+def _open_signals(db, subject, session, now):
     try:
-        return bool(db.execute(
-            "select 1 from field_watches where subject=? and session=? and status='留心中' and expires_at>? limit 1",
-            (subject, session, float(now)),
-        ).fetchone())
+        return field_watches.open_signals(db, subject, session, now)
     except sqlite3.OperationalError:
-        return False
+        return set()  # Older stores without the watch ledger use the normal window.
 
 
 def _family(row, meta):
@@ -46,6 +43,7 @@ def choose(db, now):
     pending = db.execute("""select * from field_inputs where lane='field' and done=0
                           and retry<=? order by received,id""", (now,))
     groups = defaultdict(list)
+    watching = {}
     latest_session = {}
     for record in pending:
         row = dict(record)
@@ -73,7 +71,13 @@ def choose(db, now):
             has_earlier = db.execute('select 1 from field_inputs where subject=? and session=? '
                 "and id<? and lane='field' limit 1", (subject,session,first['id'])).fetchone() if not visual else None
             bootstrap = not initialized and (visual or family == '专项' and not has_earlier)
-            effective_window = WATCH_WINDOW if (not bootstrap and _has_open_watch(db, subject, session, now)) else WINDOW
+            effective_window = WINDOW
+            if not bootstrap:
+                visit = subject, session
+                if visit not in watching:
+                    watching[visit] = _open_signals(db, subject, session, now)
+                if watching[visit] & field_watches.batch_signals(rows):
+                    effective_window = WATCH_WINDOW
             deadline = first['received'] + (0 if bootstrap else effective_window)
             reason = ('首轮建立现场' if bootstrap else
                       (f'留心快速合批（{int(WATCH_WINDOW)}秒）' if effective_window == WATCH_WINDOW

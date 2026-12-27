@@ -834,7 +834,8 @@ class VisionService:
                 if summary := trajectory.compact_summary(self.store, subject, frame, since=since):
                     current_view['trajectory_summary'] = summary
             if self.field_organizer:
-                current_view['field_summary'] = self.field_organizer.summary(subject,captured,view['capture_id'],recent.get('place_start',0))
+                summarize = getattr(self.field_organizer, 'vision_summary', self.field_organizer.summary)
+                current_view['field_summary'] = summarize(subject,captured,view['capture_id'],recent.get('place_start',0))
             def still_current():
                 return not self.closed and (view['source'] == 'photo' or
                                             self.store.frame_is_live(subject, frame, view['capture_id']))

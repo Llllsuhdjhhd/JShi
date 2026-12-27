@@ -109,7 +109,7 @@ def test_http_pool_retries_when_response_headers_miss_the_deadline(monkeypatch):
     monkeypatch.setattr(http_pool.http.client, 'HTTPSConnection', FakeConn)
     monkeypatch.setattr(http_pool, 'getproxies', lambda: {})
     monkeypatch.setattr(http_pool, '_idle', {})
-    resp = http_pool.urlopen(http_pool.Request('https://api.deepseek.com/chat/completions', data=b'{}'), timeout=30)
+    resp = http_pool.urlopen(http_pool.Request('https://provider.example/chat/completions', data=b'{}'), timeout=30)
     assert len(calls) == 2
     assert timeouts == [3.0, 30]  # first header deadline, then full timeout on retry
     assert resp.transport['first_attempt']['cut'] == 'headers_deadline'

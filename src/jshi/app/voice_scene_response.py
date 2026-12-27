@@ -809,10 +809,13 @@ class VoiceSceneResponseMixin:
                         call['visual_delivery_check'] = proof
                     recipient = envelope.speaker.object_id
                     if speech_refs and item.channel == 'verbal':
-                        from .voice_receipts import WatchRefs
+                        from .voice_receipts import WatchRefs, lone_greeting_recipient, return_greeting
                         self._watch_turns[call['prompt_activity_id']] = WatchRefs(speech_refs, actions)
                         if len(item.target_ids) == 1:
                             recipient = item.target_ids[0]
+                        elif not item.target_ids and live and not delayed_anchor and return_greeting(item.text):
+                            offered = getattr(gate, '_scene_recipient_ids', {})
+                            recipient = lone_greeting_recipient(sample, offered) or recipient
                     await self._direct_reply(item.text, recipient, epoch, envelope, (), call,
                                              channel=item.channel)
                 if not target:

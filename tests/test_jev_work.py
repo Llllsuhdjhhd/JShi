@@ -346,6 +346,16 @@ def test_unfinished_followup_rechecks_the_link_when_speech_continues():
     assert result.work_updates == dict.fromkeys(CARDS, 'keep')
 
 
+@pytest.mark.parametrize(('state', 'expected'), [('queued', 'stop'), ('playing', 'pause'), ('paused', 'pause')])
+def test_unfinished_interruption_keeps_playback_decision_despite_redundant_link(state, expected):
+    result, _ = run('split', entry('wait', 'redirect', utterance_complete='incomplete',
+        work_updates=dict.fromkeys(CARDS, 'keep'), work_target='', work_links={'I1':'W2'},
+        work_playback='pause', work_coverage={}), delivery={**DELIVERY, 'state':state})
+    assert not result.model_error and result.pending_refs == ('I1',)
+    assert not result.work_links and result.work_playback == expected
+    assert result.work_updates == dict.fromkeys(CARDS, 'keep')
+
+
 def test_quick_confirmation_and_explicit_revision_do_not_stall_the_linked_request():
     first = entry('prepare','keep',work_updates={'W1':'revise','W2':'keep'},
         work_target='W1',work_links={'I1':'W1'},work_coverage={

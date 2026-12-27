@@ -570,14 +570,14 @@ def test_place_recall_caches_stationary_views_and_invalidates_on_change(tmp_path
     )
     assert calls == 1 and r1['recognized_unit'] == 'one'
 
-    # Stationary near-identical view within 30s reuses cache.
+    # Stationary near-identical view within the cooldown reuses cache.
     r2 = place_recall.recognize(
         store, 's', {'source': '慢看', 'text': '书柜', 'captured': 108.0},
         {'evidence': ['f2'], 'capture_id': 'cap1'}, decide,
     )
     assert calls == 1 and r2 == r1
 
-    # Changed view (dist >= 0.12) re-invokes ask.
+    # A different view and description require a new comparison.
     place_recall.recognize(
         store, 's', {'source': '慢看', 'text': '桌面', 'captured': 112.0},
         {'evidence': ['f3'], 'capture_id': 'cap1'}, decide,
@@ -596,9 +596,15 @@ def test_place_recall_caches_stationary_views_and_invalidates_on_change(tmp_path
     )
     assert calls == 4
 
-    # Cooldown expired (>= 30s) re-invokes ask.
+    # The former 30-second expiry must not cause a repeat comparison.
     place_recall.recognize(
         store, 's', {'source': '慢看', 'text': '桌面', 'captured': 146.0},
+        {'evidence': ['f3'], 'capture_id': 'cap1'}, decide,
+    )
+    assert calls == 4
+    expiry = 116.0 + place_recall.RECALL_COOLDOWN_S  # last comparison was the scene change
+    place_recall.recognize(
+        store, 's', {'source': '慢看', 'text': '桌面', 'captured': expiry},
         {'evidence': ['f3'], 'capture_id': 'cap1'}, decide,
     )
     assert calls == 5
@@ -610,7 +616,7 @@ def test_place_recall_caches_stationary_views_and_invalidates_on_change(tmp_path
             [{'source': '慢看', 'text': '另一角度', 'meta': journal.pack({'evidence': ['ref2']})}],
         )
     place_recall.recognize(
-        store, 's', {'source': '慢看', 'text': '桌面', 'captured': 150.0},
+        store, 's', {'source': '慢看', 'text': '桌面', 'captured': expiry + 1},
         {'evidence': ['f3'], 'capture_id': 'cap1'}, decide,
     )
     assert calls == 6
@@ -672,6 +678,32 @@ def test_environment_field_budget_retry_general_path(tmp_path, monkeypatch):
     with store._transaction() as db:
         facts = list(db.execute("select owner, text from field_facts where active=1"))
     assert len(facts) == 1 and facts[0]['owner'] == '书房'
+
+
+def test_unchanged_over_budget_field_does_not_trigger_a_second_call(tmp_path, monkeypatch):
+    from jshi.core import params
+
+    store = SituationStore(tmp_path / 'unchanged.db')
+    seen = []
+
+    def ask(prompt, *, material, response_schema):
+        seen.append(material)
+        key = next(iter(material['新材料']))
+        return {key: [{'操作':'不写', '依据':[key]}]}
+
+    worker = EnvironmentField(store, ask, None)
+    worker.close()
+    monkeypatch.setattr(params, 'environment_field_budget_chars', lambda: 10)
+    with store._transaction(write=True) as db:
+        db.execute("insert into field_facts(subject,session,version,kind,owner,text,gap,captured,sources,active) "
+                   "values('stone','visit',1,'物品与状况','','入口有一排衣架','',9,'[]',1)")
+    worker.submit('stone', 'visit', '交谈陈述', 'u1', 10.0,
+                  {PLACE:'入口有一排衣架', 'speaker':'lux', 'speaker_confirmed':True})
+    with store._transaction() as db:
+        rows = [dict(r) for r in db.execute('select * from field_inputs where done=0')]
+    worker._settle('stone', rows)
+    assert seen[0]['环境场字数']['当前总字数'] > 10
+    assert len(seen) == 1
 
 
 def test_environment_field_budget_retry_general_never_loops_and_falls_back(tmp_path, monkeypatch):

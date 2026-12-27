@@ -28,6 +28,7 @@ PRIOR_CONTEXT = (
     '旧场参考中的已结束约定只说明当时的处置，不能证明实际播出。没有新约定或明确的重复要求，勿从旧疑问重建同一次行动。'
     '地点复核只给泛称时，结合布局、出入口和连续画面核对已确认地点。仅角度变化不重置归属，仅见熟人不认定地点。'
     '地点复核的“依据”仅供核对是否匹配已有地点，严禁把“与L1/L2/L3参考图对比”等比对过程抄进所在与所见、经过或疑问正文。'
+    '区分提议和实际进展。仅有提议时只记原意，后续画面有变化时复核相关经过，不凭缺少证据断言尚未开始或已经完成。合并人物须保留有依据的原项，对确定重复的旧项用撤回，勿把操作说明当作人物现况。'
     '同处旧观察被修正时的原话只供核对当时所指。相同弱线索再现时保留疑点，新的独立证据可纠正。'
 )
 FIELD = PRIOR_CONTEXT + (
@@ -231,6 +232,43 @@ def slow_schema():
     )
 
 
+ARCHIVE_IDENTITY = (
+    '只核对本批身份认定。每个C号仅用自己的候选，声纹或面孔已经对应时不得另建。'
+    '介绍人与被介绍人分开，外号只作别名。地点自述可以确定上级，不能仅凭同名判定同一间房。'
+    '名称冲突、只有局部相似或证据不足时暂缓。只输出JSON。'
+)
+ARCHIVE_PERSON = (
+    '只维护已确认人物的外显特征、习惯和交往经验。每项依据须含自身 V 号。'
+    '原描述是证据，交谈只采对方陈述，问题不算确认。只选本项有关联的P档案。'
+    '缺依据跳过，重复沿用，两者只填操作与依据。补充或修正写完整新条目。只输出JSON。'
+)
+ARCHIVE_PLACE = (
+    '只维护物理空间的固定结构、布局、出入口与典型陈设。每项依据须含自身 V 号。'
+    '逐一对照本次原描述。历史、人物轨迹、提问和单一相似物件不证明房间或陈设。'
+    '只选本项关联的L档案，空间独立且有可复认结构才可新增无名空间。不得命名或归并。'
+    '缺依据跳过，重复沿用，两者只填操作与依据。补充或修正写完整新条目。只输出JSON。'
+)
+ARCHIVE_PORTRAIT = (
+    '仅核对此人当帧裁切图。正脸清楚且角度或装束有新增信息才简述肖像所见，否则填空数组。'
+    '不推断姓名、归属或地点。只输出JSON。'
+)
+
+
+def archive_schema(lane, versions, owners, facts):
+    categories = (('概况','身份与肖像','活动与习惯','交往经验','关系') if lane == 'person'
+                  else ('概况','地点识别特征','内部物品与设施','典型陈设','布局与出入口','所属与位置'))
+    profiles = list(owners) + (['新地点'] if lane == 'place' else [])
+    basis = array(choices(versions), len(versions), 1)
+    skipped = obj({'操作':choices(('沿用','跳过')), '依据':basis})
+    branches = [skipped]
+    if profiles:
+        branches.append(obj({'操作':choices(('新增','补充','修正','撤回')), '档案':choices(profiles),
+                             '目标':choices(('新', *facts)), '类别':choices(categories),
+                             '内容':string(260), '依据':basis}))
+    return contract('environment_experience',
+                    {k:array({'anyOf':branches}, 3, 1) for k in versions})
+
+
 def experience_schema(versions, owners, places, facts):
     new_units = ('新地点', *(f'新地点{i}' for i in range(2, 9)))
     change = obj(
@@ -262,7 +300,7 @@ def experience_schema(versions, owners, places, facts):
 
 
 def identity_schema(claims, profiles, faces, places):
-    """P80-70 的身份认定部分。只在本批有待认定条目时并入经验请求。"""
+    """P80-70 的独立认定请求。"""
     profile_codes = tuple(code for code in profiles if code != '无')
     face_codes = tuple(faces) or ('无',)
     place_codes = tuple(code for code in places if code != '无') or ('无',)
@@ -382,6 +420,12 @@ def coerce_to_schema(data, schema, *, schema_name=''):
                 if not isinstance(entry, dict) or entry.get('操作') == '不写':
                     continue
                 coerced = _coerce_object(entry, item_schema)
+                op = coerced.get('处置', '')
+                options = item_props.get('处置', {}).get('enum', ())
+                if isinstance(op, str) and op not in options:
+                    canonical = [c for c in options if ''.join(c.split()) == ''.join(op.split())]
+                    if len(canonical) == 1:
+                        coerced['处置'] = canonical[0]
                 for field_key, candidates in _enum_fallbacks:
                     allowed = (item_props.get(field_key) or {}).get('enum')
                     if allowed and coerced.get(field_key) not in allowed:
@@ -447,6 +491,25 @@ def coerce_to_schema(data, schema, *, schema_name=''):
             out[key] = clean[:pschema.get('maxItems', len(clean))] or fallback
         return out
     return _coerce_object(data, schema)
+
+
+def visual_enum_hint(parsed, schema):
+    """Point the existing single retry at the faulty choice without echoing model prose."""
+    if not isinstance(parsed, dict):
+        return ''
+    for kind, group in schema.get('properties', {}).items():
+        fields = group.get('items', {}).get('properties', {})
+        rows = parsed.get(kind)
+        if not isinstance(rows, list):
+            continue
+        for n, row in enumerate(rows, 1):
+            if not isinstance(row, dict):
+                continue
+            for name, field in fields.items():
+                allowed = field.get('enum')
+                if allowed and name in row and row[name] not in allowed:
+                    return f'请核对{kind}第{n}条的“{name}”，只选本栏允许值。引用无法核实时省略该条。'
+    return ''
 
 
 def checked(ask, prompt, material, schema):

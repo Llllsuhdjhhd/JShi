@@ -16,10 +16,12 @@ from tests.test_voice import FakeCloud, process
 
 @pytest.mark.parametrize('case', [
     'playing', 'streaming', 'late_front', 'completed', 'manual', 'not_started', 'withdraw', 'unfinished', 'uncertain', 'recall',
+    'redundant_ack', 'unplayed_ack',
 ])
 def test_stop_cannot_retarget_a_started_answer_from_its_own_entry(process, case):
     release = Event()
     multi_sentence = case in {'streaming', 'late_front'}
+    acknowledgement = case in {'redundant_ack', 'unplayed_ack'}
     process.profiles.create(ObjectProfile('guest', '访客', status='provisional'))
     process.profiles.create(ObjectProfile('manual', '手工指定', status='confirmed'))
 
@@ -41,6 +43,10 @@ def test_stop_cannot_retarget_a_started_answer_from_its_own_entry(process, case)
                                 process_refs=[], pending_refs=['I1'])
             if case == 'uncertain':
                 decision.update(utterance_complete='uncertain')
+            if acknowledgement:
+                value = {'route':'self_reply', 'reply':'我再想想。你刚说的是取名这件事。',
+                         **main_preparation(level=2, waiting_reply='我再想想。')}
+                decision.update(control='keep')
             if multi_sentence:
                 value = {'route':'self_reply', 'reply':'我在。你想继续吗？',
                          **{k:v for k,v in value.items() if k not in ('route','reply')}}
@@ -93,7 +99,7 @@ def test_stop_cannot_retarget_a_started_answer_from_its_own_entry(process, case)
             reply = c.delivery.current
             if case != 'completed':
                 assert reply.object_id == 'lux-id'
-            if case != 'not_started':
+            if case not in {'not_started', 'unplayed_ack'}:
                 await c.acknowledge(dict(reply_id=reply.reply_id, segment=0, phase='started'))
             if case in {'completed', 'manual'}:
                 await c.acknowledge(dict(reply_id=reply.reply_id, segment=0, phase='completed'))
@@ -113,6 +119,14 @@ def test_stop_cannot_retarget_a_started_answer_from_its_own_entry(process, case)
                 await asyncio.wait_for(c.tts_task, 2)
                 assert reply.texts == ('我在。','你想继续吗？')
             assert c.delivery.previous == old.snapshot()
+            if acknowledgement:
+                if case == 'unplayed_ack':
+                    assert reply.state == 'stopped' and len(turns) == 1
+                else:
+                    assert not turns and reply.state == 'playing'
+                    assert len([event for event in events if event['type'] == 'reply']) == 1
+                    assert [r.purpose for r in model.requests] == ['voice_jev_entry']
+                return
             if case == 'unfinished':
                 assert reply.state == 'stopped' and not turns
                 assert 'line' in c.jev_pending_inputs

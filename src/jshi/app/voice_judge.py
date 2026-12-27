@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from time import monotonic, time
 from dataclasses import asdict, dataclass, field, replace
@@ -60,6 +61,18 @@ class JudgeRun:
     stale_causes: list
     text_fallback: bool
     timed_out: bool
+
+
+def _continuing_speech(judgment, prior):
+    """Only a new, independently recognized turn can continue a recent direct exchange."""
+    if (not prior or judgment.overlap or len(judgment.utterances) != 1
+            or judgment.state in ('playing', 'paused', 'queued')):
+        return False
+    line = judgment.utterances[0]
+    voice = line.speaker
+    return bool(not line.overlap and line.text.strip() and voice.method == 'voiceprint_match'
+                and voice.status == 'recognized' and voice.object_id and voice.object_id == prior[0]
+                and 0 < judgment.cutoff - prior[1] <= 15000)
 
 
 class VoiceJudgmentMixin:
@@ -225,7 +238,21 @@ class VoiceJudgmentMixin:
                           and not record.get('work_updates') and any(
                               s.get('stage') == 'interaction_grounding' and s.get('status') == 'background'
                               for s in record.get('stages', ())))
-            applied = await self.settle_slow_work(ids, record.get('work_updates', {}) if valid else {},
+            updates = dict(record.get('work_updates', {})) if valid else {}
+            # Listening for an unfinished continuation is not a release of older
+            # deferred speech. Preserve explicit revisions, links and cancellations.
+            from jshi.voice.slow_work import STALE_HOLD_SECONDS
+            for ref, work in self.slow_work.current.items():
+                if (work.disposition != 'hold' or updates.get(ref) != 'keep'
+                        or ref in links.values() or ref in (coverage or {}) or work.waiters
+                        or ref == record.get('work_target') or work.coverage):
+                    continue
+                if record.get('route') == 'wait':
+                    updates[ref] = 'hold'
+                elif (work.held_since is not None and monotonic() - work.held_since >= STALE_HOLD_SECONDS
+                      and record.get('work_playback') != 'continue'):
+                    updates[ref] = 'end'
+            applied = await self.settle_slow_work(ids, updates,
                 clear_missing=background,
                 reason=record.get('reason', ''), defer_flush=True, ticket=record.get('work_ticket'),
                 links=links if valid else {},
@@ -245,14 +272,16 @@ class VoiceJudgmentMixin:
                 if claim:
                     record['expression_claim'] = claim
                 playback = record.get('work_playback') or ('stop' if control == 'stop' else '')
-                if playback == 'pause' and control == 'redirect' and (record.get('route') == 'self_reply' or record.get('direct_reply')):
-                    playback = 'stop'
                 reviewed = record.get('reviewed_reply_id')
                 if background and self.delivery.accepts(reviewed) and not self.speech_active():
                     await self.noise()
                 await self.apply_reviewed_playback(reviewed, playback, ids=ids, utterances=current)
-                if (playback == 'pause' and control == 'redirect' and record.get('route') == 'main'
-                        and self.delivery.accepts(reviewed) and self.delivery.current.state == 'paused'):
+                # A new, directed answer may take the paused slot only once it
+                # passes all normal delivery checks. Keep unrelated queued plans out.
+                if (playback == 'pause' and self.delivery.accepts(reviewed)
+                        and self.delivery.current.state == 'paused'
+                        and (control == 'redirect' or record.get('interaction') == 'direct')
+                        and record.get('route') in {'main', 'self_reply'}):
                     self.redirected_pause = (reviewed, frozenset(ids))
             stopped = False
         elif stopped:
@@ -269,6 +298,23 @@ class VoiceJudgmentMixin:
         if origin == 'speech':
             self._remember_scene_participation(current, items, record, valid=valid_judgment)
         self._capture_jev_inputs(current, items)
+        # Speech belongs to the input, independently of whether it leads to a
+        # reply, a wait, or a revision of another answer. Feedback uses this same ID.
+        organizer = getattr(getattr(self.process, 'vision', None), 'field_organizer', None)
+        if organizer is not None and valid_judgment:
+            directed = {item.n for item in items if item.to_jiangshi == 'yes'}
+            spoken = tuple(u for n, u in enumerate(current, 1)
+                           if u.input_id and u.speaker.method != 'visual_scene' and (
+                               origin == 'typed' or n in directed or
+                               (record.get('interaction') == 'direct' and (
+                                   len(current) == 1 or f'I{n}' in record.get('process_refs', ())
+                                   or f'I{n}' in record.get('pending_refs', ())))))
+            if spoken:
+                try:
+                    await asyncio.to_thread(organizer.record_dialogue_turn, self.subject_id,
+                                            self.session_id, spoken[0].input_id, time(), utterances=spoken)
+                except Exception:
+                    logging.getLogger(__name__).warning('Failed to record attributed speech', exc_info=True)
         if origin == 'typed':
             await self._publish_attribution(current, items, record)
         elif record.get('judged') and not record.get('stale_causes') and not record.get('failure_kind'):
@@ -899,6 +945,17 @@ class VoiceJudgmentMixin:
                 return False
             if not is_current():
                 return False
+            claim = getattr(self, '_early_claim', None)
+            own_reply = (claim and claim.get('activity_id') == prompt_activity_id and set(claim['ids']) == own_inputs
+                         and not reviewed_reply and judgment.delivery.get('state') in {'idle', 'completed'})
+            if (own_reply and result.early_reply_candidate and not judgment.delivery.get('slow_work')
+                    and result.early_reply_candidate == (claim['feed'].text if claim.get('feed') else claim['text'])
+                    and self._early_delivery_valid(claim)):
+                reply = self.reply_records[claim['turn_key']]
+                if reply.started_at_ms is not None or reply.completed:
+                    entry_result = (replace(result, control_applied=True, applied_epoch=self.epoch)
+                                    if result.control == 'stop' else result)
+                    return EarlyReplyReceipt(self.epoch, reply.reply_id)
             if result.control in {'stop', 'redirect'} and not judgment.delivery.get('slow_work'):
                 if judgment.delivery.get('_idle_review') and (judgment.snapshot is not self.active_turn
                         or (self.delivery.snapshot() or {}).get('state') in {'playing','paused','queued'}):
@@ -906,19 +963,12 @@ class VoiceJudgmentMixin:
                 if reviewed_reply and not self.delivery.accepts(reviewed_reply):
                     playback_changed = True
                     return False
-                claim = getattr(self, '_early_claim', None)
-                if (claim and claim.get('activity_id') == prompt_activity_id and set(claim['ids']) == own_inputs
-                        and not reviewed_reply and judgment.delivery.get('state') in {'idle', 'completed'}):
+                if own_reply:
                     # A control reviewed before this entry's own playback had no
                     # previous player to stop. Report only an actual player receipt.
                     if result.control == 'redirect':
                         entry_result = replace(result, control_applied=True, applied_epoch=self.epoch)
                         return self.epoch
-                    reply = self.reply_records.get(claim['turn_key'])
-                    if (result.early_reply_candidate == (claim['feed'].text if claim.get('feed') else claim['text']) and reply and self._early_delivery_valid(claim)
-                            and (reply.started_at_ms is not None or reply.completed)):
-                        entry_result = replace(result, control_applied=True, applied_epoch=self.epoch)
-                        return EarlyReplyReceipt(self.epoch, reply.reply_id)
                     # A rejected draft must yield immediately, without sending a
                     # session-wide stop to a player this entry has never reviewed.
                     await self._retract_early_speech()
@@ -1128,10 +1178,22 @@ class VoiceJudgmentMixin:
                              and not stale_causes and result.control != 'stop'
                              and not any(s.get('error_kind') == 'stale' for s in result.stage_records)
                              and judgment.utterances and all(u.speaker.method == 'user_selected' for u in judgment.utterances))
+        # A successful background decision (including side conversation) is final.
+        # A failed, unplayed entry may be reviewed by main, never spoken directly.
+        errors = {s.get('error_kind') for s in result.stage_records if s.get('status') == 'failed'}
+        voice_review = (entry_result is None and not stale_causes and not result.played_early_reply_id
+                        and not judgment.early_speech and result.control in ('', 'keep')
+                        and result.action != 'stop' and result.utterance_complete != 'incomplete'
+                        and not result.silent_operation and 'stale' not in errors
+                        and (timed_out or bool(errors & {'timeout', 'routing'}) or bool(result.routing_error))
+                        and _continuing_speech(judgment, getattr(self, '_recent_direct_voice', None)))
+        if voice_review:
+            text_fallback = True
+            path = 'active_speech_review'
         if text_fallback:
             result = replace(result, action='respond', route='main', control='keep',
                 utterance_complete='uncertain', direct_reply='', waiting_reply='', main_prompt_hint=None,
-                items=tuple(BatchItem(i + 1, 'maybe', reason='明确提交的文字，入口失败交主认知复核',
+                items=tuple(BatchItem(i + 1, 'maybe', reason='近期直接交谈，入口失败交主认知复核' if voice_review else '明确提交的文字，入口失败交主认知复核',
                     relevance='uncertain') for i, u in enumerate(judgment.utterances)),
                 process_refs=tuple(f'I{i+1}' for i in range(len(judgment.utterances))), pending_refs=())
         return JudgeRun(result, delivery, path, prompt_activity_id, sent_requests, stale_causes, text_fallback, timed_out)
@@ -1178,11 +1240,45 @@ class VoiceJudgmentMixin:
                 record['reviewed_reply_id'] = (judgment.snapshot or {}).get('reply_id', '')
         if record['failure_kind'] == 'stale' or set(attempt.stale_causes) - {'entry_job'}:
             record['stale_causes'] = attempt.stale_causes
+        if (result.judged and not (attempt.stale_causes or result.model_error or result.routing_error
+                                    or attempt.timed_out or judgment.overlap)):
+            voices = {u.speaker.object_id for u in judgment.utterances if u.speaker.method == 'voiceprint_match'
+                      and u.speaker.status == 'recognized' and not u.overlap}
+            self._recent_direct_voice = ((next(iter(voices)), judgment.cutoff)
+                if len(voices) == len(judgment.utterances) == 1 and result.interaction == 'direct'
+                and result.control != 'stop' else None)
         speech_refs = {}
-        if judgment.situation and (result.field_feedback or getattr(result, 'watch_updates', ()) or result.situation_update or result.question_update):
+        from jshi.situation.field_watches import speech_actions, completed_actions, return_fragment
+        words = []
+        continuation_owner = ''
+        if (judgment.situation and result.judged
+                and not (attempt.stale_causes or attempt.timed_out or attempt.text_fallback or judgment.overlap
+                         or result.model_error or result.routing_error)
+                and result.interaction == 'direct' and len({u.speaker.object_id for u in judgment.utterances}) == 1):
+            words = [u.text for u in judgment.utterances]
+            speaker = judgment.utterances[0].speaker
+            pending = getattr(self, '_watch_fragment', None)
+            self._watch_fragment = None
+            owner = speaker.object_id if speaker.status in ('recognized','confirmed') else ''
+            fragment = return_fragment(words[-1])
+            if (pending or fragment) and len(judgment.utterances) == 1 and judgment.batch:
+                from jshi.voice.situation import audio_owners
+                attributed = audio_owners(judgment.batch, self.code_owner, self.process.profiles, result.items)
+                if 'I1' in attributed:
+                    owner = next(iter(attributed['I1']), '')
+            if owner and not owner.startswith(('input:', 'scene:')):
+                if pending and pending[0] == owner and 0 < judgment.cutoff - pending[1] <= 8000:
+                    words.insert(0, pending[2])
+                    continuation_owner = owner
+                if fragment:
+                    self._watch_fragment = (owner, judgment.cutoff, words[-1])
+        elif not attempt.stale_causes:
+            self._watch_fragment = None
+        updates = completed_actions(result.watch_updates, result.utterance_complete, words,
+                                    continuation_owner=continuation_owner)
+        if judgment.situation and (result.field_feedback or updates or result.situation_update or result.question_update):
             from jshi.voice.situation import apply_entry, audio_owners
-            from jshi.situation.field_watches import speech_actions
-            edits, speech_refs = speech_actions(result.watch_updates, judgment.situation.snap)
+            edits, speech_refs = speech_actions(updates, judgment.situation.snap)
             for_field = replace(result, watch_updates=tuple(edits))
             def write_situation():
                 owners = audio_owners(judgment.batch,self.code_owner,self.process.profiles,result.items)
@@ -1245,7 +1341,7 @@ class VoiceJudgmentMixin:
                          or result.model_error or result.routing_error)):
             from .voice_receipts import WatchRefs
             key = claim['turn_key'] if early_handled else attempt.prompt_activity_id
-            self._watch_turns[key] = WatchRefs(speech_refs, result.watch_updates, late=early_handled,
+            self._watch_turns[key] = WatchRefs(speech_refs, updates, late=early_handled,
                                                port=judgment.situation.organizer)
         if early_handled:
             self._early_claim = None
@@ -1325,7 +1421,7 @@ class VoiceJudgmentMixin:
                 message = '已将入口选定的原话交主认知；后续快思考处理超时。'
             else:
                 message = ('入口判断'+categories.get(record['failure_kind'], '失败')+
-                           ('；已将明确提交的文字交主认知复核，诊断已保留。' if attempt.text_fallback
+                           ('；已将本轮原话交主认知复核，诊断已保留。' if attempt.text_fallback
                             else '；本轮不开口，原话与诊断记录已保留。'))
             await self.emit('notice', text=message)
         elif result.routing_error and monotonic() - self._last_jev_notice >= 30:
@@ -1475,11 +1571,12 @@ class VoiceJudgmentMixin:
         self.jev_pending_inputs = {iid:u for iid,u in self.jev_pending_inputs.items()
             if u.received_at_ms is not None and cutoff-u.received_at_ms <= max_age_ms}
         pending_eligible = {
-            iid: u for iid, u in self.jev_pending_inputs.items()
+            u.input_id: u for u in self._latest_utterances(self.jev_pending_inputs.values())
             if u.received_at_ms <= cutoff
         }
         context = [
-            ({**r, 'entry_status': 'pending_continuation'} if r.get('input_id') in pending_eligible else r)
+            ({**r, 'text': pending_eligible[r['input_id']].text, 'entry_status': 'pending_continuation'}
+             if r.get('input_id') in pending_eligible else r)
             for r in context
         ]
         present = current_ids | {r.get('input_id') for r in context}

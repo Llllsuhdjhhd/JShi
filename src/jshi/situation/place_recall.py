@@ -88,22 +88,28 @@ def recognize(store, subject, row, meta, ask):
         return {'place_recall': 'no_evidence'}
     captured = row['captured'] if 'captured' in row.keys() else None
     capture_id = str(meta.get('capture_id') or '').strip()
+    from . import field_places as places
     with store._transaction() as db:
         candidates = db.execute(
             '''select v.profile,v.frame,v.vector,v.description,p.name,p.anchor,p.category,
                     p.relation,parent.name as parent from field_place_views v join field_profiles p on v.profile=p.id
                     left join field_profiles parent on parent.id=p.parent
-                    where v.subject=? and p.active=1 and p.kind='place'
+                    where v.subject=? and p.subject=v.subject and p.active=1 and p.kind='place'
                       and coalesce(p.category,'') not in ('人物', '人物档案')''',
             (subject,),
         ).fetchall()
+        names = places.person_names(db, subject)
+        visit = places.current_visit(db, subject, dict(row).get('session', ''), captured)
+        candidates = [c for c in candidates if not places.suspect(c['name'], c['category'], names)
+                      and not (visit and places.different(db, subject, visit['room'], c['profile']))]
         if not candidates:
             return {'place_recall': 'no_reference'}
         frame = meta.get('sample_frame') or meta['evidence'][0]
         pixels = image(db, subject, frame)
         if not pixels or not (values := vector(pixels)):
             return {'place_recall': 'no_pixels'}
-        candidate_sig = tuple(sorted((c['profile'], c['frame']) for c in candidates))
+        candidate_sig = (dict(row).get('session'), visit['room'] if visit else None,
+                         tuple(sorted((c['profile'], c['frame'], c['name'], c['parent']) for c in candidates)))
         cacheable = (
             source == '慢看'
             and bool(capture_id)
@@ -127,7 +133,7 @@ def recognize(store, subject, row, meta, ask):
                     len(cur_tokens & prev_tokens) / max(1, len(cur_tokens | prev_tokens))
                     if (cur_tokens and prev_tokens) else 0.0
                 )
-                if visual_same or desc_overlap >= RECALL_DESC_OVERLAP:
+                if visual_same and (not prev_tokens or not cur_tokens or desc_overlap >= RECALL_DESC_OVERLAP):
                     return dict(prev['result'])
         known_place = str(meta.get('place_name') or '').strip()
 

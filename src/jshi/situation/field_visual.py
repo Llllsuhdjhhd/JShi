@@ -354,13 +354,13 @@ def settle(ask, material, batch, targets, *, segments=None, predecessors=None):
                     actions[ref].append({'操作':'待核','目标':'新','类别':'疑问','对象':phrase,
                         '内容':'同一句观察中的人分别对应哪段轨迹？','依据':refs,'选中原句':excerpts,
                         '依据性质':'待核','缺口':'同一段指人原词被配给不同的轨迹，缺少逐人的对应依据。',
-                        '细项':{'候选轨迹段':candidates},'实见人体':False,'关联经过':[]})
+                        '细项':{'候选轨迹段':candidates, '仅内部核对':True},'实见人体':False,'关联经过':[]})
                 continue
             if kind == '人物现况' and (len(track_numbers(phrase)) > 1 or item.get('无人物原句')):
                 gap = '原观察没有可核实的个人称呼或所引原句指向多人。'
                 actions[ref].append({'操作':'待核','目标':'新','类别':'疑问','对象':item['对象'],
                     '内容':'这条观察能否单独指向一人及其轨迹？','依据':refs,'选中原句':excerpts,
-                    '依据性质':'待核','缺口':gap,'细项':{},
+                    '依据性质':'待核','缺口':gap,'细项':{'仅内部核对':True},
                     '实见人体':False,'关联经过':[]})
                 continue
             grounded = bool(phrase and phrase in quote) or bool(binding and binding['state']=='本段对应')
@@ -373,7 +373,7 @@ def settle(ask, material, batch, targets, *, segments=None, predecessors=None):
                     actions[ref].append({'操作':'待核','目标':'新','类别':'疑问','对象':owner or '画面人物',
                         '内容':_UNRESOLVED_MENTION,'依据':refs,
                         '选中原句':excerpts,'依据性质':'待核','缺口':'需核对人物与出处。待核原观察：'+item['内容'],
-                        '细项':{},'实见人体':False,'关联经过':[]})
+                        '细项':{'仅内部核对':True},'实见人体':False,'关联经过':[]})
                     continue
             details = {k:v for k,v in item.items() if k in
                        ('身份','在场','首次所见或入场','位置','活动','去向及依据','一方','另一方','可观察的联系')}

@@ -153,6 +153,44 @@ def test_model_stream_only_publishes_complete_sentences(quick):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('quick', [True, False])
+@pytest.mark.parametrize('prefix', ['', '我叫匠石。'])
+def test_search_claim_checked_before_each_quick_sentence(quick, prefix):
+    async def run():
+        feed = SentenceFeed(asyncio.get_running_loop(), quick=quick)
+        sent = []
+        claim = '记录里没写是谁起的。'
+        payload = {'front':prefix + claim} if quick else {'mode':'respond', 'reply':prefix + claim}
+        raw = json.dumps(payload, ensure_ascii=False)
+        assert consume_spoken(iter(raw), sent.append, feed) == raw
+        await asyncio.sleep(0)
+        if sent:
+            while (item := feed.more.get_nowait()) is not None:
+                sent.append(item)
+        assert feed.closed and ''.join(sent) == feed.text == (prefix if quick else prefix + claim)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('opening', ['名字取“匠石运斤”的典故。', '我再想想。', '创建我的是你。'])
+def test_quick_opening_waits_for_claim_check_without_waiting_for_metadata(opening):
+    async def run():
+        for suffix in ('记录里没写是谁起的。', '这是你刚才说的。'):
+            feed = SentenceFeed(asyncio.get_running_loop(), quick=True)
+            sent = []
+            raw = '{"front":"' + opening
+            feed.read(raw, sent.append)
+            assert not sent
+            feed.read(raw + suffix + '"', sent.append)
+            assert feed.closed
+            assert sent == ([] if suffix.startswith('记录') else [opening + suffix])
+        feed = SentenceFeed(asyncio.get_running_loop(), quick=True)
+        sent = []
+        feed.read('{"front":"我叫匠石。', sent.append)
+        assert sent == ['我叫匠石。'] and not feed.closed
+        feed.close()
+    asyncio.run(run())
+
+
 def test_actual_split_prompt_and_nested_order():
     from tests.test_jev_split_modes import run
     request = run('split')[1].requests[0]

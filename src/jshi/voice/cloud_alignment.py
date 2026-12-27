@@ -157,6 +157,11 @@ def align_words(row, segments):
         cursor = end
     if not _only_separators(row.text[cursor:]):
         return (unknown(row, '字词没有覆盖完整原话，不按整段确认人物'),)
+    # Pre-roll and trailing noise are not votes for a second speaker.
+    first, last = positioned[0][0].start_ms, positioned[-1][0].end_ms
+    segments = tuple(s for s in segments if s.end_ms > first and s.start_ms < last)
+    if not segments:
+        return (unknown(row, '声音分段未覆盖实际字词'),)
     groups = []
     for word, text in positioned:
         overlaps = [(max(0, min(word.end_ms, s.end_ms) - max(word.start_ms, s.start_ms)), i)
@@ -178,6 +183,21 @@ def align_words(row, segments):
     # explicitly grouped this utterance as one voice and local evidence contains
     # just one clear voice, keep the provider's original input.
     # Preserve ambiguity/overlap; never extend a partial named match to the whole.
+    if (len(groups) == 2 and groups[0][0] is not None and groups[1][0] is None
+            and len(segments) == 1 and not (row.overlap or segments[0].overlap)):
+        tail = groups[1][1]
+        if (0 <= tail[0].start_ms - groups[0][1][-1].end_ms <= 350
+                and last - tail[0].start_ms <= 250 and _non_punct_len(''.join(groups[1][2])) <= 2
+                and groups[0][1][-1].end_ms - first >= .8 * (last - first)):
+            whole = _attributed(row, segments[0])
+            try:
+                note = json.loads(whole.identity_note or '{}')
+            except ValueError:
+                note = None
+            if not isinstance(note, dict):
+                note = {'original': whole.identity_note}
+            note['unaligned_tail_ms'] = [tail[0].start_ms, last]
+            return (replace(whole, identity_note=json.dumps(note, ensure_ascii=False)),)
     provider = row.track_id.strip()
     local_voices = {s.speaker_cluster_id or s.track_id for s in segments if not s.overlap}
     if (provider and provider not in {'unknown', '-1'}

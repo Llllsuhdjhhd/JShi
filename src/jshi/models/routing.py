@@ -11,7 +11,7 @@ from urllib.error import URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request
 
-from jshi.models.http_pool import urlopen
+from jshi.models.http_pool import retry_slow_headers_for, urlopen
 from jshi.models.mlx_scheduler import LocalQueueBusy, background_slot, preempted
 from jshi.models.review_budget import ReviewDeferred, _budget as _review_budget, admission
 
@@ -263,6 +263,7 @@ class ProviderModel:
 
     def _open(self, request):
         request.retry_after_send = self.service.get("retry_after_send", True)
+        request.retry_slow_headers = retry_slow_headers_for(self.name)
         try:
             return urlopen(request, timeout=self.timeout)
         except HTTPError as exc:

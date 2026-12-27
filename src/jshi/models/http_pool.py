@@ -161,6 +161,11 @@ def prewarm(url: str, timeout: float = 5, count: int = 1) -> dict:
     return {'status': 'connected', 'connect_ms': connect_ms[0] if len(connect_ms) == 1 else connect_ms}
 
 
+def retry_slow_headers_for(model: str) -> bool:
+    """A gateway may serve DeepSeek under a third-party hostname."""
+    return not model.lower().split('/')[-1].startswith('deepseek')
+
+
 def _urlopen_local(request: Request, timeout: float = 60):
     """Drop-in for ``urllib.request.urlopen`` that reuses HTTPS connections."""
     if not isinstance(request, Request):
@@ -180,6 +185,11 @@ def _urlopen_local(request: Request, timeout: float = 60):
     if replay is None:
         replay = (request.get_method() in {"GET", "HEAD", "OPTIONS"}
                   or urlsplit(request.full_url).path.endswith("/chat/completions"))
+    # Slow response headers do not establish that a DeepSeek generation
+    # failed. This also covers bare requests and aliases on the official host.
+    host = key[0].rstrip('.')
+    retry_slow_headers = (replay and getattr(request, 'retry_slow_headers', True)
+                          and host != 'deepseek.com' and not host.endswith('.deepseek.com'))
     send_attempts = 0
     stale = False
     first_attempt = None
@@ -209,7 +219,8 @@ def _urlopen_local(request: Request, timeout: float = 60):
             phase, phase_started = 'response_headers', monotonic()
             # Only the first attempt is cut short. The fresh retry keeps the caller's timeout,
             # and local MLX never reaches this pool (it is plain HTTP).
-            if replay and attempt == 0 and conn.sock is not None and timeout is not None and timeout > _HEADERS_DEADLINE_S:
+            if (retry_slow_headers and attempt == 0
+                    and conn.sock is not None and timeout is not None and timeout > _HEADERS_DEADLINE_S):
                 conn.sock.settimeout(_HEADERS_DEADLINE_S)
                 headers_limited = True
             response = conn.getresponse()

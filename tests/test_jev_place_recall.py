@@ -69,6 +69,55 @@ def test_grounded_and_other_questions_keep_the_fast_path(text, place):
     assert result.route == 'self_reply' and spoken == ['可以。'] and len(requests) == 1
 
 
+@pytest.mark.parametrize('text', ['你能看清我的表情吗？', '你觉得我的眼睛有没有神啊？我是双眼皮还是单眼皮？',
+                                  '看到不？', '看到我就打招呼。你现在看到我了吗？'])
+def test_ungrounded_visual_reply_cannot_start_before_validation(text):
+    result, spoken, _ = judge(text, preparation(route='self_reply', reply='看清了。', level=3), pending=True)
+    assert result.route == 'main' and not spoken
+
+
+def test_future_greeting_and_simple_salutation_need_no_second_call():
+    result, spoken, requests = judge('我，我不说，你看到我你直接打招呼，你可以吗？',
+        preparation(route='self_reply', reply='可以。', level=3), control='keep')
+    assert spoken == ['可以。'] and result.route == 'self_reply' and len(requests) == 1
+    result, _, requests = judge('Hello。', preparation(route='main', reply='Hello！', level=3), control='keep')
+    assert result.direct_reply == 'Hello！' and len(requests) == 1
+
+
+@pytest.mark.parametrize('mode', ['split', 'combined', 'decision'])
+@pytest.mark.parametrize('question,answer', [
+    ('你为什么叫匠石？', '具体是谁起的我这边没记录，不能乱说。'),
+    ('那谁给你取名字呢？', '记录里没写是谁起的。'),
+    ('你再想一想呢？', '我再想想。名字是谁取的，我确实没有可靠记录，只能猜。'),
+    ('咱们那次怎么约的？', '我刚查过记录，约在周三。'),
+    ('你确认过吗？', '我查了一下相关记录，确实是这样。'),
+    ('那你知道吗？', '记录里没有。'),
+])
+def test_entry_cannot_report_an_unperformed_search(mode, question, answer):
+    result, spoken, requests = judge(question, preparation(route='self_reply', reply=answer, level=3),
+                                     mode=mode, control='keep')
+    assert not spoken and not result.direct_reply and not result.waiting_reply
+    assert result.route == 'main' and result.main_prompt_hint['recall_memory']
+    assert len(requests) == 1
+    assert '典故不能证明取名动机' in requests[0].system_extra
+
+
+def test_entry_respects_evidence_instead_of_matching_the_question():
+    for question, answer in [('你叫什么名字？', '我叫匠石。'),
+                             ('谁取的名字？', '你刚说是你取的。'),
+                             ('你刚复述一下。', '你说你的记录里没写名字。'),
+                             ('“我没有记录”这句话有几个字？', '“我没有记录”有五个字。')]:
+        result, spoken, _ = judge(question, preparation(route='self_reply', reply=answer, level=3))
+        assert result.route == 'self_reply' and spoken == [answer]
+    result, spoken, requests = judge('那是谁取的？', None, pending=True)
+    assert '分开核对创建者、取名人和取名原因' in requests[-1].system_extra
+
+
+def test_compact_entry_cannot_claim_records_are_missing():
+    result, spoken, _ = judge('匠石，咱们那次怎么约的？', '我没有记录。')
+    assert not spoken and result.route == 'main' and result.main_prompt_hint['recall_memory']
+
+
 @pytest.mark.parametrize('background', [True, False])
 def test_location_is_not_a_reason_to_enter_main_from_background_or_unaddressed_audio(background):
     result, spoken, _ = judge(QUESTION, preparation(route='self_reply', reply=DENIAL, level=3),

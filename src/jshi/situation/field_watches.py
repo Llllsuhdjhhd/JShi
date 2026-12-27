@@ -102,6 +102,33 @@ def extract_watch_id(text):
     return parse_watch_id(match.group(1)) if match else None
 
 
+def return_fragment(text):
+    return bool(re.search(r'(回来|回去|回到.{0,6})(时|的时候|后)?[，, ]*你(要|就|记得|帮我)?$',
+                          text.strip().rstrip('，。！？…,.!? ')))
+
+
+def completed_actions(actions, completeness, words, *, continuation_owner=''):
+    """Never infer the missing request after “等我回来，你…”. Keep explicit speech conditions."""
+    text = ''.join(words).strip().rstrip('，。！？…,.!? ')
+    if completeness == 'incomplete' or return_fragment(text):
+        return ()
+    if (not re.search(r'(打个?招呼|问候我|跟我说声你好)', text)
+            or re.search(r'(开口|说话|出声|听到|叫你|我说|不要|别|等我喊)', text)):
+        return actions
+    if (continuation_owner and not actions and len(words) == 2 and return_fragment(words[0])
+            and re.fullmatch(r'你?(?:就|要|记得|尽快|赶紧|先|主动|马上|立刻|请|可以|帮我|跟我|向我|和我|给我|[，, ])*打个?招呼[啊呀吧哦。！!，, ]*(?:好不好|可以吗|行吗)?[？?。！! ]*', words[-1])):
+        return [dict(操作='新增', 对象=continuation_owner, 要做的事='对方回来时主动打招呼',
+                     触发条件='对方离开后重新出现在画面中', 关注信号=[SIGNAL_VISUAL])]
+    normalized = []
+    for item in actions or ():
+        if (item.get('操作') in ('新增','更新') and not item.get('多少秒后')
+                and re.search(r'回来|返回|回到|再次出现', item.get('触发条件','') + text)
+                and re.search(r'问候|招呼', item.get('要做的事',''))):
+            item = dict(item, 触发条件='对方离开后重新出现在画面中', 关注信号=[SIGNAL_VISUAL])
+        normalized.append(item)
+    return normalized
+
+
 def speech_actions(actions, snapshot, wake_context=''):
     """Separate a spoken fulfillment from edits, retaining the version shown to the model."""
     revisions = ((snapshot or {}).get('field_state') or {}).get('watch_revisions', {})
@@ -537,15 +564,26 @@ def apply_actions(db, subject, session, actions, *, origin='', now=None):
     return (changed, became_ready)
 
 
-def _batch_signals(batch):
+def batch_signals(rows):
+    """The scheduler and the watch evaluator must agree on relevant evidence."""
     signals = set()
-    for row in batch.values():
+    for row in rows:
         src = row.get('source', '')
         if src in ('快看', '慢看', '人物', '固定场景'):
             signals.add(SIGNAL_VISUAL)
         elif src == '交谈陈述':
             signals.add(SIGNAL_DIALOGUE)
     return signals
+
+
+def open_signals(db, subject, session, now):
+    """Only watches still waiting for observations can accelerate a batch."""
+    rows = db.execute(
+        "select trigger_kinds from field_watches where subject=? and session=? "
+        "and status=? and expires_at>? and delivery_id='' and (due_at is null or due_at>?)",
+        (subject, session, OPEN, now, now),
+    )
+    return {kind for row in rows for kind in _loads_list(row[0]) if kind in VALID_SIGNALS}
 
 
 def field_summary_for_watches(facts, max_items=6):
@@ -562,7 +600,7 @@ def evaluate_watches(store, subject, session, ask, *, batch, metas, field_summar
     """Evaluate open watches against newly arrived batch clues. Zero LLM cost when no matching watches exist."""
     if not subject or not session or not batch or ask is None:
         return (False, False)
-    signals = _batch_signals(batch)
+    signals = batch_signals(batch.values())
     if not signals:
         return (False, False)
     ts = float(time() if now is None else now)

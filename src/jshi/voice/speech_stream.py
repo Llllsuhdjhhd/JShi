@@ -6,6 +6,7 @@ import json
 import re
 
 from jshi.models.base import iter_top_level_json_values
+from .interaction import unverified_record_claim
 
 _SPEECH_KEYS = {'front', 'preparation', 'reply'}
 _KEY_VALUE = re.compile(r'"(front|preparation|reply)"\s*:')
@@ -181,6 +182,15 @@ _END = re.compile(r'(?:[。！？!?\n]+|\.(?=\s))[”’」』）)》〉】"]*')
 _MEMBER = re.compile(r'\s*"([^"\\]+)"\s*:\s*')
 _DECODER = json.JSONDecoder()
 
+# These openings can precede a disclaimer about unverified personal history.
+# Keep the proposed answer together until its JSON string closes. This only
+# affects speculative playback, never the route or the caller's question.
+_PROVISIONAL_OPENING = re.compile(
+    r'^(?:我(?:再)?(?:想想|想一想|想一下|查一下|查查)[。！!]|'
+    r'[^。！？!?\n]{0,32}(?:(?:名字|取名|起名|命名)[^。！？!?\n]{0,16}(?:取|起|典故|由来|出自|源自|来自|因为)'
+    r'|(?:创建|创造|发明)我的|我的(?:创建|创造|发明)者))'
+)
+
 
 def _members(raw, pos):
     """Yield a member's value position before its value has finished streaming."""
@@ -281,8 +291,11 @@ class SentenceFeed:
             if prefix.count('"') % 2 or any(prefix.count(a) > prefix.count(b)
                     for a,b in [('“','”'),('「','」'),('（','）'),('『','』')]):
                 return
-        if self.quick and (len(value)>160 or re.search(r'(?<![A-Za-z0-9_])[PS]\d+(?![A-Za-z0-9_])', value)):
+        if self.quick and (len(value)>160 or re.search(r'(?<![A-Za-z0-9_])[PS]\d+(?![A-Za-z0-9_])', value)
+                           or unverified_record_claim(value)):
             self.close()
+            return
+        if self.quick and not self.first and not final and _PROVISIONAL_OPENING.match(value):
             return
         if self.first and final and not re.search(r'\w', tail):
             # A separately tokenized closing mark must not replay the whole reply.

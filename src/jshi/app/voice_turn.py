@@ -129,6 +129,8 @@ class VoiceTurnMixin:
                 self._watch_turns[turn_key] = WatchRefs(refs)
         turn.wake_refs = self._watch_turns.get(turn_key)
         self._turn_metrics(turn, preparation_started, preparation_finish_ms)
+        if batch:
+            self._tag_initiative(envelope, turn.metrics, passive=not turn.wake_refs)
         plan_ready = self._make_plan_ready(turn)
         self._schedule_waiting_ack(turn, preparation_route)
         try:
@@ -266,14 +268,8 @@ class VoiceTurnMixin:
             work.phase = '结果待交付'
             # Expose the queued verbal text on the work card so fast thinking can judge
             # whether an older held reply contradicts newer user corrections or replies.
-            if args and isinstance(args[-1], (list, tuple)):
-                spoken = ' '.join(
-                    str(getattr(item, 'text', '') or '').strip()
-                    for item in args[-1]
-                    if getattr(item, 'channel', '') == 'verbal' and getattr(item, 'text', '')
-                ).strip()
-                if spoken:
-                    work.candidate_reply = spoken[:160]
+            if args:
+                work.note_candidate(args[0] if callback == self._start_plan else args[-1])
             self.answer_status[key] = 'held'
 
     async def _present_slow_plan(self, turn, actions, items):
@@ -769,23 +765,6 @@ class VoiceTurnMixin:
             plan_ready(response.response_plan)
         if not result.response_plan.verbal_text():
             self.tool_notice_deliveries.pop(turn.turn_key, None)
-        if verbal := result.response_plan.verbal_text():
-            organizer = getattr(getattr(self.process, 'vision', None), 'field_organizer', None)
-            if organizer is not None:
-                try:
-                    await asyncio.to_thread(
-                        organizer.record_dialogue_turn,
-                        self.subject_id,
-                        turn.envelope.session_id,
-                        result.activity.id,
-                        time(),
-                        speaker_label=turn.envelope.speaker.label,
-                        speaker_id=turn.envelope.speaker.object_id,
-                        speaker_status=turn.envelope.speaker.status,
-                        user_text=turn.envelope.text,
-                        utterances=turn.envelope.current_utterances,
-                        reply_text=verbal,
-                    )
-                except Exception:
-                    logging.getLogger(__name__).warning('Failed to record dialogue turn into field organizer', exc_info=True)
+        # Only a player receipt can establish that a draft was spoken. In particular,
+        # a slow_revision envelope contains internal instructions, never user speech.
         return result.response_plan

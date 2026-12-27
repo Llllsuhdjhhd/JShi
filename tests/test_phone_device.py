@@ -447,9 +447,14 @@ def test_phone_echo_preserves_near_speech_and_removes_delayed_phone_playback():
     echo = PlaybackEcho()
     assert echo.clean(mic[:320].tobytes()) == mic[:320].tobytes()
     cleaned = bytearray()
+    sustained = []
     for i in range(0, total, 320):
         echo.reference(reference[i:i+320].tobytes())
-        cleaned.extend(echo.clean(mic[i:i+320].tobytes()))
+        frame = echo.clean(mic[i:i+320].tobytes())
+        cleaned.extend(frame)
+        if echo.activity(frame) == {'type':'speech_start', 'level':'sustained'}:
+            sustained.append(i/rate)
+    assert len(sustained) == 1 and 4 <= sustained[0] < 5
     output = np.frombuffer(cleaned, '<i2').astype(float)
     def rms(x):
         return np.sqrt(np.mean(x*x))
