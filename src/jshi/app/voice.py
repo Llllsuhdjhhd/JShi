@@ -192,6 +192,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         self._fast_dialogue_meta = {}
         self._fast_settled_played = {}
         self._fast_field_recorded = set()
+        self._place_speech_breaks = deque(maxlen=32)
         from jshi.voice.wait_ack import wait_timing
         self.wait_ack_timing = wait_timing(process)
         self.timeout_s = timeout_s
@@ -4282,9 +4283,10 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     while len(self._fast_dialogue_meta) > 64:
                         self._fast_dialogue_meta.pop(next(iter(self._fast_dialogue_meta)))
                 if settled_played:
+                    played_at, played_text, place_target = settled_played
                     await asyncio.to_thread(organizer.record_dialogue_turn, self.subject_id,
-                                            envelope.session_id, activity_id, time(), reply_text=settled_played,
-                                            playback_confirmed=True)
+                                            envelope.session_id, activity_id, played_at, reply_text=played_text,
+                                            playback_confirmed=True, place_target=place_target)
             except Exception:
                 logging.getLogger(__name__).warning('Failed to record direct reply into field organizer', exc_info=True)
         if self.fast_memory_queue is not None and text:
@@ -4342,11 +4344,14 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         if not played or organizer is None:
             return
         at = time()
+        key = self.reply_epochs.get(delivery.reply_id)
+        measured = self.voice_timings.get(key)
+        target = measured[1].get('place_target', ()) if measured else None
         async def write():
             try:
                 await asyncio.to_thread(organizer.record_dialogue_turn, self.subject_id,
                                         self.session_id, delivery.reply_id, at, reply_text=played,
-                                        playback_confirmed=True)
+                                        playback_confirmed=True, place_target=target)
             except Exception:
                 logging.getLogger(__name__).warning('Failed to record main playback', exc_info=True)
         self._background(write())
@@ -4395,6 +4400,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             self._background(_confirm())
         if final:
             if played and turn_key not in self._fast_field_recorded:
+                played_at = time()
+                target = measured[1].get('place_target', ())
                 meta = self._fast_dialogue_meta.pop(turn_key, None)
                 if meta is not None:
                     self._fast_field_recorded.add(turn_key)
@@ -4409,19 +4416,19 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                                     self.subject_id,
                                     meta[0],
                                     turn_key,
-                                    time(),
+                                    played_at,
                                     speaker_label=meta[1],
                                     speaker_id=meta[2],
                                     speaker_status=meta[3],
                                     user_text='',
                                     utterances=(),
-                                    reply_text=played, playback_confirmed=True,
+                                    reply_text=played, playback_confirmed=True, place_target=target,
                                 )
                             except Exception:
                                 logging.getLogger(__name__).warning('Failed to record confirmed fast reply into field organizer', exc_info=True)
                         self._background(_record_field())
                 else:
-                    self._fast_settled_played[turn_key] = played
+                    self._fast_settled_played[turn_key] = played_at, played, target
                     while len(self._fast_settled_played) > 64:
                         self._fast_settled_played.pop(next(iter(self._fast_settled_played)))
             elif not played:
@@ -4550,6 +4557,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
 
     def _tag_initiative(self, envelope, metrics, *, passive):
         batch = self.wake_batches.get(envelope.input_id, ((),))[0]
+        if target := next((w.place_target for w in batch if getattr(w, 'place_target', None)), None):
+            metrics['place_target'] = target
         if key := next((w.return_key for w in batch if getattr(w, 'return_key', None)), None):
             metrics['return_key'] = key
         if (passive and batch and not envelope.tool_event_ids and not envelope.current_utterances

@@ -78,8 +78,13 @@ def recent(db, subject, session, at, targets=None, *, char_limit=None):
                               and kind!='人体轨迹取样' order by at,id''', (subject,session,at-WINDOW,at)))
     from .field_places import last_boundary
     from .field_journal import _ROOM_KINDS
+    from .place_segments import anonymous_scene_item, is_place_question, local_scene_facts
     if rows and (boundary := last_boundary(db, subject, session, at)):
-        rows = [r for r in rows if r['at'] >= boundary or r['kind'] not in _ROOM_KINDS]
+        local = local_scene_facts(db, subject, session, [
+            r['fact'] for r in rows if r['at'] < boundary and anonymous_scene_item(r['kind'], r['owner'])])
+        rows = [r for r in rows if r['at'] >= boundary or not (
+            r['fact'] in local or
+            r['kind'] in _ROOM_KINDS or r['kind'] == '疑问' and is_place_question(r['owner'], r['content']))]
     total = len(rows)
     # Apply only corrections already known at this cutoff. Historical reads
     # before the correction and other facts mentioning the same object survive.

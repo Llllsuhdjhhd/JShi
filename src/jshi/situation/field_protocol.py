@@ -245,9 +245,33 @@ ARCHIVE_PERSON = (
 ARCHIVE_PLACE = (
     '只维护物理空间的固定结构、布局、出入口与典型陈设。每项依据须含自身 V 号。'
     '逐一对照本次原描述。历史、人物轨迹、提问和单一相似物件不证明房间或陈设。'
-    '只选本项关联的L档案，空间独立且有可复认结构才可新增无名空间。不得命名或归并。'
+    '只选本项关联的L档案。称呼不参与判定，不得命名或归并。'
+    '仅在尚无房间归属、原始观察有可复认结构且能排除重复时，才新增无名空间。'
+    '新地点须填场所概念词（如房间、操作区）和单列理由。独立围合空间要有边界和布局，'
+    '多次独立活动功能区要有不同次活动的实见依据，用户明确单独指代要有指向眼前的陈述原话。'
+    '水池旁、门框边等局部只记在所属空间。'
     '缺依据跳过，重复沿用，两者只填操作与依据。补充或修正写完整新条目。只输出JSON。'
 )
+PLACE_REASONS = ('独立围合空间', '多次独立活动功能区', '用户明确单独指代')
+ARCHIVE_PLACE_IMAGES = (
+    '只核对本次图像中直接可见的固定参照和位置关系，分别记录每图可辨程度。'
+    '忽略人物和临时物件，不推断地名、人物身份或过去情形。不可辨的内容留空数组，遮挡不证明不存在。'
+    '两图都可辨时才对照独特结构及相对位置判断是否同处，依据只写可见的吻合或冲突。'
+    '单图、只有通用局部或证据不足时，空间关系填无法确定。只输出JSON。'
+)
+
+
+def place_image_schema(n):
+    if n not in (1, 2):
+        raise ValueError('每次核验一至两张原图')
+    view = obj({'固定参照':array(string(32), 4), '位置关系':array(string(60), 3),
+                '可辨程度':choices(('清楚', '局部可见', '不可辨'))})
+    fields = {f'图{i+1}': view for i in range(n)}
+    fields['空间关系'] = choices(('同处', '异处', '无法确定') if n == 2 else ('无法确定',))
+    fields['依据'] = array(string(60), 3)
+    return contract('environment_experience', fields)
+
+
 ARCHIVE_PORTRAIT = (
     '仅核对此人当帧裁切图。正脸清楚且角度或装束有新增信息才简述肖像所见，否则填空数组。'
     '不推断姓名、归属或地点。只输出JSON。'
@@ -257,14 +281,17 @@ ARCHIVE_PORTRAIT = (
 def archive_schema(lane, versions, owners, facts):
     categories = (('概况','身份与肖像','活动与习惯','交往经验','关系') if lane == 'person'
                   else ('概况','地点识别特征','内部物品与设施','典型陈设','布局与出入口','所属与位置'))
-    profiles = list(owners) + (['新地点'] if lane == 'place' else [])
     basis = array(choices(versions), len(versions), 1)
     skipped = obj({'操作':choices(('沿用','跳过')), '依据':basis})
     branches = [skipped]
-    if profiles:
-        branches.append(obj({'操作':choices(('新增','补充','修正','撤回')), '档案':choices(profiles),
+    if owners:
+        branches.append(obj({'操作':choices(('新增','补充','修正','撤回')), '档案':choices(owners),
                              '目标':choices(('新', *facts)), '类别':choices(categories),
                              '内容':string(260), '依据':basis}))
+    if lane == 'place':
+        branches.append(obj({'操作':choices(('新增',)), '档案':choices(('新地点',)), '目标':choices(('新',)),
+                             '场所概念词':{**string(16), 'minLength':2}, '单列理由':choices(PLACE_REASONS),
+                             '类别':choices(categories), '内容':string(260), '依据':basis}))
     return contract('environment_experience',
                     {k:array({'anyOf':branches}, 3, 1) for k in versions})
 

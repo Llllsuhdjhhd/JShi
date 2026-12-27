@@ -367,12 +367,17 @@ def test_recall_compares_original_and_requires_a_confirmed_candidate(tmp_path):
     store = SituationStore(tmp_path / 'match.db')
     with store._transaction() as db:
         journal.initialize(db)
-    pixels = jpeg('purple')
+    # Uniform color alone cannot corroborate a location.
+    patterned = Image.new('RGB', (48, 48), 'purple')
+    patterned.paste('white', (0, 0, 24, 48))
+    buffer = BytesIO()
+    patterned.save(buffer, 'JPEG')
+    pixels = buffer.getvalue()
     with store._transaction(write=True) as db:
         ident = db.execute(
             "insert into field_profiles(subject,kind,anchor,name,category) values('s','place','one','一楼服装店','店')"
         ).lastrowid
-        journal.save_pixels(db, 's', {'old': pixels, 'current': jpeg('pink')})
+        journal.save_pixels(db, 's', {'old': pixels, 'current': pixels})
         place_recall.remember(
             db,
             ident,
@@ -383,7 +388,8 @@ def test_recall_compares_original_and_requires_a_confirmed_candidate(tmp_path):
     def decide(prompt, *, material, images, response_schema):
         assert material['候选地点']['L1']['原描述'] == ['收银台左侧有立柱']
         assert len(images) == 2 and images[-1][1] == pixels
-        return {'所在': choice, '支持与反证': '比较立柱和门口的位置'}
+        return {'首图范围': '室内', '所在': choice, '证据判断': '不足' if choice == '未知' else '支持',
+                '支持与反证': '比较立柱和门口的位置'}
 
     for choice, expected in [('未知', ''), ('L1', 'one')]:
         result = place_recall.recognize(
@@ -551,10 +557,11 @@ def test_place_recall_caches_stationary_views_and_invalidates_on_change(tmp_path
         ident = db.execute(
             "insert into field_profiles(subject,kind,anchor,name,category) values('s','place','one','书房','房间')"
         ).lastrowid
-        journal.save_pixels(db, 's', {'ref1': img_a, 'ref2': img_b, 'f1': img_a, 'f2': img_a_near, 'f3': img_b})
+        journal.save_pixels(db, 's', {'ref1': img_a, 'ref2': img_b, 'ref3': img_a_near, 'f1': img_a, 'f2': img_a_near, 'f3': img_b})
         place_recall.remember(
             db, ident, 's',
-            [{'source': '慢看', 'text': '左侧书柜', 'meta': journal.pack({'evidence': ['ref1']})}],
+            [{'source': '慢看', 'text': '左侧书柜', 'meta': journal.pack({'evidence': ['ref1']})},
+             {'source': '慢看', 'text': '上下分隔', 'meta': journal.pack({'evidence': ['ref2']})}],
         )
 
     calls = 0
@@ -562,7 +569,7 @@ def test_place_recall_caches_stationary_views_and_invalidates_on_change(tmp_path
     def decide(prompt, *, material, images, response_schema):
         nonlocal calls
         calls += 1
-        return {'所在': 'L1', '支持与反证': '书柜位置吻合'}
+        return {'首图范围': '室内', '所在': 'L1', '证据判断': '支持', '支持与反证': '书柜位置吻合'}
 
     r1 = place_recall.recognize(
         store, 's', {'source': '慢看', 'text': '书柜', 'captured': 100.0},
@@ -613,7 +620,7 @@ def test_place_recall_caches_stationary_views_and_invalidates_on_change(tmp_path
     with store._transaction(write=True) as db:
         place_recall.remember(
             db, ident, 's',
-            [{'source': '慢看', 'text': '另一角度', 'meta': journal.pack({'evidence': ['ref2']})}],
+            [{'source': '慢看', 'text': '另一角度', 'meta': journal.pack({'evidence': ['ref3']})}],
         )
     place_recall.recognize(
         store, 's', {'source': '慢看', 'text': '桌面', 'captured': expiry + 1},
@@ -833,7 +840,7 @@ def test_place_recall_basis_is_compacted_before_entering_field_organizer():
     from jshi.situation import place_recall
     from jshi.situation.environment import _compact_place_basis
 
-    assert '最多80字' in place_recall.TASK
+    assert '不超过50字' in place_recall.TASK
     unmatched = {
         'recognized_unit': '',
         'unit_name': '',

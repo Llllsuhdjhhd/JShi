@@ -22,7 +22,7 @@ class BriefInputs:
     history_frame: str | None
 
 
-def _references(store, subject, frame, scope, names):
+def _references(store, subject, frame, scope, names, *, live_only):
     with store.db() as conn:
         conn.execute('begin')
         current = conn.execute('select id as frame, rowid as seq, * from frames where id=? and subject=?',
@@ -39,6 +39,10 @@ def _references(store, subject, frame, scope, names):
             earlier = """from frames f where f.subject=? and f.sample_ready=1 and f.source!='photo'
                 and (f.captured,f.rowid)<(?,?)"""
             bounds = (subject, current['captured'], current['seq'])
+            if live_only:
+                earlier += ' and f.field_stream=? and f.capture_id=? and f.captured>=? and f.rowid>=?'
+                bounds += (current['field_stream'], current['capture_id'],
+                           current['captured'] - store.config.recent_scene_seconds, scope['start_seq'])
             latest = ' order by f.captured desc,f.rowid desc limit 1'
             previous = conn.execute('select f.* ' + earlier + latest, bounds).fetchone()
             history = conn.execute('select f.* ' + earlier + """ and f.rowid>=? and exists (
@@ -84,8 +88,8 @@ def _interval(seconds):
     return (f'{days}天' if days else '') + f'{hours}小时{minutes}分'
 
 
-def prepare_brief_inputs(store, subject, frame, scope, names, *, max_bytes=MAX_BRIEF_BYTES):
-    refs = _references(store, subject, frame, scope, names)
+def prepare_brief_inputs(store, subject, frame, scope, names, *, max_bytes=MAX_BRIEF_BYTES, live_only=False):
+    refs = _references(store, subject, frame, scope, names, live_only=live_only)
     if refs is None:
         return None
     current, people, previous, history, presence = refs
@@ -120,7 +124,12 @@ def prepare_brief_inputs(store, subject, frame, scope, names, *, max_bytes=MAX_B
         if field['as_of'] is not None and field['label_revision'] != scope['revision']:
             return None
         text = _excerpt(field['description'])
+        earliest = captured - store.config.recent_scene_seconds
+        if live_only and (field['text_start'] is None or field['text_start'] < earliest):
+            text = ''
         for row in field['frames']:
+            if live_only and row['captured'] < earliest:
+                continue
             try:
                 image = store.image(row['frame'], subject)
             except KeyError:

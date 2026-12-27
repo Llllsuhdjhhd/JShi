@@ -187,8 +187,11 @@ def window_notes(store, subject, frame, previous, *, scope=None):
     for row in rows:
         if any(names.get(k)!=v for k,v in json.loads(row['names'])):
             continue
-        # Keep original bounds even if a five-frame observation straddles the window.
+        # A quick comparison can cite a much older image. Its end time
+        # alone does not turn it into a note from this observation window.
         refs = json.loads(row['frames'])
+        if row['since'] < at - WINDOW or any(times.get(ref, at) < at - WINDOW for ref in refs):
+            continue
         notes.append({'kind':'快看','since':row['since'],'at':row['captured'],'text':row['observation'],
                       'sources':[{'frame':ref, **({'captured':times[ref]} if ref in times else {})} for ref in refs]})
     if prior:
@@ -428,7 +431,7 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
     for number, view in enumerate(views, 1):
         last = number == count
         label = _sample(current, with_summary=False) if last else {}
-        if last:
+        if last and 'field_summary' not in current:
             context = frame_context(current)
             for key in ('地点',):
                 if key in context:
@@ -546,7 +549,11 @@ def observe_group(model, views, current, *, quick=None, shared=False, still_curr
         answer['visual_correction' if review['new'] else 'visual_recheck'] = review
     if '淘汰旧图' in raw:
         answer['retire_image'] = raw['淘汰旧图']
-    return model.validate_observation(answer, has_history=count > 1)
+    result = model.validate_observation(answer, has_history=count > 1)
+    # Do not infer independence from which images the model happened to
+    # cite. Even an uncited comparison or old item can bias the caption.
+    result['independent_view'] = bool(count == 1 and not (quick or targets or traj or label.get('地点')))
+    return result
 
 
 def change_record(changes, views, budget, notes=()):

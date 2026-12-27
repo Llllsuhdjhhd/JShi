@@ -133,8 +133,12 @@ class BriefWorker:
         if window and scope_key != (scope['field_stream'], scope['start_seq']):
             return
         names = {} if window else self.store.known_visual_names()
-        prepared = (prepare_window(self.store, subject, window) if window else
-                    prepare_brief_inputs(self.store, subject, frame, scope, names))
+        if window:
+            prepared = prepare_window(self.store, subject, window)
+        elif self.field_summary:
+            prepared = prepare_brief_inputs(self.store, subject, frame, scope, names, live_only=True)
+        else:
+            prepared = prepare_brief_inputs(self.store, subject, frame, scope, names)
         remaining = deadline - monotonic()
         if prepared is None or self.closed or remaining <= 0:
             return
@@ -154,7 +158,7 @@ class BriefWorker:
             if self.field_summary:
                 prepared.context['结构化观察'] = True
                 prepared.context['环境场检查摘要'] = self.field_summary(subject, scope['captured'],scope['capture_id'],scope['place_start'])
-            if isinstance(self.model, BriefModel):
+            if isinstance(self.model, BriefModel) and not self.field_summary:
                 place = self.store.brief_place(subject, frame)
                 if place:
                     facts = prepared.images[-1]['facts'] if window else prepared.context
@@ -207,17 +211,24 @@ class BriefWorker:
                     last_sent
                     and last_sent[0] == text
                     and abs(scope['captured'] - last_sent[1]) <= 30.0
+                    and last_sent[2] == scope['field_stream']
                     and not (isinstance(material, dict) and material.get('urgent'))
                     and not contact_text
                 )
-                if no_change or same_text:
-                    pass
-                elif material is not None:
-                    self._last_submitted_text[subject] = (text, scope['captured'])
-                    self.on_material(subject,frame,scope['captured'],'快看',{**material,'capture_id':scope['capture_id'],'observed_since':prepared.since})
-                elif not structured:
-                    self._last_submitted_text[subject] = (text, scope['captured'])
-                    self.on_material(subject,frame,scope['captured'],'快看',{section:text,'observed_since':prepared.since,'capture_id':scope['capture_id'],'evidence':list(prepared.frames)})
+                if not no_change and not same_text:
+                    if not structured:
+                        material = {section: text, 'evidence': list(prepared.frames)}
+                    if material:
+                        self._last_submitted_text[subject] = (text, scope['captured'], scope['field_stream'])
+                        independent = bool(
+                            structured and prepared.kind == 'scene' and prepared.frames == [frame]
+                            and not summary and not prepared.context.get('相邻采样的人物检测变化')
+                            and not prepared.context.get('本次地点线索') and list(material['evidence']) == [frame])
+                        self.on_material(subject, frame, scope['captured'], '快看', {
+                            **material, 'capture_id': scope['capture_id'], 'observed_since': prepared.since,
+                            'field_stream': scope['field_stream'], 'observation_frames': prepared.frames,
+                            'observation_since': prepared.since,
+                            'independent_view': independent})
         if not saved or self.closed or not self.on_contact:
             return
         if contact_text:

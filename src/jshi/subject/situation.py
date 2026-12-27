@@ -3,6 +3,7 @@ import re
 import json
 from dataclasses import replace
 from jshi.situation import SPATIAL_SCOPE, SUMMARY_SCOPE, question_context, thinking_fields
+from jshi.situation.place_read import field_for_question, sight_scope
 from jshi.core.scene_context import SITUATION_OVERVIEW_TASK
 
 SITUATION_INSTRUCTION = ('【逐渐熟悉眼前的事】\n' + SITUATION_OVERVIEW_TASK +
@@ -144,6 +145,8 @@ def freeze_situation(process, current, *, visual_initiative=False, visual_frame=
         people=people, places=(place,) if place else (), field_chars=520 if short else 1000,
         review_chars=750 if short else 1350, visual_initiative=visual_initiative,
         interaction_frame=(visual_frame or visual.get('frame','')) if visual_initiative else None)
+    if visual_frame:
+        snap['visual_anchor'] = visual_frame
     if reviewed_sample:
         snap['reviewed_sample'] = reviewed_sample
     frozen = process.situation_questions.read(sid, snap['process_id'], people, chars=540,
@@ -164,8 +167,89 @@ def freeze_situation(process, current, *, visual_initiative=False, visual_frame=
     return replace(current, situation_snapshot=snap, question_snapshot=frozen)
 
 
+def live_sample(process, subject, anchor):
+    """Check the capture and the field's withdrawal record before using its pixels or text."""
+    from time import time
+    from jshi.situation.place_evidence import withdrawn
+    from jshi.vision.store import image_current
+    store = process.vision.store
+    try:
+        sample = store.frame(anchor, subject)
+        if not image_current(sample, time()) or not store.frame_is_live(subject, anchor, sample['capture_id']):
+            return None
+    except KeyError:
+        return None
+    if getattr(process, 'situation', None):
+        with process.situation._transaction() as db:
+            if withdrawn(db, subject, anchor):
+                return None
+    return sample
+
+
+def current_sample(process, current):
+    """Select the frozen shot, including a handoff that overtook the last slow snapshot."""
+    snapshot = current.situation_snapshot
+    subject = current.subject_state.subject_id
+    visual = current.visual_snapshot or {}
+    anchor = snapshot.get('visual_anchor') or visual.get('frame') or next((
+        p['reference'] for p in reversed(current.input_parts) if 'handoff_at' in p and p.get('reference')), '')
+    if not anchor:
+        return current, None
+    sample = live_sample(process, subject, anchor)
+    live = sample is not None
+    if not live:
+        state = dict(snapshot['field_state'])
+        for key in ('current_view', 'earlier_views'):
+            state[key] = [r for r in state.get(key, ()) if r.get('frame') != anchor]
+        snapshot = {**snapshot, 'field_state': state}
+
+    def keep(parts):
+        return tuple(p for p in parts if p.get('kind') != 'image' or live and p.get('reference') == anchor)
+
+    parts = keep(current.input_parts)
+    items = tuple({**r, 'parts': keep(r['parts'])} if 'parts' in r else r for r in current.input_items)
+    if live and not any(p.get('kind') == 'image' for p in parts):
+        parts = ({'kind': 'image', 'reference': anchor, 'captured': sample['captured']}, *parts)
+    current = replace(current, input_parts=parts, input_items=items,
+                      situation_snapshot={**snapshot, 'visual_anchor': anchor},
+                      visual_snapshot=visual if live and visual.get('frame') == anchor else None,
+                      main_image='include' if live else 'omit', force_image_review=bool(live))
+    return current, sample
+
+
+def inspect_unattached_sample(process, current, sample):
+    """Text-only main cognition can ask the visual worker once, outside the field transaction."""
+    import logging
+    snap = current.situation_snapshot
+    anchor, state = snap['visual_anchor'], snap['field_state']
+    visual = current.visual_snapshot or {}
+    if visual.get('independent_view') is True and visual.get('description'):
+        return current
+    for row in (*state.get('current_view', ()), *state.get('earlier_views', ())):
+        if row.get('frame') == anchor and row.get('independent') is True and row.get('text'):
+            return current
+    inspect = getattr(process.vision, 'inspect_sample', None)
+    if not inspect:
+        return current
+    try:
+        text = inspect(current.subject_state.subject_id, anchor, current.input_text)
+    except Exception:
+        logging.getLogger(__name__).debug('Single-frame inspection unavailable', exc_info=True)
+        return current
+    if not text or not live_sample(process, current.subject_state.subject_id, anchor):
+        return current
+    seen = dict(source='单图核对', frame=anchor, text=text, captured=sample['captured'], independent=True)
+    earlier = [r for r in (*state.get('current_view', ()), *state.get('earlier_views', ()))
+               if r.get('captured', 0) < sample['captured']]
+    projected = {**state, 'current_view': [seen], 'earlier_views': earlier}
+    return replace(current, situation_snapshot={**snap, 'field_state': projected},
+                   visual_material_note='本轮采样的独立单图核对')
+
+
 def situation_material(process, current):
     snap = current.situation_snapshot
+    native = snap is not None and 'field_state' in snap
+    visual_scope = sight_scope(current.input_text) if native else ''
     inputs = {i['input_id']:i['text'] for i in current.input_items if i.get('input_id') and i.get('text')}
     groups = thinking_fields(snap or {}, scene_text=current.interaction_scene, inputs=inputs)
     labels = dict(current.object_codes)
@@ -198,12 +282,25 @@ def situation_material(process, current):
         text.insert(0, f"环境场可读预算 {snap['view_limit']} 字符")
     if snap and snap.get('view_limit'):
         from jshi.situation.field import sections as field_sections
-        view = field_sections({**snap,'context':groups},questions,limit=snap['view_limit'])
+        selected = {**snap, 'context': groups}
+        observations = {}
+        if native:
+            anchor = snap.get('visual_anchor') or (current.visual_snapshot or {}).get('frame', '')
+            selected['field_state'], observations = field_for_question(snap['field_state'], visual_scope, anchor)
+        view = field_sections(selected,questions,limit=snap['view_limit'])
         text = ['【当前环境场】\n'+json.dumps(view,ensure_ascii=False,separators=(',',':'))]
-        if 'field_state' in snap:
+        if native:
             from jshi.situation.field_journal import uncovered
-            state = snap['field_state']
-            text.append('【已收到的待整理证据】'+json.dumps(uncovered(state,((current.visual_snapshot or {}).get('frame'),)),ensure_ascii=False))
+            state = selected['field_state']
+            for label, rows in observations.items():
+                text.append(f'【{label}】' + json.dumps(rows,ensure_ascii=False,separators=(',',':')))
+            pending = uncovered(state, ((current.visual_snapshot or {}).get('frame'),))
+            text.append('【已收到的待整理证据】'+json.dumps(pending,ensure_ascii=False))
+            if visual_scope and state.get('pending_refs') and 'field_feedback_version' in snap:
+                # The response schema must not accept a D code for a hidden observation.
+                shown = {row.get('引用') for row in pending}
+                snap['field_state'] = {**snap['field_state'], 'pending_refs': {
+                    key: value for key, value in state['pending_refs'].items() if key in shown}}
             if state.get('period', {}).get('变化'):
                 text.append('【近半小时变化】'+json.dumps(state['period'],ensure_ascii=False,separators=(',',':')))
             if state.get('experience'):
@@ -219,16 +316,18 @@ def situation_material(process, current):
             if binding:
                 text.append('原话引用 ' + '、'.join(binding))
     people, place = current_anchors(current)
-    keys = [('place', place)] if place else []
+    # A legacy place_id cannot establish that its reflection still refers to
+    # the current field profile after a correction, split or withdrawal.
+    keys = [('place', place)] if place and not native else []
     keys.extend(('person', p) for p in people)
-    if (snap and snap.get('process_id')
+    if (visual_scope not in ('current', 'recent') and snap and snap.get('process_id')
             and any(row['session_id'] == snap['session_id'] for row in snap['fields'].values())):
         keys.append(('journey', snap['process_id']))
     labels = {'person': '与这位说话者相处', 'place': '在这个地点', 'journey': '此前的这段过程'}
     visual = current.visual_snapshot or {}
     candidate = visual.get('previous_place_candidate') or (
         visual.get('place_scope_id') if (visual.get('environment_experience') or {}).get('status')=='candidate' else '')
-    if candidate and candidate != place:
+    if not native and candidate and candidate != place:
         keys.append(('candidate',candidate))
     labels['candidate'] = '画面相似的旧地点，供核对'
     from jshi.longtermexperience.view import experience_text

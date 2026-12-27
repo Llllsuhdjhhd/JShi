@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1320" height="1226" viewBox="0 0 1320 1226" role="img" aria-labelledby="title desc">
+<title id="title">先认识家，还是先认识房间？</title>
+<desc id="desc">两条路径分别从家和房间出发，有相同证据时形成相同的归属。具体的房间特征不能成为全家共用事实，归属不明的图单独保留。</desc>
+<g font-family="PingFang SC, Hiragino Sans GB, STHeiti, sans-serif">
+<rect x="0" y="0" width="1320" height="1226" rx="0" fill="#F5F6F1" stroke="none" stroke-width="1"/>
+<text x="50" y="49" font-size="18" font-weight="600" fill="#096d62" text-anchor="start">11   /   环境经验讨论稿</text>
+<text x="1270" y="49" font-size="18" font-weight="500" fill="#526969" text-anchor="end">结构变化　/　同一组证据</text>
+<text x="50" y="106" font-size="38" font-weight="700" fill="#193436" text-anchor="start">先认识家，还是先认识房间？</text>
+<text x="50" y="148" font-size="21" font-weight="400" fill="#526969" text-anchor="start">左右两条路径都可成立。最后能确定哪些关系，取决于证据。甲、乙只是图中的代号。</text>
+<rect x="50" y="190" width="588" height="455" rx="19" fill="#ffffff" stroke="#d3dfda" stroke-width="1"/>
+<rect x="682" y="190" width="588" height="455" rx="19" fill="#ffffff" stroke="#d3dfda" stroke-width="1"/>
+<text x="79" y="235" font-size="26" font-weight="650" fill="#096d62" text-anchor="start">从整体逐渐分清局部</text>
+<text x="711" y="235" font-size="26" font-weight="650" fill="#355987" text-anchor="start">从几处局部逐渐认识整体</text>
+<rect x="75" y="260" width="538" height="140" rx="16" fill="#E3F2EA" stroke="none" stroke-width="1.4"/>
+<text x="97" y="300" font-size="24" font-weight="650" fill="#096d62" text-anchor="start">先听到“这是我家”</text>
+<text x="97" y="337" font-size="19" font-weight="400" fill="#526969" text-anchor="start">先认识这个家。曾在这里看到红灯和地图。</text>
+<text x="97" y="366" font-size="19" font-weight="400" fill="#526969" text-anchor="start">关联这次观察，不推定每间房都有灯。</text>
+<rect x="707" y="260" width="538" height="140" rx="16" fill="#EBF1FC" stroke="none" stroke-width="1.4"/>
+<text x="729" y="300" font-size="24" font-weight="650" fill="#355987" text-anchor="start">先见过两间不同的房</text>
+<text x="729" y="337" font-size="19" font-weight="400" fill="#526969" text-anchor="start">甲有红灯和地图，乙有许多杂物。</text>
+<text x="729" y="366" font-size="19" font-weight="400" fill="#526969" text-anchor="start">分别记住所见，暂时不知道两间有什么关系。</text>
+<path d="M344 400L344 445" stroke="#708681" stroke-width="2.6" fill="none" stroke-linejoin="round" stroke-linecap="round" />
+<path d="M0 0L-12 -6V6Z" transform="translate(344 450) rotate(90)" fill="#708681"/>
+<path d="M976 400L976 445" stroke="#708681" stroke-width="2.6" fill="none" stroke-linejoin="round" stroke-linecap="round" />
+<path d="M0 0L-12 -6V6Z" transform="translate(976 450) rotate(90)" fill="#708681"/>
+<rect x="75" y="450" width="538" height="164" rx="16" fill="#E3F2EA" stroke="none" stroke-width="1.4"/>
+<text x="97" y="490" font-size="24" font-weight="650" fill="#096d62" text-anchor="start">后来知道“这是我家另一间房”</text>
+<text x="97" y="527" font-size="19" font-weight="400" fill="#526969" text-anchor="start">确认换房，当前不再沿用前一间的陈设。</text>
+<text x="97" y="556" font-size="19" font-weight="400" fill="#526969" text-anchor="start">重新核对旧图，能归向甲的才归甲。</text>
+<text x="97" y="585" font-size="19" font-weight="400" fill="#526969" text-anchor="start">保留原来的家，分别关联甲和乙。</text>
+<rect x="707" y="450" width="538" height="164" rx="16" fill="#EBF1FC" stroke="none" stroke-width="1.4"/>
+<text x="729" y="490" font-size="24" font-weight="650" fill="#355987" text-anchor="start">后来听到“这两间都在我家”</text>
+<text x="729" y="527" font-size="19" font-weight="400" fill="#526969" text-anchor="start">确认说的是哪两间、哪个家。</text>
+<text x="729" y="556" font-size="19" font-weight="400" fill="#526969" text-anchor="start">保留原来的甲和乙，补上共同的家。</text>
+<text x="729" y="585" font-size="19" font-weight="400" fill="#526969" text-anchor="start">两间属同一家，也不能据此推断它们相邻。</text>
+<path d="M344 645L344 691" stroke="#708681" stroke-width="2.6" fill="none" stroke-linejoin="round" stroke-linecap="round" />
+<path d="M0 0L-12 -6V6Z" transform="translate(344 696) rotate(90)" fill="#708681"/>
+<path d="M976 645L976 691" stroke="#708681" stroke-width="2.6" fill="none" stroke-linejoin="round" stroke-linecap="round" />
+<path d="M0 0L-12 -6V6Z" transform="translate(976 696) rotate(90)" fill="#708681"/>
+<rect x="50" y="696" width="1220" height="100" rx="15" fill="#193F40" stroke="none" stroke-width="1"/>
+<text x="73" y="733" font-size="23" font-weight="650" fill="#ffffff" text-anchor="start">证据足够时，得到同样的归属</text>
+<text x="73" y="768" font-size="19" font-weight="400" fill="#D2EAE3" text-anchor="start">家、房间甲、房间乙各有自己的经验。家的概况用自然语言串起两间，细节按问题分别取用。</text>
+<rect x="430" y="831" width="460" height="63" rx="15" fill="#E3F2EA" stroke="none" stroke-width="1"/>
+<text x="660" y="871" font-size="22" font-weight="650" fill="#096d62" text-anchor="middle">家　·　已知至少两间，通路待了解</text>
+<path d="M660 796L660 826" stroke="#708681" stroke-width="2.6" fill="none" stroke-linejoin="round" stroke-linecap="round" />
+<path d="M0 0L-12 -6V6Z" transform="translate(660 831) rotate(90)" fill="#708681"/>
+<path d="M660 894V923H344V942 M660 923H976V942" stroke="#708681" stroke-width="2.5" fill="none" stroke-linejoin="round" stroke-linecap="round" />
+<path d="M0 0L-12 -6V6Z" transform="translate(344 948) rotate(90)" fill="#708681"/>
+<path d="M0 0L-12 -6V6Z" transform="translate(976 948) rotate(90)" fill="#708681"/>
+<rect x="50" y="948" width="588" height="92" rx="15" fill="#ffffff" stroke="#d3dfda" stroke-width="1"/>
+<rect x="682" y="948" width="588" height="92" rx="15" fill="#ffffff" stroke="#d3dfda" stroke-width="1"/>
+<text x="344" y="986" font-size="23" font-weight="600" fill="#096d62" text-anchor="middle">房间甲　·　有红灯和地图的那间</text>
+<text x="344" y="1019" font-size="19" font-weight="400" fill="#526969" text-anchor="middle">后来确认是客厅，沿用甲的经历和原图</text>
+<text x="976" y="986" font-size="23" font-weight="600" fill="#355987" text-anchor="middle">房间乙　·　有很多杂物的那间</text>
+<text x="976" y="1019" font-size="19" font-weight="400" fill="#526969" text-anchor="middle">即使不知道用途，也能保留这间房的经验</text>
+<rect x="50" y="1074" width="1220" height="111" rx="14" fill="#FDF2DE" stroke="none" stroke-width="1"/>
+<text x="76" y="1117" font-size="23" font-weight="650" fill="#994E25" text-anchor="start">旧图混杂时，可以只知道“在家里见过”</text>
+<text x="76" y="1155" font-size="20" font-weight="400" fill="#193436" text-anchor="start">旧照片先留在原观察中，暂不归到甲或乙。下次确认归属，只改“在哪里见过”，不改“什么时候看见”。</text>
+</g></svg>

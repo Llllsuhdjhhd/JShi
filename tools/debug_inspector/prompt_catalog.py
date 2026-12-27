@@ -269,6 +269,22 @@ SCENE_FACE_CONDITION = (
 
 
 def current_requests(repo, code, text, overview, docs):
+    if code == 'P10-29.5.0':
+        common = ('慢看或固定场景先对齐背景，逐处补查未通过的视角。名称不参与比较。'
+                  '直接比较最多三处各两张。首图须有近处固定结构，两个细节须在同图对应。'
+                  '证据判断与所在矛盾时不采纳、不复用。无合格图不调用，复用前仍复查原图、遮挡和资格。'
+                  '模型答未知后，同一复用条件下仅允许不同且独立通过的原图多试一次。')
+        options = [('当前原图', '直接核对或跨视角核对。没有直接候选时可借最近七天一张独立核对过的室内原图，'
+                              '两段对齐且仅一处符合时用该图作 L1，省略旧描述。最多一层，不能据此入档。'),
+                   ('当前原图与同段补图', '首图有人体遮挡、仅一处一图直接通过且未换场。前 12 秒同段同源的另一帧'
+                                        '遮挡不同且与首图和参考图分别对齐。补图不能替代首图。')]
+        return [choice(label, part('User · 现场与候选', user), part('传输 Schema', schema),
+                       condition=common + condition)
+                for (label, condition), user, schema in zip(options, fenced(text, 'P10-29.5.2 user'),
+                                                            fenced(text, '输出 Schema'))]
+    if code == 'P80-74.0':
+        return [pair('地点归属反思', first(fenced(text, 'P80-74.1 system')), first(fenced(text, 'P80-74.2 user')),
+                     condition='原图已核验，300 空闲时按归属版本给出建议。同图已播问题的分段回答合并成一条原话。仍待核可等同段新观察，过去误归或现实变化记为需复核，不改房间。暂停调查单独读取，撤回即失效。提交时复查版本，每版失败间隔 300 秒，最多尝试三次。逐图现场确认房间且无关系冲突后结束归属复核，修订后重审。现实变化须另核。')]
     prefix = code + ' 请求 · '
     variants = []
     for heading in headings(text):
@@ -282,24 +298,35 @@ def current_requests(repo, code, text, overview, docs):
         variants.append(choice(label, part('User · 依次发送', body),
                                part('传输 Schema', first(schema), optional=True), condition=label))
     if variants:
+        if code == 'P80-72.0':
+            for branch in variants:
+                branch['condition'] += '。地点归属冲突或明确暂停调查时，空闲归档仅发图序和原图。未撤回且缺图或不可辨时，可等同段不同的新慢看或固定场景自动补送一次。有可用旧图时同送最近一张。仍不足则转需复核。需复核的原图仍是当前未确认画面且满足停留要求时，Say Hello 可就该图询问，不带旧结论，不重发视觉请求。'
         if code in ('P10-20.0','P10-22.0'):
             for branch in variants:
-                branch['condition'] += '。环境场检查摘要只传人物现况，不回灌旧房间陈设'
+                branch['condition'] += '。接入环境场时只取人物现况，不附地点线索'
         if code == 'P10-20.0':
             for branch in variants:
-                branch['condition'] += '。到期的视觉约定可共用静止画面的新采样，默认每项间隔 30 秒，受本机节流限制。多图有可复核的随身物时，按物号对照。双图可提请纠正，末图无法判断时只请求待核。'
+                branch['condition'] += '。快看旁注的起止及可查引用图须在 90 秒窗口内。单图无旁注、待核旧项、近期轨迹摘要及地点标签时才可作为独立观察。单图加旁注也按实际观察起点判断是否跨段。到期的视觉约定可共用静止画面的新采样，默认每项间隔 30 秒，受本机节流限制。多图有可复核的随身物时，按物号对照。双图可提请纠正，末图无法判断时只请求待核。'
         if code == 'P10-22.0':
             for branch in variants:
+                if '五帧' not in branch['label']:
+                    branch['condition'] += '。接入环境场时，旧图文须在同镜头、同次采集的本段近期窗口内，默认 90 秒'
+                    if branch['label'] == '结构化 · 只有当前图':
+                        branch['condition'] += '。仅引用本帧且无检查摘要、邻帧变化和地点线索时才可作为独立观察'
                 branch['condition'] += '。画面静止满 30 秒后，快看每 15 秒最多提交一次，五帧窗口保持采样。'
         if code == 'P10-29.0':
             for branch in variants:
                 if any(key in branch['label'] for key in ('合批', '交谈或专项材料', '交谈陈述（', '单条原话解答')):
                     branch['condition'] += ('。普通批次等 10 秒，仅匹配待观察的留心信号时缩至 6 秒。'
-                                            '首轮和紧急变化可提前。预计超限且比旧场更长时才做一次字数复核')
+                                            '首轮和紧急变化可提前。预计超限且比旧场更长时才做一次字数复核。'
+                                            '历史经验排除暂认、撤回及冲突依据。暂认只在另有合格参考时可取可靠旧档，不补成当前目击')
                 if branch['label'].startswith('视觉'):
-                    branch['condition'] += '。只给地点比对结论，房间陈设须有当时观察。人物轨迹不证明房间。同批地点复核共享 1 秒排队时限。枚举失败时原有重试标明具体栏目和字段'
+                    branch['condition'] += '。按本批核实地点，视角中断后停用旧房间卡和地点疑问。远景或范围不清按待辨处理。空间事实只认直接引用，合批回执不作依据。旧回执、多帧或单图加旁注的观察窗口跨段时，即使只引末图也不能写入当前空间卡。无单独对象且只据本地环境画面的疑问和经过随段到期，引文号不算对象。仅据跨段空间描述的经过和疑问即使标了人物也不采纳。房间陈设须有当时观察。人物轨迹不证明房间。同批地点复核共享 1 秒排队时限。枚举失败时原有重试标明具体栏目和字段'
                 if branch['label'].startswith('交谈'):
-                    branch['condition'] += '。原话按输入去重，内部改答说明与未播草稿不作为对方陈述'
+                    branch['condition'] += ('。原话按输入去重，内部改答说明与未播草稿不作为对方陈述。'
+                                            '地点短答核对同段 30 秒内完整播出的问题、发言人和提问所指原图。'
+                                            '只合并同一明确发言人 2.5 秒内连续的语气词或未完短答，逐段保留原话。'
+                                            '中间有插话、新问句、身份不清或原图归属变化即失效。旁聊只按时刻中断承接，不写入现场陈述。只确认住宅不确认房间')
                 if '留心事项进展评估' in branch['label']:
                     branch['condition'] += '。匹配的留心事项每批最多六项，按条件版本复核。静止时也可共用新采样。'
                 elif branch['label'].startswith('交谈陈述（'):
@@ -333,7 +360,7 @@ def current_requests(repo, code, text, overview, docs):
         local, schema = fenced(text, '回顾旧交谈陈述（本机）')
         lanes = ('身份与地点认定','人物文字经验','空间特征经验','肖像按需选图')
         triggers = ('只取本条申请候选，介绍人与被介绍人分开，迟到介绍不绑定当前面孔。',
-                    '已确认的 P 档案，纯文字。','L 档案或无名新空间，人物轨迹不能证明房间。',
+                    '已确认的 P 档案，纯文字。','L 档案或无名新空间，人物轨迹不能证明房间。新地点必须有场所概念词和单列理由。含视觉暂认的修订先待补证。明确房间归属后可独立补入对应原图，沿用不改文字。',
                     '仅单人同帧确认证据和有效裁切图，近期已选图则略过。')
         current = [choice(label, part('任务', first(fenced(text,label))),
                           condition=trigger+'本机归档预留 2400 token。'+condition)
@@ -346,6 +373,7 @@ def current_requests(repo, code, text, overview, docs):
     if code == 'P10-30.0':
         entries = fast_thinking(text, docs)
         for entry in entries:
+            entry['condition'] += '凭视觉暂认读取历史须另有合格参考帧，暂认本身不作正式经验。'
             entry['condition'] += '未完成的发言不登记约定。同一已确认声纹近期直接交谈的入口失败可交主认知复核。直接发言判续听后静默 1.2 秒，只对仍待续听的原话复判一次。新发言优先。待播候选答语供核对，不能算作已播。'
             entry['condition'] += '已知姓名可直答。创建者、取名原因及旧约定缺证时交主认知核实。快答不能声称已检索或无记录。'
             entry['condition'] += '须看图核实且本轮没见原图时不抢播。见面招呼的约定仍按普通许可判断。未说完时先续听，单独核对让位。多人同批时逐句核对交谈指向。声音归属待定和语音现场共用的临时身份只可按通用许可快答，不带个人材料或历史。'
@@ -361,6 +389,7 @@ def current_requests(repo, code, text, overview, docs):
         interruptions = fenced(text, '语音会话中的近期中断')
         for item in rendered:
             item['condition'] += '现场人数只取可见记录，已确认的交谈身份与候选视觉归属分开。'
+            item['condition'] += '凭视觉暂认读取历史须另有合格参考帧，暂认本身不作正式经验。'
             item['condition'] += '语音会话按需附最近 120 秒内最多两次中断，视觉依据保留当时的观察原文，不推定对方听到。'
             item['condition'] += '此前反思的经验按对象、当轮输入和预算选择。自身经验优先匹配情境短语，正文也可命中。'
             item['parts'].append(part('User · 此前反思的经验', first(fenced(text, '已复核经验的情境取材')), optional=True))
@@ -413,7 +442,9 @@ def current_requests(repo, code, text, overview, docs):
     if code == 'P10-10.0':
         area = section(text, rf'{re.escape(code)} · 最终完整请求')
         cases = [h[2] for h in headings(area) if h[2].startswith('情况')]
-        return [choice(name, part('User · 文字，随后附一张 JPEG', first(fenced(area, re.escape(name)))))
+        return [choice(name, part('User · 文字，随后附一张 JPEG', first(fenced(area, re.escape(name)))),
+                       condition=('有观察问题时只附一张图。问及眼前，主认知未收到本轮有效采样图且缺少独立描述时，可单图核对。本机排队至多 1 秒，推理时间另计。'
+                                  if '带着问题' in name else '无观察问题时只描述选定的一张图。'))
                 for name in cases]
     if code == 'P10-15.0':
         body = fenced(text, r'P10-15\.2 · user')
@@ -457,6 +488,9 @@ def current_requests(repo, code, text, overview, docs):
                        *(part('User · 关注线索 · ' + name, body, optional=True)
                          for name, body in zip(('人物重新入镜', '未检测到人', '首次照面', '现场明显变化', '现场观察'),
                                                fenced(text, '即时视觉处境问题'))),
+                       *(part('User · 关注线索 · ' + name, body, optional=True)
+                         for name, body in zip(('已有疑问', '初次确认地点', '已知住宅', '与前一间比较'),
+                                               fenced(text, '环境场待回应处境问题'))),
                        part('User · 语音参与判断', first(fenced(text, '语音参与判断怎样进入这次视觉审视')), optional=True),
                        part('User · 同场邻近发言', first(fenced(text, '同场邻近发言的组包条件')), optional=True),
                        part('User · 留心提醒与人物变化', first(fenced(text, '留心提醒与人物变化')), optional=True),
@@ -497,6 +531,7 @@ def current_requests(repo, code, text, overview, docs):
         handoff = documented_pair(text, code)
         handoff['condition'] = '第一步已选原话但还需补齐交接条件。纯寒暄已获直答许可，或二档接话重复已起播直答的开头且完整答语通过复核时，跳过本步。较晚开播的视觉主动提问已让位且快答获准时跳过本步。同一早答已开播且第一步复核通过时不重复交接。沿用已播回执和受审表达，不重复带入中断列表。简单确认省去过渡语，后句只补充动作或速度时沿用原时机。当前地点依据不足时补上记忆检索意图。'
         handoff['condition'] += '追问沿用原问题，创建者、取名人和取名原因分别核实。'
+        handoff['condition'] += '沿用入口筛出的历史经验，暂认本身不作正式经验。'
         return [handoff]
     if code == 'P60-10.0':
         entries = rendered + [documented_pair(text, code)]
@@ -587,13 +622,15 @@ def current_requests(repo, code, text, overview, docs):
 
 USAGE = {
     'P10-05.0': '火山转写前接入部署热词与语境，帮助识别“匠石”的写法。',
-    'P10-10.0': '输入照片或主动询问画面时使用。按是否附有观察问题选择文字模板。',
+    'P10-10.0': '描述指定的单图，或按问题核对本轮所见。按是否附有观察问题选择文字模板。',
     'P10-15.0': '手动指定当前图和较早图，比较两张已保存的照片。',
     'P10-20.0': '看最近 90 秒内实际采到的图片，讲清现场经过，给末图另存一条图注。',
     'P10-22.0': '五帧快看讲清约两秒内的现场和眼前状态，常规快看按本轮实际取到的材料观察。',
     'P10-25.0': '本机成对比较实测人脸和登记照，供后台复核候选或视觉快思考核对一人。',
     'P10-26.0': '读取档案时按拍摄顺序逐图描述，并给跨图认识保留来源。',
     'P10-27.0': '审视当前观察与交往情况，按需参考本机人脸复核的文字结果，决定安静、表达、示意或交主认知。',
+    'P10-29.0': '整理本批观察与交谈，保留可追溯的现场依据。换段后隔开前一段的房间卡片和地点疑问。',
+    'P10-29.5.0': '把镜头所处位置和门外、窗外等远处所见分开，核对近处的固定细节和相对位置。',
     'P10-30.0': '语音或键入进入快思考时，判断人物、交往方向、内容完整度和表达控制。分步先判断本句，交接条件尚需补齐时进入第二步。',
     'P10-35.0': '常规分步的第一步已选定原话、仍缺交接条件时使用。',
     'P10-36.0': '核对部分交付后的续修候选，或在旧答播完后逐句结算挂靠原话。',

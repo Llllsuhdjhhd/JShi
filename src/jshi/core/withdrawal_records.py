@@ -19,6 +19,36 @@ KINDS = ('field_frame', 'photo', 'audio', 'sample', 'segment', 'history', 'memor
 _CONTENT = {'segment', 'history', 'memory', 'insight', 'experience'}
 
 
+# A restored database can supply triggers of its own. Permit only the complete
+# housekeeping statements installed by this application, in their own file.
+_HOUSEKEEPING = {
+    ('reflection_memory.sqlite3',): {
+        'memory_DELETE': (sqlite3.SQLITE_INSERT, 'memory_changes', (None,),
+            'CREATE TRIGGER memory_DELETE AFTER DELETE ON insights BEGIN '
+            'INSERT INTO memory_changes(subject,id) VALUES(OLD.subject,OLD.id); END'),
+        'pressure_removed': (sqlite3.SQLITE_DELETE, 'memory_deferred', (None,),
+            'CREATE TRIGGER pressure_removed AFTER DELETE ON pressure BEGIN '
+            'DELETE FROM memory_deferred WHERE subject=OLD.subject AND id=OLD.id; END'),
+    },
+    ('subject.sqlite3',): {
+        'field_pixel_removed': (sqlite3.SQLITE_UPDATE, 'field_pixel_usage', ('bytes',),
+            'CREATE TRIGGER field_pixel_removed AFTER DELETE ON field_pixels BEGIN '
+            'UPDATE field_pixel_usage SET bytes=bytes-length(old.data); END'),
+        'field_place_mask_withdraw': (sqlite3.SQLITE_DELETE, 'field_place_view_masks', (None,),
+            'CREATE TRIGGER field_place_mask_withdraw after delete on field_frames begin '
+            'delete from field_place_view_masks where subject=old.subject and frame=old.frame; end'),
+        'place_overlap_withdraw': (sqlite3.SQLITE_DELETE, 'field_place_overlaps', (None,),
+            'CREATE TRIGGER place_overlap_withdraw after delete on field_frames begin '
+            'delete from field_place_overlaps where subject=old.subject and (frame=old.frame or reference=old.frame); end'),
+        'field_evidence_withdraw': (sqlite3.SQLITE_UPDATE, 'field_place_evidence', ('status', 'facts', 'detail'),
+            'CREATE TRIGGER field_evidence_withdraw after delete on field_frames begin '
+            "update field_place_evidence set status='已撤回', facts=null, detail='原图已撤回' "
+            "where subject=old.subject and exists( select 1 from json_each(originals) "
+            "where json_extract(value,'$.frame')=old.frame); end"),
+    },
+}
+
+
 def checked_path(root, *parts):
     path = root
     for part in parts:
@@ -48,27 +78,16 @@ def database(root, write, *parts):
         if write:
             db.execute('PRAGMA secure_delete=ON')
             db.execute('BEGIN IMMEDIATE')
-            # Offline imports must not run arbitrary triggers supplied in a backup.
             permitted = set()
-            if parts == ('reflection_memory.sqlite3',):
-                # Match the complete housekeeping statements. A familiar trigger
-                # name alone must not authorize an arbitrary deletion on an import.
-                expected = {
-                    'memory_DELETE': (sqlite3.SQLITE_INSERT, 'memory_changes',
-                        'CREATE TRIGGER memory_DELETE AFTER DELETE ON insights BEGIN '
-                        'INSERT INTO memory_changes(subject,id) VALUES(OLD.subject,OLD.id); END'),
-                    'pressure_removed': (sqlite3.SQLITE_DELETE, 'memory_deferred',
-                        'CREATE TRIGGER pressure_removed AFTER DELETE ON pressure BEGIN '
-                        'DELETE FROM memory_deferred WHERE subject=OLD.subject AND id=OLD.id; END'),
-                }
+            if expected := _HOUSEKEEPING.get(parts):
                 for name, sql in db.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger'"):
-                    if name in expected and ' '.join(sql.split()) == expected[name][2]:
-                        permitted.add((name,*expected[name][:2]))
+                    if name in expected:
+                        action, table, columns, statement = expected[name]
+                        if ' '.join(sql.split()) == statement:
+                            permitted.update((name, action, table, column) for column in columns)
+
             def guard(action, name, column, schema, source):
-                if schema == 'main' and (source, action, name) in permitted:
-                    return sqlite3.SQLITE_OK
-                if (source == 'field_pixel_removed' and action == sqlite3.SQLITE_UPDATE
-                        and schema == 'main' and name == 'field_pixel_usage' and column == 'bytes'):
+                if schema == 'main' and (source, action, name, column) in permitted:
                     return sqlite3.SQLITE_OK
                 if source and action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE):
                     return sqlite3.SQLITE_DENY

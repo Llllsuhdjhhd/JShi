@@ -191,6 +191,57 @@ def test_field_journal_budget_trigger_and_late_rewrite(tmp_path, monkeypatch):
         assert db.execute('SELECT frame FROM field_frames').fetchall() == [('other',)]
 
 
+@pytest.mark.parametrize('target', ['middle', 'reference'])
+def test_field_withdrawal_invalidates_either_end_of_an_overlap_only_for_this_subject(tmp_path, target):
+    from jshi.situation.field_journal import initialize, save_pixels
+    path = tmp_path / 'subject.sqlite3'
+    originals = json.dumps([{'frame': 'middle'}, {'frame': 'reference'}])
+    with closing(sqlite3.connect(path)) as db, db:
+        db.row_factory = sqlite3.Row
+        initialize(db)
+        for subject in ('s', 'other'):
+            save_pixels(db, subject, {'middle': b'first', 'reference': b'second'})
+            db.execute("""insert into field_place_view_masks values
+                (?, 'middle', '[]'), (?, 'reference', '[]')""", (subject, subject))
+            db.execute("""insert into field_place_overlaps values
+                (?, 1, 'middle', ?, 1, 1, '[]', 1, 'reference', ?, '[]', '[]')""",
+                (subject, sha256(b'first').hexdigest(), sha256(b'second').hexdigest()))
+            db.execute("""insert into field_place_evidence(subject,input_ids,originals,status,facts,detail,updated)
+                values(?, '[1]', ?, '已核对', '[]', '', 1)""", (subject, originals))
+    apply_withdrawal(tmp_path, 's', 'field_frame', target)
+    assert_usable(tmp_path)
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute('select subject from field_place_overlaps').fetchall() == [('other',)]
+        assert db.execute('select subject,frame from withdrawn_frames').fetchall() == [('s', target)]
+        expected = {(s, f) for s in ('s', 'other') for f in ('middle', 'reference')} - {('s', target)}
+        assert set(db.execute('select subject,frame from field_place_view_masks')) == expected
+        assert set(db.execute('select subject,frame from field_frames')) == expected
+        assert set(db.execute('select subject,status,facts from field_place_evidence')) == {
+            ('s', '已撤回', None), ('other', '已核对', '[]')}
+
+
+@pytest.mark.parametrize('trigger', [
+    'field_place_mask_withdraw', 'place_overlap_withdraw', 'field_evidence_withdraw', 'field_pixel_removed',
+])
+def test_field_withdrawal_rejects_modified_trigger_even_with_the_expected_target_table(tmp_path, trigger):
+    from jshi.situation.field_journal import initialize, save_pixels
+    path = tmp_path / 'subject.sqlite3'
+    with closing(sqlite3.connect(path)) as db, db:
+        db.row_factory = sqlite3.Row
+        initialize(db)
+        save_pixels(db, 's', {'one': b'pixels'})
+        original = db.execute("select sql from sqlite_master where type='trigger' and name=?", (trigger,)).fetchone()[0]
+        altered = original.replace('subject=old.subject and ', '').replace('bytes-length(old.data)', '0')
+        assert altered != original
+        db.execute(f'drop trigger {trigger}')
+        db.execute(altered)
+    with pytest.raises(sqlite3.DatabaseError, match='not authorized'):
+        apply_withdrawal(tmp_path, 's', 'field_frame', 'one')
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute('select frame from field_frames').fetchall() == [('one',)]
+    assert withdrawal_status(tmp_path)['blocked']
+
+
 def test_unrelated_backup_trigger_cannot_delete_data(tmp_path):
     frame(tmp_path)
     with closing(sqlite3.connect(tmp_path/'subject.sqlite3')) as db, db:

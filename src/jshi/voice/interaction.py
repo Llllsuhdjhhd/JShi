@@ -62,10 +62,11 @@ _VISUAL_GROUNDING = re.compile(
 
 def requires_visual_grounding(text, names=()):
     """Return True when answering reliably requires inspecting the live image/scene."""
+    from jshi.situation.place_read import sight_scope, without_visual_condition
     raw = str(text or '').strip()
     if not raw:
         return False
-    if current_place_question(raw, names):
+    if current_place_question(raw, names) or sight_scope(raw) in ('current', 'mixed'):
         return True
     words = re.sub(r'[\s，,。.!！?？]', '', raw)
     for name in names:
@@ -74,9 +75,7 @@ def requires_visual_grounding(text, names=()):
             break
     # A future action conditional on seeing a person does not ask for a
     # judgement about the image. Keep other visual questions in the same turn.
-    words = re.sub(r'(?:看见|看到|认出)我(?:时|以后|之后|的时候)?(?:你)?(?:就|要|请|能不能|记得|直接|先|马上|立刻)*'
-                   r'(?:跟我|和我|向我)?(?:打(?:个)?招呼|问好|提醒我|叫我)', '', words)
-    return bool(_VISUAL_GROUNDING.search(words))
+    return bool(_VISUAL_GROUNDING.search(without_visual_condition(words)))
 
 
 _PERSON_REQUEST = re.compile(

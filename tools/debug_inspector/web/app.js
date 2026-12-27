@@ -218,7 +218,7 @@ function inline(parent, text) {
     else if (match[4] !== undefined) parent.append(element("strong", "", match[4]));
     else {
       const [whole, title, target] = match;
-      const code = target.match(/P\d{2}-\d{2,3}\.0/)?.[0];
+      const code = target.match(/P\d{2}-\d{2,3}(?:\.\d+)*\.0/)?.[0];
       if (/^https?:\/\//.test(target) && !whole.startsWith("!")) {
         const external = link(title, target);
         external.target = "_blank";

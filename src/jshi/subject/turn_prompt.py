@@ -635,7 +635,20 @@ class TurnPromptMixin:
                     text, envelope.session_id, envelope.start_ms, envelope.end_ms)
         return current
 
-    def _visual_material(self, current, observed_environment, subject_id, text, profile, object_codes, retained):
+    def _visual_material(self, current, observed_environment, subject_id, text, profile, object_codes, retained,
+                         *, visual_anchor=None):
+        from jshi.situation.place_read import sight_scope
+        scope = sight_scope(text) if getattr(self.vision, 'field_organizer', None) else ''
+        if scope in ('current', 'mixed'):
+            anchor = visual_anchor or (observed_environment or {}).get('frame')
+
+            def selected(parts):
+                return tuple(part for part in parts if part.get('kind') != 'image'
+                             or 'handoff_at' not in part or part.get('reference') == anchor)
+
+            current = replace(current, input_parts=selected(current.input_parts),
+                              input_items=tuple({**row, 'parts': selected(row['parts'])} if 'parts' in row else row
+                                                for row in current.input_items))
         if observed_environment and self.vision and observed_environment.get('reason') == 'recall_image':
             # The result of an explicit reread is history even if the picture is seconds old.
             when = datetime.fromtimestamp(observed_environment['captured']).astimezone().strftime('%Y-%m-%d %H:%M')
@@ -646,19 +659,43 @@ class TurnPromptMixin:
                               transport_context=(current.transport_context+'\n'+observed_environment['description']).strip())
         elif observed_environment and self.vision:
             from jshi.vision.store import description_current, image_current
-            valid_description = description_current(observed_environment, datetime.now().timestamp())
+            now = datetime.now().timestamp()
+            valid_image = image_current(observed_environment, now)
+            if scope:
+                frame = observed_environment['frame']
+                anchor = visual_anchor or frame
+                independent = (observed_environment.get('field') or {}).get('independent_view') is True
+                if independent and getattr(self, 'situation', None):
+                    from .situation import live_sample
+                    independent = live_sample(self, subject_id, frame) is not None
+                # The current sample can inherit the description of a different
+                # photo while its own interpretation is pending. Keep the image.
+                observed_environment = {
+                    **observed_environment, 'field': {}, 'change_reason': '', 'change_degree': 'unknown',
+                    'environment_experience': {},
+                    'analysis': [row for row in observed_environment.get('analysis', ())
+                                 if row.get('module') != 'fixed_room' and row.get('frame', frame) == frame],
+                }
+                if (not independent or scope == 'recent' or anchor != frame
+                        or not valid_image or not description_current(observed_environment, now)
+                        or observed_environment.get('description_frame') != frame):
+                    observed_environment.update(description='', described_at=None)
+                else:
+                    observed_environment['independent_view'] = True
+            valid_description = description_current(observed_environment, now)
             note = "以下是视觉环境材料，不是人物发言；观察时间可能早于本轮。\n" + self.vision.store.render(observed_environment, ((code, oid) for oid, code in (object_codes or {}).items()))
             if self.vision.config.face_enabled and self.vision.config.portrait_enabled:
                 note += '\n有明确视觉身份依据时，可用embodied动作“关联面孔 F代号 P代号：依据”关联人物参考；声音归属不单独证明脸的身份，无依据不关联。'
             if not valid_description:
-                note = "【当前视觉】无有效描述；旧描述不代表当前现场。"
+                note = '' if scope else "【当前视觉】无有效描述；旧描述不代表当前现场。"
             note += '\n' + ('本轮画面已作为这段经历的照片候选暂存，待记忆写入决定是否长期保留。' if retained else '本轮尚未为这段输入保留照片候选。')
             note += '视觉经历由记忆系统归档。照片暂存、长期归档和下次认出地点是三件事，按实际依据回答。'
-            valid_image = image_current(observed_environment, datetime.now().timestamp())
+            if scope in ('current', 'mixed') and visual_anchor and visual_anchor != observed_environment['frame']:
+                valid_image = False
             if not valid_image:
                 current = replace(current, input_parts=tuple(p for p in current.input_parts
                     if p.get('kind') != 'image' or p.get('reference') != observed_environment.get('frame')))
-            if valid_image and observed_environment.get('reason') not in ('recall_image','observation_result'):
+            if not scope and valid_image and observed_environment.get('reason') not in ('recall_image','observation_result'):
                 from jshi.vision.scene import scene_history, scene_materials, participant_context
                 frame = observed_environment['frame']
                 recent = scene_history(self.vision.store, subject_id, frame)

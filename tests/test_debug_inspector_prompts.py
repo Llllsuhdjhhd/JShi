@@ -28,6 +28,27 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
         assert row['current'] or row['status'] == '已退役', code
 
     from jshi.reflection.thoughts import RecallEvaluationThought
+    from jshi.reflection.place_review import PlaceReviewThought
+    from jshi.situation.place_recall import TASK as place_task, SERIES, recognition_schema
+    recognition, supplement = rows['P10-29.5.0']['current']
+    assert recognition['parts'][0]['text'].splitlines()[0] == place_task
+    assert supplement['parts'][0]['text'].splitlines()[0] == place_task + SERIES
+    assert '当前原图\n同段补图\nL1 参考图1' in supplement['parts'][0]['text']
+    for item, codes in [(recognition, ['未知','L1','L2','L3']), (supplement, ['未知','L1'])]:
+        schema = json.loads(item['parts'][1]['text'])['json_schema']['schema']
+        assert schema['properties']['所在']['enum'] == codes
+        assert schema == recognition_schema(codes[1:])['schema']
+    assert '跨视角' in recognition['condition'] and '人体遮挡' in supplement['condition']
+    assert '名称不参与比较' in recognition['condition']
+    assert '完整播出' in rows['P10-27.0']['current'][0]['condition']
+    assert '本帧所见' in rows['P20-10.0']['current'][0]['condition']
+    for n, request in enumerate(rows['P80-72.0']['current'], 1):
+        assert request['parts'][0]['text'].startswith(field_protocol.ARCHIVE_PLACE_IMAGES)
+        assert json.loads(request['parts'][1]['text'])['json_schema'] == field_protocol.place_image_schema(n)
+    assert len(rows['P80-72.0']['current']) == 2
+    attribution, = rows['P80-74.0']['current']
+    assert attribution['parts'][0]['text'] == PlaceReviewThought(None).system_extra()
+    assert '对应交谈' in attribution['parts'][1]['text']
     recall = rows['P80-30.0']
     assert recall['current'][0]['parts'][0]['text'] == RecallEvaluationThought.instruction
     assert '迟到回执' in recall['current'][0]['condition']

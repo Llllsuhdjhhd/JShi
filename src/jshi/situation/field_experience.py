@@ -5,6 +5,7 @@ import re
 import sqlite3
 from uuid import uuid4
 from . import field_archive as archive, field_places, field_protocol as protocol, place_recall
+from . import place_admission, place_evidence, place_segments, place_view_audit
 from time import time
 from datetime import datetime
 
@@ -65,8 +66,7 @@ def due(db, now):
 
 
 def active_profiles(db, subject):
-    from .field_places import person_names, suspect
-    names = person_names(db, subject)
+    flags = place_view_audit.profile_flags(db, subject)
     return [
         dict(r)
         for r in db.execute(
@@ -78,16 +78,20 @@ def active_profiles(db, subject):
         from field_profiles p where subject=? and active=1 order by id''',
             (subject,),
         )
-        if r['kind'] != 'place' or not suspect(r['name'], r['category'], names)
+        if r['kind'] != 'place' or not flags.get(r['id'])
     ]
 
 
 def profile_entries(db, profile):
+    owner = db.execute('select subject,kind from field_profiles where id=?', (profile,)).fetchone()
+    if not owner:
+        return []
     return [
         dict(r)
         for r in db.execute(
             'select * from field_experiences where profile=? and active=1 order by id', (profile,)
         )
+        if owner['kind'] != 'place' or place_admission.entry_valid(db, owner['subject'], r)
     ]
 
 
@@ -150,18 +154,27 @@ def place_corrections(db, subject, unit, at):
         if not human or human in result or 'JEV 初判' in human or '程序说明' in human or 'OBJ-' in human:
             continue
         stamp = row['captured']
-        views = db.execute("""
-            select captured, json_extract(meta,'$.capture_id') as camera,
+        views = [dict(r) for r in db.execute("""
+            select id,captured,meta,json_extract(meta,'$.capture_id') as camera,
                    json_extract(meta,'$.recognized_unit') as unit
             from field_inputs where subject=? and session=? and source='慢看' and done=1
             and captured between ? and ? and json_valid(meta)
-            order by captured""", (subject, row['session'], stamp - 45, min(at, stamp + 45))).fetchall()
+            order by captured""", (subject, row['session'], stamp - 45, min(at, stamp + 45)))]
+        for v in views:
+            projection = place_segments.owner(db, subject, v['id']) or {}
+            v['segment'] = projection.get('segment')
+            if projection.get('held') or place_evidence.withdrawn(db, subject, place_evidence.frame_of(v)):
+                v['unit'] = None
+                v['camera'] = None
+            elif projection.get('revision'):
+                v['unit'] = projection['room_anchor']
         # Place recognition runs less often than slow looks. An intervening
         # unlabelled view is fine only if its camera has stayed the same.
         before = next((v for v in reversed(views) if v['unit'] and v['captured'] <= stamp), None)
         after = next((v for v in views if v['unit'] and v['captured'] > stamp), None)
         if (before and after and before['camera'] and before['unit'] == after['unit'] == unit
-                and all(v['camera'] == before['camera'] and v['unit'] in (None, '', unit)
+                and all(v['camera'] == before['camera'] and v['segment'] == before['segment']
+                        and v['unit'] in (None, '', unit)
                         for v in views if before['captured'] <= v['captured'] <= after['captured'])):
             result.append(human)
             if len(result) == 2:
@@ -172,8 +185,7 @@ def place_corrections(db, subject, unit, at):
 def recall(db, subject, identities, *, layer='all'):
     """Recall direct evidence. Ancestors contribute names, never sibling furnishings."""
     result = []
-    from .field_places import person_names, suspect
-    names = person_names(db, subject)
+    flags = None
     visited = set()
     for kind, anchor in identities:
         row = db.execute(
@@ -182,12 +194,15 @@ def recall(db, subject, identities, *, layer='all'):
         ).fetchone()
         while row and row['id'] not in visited:
             visited.add(row['id'])
-            if row['kind'] == 'place' and suspect(row['name'], row['category'], names):
-                break
+            if row['kind'] == 'place':
+                if flags is None:
+                    flags = place_view_audit.profile_flags(db, subject)
+                if flags.get(row['id']):
+                    break
             entries = profile_entries(db, row['id'])
             if row['kind'] == 'place':
                 entries = [e for e in entries if e['category'] not in (FIELD_PERSON_CATEGORIES - {'概况'}) | PERSON_CATEGORIES | {'关系','交往经验'}]
-                if row['anchor'] != anchor or row['anchor'].startswith('home:'):
+                if row['anchor'] != anchor or row['anchor'].startswith('home:') or row['category'] == '住宅':
                     entries = []
             if layer == 'field' and row['kind'] == 'person':
                 entries = [e for e in entries if e.get('category') in FIELD_PERSON_CATEGORIES]
@@ -195,7 +210,7 @@ def recall(db, subject, identities, *, layer='all'):
                 db.execute(
                     'select name from field_profiles where subject=? and id=?', (subject, row['parent'])
                 ).fetchone()
-                if row['parent']
+                if row['parent'] and not (flags and flags.get(row['parent']))
                 else None
             )
             result.append(
@@ -318,7 +333,7 @@ def review(store, subject, ask, *, max_items=None, profile_repo=None, bind_face=
                            (subject, 'identity', time()+90, str(exc)[:240]))
             raise
     if not jobs:
-        return
+        return place_evidence.review(store, subject, ask)
     try:
         if jobs[0]['lane'] == 'portrait':
             return _portrait(store, subject, ask, jobs[0])
@@ -350,27 +365,47 @@ def _identify(store, subject, ask, claims, repo, bind_face):
 def _review_page(store, subject, ask, jobs):
     lane = jobs[0]['lane']
     versions = {f'V{n}':job['change'] for n, job in enumerate(jobs,1)}
-    with store._transaction() as db:
+    projected, segments = {}, {}
+    with store._transaction(write=lane == 'place') as db:
         ids = {n for c in versions.values() for n in c['依据']}
         sources = {
             r['id']: dict(r)
             for r in db.execute(
-                'select id,session,captured,text,meta,source from field_inputs where subject=? and id in (select value from json_each(?))',
+                'select id,session,captured,text,meta,source,part from field_inputs where subject=? and id in (select value from json_each(?))',
                 (subject, pack(sorted(ids))),
             )
         }
+        if lane == 'place':
+            projected = {i: place_admission.projection(db, subject, r) for i, r in sources.items()}
+            ready = []
+            changes = {}
+            for job in jobs:
+                change = job['change']
+                refs = [i for i in change['依据'] if i in sources and sources[i]['source'] != '人物'
+                        and not sources[i]['part'].startswith('现场人物')]
+                if (not refs or any(i not in sources for i in change['依据']) or
+                        any(not place_admission.usable(db, subject, sources[i], projected[i]) for i in refs)):
+                    archive.finish(db, job, '已跳过', '观察已撤回、暂停使用或缺少依据')
+                    continue
+                place_admission.conflict(db, subject, [sources[i] for i in refs], projected)
+                if any(place_admission.tentative(sources[i], projected[i]) for i in refs):
+                    archive.finish(db, job, '待补证', '仅有视觉复认，等待独立归属依据')
+                    continue
+                ready.append(job)
+                changes[f'V{len(ready)}'] = {**change, '依据':refs}
+            if not ready:
+                return
+            jobs, versions = ready, changes
+        originals = sources
         versions, sources = _review_sources(versions, sources)
         if len(versions) != len(jobs):
             raise ValueError('原始依据已失效')
         meta = {i: json.loads(r['meta']) for i, r in sources.items()}
         if lane == 'place':
             for i, m in meta.items():
-                visit = field_places.current_visit(db, subject, sources[i]['session'], sources[i]['captured'])
-                if sources[i]['source'] == '人物':
-                    m.update(place='', recognized_unit='')
-                elif visit and visit['room_anchor']:
-                    m.update(place=visit['room_anchor'], place_name=visit['room_name'] or '',
-                             recognized_unit='')
+                place_admission.project(m, projected[i], sources[i]['source'])
+                if s := projected[i].get('segment'):
+                    segments.setdefault(s, f'S{len(segments)+1}')
         linked = anchors(meta.values())
         if lane != 'import':
             linked = {k:v for k,v in linked.items() if k[0] == lane}
@@ -398,7 +433,7 @@ def _review_page(store, subject, ask, jobs):
             if lane != 'import' and (p['kind'],p['anchor']) not in linked:
                 continue
             if p['kind'] == 'place' and (field_places.suspect(p['name'], p['category'], names)
-                                          or p['anchor'].startswith('home:')):
+                                          or p['anchor'].startswith('home:') or p['category'] == '住宅'):
                 continue
             if p['kind'] == 'person' and ('person', p['anchor']) not in linked:
                 continue
@@ -435,8 +470,10 @@ def _review_page(store, subject, ask, jobs):
             '原描述': {
                 k: {
                     '来源': r['source'],
+                    **({'观察段':segments.get(projected[r['id']].get('segment'), '')} if lane == 'place' else {}),
                     '采集月份': datetime.fromtimestamp(r['captured']).strftime('%Y-%m'),
-                    '内容': (r['text'] if r['source'] in ('慢看', '交谈陈述') else
+                    '内容': (place_admission.original_text(r) if lane == 'place' and r['source'] in place_evidence.VISUAL else
+                           r['text'] if r['source'] in ('慢看', '交谈陈述') else
                            (meta[r['id']].get('原描述') or r['text']))[:200],
                     '已关联档案': [ref for a in anchors([meta[r['id']]]) if (ref := owner_ref(*a))],
                 }
@@ -473,13 +510,14 @@ def _review_page(store, subject, ask, jobs):
         material.pop('地点容量', None)
         schema = protocol.archive_schema(lane, versions, owners, old)
         prompt = protocol.ARCHIVE_PERSON if lane == 'person' else protocol.ARCHIVE_PLACE
+        refused = {}
         def send(prompt, **kw):
             raw = ask(prompt, **kw)
             # Older workers can still return the full shape. Discard unsupported write permissions.
             if not isinstance(raw, dict) or not all(isinstance(v, list) for v in raw.values()):
                 raise ValueError('归档结果需要逐项操作数组')
-            for actions in raw.values():
-                for a in actions:
+            for key, actions in raw.items():
+                for n, a in enumerate(actions):
                     if not isinstance(a, dict):
                         continue
                     if a.get('操作') in ('跳过','沿用'):
@@ -489,21 +527,40 @@ def _review_page(store, subject, ask, jobs):
                         if lane == 'place' and field_places.suspect(a.get('称呼',''), a.get('地点类型',''), names):
                             a['操作'] = '跳过'
                             keep = ('操作','依据')
+                        elif lane == 'place' and a.get('档案') == '新地点':
+                            if (a.get('单列理由') not in protocol.PLACE_REASONS or
+                                    not isinstance(a.get('场所概念词'), str) or len(a['场所概念词'].strip()) < 2):
+                                refused[key, n] = '新地点缺少有效的场所概念词或单列理由'
+                                a['操作'] = '跳过'
+                                keep = ('操作','依据')
+                            else:
+                                keep += ('场所概念词','单列理由')
                     for k in list(a):
                         if k not in keep:
                             del a[k]
             return raw
         archive.request_fingerprint(jobs, prompt, material, schema)
         answer = checked(send, prompt, material, schema)
-        for actions in answer.values():
-            for a in actions:
+        for key, actions in answer.items():
+            for n, a in enumerate(actions):
+                if (key, n) in refused:
+                    a.update(原操作='新增', 拒绝原因=refused[key, n])
                 a.update(上级='无', 地点类型='', 位置关系='', 替换地点='无', 称呼='')
                 a.setdefault('档案','无')
     with store._transaction(write=True) as db:
         if not all(archive.pending(db, job) for job in jobs):
             return
+        stale = set()
+        if lane == 'place':
+            for i, row in sources.items():
+                current = place_admission.projection(db, subject, row)
+                if (current != projected[i] or not place_admission.usable(db, subject, row, current)
+                        or not db.execute('select 1 from field_inputs where subject=? and id=? and text=? and meta=?',
+                                        (subject, i, originals[i]['text'], row['meta'])).fetchone()):
+                    stale.add(i)
         for key, job in zip(versions, jobs):
             if archive.obsolete(db, subject, job['version'], job['change']):
+                stale.update(versions[key]['依据'])
                 answer[key] = [dict(操作='跳过', 依据=[key], 档案='无', 上级='无')]
         pending = [(key, a) for key, actions in answer.items() for a in actions]
         rejected_places = set()
@@ -525,6 +582,8 @@ def _review_page(store, subject, ask, jobs):
             selected = a['档案']
             p = owners.get(selected)
             cited = list(dict.fromkeys(i for code in a['依据'] for i in versions[code]['依据']))
+            visual = [sources[i] for i in cited if sources[i]['source'] in place_evidence.VISUAL
+                      and not sources[i]['part'].startswith('现场人物')]
             attached = anchors(meta[i] for i in versions[key]['依据'])
             cited_places = {name for kind, name in anchors(meta[i] for i in cited) if kind == 'place'}
             # Never invent a missing citation or roll back independent revisions.
@@ -534,6 +593,13 @@ def _review_page(store, subject, ask, jobs):
                 reason = '经验处置未对应当前修订'
             elif versions[key]['处置'] == '撤回' and a['操作'] not in ('撤回','跳过','沿用'):
                 reason = '已撤回的内容不能重新登记'
+            elif lane == 'place' and a['操作'] not in ('跳过','沿用') and stale.intersection(cited):
+                reason = '原始依据或地点归属已改变'
+            elif (lane == 'import' and (selected.startswith('新地点') or p and p['kind'] == 'place')
+                  and a['操作'] not in ('跳过','沿用')
+                  and any(place_admission.tentative(r, place_segments.owner(db, subject, r['id']) or {})
+                          for r in visual)):
+                reason = '旧资料仅有视觉复认，等待独立归属依据'
             elif (lane == 'person' and p and a['操作'] not in ('跳过','沿用')
                   and any(('person',p['anchor']) not in anchors(meta[i] for i in versions[k]['依据'])
                           for k in a['依据'])):
@@ -547,13 +613,23 @@ def _review_page(store, subject, ask, jobs):
                 reason = '地点经验缺少本次回认或所在依据'
             elif (lane == 'place' and a['操作'] not in ('跳过','沿用')
                   and cited_places - ({p['anchor']} if p else set())):
+                place_admission.conflict(db, subject, visual, projected)
                 reason = '本项引用了其他房间的依据'
+            elif (lane == 'place' and p and a['操作'] not in ('跳过','沿用','撤回')
+                  and not place_admission.supports(p, visual, projected)):
+                reason = '不能用别的观察填补未定位画面的地点'
+            elif (lane == 'place' and a['操作'] not in ('跳过', '沿用', '撤回')
+                  and place_admission.duplicate(db, subject, visual,
+                        p['id'] if p else new_places.get(key, {}).get('id'))):
+                reason = '同一原图已有其他地点归属'
             elif a['操作'] not in ('新增','跳过','沿用'):
                 prior = old.get(a['目标'])
                 if (not prior or prior[0] != selected or not p or not p['id'] or not db.execute(
                         'select 1 from field_experiences where id=? and profile=? and content=? and active=1',
                         (prior[1]['id'], p['id'], prior[1]['content'])).fetchone()):
                     reason = '目标条目已失效或不属于所选档案'
+                elif lane == 'place' and not place_admission.entry_valid(db, subject, prior[1]):
+                    reason = '原条目的地点归属已改变'
                 elif a['操作'] != '撤回' and not a['内容'].strip():
                     reason = '修订内容为空'
             if p and p['id'] and not db.execute(
@@ -566,14 +642,29 @@ def _review_page(store, subject, ask, jobs):
                     rejected_places.add(selected)
                 continue
             if a['操作'] in ('跳过', '沿用'):
+                if lane == 'place' and a['操作'] == '沿用' and not stale.intersection(cited):
+                    for r in visual:
+                        if room := projected[r['id']].get('room'):
+                            place_admission.supplement(db, subject, room, [r['id']])
                 continue
             db.execute('savepoint archive_action')
             original_ids = [(profile, profile['id']) for profile in (*owners.values(), *new_places.values())]
+            original_keys = set(new_places)
             try:
                 if selected.startswith('新地点') and lane == 'place':
-                    if a['操作'] != '新增' or not any(sources[i]['source'] in ('慢看','固定场景') for i in cited):
-                        raise ValueError('新空间缺少独立视觉观察')
-                    p = new_places.setdefault(key, {'id':None, 'kind':'place', 'anchor':'unit-'+uuid4().hex, 'name':''})
+                    p = new_places.get(key)
+                    if p:
+                        if p['proof'] != (a['场所概念词'], a['单列理由'], cited):
+                            raise ValueError('同项新地点的概念或依据不一致')
+                    else:
+                        concept, home = place_admission.admit(
+                            db, subject, a, [sources[i] for i in cited], projected, names)
+                        p = new_places[key] = {
+                            'id':None, 'kind':'place', 'anchor':'unit-'+uuid4().hex, 'name':'',
+                            'category':concept, 'parent':home, 'proof':(a['场所概念词'], a['单列理由'], cited),
+                        }
+                        a['地点类型'] = concept
+                    place_admission.require_content(a, visual)
                 elif selected.startswith('新地点'):
                     if not a['称呼'] or a['操作'] != '新增':
                         raise ValueError('新增地点缺少称呼或事实')
@@ -642,10 +733,13 @@ def _review_page(store, subject, ask, jobs):
                             p['anchor'],
                             label,
                             a['地点类型'],
-                            parent['id'] if parent else None,
+                            parent['id'] if parent else p.get('parent'),
                             a['位置关系'],
                         ),
                     ).lastrowid
+                    if lane == 'place' and p.get('parent'):
+                        field_places.bind(db, subject, p['id'], '', cited, parent=p['parent'],
+                                          source='视觉观察', relation='inside')
                 if p['kind'] == 'place':
                     parent = places.get(a['上级']) or new_places.get(a['上级'])
                     parent_id = parent['id'] if parent else None
@@ -666,13 +760,27 @@ def _review_page(store, subject, ask, jobs):
                             relation=coalesce(nullif(?,''),relation) where id=?''',
                             (a['称呼'], a['地点类型'], parent_id, a['位置关系'], p['id']),
                         )
-                    place_recall.remember(db, p['id'], subject, [sources[i] for i in cited])
+                    if a['操作'] != '撤回':
+                        if lane == 'place' and visual:
+                            place_segments.attach(db, subject, [r['id'] for r in visual], p['id'], basis=cited)
+                            if any(not place_segments.frame_eligible(db, subject, frame, p['id'])
+                                   for r in visual if (frame := place_evidence.frame_of(r))):
+                                raise ValueError('同帧其他观察已暂停或归属不同房间')
+                        registered = [r['id'] for r in visual if place_segments.owner(db, subject, r['id'])]
+                        if registered:
+                            place_admission.supplement(db, subject, p['id'], registered)
+                        # Old imports with an explicit key have no segment ledger.
+                        legacy = [r for r in visual if r['id'] not in registered
+                                  and not place_evidence.withdrawn(db, subject, place_evidence.frame_of(r))]
+                        if legacy:
+                            place_recall.remember(db, p['id'], subject, legacy)
+                            place_view_audit.compact(db, subject, p['id'])
                 if a['操作'] == '新增':
                     duplicate = db.execute(
-                        'select id,basis from field_experiences where profile=? and category=? and content=? and active=1 limit 1',
+                        'select id,basis,profile from field_experiences where profile=? and category=? and content=? and active=1 limit 1',
                         (p['id'], a['类别'], a['内容']),
                     ).fetchone()
-                    if duplicate is not None:
+                    if duplicate is not None and (p['kind'] != 'place' or place_admission.entry_valid(db, subject, duplicate)):
                         basis = list(dict.fromkeys(json.loads(duplicate['basis']) + cited))
                         db.execute('update field_experiences set basis=? where id=?', (pack(basis), duplicate['id']))
                     else:
@@ -701,13 +809,16 @@ def _review_page(store, subject, ask, jobs):
                 a.update(原操作=a['操作'], 操作='跳过', 拒绝原因=str(exc))
                 if selected.startswith('新地点'):
                     rejected_places.add(selected)
-                    new_places.pop(selected if lane == 'import' else key, None)
+                    for added in new_places.keys() - original_keys:
+                        new_places.pop(added)
             finally:
                 db.execute('release archive_action')
         for job, key in zip(jobs, versions):
             actions = answer[key]
+            # Insufficient place evidence cannot block later views of the same room.
+            rejected = '待补证' if lane == 'place' else '失败待复核'
             status = next(('已'+a['操作'] for a in actions if a['操作'] not in ('沿用','跳过')),
-                          '失败待复核' if any(a.get('拒绝原因') for a in actions) else
+                          rejected if any(a.get('拒绝原因') for a in actions) else
                           '已沿用' if any(a['操作']=='沿用' for a in actions) else '已跳过')
             archive.finish(db, job, status, pack(actions))
         db.execute('insert or replace into field_review_receipts values(?,?,?)',
