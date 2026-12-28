@@ -199,7 +199,14 @@ class VisionService:
         interval = 30.0 if stationary else trajectory.DELIVERY_INTERVAL
         due = not last or last[0] != delivery_scope or item.captured >= last[1] + interval - 1e-6
         identity_changed = bool(identity or last and last[2]) and (not last or last[2]!=identity)
-        urgent_identity = bool(named_identity or last and last[2]) and identity_changed
+        confirmed_owners = tuple(sorted({
+            p['object_id'] for p in persons
+            if p['object_id'] and p['identity_status'] == 'confirmed' and p['presence'] == 'present'
+        }))
+        last_confirmed = last[4] if last and len(last) > 4 else ()
+        # Only escalate urgently to DeepSeek field organizer when the set of confirmed present
+        # named people actually changes; transient status flicker stays on local quick-look cadence.
+        urgent_identity = bool(confirmed_owners != last_confirmed and (confirmed_owners or last_confirmed))
         if not (due or identity_changed) or not persons and not identity_changed:
             return
         path = trajectory.read(self.store, item.subject, item.frame, last[1] if last and last[0]==delivery_scope else None)
@@ -220,7 +227,7 @@ class VisionService:
             'owners':{p['object_id']:names.get(p['object_id'],'已确认人物') for p in persons
                       if p['object_id'] and p['identity_status']=='confirmed' and p['presence']=='present'},
             'segments':path['segments'], 'tracks':persons,'trajectory':True,'urgent':bool(urgent_identity),'suggestion':'更新轨迹', 'material_id':f'{item.frame}:{stage}:{face_frame}', 'conflicts':conflicts})
-        self.person_delivery[item.subject] = (delivery_scope,item.captured if due else last[1],identity,track_sig)
+        self.person_delivery[item.subject] = (delivery_scope,item.captured if due else last[1],identity,track_sig,confirmed_owners)
 
     def _room_material(self, subject, frame, captured, review):
         from jshi.situation.field import PLACE
@@ -954,7 +961,9 @@ class VisionService:
                             material['suggestion'] = '新增' if look['delta'] else '无'
                         material[look['section']] = material.get(look['section']) or observed['description']
                 if field.get('place_relation') == 'changed':
-                    material.update(urgent=True, trigger='突然换场')
+                    # Routine camera pan / view change stays on local quick-look + regular
+                    # cadence instead of urgently triggering DeepSeek on every turn.
+                    material.update(trigger='突然换场')
                 material['evidence'] = list(dict.fromkeys([frame, *(r['frame'] for r in field.get('scene_account_sources', ()))]))
                 material['evidence_by_part'] = {PLACE:[frame], PEOPLE:[frame], EVENTS:material['evidence']}
                 if 'visual_recheck' in field:

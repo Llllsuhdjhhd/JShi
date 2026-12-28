@@ -137,8 +137,8 @@ class ProviderModel:
     # Short-route socket inactivity limit. Main cognition and background routes
     # pass their own limits; this is not an end-to-end latency guarantee.
     DEFAULT_TIMEOUT_S = 7.0
-    LIVE_FIRST_TEXT_S = 7.0
-    LIVE_RESPONSE_S = 8.0
+    LIVE_FIRST_TEXT_S = 10.0
+    LIVE_RESPONSE_S = 11.0
     LIVE_BODY_STALL_TIMEOUT_S = 15.0
 
     def __init__(self, service, model, effort=None, max_tokens=None, timeout=None, route=''):
@@ -312,7 +312,7 @@ class ProviderModel:
         return Request(endpoint, data=wire, headers={**headers,'Content-Type':'application/json',
             'User-Agent':'JShi/1.0 (+Python HTTP client)', 'Accept':'text/event-stream' if stream else 'application/json'})
 
-    def _open(self, request):
+    def _open(self, request, *, timeout=None):
         account = None
         if self.service['protocol'] != 'mlx':
             account = _account_pauses.key(self.service)
@@ -324,7 +324,7 @@ class ProviderModel:
             # inference may abandon a reused connection after five seconds.
             request.field_deadline = monotonic() + self.timeout
         try:
-            return urlopen(request, timeout=self.timeout)
+            return urlopen(request, timeout=self.timeout if timeout is None else timeout)
         except HTTPError as exc:
             transport = getattr(exc.fp, 'transport', None)
             try:
@@ -463,11 +463,17 @@ class ProviderModel:
                         if monotonic() - started >= limit:
                             raise self._timeout('live_response', timeout=limit)
                     payload.check_progress = check_response
-            with self._local_slot(purpose) as queue_ms, self._open(payload) as response:
-                result = (self._collect_background_response(response, note_first_text, archive_endpoint=archive_endpoint)
-                          if stream else json.load(response))
-                body_ready_ms = round((monotonic()-started)*1000, 1)
-                usage = result.get('usageMetadata') or result.get('usage') or {}
+            live_timeout = (
+                max(self.timeout, self.LIVE_FIRST_TEXT_S)
+                if self.service['protocol'] != 'mlx' and purpose in {'voice_jev_entry', 'voice_jev_handoff', 'voice_jev_reply'}
+                else None
+            )
+            with self._local_slot(purpose) as queue_ms:
+                with (self._open(payload, timeout=live_timeout) if live_timeout is not None else self._open(payload)) as response:
+                    result = (self._collect_background_response(response, note_first_text, archive_endpoint=archive_endpoint)
+                              if stream else json.load(response))
+                    body_ready_ms = round((monotonic()-started)*1000, 1)
+                    usage = result.get('usageMetadata') or result.get('usage') or {}
                 finish = ((result.get('candidates') or [{}])[0].get('finishReason') if self.service['protocol']=='gemini'
                           else (result.get('choices') or [{}])[0].get('finish_reason'))
                 # JSON repair could turn the first few edits into a valid but incomplete scene update.
@@ -576,7 +582,17 @@ class ProviderModel:
                     elif last_text_at is not None and now - last_text_at >= stall_timeout:
                         raise self._timeout('body_stall', timeout=stall_timeout)
                 payload.check_progress = check_progress
-            with self._local_slot(request.purpose) as queue_ms, self._open(payload) as response:
+            live_open_timeout = (
+                max(self.timeout, self.LIVE_FIRST_TEXT_S)
+                if request.purpose in {'voice_jev_entry', 'voice_jev_handoff', 'voice_jev_reply'}
+                and self.service['protocol'] != 'mlx'
+                else None
+            )
+            with self._local_slot(request.purpose) as queue_ms, (
+                self._open(payload, timeout=live_open_timeout)
+                if live_open_timeout is not None
+                else self._open(payload)
+            ) as response:
                 for line in response:
                     line = line.decode('utf8').strip()
                     if not line.startswith('data:'): continue

@@ -12,7 +12,7 @@ from jshi.voice.playback_echo import PlaybackEcho
 
 
 # Give the voice consumer time to drain a burst before ending capture.
-DRAIN_TIMEOUT_SECONDS = 0.5
+DRAIN_TIMEOUT_SECONDS = 2.5
 
 
 class Peripheral:

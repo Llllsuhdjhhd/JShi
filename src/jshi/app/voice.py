@@ -4730,6 +4730,16 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             await self.apply_reviewed_playback(paused_id, 'stop', ids=self.reply_input_ids[turn_key])
             # Sending stop yields to the socket. Recheck the epoch and all permits.
             return await self._start_plan(items, object_id, epoch, turn_key)
+        # If an earlier reply is still paused when a fresh reply for a newer user
+        # turn is ready to speak, settle the paused reply as stopped (preserving
+        # played/partial/pending text for the model) instead of resuming a stale tail.
+        if (current and self.delivery.accepts(current.reply_id)
+                and self.delivery.snapshot().get("state") == "paused"
+                and self.reply_input_ids.get(turn_key)
+                and self.reply_epochs.get(current.reply_id) != turn_key
+                and not self._is_waiting_ack(turn_key)):
+            await self.apply_reviewed_playback(current.reply_id, 'stop', ids=self.reply_input_ids[turn_key])
+            return await self._start_plan(items, object_id, epoch, turn_key)
         from jshi.voice.delivery import sentences
         key = self.session_id + ':' + str(turn_key)
         # Waiting acknowledgements are already scheduled by the host. Keep their wording
@@ -4844,8 +4854,31 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     del self.pending_plans[index]
                     await self._start_plan(*plan)
                     return
+        snap = self.delivery.snapshot()
+        if snap.get("state") == "completed" and snap.get("reply_id"):
+            done_key = self.reply_epochs.get(snap["reply_id"])
+            done_started = self.voice_timings.get(done_key, (None, {}))[0] if done_key is not None else None
+            if done_started is not None and self.reply_input_ids.get(done_key):
+                prev_done = getattr(self, '_last_completed_reply_started', None)
+                if prev_done is None or done_started > prev_done:
+                    self._last_completed_reply_started = done_started
         while self.pending_plans and self.delivery.snapshot().get("state") in {None, "completed", "failed", "stopped"}:
-            await self._start_plan(*self.pending_plans.popleft())
+            plan = self.pending_plans.popleft()
+            plan_key = plan[3]
+            plan_started = self.voice_timings.get(plan_key, (None, {}))[0]
+            last_done = getattr(self, '_last_completed_reply_started', None)
+            if (plan_started is not None and last_done is not None
+                    and plan_started < last_done
+                    and self.reply_input_ids.get(plan_key)):
+                self.record('voice_answer_discarded', {
+                    'turn_key': plan_key,
+                    'input_ids': self.reply_input_ids.get(plan_key, []),
+                    'reason': 'superseded_by_newer_reply',
+                })
+                self.answer_status[plan_key] = 'superseded'
+                self._expression_receipt(plan_key)
+                continue
+            await self._start_plan(*plan)
             if self.entry_scheduler.schedule.blocks_start():
                 break
 

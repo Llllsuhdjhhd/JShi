@@ -989,6 +989,47 @@ class EnvironmentField(FieldInbox):
                         busy = True
                 m.update(verified.get(identity, {'place_recall': 'busy'}))
                 batch[key] = {**row, 'meta': journal.pack(m)}
+            # If the newest slow-look frame was blurry/unrecognized, give up to
+            # two clearer carry frames in the same batch a chance to match.
+            if not busy and not any(v.get('recognized_unit') for v in verified.values()):
+                from . import place_alignment, place_recall, place_view_audit as _pva
+                carry_candidates = []
+                seen_carry = set(verified)
+                for key, row in batch.items():
+                    if row['source'] not in ('慢看', '固定场景') or not row.get('carry'):
+                        continue
+                    identity = (row['event'], row['source'])
+                    if identity in seen_carry:
+                        continue
+                    m = metas[key]
+                    if not m.get('evidence'):
+                        continue
+                    seen_carry.add(identity)
+                    carry_candidates.append((key, row, m, identity))
+                if carry_candidates:
+                    scored = []
+                    with self.store._transaction() as db:
+                        for key, row, m, identity in carry_candidates:
+                            frame = m.get('sample_frame') or m['evidence'][0]
+                            pixels = place_recall.image(db, subject, frame)
+                            boxes = tuple(sorted(_pva.frame_boxes(db, subject, [frame])[frame] | _pva.track_boxes(m))) if pixels else ()
+                            score = place_alignment.sharpness(pixels, boxes) if pixels else 0.0
+                            scored.append((score, row['captured'], key, row, m, identity))
+                    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                    for _, _, key, row, m, identity in scored[:2]:
+                        if busy:
+                            break
+                        for field in ('recognized_unit', 'unit_name', 'unit_basis', 'place_recall', 'overlap_input'):
+                            m.pop(field, None)
+                        try:
+                            verified[identity] = recognize(self.store, subject, row, m, self.ask) or {}
+                        except LocalQueueBusy:
+                            busy = True
+                            break
+                        m.update(verified[identity])
+                        batch[key] = {**row, 'meta': journal.pack(m)}
+                        if verified[identity].get('recognized_unit'):
+                            break
         from . import place_grounding
         with self.store._transaction() as db:
             base = journal.version(db, subject)

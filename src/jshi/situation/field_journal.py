@@ -1689,6 +1689,13 @@ def _remember_identity_claim(db, subject, session, fact_id, item, cited=()):
             speech.append(row)
     if not speech:
         return
+    if item.get('类别') == '人物现况':
+        # Never synthesize a self-report or third-party name claim from a
+        # greeting or unrelated sentence (e.g. "哈喽，匠石") when the claimed
+        # name does not actually appear in the cited spoken words.
+        needle = name.casefold()
+        if not any(needle in (speaker_words(row) or '').casefold() for row in speech):
+            return
     speech.sort(key=lambda row: (dict(row).get('captured', 0), row['id']))
     now = time()
     if len(speech) == 1:

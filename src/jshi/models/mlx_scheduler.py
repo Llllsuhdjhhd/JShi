@@ -11,7 +11,7 @@ from weakref import WeakValueDictionary
 BACKGROUND_QUEUE_LIMIT_S = 12.0
 # Bound how long an interactive deferred writer (10 <= priority < 20) yields to
 # another loopback port so continuous camera traffic cannot starve it forever.
-CROSS_PORT_YIELD_LIMIT_S = 6.0
+CROSS_PORT_YIELD_LIMIT_S = 10.0
 
 
 class LocalQueueBusy(RuntimeError):

@@ -368,7 +368,11 @@ class VoiceJudgmentMixin:
         # Speech belongs to the input, independently of whether it leads to a
         # reply, a wait, or a revision of another answer. Feedback uses this same ID.
         organizer = getattr(getattr(self.process, 'vision', None), 'field_organizer', None)
-        if organizer is not None and valid_judgment:
+        dialogue_understood = valid_judgment or bool(
+            record.get('judged') and not record.get('stale_causes')
+            and record.get('interaction') == 'direct'
+        )
+        if organizer is not None and dialogue_understood:
             directed = {item.n for item in items if item.to_jiangshi == 'yes'}
             spoken = tuple(u for n, u in enumerate(current, 1)
                            if u.input_id and u.speaker.method != 'visual_scene' and (

@@ -128,6 +128,34 @@ def bind(db, subject, ident, label, evidence, *, parent=None, source='自述', r
                (label, parent, json.dumps(list(dict.fromkeys(aliases)), ensure_ascii=False), ident, subject))
 
 
+_DEMO_PREFIX = re.compile(r'^(?:这个|那个|这间|那间|这一|那一|这处|那处|此处|当前)(?=\S)')
+_ADJACENT_EXISTENTIAL = re.compile(
+    r'(?:边上|旁边|隔壁|外面|对面|走廊边|过道边|门口边|门口旁|附近)[^，。！？；;!?\n]{0,10}'
+    r'(?:有(?:一个|个|一间|间)?|连着|对着|挨着|通着)'
+)
+
+
+def is_adjacent_mention(quote, label):
+    """Return True when quote only introduces label as a nearby/adjacent area."""
+    if not quote or not label or label not in quote:
+        return False
+    for clause in re.split(r'[，,。！？；;!?\n]', quote):
+        if label not in clause:
+            continue
+        m = _ADJACENT_EXISTENTIAL.search(clause)
+        if m and m.start() < clause.find(label):
+            return True
+    return False
+
+
+def normalize_category(category):
+    text = (category or '').strip()
+    if not text:
+        return '空间'
+    cleaned = _DEMO_PREFIX.sub('', text).strip()
+    return cleaned or text
+
+
 def new_unit(db, subject, *, anchor=None, category='空间', parent=None):
     from .field_experience import PLACE_LIMIT
     if db.execute("select count(*) from field_profiles where subject=? and kind='place' and active=1",
@@ -137,7 +165,7 @@ def new_unit(db, subject, *, anchor=None, category='空间', parent=None):
         unit(db, subject, parent)
     return db.execute("""insert into field_profiles(subject,kind,anchor,name,category,parent)
                          values(?,'place',?,'',?,?)""",
-                      (subject, anchor or 'unit-' + uuid4().hex, category, parent)).lastrowid
+                      (subject, anchor or 'unit-' + uuid4().hex, normalize_category(category), parent)).lastrowid
 
 
 # Compatibility reader for synchronous, model-less legacy inboxes only.

@@ -427,6 +427,22 @@ class RecoveryIntake:
                 # The final may arrive while the recovery request is in flight.
                 self.report('recovery_final_owned', {'start_ms': source_span[0], 'end_ms': source_span[1]})
                 return
+            superseded_by_later_final = (
+                preliminary and source_span and not endpoint_check
+                and any(
+                    span not in self.preliminary_spans and span[0] >= source_span[1]
+                    for span in self.covered
+                )
+            )
+            if superseded_by_later_final:
+                rows = tuple(
+                    replace(r, audio_kind='revision_context')
+                    if not r.overlap and r.audio_kind == 'original' else r
+                    for r in rows
+                )
+                self.report('recovery_superseded_by_later_final', {
+                    'start_ms': source_span[0], 'end_ms': source_span[1],
+                })
             complete_source = False
             if not preliminary and source is not None and source.final and not source.overlap:
                 import re

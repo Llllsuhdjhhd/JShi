@@ -173,11 +173,12 @@ def _apply_person(db, repo, claim, decision, codes, *, bind_face, acquaintance, 
             else:
                 repo.add_alias(object_id, spelling)
                 profile = repo.get(object_id)
-    if acquaintance is not None and spelling and claim.get('session'):
+    raw_claim_name = (claim.get('name') or '').strip()
+    if acquaintance is not None and spelling and raw_claim_name and claim.get('session'):
         recorded_name = spelling if similar_to_verified else (profile.label if profile else spelling)
         claim_args = (
             subject or claim['subject'], claim['session'], f"field-identity-{claim['id']}",
-            recorded_name, spelling, 'field_identity',
+            recorded_name, raw_claim_name, 'field_identity',
         )
         claim_kwargs = {'person': object_id, 'certainty': 'possible'}
         if deferred_writes is not None:

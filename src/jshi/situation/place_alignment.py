@@ -28,6 +28,15 @@ def gradients(data, boxes):
     return np.clip(edges, -110, 110)
 
 
+def sharpness(data, boxes=()):
+    """Fast background gradient energy for picking clearer frames within one batch."""
+    edges = gradients(data, boxes)
+    if edges is None:
+        return 0.0
+    import numpy as np
+    return float(np.mean(edges ** 2))
+
+
 def supported(current, reference):
     """True for a common displacement across separate patches, None for insufficient texture."""
     if current is None or reference is None:

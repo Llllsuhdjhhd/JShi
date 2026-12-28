@@ -380,6 +380,10 @@ class MemoryShell:
         ambient_line = self._ambient.render(batch.subject_id, snapshot, occurred)
         if not ambient_line and not note:
             return item
+        if ambient_line:
+            # Match REMS's explicit ledger boundary prefix contract so fresh
+            # ingest and replay comparison both recognize the appended context.
+            ambient_line = f"匠石当时认为，{ambient_line}"
         # ledger_text_chars identifies the unchanged original prefix.
         return replace(item, text="\n".join(filter(None, (item.text, ambient_line, note))))
 

@@ -332,7 +332,12 @@ def settle(ask, material, batch, targets, *, segments=None, predecessors=None):
                     binding['state'] = '待核'
                     binding['reason'] = joined(binding['reason'], '前后轨迹段不同，缺少同一身份的独立确认。')
                     previous = None
-                if target and (changed_segment or not supported and (old or segment)
+                prior_known = bool(prior and (prior.get('visual_owner') or prior.get('local_hidden')
+                                              or prior.get('withdrawn_owner')
+                                              or (prior.get('segment') or {}).get('confirmed_owner')))
+                anonymous_face = bool(re.search(r'(?<![A-Za-z0-9])F[0-9]+', quote))
+                if target and (changed_segment
+                               or not supported and (old or segment or prior_known or anonymous_face)
                                and not (same and prior and prior['state']=='待核')):
                     op, target, previous = '待核', '', None
                     owner = item['对象'].strip()

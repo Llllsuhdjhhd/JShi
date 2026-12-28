@@ -325,6 +325,10 @@ def _apply(db, subject, session, row, ctx, claim, committed):
             or bool(label) != (claim['称呼作用'] != '无')
             or any(places.suspect(s, '', places.person_names(db, subject)) for s in (label, noun) if s)):
         raise ValueError('场所概念或称呼缺少依据')
+    if (scope == '眼前' and claim.get('关系') == '本处' and label
+            and claim.get('称呼作用') == '名称'
+            and places.is_adjacent_mention(quote, label)):
+        raise ValueError('相邻或附近设施不能直接命名当前房间')
     if claim['关系'] == '非独立房间':
         # Allow a retrospective correction ("洗手台在过道边上，不算房间") even
         # after the camera moved back into another room.

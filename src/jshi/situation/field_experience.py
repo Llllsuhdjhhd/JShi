@@ -32,10 +32,50 @@ _GENERIC_PLACE_RE = re.compile(
 
 PERSON_CATEGORIES = frozenset({'人物', '人', '人物档案'})
 OWNER_MARKERS = frozenset({'本句已确认发言人', '已确认发言人', '已确认人物'})
+_PERSON_VISUAL_SOURCES = frozenset({'快看', '慢看', '人物', '固定场景'})
+_VISUAL_APPEARANCE_RE = re.compile(
+    r'取样画面|画面中|画面中央|画面偏|画面左|画面右|正视镜头|面向镜头'
+    r'|身穿|穿着|穿.{0,4}(?:外套|羽绒|马甲|上衣|卫衣|毛衣|衬衫|T恤|衣服)'
+    r'|连帽|拉链|戴.{0,4}眼镜|双眼|闭眼|嘴唇|短发|长发'
+)
 
 
 def _base_label(value):
     return re.sub(r'(?:\s*[（(][^()（）]*[)）])+$', '', (value or '').strip()).strip()
+
+
+def _active_session_room(db, subject, visual):
+    """Return active confirmed room in the same session when no room boundary separated it."""
+    by_session = {}
+    for row in visual:
+        sid = row.get('session')
+        cap = row.get('captured')
+        if sid and cap is not None:
+            by_session[sid] = max(by_session.get(sid, cap), cap)
+    for sid, max_cap in by_session.items():
+        visit = db.execute(
+            """select v.room, v.confirmed_at from field_place_visits v
+               join field_profiles p on p.subject=v.subject and p.id=v.room and p.active=1
+               where v.subject=? and v.session=? and v.room is not null and v.confirmed_at<=?
+               order by v.confirmed_at desc, v.last_input desc limit 1""",
+            (subject, sid, max_cap),
+        ).fetchone()
+        if not visit:
+            continue
+        interrupted = db.execute(
+            """select 1 from field_place_segments
+               where subject=? and session=? and started>? and started<=?
+                 and reason not in ('视角中断','现场自述')
+               union all
+               select 1 from field_place_visits
+               where subject=? and session=? and confirmed_at>? and confirmed_at<=?
+                 and (boundary=1 or conflict<>'')
+               limit 1""",
+            (subject, sid, visit['confirmed_at'], max_cap, subject, sid, visit['confirmed_at'], max_cap),
+        ).fetchone()
+        if not interrupted:
+            return visit['room']
+    return None
 
 
 def is_generic_or_person_place(name, category=''):
@@ -653,6 +693,10 @@ def _review_page(store, subject, ask, jobs, *, original=None):
                 reason = '新增目标指向已有事实' if a['目标'] != '新' else '新增经验缺少事实'
             elif p and p['kind'] == 'person' and ('person', p['anchor']) not in attached:
                 reason = '人物经验缺少归属依据'
+            elif (p and p['kind'] == 'person' and a['操作'] in ('新增', '补充', '修正')
+                  and not any(sources[i]['source'] in _PERSON_VISUAL_SOURCES for i in cited)
+                  and _VISUAL_APPEARANCE_RE.search(a['内容'])):
+                reason = '外貌或画面描述缺少视觉原图依据'
             elif (p and p['kind'] == 'place' and a['操作'] not in ('跳过', '沿用')
                   and ('place', p['anchor']) not in attached):
                 reason = '地点经验缺少本次回认或所在依据'
@@ -712,6 +756,8 @@ def _review_page(store, subject, ask, jobs, *, original=None):
                         if existing:
                             field_places.refine_category(db, subject, existing, concept)
                             p.update(dict(field_places.unit(db, subject, existing)))
+                        elif visual and _active_session_room(db, subject, visual):
+                            raise ValueError('当前会话已有已确认房间，新视角等待原图衔接或明确换房后再建档')
                         a['地点类型'] = concept
                     place_admission.require_content(a, visual)
                 elif selected.startswith('新地点'):
