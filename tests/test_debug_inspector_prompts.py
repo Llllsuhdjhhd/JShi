@@ -30,17 +30,22 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
 
     from jshi.reflection.thoughts import RecallEvaluationThought
     from jshi.reflection.place_review import PlaceReviewThought
-    from jshi.situation.place_recall import TASK as place_task, SERIES, recognition_schema
-    recognition, supplement = rows['P10-29.5.0']['current']
+    from jshi.situation.place_recall import LAYOUT, TASK as place_task, SERIES, recognition_schema
+    recognition, supplement, layout = rows['P10-29.5.0']['current']
     assert recognition['parts'][0]['text'].splitlines()[0] == place_task
     assert supplement['parts'][0]['text'].splitlines()[0] == place_task + SERIES
     assert '当前原图\n同段补图\nL1 参考图1' in supplement['parts'][0]['text']
-    for item, codes in [(recognition, ['未知','L1','L2','L3']), (supplement, ['未知','L1'])]:
+    assert layout['parts'][0]['text'] == recognition['parts'][0]['text'].replace(place_task, LAYOUT, 1)
+    for item, codes in [(recognition, ['未知','L1','L2','L3']), (supplement, ['未知','L1']),
+                        (layout, ['未知','L1','L2','L3'])]:
         schema = json.loads(item['parts'][1]['text'])['json_schema']['schema']
         assert schema['properties']['所在']['enum'] == codes
         assert schema == recognition_schema(codes[1:])['schema']
     assert '跨视角' in recognition['condition'] and '人体遮挡' in supplement['condition']
     assert '名称不参与比较' in recognition['condition']
+    assert '成组陈设' in layout['condition'] and '不据此建档' in layout['condition']
+    assert '室外近景' in layout['condition'] and '室外近景' not in recognition['condition']
+    assert '两张不同原图' in rows['P10-29.5.0']['review']['advice']
     assert '完整播出' in rows['P10-27.0']['current'][0]['condition']
     assert '本帧所见' in rows['P20-10.0']['current'][0]['condition']
     for n, request in enumerate(rows['P80-72.0']['current'], 1):
@@ -259,14 +264,45 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
         assert "回指" in variant["condition"]
         assert (field_protocol.FIELD + field_protocol.DIALOGUE_PROOF) in variant['parts'][0]['text']
         assert '话号' in variant['condition']
+        assert '先选操作再填目标' in variant['condition'] and '本条 E 号依据' in variant['condition']
+        assert '按分句数限制上限' in variant['condition'] and '其他普通材料仍最多八条' in variant['condition']
     assert field_protocol.DIALOGUE_PROOF not in general['parts'][0]['text']
     talk = json.loads(online_talk['parts'][1]['text'])
+    online_system, _, retry = online_talk['parts']
+    assert '普通材料E号每项至少1条操作，不超过各自数组上限' in online_system['text']
+    assert retry['optional'] and '每个普通E号至少1条操作，不超过各自数组上限' in retry['text']
+    assert "全部键['地点指认', 'E1']" in retry['text'] and '{校验错误}' in retry['text']
+    assert '不写只填{"操作":"不写","依据":["该E号"]}' in retry['text']
     assert json.loads(local_talk['parts'][0]['text'].splitlines()[-1]) == talk
     statement = talk['新材料']['E1']
     assert statement['原描述'] == '{对方本句原话}' and statement['共同出处'] == ['话1']
     assert statement['发言归属']['代号'] == 'A1'
-    assert json.loads(local_talk['parts'][1]['text'])['json_schema'] == field_protocol.field_schema(
+    local_schema = json.loads(local_talk['parts'][1]['text'])['json_schema']
+    assert local_schema == field_protocol.field_schema(
         {'E1': {'source': '交谈陈述'}}, {}, pointing=place_grounding.Context({'E1':{}}, {}))
+    # The online example embeds the same one-statement schema with repeated fields factored out.
+    compact = json.loads(next(line for line in online_talk['parts'][0]['text'].splitlines() if '"$defs"' in line))
+    definitions = compact.pop('$defs')
+
+    def expand(spec):
+        if isinstance(spec, dict):
+            if '$ref' in spec:
+                return expand(definitions[spec['$ref'].removeprefix('#/$defs/')])
+            return {k: expand(v) for k, v in spec.items()}
+        if isinstance(spec, list):
+            return [expand(item) for item in spec]
+        return spec
+
+    online_schema = expand(compact)
+    assert online_schema == local_schema['schema']
+    for schema in (online_schema, local_schema['schema']):
+        assert schema['properties']['E1']['minItems'] == schema['properties']['E1']['maxItems'] == 1
+        *full, skip = schema['properties']['E1']['items']['anyOf']
+        assert all(list(item['properties'])[:2] == ['操作', '目标'] for item in full)
+        assert all('不写' not in item['properties']['操作']['enum'] for item in full)
+        assert list(skip['properties']) == ['操作', '依据']
+        assert skip['properties']['操作']['enum'] == ['不写']
+        assert skip['properties']['依据']['items']['enum'] == ['E1']
     dispute, fallback = rows['P20-65.0']['current']
     assert field_protocol.SLOW in dispute['parts'][0]['text']
     assert json.loads(fallback['parts'][1]['text'])['当时依据'][0]['原描述'] == statement['原描述']
@@ -285,6 +321,238 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     (tmp_path / 'model_settings.local.json').write_text('{"jev_mode": "legacy"}')
     states = prompt_usage_states([tmp_path])
     assert states['P10-70.0']['archived'] and not states['P10-75.0']['archived']
+
+
+def test_place_layout_template_matches_visual_request(monkeypatch, tmp_path):
+    from base64 import b64decode
+    from jshi.situation import place_recall
+    from jshi.vision import scene
+    from jshi.vision.config import VisionConfig
+    from jshi.vision.model import VisionModel
+
+    monkeypatch.syspath_prepend(str(INSPECTOR))
+    from build import collect_prompts
+    row = next(row for row in collect_prompts(0)[0] if row['code'] == 'P10-29.5.0')
+    user, schema = row['current'][2]['parts']
+    monkeypatch.setattr(scene, 'encoded_view', lambda data, *, side: data)
+    groups = [[(bytes([i, n]), dict(anchor=f'private-{i}', name='家中卧室', description='旧的地点描述'))
+               for n in (1, 2)] for i in (1, 2, 3)]
+    images, aliases, material = place_recall._comparison(b'current', groups)
+    assert aliases == {f'L{i}': f'private-{i}' for i in (1, 2, 3)}
+    calls = []
+
+    def capture(payload):
+        calls.append(payload)
+        answer = dict(首图范围='室内', 支持与反证='仅有一件共同物品', 证据判断='不足', 所在='未知')
+        return {'choices': [{'message': {'content': json.dumps(answer)}}]}
+
+    model = VisionModel(VisionConfig(), capture, data_dir=tmp_path)
+    model.background_json(place_recall.LAYOUT, images=images, material=material,
+                          response_schema=place_recall.recognition_schema(aliases))
+    payload, = calls
+    message, = payload['messages']
+    assert message['role'] == 'user'
+    content = message['content']
+    expected = user['text']
+    for code in aliases:
+        expected = expected.replace('{' + code + '结构句数组}', '[]')
+    assert expected == '\n'.join(item['text'] for item in content if item['type'] == 'text')
+    assert json.loads(schema['text']) == payload['response_format']
+    assert [b64decode(item['image_url']['url'].split(',')[1]) for item in content
+            if item['type'] == 'image_url'] == [b'current'] + [data for group in groups for data, _ in group]
+
+
+def test_place_sweep_templates_follow_visual_request(monkeypatch, tmp_path):
+    from base64 import b64decode
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from jshi.situation import place_sweep
+    from jshi.vision import scene
+    from jshi.vision.config import VisionConfig
+    from jshi.vision.model import VisionModel
+
+    monkeypatch.syspath_prepend(str(INSPECTOR))
+    from build import collect_prompts
+    row = next(row for row in collect_prompts(0)[0] if row['code'] == 'P10-29.6.0')
+    guided, ordinary = row['current']
+    assert '带看原话' in guided['condition'] and '共同背景' in ordinary['condition']
+    assert '穿门再返回' in row['review']['advice']
+
+    # Exercise both camera orders, retaining the real user packing and transport schema.
+    views = [SimpleNamespace(frame=f'private-{i}') for i in range(place_sweep.LIMIT + 2)]
+    pairs = [(i, view, None) for i, view in enumerate(views[1:-1])]
+    db = SimpleNamespace(execute=lambda *args: SimpleNamespace(rowcount=0))
+    store = SimpleNamespace(_transaction=lambda **kw: nullcontext(db))
+    monkeypatch.setattr(place_sweep.resolution, 'strong_overlap', lambda *args: True)
+    monkeypatch.setattr(place_sweep, '_select', lambda *args: pairs)
+    monkeypatch.setattr(place_sweep.place_recall, 'image', lambda db, subject, frame: frame.encode())
+    monkeypatch.setattr(scene, 'encoded_view', lambda data, *, side: data)
+    calls = []
+
+    def capture(payload):
+        calls.append(payload)
+        fields = payload['response_format']['json_schema']['schema']['required']
+        answer = {k: '不足' for k in fields}
+        answer.update(画面依据='无法判断途中经过', 跨界='不确定')
+        return {'choices': [{'message': {'content': json.dumps(answer)}}]}
+
+    model = VisionModel(VisionConfig(), capture, data_dir=tmp_path)
+    for variant, touring in ((guided, True), (ordinary, False)):
+        root, end = (views[-1], views[0]) if touring else (views[0], views[-1])
+        monkeypatch.setattr(place_sweep, '_window', lambda *args: place_sweep.Window(root, end, ()))
+        job = dict(guided=touring, statement=21 if touring else None, version=7, input_id=42)
+        place_sweep.process(store, 'test', job, model.background_json)
+        payload = calls.pop()
+        message, = payload['messages']
+        assert message['role'] == 'user'
+        content = message['content']
+        user, schema = variant['parts']
+        assert user['text'] == '\n'.join(item['text'] for item in content if item['type'] == 'text')
+        assert json.loads(schema['text']) == payload['response_format']
+        assert [b64decode(item['image_url']['url'].split(',')[1]).decode() for item in content
+                if item['type'] == 'image_url'] == [v.frame for v in views]
+
+
+def test_place_concept_reviews_follow_visual_requests(monkeypatch, tmp_path):
+    from base64 import b64decode
+    from contextlib import nullcontext
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    from jshi.situation import place_concept
+    from jshi.vision import scene
+    from jshi.vision.config import VisionConfig
+    from jshi.vision.model import VisionModel
+
+    monkeypatch.syspath_prepend(str(INSPECTOR))
+    from build import collect_prompts
+    rows = {r['code']: r for r in collect_prompts(0)[0]}
+    monkeypatch.setattr(place_concept.place_evidence, 'withdrawn', lambda *args: False)
+    monkeypatch.setattr(place_concept.place_recall, 'image', lambda db, subject, frame: frame.encode())
+    monkeypatch.setattr(place_concept.place_segments, 'active', lambda *args: {'started': 95})
+    monkeypatch.setattr(scene, 'encoded_view', lambda data, *, side: data)
+    store = SimpleNamespace(_transaction=nullcontext)
+    ctx = SimpleNamespace(speakers={}, views={'景1': {'frame': 'old', 'text': '旧图描述'}})
+    batch, claims, calls = {}, {}, []
+    cases = [
+        ('这里是松涛谷。', '松涛谷', '陌生地名', {'所指': '镜头所在场所'}),
+        ('刚刚经过门廊，现在是另一个展厅。', '展厅', '路过', {'判断': '已到另一处', '分句': '句2'}),
+        ('刚才有花架的那处是另一个房间，是茶室。', '房间', '旧图撤回',
+         {'明确另一处': '是', '分句': '句1', '场所名词': '茶室'}),
+    ]
+
+    def capture(payload):
+        calls.append(payload)
+        return {'choices': [{'message': {'content': json.dumps(answer, ensure_ascii=False)}}]}
+
+    model = VisionModel(VisionConfig(), capture, data_dir=tmp_path)
+    for n, (words, noun, advice, answer) in enumerate(cases, 7):
+        row = rows[f'P10-29.{n}.0']
+        variant = row['current'][0]
+        assert len(row['current']) == (2 if n == 8 else 1)
+        assert '每批至多一次' in variant['condition'] and advice in row['review']['advice']
+        key = f'E{n}'
+        clauses = field_protocol.speech_clauses(words)
+        ctx.speakers[key] = dict(speaker='private-name', current={'frame': 'now', 'captured': 99}, clauses=clauses,
+                                 prior={'地点': '大厅', '距本句秒': 5.0}, confirmed_at=95.01, state=[3, 0, 'private-digest'])
+        batch[key] = dict(text='自述：' + words + '；匠石回复：旧回答', meta='{}', session='test', captured=100)
+        claim = dict(指向='眼前', 关系='本处', 场所名词=noun, 回指图='无', 原话=words, 称呼='')
+        if n == 9:
+            claim.update(指向='回指', 关系='另一处', 参照词=['花架'], 回指图='景1')
+        claims[key] = claim
+        place_concept.check(store, 'test', batch, ctx, {key: deepcopy(claim)}, model.background_json)
+        payload = calls.pop()
+        message, = payload['messages']
+        assert message['role'] == 'user'
+        content = message['content']
+        assert [item['type'] for item in content] == ['text', 'text', 'text', 'image_url']
+        assert b64decode(content[-1]['image_url']['url'].split(',')[1]) == (b'old' if n == 9 else b'now')
+        user, schema = variant['parts']
+        template = user['text'].replace('{本句原话}', words).replace('{候选场所名词}', noun)
+        template = template.replace('{上一处地点}', '大厅').replace('{原话分句一}', clauses['句1'])
+        template = template.replace('{原话分句二}', clauses.get('句2', ''))
+        assert template == '\n'.join(item['text'] for item in content if item['type'] == 'text')
+        assert json.loads(schema['text']) == payload['response_format']
+
+    # Both 94.99 and 95.01 round to 5.0 seconds ago. Only the first precedes the new segment.
+    state = ctx.speakers['E8']
+    state['prior']['地点'] = '小展厅'
+    repeat = dict(claims['E8'], 关系='另一处')
+    answer = {'判断': '本处说明', '分句': '无'}
+    place_concept.check(store, 'test', batch, ctx, {'E8': repeat}, model.background_json)
+    assert not calls
+    state['confirmed_at'] = 94.99
+    place_concept.check(store, 'test', batch, ctx, {'E8': repeat}, model.background_json)
+    assert len(calls) == 1 and repeat['指向'] == '待核'
+    calls.clear()
+
+    # Only a same-speaker plan immediately before a fresh view may accompany the current clauses.
+    ordinary, planned = rows['P10-29.8.0']['current']
+    assert '同一分句' in ordinary['condition'] and '不能补出' in ordinary['condition']
+    assert '同词且初判本处' in planned['condition'] and '10 秒' in planned['condition']
+    assert '末尾往前逐字' in rows['P10-29.9.0']['current'][0]['condition']
+    plan = '我带你去下一个展厅。'
+    state.update(at=100, confirmed_at=89)
+    ctx.speakers['E1'] = {'speaker': state['speaker']}
+    answer = {'判断': '已到另一处', '分句': '句2'}
+
+    def review(*, when=90, previous=plan, speaker='private-name', relation='本处', quote='', interrupted=False):
+        ctx.speakers['E1']['speaker'] = speaker
+        inputs = {
+            'E1': dict(id=1, source='交谈陈述', captured=when, meta='{}', text=f'自述：{previous}；匠石回复：旧回答'),
+            'E8': dict(batch['E8'], id=8, source='交谈陈述'),
+        }
+        if interrupted:
+            inputs['E2'] = dict(id=2, source='交谈陈述', captured=97, text='旁人插话', meta='{}')
+        current = dict(claims['E8'], 关系=relation, 换处原话=quote)
+        pending = {'E1': {'指向': '计划或邀请'}, 'E8': current}
+        place_concept.check(store, 'test', inputs, ctx, pending, model.background_json)
+        assert len(calls) == 1
+        payload = calls.pop()
+        message, = payload['messages']
+        assert message['role'] == 'user'
+        content = message['content']
+        assert [item['type'] for item in content] == ['text', 'text', 'text', 'image_url']
+        assert b64decode(content[-1]['image_url']['url'].split(',')[1]) == b'now'
+        actual = '\n'.join(item['text'] for item in content if item['type'] == 'text')
+        template = planned if '同人前句计划' in actual else ordinary
+        user, schema = template['parts']
+        expected = user['text'].replace('{上一处地点}', state['prior']['地点']).replace('{同人前句计划原话}', previous)
+        expected = expected.replace('{原话分句一}', state['clauses']['句1']).replace('{原话分句二}', state['clauses']['句2'])
+        assert actual == expected and json.loads(schema['text']) == payload['response_format']
+        return template, current
+
+    selected, arrived = review()
+    assert selected is planned and arrived['关系'] == '另一处' and arrived['换处原话'] == '句2'
+    selected, conflicting = review(quote='句1')
+    assert selected is planned and conflicting['指向'] == '待核'
+    state['confirmed_at'] = 90
+    selected, too_early = review()
+    assert selected is ordinary and too_early['指向'] == '待核'
+    state['confirmed_at'] = 89
+    for invalid in [dict(when=89.99), dict(when=99), dict(previous='问' * 121),
+                    dict(speaker='someone-else'), dict(interrupted=True)]:
+        selected, unconfirmed = review(**invalid)
+        assert selected is ordinary and unconfirmed['指向'] == '待核'
+    for quote in ('', '句1', '句2'):
+        selected, current = review(relation='另一处', quote=quote)
+        assert selected is ordinary and current['指向'] == ('眼前' if quote == '句2' else '待核')
+    state['prior']['地点'] = '大厅'
+    selected, distinct = review()
+    assert selected is ordinary and distinct['关系'] == '另一处'
+
+    # A confirmed old view can keep the quoted noun when the second model paraphrases it.
+    old = dict(claims['E9'], 称呼='房间')
+    answer = {'明确另一处': '是', '分句': '句1', '场所名词': '茶馆'}
+    place_concept.check(store, 'test', batch, ctx, {'E9': old}, model.background_json)
+    assert len(calls) == 1 and old['场所名词'] == '房间' and old['换处原话'] == '句1'
+    calls.clear()
+
+    # A real mixed batch has one shared review slot.
+    answer = cases[0][-1]
+    place_concept.check(store, 'test', batch, ctx, claims, model.background_json)
+    assert len(calls) == 1
 
 
 def test_refresh_preserves_runtime_snapshot(tmp_path):

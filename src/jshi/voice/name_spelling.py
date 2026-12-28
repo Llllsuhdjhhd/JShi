@@ -14,11 +14,12 @@ def acquaintance_material(store, subject, person):
     state = store.context(subject, person)
     if state.get('name_spelling_question'):
         state.pop('reported_name', None)
+        state.pop('confirmed_name_spelling', None)
         options = store.spelling_options(subject, person)
         if _asked(store, subject, person, options):
             state['name_spelling_question'] = '已向本人问过称呼的具体用字，等对方说明，继续当前话题。'
         else:
-            state['name_spelling_question'] = ('我记得此人自报称呼的读音，两次语音听写出现了不同的字。'
+            state['name_spelling_question'] = ('我记得此人自报称呼的读音，记录中的用字有出入。核清前不用有争议的写法称呼对方。'
                                                '在与本人直接交谈且方便时，顺口请对方用熟悉的词说明用字。')
     return state
 

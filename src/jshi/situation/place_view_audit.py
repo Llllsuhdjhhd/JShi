@@ -174,6 +174,7 @@ def references(db, subject, *, profile=None, same_pixels_as=None, audit_all=Fals
         if row['category'] == '住宅' or (row['anchor'] or '').startswith('home:'):
             reasons.add('parent_only')
         status = place_segments.frame_status(db, subject, row['frame'], row['profile'])
+        row['confirmed'] = status == 'confirmed'
         if status == 'conflict':
             reasons.add('suspended_or_reassigned')
         elif status == 'tentative' or status == 'legacy' and row['frame'] in guesses:

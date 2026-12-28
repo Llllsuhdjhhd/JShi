@@ -26,7 +26,7 @@ def _distributed(points, cv2, np):
             and np.any((xy < .20) | (xy > .80)))
 
 
-def _alignment(first, second, cv2, np):
+def _fit(first, second, cv2, np, minimum):
     if first is None or second is None:
         return None
     # Require a distinctive match in both directions, not a collection of
@@ -38,11 +38,11 @@ def _alignment(first, second, cv2, np):
                 if m.distance < .85 * other.distance}
 
     forward = unique(first[1], second[1])
-    if len(forward) < 10:
+    if len(forward) < minimum:
         return None
     reverse = unique(second[1], first[1])
     pairs = [(i, j) for i, j in forward.items() if reverse.get(j) == i]
-    if len(pairs) < 10:
+    if len(pairs) < minimum:
         return None
     src = first[0][[i for i, _ in pairs]]
     dst = second[0][[j for _, j in pairs]]
@@ -50,11 +50,40 @@ def _alignment(first, second, cv2, np):
     if transform is None or not .60 <= np.linalg.norm(transform[0, :2]) <= 1.67:
         return None
     keep = inliers.ravel() > 0
-    if keep.sum() < max(10, len(pairs) * .30):
+    return transform, src[keep], dst[keep], len(pairs)
+
+
+def proposal(first, second):
+    """A partial local match can justify showing two originals to a model.
+
+    Unlike _alignment this never approves growth, even with many inliers.
+    """
+    import cv2
+    import numpy as np
+
+    result = _fit(first, second, cv2, np, 4)
+    if result is None:
+        return 0
+    _, src, dst, count = result
+    if len(src) < count * .25:
+        return 0
+    cells = min(len(set(map(tuple, (p // 18).astype(int)))) for p in (src,dst))
+    if cells < 4:
+        return 0
+    area = min(cv2.contourArea(cv2.convexHull(p)) for p in (src,dst)) / (640 * 360)
+    return cells * (1 + min(.15, area) * 4) if area >= .002 else 0
+
+
+def _alignment(first, second, cv2, np):
+    result = _fit(first, second, cv2, np, 10)
+    if result is None:
         return None
-    if not all(_distributed(points[keep], cv2, np) for points in (src, dst)):
+    transform, src, dst, total = result
+    if len(src) < max(10, total * .30):
         return None
-    return transform, src[keep]
+    if not all(_distributed(points, cv2, np) for points in (src, dst)):
+        return None
+    return transform, src
 
 
 def _texture_agrees(first, second, transform, points, cv2, np):

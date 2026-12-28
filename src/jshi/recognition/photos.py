@@ -17,8 +17,38 @@ class PersonPhotos:
     def __init__(self, root, *, budget_bytes=None):
         self.path = Path(root) / 'person_photos.sqlite3'
         self.default_budget = int(os.getenv('JSHI_PERSON_PORTRAIT_BYTES','10000000') if budget_bytes is None else budget_bytes)
-        if self.default_budget <= 0:
+        self.important_budget = (int(os.getenv('JSHI_IMPORTANT_PERSON_PORTRAIT_BYTES', str(5*self.default_budget)))
+                                 if budget_bytes is None else self.default_budget)
+        if min(self.default_budget, self.important_budget) <= 0:
             raise ValueError('人物肖像预算须为正数')
+
+    def _limit(self, db, subject, person, *, timeout):
+        if db is not None and db.execute("select 1 from sqlite_master where name='portrait_budget'").fetchone():
+            row = db.execute('select capacity from portrait_budget where subject=? and person=?',
+                             (subject, person)).fetchone()
+            if row:
+                return row[0], True
+        path = self.path.parent / 'vision' / 'vision.sqlite3'
+        if self.default_budget != self.important_budget and portrait_budget.important(
+                path, subject, person, timeout=timeout):
+            return self.important_budget, False
+        return self.default_budget, False
+
+    def usage(self, subject, person):
+        """Count encoded photos once, including candidates outside the visible page."""
+        used = 0
+        if self.path.is_file():
+            with closing(sqlite3.connect(self.path.resolve().as_uri()+'?mode=ro', uri=True, timeout=3)) as db:
+                db.execute('begin')
+                limit, custom = self._limit(db, subject, person, timeout=3)
+                for table in ('person_photo_history', 'person_photos'):
+                    if db.execute("select 1 from sqlite_master where name=?", (table,)).fetchone():
+                        used = db.execute(f"""select coalesce(sum(length(image)),0) from {table}
+                            where subject_id=? and object_id=?""", (subject,person)).fetchone()[0]
+                        break
+        else:
+            limit, custom = self._limit(None, subject, person, timeout=3)
+        return dict(used_bytes=used, limit_bytes=limit, custom=custom)
 
     def set_budget(self, subject, person, capacity):
         if type(capacity) is not int or capacity <= 0:
@@ -30,7 +60,7 @@ class PersonPhotos:
             db.execute('create table if not exists person_photos(subject_id text, object_id text, image blob not null, updated real not null, primary key(subject_id,object_id))')
             db.execute('insert or replace into portrait_budget values(?,?,?)',(subject,person,capacity))
             if db.execute("select 1 from sqlite_master where name='person_photo_history'").fetchone():
-                portrait_budget.enforce(db,subject,person,self.default_budget)
+                portrait_budget.enforce(db,subject,person,capacity)
 
 
     def get(self, subject_id, object_id):
@@ -45,8 +75,11 @@ class PersonPhotos:
         return bytes(row[0]) if row else None
 
     def put(self, subject_id, object_id, data, *, captured=None, frame='', snapshot='',
-            box=None, basis='manual', evidence=(), status='confirmed', event_ids=(), observations=()):
+            box=None, basis='manual', evidence=(), status='confirmed', event_ids=(), observations=(),
+            index_view=None):
         from PIL import Image, ImageOps
+        if basis == 'track_context' and (status != 'candidate' or not index_view or box is None):
+            raise ValueError('连续观察素材需保留原人体区域和关联依据')
         if not data or len(data) > 8_000_000:
             raise ValueError('人物照片须小于 8 MB')
         with Image.open(BytesIO(data)) as original:
@@ -59,7 +92,15 @@ class PersonPhotos:
                 image = image.crop((int(box[0]*image.width),int(box[1]*image.height),int(box[2]*image.width),int(box[3]*image.height)))
                 if min(image.size) < 8: raise ValueError('人物照片区域过小')
             appearance = bytes(v//48 for v in image.resize((3,3)).tobytes()).hex()
-            image.thumbnail((1200, 1200))
+            if basis == 'track_context':
+                # Preserve useful shape and clothing even without face detail.
+                # A blank or tiny patch adds no context.
+                low, high = image.convert('L').resize((24, 24)).getextrema()
+                if min(image.size) < 40 or high - low < 16:
+                    return None
+                image.thumbnail((480, 480))
+            else:
+                image.thumbnail((1200, 1200))
             out = BytesIO()
             image.save(out, 'JPEG', quality=85)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -73,7 +114,7 @@ class PersonPhotos:
         if captured is not None and (not math.isfinite(captured) or captured <= 0): raise ValueError('人物照片时间无效')
         encoded = out.getvalue()
         photo_id = sha256((subject_id+'\0'+object_id+'\0').encode()+encoded).hexdigest()
-        with closing(sqlite3.connect(self.path, timeout=3)) as c, c:
+        with closing(sqlite3.connect(self.path, timeout=0 if index_view else 3)) as c, c:
             c.execute('begin immediate')
             if (c.execute("select 1 from sqlite_master where name='withdrawn_photos'").fetchone()
                     and c.execute('select 1 from withdrawn_photos where id=?', (photo_id,)).fetchone()):
@@ -93,6 +134,17 @@ class PersonPhotos:
                 c.execute('insert or ignore into person_photo_history values(?,?,?,?,?,?,?,?,?,?,?,?,?)',
                     (old_id,subject,obj,old,None,at,'','', 'null','manual','[]','confirmed','[]'))
             existing = c.execute('select status,event_ids,evidence,basis from person_photo_history where id=?',(photo_id,)).fetchone()
+            if basis == 'track_context' and c.execute("""select 1 from portrait_traits t
+                    join person_photo_history h on h.id=t.id where h.subject_id=? and h.object_id=?
+                    and h.basis='track_context' and t.appearance=? limit 1""",
+                    (subject_id,object_id,appearance)).fetchone():
+                return None
+            if index_view and (existing or not index_view(c, photo_id)):
+                return None
+            if index_view:
+                confirmed = """select count(*) from person_photo_history
+                               where subject_id=? and object_id=? and status='confirmed'"""
+                protected = c.execute(confirmed, (subject_id,object_id)).fetchone()[0]
             if existing:
                 status = 'confirmed' if 'confirmed' in (status,existing[0]) else 'candidate'
                 event_ids = sorted(set(event_ids)|set(json.loads(existing[1])))
@@ -109,8 +161,14 @@ class PersonPhotos:
             traits=set(json.loads(previous[0])) if previous else set()
             traits.update(str(v) for v in observations if v)
             c.execute('insert or replace into portrait_traits values(?,?,?)',(photo_id,appearance,json.dumps(sorted(traits),ensure_ascii=False)))
-            portrait_budget.enforce(c,subject_id,object_id,self.default_budget)
+            limit, _ = self._limit(c, subject_id, object_id, timeout=0 if index_view else 3)
+            portrait_budget.enforce(c,subject_id,object_id,limit)
+            if index_view and c.execute(confirmed, (subject_id,object_id)).fetchone()[0] < protected:
+                c.rollback()  # An automatic view must never displace a confirmed photo.
+                return None
             if not c.execute('select 1 from person_photo_history where id=?',(photo_id,)).fetchone():
+                if index_view:
+                    c.rollback()  # No hint should be displaced by a crop the budget declined.
                 return None
         return photo_id
 
@@ -127,7 +185,12 @@ class PersonPhotos:
                 return [dict(id=photo_id,captured=None,last_seen=old[1],frame='',snapshot='',box=None,
                              basis='manual',evidence=[],status='confirmed',event_ids=[])]
             known_clock = c.execute('pragma user_version').fetchone()[0] >= 1
-            rows = [dict(r) for r in c.execute('select id,captured,last_seen,frame,snapshot,box,basis,evidence,status,event_ids from person_photo_history where subject_id=? and object_id=?'+(" and status='confirmed'" if confirmed_only else '')+' order by captured desc limit 200',(subject_id,object_id))]
+            # Recent candidates must not push every confirmed portrait off the page.
+            rows = [dict(r) for r in c.execute("""select * from (
+                select id,captured,last_seen,frame,snapshot,box,basis,evidence,status,event_ids
+                from person_photo_history where subject_id=? and object_id=? and (?=0 or status='confirmed')
+                order by (status='confirmed') desc, (basis='withdrawn_face_match'), captured desc limit 200
+                ) order by captured desc""", (subject_id,object_id,confirmed_only))]
             if c.execute("select 1 from sqlite_master where name='portrait_traits'").fetchone():
                 for row in rows:
                     traits=c.execute('select observations from portrait_traits where id=?',(row['id'],)).fetchone()
@@ -150,7 +213,7 @@ class PersonPhotos:
                 c.execute("""insert or replace into photo_scene select ?,?,? where exists
                     (select 1 from person_photo_history where subject_id=? and frame=?)""",(subject,frame,description[:1000],subject,frame))
 
-    def image(self, subject_id, object_id, photo_id):
+    def image(self, subject_id, object_id, photo_id, *, include_track_context=True):
         if not self.path.is_file(): return None
         with closing(sqlite3.connect(self.path.resolve().as_uri() + '?mode=ro', uri=True, timeout=3)) as c:
             if not c.execute("select 1 from sqlite_master where name='person_photo_history'").fetchone():
@@ -158,7 +221,10 @@ class PersonPhotos:
                 if row and sha256((subject_id+'\0'+object_id+'\0').encode()+row[0]).hexdigest()==photo_id:
                     return bytes(row[0])
                 return None
-            row=c.execute('select image from person_photo_history where subject_id=? and object_id=? and id=?',(subject_id,object_id,photo_id)).fetchone()
+            row=c.execute("""select image from person_photo_history where subject_id=? and object_id=? and id=?
+                and (basis!='withdrawn_face_match' or status!='candidate')
+                and (? or basis!='track_context' or status!='candidate')""",
+                (subject_id,object_id,photo_id,include_track_context)).fetchone()
         return bytes(row[0]) if row else None
 
     def withdraw_face_association(self, subject_id, object_id, face):
@@ -169,8 +235,13 @@ class PersonPhotos:
             if not c.execute("select 1 from sqlite_master where name='person_photo_history'").fetchone(): return
             for photo_id, evidence, basis in c.execute('select id,evidence,basis from person_photo_history where subject_id=? and object_id=?', (subject_id,object_id)).fetchall():
                 supports = json.loads(evidence)
+                if (marker in supports and c.execute(
+                        "select 1 from sqlite_master where name='portrait_comparisons'").fetchone()):
+                    c.execute('delete from portrait_comparisons where id=? and face=?',(photo_id,face))
                 if MANUAL_PHOTO_SUPPORT in supports:
                     continue
+                if basis=='track_context' and marker in supports:
+                    c.execute("update person_photo_history set basis='withdrawn_face_match',status='candidate' where id=?", (photo_id,))
                 if basis=='period_face_match' and marker in supports:
                     c.execute("update person_photo_history set basis='withdrawn_face_match',status='candidate' where id=?",(photo_id,))
                 if basis in ('manual', 'main_visual_association', 'spoken_identity_confirmation', 'field_identity_confirmation', 'local_face_match') and marker in supports:

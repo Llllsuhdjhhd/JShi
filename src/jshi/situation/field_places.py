@@ -349,7 +349,7 @@ def refine_category(db, subject, room, category):
 
 def record_visit(db, subject, session, speaker, name, input_id, at, original, *,
                  visit, segment, question, view, stated_home, room_stated, other,
-                 choice, label, naming, repeated=False, explicit=False, category='房间'):
+                 choice, label, naming, repeated=False, explicit=False, category='房间', walk=None):
     # Only consume grounded decisions. Names never establish visual identity.
     prior = question['context'].get('prior') if question and question['context']['kind'] == 'compare' else None
     observed = (view and segments.owner(db, subject, view['input_id'])) or {}
@@ -374,6 +374,12 @@ def record_visit(db, subject, session, speaker, name, input_id, at, original, *,
     matched = None
     if explicit and view and room_stated:
         matched = place_resolution.match(db, subject, view, home)
+        if walk and walk.existing:
+            old = unit(db, subject, walk.existing[0])
+            if ((matched and matched[0]!=old['id']) or (room and room!=old['id'])
+                    or home and old['parent'] not in (None,home)):
+                raise ValueError(place_resolution.AMBIGUOUS)
+            matched = walk.existing
         if matched:
             found = matched[0]
             if (other and found == previous or choice == 'same' and previous and found != previous
@@ -450,8 +456,13 @@ def record_visit(db, subject, session, speaker, name, input_id, at, original, *,
             parts = list(question['parts']) if question else []
             if matched:
                 parts.append(matched[1])
+            if walk:
+                parts.extend(walk.bridge)
             segments.attach(db, subject, [view['input_id']], target, basis=[view['input_id'], *parts, input_id],
                             reason='现场回答' if question else '现场自述')
+            if walk:
+                from .place_walkthrough import learn
+                learn(db,subject,walk,target,input_id)
     if question:
         db.execute("update field_place_answers set reply=? where question=?", (input_id, question['question']))
     db.execute('insert into field_place_statements values(?,?,?,?,?,?)',

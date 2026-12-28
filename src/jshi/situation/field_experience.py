@@ -367,6 +367,14 @@ def _identify(store, subject, ask, claims, repo, bind_face, *, acquaintance=None
          '上次未采纳的原因': c.get('last_error') or ''} for key, c in packed]}
     answer = checked(ask, protocol.ARCHIVE_IDENTITY, material,
                      protocol.contract('environment_experience', {'身份认定': block}))
+    # AcquaintanceStore may initialize tables on this same file. Opening it
+    # after BEGIN IMMEDIATE would wait for our own writer to finish.
+    if acquaintance is None and repo is not None and any(c['kind'] == 'person' for _, c in packed):
+        from pathlib import Path
+        from jshi.recognition.acquaintance import AcquaintanceStore
+        db_path = getattr(store, 'path', None)
+        if db_path and Path(db_path).exists():
+            acquaintance = AcquaintanceStore(db_path)
     deferred_writes = []
     with store._transaction(write=True) as db:
         # A new introduction can replace evidence while the model is in flight.
@@ -374,12 +382,6 @@ def _identify(store, subject, ask, claims, repo, bind_face, *, acquaintance=None
             """select 1 from field_identity_claims where id=? and status='pending' and attempts=0
                and evidence=? and faces=? and place_units=? and updated=?""",
             (c['id'], c['evidence'], c['faces'], c['place_units'], c['updated'])).fetchone()]
-        if acquaintance is None:
-            from pathlib import Path
-            from jshi.recognition.acquaintance import AcquaintanceStore
-            db_path = getattr(store, 'path', None)
-            if db_path and Path(db_path).exists():
-                acquaintance = AcquaintanceStore(db_path)
         identity_commit.apply(db, repo, answer['身份认定'], current, codes, bind_face=bind_face,
                               acquaintance=acquaintance, subject=subject, deferred_writes=deferred_writes)
     # Run secondary SQLite writes only after the primary write transaction commits.
@@ -541,7 +543,17 @@ def _review_page(store, subject, ask, jobs, *, original=None):
         answer = checked(ask, EXPERIENCE, material, schema)
     else:
         material.pop('地点容量', None)
-        schema = protocol.archive_schema(lane, versions, owners, old)
+        # A decision can cite multiple changes. Rule out impossible options
+        # across the whole batch, then verify just the cited inputs at commit.
+        reasons = list(protocol.PLACE_REASONS)
+        if lane == 'place':
+            if not any(r['source'] == '交谈陈述' for r in sources.values()):
+                reasons.remove('用户明确单独指代')
+            visits = {(r['session'], projected[k].get('segment')) for k, r in sources.items()
+                      if r['source'] in ('慢看', '固定场景')}
+            if len(visits) < 2:
+                reasons.remove('多次独立活动功能区')
+        schema = protocol.archive_schema(lane, versions, owners, old, place_reasons=reasons)
         prompt = protocol.ARCHIVE_PERSON if lane == 'person' else protocol.ARCHIVE_PLACE
         refused = {}
         def send(prompt, **kw):
@@ -561,7 +573,7 @@ def _review_page(store, subject, ask, jobs, *, original=None):
                             a['操作'] = '跳过'
                             keep = ('操作','依据')
                         elif lane == 'place' and a.get('档案') == '新地点':
-                            if (a.get('单列理由') not in protocol.PLACE_REASONS or
+                            if (a.get('单列理由') not in reasons or
                                     not isinstance(a.get('场所概念词'), str) or len(a['场所概念词'].strip()) < 2):
                                 refused[key, n] = '新地点缺少有效的场所概念词或单列理由'
                                 a['操作'] = '跳过'

@@ -466,7 +466,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                                 schema_guide = '严格按以下 JSON Schema 填齐全部 required 字段且不增多余字段，数组无内容时填 []：\n'
                             if schema_name == 'environment_field' and '地点指认' in schema.get('properties', {}):
                                 schema_guide = (
-                                    '先按各发言E号填写地点指认对象。普通材料E号仍各输出1至8条操作的数组，'
+                                    '先按各发言E号填写地点指认对象。普通材料E号每项至少1条操作，不超过各自数组上限，'
                                     '不写时输出[{"操作":"不写","依据":["本条键名"]}]。按各自分支填写全部必填项，不增多余字段。\n'
                                 )
                             sys_text = (
@@ -523,7 +523,7 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
                                             elif schema_name == 'environment_field':
                                                 hint = (
                                                     f'\n\n【上一次输出未通过严格Schema校验：{exc}】'
-                                                    f'请严格核对：1)顶层必须包含全部键{list((schema.get("properties") or {}).keys())}且每个普通E号为1-8条数组；地点指认若有此键，逐句填写对象；'
+                                                    f'请严格核对：1)顶层必须包含全部键{list((schema.get("properties") or {}).keys())}且每个普通E号至少1条操作，不超过各自数组上限；地点指认若有此键，逐句填写对象；'
                                                     '2)不写只填{"操作":"不写","依据":["该E号"]}；'
                                                     '3)操作=新增时目标只能为"新"，操作=补充/修正/刷新/撤回/已解决时目标只能为对应类别的已有F/Q代号；'
                                                     '4)必须填齐分支所有required字段且无多余字段。请直接重新输出合法JSON。'

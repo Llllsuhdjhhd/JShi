@@ -62,6 +62,25 @@ def test_contract_has_no_shortcut_for_unconfirmed_places():
     validate({'V1':[dict(档案='L1', 操作='新增', 目标='新', 类别='概况', 内容=SCENE, 依据=['V1'])]}, schema)
 
 
+@pytest.mark.parametrize('extra,expected', [
+    ('', ['独立围合空间']), ('交谈陈述', ['独立围合空间', '用户明确单独指代']),
+    ('慢看', ['独立围合空间', '多次独立活动功能区'])
+])
+def test_archive_only_offers_reasons_possible_from_this_batch(store, extra, expected):
+    with store._transaction(write=True) as db:
+        observe(db, 1)
+        if extra:
+            observe(db, 2, text='这是厨房。', session='next', source=extra)
+        version(db, [1, 2] if extra else [1])
+    seen = []
+    def ask(prompt, *, material, response_schema):
+        branches = response_schema['schema']['properties']['V1']['items']['anyOf']
+        seen.extend(branches[-1]['properties']['单列理由']['enum'])
+        return {'V1':[dict(操作='跳过', 依据=['V1'])]}
+    experience.review(store, SUBJECT, ask)
+    assert seen == expected
+
+
 @pytest.mark.parametrize('idea,reason,text', [
     ('水池旁','独立围合空间',SCENE), ('门框边','独立围合空间',SCENE), ('lux','独立围合空间',SCENE),
     ('房间','独立围合空间','只有一扇木门。'), ('厨房','用户明确单独指代',SCENE),

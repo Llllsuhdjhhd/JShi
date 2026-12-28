@@ -190,6 +190,35 @@ class VoiceJudgmentMixin:
             self.slow_work.finish(self.reply_epochs.get(reply_id), calculation=False)
             await self.emit('stop', reply_id=reply_id, reason_id='reviewed_playback')
 
+    def _new_view_followup(self, record, ids, links, updates):
+        """A new visual request cannot be fulfilled by a nonvisual answer already computing."""
+        if (len(ids) != 1 or ids[0] not in links or record.get('work_target')
+                or tuple(record.get('process_refs', ())) != ('I1',)
+                or record.get('route') != 'main' or record.get('control') != 'keep'
+                or record.get('interaction') != 'direct' or record.get('utterance_complete') != 'complete'
+                or record.get('pending_refs') or record.get('work_playback') or record.get('waiting_reply')
+                or not {'I1', 'V1'}.issubset(record.get('decision_refs', ()))
+                or not any(s.get('stage') == 'split_front' and s.get('status') == 'accepted'
+                           and s.get('route') == 'main' for s in record.get('stages', ()))):
+            return False
+        ref = links[ids[0]]
+        work = self.slow_work.current.get(ref)
+        if (not work or work.closed or work.calculation_done or work.coverage
+                or work.disposition != 'keep' or updates.get(ref) != 'keep'
+                or record['reviewed_work'].get(ref) != work.version or ids[0] in work.source_ids):
+            return False
+        calls = self.voice_timings.get(work.key, (None, {}))[1].get('jev_calls', ())
+        source = [c for c in calls if set(work.source_ids).intersection(c.get('input_ids', ()))]
+        if not source or any(not c.get('decision_refs') or 'V1' in c['decision_refs'] for c in source):
+            return False
+
+        def anchor_time(call):
+            return next((at for frame, at in call.get('visual_frames', ())
+                         if frame == call.get('visual_field_anchor') and frame), None)
+
+        new = anchor_time(record)
+        return bool(new and all((old := anchor_time(c)) and new > old for c in source))
+
     def _stalled_followup(self, record, ids, links, updates):
         """Return the single reviewed answer that cannot deliver its linked question."""
         if (record.get('route') != 'main' or record.get('interaction') != 'direct'
@@ -264,7 +293,12 @@ class VoiceJudgmentMixin:
                               for s in record.get('stages', ())))
             updates = dict(record.get('work_updates', {})) if valid else {}
             if valid and not coverage and not any(u.overlap for u in current):
-                if ref := self._stalled_followup(record, ids, links, updates):
+                if self._new_view_followup(record, ids, links, updates):
+                    # Preserve the old answer and hand off the new request once.
+                    # No need to wait for playback and a subsequent waiter audit.
+                    record['independent_view_followup'] = links[ids[0]]
+                    links = {}
+                elif ref := self._stalled_followup(record, ids, links, updates):
                     # Reuse the normal revision path and playback receipts. Merely
                     # unpausing would replay stale speech, dropping the links would
                     # lose the old question and who was waiting for it.
@@ -292,7 +326,7 @@ class VoiceJudgmentMixin:
                 inputs={u.input_id:(u.speaker.label, u.text, u.speaker.object_id) for u in current},
                 utterances={u.input_id:u for u in current},
                 coverage=coverage, claim_id=claim, work_target=record.get('work_target', ''))
-            if not applied and (record.get('work_target') or links or coverage):
+            if not applied and (record.get('work_target') or links or coverage or record.get('independent_view_followup')):
                 self._preserve_background(current)
                 return False, False
             if valid and applied:
@@ -1475,7 +1509,11 @@ class VoiceJudgmentMixin:
                           'timeout':'超时', 'transport':'网络连接失败', 'provider_http':'服务请求失败',
                           'output_json':'JSON解析失败', 'output_schema':'输出格式不符合约定',
                           'identity':'人物校验失败', 'routing':'路由校验失败', 'stale':'材料已过期', 'cooldown':'接口冷却中'}
-            if attempt.timed_out and result.judged and record['route'] == 'main' and not attempt.text_fallback:
+            if record['failure_kind'] == 'billing':
+                message = ('语音模型计费不可用（HTTP 402），请检查账户余额或切换服务。'
+                           '已暂停向该账户重复请求。' +
+                           ('已交主认知复核。' if attempt.text_fallback else '已保留本轮输入，尚未确认回复。'))
+            elif attempt.timed_out and result.judged and record['route'] == 'main' and not attempt.text_fallback:
                 message = '已将入口选定的原话交主认知；后续快思考处理超时。'
             else:
                 message = ('入口判断'+categories.get(record['failure_kind'], '失败')+

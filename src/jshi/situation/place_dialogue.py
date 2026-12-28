@@ -79,6 +79,21 @@ def candidate(db, subject, session, at, dwell):
     if not latest or at-latest['captured'] > 30:
         return True, None, None
     ref = dict(segment=sid, target=latest['input_id'], context=info)
+    if not info['home'] and not info['conflict']:
+        # A speaker candidate cannot supply the owner of a home. Ask for a
+        # new statement about the same view, subject to the normal cooldown.
+        clue = db.execute("""select o.input_id,o.captured from field_inputs i
+            join field_place_observations o on o.subject=i.subject
+             and o.input_id=json_extract(i.meta,'$.place_decision.unconfirmed_view')
+            where i.subject=? and i.session=? and i.source='交谈陈述' and o.segment=?
+              and i.captured between ? and ? and json_extract(i.meta,'$.place_decision.home_claim')=1
+              and not exists(select 1 from field_place_visits v where v.subject=i.subject
+                    and v.session=i.session and v.confirmed_at>=i.captured and v.confirmed_at<=?)
+            order by i.captured desc limit 1""", (subject,session,sid,at-30,at,at)).fetchone()
+        if clue and at-clue['captured'] <= 30 and (state := _target_state(db, subject, clue['input_id'])) and state[2]:
+            ref['target'] = clue['input_id']
+            return False, ref, dict(id=f'place-{sid}', owner='当前空间', text='这里是你家吗？',
+                gap='刚才有人介绍住处，还需本人确认。', captured=clue['captured'], inferred=True)
     if info['conflict'] or info['room'] and not info['prior']:
         return not info['conflict'], ref, None
     from .place_evidence import review_target
@@ -155,6 +170,7 @@ def _comparison(words):
 def is_question(question):
     from jshi.vision.scene import asks_current_place
     return bool(asks_current_place(question) or segments.is_place_question('', question)
+                or re.search('(?:这里|这边|这儿|这)(?:就是|是)你(?:们)?家(?:吗|对吗|呀|[？?])', question)
                 or re.search('(?:这间房间?|这个房间|这里|这边|家里)(?:平时|一般|的|是|算|你家|家里|在){0,4}'
                              '(?:哪一?间|什么房间|怎么称呼|叫什么|同一间|另一间)', question)
                 or _comparison(question) and re.search('这里|这边|这间|刚才', question))

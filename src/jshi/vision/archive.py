@@ -11,6 +11,10 @@ from contextlib import closing
 from jshi.recognition.photos import PersonPhotos
 
 
+TRACK_CONTEXT = '连续观察素材（身份待核）'
+IMPORTANT_ONLY = frozenset({'候选参考照', TRACK_CONTEXT})
+
+
 def photo_date(timestamp):
     return datetime.fromtimestamp(timestamp).astimezone().strftime('%Y-%m-%d %H:%M') if timestamp else '拍摄时间未知'
 
@@ -18,9 +22,18 @@ def photo_date(timestamp):
 def archive_cards(store, subject, kind, owner):
     """Only a frame's own independent observation may describe its pixels."""
     cards = []
+    context = []
     if kind == 'person':
         photos = PersonPhotos(store.root.parent)
         for row in photos.list(subject, owner):
+            if row['status'] == 'candidate' and row['basis'] == 'withdrawn_face_match':
+                continue
+            if row['status'] == 'candidate' and row['basis'] == 'track_context':
+                # The adjacent sightings identify the track, not this crop.
+                # Never attach a full-scene description or a past attribution to it.
+                context.append(dict(key='portrait:'+row['id'], frame=row['frame'], captured=row['captured'],
+                                    kind=TRACK_CONTEXT, description='前后画面均认出同一人。这张图仅供核对，不能单独确认身份。'))
+                continue
             cards.append(dict(key='portrait:'+row['id'], frame=row['frame'], captured=row['captured'],
                               kind=('参考照' if row['status']=='confirmed' else
                                     '跨期匹配照（人物待核对）' if row['basis']=='period_face_match' else '候选参考照'),
@@ -64,11 +77,11 @@ def archive_cards(store, subject, kind, owner):
             cards.append(dict(key='frame:'+frame,frame=frame,captured=photo[0],
                               kind={'place':'地点全景','event':'经历照片','person':'共同经历'}[kind],
                               description=observation[0] if observation else ''))
-    return sorted(cards,key=lambda row:(row['captured'] or 0,row['key']))
+    return sorted(cards + context,key=lambda row:(row['captured'] or 0,row['key']))
 
 
 def representative_cards(cards, limit):
-    eligible = [card for card in cards if card['kind']!='候选参考照']
+    eligible = [card for card in cards if card['kind'] not in IMPORTANT_ONLY]
     if limit==1:
         return eligible[-1:]
     if len(eligible)<=limit:
@@ -130,7 +143,7 @@ class ArchiveExperience:
             captions = dict(c.execute('select photo,caption from archive_captions where subject=? and kind=? and owner=?',key[:3]))
             cached = c.execute('select review from archive_reviews where subject=? and kind=? and owner=? and digest=?',key).fetchone()
         for card in cards:
-            if card['key'] in captions:
+            if card['kind'] not in IMPORTANT_ONLY and card['key'] in captions:
                 card['archive_description'] = captions[card['key']]
         if cached:
             review = json.loads(cached[0])

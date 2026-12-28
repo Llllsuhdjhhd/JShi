@@ -10,6 +10,7 @@ from threading import RLock
 from time import time
 
 from jshi.recognition.face_register import profile_statuses
+from . import face_views as angles
 
 
 # A lower bound for offering a comparison, independent of identity confirmation.
@@ -89,13 +90,15 @@ class FaceReferences:
         return sorted(best.values(), key=lambda item:item[0], reverse=True), by_sample
 
     def match_or_enroll(self, subject, feature, image, *, observed_at=None, frame='', capture='', collect=True,
-                        review_known=False, defer_matched_sample=False, allow_new=True, weak_candidates=None):
+                        review_known=False, defer_matched_sample=False, allow_new=True, weak_candidates=None,
+                        face_views=None):
         with self.lock, closing(sqlite3.connect(self.path)) as c, c:
             c.execute('begin immediate' if collect else 'begin')
             identities = dict(c.execute('select face,object_id from faces where subject=?', (subject,)))
             states = profile_statuses(self.path.parent, set(filter(None, identities.values())))
             confirmed = {face:owner for face,owner in identities.items() if states.get(owner)=='confirmed'}
             known, by_sample = self._rank_samples(c, subject, feature, confirmed)
+            anchors = by_sample
             threshold, min_gap = self.config.face_match_threshold, self.config.face_match_gap
             known_hit = bool(known and known[0][0] >= threshold)
             if known_hit:
@@ -118,6 +121,18 @@ class FaceReferences:
                 if (value >= _WEAK_REVIEW_FLOOR and image and
                         (len(known) == 1 or (value > known[1][0] and value - known[1][0] >= min_gap))):
                     weak_candidates.append(_WeakCandidate(face, confirmed[face], sample_hash, value, image))
+            if face_views is not None and known and image:
+                value, face, anchor = known[0]
+                # A separate return channel keeps face pixels and embeddings out of serialized evidence.
+                if owner and reliable and threshold + max(.10, 2*min_gap) <= value:
+                    # A near-duplicate is still useful to delimit an observation,
+                    # even though storing another copy would add no information.
+                    face_views.append(angles.FaceView(face, owner, anchor, feature, capture, image,
+                        novel=value < min(.85, self.config.portrait_similarity_limit)))
+                elif (not known_hit and weak_candidates and not identities.get(match)):
+                    hint = angles.FaceView(face, confirmed[face], anchor, feature, capture)
+                    if angles.supports(self.path.parent, subject, hint, anchors[face], threshold, observed_at):
+                        face_views.append(hint)
             if not reliable:
                 familiar={}
                 if known_hit:
@@ -456,7 +471,7 @@ class LocalFaces:
         return view, found
 
     def _measure(self, decoded, face, subject, observed_at, frame, capture, *, defer_sample=False, allow_new=True,
-                 compare_only=False, weak_candidates=None, allow_collect=True):
+                 compare_only=False, weak_candidates=None, allow_collect=True, face_views=None):
         if (compare_only or not self.config.portrait_enabled) and not (self.root/'face_references.sqlite3').is_file():
             return {'face':'', 'object_id':'', 'certainty':'unknown', 'reference_collection':'disabled'}
         if self.references is None:
@@ -478,13 +493,13 @@ class LocalFaces:
                                                collect=self.config.portrait_enabled and not compare_only and allow_collect,
                                                review_known=not compare_only and self.review_candidates is not None and bool(frame),
                                                defer_matched_sample=defer_sample, allow_new=allow_new and allow_collect,
-                                               weak_candidates=weak_candidates)
+                                               weak_candidates=weak_candidates, face_views=face_views)
         if '_review_candidates' in match:
             match['_review_image'] = sample
         return match
 
     def analyze(self, image, *, subject, observed_at=None, frame='', detections=(), track_view=None,
-                raw_person_count=None, view_changed=False, compare_only=False):
+                raw_person_count=None, view_changed=False, compare_only=False, face_views=None):
         if not self.config.face_enabled:
             return {'_status':'not_run', 'reason':'disabled', 'faces':[]}
         models = (self.config.face_detector_model, self.config.face_recognizer_model)
@@ -509,8 +524,17 @@ class LocalFaces:
                           if track is not None and counts[track] == 1]
                 weak = [] if (frame and self.config.portrait_enabled and raw_person_count in (None, 1)
                               and len(people) == len(found) == len(usable) == 1) else None
+                if (isinstance(face_views, angles.FrameViews) and self.config.portrait_enabled
+                        and frame and capture and raw_person_count == len(people) == 1
+                        and len(found) == len(usable) <= 1):
+                    face_views.single = True
+                    face_views.partial = bool(found and found[0].get('partial_detect'))
+                if (weak is None or raw_person_count != 1 or not capture or not observed_at
+                        or found[0].get('partial_detect')):
+                    face_views = None
                 matches = [{**self._measure(decoded, face, subject, observed_at, frame, capture,
                                             allow_new=False, compare_only=True, weak_candidates=weak,
+                                            face_views=face_views,
                                             **({'allow_collect': False} if face.get('partial_detect') else {})),
                             'track':track, 'box':face['box']} for face, track in usable]
                 if weak:
@@ -534,6 +558,11 @@ class LocalFaces:
                 for group in conflicting_face_matches(matches):
                     for candidate in group:
                         candidate['ambiguous'] = True
+                # In overlapping boxes a face centre can have two possible
+                # tracks and get dropped from matches. Keep that independent
+                # population signal for the single-body continuity check.
+                if raw_person_count == 1 and len(people) == 2 and len(found) > 1:
+                    return {'faces': matches, 'multiple_faces': True}
                 return {'faces': matches}
             # Entering, leaving or replacing a participant can leave the same track at
             # the same position. Recheck the actual faces at that transition.

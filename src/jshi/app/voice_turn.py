@@ -534,18 +534,29 @@ class VoiceTurnMixin:
         if getattr(turn, 'emitted', False):
             return
         prior = self._prior_speech(turn.turn_key)
+        work = self.slow_work.by_key.get(turn.turn_key)
+        if not work:
+            return
+        speaker = turn.envelope.speaker
+        # A sentence preview carries no plan-level addressees. When the answer
+        # grew from a scene cue or another listener's question, using that
+        # generic owner as the receipt would leave the real waiters unanswered
+        # and schedule the same reply all over again. Wait for explicit targets.
+        uncertain_targets = work.waiters and (
+            speaker.method in {'unassigned_audio', 'voice_scene', 'visual_scene'}
+            or not speaker.object_id or speaker.object_id != work.owner
+            or any(not identity or identity[0] != work.owner for _, _, *identity in work.waiters.values()))
         # Completed acknowledgments already have stable receipts. _start_plan
         # can trim their opening now, before the rest of the plan arrives.
         can_continue = prior is None
         if prior:
-            work = self.slow_work.by_key[turn.turn_key]
             can_continue = (prior.state == 'completed' and self._is_waiting_ack(self.reply_epochs.get(prior.reply_id))
                             and prior.object_id == work.owner == turn.envelope.speaker.object_id
                             and not work.needs_coverage_review and not turn.envelope.overlap
                             and not any(u.overlap or u.speaker.object_id != work.owner
                                         for u in turn.envelope.current_utterances))
         if (self.closed or turn.epoch != self.epoch or turn.turn_key in self.retired_turns
-                or not can_continue
+                or uncertain_targets or not can_continue
                 or not self._slow_delivery_allowed(turn.turn_key)
                 or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}):
             if getattr(turn, 'verbal_claim', None) == text:
@@ -555,7 +566,6 @@ class VoiceTurnMixin:
         feed = getattr(turn, 'speech_feed', None)
         self._early_main_claim = {'turn_key': turn.turn_key, 'text': text, 'reply_id': '',
                                   'feed':feed if feed and feed.first == text else None}
-        speaker = turn.envelope.speaker
         targets = () if speaker.method in {'unassigned_audio', 'voice_scene'} else (speaker.object_id,)
         await self._start_main_verbal(turn, (ResponseItem('verbal', text, targets),))
 

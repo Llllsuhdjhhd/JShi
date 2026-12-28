@@ -25,6 +25,10 @@ def initialize(db):
           receipt text, unique(subject,session,source,event,part));
         create index if not exists field_work on field_inputs(done,retry,urgent,id);
         create index if not exists field_visit on field_inputs(subject,session,done,id);
+        create index if not exists field_confirmed_statement on field_inputs(
+            subject,json_extract(meta,'$.speaker_object'),captured)
+            where source='交谈陈述' and done=1 and json_valid(meta)
+              and json_extract(meta,'$.speaker_status')='confirmed';
         create index if not exists field_correction_time on field_inputs(subject,captured)
             where source='交谈陈述' and done=1 and instr(receipt,'修正')>0;
         create index if not exists field_look_time on field_inputs(subject,session,captured)
@@ -150,6 +154,14 @@ def _protected_frames(db):
     if _has_table(db, 'field_place_assignments'):
         for subj, ident in db.execute('select subject, input_id from field_place_assignments'):
             protected_inputs.add((subj, ident))
+        # A guided angle may have a second, corroborating original that is
+        # deliberately absent from the gallery. Keep its pixels for audit.
+        from .place_segments import GROWTH
+        for subj, ident in db.execute("""select a.subject,b.value from field_place_assignments a
+                join json_each(a.basis) b where a.reason=? and b.type='integer'
+                  and a.revision=(select max(revision) from field_place_assignments
+                        where subject=a.subject and input_id=a.input_id)""", (GROWTH,)):
+            protected_inputs.add((subj,ident))
     if _has_table(db, 'field_place_statements'):
         for subj, ident in db.execute(
             'select subject, target from field_place_statements where target is not null'
@@ -263,20 +275,21 @@ def _protected_frames(db):
     return protected
 
 
-def _reclaim_unreferenced_pixels(db, needed, limit):
+def _reclaim_unreferenced_pixels(db, needed, limit, *, reserved=(), reserved_hashes=()):
     """Evict oldest unreferenced pixels from finished sessions when the cap is reached."""
     used = db.execute('SELECT bytes FROM field_pixel_usage').fetchone()[0]
+    if needed > limit or used + needed <= limit:
+        return 0
     cushion = min(limit // 8, 8 * 1024 * 1024)
     target = max(0, limit - needed - cushion)
-    if used <= target:
-        return 0
     protected = _protected_frames(db)
-    protected_hashes = set()
-    candidates = []
+    protected.update(reserved)
+    protected_hashes = set(reserved_hashes)
+    candidates = {}
     obs_time = {}
     if _has_table(db, 'field_place_observations'):
         for subj, frame, cap in db.execute(
-            'select subject, frame, min(captured) from field_place_observations group by subject, frame'
+            'select subject, frame, max(captured) from field_place_observations group by subject, frame'
         ):
             obs_time[(subj, frame)] = float(cap or 0.0)
     if _has_table(db, 'field_inputs'):
@@ -288,44 +301,39 @@ def _reclaim_unreferenced_pixels(db, needed, limit):
             if frame:
                 key = (subj, frame)
                 prev = obs_time.get(key)
-                if prev is None or float(cap or 0.0) < prev:
+                if prev is None or float(cap or 0.0) > prev:
                     obs_time[key] = float(cap or 0.0)
+    # Blobs, not frame names, consume the budget. Treat all aliases of a
+    # digest as a unit, including aliases belonging to another subject.
     for rowid, subj, frame, digest in db.execute(
         'select rowid, subject, frame, hash from field_frames'
-    ).fetchall():
-        if (subj, frame) in protected:
+    ):
+        stamp = obs_time.get((subj, frame))
+        if not stamp or (subj, frame) in protected:
+            # A frame with no capture history is not a known finished visit.
             protected_hashes.add(digest)
         else:
-            candidates.append((obs_time.get((subj, frame), 0.0), rowid, subj, frame, digest))
-    candidates.sort(key=lambda item: (item[0], item[1]))
+            candidates[digest] = max(candidates.get(digest, (stamp, rowid)), (stamp, rowid))
     sizes = {
         digest: size
         for digest, size in db.execute('select hash, length(data) from field_pixels')
     }
-    evict_frames = []
-    evict_hashes = set()
+    evict_hashes = []
     freed = 0
-    for _, _, subj, frame, digest in candidates:
-        if digest in protected_hashes:
+    for digest in sorted(candidates, key=candidates.get):
+        if digest in protected_hashes or not sizes.get(digest):
             continue
-        evict_frames.append((subj, frame))
-        if digest not in evict_hashes:
-            evict_hashes.add(digest)
-            freed += sizes.get(digest, 0)
+        evict_hashes.append(digest)
+        freed += sizes[digest]
         if used - freed <= target:
             break
-    if not evict_frames:
+    if used - freed + needed > limit:
+        # A failed admission must not discard any part of the previous evidence.
         return 0
-    db.executemany('delete from field_frames where subject=? and frame=?', evict_frames)
-    # Also drop any remaining unreferenced frame aliases pointing at evicted hashes
-    # before deleting pixel blobs, only for hashes confirmed not protected.
-    removed = 0
-    for digest in evict_hashes:
-        if not db.execute('select 1 from field_frames where hash=? limit 1', (digest,)).fetchone():
-            cur = db.execute('delete from field_pixels where hash=?', (digest,))
-            if cur.rowcount:
-                removed += sizes.get(digest, 0)
-    return removed
+    selected = (pack(evict_hashes),)
+    db.execute('delete from field_frames where hash in (select value from json_each(?))', selected)
+    db.execute('delete from field_pixels where hash in (select value from json_each(?))', selected)
+    return freed
 
 
 def _pixel_state(db, subject, frames):
@@ -393,17 +401,24 @@ def save_pixels(db, subject, frames):
     db.execute("""CREATE TRIGGER IF NOT EXISTS field_pixel_removed AFTER DELETE ON field_pixels
                   BEGIN UPDATE field_pixel_usage SET bytes=bytes-length(old.data); END""")
     withdrawn = db.execute("select 1 from sqlite_master where name='withdrawn_frames'").fetchone()
+    pending = {}
     for frame, image in frames.items():
         if withdrawn and db.execute("SELECT 1 FROM withdrawn_frames WHERE subject=? AND frame=?",
                                     (subject, frame)).fetchone():
             continue
         if db.execute("SELECT 1 FROM field_frames WHERE subject=? AND frame=?", (subject, frame)).fetchone():
             continue
-        digest = sha256(image).hexdigest()
+        pending[frame] = sha256(image).hexdigest()
+    # A later frame may be a new alias of stored bytes. Reserve those bytes
+    # before admitting the first new frame, independent of input ordering.
+    for frame, digest in pending.items():
+        image = frames[frame]
         if not db.execute("SELECT 1 FROM field_pixels WHERE hash=?", (digest,)).fetchone():
             used = db.execute("SELECT bytes FROM field_pixel_usage").fetchone()[0]
             if used + len(image) > limit:
-                _reclaim_unreferenced_pixels(db, len(image), limit)
+                _reclaim_unreferenced_pixels(db, len(image), limit,
+                                             reserved=((subject, key) for key in frames),
+                                             reserved_hashes=pending.values())
                 used = db.execute("SELECT bytes FROM field_pixel_usage").fetchone()[0]
             if used + len(image) > limit:
                 db.execute("UPDATE field_pixel_usage SET rejected=rejected+1")
@@ -708,6 +723,23 @@ def _withdrawn_identity(binding, cited):
                             'withdrawn_owner': _binding_owner(binding) or binding.get('withdrawn_owner')}
                 return None
     return None
+
+
+def _older_measurement(prior, incoming):
+    """A visual batch can end much later than the track it actually cited."""
+    old = prior.get('segment') or {}
+    new = incoming.get('segment') or {}
+    if old.get('to') is None or new.get('to') is None:
+        return False
+    if new['to'] != old['to']:
+        return new['to'] < old['to']
+    # Track delivery and the subsequent face match can share the frame
+    # timestamp. A batch reusing that frame isn't a second face comparison.
+    if any(old.get(k) != new.get(k) for k in ('run', 'start', 'track')):
+        return False
+    if old.get('identity_pending') and _binding_owner(incoming):
+        return incoming.get('direct_at') != new['to']
+    return bool(prior.get('direct_at') == old['to'] and new.get('identity_pending'))
 
 
 def visible_person(row):
@@ -1122,8 +1154,73 @@ def _appearance_conflict(current, item):
     return bool(old and new and old != new)
 
 
+def _visual_segments(rows):
+    for row in rows:
+        meta = json.loads(row['meta'])
+        yield from meta.get('segments') or (meta.get('aligned_path') or {}).get('segments', ())
+
+
+def _camera_check(db, subject, session, item, cited, labels, stamp):
+    """Fold a camera-only comparison on the same body, never a speaker question."""
+    if not all(r['source'] in ('快看', '慢看', '人物') for r in cited):
+        return ''
+    segments = list(_visual_segments(cited))
+    detail = item['细项']
+    if detail.get('仅内部核对') and not detail.get('候选轨迹段') and not segments:
+        # A failed grounding of an old person on an empty view is kept in
+        # the input receipt. It offers no new target to investigate.
+        if item.get('选中原句') and not any(item['对象'] in q['原句'] for q in item['选中原句']):
+            return '原观察未对应当前人物或轨迹，保留引文待核'
+    def camera_only(text, gap):
+        return (any(t in text for t in ('同一人', '是否就是此前', '是否为先前'))
+                and not any(t in text + gap for t in (*_SPEAKER_ATTRIBUTION_TOKENS,
+                                                      '发言人', '说话的人', '照片', '视频里')))
+
+    text = item['内容']
+    if not segments or not camera_only(text, item.get('缺口', '')):
+        return ''
+    names = [oid for oid, name in labels.items() if name and name in text]
+    if len(names) != 1:
+        return ''
+    owner, = names
+    identity = {k: segments[0].get(k) for k in ('run', 'track', 'start')}
+    def compatible(seg):
+        return (not seg.get('conflict') and all(seg.get(k) == v for k, v in identity.items())
+                and all(not seg.get(k) or seg[k] == owner for k in ('confirmed_owner', 'candidate_owner')))
+
+    if not identity['run'] or None in identity.values() or not all(map(compatible, segments)):
+        return ''
+    if all(seg.get('confirmed_owner') == owner and not seg.get('identity_pending') for seg in segments):
+        return '引用的同一段轨迹已有对应人脸确认'
+    # A closed question can be re-raised by a different observer just a few
+    # seconds later. Only suppress it while the *same* unresolved track lasts.
+    for row in db.execute(
+        """select text, gap, sources from field_facts where subject=? and session=? and kind='疑问'
+           and active=0 and captured between ? and ? order by captured desc limit 12""",
+        (subject, session, stamp - 60, stamp),
+    ):
+        if labels[owner] not in row['text'] or not camera_only(row['text'], row['gap']):
+            continue
+        previous = list(db.execute(
+            'select source,meta from field_inputs where subject=? and session=? and id in '
+            '(select value from json_each(?))', (subject, session, row['sources'])))
+        if not all(r['source'] in ('快看', '慢看', '人物') for r in previous):
+            continue
+        prior = list(_visual_segments(previous))
+        if (any(seg.get('candidate_owner') for seg in segments)
+                and not any(seg.get('candidate_owner') or seg.get('confirmed_owner') for seg in prior)):
+            continue
+        if prior and all(map(compatible, prior)):
+            return '同段同一人物的归属疑问已处理，未出现新的身份依据'
+    return ''
+
+
 def _find_matching_person(db, subject, session, item, cited):
     track_binding = item.get('轨迹对应') or {}
+    if track_binding.get('candidate_only'):
+        # The sole subject in a new interval may resemble the earlier one.
+        # It is a fresh provisional observation, not evidence tying their events.
+        return None
     track_conflict = bool((track_binding.get('segment') or {}).get('conflict'))
     multi_cue = any(
         tok in (item.get('内容') or '') or tok in (item.get('对象') or '')
@@ -1172,11 +1269,21 @@ def _find_matching_person(db, subject, session, item, cited):
         if old_group and new_group and old_group != new_group:
             continue
         old_tb = json.loads(old_person['track_binding'] or 'null') or {}
+        if old_tb.get('local_hidden'):
+            continue
+        if old_tb.get('candidate_only'):
+            # A later visual description can enrich this interval, but
+            # cannot join a different one by matching its provisional name.
+            segment = track_binding.get('segment') or {}
+            previous = old_tb.get('segment') or {}
+            if any(segment.get(k) != previous.get(k) for k in ('run', 'track', 'start')):
+                continue
         if bound and _binding_owner(old_tb) and _binding_owner(old_tb) != bound:
             continue
         # field_visual intentionally detaches an unverified new segment. Do not
         # reattach it just because only one named card happens to be visible.
-        if not bound and (_binding_owner(old_tb) or _saved_visual_identity(dict(old_person))):
+        if not bound and (_binding_owner(old_tb) or old_tb.get('withdrawn_owner')
+                          or _saved_visual_identity(dict(old_person))):
             segment = track_binding.get('segment')
             previous = old_tb.get('segment') or {}
             if (segment and (previous or track_binding.get('state') == '待核')
@@ -1329,6 +1436,13 @@ def _ground_dialogue_change(item, cited, origin):
     if len(matches) != 1:
         return None
     row = matches[0]
+    if not observed and item['类别'] == '经过' and item.get('操作') not in ('撤回', '已解决'):
+        # Do not let an unresolved statement re-enter through an event and
+        # turn into a permanent personal memory. Another, independently
+        # quoted clause from the same utterance can still stand on its own.
+        decision = json.loads(row['meta']).get('place_decision') or {}
+        if decision.get('pending') and quote in decision.get('quote', ''):
+            return None
     proof = {'input': row['id'], '来源': row['source'], '采集': row['captured'], '原句': quote}
     return {**item, '选中原句': [proof]}
 
@@ -1367,16 +1481,13 @@ def _session_visual_labels(db, subject, session, labels):
         if owner and isinstance(name, str) and name.strip() and name.strip() not in _SKIP_OWNER_LABELS
     }
     rows = db.execute(
-        'select meta from field_inputs where subject=? and session=?',
+        """select json_extract(meta,'$.owners') as owners from field_inputs
+           where subject=? and session=? and json_valid(meta)
+           and json_type(meta,'$.owners')='object' order by captured desc,id desc""",
         (subject, session),
-    ).fetchall()
+    )
     for row in rows:
-        try:
-            owners = json.loads(row['meta'] or '{}').get('owners') or {}
-        except (TypeError, ValueError):
-            continue
-        if not isinstance(owners, dict):
-            continue
+        owners = json.loads(row['owners'])
         for owner, name in owners.items():
             if not owner or not isinstance(name, str) or owner in recovered:
                 continue
@@ -1891,6 +2002,10 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                 sanitized_q = _sanitize_question_text(item.get('内容', ''))
                 if sanitized_q != item.get('内容', ''):
                     item = {**item, '内容': sanitized_q}
+                if not target and not answers and op in ('新增', '待核'):
+                    if reason := _camera_check(db, subject, session, item, cited, labels, stamp):
+                        receipt[-1].update(操作='不写', 原因=reason)
+                        continue
             delta = item['内容']
             if target is None and op in ('新增', '待核'):
                 existing = None
@@ -1951,6 +2066,7 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                         receipt[-1].update(操作='不写', 原因='单次快看重复已纠正归属，留原观察待复核')
                         continue
                 later_sighting = current['kind'] == '人物现况' and stamp < (current['last_seen'] or 0)
+                stale_binding = False
                 can_fill = False
                 if current['kind'] == item['类别'] == '人物现况' and op not in ('撤回', '已解决'):
                     current_binding = json.loads(current['track_binding'] or 'null') or {}
@@ -1960,21 +2076,33 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                         next_binding = downgrade
                     prior = _binding_owner(current_binding)
                     incoming = _binding_owner(next_binding)
+                    stale_binding = _older_measurement(current_binding, next_binding)
+                    old_segment = current_binding.get('segment') or {}
+                    segment = next_binding.get('segment') or {}
+                    if (segment.get('identity_pending') and not segment.get('conflict')
+                            and segment.get('run') and all(segment.get(k) == old_segment.get(k)
+                                                          for k in ('run', 'track', 'start'))):
+                        # A second visual description of the same weak sample
+                        # must not erase the constraint used for re-confirmation.
+                        withdrawn = prior or current_binding.get('withdrawn_owner')
+                        if withdrawn:
+                            item = {**item, '轨迹对应': {**next_binding, 'withdrawn_owner': withdrawn}}
+                        elif cue := current_binding.get('candidate_only'):
+                            item = {**item, '轨迹对应': {**next_binding, 'candidate_only': cue}}
                     if (later_sighting and incoming and incoming == prior and item['实见人体']
                             and all(r['source'] in ('快看', '慢看') for r in cited)):
-                        old_segment = current_binding.get('segment') or {}
-                        segment = next_binding.get('segment') or {}
                         can_fill = (current_binding.get('state') == next_binding.get('state') == '本段对应'
                                     and not old_segment.get('conflict') and not segment.get('conflict')
                                     and all(k in segment and segment[k] == old_segment.get(k)
                                             for k in ('run', 'track', 'start')))
-                    if prior and incoming and prior != incoming:
+                    if prior and incoming and prior != incoming and not stale_binding:
                         raise ValueError('人物归属冲突，不能把另一已确认人物写入原卡')
                     if (prior and len(cited) == 1 and cited[0]['source'] in ('快看', '慢看')
                             and _appearance_conflict(current, item)):
                         receipt[-1].update(操作='不写', 原因='单次外观与已有归属冲突，保留观察待核')
                         continue
-                if not current['active'] or stamp < current['captured'] or (later_sighting and not can_fill):
+                if (not current['active'] or stamp < current['captured']
+                        or (later_sighting or stale_binding) and not can_fill):
                     if (current['active'] and current['kind'] == '人物现况' and op in ('刷新', '修正', '补充')
                             and item.get('称呼来源') in ('他人介绍', '自述')):
                         late_introductions.append((target['id'], item, cited))
@@ -1987,7 +2115,8 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                             '事实': target['id'],
                             '内容': item['内容'],
                             '依据': basis,
-                            '时刻': stamp, '前段': item.get('前段'), '轨迹对应': item.get('轨迹对应'),
+                            '时刻': segment['to'] if stale_binding else stamp,
+                            '前段': item.get('前段'), '轨迹对应': item.get('轨迹对应'),
                         }
                     )
                     continue
@@ -2124,10 +2253,11 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                                 break
                 visual_changed = False
                 if ((effective_binding or {}).get('segment') or {}).get('identity_pending'):
-                    withdrawn = visual_details.pop('视觉身份', None) or prior_visual or {}
-                    if withdrawn and isinstance(withdrawn, dict) and withdrawn.get('称呼') == visual_details.get('身份'):
-                        visual_details['身份'] = '待核'
-                    visual_changed = bool(withdrawn)
+                    visual_details.pop('视觉身份', None)
+                    candidate = effective_binding['segment'].get('candidate_owner')
+                    name = speaker_label(labels.get(candidate), candidate) if candidate else ''
+                    visual_details['身份'] = f'待核（候选{name}）' if name else '待核'
+                    visual_changed = True
                 elif visual:
                     if visual_details.get('视觉身份') != visual:
                         visual_details['视觉身份'] = visual

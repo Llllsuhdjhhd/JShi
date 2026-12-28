@@ -7,6 +7,7 @@ from itertools import combinations
 from threading import RLock
 from time import time
 
+from . import face_views as angles
 from .trajectory import center
 from .evidence import EvidenceModules, VisualEvidence
 from .faces import _face_overlap, same_face_identity
@@ -16,6 +17,54 @@ from .faces import _face_overlap, same_face_identity
 # direct comparison. Anonymous hits and new body boxes never renew it.
 TRACK_GAP = 4.5
 CANDIDATE_TTL = 2 * TRACK_GAP
+
+
+def current_tracks(tracks, at):
+    """Keep anonymous crossing history on the tracker, not on a newly measured face."""
+    visible = [p for p in tracks if p['presence'] == 'present']
+    if len(visible) != 1:
+        return tracks
+    person = visible[0]
+    checked = person.get('identity_at')
+    if (person['identity_status'] not in ('confirmed', 'candidate') or not person.get('object_id')
+            or not checked or person.get('conflicted_at') or person.get('last_seen') != at
+            or not (person.get('segment_start') or 0) <= checked <= at):
+        return tracks
+    # A named or evidenced dispute always survives. In particular a new
+    # body number on its own cannot clear an unresolved crossing.
+    return [p for p in tracks if not (
+        p['presence'] == 'not_seen' and p['identity_status'] == 'conflict'
+        and p.get('last_seen', at) < checked and p.get('conflicted_at') and p['conflicted_at'] <= checked
+        and not any(p.get(k) for k in ('object_id', 'withheld_object_id', 'disputed_frames',
+                                         'identity_evidence', 'before_crossing'))
+    )]
+
+
+def _lower_body_echo(detections, raw_count, tracks):
+    """Find a weak new lower-body box nested in the established single body.
+
+    ByteTrack can surface boxes below the detector's person-count threshold.
+    Defer crossing adjudication briefly, never discard the raw face inputs.
+    """
+    people = [p for p in detections if p.get('class') == 'person']
+    if raw_count != 1 or len(people) != 2 or any(p.get('confidence') is None for p in people):
+        return None
+    weak, strong = sorted(people, key=lambda p: p['confidence'])
+    key = weak.get('track')
+    prior = tracks.get(strong.get('track'))
+    if (key is None or key in tracks or not prior or not prior.present or prior.disputed
+            or sum(row.present for row in tracks.values()) != 1
+            or weak['confidence'] >= .25 or strong['confidence'] < .65
+            or _face_overlap(prior.box, strong['box']) < .65):
+        return None
+    x, y, right, bottom = strong['box']
+    a, b, c, d = weak['box']
+    width, height = right - x, bottom - y
+    if (width > 0 and height > 0 and y + .4 * height <= b < d
+            and abs(d - bottom) <= .06 * height
+            and max(abs(a - x), abs(c - right)) <= .12 * width):
+        return key
+    return None
 
 
 def single_frame_tracks(tracks):
@@ -39,6 +88,16 @@ class Track:
     unknown_image: bytes = b''
     disputed_frames: tuple = ()
     needs_confirmation: bool = False
+    last_view_attempt: float = 0
+    window: angles.Window | None = field(default=None, repr=False)
+
+    def weaken(self, at, single):
+        # The old comparison, not the weak frame, owns this time limit.
+        self.needs_confirmation = True
+        if self.match.get('identity_status') == 'confirmed':
+            self.match['from_confirmation'] = True
+        self.match['identity_status'] = 'candidate'
+        self.expire_candidate(at, single)
 
     def expire_candidate(self, at, single):
         if self.match.get('identity_status') != 'candidate':
@@ -48,6 +107,7 @@ class Track:
         self.match.clear()
         self.support.clear()
         self.checked = 0
+        self.needs_confirmation = True
 
 
 class PeopleWorker:
@@ -66,6 +126,7 @@ class PeopleWorker:
         self.completed = 0
         self.tracks = {}
         self.overlap = set()
+        self.echo = (None, 0)
         self.last_probe = None
         self.history = deque(maxlen=20)
         self.timeline = deque(maxlen=160)
@@ -89,11 +150,22 @@ class PeopleWorker:
             self.last_item = item
             self.completed = time()
             self.tracks = {key: row for key, row in self.tracks.items() if now - row.seen <= 30}
+            echo = _lower_body_echo(detections, raw_count, self.tracks)
+            count = self.echo[1] + 1 if echo is not None and echo == self.echo[0] else 1
+            self.echo = (echo, count)
+            if echo is not None and count <= 2:
+                # Keep both boxes for face measurement. Only the presence
+                # tracker waits for a third hit or independent support.
+                bodies.pop(echo)
             overlap = {key for left, right in combinations(bodies, 2)
                        if _face_overlap(bodies[left], bodies[right]) >= .12 for key in (left, right)}
             absent = {key for key,row in self.tracks.items() if not row.present}
+            lone = raw_count == 1 and sum(p.get('class') == 'person' for p in detections) == 1
             for key, row in self.tracks.items():
                 row.present = key in bodies
+                if row.window and (not lone or not row.present or now - row.window.last > TRACK_GAP
+                                   or _face_overlap(row.box, bodies[key]) < .35):
+                    row.window = None
                 row.expire_candidate(now, len(bodies) == 1 and raw_count in (None, 1))
                 if key in overlap and key not in self.overlap:
                     self._dispute(row, now)
@@ -139,6 +211,7 @@ class PeopleWorker:
         self.scope = None
         self.tracks.clear()
         self.overlap.clear()
+        self.echo = (None, 0)
         self.last_probe = None
         self.history.clear()
         self.timeline.clear()
@@ -156,6 +229,7 @@ class PeopleWorker:
 
     @staticmethod
     def _dispute(row, at):
+        row.window = None
         row.disputed = max(row.disputed, at)
         row.disputed_owner = row.match.get('object_id') or row.disputed_owner
         row.match = {}
@@ -198,11 +272,17 @@ class PeopleWorker:
 
     def _measure(self, scope, generation, item, detections, raw_count):
         now = item.captured
+        views = angles.FrameViews() if (self.collect_unknown and self.collect_unknown() and item.source != 'photo') else None
         rows = self.faces.analyze(item.image, item.frame, now, subject=item.subject,
                                   detections=detections, track_view=scope[1:],
-                                  raw_person_count=raw_count, compare_only=True)
+                                  raw_person_count=raw_count, compare_only=True, face_views=views)
         evidence = rows[0]
         findings = (evidence.get('result') or {}).get('faces', ())
+        view = views[0] if views and len(findings) == 1 else None
+        camera = self.faces.modules['face']
+        marked = bool(view and view.image and angles.important(camera, item.subject, view.owner))
+        context = None
+        save_view = False
         counts = Counter(row.get('track') for row in findings)
         fingerprint = sha256(item.image).digest() if findings else None
         enroll=False
@@ -210,12 +290,22 @@ class PeopleWorker:
         with self.lock:
             if self.closed or scope != self.scope or generation != self.generation:
                 return
+            if raw_count == 1 and sum(p.get('class') == 'person' for p in detections) == 2:
+                accepted = next((b for t, b in reversed(self.history) if t == now), {})
+                if len(accepted) == 1 and ((evidence.get('result') or {}).get('multiple_faces')
+                                           or any(key not in accepted for key in counts)):
+                    # Independent face evidence overrides deferred box overlap.
+                    key, = accepted
+                    if (track := self._track_at(key, now)) and track.checked <= now:
+                        self._dispute(track, now)
+                        counts[key] += 1
             for finding in findings:
                 key=finding.get('track')
                 track=self._track_at(key, now)
                 if track and track.disputed and track.disputed_frames and not finding.get('ambiguous'):
                     before[key]=track.disputed_frames
-            if self.collect_unknown and self.collect_unknown() and len(findings)==1 and raw_count==1:
+            if (not view and self.collect_unknown and self.collect_unknown() and len(findings)==1 and raw_count==1
+                    and sum(p.get('class') == 'person' for p in detections) == 1):
                 candidate=findings[0]
                 track=self._track_at(candidate.get('track'), now)
                 if (track and track.present and not track.disputed and not track.needs_confirmation
@@ -264,7 +354,20 @@ class PeopleWorker:
                 match = finding.get('object_id')
                 prior_owner = row.match.get('object_id')
                 status = row.match.get('identity_status')
+                if (view and not view.image and single and row.present and not row.disputed
+                        and not prior_owner and not row.match.get('candidate_object_id')
+                        and not finding.get('ambiguous') and self.at - now <= CANDIDATE_TTL):
+                    # Keep the raw comparison (including any anonymous hit) intact.
+                    # A corroborated hint can only start a candidate, never refresh one.
+                    row.support.clear()
+                    row.match = {'face': view.face, 'object_id': view.owner, 'identity_status': 'candidate'}
+                    row.checked = now
+                    row.needs_confirmation = True
+                    continue
                 if finding.get('ambiguous') or not finding.get('face'):
+                    if prior_owner and finding.get('ambiguous') and not row.disputed:
+                        row.weaken(self.at, single)
+                        continue
                     # An anonymous cluster should not hide a fresh weak
                     # comparison against a named reference in a lone track.
                     if (not row.disputed and row.present and match and not prior_owner
@@ -277,17 +380,18 @@ class PeopleWorker:
                     # A privately numbered, unbound face is not a second known
                     # person. Keep its raw evidence separate from the last name.
                     finding['identity_status'] = 'familiar' if finding.get('score') is not None else 'unknown'
-                    row.needs_confirmation = True
-                    if status == 'confirmed':
-                        row.match['from_confirmation'] = True
-                    row.match['identity_status'] = 'candidate'
-                    row.expire_candidate(self.at, single)
+                    row.weaken(self.at, single)
                     continue
                 # Only a direct hit can replace an anonymous number. Two
                 # incompatible known owners still require an explicit dispute.
                 newly_named = match and not prior_owner and not row.match.get('candidate_object_id') and single
+                # Two different anonymous sample numbers on a lone track
+                # cannot establish a conflict between named identities.
+                anonymous = (single and not match and not prior_owner and not row.disputed
+                             and not row.match.get('candidate_object_id') and not finding.get('candidate_object_id'))
                 if (earlier and not same_face_identity(row.match, finding)
-                        and not newly_named and (status != 'candidate' or row.match.get('from_confirmation'))):
+                        and not newly_named and not anonymous
+                        and (status != 'candidate' or row.match.get('from_confirmation'))):
                     self._dispute(row, now)
                     finding.update(face='', object_id='', ambiguous=True, track_disagreement=True)
                     continue
@@ -302,6 +406,12 @@ class PeopleWorker:
                     continue
                 if row.disputed and key in prior:
                     finding['before_crossing']=prior[key]
+                if (view and view.image and view.novel and single and row.present and not row.disputed
+                        and status == 'confirmed' and prior_owner == match == view.owner and earlier == view.face
+                        and 0 < now - row.checked <= TRACK_GAP and fingerprint not in row.support
+                        and (not row.last_view_attempt or now - row.last_view_attempt >= (5 if marked else 10))):
+                    save_view = True
+                    row.last_view_attempt = now
                 finding['identity_status'] = ('confirmed' if finding.get('object_id') else
                                               'familiar' if finding.get('score') is not None else 'unknown')
                 if earlier != finding['face']:
@@ -314,6 +424,15 @@ class PeopleWorker:
                     row.needs_confirmation = False
                 row.disputed_owner = ''
                 row.disputed_frames = ()
+            if len(measured) == 1 and (track := self._track_at(measured[0], now)):
+                if (views is not None and views.single and evidence['status'] == 'completed'
+                        and track.present and not track.disputed and not self.overlap and self.at == now
+                        and (track.window or marked)):
+                    track.window, context = angles.observe(
+                        track.window, item, track.box, findings[0] if findings else {}, view,
+                        partial=views.partial, marked=marked, max_gap=TRACK_GAP)
+                else:
+                    track.window = None
             if any(self._track_at(key, now) for key in measured):
                 self.completed = max(self.completed, evidence['completed_at'])
                 self.timeline.append((self.at, self._current()))
@@ -328,6 +447,20 @@ class PeopleWorker:
             if self.on_face_evidence:
                 self.on_face_evidence(item.subject, item.frame)
             self._notify(item, scope, 'identity', generation=generation, measured=measured)
+            if (save_view or context) and self.collect_unknown():
+                with self.lock:
+                    track = self._track_at(measured[0], now)
+                    if (self.closed or scope != self.scope or generation != self.generation
+                            or not track or track.disputed or not track.present or track.checked != now
+                            or track.match.get('object_id') != view.owner
+                            or track.match.get('identity_status') != 'confirmed'):
+                        return
+                if context and not all(self.store.frame_is_live(item.subject, key, scope[2])
+                                       for key in (context.before, context.frame)):
+                    context = None
+                if self.store.frame_is_live(item.subject, item.frame, scope[2]):
+                    angles.remember(camera, item.subject, item.frame, now, view,
+                                    context=context, save_view=save_view)
 
     def _notify(self, item, scope, stage, *, generation=None, measured=()):
         if not self.on_update:
@@ -410,4 +543,6 @@ class PeopleWorker:
         with self.lock:
             self.closed = True
             self.pending = None
+            for track in self.tracks.values():
+                track.window = None
         self.executor.shutdown(wait=True, cancel_futures=True)

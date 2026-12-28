@@ -15,8 +15,9 @@ CROSS_PORT_YIELD_LIMIT_S = 6.0
 
 
 class LocalQueueBusy(RuntimeError):
-    def __init__(self, elapsed_ms):
+    def __init__(self, elapsed_ms, blockers=()):
         self.elapsed_ms = elapsed_ms
+        self.blockers = tuple(blockers)
         super().__init__(f'本机模型繁忙，后台请求等待 {elapsed_ms / 1000:.2f} 秒后已退出排队')
 
 
@@ -161,8 +162,28 @@ def quick_look(endpoint, *, until=None):
             _notify_peers(key, state)
 
 
+def _blockers(key, state, ticket, priority, now, peer_blocked):
+    """Snapshot the actual admission vetoes while holding the scheduler lock."""
+    found = set()
+    def camera(owner, prefix):
+        if owner.quick_looks:
+            found.add(prefix + 'quick_look')
+        if max(owner.preparing.values(), default=0) > now:
+            found.add(prefix + 'preparing')
+    camera(state, '')
+    for entry in state.background:
+        if entry[3] is ticket:
+            break
+        found.add(entry[4])
+    if peer_blocked:
+        for peer in _loopback_peers(key, state):
+            camera(peer, 'peer:')
+            found.update('peer:' + item[4] for item in peer.background if item[1] < priority)
+    return sorted(found)
+
+
 @contextmanager
-def background_slot(endpoint, *, timeout=BACKGROUND_QUEUE_LIMIT_S, priority=10):
+def background_slot(endpoint, *, timeout=BACKGROUND_QUEUE_LIMIT_S, priority=10, purpose=''):
     """Serve writers by priority (lower first, FIFO tie-break) while quick looks preempt."""
     key = endpoint_key(endpoint)
     state = _endpoint(endpoint)
@@ -175,7 +196,7 @@ def background_slot(endpoint, *, timeout=BACKGROUND_QUEUE_LIMIT_S, priority=10):
                    if (key[1] == '127.0.0.1' and 10 <= priority < 20) else None)
     with state.condition:
         state._seq += 1
-        entry = [1, priority, state._seq, ticket]
+        entry = [1, priority, state._seq, ticket, purpose or f'priority_{priority}']
         state.background.append(entry)
         state.background.sort(key=lambda item: (item[0], item[1], item[2]))
     try:
@@ -191,7 +212,8 @@ def background_slot(endpoint, *, timeout=BACKGROUND_QUEUE_LIMIT_S, priority=10):
                     peer_blocked, peer_wake = False, 0.0
                 if own_blocked or peer_blocked:
                     if now >= deadline:
-                        raise LocalQueueBusy(round((now - started) * 1000, 3))
+                        raise LocalQueueBusy(round((now - started) * 1000, 3),
+                                             _blockers(key, state, ticket, priority, now, peer_blocked))
                     # Wake on a face preparation's original deadline even if its worker is still busy.
                     wake = deadline
                     if preparing_until > now:

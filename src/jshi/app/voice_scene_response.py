@@ -18,7 +18,7 @@ _RETURN_FACE_POLL_S = 0.05
 _CONVERSATION_SOURCES = {'microphone', 'voice', 'text', 'web_text'}
 
 
-def _scene_cue(field, wake_context):
+def _scene_cue(field, wake_context, *, initial=False):
     # A chosen field question may reuse a snapshot whose original initiative
     # was already handled. Drop the generic review_reason preface, if present.
     marker = '【环境场待回应处境问题】{'
@@ -26,6 +26,13 @@ def _scene_cue(field, wake_context):
     question = context if context.startswith(marker) else context.partition('\n')[2]
     if question.startswith(marker):
         return question
+    # The observation's free-text gesture often duplicates 'contact'. Keep
+    # the measured first-encounter context even when that text is present.
+    if initial:
+        instant = '【即时视觉处境问题】{'
+        first = context if context.startswith(instant) else question
+        if first.startswith(instant):
+            return first
     return field.get('initiative') or context
 
 
@@ -184,7 +191,7 @@ class VoiceSceneResponseMixin:
         visual_field, image_parts = await asyncio.to_thread(
             jev_field, vision, self.subject_id, anchor, label=labels.get, include_familiarity=False)
         field = observation.get('field') or {}
-        cue = _scene_cue(field, envelope.wake_context)
+        cue = _scene_cue(field, envelope.wake_context, initial=observation.get('reason') == 'initial')
         material = {
             '视觉观察与新采样': visual_field,
             '可用屏幕动作': list(available_screen_actions(self.process, self.screen_avatar)),

@@ -13,10 +13,11 @@ import os
 from pathlib import Path
 import re
 import sys
+from time import monotonic
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / 'src'), str(Path(__file__).resolve().parents[1])]
 from tools.replay_place_benchmark import local_model
-from jshi.situation import place_recall, place_segments, place_view_audit
+from jshi.situation import place_learning, place_recall, place_segments, place_view_audit
 from jshi.situation.environment import EnvironmentField, FieldInbox
 from jshi.situation.field import PLACE
 from jshi.situation.store import SituationStore
@@ -56,9 +57,22 @@ def replay(root, dest, text_model, visual_model, brief=None, all_views=False):
     def log(**data):
         print(json.dumps(data, ensure_ascii=False), flush=True)
 
+    def drain():
+        for _ in range(80):
+            with store._transaction() as db:
+                job = place_learning.pending(db)
+            if not job:
+                return
+            begin = monotonic()
+            added = place_learning.process(store, *job, ask=visual_model.background_json)
+            log(learn=job[1]['input_id'], added=added, origin=job[1]['origin'],
+                ms=round(1000 * (monotonic() - begin), 1))
+        raise ValueError("queue did not empty")
+
     def ask(prompt, **kwargs):
-        result = text_model.background_json(prompt, **kwargs)
-        log(request=kwargs['response_schema']['name'], answer=result)
+        begin = monotonic()
+        result = (visual_model if kwargs.get('images') else text_model).background_json(prompt, **kwargs)
+        log(request=kwargs['response_schema']['name'], answer=result, seconds=round(monotonic() - begin, 3))
         return result
 
     def settle():
@@ -68,6 +82,7 @@ def replay(root, dest, text_model, visual_model, brief=None, all_views=False):
         if not rows:
             return False
         worker._settle('stone', rows)
+        drain()
         with store._transaction() as db:
             for r in rows:
                 done, decision = db.execute("""select done,json_extract(meta,'$.place_decision')
@@ -82,10 +97,11 @@ def replay(root, dest, text_model, visual_model, brief=None, all_views=False):
     worker.close()
 
     def recognize(frame, session, at, meta, observation=None):
+        begin = monotonic()
         result = place_recall.recognize(store, 'stone', dict(source='慢看', session=session, captured=at),
                                        meta, visual_model.background_json)
-        log(frame=frame, session=session, result=result)
-        if observation and result.get('recognized_unit'):
+        log(frame=frame, session=session, result=result, seconds=round(monotonic() - begin, 3))
+        if session == 'tour' and observation and result and result.get('recognized_unit'):
             with store._transaction(write=True) as db:
                 place_segments.recognize(db, 'stone', observation, result['recognized_unit'])
 
@@ -116,6 +132,7 @@ def replay(root, dest, text_model, visual_model, brief=None, all_views=False):
             with store._transaction() as db:
                 ident = db.execute("select input_id from field_place_observations where frame=?", (frame,)).fetchone()[0]
             recognize(frame, 'tour', r['at'], meta, ident)
+            drain()
             held.append((frame, r['at'], meta))
         elif r['type']=='question':
             worker.record_dialogue_turn('stone','tour',frame,r['at'],reply_text=r['words'],playback_confirmed=True)
@@ -132,6 +149,7 @@ def replay(root, dest, text_model, visual_model, brief=None, all_views=False):
                 deadline = r['ready']+10
     while settle():
         pass
+    drain()
     store = SituationStore(path)
     with store._transaction() as db:
         gallery = {r['frame'] for r in place_view_audit.references(db, 'stone') if not r['reasons']}

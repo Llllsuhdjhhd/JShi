@@ -274,7 +274,8 @@ class AcquaintanceStore:
             WHERE c.subject=? AND c.person=? AND h.needs_check=1 ORDER BY c.at DESC,c.rowid DESC""",
             (subject,person)).fetchall()
         if not rows:
-            return ()
+            from .spoken_names import disputed_operator_spelling
+            return disputed_operator_spelling(db, subject, person)
         anchor = rows[0][0]
         return tuple(dict.fromkeys([anchor, *(name for established,name in rows if established==anchor)]))[:3]
 

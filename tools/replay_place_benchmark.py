@@ -61,7 +61,7 @@ class Journal:
             yield self.db
 
 
-def replay(dataset, ask, *, mode='normal'):
+def replay(dataset, ask, *, mode='normal', confirmed_gallery=False):
     series = mode in ('series', 'without-overlap', 'uncached-series')
     if not series and mode not in ('normal', 'fast', 'independent'):
         raise ValueError('未知回认模式')
@@ -69,12 +69,23 @@ def replay(dataset, ask, *, mode='normal'):
     for group, trial in spec['trials'].items():
         with closing(sqlite3.connect(':memory:')) as db:
             store = Journal(db)
+            enrolled = 0
             for anchor, ids in trial['refs'].items():
                 profile = field_places.new_unit(db, 'test', anchor=anchor, category='房间')
                 for key in ids:
                     frame = items[key]['frame']
                     journal.save_pixels(db, 'test', {frame: photos[key]})
                     meta = journal.pack({'sample_frame': frame, 'evidence': [frame]})
+                    if confirmed_gallery:
+                        # Explicitly labelled references only. Negative IDs keep the
+                        # enrollment journal separate from the positive query sequence.
+                        enrolled += 1
+                        db.execute("""insert into field_inputs(id,subject,session,source,event,part,captured,
+                            received,text,meta,lane,urgent,done) values(?,'test','gallery','慢看',?,
+                            '所处环境',?,?,'',?,'field',0,1)""", (-enrolled, frame, enrolled, enrolled, meta))
+                        place_segments.observe(db, 'test', 'gallery', -enrolled, enrolled,
+                                               '慢看', frame, '', json.loads(meta))
+                        place_segments.revise(db, 'test', {-enrolled: 0}, profile, [-enrolled], '原件确认', learn=False)
                     place_recall.remember(db, profile, 'test', [{'source': '慢看', 'text': '', 'meta': meta}])
             for sequence, key in enumerate(trial['order'], 1):
                 item = items[key]
@@ -118,7 +129,8 @@ def replay(dataset, ask, *, mode='normal'):
                 expected = item['expected']
                 if expected != 'review' and expected not in trial['refs']:
                     expected = 'unknown'
-                yield dict(group=group, i=key, mode=mode, paired=paired, expected=expected, pred=result['recognized_unit'] or 'unknown',
+                yield dict(group=group, i=key, mode=mode, paired=paired, confirmed_gallery=confirmed_gallery,
+                           expected=expected, pred=result['recognized_unit'] or 'unknown',
                            seconds=round(elapsed, 3), raw=calls, **result)
 
 
@@ -148,6 +160,8 @@ def main():
     parser.add_argument('manifest', type=Path)
     parser.add_argument('output', type=Path, help='新建私有目录，逐轮输出 JSONL')
     parser.add_argument('--rounds', type=int, default=2)
+    parser.add_argument('--confirmed-gallery', action='store_true',
+                        help='仅把清单中事先核验的参考图作为已确认原件。默认按缺少归属记录的旧图库回放。')
     parser.add_argument('--mode', choices=('normal', 'fast', 'independent', 'series', 'without-overlap',
                                            'uncached-series'), default='normal',
                         help='单图、轻量、独立逐图、连续回放、连续回放关闭跨视角关联或连续回放关闭判断缓存。')
@@ -161,7 +175,7 @@ def main():
     for number in range(1, args.rounds+1):
         counts = Counter()
         with (args.output / f'{number}.jsonl').open('x') as dest:
-            for row in replay(dataset, model.background_json, mode=args.mode):
+            for row in replay(dataset, model.background_json, mode=args.mode, confirmed_gallery=args.confirmed_gallery):
                 counts[(row['group'], row['expected'], row['pred'])] += 1
                 print(json.dumps(row, ensure_ascii=False), file=dest, flush=True)
         print(number, counts, flush=True)

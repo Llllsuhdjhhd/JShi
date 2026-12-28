@@ -1,6 +1,7 @@
 """Provider adapters and per-request snapshots for live model routing."""
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from hashlib import sha256
 from time import monotonic
 from uuid import uuid4
 import json
@@ -39,6 +40,46 @@ class ProviderFailure(RuntimeError):
         self.reason = reason
 
 
+class BillingPause(ProviderFailure):
+    """A previously rejected account. Other configured providers remain eligible."""
+    phase = 'billing_cooldown'
+
+    def __init__(self, label, remaining):
+        super().__init__(402, True, label, '计费不可用，已暂停向该账户发送请求')
+        self.retry_after = remaining
+
+
+class _AccountPauses:
+    """Shared across live model snapshots and workers, never store a credential."""
+    seconds = 60.0
+
+    def __init__(self):
+        self._lock = RLock()
+        self._until = {}
+
+    @staticmethod
+    def key(service):
+        url = urlsplit(service['endpoint'])
+        key = service.get('api_key') or ''
+        return (url.hostname, url.port, sha256(key.encode()).digest())
+
+    def check(self, key, label):
+        with self._lock:
+            remaining = self._until.get(key, 0) - monotonic()
+            if remaining > 0:
+                raise BillingPause(label, remaining)
+            self._until.pop(key, None)
+
+    def reject(self, key):
+        with self._lock:
+            now = monotonic()
+            self._until = {k: v for k, v in self._until.items() if v > now}
+            self._until[key] = now + self.seconds
+
+
+_account_pauses = _AccountPauses()
+
+
 class ProviderTimeout(ProviderFailure):
     """A local wait limit, distinct from a provider's HTTP 408."""
     def __init__(self, timeout, context, phase, transport=None):
@@ -46,10 +87,12 @@ class ProviderTimeout(ProviderFailure):
         self.transport = transport or {}
         self.phase = self.transport.get('error_phase', phase)
         # A new attempt would restart the exhausted live turn's wait.
-        self.retryable = self.phase not in {'first_text', 'body_stall'}
+        self.retryable = self.phase not in {'first_text', 'live_response', 'body_stall'}
         stage = {'connect':'连接模型服务', 'request_send':'发送模型请求', 'response_headers':'等待模型响应头'}
         if self.phase == 'first_text':
             self.reason = f'等待语音主认知首段正文超时（总等待上限{timeout:g}秒）'
+        elif self.phase == 'live_response':
+            self.reason = f'等待语音主认知完整回答超时（总等待上限{timeout:g}秒）'
         elif self.phase == 'body_stall':
             self.reason = f'语音主认知正文流停滞超时（连续{timeout:g}秒未收到新正文）'
         elif self.phase == 'response_body':
@@ -94,6 +137,8 @@ class ProviderModel:
     # Short-route socket inactivity limit. Main cognition and background routes
     # pass their own limits; this is not an end-to-end latency guarantee.
     DEFAULT_TIMEOUT_S = 7.0
+    LIVE_FIRST_TEXT_S = 7.0
+    LIVE_RESPONSE_S = 8.0
     LIVE_BODY_STALL_TIMEOUT_S = 15.0
 
     def __init__(self, service, model, effort=None, max_tokens=None, timeout=None, route=''):
@@ -118,7 +163,7 @@ class ProviderModel:
         return ProviderModel(self.service, self.name, self._lowest_effort(), self.max_tokens,
                              timeout=self.timeout, route=self.route)
 
-    def _log(self, started, response, *, purpose, stream, usage=None, timings=None, error=None, error_phase=None, first_text_ms=None, queue_ms=None, response_format=None, failed_transport=None, finish_reason=None, body_ready_ms=None):
+    def _log(self, started, response, *, purpose, stream, usage=None, timings=None, error=None, error_phase=None, first_text_ms=None, queue_ms=None, response_format=None, failed_transport=None, finish_reason=None, body_ready_ms=None, failure=None):
         from .call_log import record, usage_fields
         transport = getattr(response, 'transport', None) or failed_transport or {}
         stage_times = {key: transport[key] for key in (
@@ -130,6 +175,12 @@ class ProviderModel:
             stage_times['failed_stage_ms'] = transport['failed_stage_ms']
         if queue_ms is not None:
             stage_times['local_queue_ms'] = queue_ms
+        if isinstance(failure, ProviderFailure):
+            stage_times['http_status'] = failure.status if not isinstance(failure, ProviderTimeout) else None
+            if isinstance(failure, BillingPause):
+                stage_times['send_attempts'] = 0
+        if isinstance(failure, LocalQueueBusy):
+            stage_times['local_blockers'] = list(failure.blockers)
         if self.service['protocol'] == 'mlx' and isinstance(timings, dict):
             for metric, field in (('prompt_ms', 'prompt_ms'), ('predicted_ms', 'decode_ms')):
                 value = timings.get(metric)
@@ -262,6 +313,10 @@ class ProviderModel:
             'User-Agent':'JShi/1.0 (+Python HTTP client)', 'Accept':'text/event-stream' if stream else 'application/json'})
 
     def _open(self, request):
+        account = None
+        if self.service['protocol'] != 'mlx':
+            account = _account_pauses.key(self.service)
+            _account_pauses.check(account, self.service['label'])
         request.retry_after_send = self.service.get("retry_after_send", True)
         request.retry_slow_headers = retry_slow_headers_for(self.name)
         if self.route == 'field_organizer' and self.service['protocol'] != 'mlx':
@@ -282,7 +337,7 @@ class ProviderModel:
             try:
                 parsed=json.loads(detail)
                 error=parsed.get('error',parsed)
-                code=str(error.get('code','')) if isinstance(error,dict) else ''
+                code=str(error.get('code') or error.get('type') or '') if isinstance(error,dict) else ''
             except (ValueError,AttributeError): code=''
             if not re.fullmatch(r'[a-z0-9_.-]{1,80}',code) or code.startswith('sk-'): code=''
             quota = any(x in detail for x in ('quota','resource_exhausted','credits','insufficient balance','neurons'))
@@ -297,8 +352,16 @@ class ProviderModel:
                 'invalidapikey':'API Key无效，请核对地域及接口地址',
             }.get(code,reason)
             if code: reason+='（'+code+'）'
-            failure = ProviderFailure(exc.code, exc.code in {408,429,500,502,503,504} or signature or (exc.code in {402,403} and quota),
+            if exc.code == 402:
+                reason = '账户余额不足，请检查额度或切换可用服务' if 'insufficient' in detail else '模型计费不可用，请核对账户或切换可用服务'
+                if code:
+                    reason += '（' + code + '）'
+                if account is not None:
+                    _account_pauses.reject(account)
+            failure = ProviderFailure(exc.code, exc.code in {402,408,429,500,502,503,504} or signature or (exc.code == 403 and quota),
                 self.service['label']+' · '+self.name, reason)
+            if exc.code == 402:
+                failure.retry_after = _account_pauses.seconds
             failure.transport = transport
             raise failure from None
         except URLError as exc:
@@ -330,11 +393,13 @@ class ProviderModel:
             key = purpose or self.route
             priority = (
                 0 if key in {'vision', 'visual_slow_group', 'visual_current', 'visual_evidence', 'visual_relation', 'fixed_room'}
-                else 15 if key == 'place_unit_recognition'
+                # Live room comparisons yield to the camera (0), but a deferred
+                # scene write (10) on another loopback port must not veto them.
+                else 5 if key == 'place_unit_recognition'
                 else 20 if key == 'environment_experience'
                 else 10
             )
-            return background_slot(self.service['endpoint'], timeout=self.timeout, priority=priority)
+            return background_slot(self.service['endpoint'], timeout=self.timeout, priority=priority, purpose=key)
         return nullcontext()
 
     @staticmethod
@@ -388,6 +453,16 @@ class ProviderModel:
         try:
             payload = self._payload(messages, stream=stream, max_tokens=max_tokens, response_format=response_format,
                                     answer_tokens=answer_tokens)
+            if purpose == 'subject_activity' and self.service['protocol'] != 'mlx':
+                from jshi.voice.speech_stream import current_main_speech
+                if current_main_speech() is not None:
+                    # Some live turns require the whole validated JSON. A fast
+                    # HTTP 200 alone is not progress and must not reset the wait.
+                    limit = min(self.timeout, self.LIVE_RESPONSE_S)
+                    def check_response():
+                        if monotonic() - started >= limit:
+                            raise self._timeout('live_response', timeout=limit)
+                    payload.check_progress = check_response
             with self._local_slot(purpose) as queue_ms, self._open(payload) as response:
                 result = (self._collect_background_response(response, note_first_text, archive_endpoint=archive_endpoint)
                           if stream else json.load(response))
@@ -416,7 +491,8 @@ class ProviderModel:
             error = 'cancelled' if isinstance(exc, TurnCancelled) else type(exc).__name__
             self._log(started, response, purpose=purpose, stream=stream, error=error, usage=usage, finish_reason=finish,
                       error_phase=getattr(exc, 'phase', phase), queue_ms=queue_ms, response_format=response_format,
-                      failed_transport=getattr(exc, 'transport', None), first_text_ms=first_text_ms, body_ready_ms=body_ready_ms)
+                      failed_transport=getattr(exc, 'transport', None), first_text_ms=first_text_ms, body_ready_ms=body_ready_ms,
+                      failure=exc)
             if isinstance(exc, TimeoutError):
                 raise self._timeout(phase) from exc
             raise
@@ -477,6 +553,7 @@ class ProviderModel:
         started, response, usage, error, queue_ms = monotonic(), None, None, None, None
         phase = None
         failed_transport = None
+        failure = None
         finish = None
         done = False
         deferred = False
@@ -488,13 +565,14 @@ class ProviderModel:
             if live:
                 # The HTTP owner checks this even during a blocking read. SSE
                 # comments and reasoning deltas must not renew the first-text budget.
-                deadline = started + self.timeout
+                limit = self.timeout if self.service['protocol'] == 'mlx' else min(self.timeout, self.LIVE_FIRST_TEXT_S)
+                deadline = started + limit
                 stall_timeout = getattr(self, 'body_stall_timeout', self.LIVE_BODY_STALL_TIMEOUT_S)
                 def check_progress():
                     now = monotonic()
                     if first_text_ms is None:
                         if now >= deadline:
-                            raise self._timeout('first_text')
+                            raise self._timeout('first_text', timeout=limit)
                     elif last_text_at is not None and now - last_text_at >= stall_timeout:
                         raise self._timeout('body_stall', timeout=stall_timeout)
                 payload.check_progress = check_progress
@@ -540,6 +618,7 @@ class ProviderModel:
             from jshi.subject.cancellation import TurnCancelled
             error = 'cancelled' if isinstance(exc, (GeneratorExit, TurnCancelled)) else type(exc).__name__
             phase = getattr(exc, 'phase', 'response_body' if response is not None else 'connection_or_headers')
+            failure = exc
             failed_transport = getattr(exc, 'transport', None)
             if isinstance(exc, LocalQueueBusy):
                 phase, queue_ms = 'local_queue', exc.elapsed_ms
@@ -550,7 +629,7 @@ class ProviderModel:
             if not deferred:
                 self._log(started, response, purpose=request.purpose, stream=True, usage=usage, timings=timings, error=error, first_text_ms=first_text_ms, queue_ms=queue_ms, response_format=options.get('response_format'),
                           error_phase=phase if error != 'cancelled' else None, failed_transport=failed_transport,
-                          finish_reason=finish)
+                          finish_reason=finish, failure=failure)
 
 
 def _model_name(model):

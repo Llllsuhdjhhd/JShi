@@ -22,7 +22,7 @@ class EvidenceModules:
         self.modules = dict(modules)
 
     def analyze(self, image, frame, captured, *, subject, detections=(), track_view=None, raw_person_count=None,
-                view_changed=False, compare_only=False):
+                view_changed=False, compare_only=False, face_views=None):
         def run(name, module):
             try:
                 import inspect
@@ -35,6 +35,7 @@ class EvidenceModules:
                 if 'raw_person_count' in parameters: kwargs['raw_person_count'] = raw_person_count
                 if 'view_changed' in parameters: kwargs['view_changed'] = view_changed
                 if 'compare_only' in parameters: kwargs['compare_only'] = compare_only
+                if name == 'face' and 'face_views' in parameters: kwargs['face_views'] = face_views
                 value = module.analyze(image, **kwargs)
                 status = value.pop('_status', 'completed') if isinstance(value, dict) else 'completed'
                 return asdict(VisualEvidence(name, frame, captured, status, value, time()))

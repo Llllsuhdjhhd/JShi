@@ -84,11 +84,16 @@ def archive_room(db, subject, visuals, home):
 
 
 def _uninterrupted(db, subject, view, ref):
+    times = sorted((ref['captured'], view['captured']))
+    scope = (subject, view['session'], *times)
     return not db.execute("""select 1 from field_place_segments
         where subject=? and session=? and started>? and started<=?
-          and reason not in ('视角中断','现场自述') limit 1""",
-        (subject, view['session'], min(ref['captured'], view['captured']),
-         max(ref['captured'], view['captured']))).fetchone()
+          and reason not in ('视角中断','现场自述')
+        union all select 1 from field_place_visits v
+        left join field_place_statements s on s.subject=v.subject and s.input_id=v.last_input
+        where v.subject=? and v.session=? and v.confirmed_at>? and v.confirmed_at<=?
+          and (v.boundary or v.conflict<>'' or s.other=1 and s.target not in (?,?))
+        limit 1""", (*scope,*scope,ref['input_id'],view['input_id'])).fetchone()
 
 
 def _independent(db, subject, view):
@@ -110,8 +115,7 @@ def prepare_growth(db, subject, ids):
         if pair:
             room, origin = pair
             ref = observation(db, subject, origin)
-            if (_independent(db, subject, ref)
-                    and view['captured'] - ref['captured'] <= 24):
+            if _independent(db, subject, ref):
                 return ident, origin, room, segments.owner(db, subject, origin)['revision']
     return None
 

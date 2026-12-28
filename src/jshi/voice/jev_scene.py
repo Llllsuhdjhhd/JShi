@@ -553,9 +553,9 @@ class JEVSceneWriter:
                   if writers else nullcontext()):
                 raw = self.model.generate(request).text
         except Exception as exc:
-            from .jev_errors import failure_details
+            from .jev_errors import failure_details, local_cooldown_status
             snapshot['failure'] = failure_details(exc, 'model_call')
-            if (getattr(exc, 'status', None) or getattr(exc, 'code', None)) in {401, 402, 403}:
+            if local_cooldown_status(exc):
                 self._unavailable_until = monotonic() + 60
             raise
         snapshot["model_raw"] = raw

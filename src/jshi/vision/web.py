@@ -317,14 +317,20 @@ def install_vision(app, process, subject_id, deliver, *, captures, record_presen
                 raise web.HTTPBadRequest(text='档位无效')
             await asyncio.to_thread(vision.store.set_archive_tier, subject_id, kind, owner, tier)
             tiers[kind,owner] = tier
-        entries = [dict(kind=k,owner=v,label=label,tier=tiers.get((k,v),'ordinary')) for k,v,label in owners]
         pictures, findings = [], []
+        portrait_usage = None
         if (kind, owner) in {(k,v) for k,v,_ in owners}:
-            from .archive import photo_date
+            from .archive import IMPORTANT_ONLY, photo_date
             cards, findings = await asyncio.to_thread(vision.archive_experience.read, subject_id, kind, owner, wait=True)
-            important = tiers.get((kind,owner)) == 'important'
+            # The tier can change while the background archive review runs.
+            important = kind == 'person' and await asyncio.to_thread(vision.store.important_person, subject_id, owner)
+            if kind == 'person':
+                from jshi.recognition.photos import PersonPhotos
+                tiers[kind, owner] = 'important' if important else 'ordinary'
+                photos = PersonPhotos(vision.store.root.parent)
+                portrait_usage = await asyncio.to_thread(photos.usage, subject_id, owner)
             for card in cards:
-                if card['kind']=='候选参考照' and not important:
+                if card['kind'] in IMPORTANT_ONLY and not important:
                     continue
                 if card['key'].startswith('portrait:'):
                     url = '/api/vision/portrait/'+quote(owner,safe='')+'/'+card['key'].removeprefix('portrait:')
@@ -333,13 +339,22 @@ def install_vision(app, process, subject_id, deliver, *, captures, record_presen
                 pictures.append(dict(key=card['key'],url=url,label=card['kind'],captured=card['captured'],
                                      time_label=photo_date(card['captured']),
                                      description=card.get('archive_description') or card['description']))
-        return web.json_response(dict(entries=entries,pictures=pictures,findings=findings))
+        entries = [dict(kind=k,owner=v,label=label,tier=tiers.get((k,v),'ordinary')) for k,v,label in owners]
+        result = dict(entries=entries, pictures=pictures, findings=findings)
+        if portrait_usage is not None:
+            result['portrait_usage'] = portrait_usage
+        return web.json_response(result, headers={'Cache-Control':'no-store'})
 
 
     async def portrait(request):
         from jshi.recognition.photos import PersonPhotos
         photos = PersonPhotos(vision.store.root.parent)
-        image = await asyncio.to_thread(photos.image,subject_id,request.match_info['owner'],request.match_info['photo'])
+        owner = request.match_info['owner']
+        # A link from a previous view must respect a subsequent downgrade.
+        photo = request.match_info['photo']
+        image = await asyncio.to_thread(photos.image, subject_id, owner, photo, include_track_context=False)
+        if not image and await asyncio.to_thread(vision.store.important_person, subject_id, owner):
+            image = await asyncio.to_thread(photos.image, subject_id, owner, photo)
         if not image:
             raise web.HTTPNotFound()
         return web.Response(body=image,content_type='image/jpeg',headers={'Cache-Control':'no-store'})

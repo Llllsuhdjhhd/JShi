@@ -9,7 +9,7 @@ from time import time
 
 from jshi.core import params
 from jshi.models.mlx_scheduler import LocalQueueBusy, background_scope
-from . import budget, field_batch, field_experience, field_journal as journal, field_tracks, field_watches, place_segments
+from . import budget, field_batch, field_experience, field_journal as journal, field_tracks, field_watches, place_learning, place_segments
 
 EXPERIENCE_IDLE_SECONDS = 25.0
 # During a long conversation, issue at most one ordinary background batch
@@ -444,6 +444,7 @@ class EnvironmentField(FieldInbox):
         self.session_for_time, self.on_error = session_for_time, on_error
         self.closed = False
         self.threads = []
+        self.field_retry = 0
         self.review_retry = 0
         self.experience_failures = 0
         self._anchor_check = {}
@@ -533,7 +534,10 @@ class EnvironmentField(FieldInbox):
             dispatch = None
             error = None
             try:
-                if kind == 'experience':
+                if kind == 'place_learning':
+                    with background_scope(None, queue_wait=0):
+                        place_learning.process(self.store, subject, rows[0], ask=self.ask)
+                elif kind == 'experience':
                     # A live request may have arrived since review selection.
                     # Archive only in a free MLX slot; never queue ahead of it.
                     with background_scope(None, queue_wait=0):
@@ -580,7 +584,10 @@ class EnvironmentField(FieldInbox):
                         self._settle(subject, rows)
             except Exception as exc:
                 error = str(exc)[:240]
-                if kind == 'experience':
+                if kind == 'place_learning':
+                    with self.store._transaction(write=True) as db:
+                        place_learning.failed(db, rows[0], time())
+                elif kind == 'experience':
                     if isinstance(exc, LocalQueueBusy):
                         self.review_retry = time() + 10
                     else:
@@ -590,6 +597,20 @@ class EnvironmentField(FieldInbox):
                         # completed review (including explicit rejections) owns its cursor.
                 elif kind == 'portrait':
                     self.review_retry = time() + 30
+                elif getattr(exc, 'status', None) == 402:
+                    # Billing is independent of content. Keep the original group
+                    # pending without consuming the three bad-input attempts.
+                    now = time()
+                    pause = now + max(1, getattr(exc, 'retry_after', 60))
+                    if lane == 'field':
+                        self.field_retry = pause
+                    ids = [i for r in rows for i in r.get('members', [r['id']])]
+                    with self.store._transaction(write=True) as db:
+                        db.execute(
+                            """update field_inputs set retry=?,last_error=? where done=0 and id in
+                            (select value from json_each(?))""",
+                            (pause, error, journal.pack(ids)),
+                        )
                 elif isinstance(exc, LocalQueueBusy):
                     # No inference failed. Back off only this batch, leaving
                     # new urgent evidence and corrections immediately eligible.
@@ -693,6 +714,11 @@ class EnvironmentField(FieldInbox):
     def _next(self, lane):
         now = time()
         if lane == 'field':
+            if (retry := getattr(self, 'field_retry', 0)) > now:
+                with self.store._transaction() as db:
+                    if job := field_tracks.local_during_outage(db, now):
+                        return job, None
+                return None, retry - now
             with self.store._transaction(write=True) as db:
                 self.prune_stale(db, now)
         needs_watch_maintenance = False
@@ -709,6 +735,15 @@ class EnvironmentField(FieldInbox):
                 if row:
                     return ('slow', row['subject'], [dict(row)]), None
             if lane == 'review':
+                # Independent of cloud review. An optional pan review never
+                # waits for a busy camera slot and can resume after a restart.
+                if sample := place_learning.pending(db):
+                    return ('place_learning', sample[0], [sample[1]]), None
+                retry_at = db.execute("""select min(retry) from (
+                    select min(retry) as retry from field_place_sweeps union all
+                    select min(retry) from field_place_learning)""").fetchone()[0]
+                if retry_at:
+                    delay = max(.05, retry_at-now)
                 watch_row = db.execute(
                     "select min(case when status=? and due_at is not null then due_at end) as next_due,"
                     "min(expires_at) as min_exp from field_watches where status in (?,?)",
@@ -867,7 +902,52 @@ class EnvironmentField(FieldInbox):
             logging.getLogger(__name__).warning('field_watches evaluation failed', exc_info=True)
             return (False, False)
 
+    def _restore_originals(self, subject, session, batch, metas, latest):
+        # Restore evidence before the first recognition, even when the field
+        # organizer subsequently times out. Do not wait for a second sighting.
+        if not self.original:
+            return
+        from . import place_resolution, place_admission
+        with self.store._transaction() as db:
+            missing_obs = [
+                r[0]
+                for r in db.execute(
+                    """select distinct o.frame from field_place_observations o
+                       where o.subject=? and o.session=? and o.captured>=?
+                         and o.frame<>'' and not exists(
+                             select 1 from field_frames f join field_pixels p on p.hash=f.hash
+                             where f.subject=o.subject and f.frame=o.frame
+                         )
+                       order by o.captured desc limit 32""",
+                    (subject, session, latest - 120),
+                )
+            ]
+            batch_frames = [
+                ref
+                for row, m in zip(batch.values(), metas.values())
+                for ref in (m.get('sample_frame'), *(m.get('evidence') or ()))
+                if row['source'] in ('快看', '慢看', '固定场景', '人物') and isinstance(ref, str) and ref
+            ]
+            # Avoid scanning old sessions every turn or reading the camera
+            # store while holding the writer lock. The save rechecks withdrawal.
+            if (self._anchor_check.get(subject) != session
+                    and any(r['source']=='慢看' for r in batch.values())):
+                missing_obs.extend(place_resolution.missing_anchors(db, subject))
+                self._anchor_check[subject] = session
+            recovered = journal.fetch_missing(db, subject, [*batch_frames, *missing_obs], self.original)
+        if recovered:
+            with self.store._transaction(write=True) as wdb:
+                journal.save_pixels(wdb, subject, recovered)
+                place_admission.arrivals(wdb, subject, recovered, session=session)
+
     def _settle(self, subject, rows):
+        if len(rows) == 1 and rows[0].get('local_presence'):
+            if field_tracks.settle_local_presence(self.store, rows[0], time()) and self.on_commit:
+                try:
+                    self.on_commit(subject, rows[0]['session'])
+                except Exception:
+                    logging.getLogger(__name__).warning('Local presence callback failed', exc_info=True)
+            return
         if all(r['source'] == '人物' and field_tracks.anonymous(json.loads(r['meta'])) for r in rows):
             result = field_tracks.settle(self.store, subject, rows, self.ask)
             session = rows[0]['session']
@@ -886,6 +966,8 @@ class EnvironmentField(FieldInbox):
         from .place_recall import recognize
         from . import field_continuity as continuity
 
+        latest = max(r['captured'] for r in rows)
+        self._restore_originals(subject, session, batch, metas, latest)
         verified = {}
         # One shared queue deadline for optional comparisons, even when a camera
         # move produced several frames. Do not retry a busy GPU for every frame.
@@ -907,9 +989,7 @@ class EnvironmentField(FieldInbox):
                         busy = True
                 m.update(verified.get(identity, {'place_recall': 'busy'}))
                 batch[key] = {**row, 'meta': journal.pack(m)}
-        latest = max(r['captured'] for r in rows)
-        from . import place_grounding, place_resolution
-        recovered = {}
+        from . import place_grounding
         with self.store._transaction() as db:
             base = journal.version(db, subject)
             facts = journal.facts(db, subject, session)
@@ -960,42 +1040,6 @@ class EnvironmentField(FieldInbox):
                         if r['session_id'] == session and r.get('value')
                     }
                 )
-            if self.original:
-                missing_obs = [
-                    r[0]
-                    for r in db.execute(
-                        """select distinct o.frame from field_place_observations o
-                           where o.subject=? and o.session=? and o.captured>=?
-                             and o.frame<>'' and not exists(
-                                 select 1 from field_frames f join field_pixels p on p.hash=f.hash
-                                 where f.subject=o.subject and f.frame=o.frame
-                             )
-                           order by o.captured desc limit 32""",
-                        (subject, session, latest - 120),
-                    )
-                ]
-                batch_frames = [
-                    ref
-                    for row, m in zip(batch.values(), metas.values())
-                    for ref in (m.get('sample_frame'), *(m.get('evidence') or ()))
-                    if row['source'] in ('快看', '慢看', '固定场景', '人物') and isinstance(ref, str) and ref
-                ]
-                # Avoid scanning old sessions every turn or reading the camera
-                # store while holding the writer lock. The save rechecks withdrawal.
-                if (self._anchor_check.get(subject) != session
-                        and any(r['source']=='慢看' for r in batch.values())):
-                    missing_obs.extend(place_resolution.missing_anchors(db, subject))
-                    self._anchor_check[subject] = session
-                recovered = journal.fetch_missing(db, subject, [*batch_frames, *missing_obs], self.original)
-        if recovered:
-            with self.store._transaction(write=True) as wdb:
-                journal.save_pixels(wdb, subject, recovered)
-        # Backfill commits on another connection. Start a fresh snapshot so
-        # the pointing proof includes the pixels just restored.
-        with self.store._transaction() as db:
-            growth = place_resolution.prepare_growth(db, subject, [
-                r['id'] for r in batch.values() if r['source'] == '慢看' and not r.get('carry')
-            ][-1:])
             pointing = place_grounding.prepare(db, subject, session, batch)
         # The organizer pulls trajectories as of the observation, even between scheduled updates.
         paths = {}
@@ -1155,7 +1199,7 @@ class EnvironmentField(FieldInbox):
         material = {'旧场': old_field, '新材料': evidence}
         claims = {}
         if pointing and (prior_views := pointing.describe(evidence, latest)):
-            material['较早单图（只供回指）'] = prior_views
+            material['较早单图（供回指或核对环看）'] = prior_views
         material['环境场字数'] = budget.field_budget_summary(old_field, field_limit)
         material['近半小时变化'] = period
         if fulfilled:
@@ -1248,6 +1292,11 @@ class EnvironmentField(FieldInbox):
         ):
             self._first_view(batch, answer)
 
+        if pointing and any(c.get('指向') in ('眼前','回指') for c in claims.values()):
+            from . import place_concept
+            place_concept.check(self.store, subject, batch, pointing, claims, self.ask)
+            with self.store._transaction() as db:
+                place_grounding.prepare_walks(db, subject, batch, pointing, claims)
         committed = False
         labels = {
             owner: name.strip()
@@ -1264,7 +1313,7 @@ class EnvironmentField(FieldInbox):
                 journal.save_pixels(db, subject, path_images)
                 if path_images:
                     from . import place_admission
-                    place_admission.arrivals(db, subject, path_images)
+                    place_admission.arrivals(db, subject, path_images, session=session)
                 for key, meta in metas.items():
                     db.execute(
                         'update field_inputs set meta=? where id=?', (journal.pack(meta), batch[key]['id'])
@@ -1276,10 +1325,6 @@ class EnvironmentField(FieldInbox):
                 ))
                 if committed:
                     from . import place_segments
-                    if growth:
-                        recognized = next((metas[k].get('recognized_unit') for k, r in batch.items()
-                                           if r['id'] == growth[0]), '')
-                        place_resolution.grow(db, subject, growth, recognized=recognized)
                     for key, meta in metas.items():
                         if meta.get('recognized_unit') and not batch[key].get('carry'):
                             place_segments.recognize(db, subject, batch[key]['id'], meta['recognized_unit'])

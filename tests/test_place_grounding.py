@@ -10,7 +10,7 @@ from tests.test_place_recall_independence import picture
 
 def finding(words, scope='眼前', noun='房间', name='', home='沿用', relation='本处',
             code='无', terms=(), key='E1', naming=None):
-    return {'发言':key, '原话':words, '换处原话':words if relation == '另一处' else '', '指向':scope, '场所名词':noun, '称呼':name, '住宅':home,
+    return {'发言':key, '原话':words, '换处原话':'句1' if relation == '另一处' else '', '指向':scope, '场所名词':noun, '称呼':name, '住宅':home,
             '称呼作用': naming or ('名称' if name else '无'), '关系':relation, '回指图':code, '参照词':list(terms)}
 
 
@@ -65,11 +65,106 @@ def test_first_picture_and_containment_from_spoken_words(live):
     words = '这个是另外一个小房间。'
     tell(live, 7, words)
     submit(live, finding(words, relation='另一处'))
+    material, schema = live.calls[-1]
+    assert material['新材料']['E1']['原描述'] == words
+    branches = schema['schema']['properties']['地点指认']['properties']['E1']['anyOf']
+    assert branches[1]['properties']['换处原话']['enum'] == ['', '句1']
     with live.store._transaction() as db:
         b = field_places.current_visit(db,'stone','s',7)
         assert b['home']==a['home'] and b['room']!=a['room']
         assert field_places.different(db, 'stone',a['room'],b['room'])
         assert place_segments.owner(db,'stone',second)['room']==b['room']
+
+
+@pytest.mark.parametrize('relation', ['本处', '仅住宅'])
+def test_model_repeating_the_household_noun_does_not_create_a_child_home(live, relation):
+    target = see(live, 1)
+    tell(live, 2, '这是我家呀。')
+    submit(live, finding('这是我家呀。', noun='家', relation=relation, home='本人家'))
+    with live.store._transaction() as db:
+        owner = place_segments.owner(db, 'stone', target)
+        assert owner['home'] and not owner['room']
+        assert db.execute("select count(*) from field_profiles where kind='place'").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize('scope,words', [
+    ('指物', '壁橱的'), ('指物', '这个是一壁橱'), ('指物', '这是检票机。'),
+    ('计划或邀请', '那我带你去看一下另一个房间，好不好？'),
+    ('描述或提问', '壁橱看到了没有？'), ('描述或提问', '这间房间有点乱。')
+])
+def test_object_or_description_cannot_become_a_visit_even_with_stray_fields(live, scope, words):
+    target = see(live, 1)
+    tell(live, 2, words)
+    submit(live, finding(words, scope=scope, noun=words, name=words))
+    with live.store._transaction() as db:
+        assert not place_segments.owner(db, 'stone', target)['room']
+        assert not db.execute("select 1 from field_profiles where kind='place'").fetchone()
+        decision = json.loads(db.execute("select meta from field_inputs where captured=2").fetchone()[0])['place_decision']
+        assert decision['scope'] == '无指认' and decision['reason'] == scope
+
+
+def test_change_reference_on_a_current_place_does_not_turn_an_invitation_into_a_visit(live):
+    target = see(live, 1)
+    tell(live, 2, '那我带你去看一下另一个房间，好不好？')
+    submit(live, dict(finding('那我带你去看一下另一个房间'), 换处原话='句1'))
+    with live.store._transaction() as db:
+        assert not place_segments.owner(db, 'stone', target)['room']
+        assert not db.execute('select 1 from field_place_visits').fetchone()
+
+
+def test_ambiguous_request_cannot_replace_the_previous_clear_assertion(live):
+    target = see(live, 1)
+    tell(live, 2, '这是你现在所在的展厅。')
+    tell(live, 3, '我加了一个展厅，请记住。')
+    submit(live, finding('这是你现在所在的展厅。', noun='展厅'),
+           finding('我加了一个展厅，请记住。', scope='待核', noun='展厅', key='E2'))
+    with live.store._transaction() as db:
+        assert place_segments.owner(db, 'stone', target)['room']
+        assert db.execute('select count(*) from field_place_visits').fetchone()[0] == 1
+        decision = json.loads(db.execute('select meta from field_inputs where captured=3').fetchone()[0])['place_decision']
+        assert decision['pending'] == '所指待核' and '展厅' in decision['question']
+
+
+@pytest.mark.parametrize('fault', ['none', 'other_noun', 'wrong_ref', 'terms', 'no_tour', 'not_literal',
+                                   'negation', 'other_place', 'extra_words', 'wrong_label'])
+def test_tour_can_complete_a_paused_quote_only_against_the_same_current_original(live, fault):
+    see(live, 1, independent_view=True)
+    target = see(live, 3, marker=2, independent_view=True)
+    noun = '展厅' if fault == 'other_noun' else '小房间'
+    head = '就这个不是一个，' if fault == 'negation' else '就这个是一个，'
+    middle = {'other_place':'隔壁的', 'extra_words':'一个藏品丰富的'}.get(fault, '一个') + noun + '嘛？'
+    end = '我带你在转到房间转一圈看一下。'
+    tell(live, 4, head+middle+end)
+    claim = finding(head, noun=noun, name='其他称呼' if fault == 'wrong_label' else noun,
+                    code='景2' if fault == 'wrong_ref' else '景1', terms=['参照'] if fault == 'terms' else [])
+    submit(live, dict(claim, 环看原话={'no_tour':'', 'not_literal':'带着你转了一圈'}.get(fault, end)))
+    with live.store._transaction() as db:
+        owner = place_segments.owner(db, 'stone', target)
+        assert bool(owner['room']) == (fault in ('none', 'other_noun'))
+        if owner['room']:
+            unit = field_places.unit(db, 'stone', owner['room'])
+            assert unit['category'] == noun and not unit['name']
+            meta = json.loads(db.execute('select meta from field_inputs where captured=4').fetchone()[0])
+            assert meta['place_decision']['quote'] == head+middle
+
+
+@pytest.mark.parametrize('code,accepted', [
+    ('句2', True), ('句1', False), ('句9', False), ('另外的', False), ('', False)
+])
+def test_change_reference_must_point_to_a_whole_clause_of_this_statement(live, code, accepted):
+    see(live, 1)
+    tell(live, 2, '这是一个展厅。')
+    submit(live, finding('这是一个展厅', noun='展厅'))
+    target = see(live, 3, marker=2)
+    words = '刚才是路过，眼前是另外一个展厅。'
+    tell(live, 4, words)
+    submit(live, dict(finding('眼前是另外一个展厅', noun='展厅', relation='另一处'), 换处原话=code))
+    material, schema = live.calls[-1]
+    assert material['新材料']['E1']['原描述'] == {'句1':'刚才是路过，', '句2':'眼前是另外一个展厅。'}
+    assert '展厅' not in json.dumps(schema, ensure_ascii=False)
+    with live.store._transaction() as db:
+        assert bool(place_segments.owner(db, 'stone', target)['room']) == accepted
+        assert bool(db.execute("select 1 from field_place_statements where other=1").fetchone()) == accepted
 
 
 @pytest.mark.parametrize('case',['no_model_finding','speaker','quote','mention','missing_receipt','wrong_label','person'])
@@ -140,7 +235,7 @@ def test_continuous_pan_can_separate_two_nouns_without_carrying_furniture(live):
     submit(live, finding('另一个房间', relation='另一处'))
     hall = see(live, 5, '白色书架', place_relation='same')
     tell(live, 6, '然后这个是一个走廊，一个书架。')
-    submit(live, finding('这个是一个走廊', noun='走廊', name='走廊', relation='另一处'))
+    submit(live, finding('然后这个是一个走廊', noun='走廊', name='走廊', relation='另一处'))
     with live.store._transaction() as db:
         a, b, c = [place_segments.owner(db, 'stone', k) for k in (first, second, hall)]
         assert a['home'] == b['home'] == c['home'] and a['home']

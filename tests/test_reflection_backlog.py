@@ -75,6 +75,11 @@ def test_failed_item_is_deferred_without_holding_other_work(store):
     reopened = ReflectionMemoryStore(store.path)
     assert read_backlog(store.path, 's', now=now)['blocked'] == {'retry_exhausted': 1}
     assert reopened.next_recall('s', now=now)['run_id'] == 'second'
+    # Force admits exhausted work, but does not let it block a healthy task.
+    healthy = reopened.next_recall('s', now=now, force=True)
+    assert healthy['run_id'] == 'second'
+    assert finish(reopened, healthy)
+    assert reopened.next_recall('s', now=now) is None
     assert reopened.next_recall('s', now=now, force=True)['run_id'] == 'first'
     reopened.link_delivery('activity-first', 'sent')
     assert reopened.next_recall('s', now=now)['retry_count'] == 0

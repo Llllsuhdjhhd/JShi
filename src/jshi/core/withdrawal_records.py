@@ -22,6 +22,14 @@ _CONTENT = {'segment', 'history', 'memory', 'insight', 'experience'}
 # A restored database can supply triggers of its own. Permit only the complete
 # housekeeping statements installed by this application, in their own file.
 _HOUSEKEEPING = {
+    ('person_photos.sqlite3',): {
+        'drop_portrait_context': (sqlite3.SQLITE_DELETE, 'portrait_context', (None,),
+            'CREATE TRIGGER drop_portrait_context after delete on person_photo_history '
+            'begin delete from portrait_context where id=old.id; end'),
+        'drop_portrait_comparison': (sqlite3.SQLITE_DELETE, 'portrait_comparisons', (None,),
+            'CREATE TRIGGER drop_portrait_comparison after delete on person_photo_history '
+            'begin delete from portrait_comparisons where id=old.id; end'),
+    },
     ('reflection_memory.sqlite3',): {
         'memory_DELETE': (sqlite3.SQLITE_INSERT, 'memory_changes', (None,),
             'CREATE TRIGGER memory_DELETE AFTER DELETE ON insights BEGIN '
@@ -314,6 +322,13 @@ class Withdrawal:
             column = 'frame' if by_frame else 'id'
             rows = db.execute(f'SELECT id,object_id,frame FROM person_photo_history WHERE subject_id=? AND {column}=?',
                               (self.subject, self.target)).fetchall()
+            if by_frame and has(db, 'portrait_context'):
+                # These candidates depend on both endpoints of the observation.
+                # Leave independently confirmed portraits of the middle frame intact.
+                rows.extend(db.execute("""SELECT h.id,h.object_id,h.frame FROM person_photo_history h
+                    JOIN portrait_context w ON h.id=w.id WHERE h.subject_id=? AND h.frame<>?
+                    AND h.basis='track_context' AND h.status='candidate'
+                    AND ? IN (w.before_frame,w.after_frame)""", (self.subject, self.target, self.target)))
             self.counts['photos'] += len(rows)
             self.found |= bool(rows)
             for ident, owner, frame in rows:

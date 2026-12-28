@@ -11,6 +11,16 @@ class JEVCooldownError(RuntimeError):
     pass
 
 
+def local_cooldown_status(exc):
+    """Use a gate-wide pause only when routing does not own the failed account."""
+    status = getattr(exc, 'status', None) or getattr(exc, 'code', None)
+    if status == 402:
+        from jshi.models.routing import ProviderFailure
+        if isinstance(exc, ProviderFailure) and hasattr(exc, 'retry_after'):
+            return None
+    return status if status in {401, 402, 403} else None
+
+
 def failure_details(exc, phase='internal'):
     status = getattr(exc, 'status', None) or getattr(exc, 'code', None)
     if status in (401, 403):

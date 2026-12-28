@@ -41,7 +41,8 @@ def test_manifest_checks_membership_metadata_and_photo_bytes(tmp_path):
 
 
 @pytest.mark.parametrize('mode', ['fast', 'independent', 'normal', 'series', 'without-overlap', 'uncached-series'])
-def test_new_gallery_and_comparison_per_round_without_gallery_growth(tmp_path, mode):
+@pytest.mark.parametrize('confirmed', [False, True])
+def test_new_gallery_and_comparison_per_round_without_gallery_growth(tmp_path, mode, confirmed):
     data = load_manifest(fixture_manifest(tmp_path))
     calls = []
 
@@ -52,7 +53,8 @@ def test_new_gallery_and_comparison_per_round_without_gallery_growth(tmp_path, m
         return {'首图范围': '室内', '证据判断': '支持', '支持与反证': '两处外框位置相同', '所在': 'L1'}
 
     for _ in range(2):
-        results = list(replay(data, decide, mode=mode))
+        results = list(replay(data, decide, mode=mode, confirmed_gallery=confirmed))
+        assert all(r['confirmed_gallery'] is confirmed for r in results)
         assert all(r['mode'] == mode and not r['paired'] for r in results)
         assert [(r['i'], r['pred']) for r in results] == [(1, 'A'), (2, 'A')]
     assert len(calls) == 4

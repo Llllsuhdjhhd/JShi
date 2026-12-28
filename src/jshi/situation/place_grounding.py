@@ -2,32 +2,42 @@
 
 from dataclasses import dataclass
 import json
+import re
 
 from . import field_journal as journal, field_places as places, place_dialogue, place_evidence, place_resolution, place_segments as segments
+from . import place_walkthrough
+from .field_protocol import speech_clauses
 from .place_read import independent_view
 
 
 POINTING = (
-    '【地点指认】先按新材料中有发言归属的每个E号，判断对方是否正在告诉你一处实际地点是什么。'
+    '【地点指认】按地点指认栏列出的每个E号，判断对方是否正在告诉你一处实际地点是什么。'
+    '发言归属待核也照原话判断，只留作待确认材料，不猜是谁的家。'
     '这是听懂对方的说明，无须先靠画面猜中地点。即使后续环境操作选不写，这一步也要填。'
-    '同一人连续说话会被分成几条。标有“接续前句”时合起来理解，逐条只引用本条原话。说明已经搬到新地方、正在展示所在的一个房间，即使没起名字也算地点指认。'
-    '例如“我带你到了一个新的地方”接“这就是你所在的屋子”，前句眼前另一处，换处原话“带你到了一个新的地方”，后句眼前本处，场所名词“屋子”。'
-    '先排除没有介绍地方的句子。“这个屋子有点暗”“这房间见过没”“带你去看其他地方”都是无指认，不能把指示词后提到的房间当成一次命名或确认。'
-    '普通问话、打算、假设、介绍物件或描述房间整洁程度填{"指向":"无指认"}，只提到别处而没指认画面填{"指向":"仅提及"}。'
+    '先辨别在指哪里还是在指什么。单指家具、设备、门板等物件或局部，哪怕说“这是”、带位置或未说完（如“这个是个柜子”“衣橱的…”），填{"指向":"指物"}。'
+    '先通读本条所有分句，判断目的地是否已到。提议去看别处、征求同意、假设或仅安排接下来去哪，填{"指向":"计划或邀请"}。'
+    '如“我带你去看看另一个展厅，行吗？”只是在邀请，不能截去后半句当成到达。'
+    '只问认不认识、看没看到，或只形容明暗、整洁、像什么，填{"指向":"描述或提问"}。只提别处填{"指向":"仅提及"}，其他无指认填{"指向":"无指认"}。'
+    '明确说眼前是匠石现在所在、被放置或被带看的场所，即使已经说过、未命名或要求记住，仍选眼前。'
+    '同一人连续说明要合起来理解，尤其标有“接续前句”时。逐条只引本条。例如“带你到了一个新的地方”接“这就是放你设备的那间屋子”，前句眼前另一处，后句眼前本处。'
+    '要求记住具体场所却指代有歧义时，仅将该句指向填待核，保留要求原话与场所名词。不把转写不清的字猜成“家”或另一处。'
     '介绍正在展示的地方选眼前，回指图必须为无，参照词为空数组。只摘眼前这段，不把路过的地方写进来。直接回答所附已播地点问题选回答已播问题。'
     '先前看过的地方叫什么、移过镜头前那里是哪，均选回指，尤其是眼前取景为无时。同一观察段多图可选证据最全的一张；参照词只列原话和该图文字一字不差共有的具体特征，'
     '近义但用字不同的词不要列。较早单图不代表现在。确实指认了地方但无法判断所指时才选待核。'
     '原话逐字摘录完整断言，保留否定和指向；口语停顿、语气词和句末追问不取消前面明确的说明。'
     '无画面只确认家或离家选口述住宅。住宅明确是说话人的家填本人家，未说且在继续参观填沿用，明确否认或离开选离开或否认。'
     '仅住宅用于只介绍家。本处是介绍当前地点，明确承接旧地点用同一处。观察段只代表取景，镜头转向、出现新物件或称呼改变都不证明换了房间。'
-    '“有点像个杂物间”只是形容，填{"指向":"无指认"}，不命名。只在原话明确转到另一处时选另一处，换处原话逐字摘出表明转场的短语，不能只填地名，其他关系填空串。'
-    '“现在带你到另外一个房间了，刚刚只是路过洗手台”指眼前另一处房间，换处原话为“带你到另外一个房间了”，洗手台是路过的地方。不能确定是否换处时选待核。'
+    '有环看字段时，对方明确说明已经或正在环看同一场所（如“我带你转一圈看一下”）才逐字摘取本句的环看原话。'
+    '同室补图从较早单图选本次环看中同一场所不同方向的互补景号，优先尽量覆盖不同固定参照和布局，最多四张。无合格图时仍保留环看原话，补图填空数组。'
+    '只看明确覆盖的这一圈，不选路过处、隔门所见、换处前、未来计划或仅因时间接近的画面。无环看则填空串与空数组。'
+    '另一处仅限明确已换处或直接指认不同场所。换处原话只填本条原描述中的分句代号，单句用句1。原话须含所选完整分句，不能只选地名。其他关系填空串。'
+    '“这里是另一间展厅”“现在已经带你到另外一个房间了，刚刚只是路过洗手台”都已指认新处，填“指向”眼前、“关系”另一处、“换处原话”句1。洗手台是路过的地方。换处存疑选待核。'
     '用户明确纠正某区域不算独立房间（如“洗手台在过道边上，这不算一个房间”）时选非独立房间，场所名词填被否定的区域词（如洗手台/卫浴区），称呼留空、称呼作用无。'
     '场所名词摘录能独立指认的地方，人、墙和家具不算。地方、房间、屋子等泛称只填场所名词，称呼留空、称呼作用无。功能名、特定描述可以是名称，别名和更正须明确。'
     '例如回答已播问题“这算我家的一间屋子呢”填'
     '{"指向":"回答已播问题","原话":"这算我家的一间屋子呢","回指图":"无","参照词":[],"住宅":"本人家","关系":"本处","换处原话":"","场所名词":"屋子","称呼":"","称呼作用":"无"}。'
     '带看时“接下来这儿是厨房，边上有锅”填'
-    '{"指向":"眼前","原话":"接下来这儿是厨房，边上有锅","回指图":"无","参照词":[],"住宅":"沿用","关系":"另一处","换处原话":"接下来这儿","场所名词":"厨房","称呼":"厨房","称呼作用":"名称"}。'
+    '{"指向":"眼前","原话":"接下来这儿是厨房","回指图":"无","参照词":[],"住宅":"沿用","关系":"另一处","换处原话":"句1","场所名词":"厨房","称呼":"厨房","称呼作用":"名称"}。'
     '“刚才有鱼缸的那边是餐厅”若景2有鱼缸，填'
     '{"指向":"回指","原话":"刚才有鱼缸的那边是餐厅","回指图":"景2","参照词":["鱼缸"],"住宅":"沿用","关系":"本处","换处原话":"","场所名词":"餐厅","称呼":"餐厅","称呼作用":"名称"}。'
 )
@@ -40,6 +50,8 @@ class Context:
 
     def describe(self, evidence, latest):
         for key, state in self.speakers.items():
+            if len(state['clauses']) > 1:
+                evidence[key]['原描述'] = state['clauses']
             if q := state['question']:
                 evidence[key]['已播地点问题'] = q['words']
                 if q['prefix']:
@@ -70,14 +82,22 @@ def prepare(db, subject, session, batch):
         speaker = journal.statement_speaker(meta)
         # A recent speaker or a partial face can guide the conversation,
         # but cannot authorize a home binding, correction or archive write.
-        if not speaker or speaker.startswith(('scene:', 'input:')) or not meta.get('speaker_words'):
+        if speaker.startswith(('scene:', 'input:')) or not meta.get('speaker_words'):
             continue
         at = row['captured']
         segment = segments.active(db, subject, session, at)
-        question = _pending(db, row, speaker, segment)
         current = segment and segments.last_view(db, subject, segment['id'], at)
         if current and at - current['captured'] > 12:
             current = None
+        if not speaker:
+            # A pending observation may prompt a question, never claim a visit.
+            if not current or not place_resolution._independent(db, subject, current):
+                continue
+            state = place_dialogue._target_state(db, subject, current['input_id'])
+            if state and state[2]:
+                speakers[key] = dict(speaker='', question=None, current=current, at=at, state=state)
+            continue
+        question = _pending(db, row, speaker, segment)
         prior = db.execute("""select v.home,v.room,v.confirmed_at,r.name,r.category from field_place_visits v
             left join field_profiles r on r.id=v.room and r.subject=v.subject and r.active=1
             where v.subject=? and v.session=? and v.speaker=? and v.confirmed_at<=?
@@ -90,11 +110,15 @@ def prepare(db, subject, session, batch):
                 description['地点'] = prior['name'] or prior['category']
                 description['距本句秒'] = round(at - prior['confirmed_at'], 1)
         speakers[key] = dict(speaker=speaker, question=question, current=current, at=at, prior=description,
+                             confirmed_at=prior and prior['confirmed_at'],
                              state=current and place_dialogue._target_state(db, subject, current['input_id']))
     if not speakers:
         return None
     keys = {row['id']: k for k, row in batch.items()}
     for key, state in speakers.items():
+        state['clauses'] = speech_clauses(journal.speaker_words(batch[key]))
+        if not state['speaker']:
+            continue
         row = batch[key]
         prev = db.execute("""select id,meta,text from field_inputs where subject=? and session=?
             and source='交谈陈述' and captured>=? and (captured,id)<(?,?)
@@ -106,6 +130,8 @@ def prepare(db, subject, session, batch):
                 state['continued'] = keys.get(prev['id']) or journal.speaker_words(prev)[-80:]
     # Only independent captions can identify a past frame. Exclude composite
     # descriptions even if their last-frame citation happens to be unique.
+    if not any(s['speaker'] for s in speakers.values()):
+        return Context(speakers, {})
     latest = max(batch[key]['captured'] for key in speakers)
     views = {}
     seen = set()
@@ -124,8 +150,13 @@ def prepare(db, subject, session, batch):
         seen.add(state[2])
         views[f'景{len(views)+1}'] = dict(ident=r['input_id'], state=state, captured=r['captured'],
                                        text=r['original'][:80], segment=r['segment'], frame=r['frame'])
-        if len(views) >= 16:
-            break
+    # A long look in one direction must not displace the other angles in
+    # a guided tour. Preserve chronological ordering and the newest picture.
+    first = {}
+    for code, view in views.items():
+        first.setdefault(view['segment'], code)
+    chosen = set(list(dict.fromkeys([*first.values(), *views]))[:16])
+    views = {f'景{n}': v for n, v in enumerate((v for k,v in views.items() if k in chosen), 1)}
     return Context(speakers, views)
 
 
@@ -146,6 +177,71 @@ def _confirmed_terms(claim, caption):
         if match and match not in confirmed and match not in (claim['场所名词'], claim['称呼']):
             confirmed.append(match)
     return confirmed
+
+
+def _household_only(claim):
+    """A repeated household concept is not a separate unit inside itself."""
+    return (claim.get('住宅') == '本人家' and claim.get('关系') in ('本处', '仅住宅')
+            and claim.get('场所名词', '').strip() in ('家', '我家', '住宅')
+            and not claim.get('称呼', '').strip())
+
+
+def _tour_quote(claim, state, ctx, words):
+    """Repair source pointers only for a model-confirmed, directly quoted tour."""
+    tour = claim.get('环看原话', '').strip()
+    noun = claim.get('场所名词', '').strip()
+    quote = claim.get('原话', '').strip()
+    if (not state['speaker'] or not state['current'] or not state['state'] or not state['state'][2]
+            or claim.get('指向') != '眼前' or claim.get('关系') != '本处'
+            or claim.get('住宅') not in ('沿用', '无关') or claim.get('换处原话') or claim.get('参照词')
+            or not noun or not quote or quote not in words or claim.get('称呼') not in ('', noun)
+            or claim.get('称呼作用') not in ('无', '名称') or len(tour) < 4 or tour == noun or tour not in words
+            or re.search('不|没|非|别|另|换|那边|那里|那个|隔壁|之前|上一|门外|如果|假如', words)):
+        return
+    ref = ctx.views.get(claim['回指图'])
+    if claim['回指图'] != '无' and not (ref and ref['ident'] == state['current']['input_id']
+            and ref['state'] == state['state']):
+        return
+    if noun not in quote:
+        # Exactly one pause, then the noun (possibly with a repeated suffix
+        # of the fragment), immediately followed by the cited tour. Do not
+        # search later speech or infer a new name from the recovered words.
+        parts = list(state['clauses'].values())
+        if (len(parts) != 3 or not parts[0].rstrip().endswith(('，', ','))
+                or parts[0].strip().rstrip('，,') != quote.rstrip('，,')
+                or parts[2].strip().rstrip('。！？!?') != tour.rstrip('。！？!?')):
+            return
+        head = parts[0].strip().rstrip('，,')
+        tail = parts[1].strip().rstrip('，,。！？!?').rstrip('嘛呀啊呢吧')
+        repeated = tail.removesuffix(noun)
+        if not head or not tail.endswith(noun) or len(repeated) > 3 or not head.endswith(repeated):
+            return
+        claim.update(原话=parts[0]+parts[1], 称呼='', 称呼作用='无')
+    claim['回指图'] = '无'
+
+
+def prepare_walks(db, subject, batch, ctx, claims):
+    """Run pixel checks only after the organizer found an actual place statement."""
+    for key, claim in claims.items():
+        state = ctx.speakers[key]
+        view = state['current']
+        words = journal.speaker_words(batch[key])
+        _tour_quote(claim, state, ctx, words)
+        if (not state['speaker'] or not view or claim['指向']!='眼前' or _household_only(claim)
+                or claim.get('换处原话')
+                or claim.get('关系') not in ('本处','同一处') or claim.get('住宅')=='离开或否认'
+                or not claim.get('原话','').strip() or claim['原话'] not in words
+                or not state['state'] or state['state'][1] or not state['state'][2]):
+            continue
+        tour = claim.get('环看原话','').strip()
+        selected = None
+        if tour and tour in words and tour not in (claim['场所名词'],claim['称呼']):
+            selected = []
+            for code in claim.get('同室补图', ()):
+                ref = ctx.views[code]
+                if ref['state'] == place_dialogue._target_state(db,subject,ref['ident']):
+                    selected.append(ref['ident'])
+        state['walk'] = place_walkthrough.prepare(db,subject,view,selected)
 
 
 def _past(db, subject, session, row, ctx, claim, visit, speaker, name):
@@ -215,14 +311,16 @@ def _apply(db, subject, session, row, ctx, claim, committed):
     label, noun = claim['称呼'].strip(), claim['场所名词'].strip()
     if not quote or quote not in words:
         raise ValueError('缺少对应发言原话')
-    if journal.statement_speaker(meta) != speaker:
+    if not speaker or journal.statement_speaker(meta) != speaker:
         raise ValueError('缺少对应发言原话')
-    change = claim.get('换处原话', '').strip()
+    change = state['clauses'].get(claim.get('换处原话'), '').strip().rstrip('，,。！？!?；;').strip()
+    if scope == '待核':
+        raise ValueError('所指待核')
     if claim['关系'] == '另一处':
         if not change or change not in quote or change in (label, noun):
             raise ValueError(place_resolution.UNCERTAIN)
-    if scope == '待核':
-        raise ValueError('所指待核')
+    elif claim.get('换处原话'):
+        raise ValueError('换处依据与所指关系不一致')
     if ((label and label not in quote) or (noun and noun not in quote)
             or bool(label) != (claim['称呼作用'] != '无')
             or any(places.suspect(s, '', places.person_names(db, subject)) for s in (label, noun) if s)):
@@ -282,6 +380,8 @@ def _apply(db, subject, session, row, ctx, claim, committed):
     home = claim['住宅'] == '本人家'
     relation = claim['关系']
     naming = claim['称呼作用']
+    if _household_only(claim):
+        relation, noun = '仅住宅', ''
     if relation == '仅住宅':
         if not home or label or noun:
             raise ValueError('仅住宅不应包含房间')
@@ -305,11 +405,13 @@ def _apply(db, subject, session, row, ctx, claim, committed):
         raise ValueError('缺少此前确认的房间')
     if not q and meta.get('more_speech') and not noun and not home and relation != '另一处':
         raise ValueError('等待完整发言')
+    walk = state.get('walk')
+    place_walkthrough.verify(db, subject, view, walk)
     places.record_visit(db, subject, session, speaker, name, ident, at, words,
                         visit=visit, segment=segment, question=q, view=view, stated_home=home,
                         room_stated=relation != '仅住宅', other=relation == '另一处',
                         choice='same' if relation == '同一处' else '', label=label, naming=naming,
-                        repeated=True, explicit=True, category=noun or '房间')
+                        repeated=True, explicit=True, category=noun or '房间', walk=walk)
     result = db.execute('select target from field_place_statements where input_id=?', (ident,)).fetchone()
     if not result:
         raise ValueError('地点归属有冲突')
@@ -372,9 +474,20 @@ def commit(db, subject, session, batch, ctx, claims):
         if claim.get('称呼作用') == '名称' and claim.get('称呼') in ('房间', '屋子', '地方', '空间'):
             claim.update(称呼='', 称呼作用='无')
         decision = dict(scope=claim['指向'], quote=claim.get('原话',''), naming=claim.get('称呼作用','无'))
+        if claim['指向'] in ('指物', '描述或提问', '计划或邀请'):
+            decision.update(scope='无指认', reason=claim['指向'])
+            claim['指向'] = '无指认'
+        state = ctx.speakers[key]
         db.execute('savepoint pointing')
         try:
-            if claim['指向'] not in ('仅提及', '无指认'):
+            if not state['speaker'] and claim['指向'] not in ('仅提及', '无指认'):
+                decision['pending'] = '发言归属待确认'
+                view = state['current']
+                if (claim['指向'] == '眼前' and claim['关系'] in ('本处','仅住宅','同一处')
+                        and decision['quote'].strip() and decision['quote'] in journal.speaker_words(row)
+                        and state['state'] == place_dialogue._target_state(db, subject, view['input_id'])):
+                    decision.update(unconfirmed_view=view['input_id'], home_claim=claim['住宅']=='本人家')
+            elif claim['指向'] not in ('仅提及', '无指认'):
                 decision['target'] = _apply(db, subject, session, row, ctx, claim, committed)
                 if ctx.speakers[key].get('continued'):
                     db.execute('savepoint continuation')

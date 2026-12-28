@@ -28,6 +28,50 @@ SCHEMA = """
 """
 
 
+def disputed_operator_spelling(db, subject, person):
+    """Recover a clarification missed when a self-report only amended a past observation.
+
+    A written operator note can disagree with the person's later introduction.
+    Require attribution, an independently recorded field interpretation and the
+    original words. This can only open a question, never rename or link anyone.
+    """
+    latest = db.execute("""select name,at,basis from usable_spoken_names
+        where subject=? and person=? and certainty='confirmed'
+        and basis in ({}) order by at desc limit 1""".format(','.join('?' for _ in WRITTEN_OR_SPELLED)),
+        (subject, person, *WRITTEN_OR_SPELLED)).fetchone()
+    if not latest or latest[2] != 'operator_written_confirmation':
+        return ()
+    established, since, _ = latest
+    if db.execute("""select count(*) from sqlite_master where type='table'
+            and name in ('field_inputs','field_changes')""").fetchone()[0] != 2:
+        return ()
+    from .name_sound import similar_spoken_name
+    from jshi.voice.jev import explicit_name
+    rows = db.execute("""select session,captured,meta from field_inputs
+        where subject=? and json_extract(meta,'$.speaker_object')=? and captured>?
+          and source='交谈陈述' and done=1 and json_valid(meta)
+          and json_extract(meta,'$.speaker_status')='confirmed'
+        order by captured desc limit 32""", (subject, person, since))
+    for session, at, raw in rows:
+        meta = json.loads(raw)
+        label = (meta.get('owners') or {}).get(person)
+        words = meta.get('speaker_words') or ''
+        if not label or not words:
+            continue
+        heard = explicit_name(words)
+        if not heard or not similar_spoken_name(established, heard):
+            continue
+        if not db.execute("""select 1 from field_changes where subject=? and session=? and at=?
+                and owner=? and kind='人物现况' and op in ('补记当时','新增','补充','修正')
+                and instr(content,?)>0 limit 1""", (subject, session, at, label, heard)).fetchone():
+            continue
+        if heard == established:
+            return ()
+        if words.count(heard) >= 2:
+            return established, heard
+    return ()
+
+
 def refresh_spellings(db, subject, person):
     """Project this person's claims; changing one attribution can change which spelling leads."""
     from .name_sound import similar_spoken_name

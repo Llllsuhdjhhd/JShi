@@ -128,15 +128,20 @@ def duplicate(db, subject, rows, profile):
     return any(_reservation(db, subject, row, profile) == 'other' for row in rows)
 
 
-def arrivals(db, subject, frames):
+def arrivals(db, subject, frames, *, session=None):
     """Pixels may arrive after an answer. Never infer an owner from a neighbouring frame."""
     if not frames:
         return
-    for ident, in db.execute("""select input_id from field_place_observations where subject=?
+    from . import place_learning
+    for ident, captured_in in db.execute("""select input_id,session from field_place_observations where subject=?
             and frame in (select value from json_each(?))""", (subject, json.dumps(list(frames)))):
         owner = place_segments.owner(db, subject, ident)
         if owner['room'] and not owner['tentative']:
             supplement(db, subject, owner['room'], [ident])
+            if session == captured_in:
+                place_learning.queue_anchor(db, subject, ident)
+        elif session == captured_in and not owner['held']:
+            place_learning.queue_view(db, subject, ident)
 
 
 def supplement(db, subject, profile, inputs):

@@ -4,11 +4,13 @@ import json
 from dataclasses import replace
 from types import SimpleNamespace
 
+import pytest
+
 from jshi.situation import field_journal as journal, field_tracks
 from jshi.situation.field import PEOPLE
 from jshi.vision import trajectory
 from tests.test_field_speaker_attribution import engine, inputs, person, seed_visual, spoken
-from tests.test_field_tracker_measurements import _measurement
+from tests.test_field_tracker_measurements import _measurement, _settle_pending
 from tests.test_fixed_room_and_people_pipeline import _person_camera
 
 
@@ -172,3 +174,189 @@ def test_candidate_update_retracts_visual_confirmation_on_existing_card(tmp_path
     assert not recheck('OBJ-lux', 10) and not recheck('OBJ-luguang', 16)
     restored, = recheck('OBJ-lux', 16)['E1']
     assert restored['目标'] == 'F1' and restored['轨迹对应']['visual_owner'] == 'OBJ-lux'
+
+
+@pytest.mark.parametrize('change', ['echo', 'second_face', 'crossing', 'strong', 'two_raw', 'lateral'])
+def test_brief_weak_duplicate_must_not_start_a_crossing(tmp_path, change):
+    from tests.test_fixed_room_and_people_pipeline import picture
+
+    worker, submit, _ = _person_camera(tmp_path, lambda i, compare_only: hit('F1', 'A') if not i else [])
+    try:
+        first, = submit(0)
+        if change == 'second_face':
+            worker.faces.modules['face'].analyze = lambda image, subject: {'faces': [], 'multiple_faces': True}
+        body = {'class': 'person', 'track': 1, 'box': first['box'], 'confidence': .788}
+        extra = {'class': 'person', 'track': 2, 'box': [.09, .53, .39, .9], 'confidence': .23}
+        if change == 'crossing':
+            extra['box'] = [.12, .1, .4, .9]
+        if change == 'lateral':
+            extra['box'] = [.19, .53, .49, .9]
+        if change == 'strong':
+            extra['confidence'] = .67
+
+        def observe(index):
+            at = first['last_seen'] + index * 2
+            image = picture((40, 40, index))
+            frame = worker.store.add_frame('stone', image, at, 'browser', capture_id='camera')
+            item = SimpleNamespace(subject='stone', source='browser', clock={'capture_id': 'camera'},
+                                   captured=at, frame=frame, image=image)
+            worker.tracked(item, [body, extra], 2 if change == 'two_raw' else 1)
+            worker.executor.submit(lambda: None).result(timeout=2)
+            assert not worker.store.errors('stone')
+            return worker.snapshot('stone', 'browser', 'camera', at)['result']
+
+        samples = observe(1)
+        if change == 'echo':
+            for held in (samples, observe(2)):
+                one, = held
+                assert one['identity_status'] == 'confirmed'
+                assert one['identity_at'] == first['identity_at']
+            samples = observe(3)  # A persistent second box must be reviewed.
+        assert samples[0]['identity_status'] == 'conflict'
+        assert not samples[0]['object_id']
+    finally:
+        worker.close()
+
+
+def test_two_different_anonymous_clusters_do_not_dispute_ownership(tmp_path):
+    worker, submit, frames = _person_camera(tmp_path, lambda i, compare_only: hit(f'F{i}'))
+    try:
+        submit(0)
+        last, = submit(1)
+        assert last['identity_status'] == 'familiar' and not last['object_id']
+        assert last['identity_evidence'] == [frames[1]]
+    finally:
+        worker.close()
+
+
+def test_inconclusive_face_weakens_but_cannot_renew_the_last_direct_measurement(tmp_path):
+    def measure(i, compare_only):
+        return hit('F1', 'A') if not i else [{**hit('')[0], 'ambiguous': True}]
+
+    worker, submit, _ = _person_camera(tmp_path, measure)
+    try:
+        first, = submit(0)
+        for i in (8, 16):
+            weak, = submit(i)
+            assert weak['identity_status'] == 'candidate' and weak['object_id'] == 'A'
+            assert weak['identity_at'] == first['identity_at'] and not weak['identity_evidence']
+        last, = submit(20)
+        assert not last['object_id'] and last['identity_status'] == 'unknown'
+    finally:
+        worker.close()
+
+
+def test_delayed_batch_cannot_restore_old_face_and_candidate_expires_locally(tmp_path):
+    def no_cloud(*a, **kw):
+        raise AssertionError('A measured change on this same track should settle locally')
+
+    worker = engine(tmp_path, no_cloud)
+
+    def track(at, event, status):
+        m = _measurement(at, checked=at)
+        if status != 'confirmed':
+            m['owners'] = {}
+            m['tracks'][0].update(identity_status=status, identity_pending=True, identity_evidence=[],
+                                  identity_at=10 if status == 'candidate' else None,
+                                  object_id='OBJ-A' if status == 'candidate' else '')
+            m['segments'][0].update(confirmed_owner=None, identity_pending=True)
+            if status == 'candidate':
+                m['segments'][0]['candidate_owner'] = 'OBJ-A'
+        worker.submit('stone', 'visit', '人物', event, at, m)
+        fact, = _settle_pending(worker)
+        return fact
+
+    first = track(10, 'first', 'confirmed')
+    weak = track(14, 'weak', 'candidate')
+    assert weak['id'] == first['id'] and not journal._saved_visual_identity(weak)
+    assert json.loads(weak['details'])['身份'] == '待核（候选小林）'
+    worker.submit('stone', 'visit', '慢看', 'lag', 15, {PEOPLE: '小林仍可见。'})
+    row, = inputs(worker)
+    old = _measurement(12)['segments'][0]
+    item = person('小林', 操作='刷新', 目标='F1', 实见人体=True, 依据性质='目击',
+                  轨迹对应={'state': '本段对应', 'segment': old, 'visual_owner': 'OBJ-A', 'reason': '旧图。'})
+    with worker.store._transaction(write=True) as db:
+        assert journal.commit_field(db, 'stone', 'visit', {'E1': row}, {'F1': weak}, {'E1': [item]}, 2)
+        current, = journal.facts(db, 'stone', 'visit')
+        assert current['last_seen'] == 14 and not journal._saved_visual_identity(current)
+        assert json.loads(current['track_binding'])['segment']['to'] == 14
+        action, = json.loads(db.execute('select changes from field_versions where version=3').fetchone()[0])
+        assert action['处置'] == '补记当时' and action['时刻'] == 12
+    expired = track(20, 'expired', 'unknown')
+    assert expired['id'] == first['id'] and json.loads(expired['details'])['身份'] == '待核'
+    assert not json.loads(expired['track_binding'])['segment'].get('candidate_owner')
+    # The track callback and its face comparison can share the same frame time.
+    current = track(20, 'face', 'confirmed')
+    assert current['id'] == first['id'] and journal._saved_visual_identity(current) == '小林'
+
+
+def test_outage_settles_only_latest_eligible_measurement_and_keeps_cloud_work(tmp_path, monkeypatch):
+    def no_cloud(*a, **kw):
+        pytest.fail('No model during a provider outage')
+
+    worker = engine(tmp_path, no_cloud)
+    monkeypatch.setattr('jshi.situation.environment.time', lambda: 25)
+    worker.field_retry = 85
+
+    def send(frame, at, *, multiple=False, past=False):
+        m = _measurement(at, at)
+        if multiple:
+            m['tracks'].append({**m['tracks'][0], 'track': 2})
+        if past:
+            m['tracks'].append({'track': 2, 'presence': 'not_seen', 'identity_status': 'conflict',
+                                'last_seen': at - 2})
+            m['conflicts'] = ['T2']
+            m['segments'][0]['start'] = m['tracks'][0]['segment_start'] = at
+            m['tracks'][0]['before_crossing'] = {'object_id': 'OBJ-A'}
+        worker.submit('stone', 'visit', '人物', frame, at, m)
+
+    worker.submit('stone', 'visit', '交谈陈述', 'speech:pending', 9,
+                  {PEOPLE: '我希望你记住', 'speaker_words': '我希望你记住'})
+    send('first', 10)
+    job, _ = worker._next('field')
+    assert job[2][0]['local_presence']
+    # A second person appears before the worker gets the transaction.
+    send('multiple', 11, multiple=True)
+    worker._settle(job[1], job[2])
+    with worker.store._transaction() as db:
+        assert not journal.facts(db, 'stone', 'visit')
+    assert worker._next('field') == (None, 60)
+    for frame, at, past in [('alone', 12, False), ('rechecked', 19, True)]:
+        send(frame, at, past=past)
+        job, _ = worker._next('field')
+        assert job[2][0]['event'] == frame and job[2][0]['local_presence']
+        worker._settle(job[1], job[2])
+        assert worker._next('field') == (None, 60)
+        with worker.store._transaction() as db:
+            fact, = journal.facts(db, 'stone', 'visit')
+            assert journal._saved_visual_identity(fact) == '小林' and fact['last_seen'] == at
+    assert [r['event'] for r in inputs(worker)] == ['speech:pending', 'first', 'multiple']
+
+
+def test_camera_reconciliation_is_scoped_to_a_named_track_and_never_answers_who_spoke(tmp_path):
+    worker = engine(tmp_path, None)
+    item = {'细项': {}, '内容': '灰衣人与小林是同一人吗？', '对象': '灰衣人', '缺口': ''}
+    segment = _measurement(12)['segments'][0]
+    labels = {'OBJ-A': '小林'}
+    with worker.store._transaction(write=True) as db:
+        def check(seg, question=item):
+            meta = {'aligned_path': {'segments': [seg] if seg else []}}
+            cited = [{'source': '慢看', 'meta': json.dumps(meta)}]
+            return journal._camera_check(db, 'stone', 's', question, cited, labels, 15)
+
+        assert check(segment)
+        assert not check(segment, dict(item, 缺口='说话人待确认'))
+        assert not check(segment, dict(item, 内容='照片里的灰衣人与小林是同一人吗？'))
+        assert not check(dict(segment, conflict=True))
+        anonymous = dict(segment, confirmed_owner=None)
+        assert not check(anonymous)
+        db.execute("""insert into field_inputs(id,subject,session,source,event,part,captured,received,
+                      text,meta,lane,urgent,done) values(1,'stone','s','快看','look','人物',12,12,
+                      '',?,'field',0,1)""", (json.dumps({'segments': [anonymous]}),))
+        db.execute("""insert into field_facts(subject,session,version,kind,owner,text,gap,captured,sources,active)
+                      values('stone','s',1,'疑问','灰衣人',?,'',13,'[1]',0)""", (item['内容'],))
+        assert check(anonymous)
+        assert not check(dict(anonymous, start=13))  # A reused track number can be another person.
+        assert not check(dict(anonymous, candidate_owner='OBJ-A'))  # A newly arrived candidate can reopen it.
+        assert not check(dict(anonymous, candidate_owner='OBJ-B'))
+        assert check(None, dict(item, 细项={'仅内部核对': True}, 选中原句=[{'原句': '无可见人体'}]))

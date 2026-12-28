@@ -1,5 +1,6 @@
 """Check whether separated parts of two views move together. Never decides which room it is."""
 from io import BytesIO
+from itertools import combinations
 from math import dist
 
 
@@ -181,11 +182,64 @@ def _tilted(query, other, first, second):
         for x, y in patches for position in patches)
 
 
+def _coarse(data, boxes):
+    """Low frequencies survive motion blur. Masked regions must not become edges."""
+    import cv2
+    import numpy as np
+
+    try:
+        image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    except cv2.error:
+        return None
+    if image is None:
+        return None
+    thumb = cv2.resize(image, (128, 72), interpolation=cv2.INTER_AREA)
+    small = cv2.resize(thumb, (64, 36), interpolation=cv2.INTER_AREA)
+    clean = np.ones((36, 64), np.uint8)
+    for l, t, r, b in boxes:
+        clean[max(0, int(t*36)-1):int(b*36)+2, max(0, int(l*64)-1):int(r*64)+2] = 0
+    return cv2.GaussianBlur(small.astype(np.float32), (3, 3), .8), clean
+
+
+def coarse_proposal(query, reference):
+    """Only nominate a view. Three separated patches must translate together."""
+    import cv2
+    import numpy as np
+
+    if not query or not reference:
+        return 0
+    a, visible = query
+    b, other = reference
+    matches = []
+    for y in (0, 10, 20):
+        for x in (0, 16, 32, 48):
+            if not visible[y:y+16, x:x+16].all():
+                continue
+            tile = a[y:y+16, x:x+16]
+            if tile.std(axis=(0, 1)).min() < 15:
+                continue
+            _, score, _, (u, v) = cv2.minMaxLoc(cv2.matchTemplate(b, tile, cv2.TM_CCOEFF_NORMED))
+            if score < .72 or not other[v:v+16, u:u+16].all():
+                continue
+            if np.linalg.norm((tile - b[v:v+16, u:u+16]).mean(axis=(0, 1))) <= 60:
+                matches.append((x, y, u-x, v-y, score))
+    best = 0
+    for triple in combinations(matches, 3):
+        # Require pairwise agreement: a middle patch must not join two
+        # incompatible displacements, e.g. the top and bottom of a box.
+        if any(abs(a[k]-b[k]) > 5 for a,b in combinations(triple, 2) for k in (2,3)):
+            continue
+        if any(dist(a[:2], b[:2]) >= 22 for a,b in combinations(triple, 2)):
+            best = max(best, sum(m[4] for m in triple))
+    return best
+
+
 class ReferenceCache:
     """Only reusable pixel features, indexed by content and the exact foreground mask."""
     def __init__(self):
         self.edges = {}
         self.points = {}
+        self.coarse_views = {}
 
     @staticmethod
     def _read(cache, extract, data, boxes, digest):
@@ -198,6 +252,9 @@ class ReferenceCache:
                 cache.pop(next(iter(cache)), None)
             cache[key] = value
             return value
+
+    def coarse(self, data, boxes, digest):
+        return self._read(self.coarse_views, _coarse, data, boxes, digest)
 
     def gradients(self, data, boxes, digest):
         return self._read(self.edges, gradients, data, boxes, digest)
@@ -224,13 +281,14 @@ class DetailCheck:
             return True
         return self.tilted(data, boxes, edges, digest, layout)
 
-    def tilted(self, data, boxes, edges, digest, layout=None):
-        if self.edges is None or edges is None:
-            return False
+    def keypoints(self):
         if not self.extracted:
             self.points = _keypoints(self.pixels, self.boxes)
             self.extracted = True
-        if not self.points:
+        return self.points
+
+    def tilted(self, data, boxes, edges, digest, layout=None):
+        if self.edges is None or edges is None or not self.keypoints():
             return False
         points = self.references.keypoints(data, boxes, digest)
         if self.layout is None:

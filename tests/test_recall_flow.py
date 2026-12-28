@@ -663,7 +663,9 @@ def test_two_queries_overlap_and_keep_primary_first(flow):
         both.wait()
         if query == 'gap':
             gap_done.set()
-            return (event('extra'),)
+            # Distinct evidence should survive text deduplication even when
+            # the extra query finishes first. A duplicate still must not.
+            return (event('extra', '小秦负责录音。'), event('repeat'))
         assert gap_done.wait(1)
         return (event('primary'),)
 
@@ -671,6 +673,7 @@ def test_two_queries_overlap_and_keep_primary_first(flow):
     batch = runner.load_candidates(req, ('gap', 'gap'))
     assert [r['query'] for r in batch.query_runs] == [req.query_text, 'gap']
     assert [c.event_id for c in batch.candidates] == ['primary', 'extra']
+    assert ('repeat', 'duplicate_text') in batch.skipped
 
 
 def test_partial_recall_keeps_surviving_query(flow):

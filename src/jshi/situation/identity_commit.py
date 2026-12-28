@@ -2,7 +2,7 @@
 import json
 from time import time
 
-from jshi.recognition.profile import ObjectProfile, new_object_id
+from jshi.recognition.profile import ObjectProfile, ObjectProfileRepository, new_object_id
 
 from .field_journal import pack, statement_speaker
 
@@ -115,6 +115,8 @@ def apply(db, repo, decisions, claims, codes, *, bind_face=None, acquaintance=No
             _mark(db, claim['id'], status='declined', decision=decision, error=decision.get('理由') or '')
             done[code] = {'status': 'declined'}
             continue
+        checkpoint = len(deferred_writes) if deferred_writes is not None else 0
+        db.execute('savepoint apply_identity')
         try:
             if claim.get('kind') == 'person':
                 result = _apply_person(db, repo, claim, decision, codes, bind_face=bind_face,
@@ -122,11 +124,18 @@ def apply(db, repo, decisions, claims, codes, *, bind_face=None, acquaintance=No
                                         deferred_writes=deferred_writes)
             else:
                 result = _apply_place(db, claim, decision, codes)
-        except ValueError as exc:
+        except BaseException as exc:
+            db.execute('rollback to apply_identity')
+            if deferred_writes is not None:
+                del deferred_writes[checkpoint:]
+            if not isinstance(exc, ValueError):
+                raise
             _mark(db, claim['id'], status='pending', decision=decision, error=str(exc),
                   attempts=(claim.get('attempts') or 0) + 1)
             done[code] = {'status': 'rejected', 'error': str(exc)}
             continue
+        finally:
+            db.execute('release apply_identity')
         _mark(db, claim['id'], status='decided', decision=decision, result=result)
         done[code] = result
     return done
@@ -136,9 +145,11 @@ def _apply_person(db, repo, claim, decision, codes, *, bind_face, acquaintance, 
     spelling = (decision.get('写法') or claim.get('name') or '').strip()
     similar_to_verified = ''
     if decision.get('决定') == '新建':
-        profile = repo.create(ObjectProfile(
+        pending = ObjectProfile(
             object_id=new_object_id(), label=spelling or claim['name'], source='field_identity', status='provisional',
-        ))
+        )
+        profile = (repo.create(pending, transaction=db) if isinstance(repo, ObjectProfileRepository)
+                   else repo.create(pending))
         object_id = profile.object_id
     else:
         object_id = _target_id(decision, codes)

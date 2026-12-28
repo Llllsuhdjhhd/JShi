@@ -14,6 +14,68 @@ from .port import RecalledFragment
 from .prose import readable_fragments, understanding
 
 
+def _episode_context(item, rows):
+    """Separate the environment known then from a later, source-specific interpretation."""
+    from .ambient import is_sensor_boilerplate
+    from jshi.situation.store import SPATIAL_SCOPE, SUMMARY_SCOPE, VISUAL_INTERACTION
+
+    refs = {item.segment_id, *item.source_ids} - {None, ''}
+    peers = set((item.objects or {}).values()) - {item.subject_id, '', None}
+    # Older ledger entries have no interlocutor. A single matching object can
+    # corroborate a cited field, but a mention alone never establishes presence.
+    owner = item.interlocutor or (next(iter(peers)) if len(peers) == 1 else None)
+    ambient = []
+    note = ''
+    place = ''
+    seen = set()
+    # for_sources presents newest evidence first. Never complete a partially
+    # described visit with fields from the previous room.
+    for row in rows:
+        known = row.get('known_at_cutoff') is True
+        selected = {}
+        for field, value in row['changes'].items():
+            detail = row.get('field_details', {}).get(field, {})
+            people = set(detail.get('person_ids', row.get('person_ids', ())))
+            if people and (not owner or people != {owner}):
+                continue
+            if field in seen:
+                continue
+            if field in (SPATIAL_SCOPE, '地点'):
+                # A pending or withdrawn location also supersedes an older
+                # differently formatted location for this same source.
+                seen.update((SPATIAL_SCOPE, '地点'))
+            else:
+                seen.add(field)
+            # for_sources can return a whole event when only its shared activity
+            # matches. Do not borrow an individual line from that wider scope.
+            evidence = detail.get('evidence', row.get('evidence', ()))
+            if not refs.intersection(evidence) or not value or detail.get('decision') == 'unknown':
+                continue
+            location = detail.get('place_id', row.get('place_id', ''))
+            if location:
+                if place and place != location:
+                    continue
+                place = location
+            if field in (SPATIAL_SCOPE, '地点', '天气', '温度', '室温', '气温'):
+                space = detail.get('support', {}).get('space') or {}
+                if known and not space.get('pending'):
+                    selected[field] = detail
+                continue
+            # At most one directly attributable interpretation, never a live
+            # camera description, an unresolved question or a general recap.
+            if (note or not owner or not detail or detail.get('live') or len(evidence) != 1
+                    or field in (VISUAL_INTERACTION, SUMMARY_SCOPE)
+                    or detail.get('kind') in ('待核', '疑问') or row.get('source') in ('visual_space', '快看', '慢看')
+                    or is_sensor_boilerplate(value) or (not people and not item.media)):
+                continue
+            candidate = understanding(value, known=known)
+            if len(candidate) <= 240:
+                note = candidate
+        if selected:
+            ambient.append({'field_details': selected, 'changes': {k: row['changes'][k] for k in selected}})
+    return ambient, note
+
+
 def allows_derived(request):
     """Mentioning someone does not identify the speaker or the audience."""
     return (getattr(request, 'single_speaker_input', True)
@@ -305,19 +367,21 @@ class MemoryShell:
             batch.subject_id, (item.segment_id, *item.source_ids), at=occurred, known_by=batched, limit=4,
         )
         from .ambient import extract_ambient_snapshot
+        ambient_rows, note = _episode_context(item, rows)
         participant_names = [
             name for name, oid in dict(item.objects or {}).items()
-            if name and oid != batch.subject_id
+            if name and oid and oid == item.interlocutor and oid != batch.subject_id
         ]
         snapshot = extract_ambient_snapshot(
-            rows,
+            ambient_rows,
             occurred_at=item.occurred_at,
             participants=participant_names,
         )
         ambient_line = self._ambient.render(batch.subject_id, snapshot, occurred)
-        if not ambient_line:
+        if not ambient_line and not note:
             return item
-        return replace(item, text="\n".join(filter(None, (ambient_line, item.text))))
+        # ledger_text_chars identifies the unchanged original prefix.
+        return replace(item, text="\n".join(filter(None, (item.text, ambient_line, note))))
 
     def portrait(self, subject_id: str, object_id: str) -> dict | None:
         """读取后端已形成的人物描述肖像。"""

@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 from jshi.models.mlx_scheduler import BackgroundSuperseded, LocalQueueBusy, background_scope
 
-from .people import single_frame_tracks
+from .people import current_tracks, single_frame_tracks
 from .local import ChangeDetector, YoloDetector
 from .model import VisionModel
 from .sampling import CaptureClock, ENVIRONMENT_INTERVAL, PERSON_INTERVAL
@@ -162,7 +162,6 @@ class VisionService:
             p['identity_status'] != 'conflict', p['presence'] != 'present', not p['object_id']))
         key = (item.subject, item.source, (item.clock or {}).get('capture_id', ''))
         from jshi.situation import field_tracks
-        anonymous = field_tracks.anonymous({'tracks': persons})
         run = snapshot.get('run') or key
         delivery_scope = (*key, run)
         with self.lock:
@@ -174,6 +173,8 @@ class VisionService:
         trajectory.record(self.store, item, snapshot.get('run') or item.frame, persons)
         if not self.field_organizer:
             return
+        persons = current_tracks(persons, item.captured)
+        anonymous = field_tracks.anonymous({'tracks': persons})
         last = self.person_delivery.get(item.subject)
         # Only treat identity transitions involving a real named person (confirmed/candidate/object_id)
         # as urgent; unbound anonymous faces flickering familiar<->conflict stay on regular cadence.

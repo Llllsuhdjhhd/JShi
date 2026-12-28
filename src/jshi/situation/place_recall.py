@@ -24,6 +24,16 @@ TASK = (
     '先写首图范围，再写支持与反证（简述对应结构及位置，不超过50字），最后填证据判断和所在。只输出JSON。'
 )
 
+LAYOUT = (
+    '首图是现在的画面。判断首图的背景类型，忽略人物。能看到室内结构或室内陈设填室内，能看到镜头身边的栏杆、道路等填室外近景。'
+    '只有窗外、远处建筑或隔门看见的另一处填远景。后面的参考图按代号分组。找出与首图拍到同一处的参考图。'
+    '比较两图共同可见的近处布局，可以是建筑结构，也可以是有辨识度的成组陈设。'
+    '在同一张参考图里核对两处不同细节的相对位置，允许转向、缩放、光照和局部变化。'
+    '只看到了人、屏幕内容、单个物品、重复纹理、墙色或远景都不够。'
+    '先写首图范围，再写支持与反证（具体指出共同细节及相对位置，限50字），最后填证据判断和所在。'
+    '有这样的唯一对应就填支持和该图所属代号。多处都符合或存在矛盾填冲突，没有对应填不足，两者所在均填未知。只输出JSON。'
+)
+
 SERIES = (
     '第二张是同段补图，只帮助理解首图被遮挡的地方。第三张才是L1参考图。首图须与第三张独立吻合，两张现场图冲突时填未知。'
 )
@@ -302,6 +312,7 @@ def _corroborated(check, shortlist, current, thorough):
             remaining.append(options)
             if stationary:
                 weak.append(stationary[:2])
+    direct = bool(supported)
     if thorough and remaining:
         for options in remaining:
             for data, row, other in options:
@@ -313,7 +324,63 @@ def _corroborated(check, shortlist, current, thorough):
         for group in weak:
             supported.append(group)
             signature.append(tuple((r['anchor'],r['hash']) for _, r in group))
-    return supported, tuple(signature)
+    return supported, tuple(signature), direct
+
+
+def _layout_candidates(store, subject, check, ranked, supported):
+    """Re-rank established galleries by local correspondences, not by thumbnail colour.
+
+    Never rescue an unverified legacy view, override a competing match, or
+    make an admission decision. Bound the total across the three places.
+    """
+    from . import place_overlap_match
+
+    if check.edges is None or len(supported) > 1:
+        return []
+    existing = supported[0][0][1]['profile'] if supported else None
+    groups = [[row for row in group if row['confirmed']] for group in ranked[:3]
+              if existing is None or group[0]['profile']==existing]
+    groups = [g for g in groups if len(g)>=2]
+    if not groups:
+        return []
+    points = check.keypoints()
+    # Spend unused slots on additional directions of a smaller shortlist.
+    pool = {g[0]['profile']:[] for g in groups}
+    with store._transaction() as db:
+        budget = 12
+        for n in range(12):
+            for group in groups:
+                if n < len(group) and budget:
+                    row = group[n]
+                    data = image(db,subject,row['frame'])
+                    if data:
+                        pool[row['profile']].append((data,row))
+                    budget -= 1
+            if not budget:
+                break
+    coarse = None
+    output = []
+    for photos in pool.values():
+        scored = []
+        for data,row in photos:
+            other = check.references.keypoints(data,row['boxes'],row['hash'])
+            score = place_overlap_match.proposal(points,other)
+            if score:
+                scored.append((score,data,row))
+        if not scored and not supported:
+            # Blurred backgrounds can lose fine details. Never replace an
+            # existing structural match with a colour-based suggestion.
+            if coarse is None:
+                coarse = place_alignment._coarse(check.pixels, check.boxes)
+            for data, row in photos:
+                other = check.references.coarse(data, row['boxes'], row['hash'])
+                score = place_alignment.coarse_proposal(coarse, other)
+                if score:
+                    scored.append((score, data, row))
+        if scored:
+            scored.sort(key=lambda item:-item[0])
+            output.append([(data,row) for _,data,row in scored[:2]])
+    return output
 
 
 def _references(db, subject, session, captured, changed):
@@ -324,7 +391,7 @@ def _references(db, subject, session, captured, changed):
     segment = place_segments.active(db, subject, session, captured) if views._has(db, 'field_place_segments') else None
     sig = (session, visit.get('home'), room, segment and segment['id'],
            places.last_boundary(db, subject, session, captured),
-           tuple((c['profile'], c['anchor'], c['parent'], c['frame'], c['hash'], c['boxes']) for c in candidates))
+           tuple((c['profile'], c['anchor'], c['parent'], c['frame'], c['hash'], c['boxes'], c['confirmed']) for c in candidates))
     return candidates, visit.get('home'), sig
 
 
@@ -359,11 +426,11 @@ def _indoor(answer):
     return answer['首图范围'] == '室内' and bool(_BUILT.search(answer['支持与反证']))
 
 
-def _inconsistent(answer):
+def _inconsistent(answer, *, layout=False):
     text = answer['支持与反证'].strip()
     return (answer['证据判断'] != '支持' or not text or bool(_DENIED.search(text))
             or bool(_DISTANT.search(text) and not (_NEAR.search(text) or _indoor(answer)))
-            or bool(_MOVABLE.search(text) and not (_BUILT.search(text) or _LIGHTING.search(text))))
+            or bool(not layout and _MOVABLE.search(text) and not (_BUILT.search(text) or _LIGHTING.search(text))))
 
 
 def recognize(store, subject, row, meta, ask, *, thorough=True, use_cache=True, allow_overlap=True):
@@ -408,7 +475,7 @@ def recognize(store, subject, row, meta, ask, *, thorough=True, use_cache=True, 
     features = (_REFERENCE_FEATURES.setdefault(store, place_alignment.ReferenceCache()) if use_cache
                 else place_alignment.ReferenceCache())
     check = place_alignment.DetailCheck(pixels, boxes, place_alignment.gradients(pixels, boxes), features)
-    supported, support = _corroborated(check, shortlist, current, thorough)
+    supported, support, direct = _corroborated(check, shortlist, current, thorough)
     link = None
     if live and not supported:
         with store._transaction() as db:
@@ -418,6 +485,14 @@ def recognize(store, subject, row, meta, ask, *, thorough=True, use_cache=True, 
             token, middle, middle_row = link
             supported = [[(middle, middle_row)]]
             support = ('overlap', token)
+    layout = False
+    if thorough and not direct and not link:
+        proposals = _layout_candidates(store, subject, check, ranked, supported)
+        if proposals:
+            layout = True
+            supported = proposals
+            support = ('layout', tuple(tuple((r['anchor'], r['hash']) for _,r in photos)
+                                       for photos in proposals))
     prev = cache.get(key)
     cached = (timed and source == '慢看' and not meta.get('urgent') and not changed
             and prev and prev['sig'] == sig and prev['scope'] == scope and prev['boxes'] == boxes
@@ -439,20 +514,25 @@ def recognize(store, subject, row, meta, ask, *, thorough=True, use_cache=True, 
     if supported and not cached:
         # A second scene view is useful for a lone correspondence. Avoid
         # diluting two good references or tipping a tie between places.
-        if boxes and thorough and not changed and not link and len(supported) == 1 and len(supported[0]) == 1:
+        if boxes and thorough and not changed and not link and not layout and len(supported) == 1 and len(supported[0]) == 1:
             with store._transaction() as db:
                 previous = _previous(db, subject, session, captured, capture_id, frame)
             companion = _companion(pixels, boxes, previous, supported)
         images, aliases, material = _comparison(pixels, supported, companion and companion[1])
         schema = recognition_schema(aliases)
-        task = TASK + SERIES if companion else TASK
+        task = LAYOUT if layout else TASK + SERIES if companion else TASK
         answer = checked(lambda p, **k: ask(p, images=images, **k), task, material, schema)
     else:
         aliases = {}
         answer = {'所在': '未知', '支持与反证': '未核实分开的背景结构'}
     matched = aliases.get(answer['所在'], '')
-    rejected = bool(matched and (_inconsistent(answer) or answer['首图范围'] not in ('室内', '室外近景')
-                                 or link and not _indoor(answer))
+    # A distant skyline can match a small part of a balcony photo.
+    # For an outdoor partial match, require local evidence in two
+    # distinct originals of the selected place. Strong geometry is unaffected.
+    outdoor_single = (layout and matched and answer['首图范围'] == '室外近景'
+                      and not any(len(group) >= 2 and group[0][1]['anchor'] == matched for group in supported))
+    rejected = bool(matched and (_inconsistent(answer, layout=layout) or answer['首图范围'] not in ('室内', '室外近景')
+                                 or outdoor_single or link and not _indoor(answer))
                     or not matched and answer.get('证据判断') in ('冲突', '支持'))
     if rejected:
         matched = ''
@@ -460,7 +540,7 @@ def recognize(store, subject, row, meta, ask, *, thorough=True, use_cache=True, 
                   else '证据与地点结论不一致，暂不采用'}
     # Only one direct pair, checked by the model and by distributed alignment.
     # Neither a cache hit nor a second-hand comparison can extend the chain.
-    save = (live and matched and not link and not companion and len(supported) == len(supported[0]) == 1
+    save = (live and matched and not layout and not link and not companion and len(supported) == len(supported[0]) == 1
             and _indoor(answer) and not _MOVABLE.search(answer['支持与反证']))
     if save:
         data, origin = supported[0][0]

@@ -17,10 +17,14 @@ def block(text, name):
 
 def test_split_business_text_matches_approved_revisions():
     # P10-30.0 and P10-35.0 as recorded in the source branch's prompt catalog.
-    assert len(SPLIT_ENTRY_INSTRUCTION) == 5840
-    assert sha256(SPLIT_ENTRY_INSTRUCTION.encode()).hexdigest() == 'a93f10127eeb44f30e150cba597e522cbf545bab239f93b6393230c78aaa1636'
-    assert len(SPLIT_HANDOFF_INSTRUCTION) == 1273
-    assert sha256(SPLIT_HANDOFF_INSTRUCTION.encode()).hexdigest() == 'bf99138c0d86c80baa692472a59226422980993f7bbf2be3a41f57cd454de66d'
+    from pathlib import Path
+    docs = Path(__file__).resolve().parents[1] / 'doc' / '提示词'
+    assert SPLIT_ENTRY_INSTRUCTION in (docs / 'P10-30.0-快思考.md').read_text(encoding='utf-8')
+    assert SPLIT_HANDOFF_INSTRUCTION in (docs / 'P10-35.0-快思考交接.md').read_text(encoding='utf-8')
+    assert len(SPLIT_ENTRY_INSTRUCTION) == 6210
+    assert sha256(SPLIT_ENTRY_INSTRUCTION.encode()).hexdigest() == '1f7c0063f9f61a6a2dc6d20b4c9353db2b68d15a36a82486e0797d501accdf40'
+    assert len(SPLIT_HANDOFF_INSTRUCTION) == 1323
+    assert sha256(SPLIT_HANDOFF_INSTRUCTION.encode()).hexdigest() == 'acc3ff669db8fc201d23ff96233c1b8434e7954975ff288b450fbe3744e8b0c3'
 
 
 def test_handoff_scopes_inputs_and_uses_the_same_frozen_frames_and_budget():

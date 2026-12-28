@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -131,11 +132,17 @@ class ObjectProfileRepository:
                         AND c.certainty='confirmed' AND c.basis IN ({authority}) ORDER BY c.at DESC
                     )) AS verified_spellings FROM object_profiles p""")
 
-    def create(self, profile: ObjectProfile) -> ObjectProfile:
+    def create(self, profile: ObjectProfile, *, transaction: sqlite3.Connection | None = None) -> ObjectProfile:
         from jshi.simplified import simplify_text
         profile = replace(profile, label=simplify_text(profile.label),
                           aliases=tuple(simplify_text(x) for x in profile.aliases))
-        with self._connect() as connection:
+        # Only share a caller's transaction when both stores use this exact
+        # file. Never let the inner repository commit the caller's transaction.
+        shared = False
+        if transaction is not None:
+            path = transaction.execute("pragma database_list").fetchone()[2]
+            shared = bool(path and self.path.samefile(path))
+        with (nullcontext(transaction) if shared else self._connect()) as connection:
             connection.execute(
                 """
                 INSERT INTO object_profiles

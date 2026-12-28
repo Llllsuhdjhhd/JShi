@@ -723,9 +723,14 @@ class VisionStore:
         return tiers, places
 
     def important_person(self, subject, person):
-        with self.db() as c:
-            return bool(c.execute("""select 1 from archive_tiers where subject=?
-                and kind='person' and owner=? and tier='important'""",(subject,person)).fetchone())
+        # Optional collection must never wait behind a camera writer.
+        from jshi.recognition import portrait_budget
+        try:
+            return portrait_budget.important(self.path, subject, person)
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, 'sqlite_errorcode', None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                return False
+            raise
 
     def set_archive_tier(self, subject, kind, owner, tier):
         if kind not in ('person','place') or not owner or tier not in ('ordinary','important'):

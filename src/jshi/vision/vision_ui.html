@@ -2,6 +2,7 @@
 <title>匠石 · 环境观察</title><style>
 body{font:16px/1.65 system-ui;margin:0;background:#f5f7fb;color:#263247}main{max-width:900px;margin:40px auto;padding:24px}button,a,input{font:inherit}button{padding:8px 16px;margin:6px;border:0;border-radius:8px;background:#285ddb;color:white}section{background:white;padding:24px;border-radius:16px;margin:20px 0}video,img{max-width:100%;max-height:360px;border-radius:10px}pre{white-space:pre-wrap;font:inherit}small{color:#637086}.photos{display:flex;gap:12px;flex-wrap:wrap}.photos article{width:240px}.photos img{width:240px}input[type=text]{width:90%;padding:8px}button:disabled{opacity:.5}
 .field-page{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.field-page figure{margin:0}.field-page img{width:100%;height:auto;display:block}.field-page figcaption{font-size:.85em;overflow-wrap:anywhere}
+#portrait-usage{margin-top:12px;font-variant-numeric:tabular-nums}#portrait-usage progress{display:block;width:100%;height:12px;accent-color:#285ddb}
 </style><main><a href="/">返回交谈</a><h1>环境观察</h1>
 <section><p id="capture-hint">连接设备后可查看当前画面。</p>
 <button id="start" disabled>开始观察</button><button id="stop" disabled>停止观察</button>
@@ -18,6 +19,12 @@ body{font:16px/1.65 system-ui;margin:0;background:#f5f7fb;color:#263247}main{max
 <label id="history-choice" hidden>拍摄时间与面孔 <select id="history-face"></select></label><div id="history-row"></div></section>
 <section><h2>人物与地点档案</h2><button id="load-archives">查看档案</button>
 <label>档案 <select id="archive-owner"></select></label><label>档位 <select id="archive-tier" disabled><option value="ordinary">普通</option><option value="important">重要</option></select></label>
+<div id="portrait-usage" hidden>
+<div id="portrait-amount" aria-live="polite"></div>
+<progress id="portrait-progress" aria-label="人物肖像库已用容量"></progress>
+<small>含已保存的待核素材。共同经历照片另计。</small>
+</div>
+<p id="person-tier-note" hidden><small>重要档默认有更大的照片预算，可多留几个角度。前后画面都认出同一人时，中间看不清的局部可留作待核素材，不参与身份确认和档案归纳。切回普通档会隐藏这些素材，切换时不删照。超出预算时，下次成功存图会按预算重新选留。</small></p>
 <div id="archive-findings"></div><div id="archive-images" class="photos"></div></section>
 <section><h2>经历中的照片</h2><p><small>已关联经历的照片可以取回并按需重新查看。</small></p><div id="memories" class="photos"></div></section>
 <script>
@@ -183,11 +190,29 @@ $('read-field').onclick=async()=>{
   if(!rows.length)container.textContent='尚无视觉观察记录';
  }catch(e){say('场的记录暂时无法读取')}
 };
+function renderPortraitUsage(usage){
+ const panel=$('portrait-usage');
+ panel.hidden=!usage;
+ if(!usage)return;
+ const {used_bytes:used,limit_bytes:limit,custom}=usage;
+ const size=n=>{
+  const unit=n>=1e9?3:n>=1e6?2:n>=1e3?1:0;
+  return (n/1000**unit).toLocaleString('zh-CN',{maximumFractionDigits:2})+' '+['B','kB','MB','GB'][unit];
+ };
+ $('portrait-amount').textContent='人物肖像库 · 已用 '+size(used)+' / '+(custom?'自定义预算 ':'预算 ')+size(limit)
+   +(used>limit?' · 超出 '+size(used-limit):'');
+ panel.title='已用 '+used.toLocaleString('zh-CN')+' 字节，预算 '+limit.toLocaleString('zh-CN')+' 字节';
+ const bar=$('portrait-progress');
+ bar.max=limit;bar.value=Math.min(used,limit);
+}
 let archiveRequest=0;
 async function loadArchive(save=false){
  const select=$('archive-owner'), tier=$('archive-tier'), selected=select.selectedOptions[0];
  const query=new URLSearchParams({kind:selected?.dataset.kind||'',owner:selected?.value||''});
  const request=++archiveRequest;
+ $('person-tier-note').hidden=query.get('kind')!=='person';
+ renderPortraitUsage(null);
+ $('archive-images').replaceChildren();$('archive-findings').replaceChildren();
  try{
   const res=await fetch('/api/vision/archives?'+query,save?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tier:tier.value})}:{});
   if(!res.ok)throw Error(await res.text());
@@ -199,6 +224,7 @@ async function loadArchive(save=false){
   }
   const entry=select.selectedOptions[0];tier.disabled=!entry;
   if(entry){tier.value=entry.dataset.tier;if(!selected)return loadArchive()}
+  renderPortraitUsage(data.portrait_usage);
   const keys=data.pictures.map(pic=>pic.key);
   $('archive-findings').replaceChildren(...data.findings.map(finding=>{
    const p=document.createElement('p');

@@ -168,3 +168,14 @@ def test_repeated_failures_cannot_skip_unaudited_versions(review_engine, monkeyp
     with review_engine.store._transaction() as db:
         assert not db.execute('select * from field_review_cursor').fetchone()
         assert not db.execute('select * from field_review_receipts').fetchone()
+
+
+def test_pending_place_statement_does_not_become_personal_history():
+    text = '你现在在一个新展厅，对吧？我今天刚开始在这里工作。'
+    row = dict(id=2, captured=3, source='交谈陈述', text='lux说：' + text, meta=journal.pack({
+        'speaker_words': text, 'place_decision': {'pending': '所指待核', 'quote': '你现在在一个新展厅，对吧？'}
+    }))
+    item = assertion('E1', '经过', '你现在在一个新展厅', '说明或确认')
+    assert journal._ground_dialogue_change(item, [row], row) is None
+    work = dict(item, 对方原话='我今天刚开始在这里工作。')
+    assert journal._ground_dialogue_change(work, [row], row)['选中原句'][0]['原句'] == work['对方原话']

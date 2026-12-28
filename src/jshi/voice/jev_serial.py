@@ -1395,6 +1395,21 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                                'reason':'入口未取得可直接采用的回答或交接条件'})
             else:
                 stages.append({'stage':'split_front','mode':mode,'status':'accepted','route':preparation['route']})
+        if (mode == 'split' and preparation is None and complete_direct and control == 'keep'
+                and not target and not coverage and not work_error and not reviewed_expression
+                and not (recall_place or review_person or review_claim)
+                and links and set(process) == links.keys() and all(updates.get(ref) == 'keep' for ref in links.values())
+                and not handoff.get('仍需重新判断的原话')):
+            # These utterances already have a named answer in flight. The host
+            # waits for its actual receipt and checks semantic coverage then.
+            # No separate main turn is scheduled, so an extra material-selection
+            # call would only delay that answer (and could lose it on timeout).
+            if not current():
+                raise JEVStaleError('关联原答时入口材料已失效')
+            preparation = {'route':'main', 'reply':'', 'waiting_reply':'', 'level':1,
+                           'recall_memory':False, 'recall_query':'', 'main_image':'include'
+                           if snapshot['availability']['image_available'] else 'omit'}
+            stages.append({'stage':'linked_answer', 'mode':mode, 'status':'accepted'})
         if mode == 'split' and preparation is None:
             from .jev_material import split_handoff_text
             from .jev_prompts import SPLIT_HANDOFF_INSTRUCTION
@@ -1500,8 +1515,8 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                        main_prompt_hint=hint, needs_main_review=route == 'main',
                        stage_records=tuple(stages), model_raw=raw, entry_support=main_support)
     except Exception as exc:
-        status = getattr(exc, 'status', None) or getattr(exc, 'code', None)
-        if status in {401, 402, 403}:
+        from .jev_errors import local_cooldown_status
+        if status := local_cooldown_status(exc):
             cooldown_owner._unavailable_until = monotonic() + 60
             cooldown_owner._unavailable_error = f'{type(exc).__name__}: HTTP {status}'
         details = failure_details(exc, 'routing')

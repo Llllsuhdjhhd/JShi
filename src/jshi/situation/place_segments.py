@@ -17,6 +17,8 @@ GROWTH = '多视角原图核对'
 
 
 def initialize(db):
+    from . import place_learning
+    place_learning.initialize(db)
     db.execute("""create table if not exists field_place_segments(
         id integer primary key, subject text not null, session text not null,
         started real not null, first_input integer not null, reason text not null,
@@ -45,6 +47,8 @@ def initialize(db):
         db.execute("update field_place_assignments set tentative=1 where reason='原图复认'")
     db.execute("""create index if not exists place_assignment_versions on
         field_place_assignments(subject,input_id,revision)""")
+    db.execute("""create table if not exists field_place_growth_restores(
+        revision integer primary key, restored_from integer not null, reason text not null)""")
     db.execute("""create table if not exists field_place_proposals(
         subject text not null, evidence integer not null, versions text, result text,
         attempts integer not null default 0, retry real not null default 0,
@@ -279,6 +283,9 @@ def observe(db, subject, session, ident, at, source, frame, text, meta):
                (ident, subject, session, sid, at, frame, capture, marker, source, original, stream))
     from .place_evidence import on_observation
     on_observation(db, subject, ident)
+    if source == '慢看' and original and meta.get('independent_view'):
+        from . import place_learning
+        place_learning.queue_view(db, subject, ident)
 
 
 def views(db, subject, session, at):
@@ -324,18 +331,59 @@ def _tentative(assignment):
     return bool(assignment['tentative'] if 'tentative' in assignment.keys() else assignment['reason'] == '原图复认')
 
 
-def _supported(db, subject, assignment):
+def _supported(db, subject, assignment, *, check_links=True):
     """An automatically linked angle must not survive a correction of its sole anchor."""
     if assignment['reason'] != GROWTH:
         return True
     from .place_evidence import withdrawn
-    origin = json.loads(assignment['basis'])[0]
-    ref = db.execute("""select o.frame,a.revision,a.profile,a.tentative,a.reason
+    basis = json.loads(assignment['basis'])
+    origin = basis[0]
+    ref = db.execute("""select o.frame,a.*
         from field_place_observations o join field_place_assignments a
           on a.input_id=o.input_id and a.subject=o.subject
+        join field_frames f on f.subject=o.subject and f.frame=o.frame
+        join field_pixels p on p.hash=f.hash
         where o.subject=? and o.input_id=? order by a.revision desc limit 1""", (subject,origin)).fetchone()
-    return (ref and ref['revision'] < assignment['revision'] and ref['profile'] == assignment['profile']
-            and not ref['tentative'] and ref['reason'] != GROWTH and not withdrawn(db,subject,ref['frame']))
+    if (not ref or ref['revision'] >= assignment['revision'] or ref['profile'] != assignment['profile']
+            or _tentative(ref) or ref['reason'] == GROWTH or withdrawn(db,subject,ref['frame'])):
+        return False
+    # A delayed slow pass or a later correction may establish that a visit
+    # ended before this view was captured. Recheck by capture time on reads.
+    from . import place_resolution
+    first = place_resolution.observation(db, subject, origin)
+    last = place_resolution.observation(db, subject, assignment['input_id'])
+    if (not last or (first['session'] == last['session']
+                     and not place_resolution._uninterrupted(db, subject, last, first))):
+        return False
+    # Returning to the starting angle does not make every picture in
+    # between a permanent reference. Its supporting views must still exist.
+    if len(basis) > 2:
+        # Start with the complete proof. A missing observation must invalidate
+        # the learned view instead of disappearing from an inner join.
+        for support in db.execute("""select o.frame,p.hash,i.source,a.*
+                from json_each(?) ref
+                left join field_place_observations o on o.subject=? and o.input_id=ref.value
+                left join field_inputs i on i.subject=? and i.id=ref.value
+                left join field_frames f on f.subject=o.subject and f.frame=o.frame
+                left join field_pixels p on p.hash=f.hash
+                left join field_place_assignments a on a.revision=(select max(revision)
+                    from field_place_assignments where subject=o.subject and input_id=o.input_id)""",
+                (json.dumps(basis[2:]),subject,subject)):
+            # The speaker's original exists before its visit receipt is
+            # written. It has no pixels and must never stand in for a photo.
+            if support['source'] == '交谈陈述' and not support['frame']:
+                continue
+            # A same-room guess neither adds nor removes geometric evidence.
+            # A suspension or another room invalidates that original.
+            if (not support['hash'] or withdrawn(db,subject,support['frame'])
+                    or support['revision'] and support['profile'] != assignment['profile']):
+                return False
+            # The proof lists its original witnesses. Validate a cited angle's
+            # own proof once, never follow a chain of mutual endorsements.
+            if (check_links and support['reason'] == GROWTH
+                    and not _supported(db, subject, support, check_links=False)):
+                return False
+    return True
 
 
 def owner(db, subject, input_id):
@@ -425,6 +473,10 @@ def revise(db, subject, expected, profile_id, basis, reason, *, tentative=False,
             raise ValueError('原件缺失或归属版本已变化')
     revisions = {ident: _write(db, subject, ident, profile_id, version, basis, reason, tentative)
                  for ident, version in expected.items()}
+    if profile_id and not tentative and reason != GROWTH:
+        from . import place_learning
+        for ident in expected:
+            place_learning.queue_anchor(db, subject, ident)
     if profile_id and not tentative and learn:
         from .place_admission import supplement
         supplement(db, subject, profile_id, revisions)
@@ -452,9 +504,23 @@ def undo(db, subject, revisions, reason):
         restore[ident] = previous
         if previous and previous['profile']:
             unit(db, subject, previous['profile'])
-    return {ident: _write(db, subject, ident, prior and prior['profile'], revisions[ident],
-                         json.loads(prior['basis']) if prior else [ident], reason, bool(prior and _tentative(prior)))
-            for ident, prior in restore.items()}
+    restored = {}
+    for ident, prior in restore.items():
+        growth = prior and prior['reason'] == GROWTH
+        # Recheck against the *original* revision. Using the new undo revision
+        # would silently accept an anchor corrected since the first comparison.
+        profile = prior and prior['profile']
+        if growth and not _supported(db, subject, prior):
+            profile = None
+        revision = _write(db, subject, ident, profile, revisions[ident],
+                          json.loads(prior['basis']) if prior else [ident],
+                          GROWTH if growth else reason, bool(prior and _tentative(prior)))
+        if growth:
+            # GROWTH remains the source type used to exclude derived anchors.
+            db.execute("insert into field_place_growth_restores values(?,?,?)",
+                       (revision, prior['revision'], reason))
+        restored[ident] = revision
+    return restored
 
 
 def attach(db, subject, input_ids, profile_id, *, basis=None, reason='原件确认'):
@@ -494,7 +560,9 @@ def recognize(db, subject, ident, anchor):
     if not profile:
         return
     try:
-        attach(db, subject, [ident], profile[0], reason='原图复认')
+        if attach(db, subject, [ident], profile[0], reason='原图复认'):
+            from . import place_learning
+            place_learning.queue_return(db, subject, ident)
     except ValueError:
         # Neither a late recognition nor an older queued action may override a correction.
         from . import place_evidence

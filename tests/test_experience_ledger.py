@@ -339,9 +339,9 @@ def test_sqlite_ledger_append_writes_only_the_new_row(tmp_path, monkeypatch):
         ledger.append_external("stone", actor_object_id="OBJ-A", text_raw=f"第{index}段")
     written = []
     original = SqliteExperienceLedger._write
-    def spy(connection, subject_id, state, *, segments, ingest):
+    def spy(connection, subject_id, state, *, segments, ingest, fast_keys=None):
         written.append([s.sequence for s in segments])
-        return original(connection, subject_id, state, segments=segments, ingest=ingest)
+        return original(connection, subject_id, state, segments=segments, ingest=ingest, fast_keys=fast_keys)
     monkeypatch.setattr(SqliteExperienceLedger, "_write", staticmethod(spy))
     ledger.append_subject_reply("stone", text_raw="新一段")
     ledger.advance_consumer_cursor("stone", ConsumerKind.MEMORY, 3)

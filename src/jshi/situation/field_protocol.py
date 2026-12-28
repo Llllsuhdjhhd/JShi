@@ -67,6 +67,25 @@ def visual_clauses(text):
     return list(dict.fromkeys(part.strip() for part in re.split(r'[，,。；;！？!?\n]', text[:600]) if part.strip()))
 
 
+def speech_clauses(words):
+    """Offer lossless, utterance-local references without copying user text into the schema."""
+    parts = re.split(r'(?<=[，,。！？!?；;\n])(?=[^，,。！？!?；;\n])', words[:600], maxsplit=23)
+    return {f'句{i}': text for i, text in enumerate(filter(None, parts), 1)}
+
+
+def _change_reference(finding, allowed):
+    value = finding.get('换处原话', '').strip()
+    if value in allowed:
+        return value
+    # Older answers repeat a literal excerpt. Keep it only when it selects a
+    # unique clause in a full quote. The original clause is checked again at commit.
+    if value in (finding.get('场所名词'), finding.get('称呼')):
+        return ''
+    parts = speech_clauses(finding.get('原话', ''))
+    hits = [k for k, text in parts.items() if value in text]
+    return hits[0] if list(parts) == allowed[1:] and len(hits) == 1 else ''
+
+
 SLOW = (
     '作为匠石的慢思考，复核快思考提请的一项现场矛盾。核对所指对象、原判断、当时依据、新证据和时段。'
     '结论针对所提的矛盾：新材料与同一对象同时段的旧说法确实冲突填成立；证据可相容或针对不同对象填排除；归属或时段不足填仍待核实。理由写清旧说法哪部分仍有效、哪部分受影响。只输出JSON。'
@@ -152,7 +171,12 @@ def field_schema(inputs, targets, predecessors=(), *, pointing=None):
     dialogue = any(row['source'] == '交谈陈述' for row in inputs.values())
 
     def variant(kinds, refs, operations, detail):
-        return obj({'目标':choices(refs), '操作':choices(operations), '类别':choices(kinds),
+        # A pointing decision is independent of the ordinary fact update.
+        # Decide the operation before generating a target. A skip has its
+        # own compact branch, never a dummy fact with every field filled.
+        action = ({'操作': choices(op for op in operations if op != '不写'), '目标': choices(refs)}
+                  if pointing else {'目标': choices(refs), '操作': choices(operations)})
+        return obj({**action, '类别':choices(kinds),
                     **{k:v for k,v in change['properties'].items() if k not in ('操作','目标','类别')},
                     **({'原话作用': choices(('说明或确认', '纠正或否认', '提问或其他', '')), '对方原话': string(160)}
                        if dialogue and not detail else {}),
@@ -189,15 +213,21 @@ def field_schema(inputs, targets, predecessors=(), *, pointing=None):
         skipped = obj({'操作':choices(('不写',)), '依据':array(choices((key,)),1,1)})
         fields[key] = array({'anyOf':[*branches, skipped]},8,1)
     if pointing:
-        skip = obj({'指向': choices(('无指认', '仅提及'))})
+        skip = obj({'指向': choices(('无指认', '仅提及', '指物', '描述或提问', '计划或邀请'))})
         decisions = {}
         for key, state in pointing.speakers.items():
+            # Each quoted clause can substantiate one ordinary update. The
+            # separate place decision doesn't consume that allowance.
+            fields[key]['maxItems'] = min(8, max(1, len(state.get('clauses', ()))))
             options = ['待核', '眼前', '口述住宅']
             if state.get('question'):
                 options.append('回答已播问题')
-            views = [k for k, v in pointing.views.items() if 0 < state['at'] - v['captured'] <= 120]
+            views = [k for k, v in pointing.views.items() if state.get('speaker')
+                     and 0 < state['at'] - v['captured'] <= 120]
             if views:
                 options.append('回指')
+            angles = [k for k in views if state.get('current')
+                      and 0 < state['current']['captured'] - pointing.views[k]['captured'] <= 90]
             finding = obj({
                 '指向': choices(options),
                 '原话': string(240),
@@ -205,10 +235,11 @@ def field_schema(inputs, targets, predecessors=(), *, pointing=None):
                 '参照词': array(string(18), 3),
                 '住宅': choices(('本人家', '沿用', '无关', '离开或否认')),
                 '关系': choices(('仅住宅', '本处', '另一处', '同一处', '非独立房间')),
-                '换处原话': string(80),
+                '换处原话': choices(('', *state.get('clauses', ('句1',)))),
                 '场所名词': string(20),
                 '称呼': string(64),
                 '称呼作用': choices(('名称', '别名', '更正', '无')),
+                **({'环看原话': string(100), '同室补图': array(choices(angles), 4)} if angles else {}),
             })
             decisions[key] = {'anyOf': [skip, finding]}
         fields = {'地点指认': obj(decisions), **fields}
@@ -268,6 +299,9 @@ ARCHIVE_PERSON = (
 )
 ARCHIVE_PLACE = (
     '只维护物理空间的固定结构、布局、出入口与典型陈设。每项依据须含自身 V 号。'
+    '内容直接描述能再次核对的具体位置关系，不抄任务要求或栏目名。'
+    '人物、衣物、随身物、临时堆放不入档，也不把堆放处写成功能区。'
+    '一句同时提到稳定参照和临时物时只提炼前者。可移动陈设需有跨次稳定证据才作典型陈设。'
     '逐一对照本次原描述。历史、人物轨迹、提问和单一相似物件不证明房间或陈设。'
     '只选本项关联的L档案。称呼不参与判定，不得命名或归并。'
     '仅在尚无房间归属、原始观察有可复认结构且能排除重复时，才新增无名空间。'
@@ -303,7 +337,7 @@ ARCHIVE_PORTRAIT = (
 )
 
 
-def archive_schema(lane, versions, owners, facts):
+def archive_schema(lane, versions, owners, facts, *, place_reasons=PLACE_REASONS):
     categories = (('概况','身份与肖像','活动与习惯','交往经验','关系') if lane == 'person'
                   else ('概况','地点识别特征','内部物品与设施','典型陈设','布局与出入口','所属与位置'))
     basis = array(choices(versions), len(versions), 1)
@@ -315,7 +349,7 @@ def archive_schema(lane, versions, owners, facts):
                              '内容':string(260), '依据':basis}))
     if lane == 'place':
         branches.append(obj({'操作':choices(('新增',)), '档案':choices(('新地点',)), '目标':choices(('新',)),
-                             '场所概念词':{**string(16), 'minLength':2}, '单列理由':choices(PLACE_REASONS),
+                             '场所概念词':{**string(16), 'minLength':2}, '单列理由':choices(place_reasons),
                              '类别':choices(categories), '内容':string(260), '依据':basis}))
     return contract('environment_experience',
                     {k:array({'anyOf':branches}, 3, 1) for k in versions})
@@ -504,13 +538,17 @@ def coerce_to_schema(data, schema, *, schema_name=''):
                         cleaned_pointing[k] = {'指向': '无指认'}
                         continue
                     scope = entry.get('指向')
-                    if scope in ('无指认', '仅提及'):
+                    if scope in ('无指认', '仅提及', '指物', '描述或提问', '计划或邀请'):
                         cleaned_pointing[k] = {'指向': scope}
                         continue
                     variants = branch_union.get('anyOf', ())
                     finding_schema = variants[1] if len(variants) > 1 else None
                     if finding_schema is not None:
-                        cleaned_pointing[k] = _coerce_object(entry, finding_schema)
+                        finding = _coerce_object(entry, finding_schema)
+                        # A malformed reference must not abort unrelated facts in the batch.
+                        finding['换处原话'] = _change_reference(
+                            finding, finding_schema['properties']['换处原话']['enum'])
+                        cleaned_pointing[k] = finding
                     else:
                         cleaned_pointing[k] = entry
                 out[key] = cleaned_pointing
@@ -565,7 +603,18 @@ def coerce_to_schema(data, schema, *, schema_name=''):
                     if '无' in matched['properties']['接续前段'].get('enum', ()):
                         candidate['接续前段'] = '无'
                 clean.append(_coerce_object(candidate, matched))
-            out[key] = clean[:pschema.get('maxItems', len(clean))] or fallback
+            if '地点指认' in props:
+                # Redundant skips must not crowd a useful action out of
+                # the per-utterance allowance in a legacy response.
+                distinct = []
+                for item in clean:
+                    if item.get('操作') != '不写' and item not in distinct:
+                        distinct.append(item)
+                        if len(distinct) > pschema['maxItems']:
+                            break  # Keep the violation visible to validation and repair.
+                out[key] = distinct or fallback
+            else:
+                out[key] = clean[:pschema.get('maxItems', len(clean))] or fallback
         return out
     return _coerce_object(data, schema)
 
@@ -591,6 +640,15 @@ def visual_enum_hint(parsed, schema):
 
 def checked(ask, prompt, material, schema):
     answer = ask(prompt, material=material, response_schema=schema)
-    answer = coerce_to_schema(answer, schema['schema'], schema_name=schema.get('name', ''))
-    validate(answer, schema['schema'])
+    contract = schema['schema']
+    if (schema.get('name') == 'environment_field' and '地点指认' in contract['properties']
+            and isinstance(answer, dict) and '地点指认' not in answer):
+        # Pre-grounding adapters have no clause IDs. Keep their original
+        # eight-item limit so every assertion gets its own provenance check
+        # and receipt. Never expand the schema sent to the model.
+        properties = {k: dict(v, maxItems=8) if v.get('type') == 'array' else v
+                      for k, v in contract['properties'].items()}
+        contract = dict(contract, properties=properties)
+    answer = coerce_to_schema(answer, contract, schema_name=schema.get('name', ''))
+    validate(answer, contract)
     return answer
