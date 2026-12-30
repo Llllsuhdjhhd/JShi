@@ -290,6 +290,7 @@ def observe(db, subject, session, ident, at, source, frame, text, meta):
     if source == '慢看' and original and meta.get('independent_view'):
         from . import place_learning
         place_learning.queue_view(db, subject, ident)
+    return cut
 
 
 def views(db, subject, session, at):
@@ -310,7 +311,7 @@ def views(db, subject, session, at):
         if frame not in frames and len(frames) >= 4:
             break
         assignment = _latest(db, subject, r['input_id'])
-        if assignment and assignment['profile'] is None:
+        if assignment and assignment['profile'] is None and not _released(assignment):
             held.add(frame)
         independent = independent_view(r['source'], frame, json.loads(r['meta']))
         candidate = dict(frame=frame, captured=r['captured'], text=r['original'], source=r['source'],
@@ -328,6 +329,12 @@ def views(db, subject, session, at):
 def _latest(db, subject, ident):
     return db.execute("""select * from field_place_assignments where subject=? and input_id=?
         order by revision desc limit 1""", (subject, ident)).fetchone()
+
+
+def _released(assignment):
+    # A retracted model guess leaves the original open for a new judgement.
+    # A deliberate suspension (revise to None) still blocks use of the image.
+    return assignment['profile'] is None and assignment['reason'] == '暂认失效' and _tentative(assignment)
 
 
 def _tentative(assignment):
@@ -400,6 +407,7 @@ def owner(db, subject, input_id):
                   home_anchor='', home_name='', held=False, revision=0, tentative=False)
     if assignment:
         result['revision'] = assignment['revision']
+    if assignment and not _released(assignment):
         result['tentative'] = _tentative(assignment)
         p = db.execute("""select * from field_profiles where id=? and subject=? and active=1 and kind='place'""",
                        (assignment['profile'], subject)).fetchone()
@@ -420,7 +428,7 @@ def owner(db, subject, input_id):
 
 def eligible(db, subject, input_id, profile_id):
     current = _latest(db, subject, input_id)
-    return current is None or (current['profile'] == profile_id and not _tentative(current)
+    return current is None or _released(current) or (current['profile'] == profile_id and not _tentative(current)
                                and _supported(db, subject, current))
 
 
@@ -433,6 +441,8 @@ def frame_status(db, subject, frame, profile_id):
             on a.revision=(select revision from field_place_assignments
                 where subject=o.subject and input_id=o.input_id order by revision desc limit 1)
             where o.subject=? and o.frame=?""", (subject, frame)):
+        if _released(row):
+            continue
         if _tentative(row):
             if status == 'legacy':
                 status = 'tentative'
@@ -558,7 +568,33 @@ def attach(db, subject, input_ids, profile_id, *, basis=None, reason='原件确�
     return {}
 
 
-def recognize(db, subject, ident, anchor):
+def retract_recall(db, subject, session, receipt):
+    """Retract only the originating automatic revision, leaving corrections intact."""
+    ident, revision = receipt
+    assignment = _latest(db, subject, ident)
+    if (not assignment or assignment['revision'] != revision or not _tentative(assignment)
+            or assignment['reason'] != '原图复认'):
+        return
+    obs = db.execute("""select segment,captured from field_place_observations
+                      where subject=? and session=? and input_id=?""", (subject, session, ident)).fetchone()
+    if not obs:
+        return
+    if assignment['previous']:
+        undo(db, subject, {ident: revision}, '暂认失效')
+    else:
+        _write(db, subject, ident, None, revision, [ident], '暂认失效', tentative=True)
+    from .field_places import current_visit
+    visit = current_visit(db, subject, session, obs['captured']) or {}
+    db.execute("""update field_live_space set room_at=0,room_id=null,room_anchor='',room_name='',
+                  room_category='',location_status='待确认',home_id=?,home_name=?,where_at=?,
+                  confidence='待核',source='空间连续性',state_version=state_version+1,updated_at=?
+                  where subject=? and session=? and segment_id=? and room_at=? and room_id=?
+                    and source='原图复认' and confidence='暂认'""",
+               (visit.get('home'), visit.get('home_name') or '', visit.get('home_name') or '',
+                time(), subject, session, obs['segment'], obs['captured'], assignment['profile']))
+
+
+def recognize(db, subject, ident, anchor, *, receipt=None):
     profile = db.execute("""select id, name, category, parent from field_profiles where subject=? and anchor=?
         and kind='place' and active=1""", (subject, anchor)).fetchone()
     if not profile:
@@ -566,6 +602,8 @@ def recognize(db, subject, ident, anchor):
     try:
         attached = attach(db, subject, [ident], profile['id'], reason='原图复认')
         if attached:
+            if receipt is not None:
+                receipt['live_assignment'] = [ident, attached[ident]]
             from . import place_learning
             place_learning.queue_return(db, subject, ident)
         obs = db.execute(
@@ -579,7 +617,7 @@ def recognize(db, subject, ident, anchor):
                 if profile['parent'] else None
             )
             from . import field_live
-            field_live.note_space_recognition(
+            return field_live.note_space_recognition(
                 db, subject, obs['session'],
                 segment_id=obs['segment'], at=obs['captured'],
                 room_id=profile['id'], room_anchor=anchor,

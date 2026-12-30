@@ -98,13 +98,13 @@ def prepare(db, subject, session, batch):
                 speakers[key] = dict(speaker='', question=None, current=current, at=at, state=state)
             continue
         question = _pending(db, row, speaker, segment)
-        prior = db.execute("""select v.home,v.room,v.confirmed_at,r.name,r.category from field_place_visits v
+        prior = db.execute("""select v.home,v.room,v.last_input,v.confirmed_at,r.name,r.category from field_place_visits v
             left join field_profiles r on r.id=v.room and r.subject=v.subject and r.active=1
             where v.subject=? and v.session=? and v.speaker=? and v.confirmed_at<=?
             order by confirmed_at desc,last_input desc limit 1""", (subject,session,speaker,at)).fetchone()
         description = {}
         if prior and not places._restart(db,subject,session,prior['confirmed_at'],at):
-            if prior['home']:
+            if places.declared_home(db, subject, session, speaker, prior):
                 description['住宅'] = '本人家'
             if prior['category'] and places.available(db,subject,prior['room']):
                 description['地点'] = prior['name'] or prior['category']
@@ -277,10 +277,16 @@ def _past(db, subject, session, row, ctx, claim, visit, speaker, name):
             any(place_dialogue._target_state(db, subject, v['ident']) != v['state'] for v in hits)):
         raise ValueError('多个观察段有相同参照或归属已变')
     owner = segments.owner(db, subject, ref['ident'])
-    home = (places.household(db, subject, speaker, name, ident) if claim['住宅'] == '本人家'
-            else visit['home'] if (visit and visit['home'] and claim['住宅'] == '沿用')
-            else places.inferred_session_home(db, subject, session, speaker, at) if claim['住宅'] == '沿用'
-            else None)
+    # A home confirmed *after* this frame may belong to a different visit.
+    confirmed_home = None
+    if claim['住宅'] == '本人家':
+        confirmed_home = places.household(db, subject, speaker, name, ident)
+    elif claim['住宅'] == '沿用':
+        past = places.current_visit(db, subject, session, ref['captured'])
+        if past and past['speaker'] == speaker:
+            confirmed_home = past['home']
+    home = confirmed_home or (places.inferred_session_home(db, subject, session, speaker, ref['captured'])
+                              if claim['住宅'] == '沿用' else None)
     room = owner['room'] if not owner['tentative'] else None
     if (owner['held'] or owner['home'] and owner['home'] != home or claim['关系'] == '仅住宅'
             or claim['住宅'] == '离开或否认'):
@@ -307,8 +313,8 @@ def _past(db, subject, session, row, ctx, claim, visit, speaker, name):
     if not places.available(db, subject, room):
         raise ValueError(place_resolution.AMBIGUOUS)
     profile = places.unit(db, subject, room)
-    if home and not profile['parent']:
-        places.bind(db, subject, room, '', [ident], parent=home, relation='inside')
+    if confirmed_home and not profile['parent']:
+        places.bind(db, subject, room, '', [ident], parent=confirmed_home, relation='inside')
     if label and label != profile['name'] and label not in json.loads(profile['aliases']):
         if profile['name'] and claim['称呼作用'] == '名称':
             raise ValueError('旧称呼与回指不一致')
@@ -414,16 +420,20 @@ def _apply(db, subject, session, row, ctx, claim, committed):
                 raise ValueError('现场原件已变化')
             if proof != state['state']:
                 original = state['state']
-                # Allow an earlier split in this batch or a first independent
-                # archive assignment while the model was running. Never follow
-                # changed pixels, a new guess or any later correction.
-                archived = (not original[1] and proof[1] and db.execute('''
-                    select 1 from field_place_assignments where subject=? and input_id=?
-                    and revision=? and previous=0 and tentative=0 and reason='原件确认' ''',
-                    (subject, view['input_id'], proof[1])).fetchone())
-                if (original[2] != proof[2] or original[0] != proof[0] and segment['first_input'] not in committed
-                        or original[1] != proof[1] and not archived):
+                if original[2] != proof[2] or original[0] != proof[0] and segment['first_input'] not in committed:
                     raise ValueError('现场原件已变化')
+                if original[1] != proof[1]:
+                    # A concurrent first visual guess cannot veto an explicit
+                    # statement about this exact picture in the same visit.
+                    first = not original[1] and db.execute('''
+                        select reason,tentative from field_place_assignments
+                        where subject=? and input_id=? and revision=? and previous=0''',
+                        (subject, view['input_id'], proof[1])).fetchone()
+                    archived = first and not first['tentative'] and first['reason'] == '原件确认'
+                    guessed = (first and first['tentative'] and first['reason'] == '原图复认'
+                               and scope == '眼前' and original[0] == proof[0] and proof[2])
+                    if not (archived or guessed):
+                        raise ValueError('现场原件已变化')
     if claim['住宅'] == '离开或否认':
         places.leave(db, subject, session, speaker, ident, at, visit)
         return None
@@ -550,6 +560,8 @@ def commit(db, subject, session, batch, ctx, claims):
                     decision.update(unconfirmed_view=view['input_id'], home_claim=claim['住宅']=='本人家')
             elif claim['指向'] not in ('仅提及', '无指认'):
                 decision['target'] = _apply(db, subject, session, row, ctx, claim, committed)
+                if claim.get('住宅') == '本人家' and claim['指向'] != '回指':
+                    meta['home_confirmed'] = True
                 if ctx.speakers[key].get('continued'):
                     db.execute('savepoint continuation')
                     try:

@@ -358,7 +358,7 @@ class SayHelloCoordinator:
         A field watch and its registry projection are ONE candidate. The visual cue
         supplies wording, never an alternative identity, version or privacy policy.
         """
-        from .visual import compose_focus, visual_opportunity
+        from .visual import compose_focus, question_ref, visual_opportunity
 
         if not focus_items:
             return None, "", ()
@@ -370,6 +370,13 @@ class SayHelloCoordinator:
         items = {}
         pool = []
         for idx, item in enumerate(focus_items):
+            raw = item.raw if isinstance(getattr(item, "raw", None), dict) else {}
+            if item.kind == "question" and (ref := question_ref(raw)):
+                # The first read after process restart may precede a new organizer commit.
+                # An inferred place question has no fact row, so register its actual view.
+                current = self.registry.get(f"field_q:{subject_id}:{ref}")
+                if raw.get("inferred") or not current or int(raw.get("version") or 1) > current.source_version:
+                    self.sync_field_question(subject_id, scene.session_id, raw, now=ts)
             opp = visual_opportunity(self.registry, subject_id, item, idx, scene, ts)
             if opp is not None and opp.opportunity_id not in items:
                 pool.append(opp)
@@ -448,12 +455,29 @@ class SayHelloCoordinator:
                 # Keep the unique profile ID resolved from this revision's owner.
                 item = replace(current, target_object_id=item.target_object_id or current.target_object_id)
             elif item.source_kind == SourceKind.FIELD and item.opportunity_id.startswith("field_q:"):
-                current = self.registry.get(item.opportunity_id)
-                if current is not None and (current.state == OpportunityState.RESOLVED or current.do_not_mention):
+                from .visual import question_link
+                if not self.field_question_current(subject_id, question_link(item), scene, now=ts):
                     return False
+                continue
             if evaluate_opportunity(item, scene, now=ts)[0] != "eligible":
                 return False
         return True
+
+    def field_question_current(self, subject, link, scene, *, now=None):
+        from .policy import evaluate_opportunity
+        current = self.registry.get(f"field_q:{subject}:{link['ref']}")
+        if (not current or current.subject_id != subject or current.source_version != link['version']
+                or current.session_id != link['session'] or current.session_id != scene.session_id
+                or current.target_object_id and current.target_object_id != link['target']):
+            return False
+        # An untargeted spoken question still needs a listener. Explicit
+        # absence and expiry both clear the visual audience.
+        if (scene.channel == 'voice' and not link['target'] and not scene.visible_person_count
+                and not scene.unknown_person_present and not (scene.identity_confirmed and scene.identified_object_ids)):
+            return False
+        # The view may further restrict a generic question to the current speaker.
+        current = replace(current, target_object_id=link['target'])
+        return evaluate_opportunity(current, scene, now=time() if now is None else now)[0] == "eligible"
 
     def bind_delivery(
         self,
@@ -604,14 +628,22 @@ class SayHelloCoordinator:
         closed = (not active) or q_state == "已解决"
         version = int(get("version", 1) or 1)
         text = str(get("text", "") or "").strip()
-        target = ""
+        target = get("target_object_id") or ""
+        meta = {}
+        if get("inferred"):
+            offer = get("place_offer") or {}
+            if not offer.get("segment") or not offer.get("target"):
+                return None
+            version = int(offer["target"])
+            meta = dict(segment=offer["segment"], target=version,
+                        visit=offer["context"].get("visit"))
         raw_details = get("details")
         if isinstance(raw_details, str) and raw_details.strip():
             try:
                 import json as _json
                 parsed = _json.loads(raw_details)
                 if isinstance(parsed, dict):
-                    target = str(parsed.get("空间核对") or "").strip()
+                    target = str(parsed.get("空间核对") or target).strip()
             except ValueError:
                 pass
         opp = Opportunity(
@@ -634,6 +666,7 @@ class SayHelloCoordinator:
             requires_confirmation=False,
             state=OpportunityState.RESOLVED if closed else OpportunityState.ELIGIBLE,
             resolution_reason="field_resolved" if closed else "",
+            meta=meta,
         )
         return self.registry.register(opp, now=now)
 
@@ -655,6 +688,17 @@ class SayHelloCoordinator:
                 closed += 1
         return closed
 
+    def note_field_question_played(self, subject_id, link, delivery_id, *, now):
+        if not self.registry.record_field_receipt(subject_id, link, delivery_id, now=now):
+            return False
+        self.registry.record_trace(DecisionTrace(
+            trace_id=uuid4().hex, subject_id=subject_id, session_id=link["session"], occurred_at=now,
+            channel="field_question_playback", shadow_mode=self.shadow_mode, route=RouteKind.QUIET.value,
+            selected_ids=(f"field_q:{subject_id}:{link['ref']}",), delivery_id=delivery_id,
+            outcome="played", reason="field_question_played",
+        ))
+        return True
+
     def note_field_question_reply(
         self,
         subject_id: str,
@@ -662,6 +706,9 @@ class SayHelloCoordinator:
         *,
         session_id: str = "",
         reply_ref: str = "",
+        link: dict | None = None,
+        delivery_id: str = "",
+        speaker: str = "",
         now: float | None = None,
     ) -> bool:
         """Record that SayHello routed a user reply to a spoken field question.
@@ -674,12 +721,25 @@ class SayHelloCoordinator:
         ref = str(question_id) if str(question_id).startswith("Q") else f"Q{question_id}"
         oid = f"field_q:{subject_id}:{ref}"
         ts = float(time() if now is None else now)
+        if link is not None:
+            if (not reply_ref or link["ref"] != ref or link["session"] != session_id
+                    or not self.registry.record_field_receipt(
+                        subject_id, link, delivery_id, now=ts, reply_ref=reply_ref, speaker=speaker)):
+                return False
+        else:
+            # A legacy notification without a delivery token is audit-only.
+            existing = self.registry.get(oid)
+            if (not existing or existing.state == OpportunityState.RESOLVED
+                    or session_id and existing.session_id != session_id):
+                return False
         trace = DecisionTrace(
             trace_id=uuid4().hex[:12],
             subject_id=subject_id,
             session_id=session_id,
             occurred_at=ts,
             channel="field_question_reply",
+            delivery_id=delivery_id,
+            outcome="replied" if link is not None else "unverified",
             shadow_mode=self.shadow_mode,
             route=RouteKind.QUIET.value,
             selected_ids=(oid,),

@@ -116,6 +116,9 @@ def field_for_question(state, scope, frame=''):
         facts[code] = {k: v for k, v in fact.items() if k not in ('events', 'proof')}
     projected = {**state, 'period': {}, 'facts': facts,
                  'pending': [r for r in state['pending'] if r.get('来源') not in ('快看', '慢看', '固定场景')]}
+    # The live overlay can include an earlier frame or a multi-frame summary.
+    # Scoped sight questions already have their own verified observations above.
+    projected.pop('live_space', None)
     projected.pop('stated_room', None)
     projected.pop('stated_place', None)
     if scope != 'mixed':

@@ -207,7 +207,11 @@ class VisionService:
         # Only escalate urgently to DeepSeek field organizer when the set of confirmed present
         # named people actually changes; transient status flicker stays on local quick-look cadence.
         urgent_identity = bool(confirmed_owners != last_confirmed and (confirmed_owners or last_confirmed))
-        if not (due or identity_changed) or not persons and not identity_changed:
+        # Publish a detection/disappearance immediately, even inside the motion
+        # throttle. A last empty snapshot is a visibility measurement, too.
+        visibility_changed = bool(last and
+            {(p[0], p[1]) for p in last_sig or ()} != {(p[0], p[1]) for p in track_sig})
+        if not (identity_changed or visibility_changed or due and persons):
             return
         path = trajectory.read(self.store, item.subject, item.frame, last[1] if last and last[0]==delivery_scope else None)
         if not path:

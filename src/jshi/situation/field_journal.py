@@ -796,85 +796,118 @@ def _conversation_rows(facts):
         yield ref, row
 
 
+def _current_projection(state):
+    """Reconcile each visible subject once for the header and the detail view.
+
+    Never compare a person's observation with another person or a newer room.
+    Raw versioned cards remain available for citations and historical lookup.
+    """
+    from .field_live import VISIBLE_SECONDS, segment_key
+    live = state.get('live_people') or ()
+    by_fact = {p['fact_id']: p for p in live if p.get('fact_id')}
+    by_segment = {p['segment_key']: p for p in live if p.get('segment_key')}
+    by_owner = {p['object_id']: p for p in live if p.get('object_id')}
+    shown, rows = set(), []
+    now = state.get('captured_at') or 0
+    for ref, row in _conversation_rows(state.get('facts') or {}):
+        if row.get('kind') == '人物现况':
+            binding = json.loads(row.get('track_binding') or 'null') or {}
+            segment = binding.get('segment') or {}
+            stamp = max(row.get('last_seen') or 0, row.get('captured') or 0)
+            p = (by_owner.get(_binding_owner(binding)) or by_segment.get(segment_key(segment))
+                 or by_fact.get(row.get('id')))
+            if p and p.get('observed_at', 0) >= stamp:
+                # A new measurement supersedes the old card's present-tense
+                # description. Don't present both as two different people.
+                if (p.get('presence') != json.loads(row.get('details') or '{}').get('在场', '可见')
+                        or (p.get('confidence') != '已确认' and _saved_visual_identity(row))
+                        or (p.get('speaking') and not visible_person(row))
+                        or (p.get('observed_at', 0) > stamp and p.get('source') != '综合整理')):
+                    continue
+                shown.add(id(p))
+            elif stamp >= 1_000_000_000:
+                # An expired live measurement must not expose a superseded
+                # snapshot as visible or accompanying the user again.
+                lifetime = VISIBLE_SECONDS if visible_person(row) else _OFFSCREEN_ROLE_SECONDS
+                if now - stamp > lifetime:
+                    continue
+        rows.append((ref, row))
+    extra = [p for p in live if id(p) not in shown and (
+        p.get('presence') == '可见' or
+        (p.get('confidence') == '已确认' and any(p.get(k) for k in ('speaking', 'companion', 'holding_phone'))))]
+    return rows, extra
+
+
+def has_visible_person(db, subject, session, rows, now):
+    """Use the same fresh audience as the reader, without loading images or pending inputs."""
+    from . import field_live
+    current, extra = _current_projection({
+        'facts': {r['id']: r for r in rows if r.get('kind') == '人物现况'},
+        'live_people': field_live.read(db, subject, session, now)['people'],
+        'captured_at': now,
+    })
+    return any(visible_person(r) for _, r in current) or any(p.get('presence') == '可见' for p in extra)
+
+
 def clarity_header(state):
-    """One-line situational clarity header so fast/slow thinking knows its grounding confidence."""
-    facts_rows = [row for _, row in _conversation_rows(state.get('facts') or {})]
+    return _clarity_header(state, *_current_projection(state))
+
+
+def _clarity_header(state, rows, live_people):
+    facts_rows = [row for _, row in rows]
     watches = state.get('watches') or {}
     live_space = state.get('live_space') or {}
-    live_people = state.get('live_people') or []
     has_live_place = bool(live_space.get('room_name') or live_space.get('home_name') or live_space.get('seen_now'))
     if not facts_rows and not (state.get('stated_place') or state.get('stated_room')) and not has_live_place and not live_people:
         if watches:
             return f'地点：未知；人物：暂无在场记录；未解疑问：无；留心：{len(watches)}项'
         return ''
     places = [r for r in facts_rows if r.get('kind') == '地点识别']
-    if state.get('stated_place'):
-        room = state.get('stated_room') or '具体房间未命名'
-        place_text = f"自述确认（{state['stated_place']}，{room}）"
-    elif state.get('stated_room'):
-        place_text = f"自述确认（{state['stated_room']}）"
+    if state.get('stated_room'):
+        place_text = '自述确认（' + '，'.join(filter(None, (state.get('stated_place'), state['stated_room']))) + '）'
+    elif live_space.get('location_status') == '视觉暂认' and live_space.get('room_name'):
+        room = f"视觉暂认（{live_space['room_name']}）"
+        place_text = f"自述确认（{state['stated_place']}），{room}" if state.get('stated_place') else room
+    elif state.get('stated_place'):
+        place_text = f"自述确认（{state['stated_place']}，具体房间未命名）"
     elif live_space.get('location_status') == '已确认' and (live_space.get('home_name') or live_space.get('room_name')):
         parts_p = [p for p in (live_space.get('home_name'), live_space.get('room_name')) if p]
         place_text = f"已确认（{'，'.join(parts_p)}）"
-    elif live_space.get('location_status') == '视觉暂认' and live_space.get('room_name'):
-        place_text = f"视觉暂认（{live_space['room_name']}）"
     elif places and any(r.get('basis') != '待核' and not r.get('gap') for r in places):
         place_text = '已确认（' + next(r['owner'] for r in places if r.get('basis') != '待核' and not r.get('gap')) + '）'
     elif places or any(r.get('kind') in ('所在与所见', '布局与地标') for r in facts_rows) or live_space.get('seen_now'):
         place_text = '待确认'
     else:
         place_text = '未知'
-    people = [r for r in facts_rows if visible_person(r)]
-    max_person_fact_at = max(
-        (float(r.get('last_seen') or r.get('captured') or 0.0) for r in facts_rows if r.get('kind') == '人物现况'),
-        default=0.0,
-    )
-    fresher_live_people = [
-        p for p in live_people
-        if float(p.get('observed_at') or 0.0) > max_person_fact_at
-        and (p.get('presence') == '可见' or (p.get('confidence') == '已确认' and (p.get('speaking') or p.get('companion') or p.get('holding_phone'))))
-    ]
-    if fresher_live_people:
-        known, unknown_count = [], 0
-        for p in fresher_live_people:
-            if p.get('confidence') == '已确认' and p.get('label'):
-                suffix = '' if p.get('presence') == '可见' else '（暂不可见）'
-                entry = p['label'] + suffix
-                if entry not in known:
-                    known.append(entry)
-            elif p.get('presence') == '可见':
-                unknown_count += 1
-        parts = []
-        if known:
-            parts.append('、'.join(known[:3]))
-        if unknown_count:
-            parts.append(f'{unknown_count}人待核')
-        people_text = '，'.join(parts) if parts else '暂无在场记录'
-    elif people:
-        known, unknown_count = [], 0
-        confirmed_owners = set()
-        for row in people:
-            label = _saved_visual_identity(row)
-            binding = json.loads(row.get('track_binding') or 'null') or {}
-            if label:
-                owner = _binding_owner(binding)
-                if owner and owner in confirmed_owners:
-                    continue
-                confirmed_owners.add(owner)
-                known.append(label)
-            elif (row.get('basis_type', row.get('basis')) != '待核' and not row.get('gap')
-                  and binding.get('state') != '待核'):
-                known.append(row['owner'])
-            else:
-                unknown_count += 1
-        parts = []
-        if known:
-            parts.append('、'.join(known[:3]))
-        if unknown_count:
-            parts.append(f'{unknown_count}人待核')
-        people_text = '，'.join(parts)
-    else:
-        people_text = '暂无在场记录'
+    known, unknown_count, confirmed_owners = [], 0, set()
+    for p in live_people:
+        if p.get('confidence') == '已确认' and p.get('label'):
+            suffix = '' if p.get('presence') == '可见' else '（暂不可见）'
+            known.append(p['label'] + suffix)
+            if p.get('object_id'):
+                confirmed_owners.add(p['object_id'])
+        elif p.get('presence') == '可见':
+            unknown_count += 1
+    for row in facts_rows:
+        if not visible_person(row):
+            continue
+        label = _saved_visual_identity(row)
+        binding = json.loads(row.get('track_binding') or 'null') or {}
+        if label:
+            owner = _binding_owner(binding)
+            if owner and owner in confirmed_owners:
+                continue
+            confirmed_owners.add(owner)
+            known.append(label)
+        elif (row.get('basis_type', row.get('basis')) != '待核' and not row.get('gap')
+              and binding.get('state') != '待核'):
+            known.append(row['owner'])
+        else:
+            unknown_count += 1
+    parts = ['、'.join(known[:3])] if known else []
+    if unknown_count:
+        parts.append(f'{unknown_count}人待核')
+    people_text = '，'.join(parts) if parts else '暂无在场记录'
     questions = [r for r in facts_rows if r.get('kind') == '疑问']
     q_text = f'{len(questions)}条' if questions else '无'
     watch_suffix = f'；留心：{len(watches)}项' if watches else ''
@@ -882,10 +915,11 @@ def clarity_header(state):
 
 
 def view(state, limit, *, max_events=None):
-    header = clarity_header(state)
+    rows, fresher_people = _current_projection(state)
+    header = _clarity_header(state, rows, fresher_people)
     watches = state.get('watches') or {}
     grouped = {k: [] for k in COLUMNS}
-    for ref, row in _conversation_rows(state['facts']):
+    for ref, row in rows:
         grouped[COLUMN[row['kind']]].append((ref, row))
     if max_events is not None and len(grouped['近期经过']) > max_events:
         keep_ids = {
@@ -903,10 +937,12 @@ def view(state, limit, *, max_events=None):
         else COLUMNS
     )
     live_overlay = {}
-    max_fact_at = max((float(r.get('captured') or 0.0) for _, r in _conversation_rows(state['facts'])), default=0.0)
+    max_space_at = max((r.get('captured') or 0.0 for _, r in rows
+                        if r.get('kind') in ('所在与所见', '地点识别')), default=0.0)
     live_space = state.get('live_space') or {}
-    if live_space and float(live_space.get('observed_at') or 0.0) > max_fact_at and (
-        live_space.get('room_name') or live_space.get('home_name') or live_space.get('segment_reason') in ('换场', '视角中断', '明确换房', '否认原地点')
+    if live_space and (live_space.get('observed_at') or 0.0) > max_space_at and (
+        live_space.get('room_name') or live_space.get('home_name') or live_space.get('seen_now')
+        or live_space.get('segment_reason') in ('换场', '观察中断', '视角中断', '明确换房', '否认原地点', '采集重启')
     ):
         space_card = {'状态': live_space.get('location_status', '待确认')}
         if live_space.get('home_name'):
@@ -918,15 +954,10 @@ def view(state, limit, *, max_events=None):
         if live_space.get('seen_before'):
             space_card['刚才曾见'] = live_space['seen_before'][:60]
         live_overlay['空间'] = space_card
-    fresher_people = [
-        p for p in (state.get('live_people') or [])
-        if float(p.get('observed_at') or 0.0) > max_fact_at
-        and (p.get('presence') == '可见' or p.get('confidence') == '已确认')
-    ]
     if fresher_people:
         live_overlay['人物'] = [
             {
-                '人物': p.get('label') or p.get('person_key'),
+                '人物': p.get('label') or '画面人物（身份待核）',
                 '在场': p.get('presence', '未知'),
                 '确认': p.get('confidence', '待核'),
                 **({'持机': p['holding_phone']} if p.get('holding_phone') else {}),

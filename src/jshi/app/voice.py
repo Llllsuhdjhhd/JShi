@@ -2411,7 +2411,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                for signal in batch if _instant_contact(signal)):
             return False
         items = tuple(item for signal in batch for item in signal.opportunities)
-        if not self.sayhello or not any(o.requires_confirmation for o in items):
+        from jshi.sayhello.visual import question_link
+        if not self.sayhello or not any(o.requires_confirmation or question_link(o) for o in items):
             return True
         scene = self._current_audience(visual_only=True)
         current = await asyncio.to_thread(self.sayhello.visual_current, self.subject_id, items, scene)
@@ -4369,10 +4370,10 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     while len(self._fast_dialogue_meta) > 64:
                         self._fast_dialogue_meta.pop(next(iter(self._fast_dialogue_meta)))
                 if settled_played:
-                    played_at, played_text, place_target = settled_played
+                    played_at, played_text, place_target, field_question = settled_played
                     await asyncio.to_thread(organizer.record_dialogue_turn, self.subject_id,
                                             envelope.session_id, activity_id, played_at, reply_text=played_text,
-                                            playback_confirmed=True, place_target=place_target)
+                                            playback_confirmed=True, place_target=place_target, field_question=field_question)
             except Exception:
                 logging.getLogger(__name__).warning('Failed to record direct reply into field organizer', exc_info=True)
         if self.fast_memory_queue is not None and text:
@@ -4433,6 +4434,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         key = self.reply_epochs.get(delivery.reply_id)
         measured = self.voice_timings.get(key)
         anchor = {'place_target': measured[1].get('place_target', ())} if measured else {}
+        if measured and measured[1].get('field_question'):
+            anchor['field_question'] = measured[1]['field_question']
         async def write():
             try:
                 await asyncio.to_thread(organizer.record_dialogue_turn, self.subject_id,
@@ -4488,6 +4491,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             if played and turn_key not in self._fast_field_recorded:
                 played_at = time()
                 target = measured[1].get('place_target', ())
+                field_question = measured[1].get('field_question')
                 meta = self._fast_dialogue_meta.pop(turn_key, None)
                 if meta is not None:
                     self._fast_field_recorded.add(turn_key)
@@ -4509,12 +4513,13 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                                     user_text='',
                                     utterances=(),
                                     reply_text=played, playback_confirmed=True, place_target=target,
+                                    field_question=field_question,
                                 )
                             except Exception:
                                 logging.getLogger(__name__).warning('Failed to record confirmed fast reply into field organizer', exc_info=True)
                         self._background(_record_field())
                 else:
-                    self._fast_settled_played[turn_key] = played_at, played, target
+                    self._fast_settled_played[turn_key] = played_at, played, target, field_question
                     while len(self._fast_settled_played) > 64:
                         self._fast_settled_played.pop(next(iter(self._fast_settled_played)))
             elif not played:
@@ -4643,6 +4648,11 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
 
     def _tag_initiative(self, envelope, metrics, *, passive):
         batch = self.wake_batches.get(envelope.input_id, ((),))[0]
+        from jshi.sayhello.visual import question_link
+        for signal in batch:
+            for item in signal.opportunities:
+                if link := question_link(item):
+                    metrics['field_question'] = link
         if target := next((w.place_target for w in batch if getattr(w, 'place_target', None)), None):
             metrics['place_target'] = target
         if key := next((w.return_key for w in batch if getattr(w, 'return_key', None)), None):
@@ -4659,10 +4669,23 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 and key not in self._watch_turns and key not in self.covering_expressions
                 and key not in self.tool_notice_deliveries and not self.reply_input_ids.get(key))
 
+    async def _field_question_can_play(self, link):
+        scene = self._current_audience(visual_only=True)
+        current = await asyncio.to_thread(self.sayhello.field_question_current, self.subject_id, link, scene)
+        organizer = getattr(getattr(self.process, 'vision', None), 'field_organizer', None)
+        if current and callable(getattr(organizer, 'field_question_current', None)):
+            current = await asyncio.to_thread(organizer.field_question_current, self.subject_id, link, time())
+        return current and scene == self._current_audience(visual_only=True)
+
     async def _start_plan(self, items, object_id, epoch, turn_key) -> None:
         origin = self._reply_origins.get(turn_key, {})
         binding = self.covering_expressions.get(turn_key)
         metrics = self.voice_timings.get(turn_key, (None, {}))[1]
+        if (link := metrics.get('field_question')) and not await self._field_question_can_play(link):
+            self.retired_turns[turn_key] = 'field_question_no_longer_current'
+            self.slow_work.finish(turn_key, failed=False)
+            self._expression_receipt(turn_key)
+            return
         if self._passive_review(turn_key):
             expired = metrics.get('contact_expires') and self.wakeups.clock() >= metrics['contact_expires']
             if (expired or self.last_input_at > self.voice_timings[turn_key][0] or self.speech_active()
@@ -4886,6 +4909,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         synthesis_started = monotonic()
         key = self.reply_epochs.get(d.reply_id)
         refs = self._watch_turns.get(key)
+        question = self.voice_timings.get(key, (None, {}))[1].get('field_question')
         organizer = None
         audio_sent = False
         try:
@@ -4895,6 +4919,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     return
                 text = d.texts[segment]
                 check_watch = bool(refs)
+                check_question = bool(question)
                 from jshi.voice.tts_retry import sentence_audio
                 stream = sentence_audio(self.cloud, text,
                     is_current=lambda: self.delivery.accepts(d.reply_id) and not self.closed,
@@ -4923,6 +4948,25 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                                 await self._next_plan()
                                 return
                             check_watch = False
+                        if check_question:
+                            # TTS may stall or retry. Recheck before the first packet
+                            # of each sentence, including a question after a greeting.
+                            allowed = await self._field_question_can_play(question)
+                            if self.closed or not self.delivery.accepts(d.reply_id):
+                                return
+                            if not allowed:
+                                reason = 'field_question_no_longer_current'
+                                self.retired_turns[key] = reason
+                                self.delivery.stop(reason)
+                                self._notify_fast_playback(d, final=True)
+                                self.answer_status[key] = 'superseded'
+                                self.slow_work.finish(key, calculation=False)
+                                receipt = d.snapshot()
+                                self._expression_receipt(key, played=receipt['played_text'], partial=receipt['partial_text'])
+                                await self.emit('stop', reply_id=d.reply_id, reason_id=reason)
+                                await self._next_plan()
+                                return
+                            check_question = False
                         measured = self.voice_timings.get(self.reply_epochs.get(d.reply_id))
                         first_packet = bool(measured and 'first_audio_ms' not in measured[1])
                         if first_packet:

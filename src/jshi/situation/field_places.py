@@ -266,6 +266,37 @@ def available(db, subject, room):
         (subject,room)).fetchone() is not None
 
 
+def declared_home(db, subject, session, speaker, visit):
+    """An older version could store a visual guess in visits.home.
+
+    Require a home declaration from this speaker in this visit before using
+    that value as authority. Older declarations have an original name binding.
+    Do not change the nine-column visit ledger shared with the legacy reader.
+    """
+    if not visit or not visit['home'] or not available(db, subject, visit['home']):
+        return None
+    stated = db.execute("""
+        select v.confirmed_at from field_place_visits v
+        join field_inputs i on i.id=v.last_input and i.subject=v.subject and i.session=v.session
+        where v.subject=? and v.session=? and v.speaker=? and v.home=?
+          and (v.confirmed_at,v.last_input)<=(?,?)
+          and (json_extract(i.meta,'$.home_confirmed')=1 or exists(
+              select 1 from field_place_bindings b
+              where b.subject=v.subject and b.place_unit=v.home and b.source='自述'
+                and b.relation_kind='name' and b.status='active'
+                and v.last_input in (select value from json_each(b.basis))))
+          and not exists(select 1 from field_place_visits n
+              where n.subject=v.subject and n.session=v.session and n.speaker=v.speaker
+                and (n.confirmed_at,n.last_input)>(v.confirmed_at,v.last_input)
+                and (n.confirmed_at,n.last_input)<=(?,?) and n.home is not v.home)
+        order by v.confirmed_at desc,v.last_input desc limit 1""",
+        (subject,session,speaker,visit['home'],visit['confirmed_at'],visit['last_input'],
+         visit['confirmed_at'],visit['last_input'])).fetchone()
+    if stated and not _restart(db, subject, session, stated[0], visit['confirmed_at']):
+        return visit['home']
+    return None
+
+
 def visit_context(db, subject, session, speaker, input_id, at):
     visit = db.execute("select * from field_place_visits where subject=? and session=? and speaker=? order by confirmed_at desc,last_input desc limit 1",
                        (subject, session, speaker)).fetchone()
@@ -276,6 +307,8 @@ def visit_context(db, subject, session, speaker, input_id, at):
     segment = segments.active(db, subject, session, at)
     if visit and _restart(db, subject, session, visit['confirmed_at'], at):
         visit = None
+    if visit and visit['home'] and not declared_home(db, subject, session, speaker, visit):
+        visit = dict(visit, home=None) if visit['room'] else None
     if visit and visit['room'] and not available(db, subject, visit['room']):
         visit = dict(visit, room=None, conflict='')
     return visit, segment
@@ -377,7 +410,10 @@ _GENERIC_ROOM_CATEGORIES = frozenset({'房间', '空间', '地方', '屋子', '�
 _PRIOR_VISIT_REF_RE = re.compile(
     r'(?:昨天|昨晚|上次|之前|以前|刚才|原来)(?:带你)?(?:看过?|去过|到过)?的?那(?:个|间)'
     r'|还是(?:那(?:个|间)|原来的)'
-    r'|回(?:到|来)?'
+)
+_RETURN_TO = re.compile(
+    r'(?:^|我|我们|咱们|现在|又|刚|刚刚|已经|终于|重新|带你)回(?:来|到|来到)?了?'
+    r'(?:原来的|那间|那个|我的|我们家(?:的)?)?$'
 )
 
 
@@ -395,12 +431,6 @@ def inferred_session_home(db, subject, session, speaker, at):
     if not available(db, subject, home_id):
         return None
     since = max(0., at - 120.)
-    latest = db.execute(
-        """select home, confirmed_at from field_place_visits
-           where subject=? and session=? and speaker=? and confirmed_at<=?
-           order by confirmed_at desc, last_input desc limit 1""",
-        (subject, session, speaker, at),
-    ).fetchone()
     boundary = db.execute(
         '''select max(confirmed_at) from field_place_visits where subject=? and session=? and speaker=?
            and boundary=1 and home is null and confirmed_at<=?''',
@@ -440,8 +470,6 @@ def inferred_session_home(db, subject, session, speaker, at):
             return None
         originals.add(row['hash'])
         match_times.append(row['captured'])
-    if latest and latest['home'] and latest['confirmed_at'] > since:
-        return home_id if latest['home'] == home_id else None
     if len(originals) < 2 or not match_times:
         return None
     if max(match_times) - min(match_times) < 1.5:
@@ -476,7 +504,10 @@ def _reusable_prior_room(db, subject, home, specific, previous, other, words):
     # so a trailing conversational check ("你看到了吗？") does not invalidate an explicit link.
     clauses = [c.strip() for c in re.split(r'(?<=[，,。；;！？!?])', words) if c.strip()]
     referring = [c for c in clauses if specific in c]
-    points_back = any(_PRIOR_VISIT_REF_RE.search(c) for c in referring)
+    # The return verb has to govern this room, not a count such as “头一回”
+    # or an unrelated action elsewhere in the clause.
+    points_back = any(_PRIOR_VISIT_REF_RE.search(c) or _RETURN_TO.search(c.partition(specific)[0])
+                      for c in referring)
     questioned = any(re.search(r'[吗？?]|是不是|是否', c) for c in referring)
     if len(candidates) > 1 or not points_back or questioned:
         raise ValueError(ROOM_NAME_UNCLEAR)
@@ -584,9 +615,6 @@ def record_visit(db, subject, session, speaker, name, input_id, at, original, *,
         refine_category(db, subject, room, category)
     if room and confirmed_home and not unit(db, subject, room)['parent']:
         bind(db, subject, room, '', [input_id], parent=confirmed_home, relation='inside')
-    persisted_home = confirmed_home or (
-        inferred_home if room and unit(db, subject, room)['parent'] == inferred_home else None
-    )
     compared = prior['room'] if prior else previous
     if other and compared and room and room != compared:
         distinguish(db, subject, compared, room, [input_id])
@@ -606,7 +634,7 @@ def record_visit(db, subject, session, speaker, name, input_id, at, original, *,
         db.execute("""update field_facts set active=0 where subject=? and session=? and active=1
             and kind in ('所在与所见','物品与状况','布局与地标') and captured<?""", (subject, session, at))
     # Confirming the household alone is not evidence for a new room view.
-    target = room if room and (room_stated or other or choice == 'same') else home
+    target = room if room and (room_stated or other or choice == 'same') else confirmed_home
     if view and not conflict and not observed.get('held') and target:
         # Scope the statement to its frame. Do not sweep adjacent old frames into the room.
         if (observed.get('room') or observed.get('home')) in (None, target, home) or (
@@ -626,10 +654,14 @@ def record_visit(db, subject, session, speaker, name, input_id, at, original, *,
     db.execute('insert into field_place_statements values(?,?,?,?,?,?)',
                (input_id, subject, segment_id, view and view['input_id'], original, int(other)))
     db.execute("insert into field_place_visits values(?,?,?,?,?,?,?,?,?)",
-               (subject, session, speaker, persisted_home, room, input_id, at, int(other and not view), conflict))
-    if not conflict and (room or persisted_home):
+               (subject, session, speaker, confirmed_home, room, input_id, at, int(other and not view), conflict))
+    if stated_home and not explicit:
+        # The legacy reader has no place_grounding.commit step.
+        db.execute("update field_inputs set meta=json_set(meta,'$.home_confirmed',1) where id=? and subject=?",
+                   (input_id, subject))
+    if not conflict and (room or confirmed_home):
         room_row = unit(db, subject, room) if room else None
-        home_row = unit(db, subject, persisted_home) if persisted_home else None
+        home_row = unit(db, subject, confirmed_home) if confirmed_home else None
         from . import field_live
         field_live.note_space_recognition(
             db, subject, session,
@@ -659,7 +691,7 @@ def last_boundary(db, subject, session, at):
     return voice
 
 
-def current_visit(db, subject, session, at):
+def current_visit(db, subject, session, at, *, for_recall=False):
     rows = db.execute("""select v.*,p.name as home_name,p.anchor as home_anchor,r.anchor as room_anchor,r.name as room_name
         from field_place_visits v left join field_profiles p on p.id=v.home and p.active=1 and p.subject=v.subject
         left join field_profiles r on r.id=v.room and r.active=1 and r.subject=v.subject
@@ -670,18 +702,15 @@ def current_visit(db, subject, session, at):
     if len(rows) != 1:
         return None
     result = dict(rows[0])
-    if not result.get('home') and result.get('speaker') and not result.get('boundary'):
-        inf_home = inferred_session_home(db, subject, session, result['speaker'], at)
-        if inf_home:
-            hrow = db.execute(
-                "select id, name, anchor from field_profiles where subject=? and id=? and active=1",
-                (subject, inf_home),
-            ).fetchone()
-            if hrow:
-                result.update(home=hrow['id'], home_name=hrow['name'], home_anchor=hrow['anchor'])
     segment = segments.active(db, subject, session, at)
     if _restart(db, subject, session, result['confirmed_at'], at):
         return None
+    # A retrieval hint may change the ordering of candidates. It must never
+    # be projected as a spoken confirmation or inherited by a later room.
+    if result['home'] and result['room'] and not declared_home(db, subject, session, result['speaker'], result):
+        result.update(home=None, home_name=None, home_anchor=None)
+    if for_recall and not result['home'] and not result['boundary']:
+        result['home'] = inferred_session_home(db, subject, session, result['speaker'], at)
     if result['room'] and not available(db, subject, result['room']):
         result.update(room=None, room_anchor=None, room_name=None, conflict='')
     if segment and segment['started'] > result['confirmed_at']:

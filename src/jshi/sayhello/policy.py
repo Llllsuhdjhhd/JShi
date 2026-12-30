@@ -34,6 +34,10 @@ def evaluate_opportunity(
     if opp.state == OpportunityState.RESOLVED:
         return "drop", "already_resolved", ""
 
+    if opp.opportunity_id.startswith("field_q:") and "field_played_at" in opp.meta:
+        if now - opp.meta["field_played_at"] < 60:
+            return "defer", "question_just_played", "await_answer"
+
     if opp.state == OpportunityState.WAITING_EVIDENCE:
         return "defer", "waiting_evidence", "new_evidence"
 

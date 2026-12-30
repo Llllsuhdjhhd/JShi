@@ -176,7 +176,7 @@ def is_question(question):
                 or _comparison(question) and re.search('这里|这边|这间|刚才', question))
 
 
-def played(db, subject, session, ident, at, words, *, place_target=None):
+def played(db, subject, session, ident, at, words, *, place_target=None, recipient=''):
     questions = re.findall(r'[^。！？!?]*[？?]', words)
     if not questions:
         return
@@ -215,6 +215,8 @@ def played(db, subject, session, ident, at, words, *, place_target=None):
         return
     info['revision'] = anchor['revision']
     info['target_state'] = _target_state(db, subject, view['input_id'])
+    if recipient:
+        info['recipient'] = recipient
     info['kind'] = 'open'
     if compare:
         names = re.fullmatch('这里之前叫(.+?)，现在说的(.+?)是同一间还是另一间？', info['conflict'])
@@ -247,6 +249,7 @@ def pending(db, subject, session, segment, at, speaker, input_id, speech_breaks=
     current = context(db, subject, session, segment, row['played'])
     owner = segments.owner(db, subject, row['target']) or {}
     if (info['speaker'] and speaker != info['speaker'] or owner.get('held')
+            or info.get('recipient') and info['recipient'] != speaker
             or owner.get('segment') != segment['id'] or owner.get('revision') != info['revision']
             or info.get('target_state') != _target_state(db, subject, row['target'])
             or any(info.get(k) != value for k, value in current.items())):

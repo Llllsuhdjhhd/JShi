@@ -4,6 +4,21 @@ from dataclasses import replace
 from .models import MatterForm, Opportunity, PrivacyLevel, ScopeKind, SourceKind
 
 
+def question_ref(raw):
+    key = raw.get("id")
+    if isinstance(key, int) or (raw.get("inferred") and str(key).startswith("place-")):
+        return f"Q{key}"
+    return ""
+
+
+def question_link(item):
+    """Minimal playback key. The generated wording and the user's reply stay in the field."""
+    if item.source_kind == SourceKind.FIELD and item.opportunity_id.startswith("field_q:"):
+        return dict(ref=item.source_ref, version=item.source_version, session=item.session_id,
+                    target=item.target_object_id,
+                    **{k: item.meta[k] for k in ("segment", "visit") if k in item.meta})
+
+
 def visual_opportunity(registry, subject, item, index, scene, now):
     raw = item.raw if isinstance(getattr(item, "raw", None), dict) else {}
     instant = item.kind in ("instant", "initial_greeting")
@@ -26,17 +41,18 @@ def visual_opportunity(registry, subject, item, index, scene, now):
             return replace(current, target_object_id=raw.get("audience_id") or current.target_object_id or target,
                            do_not_mention=current.do_not_mention or stale,
                            context_text=item.text, captured_at=now)
-    elif item.kind == "question" and isinstance(raw.get("id"), int) and not raw.get("inferred"):
-        ref = f"Q{raw['id']}"
+    elif item.kind == "question" and (ref := question_ref(raw)):
         oid = f"field_q:{subject}:{ref}"
         current = registry.get(oid)
-        if current is not None:
-            return replace(
-                current,
-                target_object_id=raw.get("audience_id") or current.target_object_id or target,
-                context_text=item.text,
-                captured_at=now,
-            )
+        if current is None:
+            return None
+        version = (raw.get("place_offer") or {}).get("target") if raw.get("inferred") else raw.get("version")
+        if ((version and current.source_version != version)
+                or (current.target_object_id and target and current.target_object_id != target)
+                or (raw.get("text") and current.goal != raw["text"].strip()[:160])):
+            return None
+        return replace(current, target_object_id=current.target_object_id or target,
+                       context_text=item.text, captured_at=now)
     return Opportunity(
         opportunity_id=oid, subject_id=subject,
         source_kind=SourceKind.PERCEPTION if instant else SourceKind.WATCH if watch else SourceKind.FIELD,

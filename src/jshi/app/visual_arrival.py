@@ -122,8 +122,7 @@ class VisualArrival:
         # an anonymous review that never made it to playback.
         self._return_window = None
         self._dispatched_returns = {}
-        # Ordinary questions wake once per revision. Place questions have their
-        # own view, retry and playback records.
+        # Throttle attempts without counting a queued or quiet turn as playback.
         self._woken_field_questions = ('', {})
         self._woken_ready_watches = ('', {})
 
@@ -142,11 +141,10 @@ class VisualArrival:
                 return True
         organizer = getattr(self.visual, 'field_organizer', None)
         if organizer is not None and session_id:
-            from jshi.situation.field_journal import facts as field_facts, visible_person
+            from jshi.situation.field_journal import facts as field_facts, has_visible_person
             with organizer.store._transaction() as db:
                 rows = field_facts(db, self.subject_id, session_id)
-            if any(visible_person(r) for r in rows):
-                return True
+                return has_visible_person(db, self.subject_id, session_id, rows, time())
         return False
 
     def _face_identity_state(self, environment):
@@ -372,7 +370,8 @@ class VisualArrival:
         if session != session_id or isinstance(seen, set):
             seen = {fid: '' for fid in seen} if session == session_id and isinstance(seen, set) else {}
             self._woken_field_questions = (session_id, seen)
-        seen[question['id']] = (self._question_key(question), question.get('captured') or 0)
+        seen[question['id']] = (self._question_key(question), question.get('captured') or 0,
+                                time(), question.get('version'))
 
     @staticmethod
     def _place_routing(*items):
@@ -385,7 +384,7 @@ class VisualArrival:
         organizer = getattr(self.visual, 'field_organizer', None)
         if organizer is None or not session_id:
             return (None, '', '')
-        from jshi.situation.field_journal import facts as field_facts, internal_question, visible_person
+        from jshi.situation.field_journal import facts as field_facts, internal_question, has_visible_person
         now = time()
         live = getattr(self, '_last_live', None)
         env = live[0] if live and now-live[0]['captured'] <= VISUAL_CONTACT_SECONDS else {}
@@ -398,7 +397,7 @@ class VisualArrival:
                        for mod in env.get('analysis') or ())
         with organizer.store._transaction() as db:
             rows = field_facts(db, self.subject_id, session_id)
-            if not listener and not any(visible_person(r) for r in rows):
+            if not listener and not has_visible_person(db, self.subject_id, session_id, rows, now):
                 return (None, '', '')
             blocked, ref, missing = place_dialogue.candidate(
                 db, self.subject_id, session_id, now, getattr(self, 'space_dwell', 30))
@@ -416,6 +415,13 @@ class VisualArrival:
             for fid, previous in seen.items():
                 if previous and previous[0] == key and (
                         fid == row['id'] or at and previous[1] and abs(at - previous[1]) <= VISUAL_CONTACT_SECONDS):
+                    if fid == row['id'] and len(previous) == 4:
+                        if previous[3] != row.get('version'):
+                            continue
+                        if now - previous[2] >= 60 and getattr(self, 'sayhello', None):
+                            current = self.sayhello.registry.get(f'field_q:{self.subject_id}:Q{fid}')
+                            if current and not current.meta.get('field_played_at'):
+                                continue
                     return True
             return False
 
@@ -461,6 +467,9 @@ class VisualArrival:
         # A new view can justify retrying the same question after the cooldown.
         target = (question.get('place_offer') or {}).get('target')
         fingerprint = f'field_q:{question["id"]}:{q_text}'
+        if previous := seen.get(question['id']):
+            if len(previous) == 4:
+                fingerprint += f':retry:{previous[2]}'
         return (question, cue_text, f'{fingerprint}:{target}' if target else fingerprint)
 
     def _field_question_cue(self, session_id):
@@ -568,12 +577,17 @@ class VisualArrival:
                 if (row.get('module') == 'local_detection' and row.get('frame') == frame
                         and row.get('observed_at') == captured and row.get('status') == 'completed'):
                     count = max(count, (row.get('result') or {}).get('raw_person_count') or 0)
+        # A field question may have been selected from a fresh tracker
+        # observation even when the current image has no face analysis.
+        field_listener = (fresh and not count and not ids
+                          and any(item.kind == 'question' for item in candidates)
+                          and await asyncio.to_thread(self._has_visible_person, {}, session_id))
         speaking = getattr(conversation, 'speech_active', None)
         audience = AudienceContext(
             channel='voice' if conversation is not None else 'web_text',
             session_id=session_id, scene_scope=(scope['field_stream'], scope['start_seq']) if scope else (),
             visible_person_count=count, identified_object_ids=ids, identity_confirmed=bool(ids),
-            unknown_person_present=count > len(ids),
+            unknown_person_present=count > len(ids) or field_listener,
             user_speaking=bool(callable(speaking) and speaking()),
             # Paused audio may be waiting for a *visual* resume signal.
             # Only an actual user pause request is a social-timing constraint.

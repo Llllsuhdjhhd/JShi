@@ -1,21 +1,25 @@
-"""Two background lanes over the durable field inbox: settlement and slower review."""
+"""Independent visual recall, field settlement and review over one durable inbox."""
 
 import json
 import logging
 import re
 from math import isfinite
+from functools import cached_property
 from threading import Condition, Thread
 from time import time
 
 from jshi.core import params
 from jshi.models.mlx_scheduler import LocalQueueBusy, background_scope
 from . import budget, field_batch, field_experience, field_journal as journal, field_tracks, field_watches, place_learning, place_segments
+from . import field_questions
 
 EXPERIENCE_IDLE_SECONDS = 25.0
 # During a long conversation, issue at most one ordinary background batch
 # per interval. Activity changes must not move this deadline into the future.
 ACTIVE_REVIEW_INTERVAL = 6.0
 LOOK_LIFETIME = {'快看': 15.0, '慢看': 35.0}
+_RECALL_FIELDS = ('recognized_unit', 'unit_name', 'unit_basis', 'place_recall',
+                  'overlap_input', 'recall_proof', 'live_recalled', 'live_assignment')
 from .field import EVENTS, PEOPLE, PLACE, feedback_schema, open_refs
 from .field_protocol import (COLUMN, DIALOGUE_PROOF, FIELD, FIRST_VIEW, SLOW, checked, choices, contract,
                              field_schema, slow_schema, visual_clauses)
@@ -54,6 +58,11 @@ class FieldInbox:
         self.original = original
         self.condition = Condition()
 
+    @cached_property
+    def metrics(self):
+        from .field_metrics import FieldMetrics
+        return FieldMetrics()
+
     def submit(self, subject, session, source, event, at, material):
         parts = {
             k: v
@@ -64,6 +73,10 @@ class FieldInbox:
             return
         meta = {k: v for k, v in material.items() if k not in (PLACE, PEOPLE, EVENTS)}
         place_target = meta.pop('_place_target', None)
+        field_question = meta.pop('_field_question', None)
+        played_link = reply_to = None
+        cut = False
+        published = None
         more_speech = meta.pop('_more_speech', False)
         speech_breaks = meta.pop('_speech_breaks', ())
         if source == '交谈陈述' and more_speech and not self.legacy_places:
@@ -135,8 +148,9 @@ class FieldInbox:
                             (subject, session),
                         )
                     }
-                    place_segments.observe(db, subject, session, inserted.lastrowid, at, source,
-                                           meta['sample_frame'], original, part_meta)
+                    published = 'observation'
+                    cut = place_segments.observe(db, subject, session, inserted.lastrowid, at, source,
+                                                 meta['sample_frame'], original, part_meta)
                     after_q = {
                         r[0] for r in db.execute(
                             "select id from field_facts where subject=? and session=? and active=1 and kind='疑问'",
@@ -145,28 +159,32 @@ class FieldInbox:
                     }
                     retired_question_ids.extend(sorted(before_q - after_q))
                 if inserted.rowcount and receipt_only:
-                    from .field_places import played_question
-                    played_question(db, subject, session, inserted.lastrowid, at, meta.get('played_words', ''),
-                                    place_target=place_target)
-                if inserted.rowcount and source == '人物' and part_meta.get('tracks'):
+                    played_link = field_questions.bind_played(
+                        db, subject, session, inserted.lastrowid, at, meta.get('played_words', ''),
+                        place_target, field_question)
+                if inserted.rowcount and source == '人物' and 'tracks' in part_meta:
                     from . import field_live
-                    field_live.note_tracks(db, subject, session, at, part_meta, input_id=inserted.lastrowid)
+                    if field_live.note_tracks(db, subject, session, at, part_meta, input_id=inserted.lastrowid):
+                        published = 'person'
                 if (inserted.rowcount and source == '交谈陈述'
                         and meta.get('speaker_words') and journal.statement_speaker(meta)):
                     from . import field_live
                     sid_speaker = journal.statement_speaker(meta)
-                    field_live.note_speaker(
+                    if field_live.note_speaker(
                         db, subject, session, at, sid_speaker,
                         (meta.get('owners') or {}).get(sid_speaker, ''),
                         input_id=inserted.lastrowid,
-                    )
-                if (not self.legacy_places and inserted.rowcount and source == '交谈陈述'
-                        and meta.get('speaker_words') and journal.statement_speaker(meta)):
+                    ):
+                        published = 'speaker'
                     from . import place_dialogue
                     # Freeze the played question, not unrelated background speech or its times.
                     question = place_dialogue.pending(db, subject, session, place_segments.active(db, subject, session, at),
                                                       at, journal.statement_speaker(meta), inserted.lastrowid, speech_breaks)
-                    if question or speech_breaks:
+                    if getattr(self, 'sayhello', None):
+                        reply_to = field_questions.reply_to(
+                            db, subject, session, inserted.lastrowid, at, sid_speaker,
+                            question and question['question'], speech_breaks)
+                    if not self.legacy_places and (question or speech_breaks):
                         part_meta['place_receipt'] = question['question'] if question else None
                         db.execute("update field_inputs set meta=?,urgent=max(urgent,?) where id=?",
                                    (journal.pack(part_meta), int(bool(question) and not more_speech), inserted.lastrowid))
@@ -183,9 +201,26 @@ class FieldInbox:
                         db.execute('rollback to visit')
                     finally:
                         db.execute('release visit')
+        if published:
+            self.metrics.published(subject, published, at)
+        # The registry may share the subject database. Never write it while holding
+        # the field transaction, even if callbacks finish in the opposite order.
+        sayhello = getattr(self, 'sayhello', None)
+        if sayhello and (played_link or reply_to):
+            try:
+                if played_link:
+                    sayhello.note_field_question_played(subject, played_link, event.removeprefix('played:'), now=at)
+                if reply_to:
+                    link, delivery_id, played_at = reply_to
+                    sayhello.note_field_question_played(subject, link, delivery_id, now=played_at)
+                    sayhello.note_field_question_reply(
+                        subject, link['ref'], session_id=session, reply_ref=event, now=at, link=link,
+                        delivery_id=delivery_id, speaker=sid_speaker)
+            except Exception:
+                logging.getLogger(__name__).warning('Failed to sync field question receipt', exc_info=True)
         if receipt_only:
             return
-        if retired_question_ids:
+        if retired_question_ids or cut or (self.legacy_places and source == '交谈陈述'):
             self._sync_field_questions_to_sayhello(
                 subject, session, closed_ids=retired_question_ids, reason='scene_boundary', updated_at=time()
             )
@@ -210,6 +245,7 @@ class FieldInbox:
         utterances=(),
         playback_confirmed=False,
         place_target=None,
+        field_question=None,
         speech_breaks=(),
     ):
         """Keep the evidence for each utterance separate, including inside a single answer."""
@@ -234,11 +270,12 @@ class FieldInbox:
             user_text = ''
         event = f'played:{event_id}' if playback_confirmed and not user_text else f'turn:{event_id}'
         self._record_statement(subject, session, event, at, event_id,
-                               speaker_label, speaker_id, speaker_status, user_text, reply_text, place_target=place_target)
+                               speaker_label, speaker_id, speaker_status, user_text, reply_text, place_target=place_target,
+                               field_question=field_question)
 
     def _record_statement(self, subject, session, event, at, event_id, speaker_label,
                           speaker_id, speaker_status, user_text, reply_text, *, place_target=None, more_speech=False,
-                          speech_breaks=()):
+                          speech_breaks=(), field_question=None):
         u_clean = ' '.join((user_text or '').split())
         r_clean = ' '.join((reply_text or '').split())
         if not subject or not session or not event_id or (not u_clean and not r_clean):
@@ -268,6 +305,7 @@ class FieldInbox:
             at,
             {EVENTS: text, 'evidence': [str(event_id)], 'owners': owners,
              '_place_target': place_target, '_more_speech': more_speech, '_speech_breaks': speech_breaks,
+             '_field_question': field_question,
              'speaker_words': u_clean[:240],
              **({'played_words': r_clean} if event.startswith('played:') else {}),
              **({'speaker_candidate': sid} if candidate else {}),
@@ -351,6 +389,11 @@ class FieldInbox:
             if not target:
                 continue
             cited = [refs[c] for c in row['新证据']]
+            if row['类型'] == '回答' and getattr(self, 'sayhello', None):
+                try:
+                    field_questions.explicit_reply(self.store, self.sayhello, subject, session, target, cited)
+                except Exception:
+                    logging.getLogger(__name__).warning('Failed to sync cited field reply', exc_info=True)
             raw = list(
                 dict.fromkeys(
                     i for r in cited for i in (r.related if r.visual and r.related else (r.material_id,))
@@ -420,8 +463,14 @@ class FieldInbox:
                 for row in active_rows:
                     if not journal.internal_question(row):
                         sayhello.sync_field_question(subject, session, row, now=updated_at)
+            if getattr(sayhello, 'registry', None):
+                field_questions.retire_stale(self.store, sayhello, subject, session, updated_at or time())
         except Exception:
             logging.getLogger(__name__).warning('Failed to sync field questions to SayHello', exc_info=True)
+
+    def field_question_current(self, subject, link, at):
+        with self.store._transaction() as db:
+            return field_questions.current(db, subject, link, at)
 
     def apply_watches(self, subject, session, actions, *, origin=''):
         if not subject or not session or not actions:
@@ -501,9 +550,15 @@ class EnvironmentField(FieldInbox):
         with store._transaction(write=True) as db:
             import_existing(db)
         store.environment_field = self
-        for lane in ('field', 'review'):
+        # Keys are claimed under condition, released in finally. A reservation
+        # never outlives the worker or persists across a process restart.
+        self._claims = {}
+        self._space_worker = None
+        for lane in ('space', 'field', 'review'):
             thread = Thread(target=self._worker, args=(lane,), name='environment-' + lane, daemon=True)
             self.threads.append(thread)
+            if lane == 'space':
+                self._space_worker = thread
             thread.start()
 
     def summary(self, subject, at, capture='', place_start=0, *, for_vision=False):
@@ -576,6 +631,9 @@ class EnvironmentField(FieldInbox):
                 if job is None:
                     self.condition.wait(timeout=delay)
                     continue
+                if lane in ('field', 'space') and hasattr(self, '_claims'):
+                    from .field_live import frame_key
+                    self._claims[lane] = {frame_key(r) for r in job[2] if r['source'] in ('慢看','固定场景')}
             kind, subject, rows = job
             dispatch = None
             error = None
@@ -698,12 +756,14 @@ class EnvironmentField(FieldInbox):
                 if self.on_error:
                     self.on_error(subject, exc)
             finally:
+                with self.condition:
+                    if hasattr(self, '_claims'):
+                        self._claims.pop(lane, None)
+                    self.condition.notify_all()
                 if dispatch is not None:
                     with self.store._transaction(write=True) as db:
                         db.execute('update field_dispatches set finished=?,error=? where id=?',
                                    (time(), error, dispatch))
-            with self.condition:
-                self.condition.notify_all()
 
     @staticmethod
     def prune_stale(db, now):
@@ -774,6 +834,11 @@ class EnvironmentField(FieldInbox):
 
     def _next(self, lane):
         now = time()
+        if lane == 'space':
+            from . import field_live
+            with self.store._transaction() as db:
+                job = field_live.next_space_recall(db, now, excluded=getattr(self, '_claims', {}).get('field', ()))
+            return (job, None) if job else (None, 5.)
         if lane == 'field':
             if (retry := getattr(self, 'field_retry', 0)) > now:
                 with self.store._transaction() as db:
@@ -788,12 +853,22 @@ class EnvironmentField(FieldInbox):
             delay = None
             if lane == 'field':
                 from . import field_live
-                job, delay = field_batch.choose(db, now)
-                if job is None:
-                    if recall_job := field_live.next_space_recall(db, now):
-                        return recall_job, None
-                else:
+                # Do not block unrelated speech, watches or scene observations
+                # while a picture is undergoing recognition. When both workers
+                # wake at once the space lane gets first pick of a new view.
+                claims = getattr(self, '_claims', {})
+                reserved = claims.get('space', ())
+                candidate = None if reserved else field_live.next_space_recall(db, now)
+                worker = getattr(self, '_space_worker', None)
+                independent = worker and worker.is_alive()
+                if independent and candidate:
+                    reserved = (field_live.frame_key(candidate[2][0]),)
+                exclude = [r['id'] for key in reserved for r in field_live.frame_inputs(db, key)]
+                job, delay = field_batch.choose(db, now, exclude_ids=exclude)
+                if job:
                     return job, None
+                if candidate and not independent:
+                    return candidate, None
             else:
                 row = db.execute("""select * from field_inputs where lane='slow' and done=0 and retry<=?
                     order by urgent desc,received,id limit 1""", (now,)).fetchone()
@@ -1005,42 +1080,79 @@ class EnvironmentField(FieldInbox):
                 journal.save_pixels(wdb, subject, recovered)
                 place_admission.arrivals(wdb, subject, recovered, session=session)
 
+    @staticmethod
+    def _replace_recall(meta, result):
+        for key in _RECALL_FIELDS:
+            meta.pop(key, None)
+        meta.update(result)
+
+    def _compare_frame(self, subject, row, meta):
+        from . import field_live, place_recall
+        # A fixed-scene result can arrive after the original slow view has
+        # been settled. Reuse only the exact sample with revalidated evidence.
+        identity = field_live.frame_key(row, meta)
+        with self.store._transaction() as db:
+            prior = db.execute(
+                """select i.meta from field_place_observations o join field_inputs i on i.id=o.input_id
+                   where o.subject=? and o.session=? and o.capture=? and o.frame=? and o.captured=?
+                     and o.input_id<>? and json_extract(i.meta,'$.recall_proof') is not null
+                   order by o.input_id desc limit 1""", (*identity, row['captured'], row['id'])).fetchone()
+            if prior:
+                previous = json.loads(prior[0])
+                check = dict(meta)
+                self._replace_recall(check, {k: previous[k] for k in _RECALL_FIELDS if k in previous})
+                if result := place_recall.reuse(db, subject, row, check):
+                    result.pop('live_recalled', None)
+                    return result
+        requests = 0
+
+        def ask(*args, **kwargs):
+            nonlocal requests
+            requests += 1
+            return self.ask(*args, **kwargs)
+
+        try:
+            return place_recall.recognize(self.store, subject, row, meta, ask) or {}
+        finally:
+            self.metrics.compared(identity, requests)
+
     def _run_space_recall(self, subject, row):
-        """Event-driven real-time place recall decoupled from the 10s organizer batch."""
-        from .place_recall import recognize
-        from . import place_segments
+        """Publish to the observation and share the receipt with every pending column."""
+        from . import field_live
 
         session = row['session']
-        meta = json.loads(row['meta'] or '{}')
-        batch = {'E1': row}
-        metas = {'E1': meta}
-        self._restore_originals(subject, session, batch, metas, row['captured'])
+        meta = json.loads(row['meta'])
+        self._restore_originals(subject, session, {'E1': row}, {'E1': meta}, row['captured'])
         with background_scope(None, queue_wait=1.0):
             try:
-                result = recognize(self.store, subject, row, meta, self.ask) or {}
+                result = self._compare_frame(subject, row, meta)
             except LocalQueueBusy:
-                meta['place_recall'] = 'busy'
-                with self.store._transaction(write=True) as db:
-                    db.execute('update field_inputs set meta=? where id=? and done=0',
-                               (journal.pack(meta), row['id']))
-                return False
-        meta.update(result)
-        meta['live_recalled'] = True
+                # The ordinary batch may try again once the GPU is available.
+                result = {'place_recall': 'busy'}
+        result.setdefault('place_recall', 'matched' if result.get('recognized_unit') else 'no_evidence')
+        if result.get('place_recall') in ('matched', 'unknown'):
+            result['live_recalled'] = True
         matched = bool(result.get('recognized_unit'))
         with self.store._transaction(write=True) as db:
-            row_live = db.execute(
-                'select done from field_inputs where id=?', (row['id'],)
-            ).fetchone()
-            if not row_live or row_live[0]:
+            pending = field_live.frame_inputs(db, field_live.frame_key(row, meta))
+            if not any(r['id'] == row['id'] for r in pending):
                 return False
-            db.execute('update field_inputs set meta=? where id=?', (journal.pack(meta), row['id']))
             if matched:
-                place_segments.recognize(db, subject, row['id'], result['recognized_unit'])
-        if matched and self.on_commit:
-            try:
-                self.on_commit(subject, session)
-            except Exception:
-                pass
+                published = place_segments.recognize(db, subject, row['id'], result['recognized_unit'], receipt=result)
+            for sibling in pending:
+                local = json.loads(sibling['meta'])
+                self._replace_recall(local, result)
+                db.execute('update field_inputs set meta=? where id=?',
+                           (journal.pack(local), sibling['id']))
+        if matched:
+            if published:
+                self.metrics.published(subject, 'room', row['captured'])
+            self._sync_field_questions_to_sayhello(subject, session)
+            if self.on_commit:
+                try:
+                    self.on_commit(subject, session)
+                except Exception:
+                    logging.getLogger(__name__).warning('Space recall callback failed', exc_info=True)
         return matched
 
     def _settle(self, subject, rows):
@@ -1066,80 +1178,68 @@ class EnvironmentField(FieldInbox):
         session = rows[0]['session']
         batch = {'E' + str(i): row for i, row in enumerate(rows, 1)}
         metas = {k: json.loads(r['meta']) for k, r in batch.items()}
-        from .place_recall import recognize
-        from . import field_continuity as continuity
+        from . import field_continuity as continuity, field_live, place_recall
 
         latest = max(r['captured'] for r in rows)
         self._restore_originals(subject, session, batch, metas, latest)
         verified = {}
-        # One shared queue deadline for optional comparisons, even when a camera
-        # move produced several frames. Do not retry a busy GPU for every frame.
         busy = False
-        with background_scope(None, queue_wait=1.0):
-            for key, row in batch.items():
-                if row['source'] not in ('慢看', '固定场景') or row.get('carry'):
-                    continue
-                m = metas[key]
-                identity = (row['event'], row['source'])
-                if m.get('live_recalled') and m.get('place_recall') not in (None, '', 'busy', 'stale'):
-                    verified[identity] = {
-                        k: m[k]
-                        for k in ('recognized_unit', 'unit_name', 'unit_basis', 'place_recall', 'overlap_input')
-                        if k in m
-                    }
-                    continue
-                # A failed/late comparison must not inherit the answer of an
-                # earlier attempt on the same input (including replayed rows).
-                for field in ('recognized_unit', 'unit_name', 'unit_basis', 'place_recall', 'overlap_input'):
-                    m.pop(field, None)
-                if identity not in verified and not busy:
+
+        def resolve(key):
+            nonlocal busy
+            row, meta = batch[key], metas[key]
+            identity = field_live.frame_key(row, meta)
+            if identity not in verified:
+                result = None
+                receipt, prior = meta.get('live_assignment'), meta.get('recognized_unit')
+                if meta.get('live_recalled'):
+                    with self.store._transaction() as db:
+                        result = place_recall.reuse(db, subject, row, meta)
+                if result is None and not busy:
+                    self._replace_recall(meta, {})
                     try:
-                        verified[identity] = recognize(self.store, subject, row, m, self.ask) or {}
+                        result = self._compare_frame(subject, row, meta)
                     except LocalQueueBusy:
                         busy = True
-                m.update(verified.get(identity, {'place_recall': 'busy'}))
-                batch[key] = {**row, 'meta': journal.pack(m)}
-            # If the newest slow-look frame was blurry/unrecognized, give up to
-            # two clearer carry frames in the same batch a chance to match.
-            if not busy and not any(v.get('recognized_unit') for v in verified.values()):
-                from . import place_alignment, place_recall, place_view_audit as _pva
-                carry_candidates = []
-                seen_carry = set(verified)
-                for key, row in batch.items():
-                    if row['source'] not in ('慢看', '固定场景') or not row.get('carry'):
-                        continue
-                    identity = (row['event'], row['source'])
-                    if identity in seen_carry:
-                        continue
-                    m = metas[key]
-                    if not m.get('evidence'):
-                        continue
-                    seen_carry.add(identity)
-                    carry_candidates.append((key, row, m, identity))
-                if carry_candidates:
-                    scored = []
-                    with self.store._transaction() as db:
-                        for key, row, m, identity in carry_candidates:
-                            frame = m.get('sample_frame') or m['evidence'][0]
-                            pixels = place_recall.image(db, subject, frame)
-                            boxes = tuple(sorted(_pva.frame_boxes(db, subject, [frame])[frame] | _pva.track_boxes(m))) if pixels else ()
-                            score = place_alignment.sharpness(pixels, boxes) if pixels else 0.0
-                            scored.append((score, row['captured'], key, row, m, identity))
-                    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
-                    for _, _, key, row, m, identity in scored[:2]:
-                        if busy:
-                            break
-                        for field in ('recognized_unit', 'unit_name', 'unit_basis', 'place_recall', 'overlap_input'):
-                            m.pop(field, None)
-                        try:
-                            verified[identity] = recognize(self.store, subject, row, m, self.ask) or {}
-                        except LocalQueueBusy:
-                            busy = True
-                            break
-                        m.update(verified[identity])
-                        batch[key] = {**row, 'meta': journal.pack(m)}
-                        if verified[identity].get('recognized_unit'):
-                            break
+                if receipt and prior != (result or {}).get('recognized_unit'):
+                    with self.store._transaction(write=True) as db:
+                        place_segments.retract_recall(db, subject, session, receipt)
+                verified[identity] = result if result is not None else {'place_recall': 'busy'}
+            self._replace_recall(meta, verified[identity])
+            batch[key] = {**row, 'meta': journal.pack(meta)}
+            return bool(meta.get('recognized_unit'))
+
+        # All columns use the same decision, including older clear frames.
+        # Share one queue deadline across the whole optional comparison pass.
+        with background_scope(None, queue_wait=1.0):
+            carry = {}
+            for key, row in batch.items():
+                if row['source'] not in ('慢看', '固定场景'):
+                    continue
+                meta = metas[key]
+                identity = field_live.frame_key(row, meta)
+                if not row.get('carry'):
+                    resolve(key)
+                elif meta.get('evidence'):
+                    carry.setdefault(identity, []).append(key)
+            if carry and not busy and not any(v.get('recognized_unit') for v in verified.values()):
+                from . import place_alignment, place_view_audit as views
+                scored = []
+                with self.store._transaction() as db:
+                    for identity, keys in carry.items():
+                        meta = metas[keys[0]]
+                        frame = identity[-1]
+                        pixels = place_recall.image(db, subject, frame)
+                        boxes = (tuple(sorted(views.frame_boxes(db, subject, [frame])[frame]
+                                              | views.track_boxes(meta))) if pixels else ())
+                        score = place_alignment.sharpness(pixels, boxes) if pixels else 0.0
+                        scored.append((score, batch[keys[0]]['captured'], keys))
+                for _, _, keys in sorted(scored, reverse=True)[:2]:
+                    matched = resolve(keys[0])
+                    for key in keys[1:]:
+                        resolve(key)
+                    if busy or matched:
+                        break
         from . import place_grounding
         with self.store._transaction() as db:
             base = journal.version(db, subject)
@@ -1458,6 +1558,7 @@ class EnvironmentField(FieldInbox):
         }
         closed_q_ids = []
         active_q_rows = []
+        published_rooms = []
         with self.store._transaction(write=True) as db:
             if db.execute(
                 'select count(*) from field_inputs where done=0 and id in (select value from json_each(?))',
@@ -1483,10 +1584,11 @@ class EnvironmentField(FieldInbox):
                     db, subject, session, batch, targets, answer, base, labels=labels
                 ))
                 if committed:
-                    from . import place_segments
                     for key, meta in metas.items():
-                        if meta.get('recognized_unit') and not batch[key].get('carry'):
-                            place_segments.recognize(db, subject, batch[key]['id'], meta['recognized_unit'])
+                        if (meta.get('recognized_unit') and not meta.get('live_recalled')
+                                and not batch[key].get('carry')):
+                            if place_segments.recognize(db, subject, batch[key]['id'], meta['recognized_unit']):
+                                published_rooms.append(batch[key]['captured'])
                     after_rows = [
                         dict(r) for r in db.execute(
                             "select * from field_facts where subject=? and session=? and active=1 and kind='疑问'",
@@ -1496,7 +1598,9 @@ class EnvironmentField(FieldInbox):
                     after_q_ids = {r['id'] for r in after_rows}
                     closed_q_ids = sorted(before_q_ids - after_q_ids)
                     active_q_rows = after_rows
-        if committed and (closed_q_ids or active_q_rows):
+        if committed:
+            for captured in published_rooms:
+                self.metrics.published(subject, 'room', captured)
             self._sync_field_questions_to_sayhello(
                 subject, session, closed_ids=closed_q_ids, active_rows=active_q_rows, updated_at=time()
             )

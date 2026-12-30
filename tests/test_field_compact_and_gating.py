@@ -1482,9 +1482,11 @@ def test_field_journal_auto_closes_identity_question_once_person_confirmed(tmp_p
         assert [r for r in journal.facts(db, 'stone', 's1') if r['kind'] == '疑问'] == []
 
 
-def test_visual_identity_is_program_owned_and_not_downgraded_by_speaker_gap(tmp_path):
+def test_visual_identity_is_program_owned_and_not_downgraded_by_speaker_gap(tmp_path, monkeypatch):
     store = SituationStore(tmp_path / 'visual-identity.db')
     now = 1_700_000_000.0
+    # This fixture verifies current visual attribution, not a stopped camera.
+    monkeypatch.setattr(journal, 'time', lambda: now + 10)
     with store._transaction(write=True) as db:
         journal.initialize(db)
         for i, src, text in ((1, '慢看', '身穿灰色羽绒服的男性正对镜头。'),

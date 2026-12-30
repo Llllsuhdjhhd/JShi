@@ -274,6 +274,11 @@ class SayHelloRegistry:
                     return self._row_to_opp(existing)
                 if existing["state"] == OpportunityState.RESOLVED.value and incoming_ver <= existing_ver:
                     return self._row_to_opp(existing)
+                if (opp.opportunity_id.startswith("field_q:") and incoming_ver == existing_ver
+                        and opp.state != OpportunityState.RESOLVED):
+                    # Unrelated field commits resubmit every open question. Never wipe
+                    # a playback receipt or re-target an existing revision on replay.
+                    return self._row_to_opp(existing)
                 version_changed = incoming_ver > existing_ver
                 reset = version_changed or opp.state == OpportunityState.RESOLVED
                 next_state = opp.state.value
@@ -435,6 +440,43 @@ class SayHelloRegistry:
             ).fetchall()
             return [self._row_to_opp(r) for r in rows]
 
+    def open_field_questions(self, subject, session):
+        with self._connect() as conn:
+            return [self._row_to_opp(r) for r in conn.execute(
+                """select * from sayhello_opportunities where subject_id=? and session_id=? and
+                    source_kind='field' and state!='resolved' and opportunity_id like 'field_q:%'""",
+                (subject, session))]
+
+    def record_field_receipt(self, subject, link, delivery_id, *, now, reply_ref="", speaker=""):
+        """Advance one question attempt only. Its business outcome belongs to the field."""
+        with self._lock, self._connect() as conn:
+            conn.execute("begin immediate")
+            oid = f"field_q:{subject}:{link['ref']}"
+            row = conn.execute("""select * from sayhello_opportunities where opportunity_id=?
+                and subject_id=? and source_kind='field' and session_id=? and source_version=?
+                and state!='resolved' and do_not_mention=0""",
+                (oid, subject, link["session"], link["version"])).fetchone()
+            if not row or (row["target_object_id"] and row["target_object_id"] != link["target"]):
+                return False
+            meta = _loads(row["meta"], {})
+            played = meta.get("field_played_at")
+            if reply_ref:
+                if (not speaker or row["delivery_id"] != delivery_id or played is None
+                        or not 0 <= now-played <= 30 or meta.get("field_reply_ref")
+                        or meta.get("field_recipient") and meta["field_recipient"] != speaker):
+                    return False
+                meta.update(field_reply_at=now, field_reply_ref=reply_ref)
+            else:
+                if not delivery_id or row["delivery_id"] == delivery_id or (played is not None and now <= played):
+                    return False
+                meta.pop("field_reply_at", None)
+                meta.pop("field_reply_ref", None)
+                meta.update(field_played_at=now, field_recipient=link["target"])
+            conn.execute("""update sayhello_opportunities set delivery_id=?,meta=?,updated_at=?
+                            where opportunity_id=?""", (delivery_id, _dumps(meta), now, oid))
+            conn.commit()
+            return True
+
     def withdraw(
         self,
         subject_id: str,
@@ -442,6 +484,7 @@ class SayHelloRegistry:
         source_ref: str,
         *,
         reason: str = "withdrawn",
+        version: int | None = None,
         now: float | None = None,
     ) -> bool:
         ts = float(time() if now is None else now)
@@ -451,6 +494,7 @@ class SayHelloRegistry:
                 update sayhello_opportunities
                 set state = ?, resolution_reason = ?, claimed_by = '', delivery_id = '', updated_at = ?
                 where subject_id = ? and source_kind = ? and source_ref = ? and state != ?
+                  and (? is null or source_version=?)
                 """,
                 (
                     OpportunityState.RESOLVED.value,
@@ -460,6 +504,7 @@ class SayHelloRegistry:
                     source_kind.value,
                     source_ref,
                     OpportunityState.RESOLVED.value,
+                    version, version,
                 ),
             )
             conn.commit()

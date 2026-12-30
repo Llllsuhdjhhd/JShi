@@ -388,7 +388,7 @@ def _layout_candidates(store, subject, check, ranked, supported):
 
 
 def _references(db, subject, session, captured, changed):
-    visit = places.current_visit(db, subject, session, captured) or {}
+    visit = places.current_visit(db, subject, session, captured, for_recall=True) or {}
     room = None if changed else visit.get('room')
     candidates = [c for c in views.references(db, subject) if not c['reasons']
                   and not places.different(db, subject, room, c['profile'])]
@@ -437,6 +437,57 @@ def _inconsistent(answer, *, layout=False):
             or bool(not layout and _MOVABLE.search(text) and not (_BUILT.search(text) or _LIGHTING.search(text))))
 
 
+def _changed(meta):
+    look = meta.get('look') or {}
+    return (meta.get('trigger') in ('突然换场', '紧急切换')
+            or look.get('judgment') == '突然换场' or meta.get('changed')
+            or meta.get('place_relation') == 'changed' or meta.get('scene_relation') == 'changed'
+            or (meta.get('scene_relation') in ('new', 'uncertain') and meta.get('place_relation') != 'same'))
+
+
+def _stamp(sig, frame, pixels, boxes):
+    # Opaque validation data never enters a prompt. Include masks, scene
+    # boundaries and gallery membership, not just the chosen room name.
+    return sha256(repr((sig, frame, sha256(pixels).digest(), boxes)).encode()).hexdigest()
+
+
+def reuse(db, subject, row, meta):
+    """Revalidate the evidence at settlement, including if a photo was withdrawn."""
+    if meta.get('place_recall') not in ('matched', 'unknown') or not meta.get('evidence'):
+        return None
+    frame = meta.get('sample_frame') or row['event']
+    session, at = row['session'], row['captured']
+    proof = meta.get('recall_proof')
+    if not isinstance(proof, dict) or not proof.get('stamp'):
+        return None
+    candidates, _, sig = _references(db, subject, session, at, _changed(meta))
+    pixels = image(db, subject, frame)
+    boxes = tuple(sorted(views.frame_boxes(db, subject, [frame])[frame] | views.track_boxes(meta)))
+    if not pixels or proof['stamp'] != _stamp(sig, frame, pixels, boxes):
+        return None
+    if proof.get('companion'):
+        previous = _previous(db, subject, session, at, meta.get('capture_id'), frame)
+        if not any(repr(token) == proof['companion'] for token, _ in previous):
+            return None
+    owner = place_segments.owner(db, subject, row['id'])
+    if owner and (owner['held'] or owner['room'] and owner['room_anchor'] != meta.get('recognized_unit')):
+        return None
+    if proof.get('link'):
+        live = place_overlap.observation(db, subject, session, frame, at)
+        values = vector(pixels, side=8)
+        if not live or not values:
+            return None
+        current = {192: values}
+        if any(len(c['features']) == 48 for c in candidates):
+            current[48] = vector(pixels)
+        ranked = _ranked_groups([c for c in candidates if c['frame'] != frame], current, boxes, sig[1])
+        options = place_overlap.options(db, subject, live, at, _shortlist(db, subject, ranked), values)
+        if not any(repr(opt[0]) == proof['link'] for opt in options):
+            return None
+    return _display({k: meta[k] for k in ('recognized_unit', 'unit_basis', 'place_recall',
+                                          'overlap_input', 'recall_proof', 'live_recalled') if k in meta}, candidates)
+
+
 def recognize(store, subject, row, meta, ask, *, thorough=True, use_cache=True, allow_overlap=True):
     source = row['source']
     if source not in ('慢看', '固定场景'):
@@ -445,10 +496,7 @@ def recognize(store, subject, row, meta, ask, *, thorough=True, use_cache=True, 
     session = dict(row).get('session', '')
     capture_id = str(meta.get('capture_id') or '').strip()
     look = meta.get('look') or {}
-    changed = (meta.get('trigger') in ('突然换场', '紧急切换')
-               or look.get('judgment') == '突然换场' or meta.get('changed')
-               or meta.get('place_relation') == 'changed' or meta.get('scene_relation') == 'changed'
-               or (meta.get('scene_relation') in ('new', 'uncertain') and meta.get('place_relation') != 'same'))
+    changed = _changed(meta)
     cache = _RECENT_RECALLS.setdefault(store, {})
     key = (subject, capture_id)
     timed = use_cache and bool(capture_id) and isinstance(captured, (int, float)) and isfinite(captured)
@@ -566,8 +614,16 @@ def recognize(store, subject, row, meta, ask, *, thorough=True, use_cache=True, 
                 return {'place_recall': 'stale'}
         if save:
             place_overlap.note(db, subject, live, frame, captured, boxes, values, origin)
+    proof = {}
+    if 'part' in row.keys() and 'id' in row.keys():
+        proof['stamp'] = _stamp(sig, frame, pixels, boxes)
+        if link:
+            proof['link'] = repr(link[0])
+        if companion or cached and prev.get('companion'):
+            proof['companion'] = repr(companion[0] if companion else prev['companion'])
     if cached:
-        return _display(prev['result'], candidates)
+        result = _display(prev['result'], candidates)
+        return {**result, 'recall_proof': proof} if proof else result
     result = {
         'recognized_unit': matched,
         'unit_basis': answer['支持与反证'],
@@ -581,4 +637,6 @@ def recognize(store, subject, row, meta, ask, *, thorough=True, use_cache=True, 
         cache[key] = {'captured': captured, 'values': values, 'boxes': boxes, 'scope': scope,
                       'sig': sig, 'support': support, 'result': dict(result),
                       'companion': companion and companion[0], 'digest': digest, 'retried': retry}
+    if proof:
+        result['recall_proof'] = proof
     return _display(result, candidates)

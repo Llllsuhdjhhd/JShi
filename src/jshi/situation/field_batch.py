@@ -15,9 +15,11 @@ CARRY_LIMIT = 16
 
 _FAST_GROUNDING_RE = re.compile(
     r'这(?:里|儿|边|间|个)?(?:是|就是|不是|不算|算)|那(?:里|儿|边|间|个)?(?:是|不是)|'
-    r'我家|我叫|中文名|名字叫|同一个房间|同一间|另一个房间|另一间|不算房间|不是房间|'
-    r'回(?:到)?(?:卧室|书房|客厅|房间)|说错|纠正|改叫|也叫'
+    r'我家|我叫|中文名|名字(?:叫|是)|同一个房间|同一间|另一个房间|另一间|不算房间|不是房间|'
+    r'(?:我(?:们)?(?:现在|已经)?(?:站|坐)?在|回到?了?)(?:[^，。！？]{0,5})(?:卧室|书房|客厅|房间|厨房|卫生间|办公室)|'
+    r'说错|纠正|改叫|也叫'
 )
+_QUESTION = re.compile(r'[?？]|吗|是不是|是否|什么|哪[儿里间个]|怎么|干嘛|谁|好不好')
 
 
 def _is_fast_grounding(row) -> bool:
@@ -27,7 +29,12 @@ def _is_fast_grounding(row) -> bool:
     words = (meta.get('speaker_words') or '').strip()
     if not words or meta.get('more_speech'):
         return False
-    return bool(meta.get('place_receipt') or _FAST_GROUNDING_RE.search(words))
+    # This is a scheduling hint only. A trailing “你看到了吗？” should not
+    # delay the preceding correction; a question alone is ordinary dialogue.
+    return bool(meta.get('place_receipt') or any(
+        _FAST_GROUNDING_RE.search(part) and not _QUESTION.search(part)
+        for part in re.split(r'(?<=[，,。；;！？!?])', words)
+    ))
 
 
 def _open_signals(db, subject, session, now):
@@ -56,7 +63,7 @@ def _reason(row):
     return '疑似冲突' if meta.get('look', {}).get('judgment') == '疑似冲突' else '上游紧急证据'
 
 
-def choose(db, now):
+def choose(db, now, *, exclude_ids=()):
     # Consider every ready scope before sleeping. An ordinary timer in one visit
     # must not hide an urgent change or a retry in another.
     pending = db.execute("""select * from field_inputs where lane='field' and done=0
@@ -64,7 +71,10 @@ def choose(db, now):
     groups = defaultdict(list)
     watching = {}
     latest_session = {}
+    excluded = set(exclude_ids)
     for record in pending:
+        if record['id'] in excluded:
+            continue
         row = dict(record)
         meta = json.loads(row['meta'])
         family = _family(row, meta)
@@ -106,23 +116,26 @@ def choose(db, now):
                 if dialogue and DIALOGUE_WINDOW < effective_window:
                     effective_window = DIALOGUE_WINDOW
                     reason = f'交谈陈述合批（{DIALOGUE_WINDOW:g}秒）'
-                if fast_dialogue and FAST_GROUNDING_WINDOW < effective_window:
-                    effective_window = FAST_GROUNDING_WINDOW
-                    reason = f'指认与纠错快速合批（{FAST_GROUNDING_WINDOW:g}秒）'
-            base_received = fast_dialogue['received'] if (fast_dialogue and not bootstrap) else first['received']
-            deadline = base_received + (0 if bootstrap else effective_window)
+            deadline = first['received'] + (0 if bootstrap else effective_window)
+            trigger = first
             if bootstrap:
                 reason = '首轮建立现场'
-            trigger = (next((row for row in rows if row['source'] in ROUND_LIMIT), first)
-                       if bootstrap else (fast_dialogue or first))
+                trigger = next((row for row in rows if row['source'] in ROUND_LIMIT), first)
+            elif fast_dialogue and fast_dialogue['received'] + FAST_GROUNDING_WINDOW < deadline:
+                deadline = fast_dialogue['received'] + FAST_GROUNDING_WINDOW
+                reason = f'指认与纠错快速合批（{FAST_GROUNDING_WINDOW:g}秒）'
+                trigger = fast_dialogue
         is_latest_sess = 0 if (latest_session.get(subject) or (None, ''))[1] == session else 1
         # Once due, a person's words compete by time with urgent visual events.
         # Keep them in the bounded batch even after many played receipts.
-        priority_dialogue = fast_dialogue or dialogue
-        dialogue_wait = FAST_GROUNDING_WINDOW if fast_dialogue else DIALOGUE_WINDOW
-        due_words = priority_dialogue and priority_dialogue['received'] + dialogue_wait <= now
+        priority_dialogue = dialogue
+        dialogue_due = dialogue['received'] + DIALOGUE_WINDOW if dialogue else float('inf')
+        if fast_dialogue and fast_dialogue['received'] + FAST_GROUNDING_WINDOW < dialogue_due:
+            priority_dialogue = fast_dialogue
+            dialogue_due = fast_dialogue['received'] + FAST_GROUNDING_WINDOW
+        due_words = priority_dialogue and dialogue_due <= now
         if due_words:
-            deadline = min(deadline, priority_dialogue['received'] + dialogue_wait)
+            deadline = min(deadline, dialogue_due)
             if not urgent:
                 trigger = priority_dialogue
             elif priority_dialogue is not trigger:
