@@ -20,6 +20,7 @@ class WorkHistory:
     additions: dict = field(default_factory=dict)
     origins: dict = field(default_factory=dict)
     original_recipient: str = ''
+    confirmed_owner: str = ''
     playback: dict = field(default_factory=dict)
     answered_waiters: tuple = ()
 
@@ -94,6 +95,8 @@ class SlowAnswer:
     waiters: dict = field(default_factory=dict)
     waiter_sources: dict = field(default_factory=dict)
     audience_revision: bool = False
+    unknown_followup: object = None
+    deferred_waiters: set = field(default_factory=set)
     remaining: str = ''
     after_delivery_remaining: str = ''
     needs_coverage_review: bool = False
@@ -104,6 +107,23 @@ class SlowAnswer:
     @property
     def corrections(self):
         return tuple(self.history.additions.values())
+
+    @property
+    def reply_waiters(self):
+        # A shared unidentified-voice ID cannot establish that a *different*
+        # person is owed another announcement. Keep the question for review.
+        return tuple(iid for iid in self.waiters if iid not in self.deferred_waiters)
+
+    def defer_unknown_followup(self, recipients, receipt_key):
+        source = self.unknown_followup
+        receipt = self.history.playback.get(receipt_key)
+        if (not source or not self.owner or self.owner != self.history.confirmed_owner
+                or recipients != {self.owner} or not receipt or not receipt.text
+                or receipt.acknowledgment or receipt.partial or source.input_id in self.pending):
+            return
+        iid = source.input_id
+        if self.waiter_sources.get(iid) == source and iid in self.waiters:
+            self.deferred_waiters.add(iid)
 
     @property
     def answered_waiters(self):
@@ -260,8 +280,8 @@ class SlowWork:
             ref, version = previous.ref, previous.version + 1
             previous.closed = True
             question, recipient, owner = previous.question, previous.recipient, previous.owner
-            if previous.delivered and previous.waiters:
-                who, _, *identity = next(iter(previous.waiters.values()))
+            if previous.delivered and previous.reply_waiters:
+                who, _, *identity = previous.waiters[previous.reply_waiters[0]]
                 recipient, owner = who, (identity[0] if identity else '')
             if envelope.source == 'slow_revision':
                 source_ids = previous.revised_by
@@ -285,13 +305,26 @@ class SlowWork:
             work.acknowledgment = previous.acknowledgment
             work.waiters = previous.waiters.copy()
             work.waiter_sources = previous.waiter_sources.copy()
-            work.audience_revision = bool(previous.delivered and work.waiters)
+            work.deferred_waiters = previous.deferred_waiters.copy()
+            work.audience_revision = bool(previous.delivered and work.reply_waiters)
+            if (call.get('mode') == 'combined' and call.get('judged')
+                    and call.get('route') == 'main' and call.get('interaction') == 'direct'
+                    and len(rows) == 1 and not envelope.overlap and not rows[0].overlap
+                    and tuple(call.get('input_ids') or ()) == source_ids
+                    and (call.get('work_links') or {}).get('I1') == target
+                    and rows[0].speaker.method == 'unassigned_audio'
+                    and rows[0].speaker.status == 'unknown' and rows[0].speaker.object_id != owner):
+                work.unknown_followup = rows[0]
             work.remaining = previous.remaining
             work.needs_coverage_review = previous.needs_coverage_review
             work.last_decision = 'revise'
             work.reason = work.revision_reason = previous.revision_reason
         else:
             work.history.original_recipient = recipient
+            method = getattr(envelope.speaker, 'method', '')
+            if (getattr(envelope.speaker, 'status', '') == 'recognized' and method
+                    and method not in {'unassigned_audio', 'unidentified', 'voice_scene', 'visual_scene'}):
+                work.history.confirmed_owner = owner
             if rows:
                 work.history.origins.update((u.input_id, u.text) for u in rows)
             else:
@@ -335,6 +368,16 @@ class SlowWork:
                     del self.reviewed[iid]
         return self.material(ids)
 
+    def withdraw_pending(self, ticket):
+        """Retire only the captured inputs, without inventing a keep/hold decision."""
+        removed = False
+        for work in self.current.values():
+            for iid, serial in ticket.items():
+                if work.pending.get(iid) == serial:
+                    del work.pending[iid]
+                    removed = True
+        return removed
+
     def material(self, input_ids):
         ids = set(input_ids)
         return {work.ref: work.card() for work in self.current.values()
@@ -366,6 +409,7 @@ class SlowWork:
             # work's disposition without consuming the earlier utterance's obligation.
             if links is not None and action:
                 for iid in covered:
+                    work.deferred_waiters.discard(iid)
                     if links.get(iid) == work.ref and (inputs or {}).get(iid):
                         work.waiters[iid] = inputs[iid]
                         if iid in (utterances or {}):
@@ -495,6 +539,8 @@ class SlowWork:
         # The original purpose can be an action directed to a third person.
         # Explicit waiters, in contrast, each requested a result for themselves.
         for iid in sources:
+            if iid in work.deferred_waiters:
+                continue
             label, work_text, *identity = work.waiters[iid]
             owner = identity[0] if identity else work.owner if label == work.recipient else ''
             if recipients is None or (owner and owner in recipients) or (not identity and label == '现场'):
@@ -505,12 +551,17 @@ class SlowWork:
                         work_text, owner, source, work.delivery_evidence)
 
     def _revise_for_recipients(self, work):
+        if work.delivered and work.waiters and not work.reply_waiters:
+            work.disposition = 'hold'
+            work.held_since = work.held_since or monotonic()
+            work.phase = '已交付原委托人，追问者身份待核'
+            return work
         work.remaining = '向仍在等答的人交代原问题的结果，已有交付按受话人保留。'
         work.revision_paused = work.disposition == 'hold'
         work.disposition = work.last_decision = 'revise'
         work.held_since = None
         work.revision_reason = work.reason = work.remaining
-        work.revised_by = tuple(work.waiters)
+        work.revised_by = work.reply_waiters or tuple(work.waiters)
         work.phase = '部分受话人已得到答复，等待续办'
         work.revision_review = work.last_review
         return work
@@ -628,6 +679,10 @@ class SlowWork:
                 return
             self._revoke_coverage(work)
             remaining, work.after_delivery_remaining = work.after_delivery_remaining, ''
+            if receipt_key is not None and records is None and not remaining:
+                # Only a completed main answer to this exact input can pause
+                # automatic retries. Do not assume the speaker was the owner.
+                work.defer_unknown_followup(recipients, receipt_key)
             outstanding = self._after_delivery(work, recipients, receipt_key, records, remaining=remaining)
             if outstanding:
                 return outstanding

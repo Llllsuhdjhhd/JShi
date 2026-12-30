@@ -696,7 +696,7 @@ class TurnPromptMixin:
                 current = replace(current, input_parts=tuple(p for p in current.input_parts
                     if p.get('kind') != 'image' or p.get('reference') != observed_environment.get('frame')))
             if not scope and valid_image and observed_environment.get('reason') not in ('recall_image','observation_result'):
-                from jshi.vision.scene import scene_history, scene_materials, participant_context
+                from jshi.vision.scene import WITNESSED_LAYOUT_NOTE, scene_history, scene_materials, participant_context
                 frame = observed_environment['frame']
                 recent = scene_history(self.vision.store, subject_id, frame)
                 for presence in participant_context(recent, observed_environment, (object_codes or {}).items()):
@@ -714,8 +714,8 @@ class TurnPromptMixin:
                     current = replace(current, input_parts=(*current.input_parts, *pictures))
                 experience = observed_environment.get('environment_experience', {})
                 familiarity = experience.get('familiarity', '')
-                witnessed = ('已连续观察并记下这处空间的布局，地名称呼尚待了解。'
-                             if observed_environment.get('witnessed_place') else '')
+                witnessed = (WITNESSED_LAYOUT_NOTE if experience.get('status') == 'unknown'
+                             and observed_environment.get('witnessed_place') else '')
                 if experience.get('status') == 'consistent':
                     note += f"\n本帧画面与本次确认地点时的观察相符，沿用地点：{experience['place']}。"
                 elif experience.get('status') == 'candidate':
@@ -726,9 +726,7 @@ class TurnPromptMixin:
                         note += f"\n本帧布局与{experience['place']}相似，地点待核实。"
                 elif experience.get('status') == 'previously_reported':
                     note += '\n此前的地点有陈述依据，本帧所在地点待核实。'
-                elif experience.get('status') == 'unknown' and witnessed:
-                    note += '\n' + witnessed
-                elif experience.get('status') == 'unknown' and not familiarity:
+                elif experience.get('status') == 'unknown' and not (familiarity or witnessed):
                     note += '\n本帧没有辨认出地点。说明眼下能看到什么时，以这次观察为准；早先到过的地点及其中陈设属于另一次经历。'
                 for place_fact in experience.get('references', ()):
                     spoken_at = place_fact.get('spoken_at') or place_fact['captured']
@@ -774,7 +772,11 @@ class TurnPromptMixin:
                         judgment = familiarity or witnessed or "这次观察没有匹配到地点。"
                     if any(item.get('identity_level') != '确定' for item in current.input_items):
                         judgment += "眼前说话者的身份没有核实，不能把旧陈述中的所属关系认到眼前人身上。"
-                    current = replace(current, current_place_note=f"本帧所见：{sight}\n地点判断：{judgment}")
+                    current = replace(current, current_place_note=(
+                        f"本帧所见：{sight}\n地点判断：{judgment}\n"
+                        "分清人在哪、哪间房和家在哪，先答能确认的范围。镜头所见不等于人所在。不逐级追问住址，对方想改天再说就停止追问。"))
+                if witnessed and witnessed not in current.current_place_note:
+                    note += '\n' + witnessed
                 if familiarity and familiarity not in current.current_place_note:
                     note += '\n空间熟悉感：' + familiarity
                 archives = getattr(self.vision, 'archive_experience', None)

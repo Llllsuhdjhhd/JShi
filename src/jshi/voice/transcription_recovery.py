@@ -2,7 +2,7 @@
 import asyncio
 from .audio_buffer import read_segment
 from collections import deque
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from time import monotonic
 from uuid import uuid4
 from .timing import async_lock, report_safely
@@ -63,15 +63,24 @@ async def recognize_span(config, http, cloud, pcm, offset_ms, *, report=None):
         trace('closed')
 
 
+@dataclass
+class _PendingSpeech:
+    scope: tuple
+    started: float = field(default_factory=monotonic)
+    resolved: asyncio.Event = field(default_factory=asyncio.Event)
+    retry: bool = False
+
+
 class RecoveryIntake:
     ready_gap_ms = 300  # silence after a segment before it counts as ended
     # Each extra recognition is a new billed provider stream; partial words cost nothing.
     max_recognitions_per_minute = 20
 
-    def __init__(self, audio, recognize, deliver, report, *, identity=None, phone_echo=None):
+    def __init__(self, audio, recognize, deliver, report, *, identity=None, phone_echo=None, render_dominates=None):
         self.audio, self.recognize, self.deliver, self.report = audio, recognize, deliver, report
         self.identity = identity
         self.phone_echo = phone_echo
+        self.render_dominates = render_dominates
         self.playback_holds = deque(maxlen=64)
         self.covered = deque(maxlen=256)
         # Complete final sentences own their provider audio envelope even when
@@ -89,6 +98,8 @@ class RecoveryIntake:
         self._quota_suppressed = 0
         self.pending = deque()
         self.pending_at = {}
+        self._previous_tail = None
+        self._pending_speech = None
         self.wake = asyncio.Event()
         self.lock = asyncio.Lock()
         self.closed = False
@@ -206,9 +217,44 @@ class RecoveryIntake:
         return (r.overlap or r.start_ms < start or r.end_ms > end
                 or r.words[0].start_ms < result.start_ms or r.words[-1].end_ms > result.end_ms)
 
+    def _stable_tail(self, segments, end):
+        """Two windows agree on the onset of an isolated, sustained speaker."""
+        previous, self._previous_tail = self._previous_tail, None
+        if not segments:
+            return None, None
+        s = segments[-1]
+        gap = end - s.end_ms
+        if (not s.speaker_cluster_id or s.overlap or gap < 0 or gap > 1800
+                or s.end_ms - s.start_ms < 400
+                or any(x.end_ms > s.start_ms - 120 for x in segments[:-1])):
+            return None, None
+        # Repeating the same closed span in overlapping windows is not
+        # independent evidence. Follow the same onset from an active window.
+        linked = (previous is not None and previous[0] == s.speaker_cluster_id
+                  and abs(previous[1] - s.start_ms) <= 120 and s.end_ms >= previous[2] - 120
+                  and previous[4])
+        self._previous_tail = (s.speaker_cluster_id, s.start_ms, s.end_ms, gap, gap < 120 or linked)
+        if (not linked or s.end_ms - s.start_ms < 800
+                or self._endpoint_busy(s.start_ms, s.end_ms)
+                or self.render_dominates and self.render_dominates(s.start_ms, s.end_ms)):
+            return None, None
+        if 120 <= gap < self.ready_gap_ms and previous[3] < 120:
+            # Confirm the original quiet gap on a fresh window. Never cut or
+            # shorten the speech based on the preliminary estimate.
+            return None, s.end_ms + self.ready_gap_ms + 20
+        return s, None
+
+    def pending_after(self, source_end_ms):
+        guard = self._pending_speech
+        if (guard and not guard.resolved.is_set() and guard.scope[0] >= source_end_ms + 120
+                and not self.closed and not self.final_owns(*guard.scope)):
+            return guard
+
     async def offer(self, segments, start, end):
         if self.closed:
             return
+        stable, recheck = self._stable_tail(segments, end)
+        old = self._pending_speech
         if self._quota_holds:
             self._quota_holds = {k:v for k,v in self._quota_holds.items() if k[1] > start}
         for s in segments:
@@ -236,8 +282,22 @@ class RecoveryIntake:
             for a, b in gaps:
                 if b <= start:
                     continue
-                await self._offer_uncovered(replace(s, start_ms=a, end_ms=b,
+                queued = await self._offer_uncovered(replace(s, start_ms=a, end_ms=b,
                     samples=s.samples[(a-s.start_ms)*16:(b-s.start_ms)*16]), end)
+                if queued and stable is s and (a, b) == (s.start_ms, s.end_ms):
+                    if (old and old.retry and abs(old.scope[0] - a) <= 120
+                            and abs(old.scope[1] - b) <= 120):
+                        old.scope = (a, b)
+                        old.retry = False
+                    else:
+                        if old:
+                            old.resolved.set()
+                        self._pending_speech = _PendingSpeech((a, b))
+        if old and old.retry:
+            # No corroborating segment on the next scan. Don't hold a reply
+            # for noise, a disappearing speaker or already covered audio.
+            old.resolved.set()
+        return recheck
 
     def _quota_full(self, now):
         while self.recognized_at and now - self.recognized_at[0] > 60:
@@ -295,6 +355,7 @@ class RecoveryIntake:
             'boundary_age_ms':self._boundary_age_ms(s)})
         self.pending.append(s)
         self.wake.set()
+        return True
 
     def _reconcile_source(self, source, rows):
         """Use the original final packet before its speaker/word fragments.
@@ -564,6 +625,10 @@ class RecoveryIntake:
                 await self.deliver(tuple(ready), **arrival)
                 if complete_source and all(r.audio_kind != 'revision_context' for r in ready):
                     self.final_scopes.append((source.start_ms, source.end_ms))
+                guard = self._pending_speech
+                if not preliminary and guard and (self.final_owns(*guard.scope) or self.covered_span(*guard.scope)):
+                    # Publish first: only now does the entry judge own the words.
+                    guard.resolved.set()
 
     async def _run(self):
         while True:
@@ -575,6 +640,9 @@ class RecoveryIntake:
                 empty_success = False
                 deferred = False
                 scope = (s.start_ms, s.end_ms)
+                guard = self._pending_speech
+                if guard and guard.scope != scope:
+                    guard = None
                 queued, endpoint_check = self.pending_at.pop(scope, (started, None))
                 report_safely(self.report, 'recovery_work_timing', {'stage':'started',
                     'start_ms':s.start_ms,'end_ms':s.end_ms,
@@ -584,9 +652,13 @@ class RecoveryIntake:
                     self.attempted.remove(scope)
                     continue
                 if self.covered_span(s.start_ms, s.end_ms) or self.final_owns(s.start_ms, s.end_ms):
+                    if guard:
+                        guard.resolved.set()
                     continue
                 pcm = await read_segment(self.audio, s.start_ms, s.end_ms)
                 if pcm is None:
+                    if guard:
+                        guard.resolved.set()
                     if endpoint_check:
                         self.attempted.remove(scope)
                     self.report('recovery_audio_missing', {'start_ms':s.start_ms,'end_ms':s.end_ms})
@@ -675,12 +747,24 @@ class RecoveryIntake:
                             self.attempted.remove(scope)
                         if not deferred and scope not in self.playback_holds:
                             old = self.failed_attempts.get(scope, (0, 0))
-                            self.failed_attempts[scope] = (monotonic(), old[1]+1, .5 if empty_success else 2)
+                            retry = (guard and empty_success and not self.closed and not self.final_owns(*scope)
+                                     and not any(abs(a-s.start_ms) <= 300 and abs(b-s.end_ms) <= 300
+                                                 for a,b in self.failed_attempts))
+                            if retry:
+                                guard.retry = True
+                            # A second corroborating window can retry a successful
+                            # empty decode. Count provider time toward this cooldown.
+                            self.failed_attempts[scope] = (started if retry else monotonic(), old[1]+1,
+                                                           .5 if empty_success else 2)
                             while len(self.failed_attempts) > 256:
                                 self.failed_attempts.pop(next(iter(self.failed_attempts)))
+                    if guard and not guard.retry:
+                        guard.resolved.set()
 
     async def close(self):
         self.closed = True
+        if self._pending_speech:
+            self._pending_speech.resolved.set()
         self.task.cancel()
         await asyncio.gather(self.task, return_exceptions=True)
         self._report_suppressed()

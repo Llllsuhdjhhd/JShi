@@ -361,9 +361,11 @@ def bind_gate(request, gate, batch=(), delivery=None, *, facts=()):
     packet = (delivery or {}).get('envelope') or {}
     observation = packet.get('environment')
     field = packet.get('visual_field') or {}
-    split_step = (request.purpose == 'voice_jev_handoff'
-                  or request.purpose == 'voice_jev_entry' and getattr(gate, 'mode', '') in {'split', 'serial'})
-    if split_step and field and not ('visual_environment' in sources or (observation or {}).get('description')
+    mode = getattr(gate, 'mode', '')
+    chat_step = (request.purpose == 'voice_jev_handoff'
+                 or request.purpose == 'voice_jev_entry' and mode in {'split', 'serial'}
+                 or request.purpose == 'voice_jev' and mode == 'combined')
+    if chat_step and field and not ('visual_environment' in sources or (observation or {}).get('description')
             or any(field.get(key) for key in ('本帧所见', '慢看结果', '相较旧场的新观察',
                                                 '较早采样的快看结果', '相同采样图核对', '此前的视觉观察'))):
         rows.append('视觉采样及快慢看记录')

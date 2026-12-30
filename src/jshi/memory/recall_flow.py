@@ -28,7 +28,10 @@ class RecallPrefetch:
             _PREFETCH_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix='recall-prefetch')
         self.key = (request, tuple(extra_queries), tuple(legacy_excerpts))
         self.started = perf_counter()
-        self._future = _PREFETCH_POOL.submit(flow.load_candidates, request, extra_queries, legacy_excerpts)
+        from .early import take_search
+        search = take_search(request)
+        self._future = _PREFETCH_POOL.submit(flow.load_candidates, request, extra_queries, legacy_excerpts,
+                                              **({'early': search} if search else {}))
 
     def take(self, request, extra_queries=(), legacy_excerpts=()):
         """Return the early batch, or None when inputs changed or the early run failed."""
@@ -48,7 +51,7 @@ class RecallFlow:
     def __init__(self, memory, store, working_set):
         self.memory, self.store, self.working_set = memory, store, working_set
 
-    def load_candidates(self, request, extra_queries=(), legacy_excerpts=()):
+    def load_candidates(self, request, extra_queries=(), legacy_excerpts=(), *, early=None):
         started = perf_counter()
         rows, reused, query_runs, errors = [], [], [], []
         pools, lineage = [], []
@@ -81,6 +84,8 @@ class RecallFlow:
                         # A gap may be about anyone. Only ordinary events get a broader search.
                         if query != request.query_text and getattr(self.memory, 'supports_derived_scope', False):
                             result, trace = traced(sub, derived_request=request)
+                        elif early and query == request.query_text:
+                            result, trace = traced(sub, early=early)
                         else:
                             result, trace = traced(sub)
                     else:

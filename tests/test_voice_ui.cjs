@@ -2,7 +2,8 @@ const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/st
 const html=fs.readFileSync(require('node:path').join(__dirname,'../src/jshi/app/voice_ui.html'),'utf8');
 class Element {
   constructor(){this.children=[];this.style={};this.value='';this.textContent='';const classes=new Set();this.classList={add:x=>classes.add(x),remove:x=>classes.delete(x),contains:x=>classes.has(x)};}
-  appendChild(x){x.parent=this;this.children.push(x);}
+  appendChild(x){if(x.parent)x.remove();x.parent=this;this.children.push(x);}
+  replaceWith(x){if(x.parent)x.remove();x.parent=this.parent;this.parent.children[this.parent.children.indexOf(this)]=x;this.parent=null;}
   append(...nodes){nodes.forEach(x=>this.appendChild(x));}
   insertBefore(x,reference){assert.equal(reference.parent,this);x.parent=this;this.children.splice(this.children.indexOf(reference),0,x);}
   prepend(x){x.parent=this;this.children.unshift(x);}
@@ -18,7 +19,7 @@ class Element {
 }
 const nodes=new Map(),node=id=>{if(!nodes.has(id))nodes.set(id,new Element());return nodes.get(id);};
 const sent=[];
-const ctx=vm.createContext({document:{getElementById:node,createElement:()=>new Element()},navigator:{},performance,setTimeout,clearTimeout,setInterval,clearInterval,console,fetch:async()=>({ok:true,json:async()=>({people:[]})}),
+const ctx=vm.createContext({document:{getElementById:node,createElement:()=>new Element(),createComment:()=>new Element()},navigator:{},performance,setTimeout,clearTimeout,setInterval,clearInterval,console,fetch:async()=>({ok:true,json:async()=>({people:[]})}),
   Option:class extends Element{constructor(text,value){super();this.textContent=text;this.value=value;}},WebSocket:{OPEN:1},sent,
 });
 require('./helpers/browser_environment.cjs')(ctx);
@@ -579,6 +580,50 @@ vm.runInContext("message({type:'utterance_updates',updates:[{utterance_id:'long'
 assert.equal(vm.runInContext("utteranceUpdates.get('long').parts.length",ctx),0);
 vm.runInContext("message({type:'ready',capture_id:'new-capture',stream:'new-stream'})",ctx);
 assert.equal(vm.runInContext('utteranceUpdates.size',ctx),0);
+
+// A delayed transcript belongs before a reply sent after speech began. The
+// presentation join must preserve raw audio, identity, and later corrections.
+vm.runInContext(`
+  const voiceRow=(id,start,text,label)=>message({type:'timeline',input_id:id,capture_id:'live',
+    start_ms:start,end_ms:start+200,text,recorded_start_at_ms:1794228435000+start,
+    received_at_ms:1794228438000,audio_saved:true,speaker:{label,track_id:'7'},
+    identity_display:label?{state:'确定',label,source:'综合'}:null});
+  const prefix={input_id:'head',start_ms:100,end_ms:300,text:'快要。'};
+  const suffix={input_id:'tail',start_ms:310,end_ms:510,text:'元旦了，对吧？'};
+  const laterReply=log('回复','reply');laterReply.replySentAt=1794228437000;
+  voiceRow('tail',310,suffix.text,'lux');voiceRow('head',100,prefix.text,'');
+  const timelineOrder=()=>Array.from($('log').children)
+    .filter(row=>row===laterReply||['head','tail'].includes(row.inputId)).map(row=>row.inputId||'reply').join(',');
+  const join={type:'voice_continuation_join',input_ids:['head','tail'],text:'快要元旦了，对吧？'};
+  const organize=(version,parts)=>message({type:'utterance_updates',updates:[{utterance_id:'split',version,parts}]});
+`,ctx);
+assert.equal(vm.runInContext('timelineOrder()',ctx),'head,tail,reply');
+assert.equal(vm.runInContext('latestModelInput.inputId',ctx),'tail');
+vm.runInContext('organize(2,[suffix,prefix]);organize(1,[suffix]);',ctx);
+assert.equal(vm.runInContext("inputRows.get('head').body.textContent",ctx),'快要。元旦了，对吧？');
+vm.runInContext('message(join);organize(3,[suffix,prefix]);',ctx);
+assert.equal(vm.runInContext("inputRows.get('head').body.textContent",ctx),'快要元旦了，对吧？');
+assert.equal(vm.runInContext("inputRows.get('head').fragmentDetails.children.includes(inputRows.get('tail').p)",ctx),true);
+assert.equal(vm.runInContext("inputRows.get('head').who.textContent.includes('lux')",ctx),false);
+assert.equal(vm.runInContext("inputRows.get('tail').who.textContent.includes('lux')",ctx),true);
+assert.equal(vm.runInContext("inputRows.get('tail').extra.children.some(el=>el.src?.endsWith('tail.wav'))",ctx),true);
+vm.runInContext(`
+  message({type:'identity_final',input_id:'head',jev_status:'completed',speaker:{label:'qf',track_id:'9'},
+    identity_display:{label:'qf',state:'确定',source:'综合'},voice_initial:{label:'待定'}});
+  message(join);
+`,ctx);
+assert.equal(vm.runInContext('timelineOrder()',ctx),'head,tail,reply');
+assert.equal(vm.runInContext("inputRows.get('head').body.textContent",ctx),'快要。');
+vm.runInContext(`
+  message({type:'identity_final',input_id:'head',jev_status:'completed',speaker:{label:'lux',track_id:'9'},
+    identity_display:{label:'lux',state:'确定',source:'综合'},voice_initial:{label:'待定'}});
+  message(join);
+  message({type:'transcript_revision',input_ids:['tail'],text:'放假了，对吧？'});
+`,ctx);
+assert.equal(vm.runInContext('timelineOrder()',ctx),'head,tail,reply');
+assert.equal(vm.runInContext("inputRows.get('head').body.textContent",ctx),'快要。');
+assert.equal(vm.runInContext("inputRows.get('tail').body.textContent",ctx),'放假了，对吧？');
+console.log('Continuation: explicit joins, stale updates, speaker conflicts, audio and corrections passed');
 
 // The quick binding strip must never offer the historical face editor's candidates.
 async function testQuickFaceBinding(){

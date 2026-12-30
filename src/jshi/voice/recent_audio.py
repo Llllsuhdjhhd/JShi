@@ -27,6 +27,7 @@ class RecentAudio:
         self._writing = False
         self._queued = Condition()
         self._writer = None
+        self._closing = False
         with self._db() as db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS chunks(
@@ -90,6 +91,8 @@ class RecentAudio:
         if len(pcm) % 2:
             raise ValueError('音频保存需要16位PCM')
         with self._queued:
+            if self._closing:
+                raise OSError('音频存档已关闭')
             last = self._pending[-1] if self._pending else None
             if last and last[0] == capture and last[1]+len(last[2]) == offset and last[3] == on_error:
                 last[2].extend(pcm)
@@ -105,6 +108,8 @@ class RecentAudio:
         while True:
             with self._queued:
                 while not self._pending:
+                    if self._closing:
+                        return
                     self._queued.wait()
             sleep(.25)  # Gather several 100 ms frames into one commit.
             with self._queued:
@@ -122,6 +127,16 @@ class RecentAudio:
     def flush(self, timeout=5.0):
         with self._queued:
             return self._queued.wait_for(lambda: not self._pending and not self._writing, timeout)
+
+    def close(self):
+        """Drain the final PCM batch before the owning app releases its files."""
+        with self._queued:
+            self._closing = True
+            writer = self._writer
+            self._queued.notify_all()
+        if writer is not None:
+            writer.join()
+            atexit.unregister(self.flush)
 
     def segment(self,capture,start_ms,end_ms):
         begin,end = int(start_ms)*32,int(end_ms)*32

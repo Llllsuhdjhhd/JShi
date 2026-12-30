@@ -13,6 +13,7 @@ from time import time
 
 _OFFSCREEN_ROLE_SECONDS = 60.0
 _UNKNOWN_RETRY_COOLDOWN_S = 3.0
+_REPEATED_UNKNOWN_COOLDOWN_S = 2 * _UNKNOWN_RETRY_COOLDOWN_S
 _HARD_SPACE_CUTS = frozenset({'换场', '视角中断', '观察中断', '采集重启', '明确换房', '否认原地点'})
 _PLACE_FACT_KINDS = frozenset({'所在与所见', '地点识别', '布局与地标', '物品与状况'})
 
@@ -156,6 +157,29 @@ def segment_key(segment):
         return _pack([segment['run'], segment['track'], segment['start']])
 
 
+def _adopt_segment_fact(db, person, sid, at):
+    """A visual description can arrive before the tracker for this exact interval."""
+    if not sid:
+        return
+    args = person['subject'], person['session'], sid
+    # Only fold an anonymous organizer projection. Keep independent speaker
+    # rows and real track measurements, even when their display labels match.
+    older = db.execute('''select * from field_live_people where subject=? and session=?
+        and segment_key=? and person_key like 'fact:%' and object_id='' and track_key is null
+        and spoken_at is null and fact_id is not null
+        and not exists (select 1 from field_facts f where f.id=fact_id
+            and (json_extract(f.track_binding,'$.segment.conflict')=1
+                 or json_extract(f.track_binding,'$.segment.identity_pending')=1))
+        order by roles_at desc''', args).fetchall()
+    for row in older:
+        if (row['presence_at'] or 0) > at or row['person_key'] == person['person_key']:
+            continue
+        if (row['roles_at'] or 0) >= (person.get('roles_at') or 0):
+            person.update({k: row[k] for k in ('fact_id','holding_phone','companion','talking_to','roles_at')})
+        db.execute('delete from field_live_people where subject=? and session=? and person_key=?',
+                   (*args[:2], row['person_key']))
+
+
 def _unsee(db, row, at, input_id):
     # A disputed camera binding does not invalidate independent voice evidence.
     row.update(presence='暂不可见', presence_at=at, track_key=None, segment_key=None)
@@ -203,6 +227,8 @@ def note_tracks(db, subject: str, session: str, at: float, meta: dict, input_id=
                 db.execute("delete from field_live_people where subject=? and session=? and person_key=?",
                            (subject, session, prior['person_key']))
         segment = segments.get((track['track'], track.get('segment_start')))
+        if not disputed and not track.get('identity_pending'):
+            _adopt_segment_fact(db, person, segment, at)
         if oid:
             identity_at = track.get('identity_at') or at
             if identity_at >= (person.get('identity_at') or 0) or not _label(person.get('label'), oid):
@@ -255,6 +281,8 @@ def sync_person_from_organizer(db, subject: str, session: str, fact: dict, stamp
     # Prefer the verified ID, otherwise match the very same observed interval.
     # Two people with the same display name must never acquire each other's ID.
     person = _person(db, subject, session, oid) if oid else {}
+    if oid and fact.get('active', 1) and not (segment.get('conflict') or segment.get('identity_pending')):
+        _adopt_segment_fact(db, person, sid, stamp)
     if not oid:
         match = db.execute("""select * from field_live_people where subject=? and session=?
                               and (segment_key=? or fact_id=?) order by segment_key=? desc limit 1""",
@@ -613,6 +641,89 @@ def frame_inputs(db, key):
     ).fetchall()
 
 
+def _requires_space_refresh(row, meta):
+    return (row['urgent'] or meta.get('trigger') in ('突然换场', '紧急切换')
+            or (meta.get('look') or {}).get('judgment') == '突然换场'
+            or meta.get('place_relation') == 'changed'
+            or meta.get('scene_relation') in ('new', 'changed'))
+
+
+def current_room_match(latest, space, now):
+    from . import field_batch
+    if (not latest or not space or space['location_status'] != '视觉暂认' or not space['room_id']
+            or space['segment_id'] != latest['segment']):
+        return False
+    at = space['room_at']
+    # Use the capture clock for recordings and wall time for live visits.
+    end = max(latest['captured'], now) if at >= 1_000_000_000 else latest['captured']
+    return 0 < at <= latest['captured'] and end - at <= field_batch.WINDOW
+
+
+def recent_room_match(db, subject, latest, space):
+    """Bridge unassigned observations for history only, never assign their frames."""
+    from . import place_segments
+    from .place_evidence import withdrawn
+    at = space['room_at']
+    # Look back at most one organizer window. Stop at the first assignment,
+    # rejected comparison or pending transition, including late corrections.
+    rows = db.execute("""select o.input_id,o.frame,o.captured,i.urgent,i.meta,
+               exists(select 1 from field_place_assignments a
+                      where a.subject=o.subject and a.input_id=o.input_id) as assigned
+           from field_place_observations o join field_inputs i on i.id=o.input_id and i.subject=o.subject
+           where o.subject=? and o.segment=? and o.captured between ? and ?
+           order by o.captured desc,o.input_id desc limit 12""",
+          (subject, latest['segment'], at, latest['captured']))
+    for row in rows:
+        if row['assigned']:
+            if row['captured'] != at:
+                break
+            match = place_segments.owner(db, subject, row['input_id'])
+            if (match['tentative'] and not match['held'] and match['room'] == space['room_id']
+                    and match['home'] == space['home_id']
+                    and match['room_anchor'] == space['room_anchor']):
+                return row['frame'], match
+            break
+        meta = json.loads(row['meta'])
+        if (withdrawn(db, subject, row['frame']) or meta.get('place_recall') == 'unknown'
+                or _requires_space_refresh(row, meta)):
+            break
+    return None
+
+
+def _defer_room_retry(db, row, meta, recent):
+    """Defer only the immediate comparison. Settlement can still inspect the original."""
+    from . import place_segments, place_view_audit as views
+    age = row['captured'] - recent['captured']
+    ordinary = age < _UNKNOWN_RETRY_COOLDOWN_S
+    prior = json.loads(recent['meta'])
+    if (prior.get('place_recall') != 'unknown' or row['source'] != '慢看' or recent['source'] != '慢看'
+            or not meta.get('capture_id') or prior.get('capture_id') != meta['capture_id']
+            or prior.get('field_stream') != meta.get('field_stream') or meta.get('visual_correction')):
+        return ordinary
+    subject = row['subject']
+    earlier, current = recent['frame'], frame_key(row, meta)[-1]
+    masks = views.frame_boxes(db, subject, [earlier, current])
+    before = masks[earlier] | views.track_boxes(prior)
+    after = masks[current] | views.track_boxes(meta)
+
+    def obscured(boxes):
+        return any((r-l)*(b-t) >= .9 for l,t,r,b in boxes)
+
+    if obscured(before):
+        # A newly clear background is worth comparing immediately.
+        return obscured(after)
+    if ordinary or before != after:
+        return ordinary
+    # Reuse the segmenter's tiny luminance samples. Small JPEG flicker is
+    # allowed, but a change in even one well-defined region ends the deferral.
+    old = place_segments._samples(db, subject, earlier)
+    new = place_segments._samples(db, subject, current)
+    if not old or not new:
+        return False
+    delta = [abs(a-b) for a,b in zip(old, new)]
+    return max(delta) <= 12 and sum(delta) <= 2 * len(delta)
+
+
 def next_space_recall(db, now: float, *, excluded=()):
     """Use the observation row, never an arbitrary sibling from the same picture."""
     if not _has_tables(db):
@@ -644,23 +755,29 @@ def next_space_recall(db, now: float, *, excluded=()):
             continue
         seen.add(subject)
         live = space_watermark(db, subject, session)
-        transition = (row['urgent'] or meta.get('trigger') in ('突然换场', '紧急切换')
-                      or (meta.get('look') or {}).get('judgment') == '突然换场'
-                      or meta.get('place_relation') == 'changed'
-                      or meta.get('scene_relation') in ('new', 'changed'))
+        transition = _requires_space_refresh(row, meta)
         if live and live['location_status'] not in ('未知','待确认') and not transition:
-            continue
+            # A confirmed home still needs a room. Older frames cannot refine
+            # that statement and would be rejected by note_space_recognition.
+            if (live['location_status'] != '已确认' or not live['home_id'] or live['room_id']
+                    or row['captured'] < live['room_at']):
+                continue
         # Do not drain the old backlog in reverse after a clearer recent
         # picture. A cut starts its own cooldown even inside the same session.
         recent = db.execute(
-            """select o.captured from field_place_observations o join field_inputs i on i.id=o.input_id
+            """select o.captured,o.frame,o.source,i.meta
+               from field_place_observations o join field_inputs i on i.id=o.input_id
                where o.subject=? and o.segment=? and o.captured>?
                  and json_extract(i.meta,'$.live_recalled')=1
-               order by o.captured desc limit 1""",
-            (subject, row['observed_segment'], row['captured'] - _UNKNOWN_RETRY_COOLDOWN_S),
+               order by o.captured desc,o.input_id desc limit 1""",
+            (subject, row['observed_segment'], row['captured'] - _REPEATED_UNKNOWN_COOLDOWN_S),
         ).fetchone()
-        if recent and (recent[0] >= row['captured'] or not transition):
-            continue
+        if recent:
+            new_home = (live and live['confidence'] == '已确认' and live['home_id']
+                        and live['room_at'] > recent['captured'])
+            if (recent['captured'] >= row['captured']
+                    or not transition and not new_home and _defer_room_retry(db, row, meta, recent)):
+                continue
         return 'space_recall', subject, [row]
     return None
 

@@ -4,6 +4,7 @@ import json
 import logging
 from contextlib import suppress
 from secrets import token_urlsafe
+from time import monotonic
 
 from aiohttp import WSMessage, WSMsgType
 
@@ -13,6 +14,73 @@ from jshi.voice.playback_echo import PlaybackEcho
 
 # Give the voice consumer time to drain a burst before ending capture.
 DRAIN_TIMEOUT_SECONDS = 2.5
+
+
+class PhoneAudioSender:
+    """One ordered ASR writer per capture, separate from the microphone reader."""
+
+    def __init__(self, session, report, *, capacity=200):
+        # A frame is 20 ms, 640 bytes. Bound both backlog and individual sends
+        # to four seconds. Never discard a frame and splice later speech onto it.
+        self.session = session
+        self.report = report
+        self.queue = asyncio.Queue(maxsize=capacity)
+        self.task = asyncio.create_task(self._send())
+
+    def feed(self, pcm):
+        if self.task.done():
+            self.task.result()
+            raise RuntimeError('语音识别上行已结束')
+        try:
+            self.queue.put_nowait((monotonic(), pcm))
+        except asyncio.QueueFull:
+            self._report(None, True)
+            raise RuntimeError('语音识别上行持续积压，已停止采集以免语音错位') from None
+
+    def _report(self, elapsed, stalled):
+        from jshi.voice.timing import report_safely
+        report_safely(self.report, 'phone_consumer_delay', {
+            'operation': 'asr_send_audio', 'elapsed_ms': None if elapsed is None else round(elapsed * 1000),
+            'queue_size': self.queue.qsize(), 'stalled': stalled})
+
+    async def _send(self):
+        while True:
+            received, pcm = await self.queue.get()
+            try:
+                if pcm is None:
+                    return
+                started = monotonic()
+                try:
+                    remaining = 4 - (started - received)
+                    if remaining <= 0:
+                        raise TimeoutError
+                    async with asyncio.timeout(remaining):
+                        await self.session.send_audio(pcm)
+                except TimeoutError:
+                    self._report(monotonic() - received, True)
+                    raise RuntimeError('语音识别上行超时，采集已停止') from None
+                if monotonic() - started >= .2:
+                    self._report(monotonic() - started, False)
+            finally:
+                self.queue.task_done()
+
+    async def drain(self):
+        # Wait for the final in-flight frame before calling ASR.finish().
+        # The queue may be full and the sender may already have failed.
+        if not self.task.done():
+            drained = asyncio.create_task(self.queue.join())
+            try:
+                await asyncio.wait((self.task, drained), return_when=asyncio.FIRST_COMPLETED)
+                if not self.task.done():
+                    self.queue.put_nowait((monotonic(), None))
+            finally:
+                drained.cancel()
+                await asyncio.gather(drained, return_exceptions=True)
+        await self.task
+
+    async def close(self):
+        self.task.cancel()
+        await asyncio.gather(self.task, return_exceptions=True)
 
 
 class Peripheral:
@@ -30,11 +98,15 @@ class Peripheral:
         self.playback = playback
         self.display_activity = False
         self.stopping = False
+        self.report = None
+        self.consumer_stage = ''
+        self.consumer_since = None
 
-    async def attach(self, session, controller, *, handset_control=False):
+    async def attach(self, session, controller, *, handset_control=False, report=None):
         if self.socket.closed or self.session is not None:
             raise RuntimeError('手机来源暂不可用，请重新选择')
         self.session, self.controller = session, controller
+        self.report = report
         self.stopping = False
         self.reference_frames = 0
         self.queue = asyncio.Queue(maxsize=12)
@@ -92,8 +164,29 @@ class Peripheral:
                 await self.socket.send_json({'type':'standby'})
 
     async def messages(self):
-        while (message := await self.queue.get()) is not None:
-            yield message
+        session, queue = self.session, self.queue
+        while (message := await queue.get()) is not None:
+            if self.session is not session:
+                return
+            self.consumer_since = monotonic()
+            self.consumer_stage = 'pcm' if message.type == WSMsgType.BINARY else 'control'
+            try:
+                yield message
+            finally:
+                if self.session is session:
+                    self._report_delay(queue, False)
+                    self.consumer_since = None
+                    self.consumer_stage = ''
+
+    def _report_delay(self, queue, stalled):
+        if not self.report:
+            return
+        elapsed = round((monotonic() - self.consumer_since) * 1000) if self.consumer_since is not None else None
+        if stalled or (elapsed is not None and elapsed >= 200):
+            from jshi.voice.timing import report_safely
+            report_safely(self.report, 'phone_consumer_delay', {
+                'operation': self.consumer_stage or 'idle', 'elapsed_ms': elapsed,
+                'queue_size': queue.qsize(), 'stalled': stalled})
 
     async def camera(self, enabled):
         self.camera_token = token_urlsafe(24) if enabled else ''
@@ -199,6 +292,7 @@ class Peripheral:
                     await asyncio.wait_for(queue.put(item), DRAIN_TIMEOUT_SECONDS)
                 except TimeoutError:
                     if self.session is session and session.accepting and not self.stopping:
+                        self._report_delay(queue, True)
                         logging.getLogger(__name__).warning(
                             'Phone capture queue stalled: depth=%d timeout=%.2fs', queue.qsize(), DRAIN_TIMEOUT_SECONDS)
                         await self.lost('手机声音传输积压，本次采集已停止')
@@ -217,6 +311,9 @@ class Peripheral:
         if self.session is not session:
             return
         self.session = None
+        self.report = None
+        self.consumer_since = None
+        self.consumer_stage = ''
         self.audio_ready = False
         self.display_activity = False
         self.echo = None

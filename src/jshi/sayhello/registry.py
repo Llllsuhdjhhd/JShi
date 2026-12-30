@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+from dataclasses import replace
 import json
 from pathlib import Path
 import sqlite3
@@ -280,6 +281,13 @@ class SayHelloRegistry:
                     # a playback receipt or re-target an existing revision on replay.
                     return self._row_to_opp(existing)
                 version_changed = incoming_ver > existing_ver
+                if opp.source_kind == SourceKind.WATCH and not version_changed:
+                    # Reprojecting a field row at playback must not turn a
+                    # private reminder into an open invitation for the scene.
+                    if existing["privacy"] == PrivacyLevel.SENSITIVE.value:
+                        opp = replace(opp, privacy=PrivacyLevel.SENSITIVE)
+                    if existing["target_object_id"] and existing["target_object_id"] != opp.target_object_id:
+                        opp = replace(opp, target_object_id=existing["target_object_id"])
                 reset = version_changed or opp.state == OpportunityState.RESOLVED
                 next_state = opp.state.value
                 if not reset:

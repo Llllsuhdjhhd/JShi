@@ -225,6 +225,16 @@ def dedupe_recent_tool_entries(
     return in_use + kept
 
 
+def refers_to_prior_task(query: str, purpose: str) -> bool:
+    """Recognize explicit task follow-ups or a topic match without closing old work."""
+    if re.search(r'有结果|查到|查得|还在查|还在办|进展|进度|继续查|'
+                 r'(?:之前|上次|那[个件项]|刚才).{0,8}(?:任务|委托|要办|让你|请你)|'
+                 r'(?:任务|委托|事项|办得|查得).{0,6}(?:怎么样|咋样|还缺|待补|继续|完成)', query):
+        return True
+    terms = topic_terms(query)
+    return bool(terms and _topic_match(terms & topic_terms(purpose), min(RELEVANT_MIN_TERMS, len(terms))))
+
+
 def select_tool_related_entries(
     entries: Sequence[Mapping[str, Any]],
     *,
@@ -249,6 +259,14 @@ def select_tool_related_entries(
     for raw in entries:
         item = dict(raw)
         if item.get("section") == "in_use":
+            # Waiting for clarification has no executing job. Old intakes
+            # remain resumable and required deliveries are reinserted by ID.
+            if (item.get("status") == '待补信息'
+                    and isinstance(item.get("updated_at"), datetime)
+                    and (now - item["updated_at"]).total_seconds() > UNCONSUMED_TTL_S
+                    and not refers_to_prior_task(query, ' '.join(
+                        [item.get('need') or '', *item.get('waiting_for', ()), *item.get('work_needs', ())]))):
+                continue
             active.append(item)
             continue
         if item.get("section") != "recent":

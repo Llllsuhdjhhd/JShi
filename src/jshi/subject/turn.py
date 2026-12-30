@@ -585,13 +585,36 @@ class SubjectTurnMixin:
     def _turn_think(self, turn: Turn):
         subject_id = turn.subject_id
         # 阶段⑤ 认知活动（一次调用；不执行同轮补召回）
-        # 流式中途不早开口：等整份 response_plan 齐了，再在写场前把语言+动作合成一条交付，
-        # 避免口头先出、动作拖到写场后另起一行。
+        # 语音可先交付不受后续校订影响的完整句。动作和最终计划仍只提交一次。
         turn.silent_operation = bool(turn.envelope and any(call.get('silent_operation') for call in turn.envelope.jev_calls))
         from jshi.voice.name_spelling import spelling_recipient
         from jshi.recognition.acquaintance import acquaintance_store
         person = spelling_recipient(turn.envelope)
         spelling = acquaintance_store(self).spelling_options(subject_id, person) if person else ()
+        from jshi.voice.speech_stream import current_main_speech
+        feed = current_main_speech() if turn.on_verbal is not None else None
+        refs = (turn.current.question_snapshot or {}).get('refs')
+        on_reply = turn.deliver_verbal if turn.on_verbal and not (spelling or refs) else None
+        if feed is not None:
+            def safe_prefix(text):
+                # A later spelling question can change the opening vocative as
+                # well as the question. Hold both until apply_question has run.
+                if (spelling or refs) and ('?' in text or '？' in text):
+                    return False
+                if spelling:
+                    words = turn.code_restore(text) if turn.code_restore else text
+                    if words.lstrip().startswith(tuple(spelling)):
+                        return False
+                return not turn.silent_operation
+
+            feed.guard = safe_prefix
+
+            def preview(text):
+                # Only the current persona protocol strips legacy question_update.
+                # Whole-plan callbacks without a feed still need the original check.
+                if safe_prefix(text) and (not refs or feed.first and turn.current.situation_snapshot is not None):
+                    turn.deliver_verbal(text)
+            on_reply = preview
 
         turn.phase('cognition')
         snap = turn.current.situation_snapshot or {}
@@ -602,8 +625,7 @@ class SubjectTurnMixin:
                                        turn.text, base=snap.get('revision')):
             turn.response, turn.working_recalled = self._cognize(
                 subject_id, turn.activity, turn.current, turn.perception, clock=turn.clock,
-                on_reply=turn.deliver_verbal if turn.on_verbal is not None and not spelling and not
-                    (turn.current.question_snapshot or {}).get('refs') else None,
+                on_reply=on_reply,
             )
         tool_ids = dict(turn.current.tool_codes)
         if turn.response.tool_intent is not None:

@@ -6,6 +6,7 @@ import json
 import re
 
 from jshi.models.base import iter_top_level_json_values
+from .delivery import sentence_ends
 from .interaction import unverified_record_claim
 
 _SPEECH_KEYS = {'front', 'preparation', 'reply'}
@@ -28,15 +29,43 @@ def spoken_in(text):
     return _from_partial(text)
 
 
-def consume_spoken(chunks, on_spoken, feed=None):
+def _recall_plan(raw):
+    """A closed top-level plan only. It permits no delivery or memory writes."""
+    from .jev_combined import expand_preparation
+    from .jev_serial import preparation_schema, validate
+    start = raw.find('{')
+    if start < 0 or raw[:start].strip().lower() not in ('', '```', '```json'):
+        return None
+    fields = dict(iter_top_level_json_values(iter((raw,))))
+    if 'preparation' not in fields:
+        return None
+    for name, allowed in (('route', ('prepare',)), ('interaction', ('direct',)),
+                          ('control', ('keep', 'redirect')), ('utterance_complete', ('complete',))):
+        if name in fields and json.loads(fields[name]) not in allowed:
+            return None
+    if 'pending_refs' in fields and json.loads(fields['pending_refs']):
+        return None
+    plan = expand_preparation(json.loads(fields['preparation']))
+    if not isinstance(plan, dict) or plan.get('route') != 'main' or plan.get('recall_memory') is not True:
+        return None
     try:
-        return _consume(chunks, on_spoken, feed)
+        validate(plan, preparation_schema(embedded=True))
+    except ValueError:
+        return None
+    if not plan['reply'].strip():
+        return plan['recall_query'].strip()
+    return None
+
+
+def consume_spoken(chunks, on_spoken, feed=None, *, combined_compact=None, on_recall=None):
+    try:
+        return _consume(chunks, on_spoken, feed, combined_compact, on_recall)
     finally:
         if feed:
             feed.close()
 
 
-def _consume(chunks, on_spoken, feed):
+def _consume(chunks, on_spoken, feed, combined_compact, on_recall=None):
     """Read the stream. Call on_spoken once with a non-empty sentence, and return the full text."""
     parts = []
     fired = False
@@ -47,6 +76,21 @@ def _consume(chunks, on_spoken, feed):
         if fired or on_spoken is None:
             continue
         raw = ''.join(parts)
+        if combined_compact is not None:
+            from .jev_combined import early_reply
+            spoken = early_reply(raw, compact=combined_compact)
+            if spoken is None:
+                continue
+            fired = True
+            if spoken:
+                on_spoken(spoken)
+            elif on_recall is not None:
+                # early_reply waits for the whole preparation value, including
+                # the final query. Leave the rest of JEV and the audio untouched.
+                query = _recall_plan(raw)
+                if query is not None:
+                    on_recall(query)
+            continue
         if feed:
             feed.read(raw, on_spoken)
             # The entry feed reads only the actual top-level front. Do not let
@@ -230,14 +274,19 @@ def _speech_offset(raw, quick):
     reply = None
     for key, offset in _members(raw, pos):
         if key == gate:
-            if not raw.startswith(expected, offset):
+            if (permitted and not quick) or not raw.startswith(expected, offset):
                 return None
             permitted = True
-        elif key == 'reply' and raw[offset:offset+1] == '"':
-            reply = offset
-        if permitted and reply is not None:
+        elif key == 'reply':
+            if raw[offset:offset+1] == '"':
+                if reply is not None and not quick:
+                    return None
+                reply = offset
+            elif not quick:
+                return None
+        if quick and permitted and reply is not None:
             return reply
-    return None
+    return reply if permitted else None
 
 
 class SentenceFeed:
@@ -250,17 +299,33 @@ class SentenceFeed:
         self.first = self.text = ''
         self.closed = False
         self._offset = None
+        self.guard = None
+        self.held = False
+
+    def resolve(self, spoken):
+        """A reviewed plan may complete the prefix once. Never replay a correction."""
+        if self.closed:
+            return
+        if self.held and self.first and spoken.startswith(self.text):
+            tail = spoken[len(self.text):]
+            self.text = spoken
+            if re.search(r'\w', tail) and not self.loop.is_closed():
+                self.loop.call_soon_threadsafe(self.more.put_nowait, tail)
+        self.held = False
+        self.close()
 
     def close(self):
-        if not self.closed:
+        # A producer reaching EOF must not mark the player complete while the
+        # final reviewed plan still owes it a suffix. resolve('') cancels it.
+        if not self.closed and not self.held:
             self.closed = True
             if self.first and not self.loop.is_closed():
                 self.loop.call_soon_threadsafe(self.more.put_nowait, None)
 
     def read(self, raw, start):
-        if self.closed or not start:
+        if self.closed or self.held or not start:
             return
-        if self._offset is None:
+        if not self.quick or self._offset is None:
             self._offset = _speech_offset(raw, self.quick)
             if self._offset is None:
                 return
@@ -280,6 +345,9 @@ class SentenceFeed:
         value = value.strip() if final else value.lstrip()
         if not value.startswith(self.text):
             self.close()
+            return
+        if not self.quick:
+            self._read_main(value, final, start)
             return
         tail = value[len(self.text):]
         if not final:
@@ -308,4 +376,36 @@ class SentenceFeed:
             elif not self.loop.is_closed():
                 self.loop.call_soon_threadsafe(self.more.put_nowait, tail)
         if final:
+            self.close()
+
+    def _read_main(self, value, final, start):
+        # Providers can coalesce many sentences into one chunk or split a
+        # closing quote across chunks. Check each *cumulative* candidate.
+        offset = len(self.text)
+        tail = value[offset:]
+        ends = list(sentence_ends(tail))
+        if final:
+            ends.append(len(tail))
+        for end in ends:
+            candidate = value[:offset + end].rstrip()
+            extra = candidate[len(self.text):]
+            if not re.search(r'\w', extra):
+                continue
+            allowed = not self.guard or self.guard(candidate)
+            if self.closed:
+                return
+            if not allowed:
+                self.held = True
+                return
+            self.text = candidate
+            if not self.first:
+                self.first = candidate
+                start(candidate)
+            elif not self.loop.is_closed():
+                self.loop.call_soon_threadsafe(self.more.put_nowait, extra)
+        if final:
+            # Keep trailing punctuation for plan matching, but don't send it
+            # on its own to the synthesizer.
+            if self.first:
+                self.text = value
             self.close()

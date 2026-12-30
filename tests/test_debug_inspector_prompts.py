@@ -326,6 +326,54 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     assert states['P10-70.0']['archived'] and not states['P10-75.0']['archived']
 
 
+def test_combined_template_matches_complete_request(monkeypatch):
+    """Check the displayed schema, common prefix and filtered input against one offline call."""
+    monkeypatch.syspath_prepend(str(INSPECTOR))
+    from build import collect_prompts
+    from jshi.models.prompt import build_system, build_user
+    from jshi.voice.jev import VoiceJEV
+    from tests.test_jev_split_modes import Model, entry, preparation
+
+    rows = {row['code']: row for row in collect_prompts(0)[0]}
+    combined = next(v for v in rows['P10-30.0']['otherModes'] if v['label'] == '合并模式')
+    parts = {p['label']: p['text'] for p in combined['parts']}
+    warm = next(v for v in rows['P90-20.0']['otherModes'] if v['label'] == '快思考合并模式')
+    field = {'当前环境场': {k: {} for k in ('所处环境', '现场人物', '关系', '近期经过', '未解疑问')},
+             '环境场版本': 1, '待整理证据': [], '本轮可引用材料': ['I1'],
+             '历史经验': ['仅供主认知'], '近半小时变化': ['较早观察'], '相关人物的以往经验': ['旧档案']}
+    line = {'n': 1, 'who': 'unknown', 'text': '{本轮原话}', 'at': 1800000000000, 'source': 'web_text',
+            'voice_evidence': {'strength': 'unavailable', 'basis': '非声音输入，无声纹证据'}}
+    model = Model([entry(preparation=preparation(),
+                         items=[{'i': 1, 'person': 'unknown', 'certainty': 'unknown', 'why': '无声纹'}])])
+    gate = VoiceJEV(model, mode='combined', fallback_models=[])
+    result = gate.decide_batch('stone', [line], [], {'state': 'completed', 'now': line['at'],
+                                                    '_situation_material': field})
+    assert not result.model_error
+    request, = model.requests
+    assert build_system(request) == parts['带环境场的完整组包 · System']
+    assert build_user(request) == parts['带环境场的完整组包 · User']
+    assert build_system(request).startswith(warm['parts'][0]['text'])
+    assert field['历史经验'] == ['仅供主认知']
+
+
+def test_room_archive_parent_is_separate_from_current_residence(monkeypatch):
+    monkeypatch.syspath_prepend(str(INSPECTOR))
+    from build import collect_prompts
+    from jshi.situation.field_journal import view
+
+    state = {'facts': {}, 'live_space': {'location_status': '已确认', 'recorded_home': '{住宅名}'}}
+    field = view(state, 2000)
+    sample = {key: field[key] for key in ('现场清晰度', '实时现场')}
+    assert sample['实时现场']['空间'] == {'状态': '已确认', '档案归属': '{住宅名}'}
+    rows = {row['code']: row for row in collect_prompts(0)[0]}
+    for code in ('P10-27.0', 'P10-30.0', 'P10-35.0', 'P10-80.0',
+                 'P20-10.0', 'P20-20.0', 'P20-50.0', 'P20-60.0'):
+        row = rows[code]
+        for mode in row['current'] + row.get('otherModes', []):
+            shown, = [p for p in mode['parts'] if p['label'] == 'User · 已确认房间的档案归属']
+            assert shown['optional'] and json.loads(shown['text']) == sample, (code, mode['label'])
+
+
 def test_field_templates_follow_batch_schemas(monkeypatch):
     monkeypatch.syspath_prepend(str(INSPECTOR))
     from build import collect_prompts

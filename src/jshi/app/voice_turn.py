@@ -123,6 +123,7 @@ class VoiceTurnMixin:
             self.reply_input_ids.pop(old_key)
             self.answer_status.pop(old_key, None)
             self.slow_ack_owners.pop(old_key, None)
+            self._main_speech_claims.pop(old_key, None)
         turn = VoiceTurn(envelope, epoch, turn_key, loop, feedback_revision)
         if envelope.wake_context:
             from jshi.situation.field_watches import speech_actions
@@ -142,8 +143,18 @@ class VoiceTurnMixin:
             result, response, selected = await self._run_experience(turn, prepared, preparation_context, plan_ready)
             plan = await self._finish_turn(turn, result, response, selected, plan_ready)
         except BaseException:
+            turn.emitted = True
+            if claim := self._main_speech_claims.get(turn_key):
+                claim['drop'] = True
+                await self._stop_claimed_reply(claim)
             self.slow_work.finish(turn_key, failed=True)
             raise
+        finally:
+            if feed := getattr(turn, 'speech_feed', None):
+                feed.resolve('')
+                feed.guard = None
+            if prior := self._prior_speech(turn_key):
+                self._after_ack_previews.pop(prior.reply_id, None)
         no_output = not turn.emitted or any(c.get('silent_operation') for c in turn.envelope.jev_calls)
         self.slow_work.finish(turn_key, output=no_output)
         return plan
@@ -247,6 +258,8 @@ class VoiceTurnMixin:
             items = tuple(ResponseItem(i.channel, i.text, tuple(t for t in (self.object_of(token) for token in i.target_ids) if t in valid))
                           for i in plan.items if i.channel == "verbal" and i.text.strip()
                           and (not i.target_ids or any(self.object_of(t) in valid for t in i.target_ids))) if plan.mode == "respond" else ()
+            if feed := getattr(turn, 'speech_feed', None):
+                feed.resolve('\n'.join(i.text for i in items))
             def schedule_presentation():
                 task = asyncio.create_task(self._present_slow_plan(turn, actions, items))
                 self.background_tasks.add(task)
@@ -281,6 +294,8 @@ class VoiceTurnMixin:
         key = turn.turn_key
         if self.closed or turn.epoch != self.epoch or key in self.retired_turns:
             return
+        if items:
+            self._yield_ordinary_contact('answer_ready', key)
         if not self._slow_delivery_allowed(key):
             self._hold_slow_delivery(key, 'plan', self._present_slow_plan, turn, actions, items)
             return
@@ -290,6 +305,9 @@ class VoiceTurnMixin:
             if reviewed is None:
                 return
             actions, items = reviewed
+        if not items and (claim := self._main_speech_claims.get(key)):
+            claim['drop'] = True
+            await self._stop_claimed_reply(claim)
         if not items and not actions:
             self.answer_status[key] = 'silent'
             self.slow_work.finish(key, calculation=False)
@@ -468,8 +486,8 @@ class VoiceTurnMixin:
         call = {'ms': 0, 'work_target': work.ref, 'reviewed_work': {work.ref: work.version},
                 'input_ids': list(work.revised_by), 'revision_review': work.revision_review}
         speaker = SpeakerEvidence('work', work.owner, work.recipient, method='work_recipient')
-        if work.delivered and work.waiters:
-            label, _, *identity = next(iter(work.waiters.values()))
+        if work.delivered and work.reply_waiters:
+            label, _, *identity = work.waiters[work.reply_waiters[0]]
             speaker = SpeakerEvidence('work', identity[0] if identity else '', label, method='work_recipient')
         revision = InputEnvelope(self.session_id, 'slow_revision',
                                  (InputPart('text', work.remaining or work.revision_reason or work.question),),
@@ -510,6 +528,7 @@ class VoiceTurnMixin:
             owners.discard(owner)
             if not owners:
                 del self.slow_flush_held[key]
+        self._audio_review_changed.set()
         for key, args in tuple(self.waiting_expressions.items()):
             binding = self.covering_expressions.get(key)
             if not binding:
@@ -542,21 +561,26 @@ class VoiceTurnMixin:
         # grew from a scene cue or another listener's question, using that
         # generic owner as the receipt would leave the real waiters unanswered
         # and schedule the same reply all over again. Wait for explicit targets.
-        uncertain_targets = work.waiters and (
-            speaker.method in {'unassigned_audio', 'voice_scene', 'visual_scene'}
+        uncertain_targets = (
+            work.needs_coverage_review or turn.envelope.overlap
+            or any(u.overlap or u.speaker.object_id != work.owner for u in turn.envelope.current_utterances)
+            or speaker.method in {'unassigned_audio', 'voice_scene', 'visual_scene'}
             or not speaker.object_id or speaker.object_id != work.owner
             or any(not identity or identity[0] != work.owner for _, _, *identity in work.waiters.values()))
         # Completed acknowledgments already have stable receipts. _start_plan
         # can trim their opening now, before the rest of the plan arrives.
         can_continue = prior is None
         if prior:
+            from jshi.voice.wait_ack import remaining_speech
+            if (self._is_waiting_ack(self.reply_epochs.get(prior.reply_id))
+                    and self.delivery.accepts(prior.reply_id) and not uncertain_targets):
+                self._after_ack_previews[prior.reply_id] = (turn, text)
+                return
             can_continue = (prior.state == 'completed' and self._is_waiting_ack(self.reply_epochs.get(prior.reply_id))
                             and prior.object_id == work.owner == turn.envelope.speaker.object_id
-                            and not work.needs_coverage_review and not turn.envelope.overlap
-                            and not any(u.overlap or u.speaker.object_id != work.owner
-                                        for u in turn.envelope.current_utterances))
+                            and remaining_speech(text, prior.snapshot()['played_text'], acknowledgment=True))
         if (self.closed or turn.epoch != self.epoch or turn.turn_key in self.retired_turns
-                or uncertain_targets or not can_continue
+                or uncertain_targets or not can_continue or self.entry_scheduler.schedule.blocks_start()
                 or not self._slow_delivery_allowed(turn.turn_key)
                 or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}):
             if getattr(turn, 'verbal_claim', None) == text:
@@ -564,8 +588,9 @@ class VoiceTurnMixin:
                 turn.verbal_started = False
             return
         feed = getattr(turn, 'speech_feed', None)
-        self._early_main_claim = {'turn_key': turn.turn_key, 'text': text, 'reply_id': '',
-                                  'feed':feed if feed and feed.first == text else None}
+        self._main_speech_claims[turn.turn_key] = {
+            'turn_key': turn.turn_key, 'text': text, 'reply_id': '',
+            'feed': feed if feed and feed.first == text else None}
         targets = () if speaker.method in {'unassigned_audio', 'voice_scene'} else (speaker.object_id,)
         await self._start_main_verbal(turn, (ResponseItem('verbal', text, targets),))
 
@@ -584,9 +609,12 @@ class VoiceTurnMixin:
 
     async def _start_main_verbal(self, turn, items):
         spoken = '\n'.join(i.text for i in items)
-        claim = getattr(self, '_early_main_claim', None)
-        if claim and claim['turn_key'] != turn.turn_key:
-            claim = None
+        claim = self._main_speech_claims.get(turn.turn_key)
+        if claim and (claim.get('drop') or (claim.get('reply_id') not in ('', 'pending')
+                                           and not self._early_delivery_valid(claim))):
+            # Interruptions and TTS failures settle this player. A late final
+            # plan must never resurrect the interrupted text under a new ID.
+            return
         if claim and claim.get('feed') and claim['feed'].text == spoken and (
                 claim.get('reply_id') == 'pending' or self._early_delivery_valid(claim)):
             return
@@ -594,9 +622,10 @@ class VoiceTurnMixin:
             return
         if getattr(turn, 'verbal_claim', None) not in (None, spoken):
             if claim:
-                self._early_main_claim = None
+                self._main_speech_claims.pop(turn.turn_key, None)
                 await self._stop_claimed_reply(claim)
         turn.verbal_claim = spoken
+        self._yield_ordinary_contact('answer_ready', turn.turn_key)
         if not self._slow_delivery_allowed(turn.turn_key):
             self._hold_slow_delivery(turn.turn_key, 'verbal', self._start_main_verbal, turn, items)
             return
@@ -613,6 +642,9 @@ class VoiceTurnMixin:
             if turn.verbal_claim != spoken:
                 return
         work = self.slow_work.by_key[turn.turn_key]
+        if claim and claim.get('drop'):
+            return
+        items = tuple(replace(item, text=self.restore_codes(item.text)) for item in items)
         await self._start_plan(items, work.owner, turn.epoch, turn.turn_key)
 
     def _schedule_waiting_ack(self, turn, preparation_route):
@@ -701,11 +733,14 @@ class VoiceTurnMixin:
             return reviewed, turn.envelope, speaker
         from jshi.voice.speech_stream import SentenceFeed, main_speech
         turn.speech_feed = SentenceFeed(turn.loop)
+        from jshi.memory.early import early_search
+        slot = getattr(self, 'combined_recall', None)
+        search = slot.take(self, turn.envelope) if slot else None
         def experience():
             from jshi.models.call_log import voice_trace
             from jshi.subject.cancellation import generation_scope
             work = self.slow_work.by_key[turn.turn_key]
-            with main_speech(turn.speech_feed), self.process.field_writers.for_matter(self.session_id, work.ref, work.version), voice_trace(
+            with early_search(search), main_speech(turn.speech_feed), self.process.field_writers.for_matter(self.session_id, work.ref, work.version), voice_trace(
                     self.session_id, [u.input_id for u in turn.envelope.current_utterances if u.input_id],
                     turn_key=turn.turn_key), generation_scope(lambda: not self.closed and turn.epoch == self.epoch and turn.turn_key not in self.retired_turns):
                 call = self.process.experience
@@ -715,11 +750,12 @@ class VoiceTurnMixin:
                     args = (self.subject_id, turn.envelope.speaker.object_id, turn.envelope.tool_event_ids)
                 def early_verbal(text):
                     sentence = (text or '').strip()
-                    if (not sentence or getattr(turn, 'verbal_claim', None)
-                            or any(c.get('silent_operation') for c in turn.envelope.jev_calls)
-                            or self.delivery.snapshot().get('state') in {'playing', 'paused', 'queued'}):
+                    if (not sentence or turn.speech_feed.held or getattr(turn, 'verbal_claim', None)
+                            or any(c.get('silent_operation') for c in turn.envelope.jev_calls)):
                         return
                     turn.verbal_claim = sentence
+                    turn.metrics['main_first_sentence_ms'] = round((monotonic() - turn.began) * 1000)
+                    turn.metrics['reply_ready_at_ms'] = time() * 1000
                     def schedule():
                         task = asyncio.create_task(self._begin_early_main(turn, sentence))
                         self.background_tasks.add(task)
@@ -739,6 +775,13 @@ class VoiceTurnMixin:
             return result, self.process.last_model_response, result.selected_tool_ids
 
         result, response, selected = await turn.loop.run_in_executor(self.turn_executor, experience)
+        if any(c.get('mode') == 'combined' for c in turn.envelope.jev_calls):
+            # Starting a speculative read and actually reusing the event search
+            # are different. Do not infer a hit from the formal recall latency.
+            turn.metrics['combined_event_search'] = (
+                'no_handoff' if search is None else
+                'reused' if getattr(search, 'used', False) else 'handed_off_not_used')
+            turn.metrics['combined_embedding_reused'] = bool(getattr(search, 'embedding_used', False))
         return result, response, selected
 
     async def _finish_turn(self, turn, result, response, selected, plan_ready):

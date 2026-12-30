@@ -5,7 +5,7 @@ import json
 import re
 
 from . import field_journal as journal, field_places as places, place_dialogue, place_evidence, place_resolution, place_segments as segments
-from . import place_walkthrough
+from . import place_confirmation, place_walkthrough
 from .field_protocol import speech_clauses
 from .place_read import independent_view
 
@@ -18,6 +18,7 @@ POINTING = (
     '先通读本条所有分句，判断目的地是否已到。提议去看别处、征求同意、假设或仅安排接下来去哪，填{"指向":"计划或邀请"}。'
     '如“我带你去看看另一个展厅，行吗？”只是在邀请，不能截去后半句当成到达。'
     '只问认不认识、看没看到，或只形容明暗、整洁、像什么，填{"指向":"描述或提问"}。只提别处填{"指向":"仅提及"}，其他无指认填{"指向":"无指认"}。'
+    '只交代住宅地址或所在城市、区县（含对地址的简答）选仅提及，保留交谈原意，不绑定取景也不追问是否在眼前。另有明确眼前指认时只摘该分句。'
     '明确说眼前是匠石现在所在、被放置或被带看的场所，即使已经说过、未命名或要求记住，仍选眼前。'
     '同一人连续说明要合起来理解，尤其标有“接续前句”时。逐条只引本条。例如“带你到了一个新的地方”接“这就是放你设备的那间屋子”，前句眼前另一处，后句眼前本处。'
     '要求记住具体场所却指代有歧义时，仅将该句指向填待核，保留要求原话与场所名词。不把转写不清的字猜成“家”或另一处。'
@@ -87,7 +88,7 @@ def prepare(db, subject, session, batch):
         at = row['captured']
         segment = segments.active(db, subject, session, at)
         current = segment and segments.last_view(db, subject, segment['id'], at)
-        if current and at - current['captured'] > 12:
+        if current and at - current['captured'] > place_confirmation.CURRENT_VIEW_SECONDS:
             current = None
         if not speaker:
             # A pending observation may prompt a question, never claim a visit.
@@ -193,6 +194,39 @@ _PURE_RECALL_QUESTION_RE = re.compile(
     r'(?:你还|还)?记得.{0,30}[吗不][？?。！! ]*$'
 )
 _SAME_ROOM_PHRASE_RE = re.compile(r'同一(?:间(?:房间|房|屋子)?|个(?:房间|屋子|地方|空间))')
+_ADDRESS_CLAUSE = re.compile(
+    r'我们?的?(?:老?家里?(?:就|是)?(?:在|位于)|(?:家庭)?(?:地址|住址)(?:是|在)|住在)'
+    r'([^，,。！？!?；;]{2,40})'
+)
+
+
+def _residence_mention(db, row, claim, words):
+    """Address testimony alone cannot select a frame, even when a name was extracted."""
+    quote = claim.get('原话', '').strip()
+    if (not quote or quote not in words or claim.get('指向') not in ('眼前', '待核', '口述住宅', '回答已播问题')
+            or claim.get('住宅') == '离开或否认' or claim.get('关系') not in ('本处', '仅住宅')):
+        return False
+    label = (claim['称呼'] or claim['场所名词']).strip()
+    for match in _ADDRESS_CLAUSE.finditer(words):
+        address = match[1].strip()
+        # The extracted span may only be the city. Do not suppress a
+        # different clause actually naming the room in this utterance.
+        if (not re.search(r'这|那|眼前|镜头|现在|哪|房间|屋子', address)
+                and not re.search(r'(?:这里|这儿|这边|眼前|现在)(?:就|还)?(?:是|在)', quote)
+                and (quote in match[0] or match[0] in quote)
+                and (not label or label in match[0])):
+            return True
+
+    # A district suffix by itself could just as well name a part of a
+    # building. Require a preceding, actually played address question.
+    if (len(label) < 2 or not label.endswith(('区', '县', '市', '省', '镇', '乡'))
+            or label not in quote or not any(c.strip(' ，,。！？!?；;') == label for c in speech_clauses(words).values())):
+        return False
+    previous = db.execute("""select meta from field_inputs where subject=? and session=? and source='交谈陈述'
+        and captured>=? and (captured,id)<(?,?) order by captured desc,id desc limit 1""",
+        (row['subject'], row['session'], row['captured'] - 30, row['captured'], row['id'])).fetchone()
+    question = json.loads(previous['meta']).get('played_words', '') if previous else ''
+    return bool(re.search(r'哪(?:一?个|一)?(?:城市|省|市|区(?!域)|县|镇|乡)|(?:住址|地址|住处|家)在哪', question))
 
 
 def _grounded_in_quote(term, quote):
@@ -452,10 +486,6 @@ def _apply(db, subject, session, row, ctx, claim, committed):
             raise ValueError('仅住宅不应包含房间')
     elif not view:
         raise ValueError('尚无可确认的当前画面')
-    if view and relation != '仅住宅':
-        from .place_gallery import inspectable
-        if not inspectable(db, subject, view['frame']):
-            raise ValueError('这张原图缺少可分辨的背景')
     context = q['context'] if q else {}
     if context.get('kind') == 'alias':
         if relation != '同一处':
@@ -464,9 +494,30 @@ def _apply(db, subject, session, row, ctx, claim, committed):
     if (relation == '另一处' and visit and visit['room'] and not q and view
             and view['captured'] <= visit['confirmed_at']):
         raise ValueError('另一处还没有新的对应画面')
+    corroboration = None
+    direct = state['question']
+    if (scope in ('眼前', '回答已播问题') and not (visit and visit['room'] or context.get('prior'))
+            and not label and noun in ('', '房间', '屋子', '小房间') and claim['住宅'] == '沿用'
+            and (relation == '同一处' or relation == '本处' and (
+                direct and 'proposed_room' in direct['context']
+                or not direct and place_confirmation._affirmed(words, quote, direct=False)))):
+        if direct and _pending(db, row, speaker, segment) != direct:
+            raise ValueError('已播问题的原件或上下文已变更')
+        if not meta.get('more_speech') and not state.get('walk'):
+            corroboration = place_confirmation.verify(
+                db, subject, session, segment, speaker, at, direct, words, quote)
+        if not corroboration:
+            raise ValueError('缺少此前确认的房间')
+        # Promote only the matching original, never an intervening quick-look
+        # frame or a different angle chosen by the background organizer.
+        view, q, relation = corroboration[1], direct, '同一处'
+    if view and relation != '仅住宅':
+        from .place_gallery import inspectable
+        if not inspectable(db, subject, view['frame']):
+            raise ValueError('这张原图缺少可分辨的背景')
     if relation == '本处' and not (noun or label):
         raise ValueError('未说明场所概念')
-    if relation == '同一处' and not (visit and visit['room'] or context.get('prior')):
+    if relation == '同一处' and not (visit and visit['room'] or context.get('prior') or corroboration):
         raise ValueError('缺少此前确认的房间')
     if not q and meta.get('more_speech') and not noun and not home and relation != '另一处':
         raise ValueError('等待完整发言')
@@ -476,7 +527,8 @@ def _apply(db, subject, session, row, ctx, claim, committed):
                         visit=visit, segment=segment, question=q, view=view, stated_home=home,
                         room_stated=relation != '仅住宅', other=relation == '另一处',
                         choice='same' if relation == '同一处' else '', label=label, naming=naming,
-                        repeated=True, explicit=True, category=noun or '房间', walk=walk, infer_home=claim['住宅'] == '沿用')
+                        repeated=True, explicit=True, category=noun or '房间', walk=walk, infer_home=claim['住宅'] == '沿用',
+                        corroboration=corroboration)
     result = db.execute('select target from field_place_statements where input_id=?', (ident,)).fetchone()
     if not result:
         raise ValueError('地点归属有冲突')
@@ -540,9 +592,14 @@ def commit(db, subject, session, batch, ctx, claims):
             claim.update(称呼='', 称呼作用='无')
         decision = dict(scope=claim['指向'], quote=claim.get('原话',''), naming=claim.get('称呼作用','无'))
         words_text = journal.speaker_words(row).strip()
+        if _residence_mention(db, row, claim, words_text):
+            decision.update(scope='仅提及', reason='住宅地址', naming='无')
+            claim['指向'] = '仅提及'
         if (claim['指向'] in ('回指', '眼前', '待核')
                 and _PURE_RECALL_QUESTION_RE.search(words_text)
-                and not re.search(r'这[里儿边]是|现在在|已经到', words_text)):
+                and not re.search(r'这[里儿边]是|现在在|已经到', words_text)
+                and not (claim.get('关系') == '同一处' and place_confirmation._affirmed(
+                    words_text, decision['quote'], direct=bool(ctx.speakers[key]['question'])))):
             decision.update(scope='无指认', reason='描述或提问')
             claim['指向'] = '无指认'
         if claim['指向'] in ('指物', '描述或提问', '计划或邀请'):

@@ -241,6 +241,25 @@ class SceneWritingMixin:
             for event_id in ids:
                 self._write_payloads.pop(event_id, None)
 
+    def pending_scene_kind(self, subject_id: str) -> str:
+        """Choose when to compact. Each row is already durable and visible to readers."""
+        with self._write_lock:
+            rows = self.pending_scene.snapshot(subject_id)
+            if not rows or sum(len(row['text']) for row in rows) >= 6000:
+                return 'priority'  # Avoid accumulating a second 12k writer batch.
+            for row in rows:
+                if ':understanding:' in row['id']:
+                    return 'priority'
+                payload = self._write_payloads.get(row['id'])
+                if payload:
+                    response = payload[3]
+                    if ((response.metadata or {}).get('has_previous_correction')
+                            or response.memory_ratings.previous_correction or response.watch_updates
+                            or response.field_feedback or response.question_update or response.tool_intent
+                            or response.tool_handling or response.tool_consumed or response.response_plan.unsaid):
+                        return 'priority'
+            return 'receipts' if all(row['id'].startswith('played:') for row in rows) else 'ordinary'
+
     def _flush_pending_scene(self, subject_id: str) -> bool:
         # Drain the snapshot present on entry. New arrivals belong to the next
         # job, so a busy microphone cannot keep this worker running forever.

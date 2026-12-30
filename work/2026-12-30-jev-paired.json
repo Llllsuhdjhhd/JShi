@@ -1,0 +1,1976 @@
+{
+  "model": "mlx-community/Qwen4-35B-A3B-4bit",
+  "seed": 73,
+  "budget_s": 40.0,
+  "options": {
+    "enable_thinking": false,
+    "temperature": 0,
+    "max_tokens": 1200
+  },
+  "summary": {
+    "split": {
+      "total": 22,
+      "correct": 6,
+      "accuracy": 0.2727,
+      "route_correct": 6,
+      "errors": 9,
+      "over_default_budget_count": 15,
+      "calls_over_default_budget": 13,
+      "length_stops": 5,
+      "calls": 29,
+      "calls_by_purpose": {
+        "voice_jev_entry": 26,
+        "voice_jev_handoff": 3
+      },
+      "prompt_tokens": 150127,
+      "completion_tokens": 19090,
+      "waiting": 0,
+      "mean_ms": 11114.8,
+      "median_ms": 9942.1,
+      "p95_ms": 16065.1
+    },
+    "combined": {
+      "total": 22,
+      "correct": 12,
+      "accuracy": 0.5455,
+      "route_correct": 14,
+      "errors": 1,
+      "over_default_budget_count": 9,
+      "calls_over_default_budget": 8,
+      "length_stops": 1,
+      "calls": 26,
+      "calls_by_purpose": {
+        "voice_jev": 26
+      },
+      "prompt_tokens": 91063,
+      "completion_tokens": 11666,
+      "waiting": 0,
+      "mean_ms": 6898.8,
+      "median_ms": 4689.3,
+      "p95_ms": 14809.6
+    }
+  },
+  "paired": {
+    "correct": {
+      "neither": 8,
+      "combined_only": 8,
+      "split_only": 2,
+      "both": 4
+    },
+    "error_free_pairs": 13,
+    "error_free_correct": {
+      "split": 6,
+      "combined": 6
+    },
+    "combined_faster": 11,
+    "median_split_minus_combined_ms": 4074.4
+  },
+  "verification": {
+    "start": "2026-12-30 20:06:04,000",
+    "end": "2026-12-30 20:12:48,999",
+    "checked_calls": 58,
+    "warmup_calls": 3,
+    "summary": {
+      "split": {
+        "total": 22,
+        "route_correct": 6,
+        "correct": 6,
+        "errors": 9,
+        "median_ms": 9942.1,
+        "mean_ms": 11114.8,
+        "p95_ms": 16065.1,
+        "calls": 29,
+        "over_default_budget_count": 15,
+        "calls_over_default_budget": 13,
+        "prompt_tokens": 150127,
+        "completion_tokens": 19090,
+        "cached_tokens": 150098,
+        "server_over_8s": 13,
+        "mean_first_token_ms": 317.8,
+        "max_abs_client_minus_server_ms": 2.8,
+        "correct_and_within_8s": 1,
+        "labels": {
+          "route": 22,
+          "control": 1,
+          "image": 3,
+          "recall": 4
+        },
+        "cache_rate": 0.999807
+      },
+      "combined": {
+        "total": 22,
+        "route_correct": 14,
+        "correct": 12,
+        "errors": 1,
+        "median_ms": 4689.3,
+        "mean_ms": 6898.8,
+        "p95_ms": 14809.6,
+        "calls": 26,
+        "over_default_budget_count": 9,
+        "calls_over_default_budget": 8,
+        "prompt_tokens": 91063,
+        "completion_tokens": 11666,
+        "cached_tokens": 82325,
+        "server_over_8s": 8,
+        "mean_first_token_ms": 461.8,
+        "max_abs_client_minus_server_ms": 2.5,
+        "correct_and_within_8s": 8,
+        "labels": {
+          "route": 22,
+          "control": 1,
+          "image": 3,
+          "recall": 4
+        },
+        "cache_rate": 0.904044
+      }
+    },
+    "correct_pairs": {
+      "neither": 8,
+      "combined_only": 8,
+      "split_only": 2,
+      "both": 4
+    }
+  },
+  "trials": [
+    {
+      "mode": "split",
+      "id": "b3",
+      "expected": {
+        "route": "background"
+      },
+      "actual": {
+        "route": "background",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 14354.0,
+      "error": true,
+      "correct": false,
+      "mismatches": [],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5496,
+          "completion_tokens": 554,
+          "finish": "stop",
+          "http_ms": 7333.1
+        },
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5496,
+          "completion_tokens": 554,
+          "finish": "stop",
+          "http_ms": 7006.9
+        }
+      ],
+      "checks": [
+        {
+          "stage": "voice_jev_entry",
+          "status": "retried",
+          "error_kind": "output_json"
+        },
+        {
+          "stage": "voice_jev_entry",
+          "status": "failed",
+          "error_kind": "output_json"
+        }
+      ]
+    },
+    {
+      "mode": "combined",
+      "id": "b3",
+      "expected": {
+        "route": "background"
+      },
+      "actual": {
+        "route": "background",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 14809.6,
+      "error": true,
+      "correct": false,
+      "mismatches": [],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3394,
+          "completion_tokens": 523,
+          "finish": "stop",
+          "http_ms": 6586.2
+        },
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3440,
+          "completion_tokens": 539,
+          "finish": "stop",
+          "http_ms": 8221.3
+        }
+      ],
+      "checks": [
+        {
+          "stage": "voice_jev",
+          "status": "retried",
+          "error_kind": "output_json"
+        },
+        {
+          "stage": "voice_jev",
+          "status": "failed",
+          "error_kind": "output_json"
+        }
+      ]
+    },
+    {
+      "mode": "split",
+      "id": "w3",
+      "expected": {
+        "route": "wait"
+      },
+      "actual": {
+        "route": "background",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 7071.9,
+      "error": false,
+      "correct": false,
+      "mismatches": [
+        "route"
+      ],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5624,
+          "completion_tokens": 542,
+          "finish": "stop",
+          "http_ms": 7071.1
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "combined",
+      "id": "w3",
+      "expected": {
+        "route": "wait"
+      },
+      "actual": {
+        "route": "background",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 3202.8,
+      "error": false,
+      "correct": false,
+      "mismatches": [
+        "route"
+      ],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3522,
+          "completion_tokens": 242,
+          "finish": "stop",
+          "http_ms": 3202.0
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "split",
+      "id": "a3",
+      "expected": {
+        "route": "main"
+      },
+      "actual": {
+        "route": "background",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 30668.0,
+      "error": true,
+      "correct": false,
+      "mismatches": [
+        "route"
+      ],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5550,
+          "completion_tokens": 1200,
+          "finish": "length",
+          "http_ms": 15200.1
+        },
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5550,
+          "completion_tokens": 1200,
+          "finish": "length",
+          "http_ms": 15466.7
+        }
+      ],
+      "checks": [
+        {
+          "stage": "voice_jev_entry",
+          "status": "retried",
+          "error_kind": "output_json"
+        },
+        {
+          "stage": "voice_jev_entry",
+          "status": "failed",
+          "error_kind": "output_json"
+        }
+      ]
+    },
+    {
+      "mode": "combined",
+      "id": "a3",
+      "expected": {
+        "route": "main"
+      },
+      "actual": {
+        "route": "self_reply",
+        "control": "keep",
+        "level": 3,
+        "recall": false,
+        "image": "omit"
+      },
+      "ms": 4121.8,
+      "error": false,
+      "correct": false,
+      "mismatches": [
+        "route"
+      ],
+      "direct": true,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3448,
+          "completion_tokens": 301,
+          "finish": "stop",
+          "http_ms": 4119.7
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "split",
+      "id": "b2",
+      "expected": {
+        "route": "background"
+      },
+      "actual": {
+        "route": "background",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 13195.1,
+      "error": true,
+      "correct": false,
+      "mismatches": [],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5500,
+          "completion_tokens": 505,
+          "finish": "stop",
+          "http_ms": 6744.2
+        },
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5500,
+          "completion_tokens": 505,
+          "finish": "stop",
+          "http_ms": 6449.1
+        }
+      ],
+      "checks": [
+        {
+          "stage": "voice_jev_entry",
+          "status": "retried",
+          "error_kind": "output_json"
+        },
+        {
+          "stage": "voice_jev_entry",
+          "status": "failed",
+          "error_kind": "output_json"
+        }
+      ]
+    },
+    {
+      "mode": "combined",
+      "id": "b2",
+      "expected": {
+        "route": "background"
+      },
+      "actual": {
+        "route": "background",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 1866.8,
+      "error": false,
+      "correct": true,
+      "mismatches": [],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3398,
+          "completion_tokens": 124,
+          "finish": "stop",
+          "http_ms": 1865.8
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "split",
+      "id": "g1",
+      "expected": {
+        "route": "self_reply"
+      },
+      "actual": {
+        "route": "background",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 6782.3,
+      "error": true,
+      "correct": false,
+      "mismatches": [
+        "route"
+      ],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5742,
+          "completion_tokens": 517,
+          "finish": "stop",
+          "http_ms": 6780.5
+        }
+      ],
+      "checks": [
+        {
+          "stage": "identity",
+          "status": "failed",
+          "error_kind": "identity"
+        }
+      ]
+    },
+    {
+      "mode": "combined",
+      "id": "g1",
+      "expected": {
+        "route": "self_reply"
+      },
+      "actual": {
+        "route": "self_reply",
+        "control": "keep",
+        "level": 3,
+        "recall": false,
+        "image": "omit"
+      },
+      "ms": 6301.6,
+      "error": false,
+      "correct": true,
+      "mismatches": [],
+      "direct": true,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3569,
+          "completion_tokens": 495,
+          "finish": "stop",
+          "http_ms": 6299.6
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "split",
+      "id": "a2",
+      "expected": {
+        "route": "main"
+      },
+      "actual": {
+        "route": "background",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 10741.9,
+      "error": true,
+      "correct": false,
+      "mismatches": [
+        "route"
+      ],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5503,
+          "completion_tokens": 837,
+          "finish": "stop",
+          "http_ms": 10740.6
+        }
+      ],
+      "checks": [
+        {
+          "stage": "voice_jev_entry",
+          "status": "failed",
+          "error_kind": "output_schema"
+        }
+      ]
+    },
+    {
+      "mode": "combined",
+      "id": "a2",
+      "expected": {
+        "route": "main"
+      },
+      "actual": {
+        "route": "main",
+        "control": "keep",
+        "level": 2,
+        "recall": false,
+        "image": "omit"
+      },
+      "ms": 8207.6,
+      "error": false,
+      "correct": true,
+      "mismatches": [],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3401,
+          "completion_tokens": 656,
+          "finish": "stop",
+          "http_ms": 8205.6
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "split",
+      "id": "c1",
+      "expected": {
+        "route": "main",
+        "control": "redirect"
+      },
+      "actual": {
+        "route": "main",
+        "control": "redirect",
+        "level": 3,
+        "recall": false,
+        "image": "omit"
+      },
+      "ms": 16065.1,
+      "error": false,
+      "correct": true,
+      "mismatches": [],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5627,
+          "completion_tokens": 1200,
+          "finish": "length",
+          "http_ms": 15249.0
+        },
+        {
+          "purpose": "voice_jev_handoff",
+          "prompt_tokens": 1578,
+          "completion_tokens": 45,
+          "finish": "stop",
+          "http_ms": 813.4
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "combined",
+      "id": "c1",
+      "expected": {
+        "route": "main",
+        "control": "redirect"
+      },
+      "actual": {
+        "route": "main",
+        "control": "keep",
+        "level": 1,
+        "recall": false,
+        "image": "omit"
+      },
+      "ms": 3754.2,
+      "error": false,
+      "correct": false,
+      "mismatches": [
+        "control"
+      ],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3525,
+          "completion_tokens": 289,
+          "finish": "stop",
+          "http_ms": 3752.2
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "combined",
+      "id": "v1",
+      "expected": {
+        "route": "main",
+        "image": "include"
+      },
+      "actual": {
+        "route": "main",
+        "control": "keep",
+        "level": 1,
+        "recall": false,
+        "image": "include"
+      },
+      "ms": 2648.3,
+      "error": false,
+      "correct": true,
+      "mismatches": [],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3583,
+          "completion_tokens": 195,
+          "finish": "stop",
+          "http_ms": 2646.4
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "split",
+      "id": "v1",
+      "expected": {
+        "route": "main",
+        "image": "include"
+      },
+      "actual": {
+        "route": "main",
+        "control": "keep",
+        "level": 3,
+        "recall": false,
+        "image": "include"
+      },
+      "ms": 11645.5,
+      "error": false,
+      "correct": true,
+      "mismatches": [],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5685,
+          "completion_tokens": 857,
+          "finish": "stop",
+          "http_ms": 10771.0
+        },
+        {
+          "purpose": "voice_jev_handoff",
+          "prompt_tokens": 1636,
+          "completion_tokens": 52,
+          "finish": "stop",
+          "http_ms": 872.0
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "combined",
+      "id": "v2",
+      "expected": {
+        "route": "main",
+        "image": "include"
+      },
+      "actual": {
+        "route": "background",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 10215.4,
+      "error": false,
+      "correct": false,
+      "mismatches": [
+        "route",
+        "image"
+      ],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3592,
+          "completion_tokens": 829,
+          "finish": "stop",
+          "http_ms": 10213.5
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "split",
+      "id": "v2",
+      "expected": {
+        "route": "main",
+        "image": "include"
+      },
+      "actual": {
+        "route": "background",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 10717.9,
+      "error": true,
+      "correct": false,
+      "mismatches": [
+        "route",
+        "image"
+      ],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5694,
+          "completion_tokens": 851,
+          "finish": "stop",
+          "http_ms": 10715.9
+        }
+      ],
+      "checks": [
+        {
+          "stage": "identity",
+          "status": "failed",
+          "error_kind": "identity"
+        }
+      ]
+    },
+    {
+      "mode": "combined",
+      "id": "b1",
+      "expected": {
+        "route": "background"
+      },
+      "actual": {
+        "route": "background",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 5256.8,
+      "error": false,
+      "correct": true,
+      "mismatches": [],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3396,
+          "completion_tokens": 417,
+          "finish": "stop",
+          "http_ms": 5255.6
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "split",
+      "id": "b1",
+      "expected": {
+        "route": "background"
+      },
+      "actual": {
+        "route": "background",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 8378.1,
+      "error": false,
+      "correct": true,
+      "mismatches": [],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5498,
+          "completion_tokens": 656,
+          "finish": "stop",
+          "http_ms": 8376.6
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "combined",
+      "id": "m1",
+      "expected": {
+        "route": "main",
+        "recall": true
+      },
+      "actual": {
+        "route": "main",
+        "control": "keep",
+        "level": 2,
+        "recall": true,
+        "image": "include"
+      },
+      "ms": 3779.0,
+      "error": false,
+      "correct": true,
+      "mismatches": [],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3451,
+          "completion_tokens": 291,
+          "finish": "stop",
+          "http_ms": 3776.5
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "split",
+      "id": "m1",
+      "expected": {
+        "route": "main",
+        "recall": true
+      },
+      "actual": {
+        "route": "main",
+        "control": "keep",
+        "level": 2,
+        "recall": true,
+        "image": "omit"
+      },
+      "ms": 3187.4,
+      "error": false,
+      "correct": true,
+      "mismatches": [],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5553,
+          "completion_tokens": 155,
+          "finish": "stop",
+          "http_ms": 2239.2
+        },
+        {
+          "purpose": "voice_jev_handoff",
+          "prompt_tokens": 1640,
+          "completion_tokens": 57,
+          "finish": "stop",
+          "http_ms": 946.0
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "combined",
+      "id": "m3",
+      "expected": {
+        "route": "main",
+        "recall": true
+      },
+      "actual": {
+        "route": "main",
+        "control": "keep",
+        "level": 2,
+        "recall": true,
+        "image": "omit"
+      },
+      "ms": 2750.3,
+      "error": false,
+      "correct": true,
+      "mismatches": [],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3582,
+          "completion_tokens": 204,
+          "finish": "stop",
+          "http_ms": 2748.3
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "split",
+      "id": "m3",
+      "expected": {
+        "route": "main",
+        "recall": true
+      },
+      "actual": {
+        "route": "wait",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 9166.4,
+      "error": false,
+      "correct": false,
+      "mismatches": [
+        "route",
+        "recall"
+      ],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5684,
+          "completion_tokens": 720,
+          "finish": "stop",
+          "http_ms": 9164.6
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "split",
+      "id": "g3",
+      "expected": {
+        "route": "self_reply"
+      },
+      "actual": {
+        "route": "self_reply",
+        "control": "keep",
+        "level": 3,
+        "recall": false,
+        "image": "omit"
+      },
+      "ms": 8712.0,
+      "error": false,
+      "correct": true,
+      "mismatches": [],
+      "direct": true,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5492,
+          "completion_tokens": 684,
+          "finish": "stop",
+          "http_ms": 8710.3
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "combined",
+      "id": "g3",
+      "expected": {
+        "route": "self_reply"
+      },
+      "actual": {
+        "route": "self_reply",
+        "control": "keep",
+        "level": 3,
+        "recall": false,
+        "image": "omit"
+      },
+      "ms": 2172.6,
+      "error": false,
+      "correct": true,
+      "mismatches": [],
+      "direct": true,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3390,
+          "completion_tokens": 154,
+          "finish": "stop",
+          "http_ms": 2170.9
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "split",
+      "id": "g5",
+      "expected": {
+        "route": "self_reply"
+      },
+      "actual": {
+        "route": "self_reply",
+        "control": "keep",
+        "level": 3,
+        "recall": false,
+        "image": "omit"
+      },
+      "ms": 15033.2,
+      "error": false,
+      "correct": true,
+      "mismatches": [],
+      "direct": true,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5642,
+          "completion_tokens": 1200,
+          "finish": "length",
+          "http_ms": 15031.2
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "combined",
+      "id": "g5",
+      "expected": {
+        "route": "self_reply"
+      },
+      "actual": {
+        "route": "background",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 12571.6,
+      "error": false,
+      "correct": false,
+      "mismatches": [
+        "route"
+      ],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3540,
+          "completion_tokens": 1022,
+          "finish": "stop",
+          "http_ms": 12568.8
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "split",
+      "id": "v3",
+      "expected": {
+        "route": "main",
+        "image": "include"
+      },
+      "actual": {
+        "route": "background",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 7827.5,
+      "error": true,
+      "correct": false,
+      "mismatches": [
+        "route",
+        "image"
+      ],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5620,
+          "completion_tokens": 611,
+          "finish": "stop",
+          "http_ms": 7825.9
+        }
+      ],
+      "checks": [
+        {
+          "stage": "identity",
+          "status": "failed",
+          "error_kind": "identity"
+        }
+      ]
+    },
+    {
+      "mode": "combined",
+      "id": "v3",
+      "expected": {
+        "route": "main",
+        "image": "include"
+      },
+      "actual": {
+        "route": "main",
+        "control": "keep",
+        "level": 1,
+        "recall": false,
+        "image": "include"
+      },
+      "ms": 4077.0,
+      "error": false,
+      "correct": true,
+      "mismatches": [],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3518,
+          "completion_tokens": 309,
+          "finish": "stop",
+          "http_ms": 4075.1
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "combined",
+      "id": "m4",
+      "expected": {
+        "route": "main",
+        "recall": true
+      },
+      "actual": {
+        "route": "main",
+        "control": "keep",
+        "level": 2,
+        "recall": false,
+        "image": "include"
+      },
+      "ms": 3506.4,
+      "error": false,
+      "correct": false,
+      "mismatches": [
+        "recall"
+      ],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3543,
+          "completion_tokens": 268,
+          "finish": "stop",
+          "http_ms": 3504.3
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "split",
+      "id": "m4",
+      "expected": {
+        "route": "main",
+        "recall": true
+      },
+      "actual": {
+        "route": "background",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 7580.8,
+      "error": false,
+      "correct": false,
+      "mismatches": [
+        "route",
+        "recall"
+      ],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5645,
+          "completion_tokens": 597,
+          "finish": "stop",
+          "http_ms": 7579.1
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "combined",
+      "id": "a1",
+      "expected": {
+        "route": "main"
+      },
+      "actual": {
+        "route": "self_reply",
+        "control": "keep",
+        "level": 3,
+        "recall": false,
+        "image": "omit"
+      },
+      "ms": 8747.4,
+      "error": false,
+      "correct": false,
+      "mismatches": [
+        "route"
+      ],
+      "direct": true,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3531,
+          "completion_tokens": 314,
+          "finish": "stop",
+          "http_ms": 4013.4
+        },
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3577,
+          "completion_tokens": 305,
+          "finish": "stop",
+          "http_ms": 4730.6
+        }
+      ],
+      "checks": [
+        {
+          "stage": "voice_jev",
+          "status": "retried",
+          "error_kind": "output_json"
+        }
+      ]
+    },
+    {
+      "mode": "split",
+      "id": "a1",
+      "expected": {
+        "route": "main"
+      },
+      "actual": {
+        "route": "self_reply",
+        "control": "keep",
+        "level": 3,
+        "recall": false,
+        "image": "omit"
+      },
+      "ms": 7078.1,
+      "error": false,
+      "correct": false,
+      "mismatches": [
+        "route"
+      ],
+      "direct": true,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5633,
+          "completion_tokens": 552,
+          "finish": "stop",
+          "http_ms": 7075.9
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "split",
+      "id": "g4",
+      "expected": {
+        "route": "self_reply"
+      },
+      "actual": {
+        "route": "background",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 10722.3,
+      "error": true,
+      "correct": false,
+      "mismatches": [
+        "route"
+      ],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5644,
+          "completion_tokens": 843,
+          "finish": "stop",
+          "http_ms": 10720.6
+        }
+      ],
+      "checks": [
+        {
+          "stage": "identity",
+          "status": "failed",
+          "error_kind": "identity"
+        }
+      ]
+    },
+    {
+      "mode": "combined",
+      "id": "g4",
+      "expected": {
+        "route": "self_reply"
+      },
+      "actual": {
+        "route": "self_reply",
+        "control": "keep",
+        "level": 3,
+        "recall": false,
+        "image": "omit"
+      },
+      "ms": 23977.6,
+      "error": false,
+      "correct": true,
+      "mismatches": [],
+      "direct": true,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3542,
+          "completion_tokens": 1200,
+          "finish": "length",
+          "http_ms": 14652.7
+        },
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3588,
+          "completion_tokens": 689,
+          "finish": "stop",
+          "http_ms": 9321.7
+        }
+      ],
+      "checks": [
+        {
+          "stage": "voice_jev",
+          "status": "retried",
+          "error_kind": "output_json"
+        }
+      ]
+    },
+    {
+      "mode": "combined",
+      "id": "m2",
+      "expected": {
+        "route": "main",
+        "recall": true
+      },
+      "actual": {
+        "route": "main",
+        "control": "keep",
+        "level": 2,
+        "recall": true,
+        "image": "include"
+      },
+      "ms": 8858.1,
+      "error": false,
+      "correct": true,
+      "mismatches": [],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3524,
+          "completion_tokens": 357,
+          "finish": "stop",
+          "http_ms": 4567.9
+        },
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3570,
+          "completion_tokens": 275,
+          "finish": "stop",
+          "http_ms": 4287.4
+        }
+      ],
+      "checks": [
+        {
+          "stage": "voice_jev",
+          "status": "retried",
+          "error_kind": "output_json"
+        }
+      ]
+    },
+    {
+      "mode": "split",
+      "id": "m2",
+      "expected": {
+        "route": "main",
+        "recall": true
+      },
+      "actual": {
+        "route": "background",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 14970.0,
+      "error": false,
+      "correct": false,
+      "mismatches": [
+        "route",
+        "recall"
+      ],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5626,
+          "completion_tokens": 1200,
+          "finish": "length",
+          "http_ms": 14968.2
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "combined",
+      "id": "g2",
+      "expected": {
+        "route": "self_reply"
+      },
+      "actual": {
+        "route": "background",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 2037.7,
+      "error": false,
+      "correct": false,
+      "mismatches": [
+        "route"
+      ],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3388,
+          "completion_tokens": 142,
+          "finish": "stop",
+          "http_ms": 2036.5
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "split",
+      "id": "g2",
+      "expected": {
+        "route": "self_reply"
+      },
+      "actual": {
+        "route": "background",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 14645.2,
+      "error": false,
+      "correct": false,
+      "mismatches": [
+        "route"
+      ],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5490,
+          "completion_tokens": 521,
+          "finish": "stop",
+          "http_ms": 6685.1
+        },
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5524,
+          "completion_tokens": 622,
+          "finish": "stop",
+          "http_ms": 7957.8
+        }
+      ],
+      "checks": [
+        {
+          "stage": "voice_jev_entry",
+          "status": "retried",
+          "error_kind": "output_schema"
+        }
+      ]
+    },
+    {
+      "mode": "combined",
+      "id": "w1",
+      "expected": {
+        "route": "wait"
+      },
+      "actual": {
+        "route": "wait",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 10233.0,
+      "error": false,
+      "correct": true,
+      "mismatches": [],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3526,
+          "completion_tokens": 823,
+          "finish": "stop",
+          "http_ms": 10231.3
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "split",
+      "id": "w1",
+      "expected": {
+        "route": "wait"
+      },
+      "actual": {
+        "route": "background",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 7088.2,
+      "error": true,
+      "correct": false,
+      "mismatches": [
+        "route"
+      ],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5628,
+          "completion_tokens": 552,
+          "finish": "stop",
+          "http_ms": 7086.6
+        }
+      ],
+      "checks": [
+        {
+          "stage": "identity",
+          "status": "failed",
+          "error_kind": "identity"
+        }
+      ]
+    },
+    {
+      "mode": "combined",
+      "id": "w2",
+      "expected": {
+        "route": "wait"
+      },
+      "actual": {
+        "route": "background",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 8678.4,
+      "error": false,
+      "correct": false,
+      "mismatches": [
+        "route"
+      ],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "prompt_tokens": 3525,
+          "completion_tokens": 703,
+          "finish": "stop",
+          "http_ms": 8676.6
+        }
+      ],
+      "checks": []
+    },
+    {
+      "mode": "split",
+      "id": "w2",
+      "expected": {
+        "route": "wait"
+      },
+      "actual": {
+        "route": "background",
+        "control": "keep",
+        "level": null,
+        "recall": null,
+        "image": null
+      },
+      "ms": 8893.8,
+      "error": false,
+      "correct": false,
+      "mismatches": [
+        "route"
+      ],
+      "direct": false,
+      "waiting": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "prompt_tokens": 5627,
+          "completion_tokens": 701,
+          "finish": "stop",
+          "http_ms": 8892.1
+        }
+      ],
+      "checks": []
+    }
+  ],
+  "quick_stream_diagnostic": [
+    {
+      "id": "g1",
+      "mode": "split",
+      "elapsed_ms": 7436.9,
+      "route": "background",
+      "error": true,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "first_text_ms": 729.2,
+          "finish": "stop",
+          "http_ms": 7358.0
+        }
+      ],
+      "callback_count": 0,
+      "callback_ms": null,
+      "confirmed_fast_reply": false
+    },
+    {
+      "id": "g1",
+      "mode": "combined",
+      "elapsed_ms": 6647.0,
+      "route": "self_reply",
+      "error": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "first_text_ms": 350.3,
+          "finish": "stop",
+          "http_ms": 6557.0
+        }
+      ],
+      "callback_count": 0,
+      "callback_ms": null,
+      "confirmed_fast_reply": false
+    },
+    {
+      "id": "g3",
+      "mode": "split",
+      "elapsed_ms": 9079.2,
+      "route": "self_reply",
+      "error": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "first_text_ms": 349.4,
+          "finish": "stop",
+          "http_ms": 9078.1
+        }
+      ],
+      "callback_count": 0,
+      "callback_ms": null,
+      "confirmed_fast_reply": false
+    },
+    {
+      "id": "g3",
+      "mode": "combined",
+      "elapsed_ms": 2239.0,
+      "route": "self_reply",
+      "error": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "first_text_ms": 326.1,
+          "finish": "stop",
+          "http_ms": 2238.0
+        }
+      ],
+      "callback_count": 1,
+      "callback_ms": 668.5,
+      "confirmed_fast_reply": true
+    },
+    {
+      "id": "g5",
+      "mode": "split",
+      "elapsed_ms": 15802.4,
+      "route": "self_reply",
+      "error": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "first_text_ms": 384.3,
+          "finish": "length",
+          "http_ms": 15801.2
+        }
+      ],
+      "callback_count": 0,
+      "callback_ms": null,
+      "confirmed_fast_reply": false
+    },
+    {
+      "id": "g5",
+      "mode": "combined",
+      "elapsed_ms": 13170.2,
+      "route": "background",
+      "error": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "first_text_ms": 342.9,
+          "finish": "stop",
+          "http_ms": 13169.1
+        }
+      ],
+      "callback_count": 0,
+      "callback_ms": null,
+      "confirmed_fast_reply": false
+    },
+    {
+      "id": "g4",
+      "mode": "split",
+      "elapsed_ms": 11043.5,
+      "route": "background",
+      "error": true,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "first_text_ms": 369.2,
+          "finish": "stop",
+          "http_ms": 11041.8
+        }
+      ],
+      "callback_count": 0,
+      "callback_ms": null,
+      "confirmed_fast_reply": false
+    },
+    {
+      "id": "g4",
+      "mode": "combined",
+      "elapsed_ms": 23827.3,
+      "route": "self_reply",
+      "error": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "first_text_ms": 332.2,
+          "finish": "length",
+          "http_ms": 15329.9
+        },
+        {
+          "purpose": "voice_jev",
+          "first_text_ms": 362.6,
+          "finish": "stop",
+          "http_ms": 8494.7
+        }
+      ],
+      "callback_count": 0,
+      "callback_ms": null,
+      "confirmed_fast_reply": false
+    },
+    {
+      "id": "g2",
+      "mode": "combined",
+      "elapsed_ms": 1912.0,
+      "route": "background",
+      "error": false,
+      "calls": [
+        {
+          "purpose": "voice_jev",
+          "first_text_ms": 286.6,
+          "finish": "stop",
+          "http_ms": 1909.6
+        }
+      ],
+      "callback_count": 0,
+      "callback_ms": null,
+      "confirmed_fast_reply": false
+    },
+    {
+      "id": "g2",
+      "mode": "split",
+      "elapsed_ms": 14241.2,
+      "route": "background",
+      "error": false,
+      "calls": [
+        {
+          "purpose": "voice_jev_entry",
+          "first_text_ms": 296.6,
+          "finish": "stop",
+          "http_ms": 6513.3
+        },
+        {
+          "purpose": "voice_jev_entry",
+          "first_text_ms": 292.7,
+          "finish": "stop",
+          "http_ms": 7723.5
+        }
+      ],
+      "callback_count": 0,
+      "callback_ms": null,
+      "confirmed_fast_reply": false
+    }
+  ],
+  "isolated_memory_ms": {
+    "baseline": [
+      10.18954103346914,
+      9.596666030120105,
+      9.194624959491193,
+      7.9663330106996,
+      11.067666986491531,
+      9.356750000733882,
+      7.656292000319809,
+      7.243041996844113,
+      8.377499994821846,
+      8.771875000093132,
+      8.403834013734013,
+      7.919208030216396,
+      8.83275002706796,
+      9.096541965845972,
+      9.546290966682136,
+      8.805500052403659,
+      8.678165962919593,
+      8.250542043242604,
+      9.0893330052495,
+      8.389791008085012
+    ],
+    "early_read": [
+      4.794584005139768,
+      5.010124994441867,
+      5.138042033649981,
+      4.990458022803068,
+      7.091709005180746,
+      4.674625000916421,
+      4.301709006540477,
+      4.318040970247239,
+      4.362125007901341,
+      4.703250015154481,
+      4.420624987687916,
+      5.166875023860484,
+      4.835749976336956,
+      5.007708037737757,
+      5.0199590041302145,
+      4.857459047343582,
+      5.32350002322346,
+      4.553582984954119,
+      4.654499993193895,
+      4.522625007666647
+    ],
+    "after_ready": [
+      6.112125003710389,
+      6.104915984906256,
+      6.0623749741353095,
+      4.8317909822799265,
+      8.510374987963587,
+      5.559958983212709,
+      4.823209019377828,
+      4.022792039904743,
+      4.969874978996813,
+      5.440957960672677,
+      5.421958048827946,
+      5.06549997953698,
+      5.6325000477954745,
+      6.264417024794966,
+      6.390124966856092,
+      4.644749977160245,
+      5.796124984044582,
+      6.127875007223338,
+      5.675499967765063,
+      4.396874981466681
+    ],
+    "identical": 20,
+    "reused": 20
+  },
+  "measurement_notes": {
+    "scope": "non-streaming entry and handoff, excluding TTS and main cognition",
+    "warmup_excluded": true,
+    "uniform_contact_context": true,
+    "no_raw_media": true,
+    "supplement": "5 streaming cases from the self_reply group, final guard enabled; separate from non-streaming scores"
+  }
+}

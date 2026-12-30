@@ -78,3 +78,48 @@ vm.runInContext(`
 `,context);
 assert.deepEqual(mouthEvents,[2,-1,4,-1]);
 console.log('Screen mouth follows only the playing phone reply and closes on pause and completion');
+
+// A phone ack is independent of the synthesis stream. Neither a stop nor a
+// later reply proves that the listener heard every segment.
+vm.runInContext(`
+  phoneOutput=true;
+  const phoneEvent=(id,type,fields={})=>message({reply_id:id,type,...fields});
+  const phoneTime=id=>playbackClocks.get(id).nodes[0].textContent;
+  const issued=1794228435085;
+  phoneEvent('field','reply',{sent_at_ms:issued,items:[{text:'看到了',target_ids:[]}]});
+  assert.equal(playbackClocks.get('field').row.author.textContent,'匠石 → 现场');
+  assert.match(phoneTime('field'),/^发出 20:47:15/);
+  phoneEvent('field','phone_played',{segment:0,phase:'started',browser_at_ms:issued+500});
+  phoneEvent('field','segment_end',{segment:0});
+  phoneEvent('field','segment_end',{segment:1});
+  phoneEvent('field','phone_played',{segment:0,phase:'completed',browser_at_ms:issued+1500});
+  phoneEvent('field','pause');assert.match(phoneTime('field'),/已暂停/);
+  phoneEvent('field','resume');assert.match(phoneTime('field'),/尚未播完/);
+  phoneEvent('field','audio_end');assert.match(phoneTime('field'),/尚未播完/);
+  phoneEvent('second','reply',{text:'下一句',generated_at_ms:issued+4000});
+  assert.match(phoneTime('field'),/播完未确认/);
+  phoneEvent('second','phone_played',{segment:0,phase:'started',browser_at_ms:issued+4500});
+  phoneEvent('field','phone_played',{segment:1,phase:'completed',browser_at_ms:issued+3100});
+  assert.match(phoneTime('field'),/播完 20:47:18.185/);
+  phoneEvent('field','reply',{generated_at_ms:issued-1000});
+  assert.match(phoneTime('field'),/^生成 20:47:14.*播完 20:47:18.185/);
+  assert.equal(replyId,'second');assert.equal(phoneSpeaking,true);
+  phoneEvent('second','stop');assert.match(phoneTime('second'),/已停止播放/);
+  phoneEvent('third','reply',{text:'第三句'});
+  phoneEvent('third','phone_played',{segment:0,phase:'started',browser_at_ms:issued+5000});
+  phoneEvent('third','phone_played',{segment:0,phase:'completed',browser_at_ms:issued+6200});
+  phoneEvent('third','segment_end',{segment:0});
+  assert.match(phoneTime('third'),/尚未播完/);
+  phoneEvent('third','audio_end');
+  clearPlayback('disconnected');
+  assert.match(phoneTime('third'),/播完 20:47:21.285/);
+  assert.match(phoneTime('second'),/已停止播放/);
+  phoneEvent('stop-late','reply',{text:'中断的句子'});
+  phoneEvent('now','reply',{text:'新的句子'});
+  phoneEvent('stop-late','stop');
+  assert.match(phoneTime('stop-late'),/已停止播放/);
+  assert.equal(replyId,'now');
+  clearPlayback('disconnected');
+  assert.match(phoneTime('now'),/已断开，播完未确认/);
+`,context);
+console.log('Playback receipts: sent time, interruption, delayed phone acknowledgements and duplicates passed');

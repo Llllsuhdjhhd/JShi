@@ -707,7 +707,12 @@ def test_archive_instances_send_to_selected_local_services(tmp_path, monkeypatch
 
     def send(request, **kwargs):
         assert not request.has_header('Authorization')
-        calls.append((request.full_url, json.loads(request.data)['model']))
+        payload = json.loads(request.data)
+        calls.append((request.full_url, payload['model']))
+        assert not any(k.startswith('_') for k in payload)
+        if payload['stream']:
+            return BytesIO(b'data: {"choices":[{"delta":{"content":"{}"},"finish_reason":"stop"}]}\n'
+                           b'data: [DONE]\n')
         return BytesIO(b'{"choices":[{"message":{"content":"{}"}}]}')
 
     monkeypatch.setattr('jshi.vision.model.urlopen', send)
@@ -726,6 +731,45 @@ def test_archive_instances_send_to_selected_local_services(tmp_path, monkeypatch
         assert camera.model.config.endpoint == 'http://127.0.0.1:18767/v1'
     finally:
         camera.close()
+
+
+def test_managed_photo_archive_yields_but_live_description_keeps_priority(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from io import BytesIO
+    from jshi.models import mlx_scheduler
+    from jshi.vision import VisionConfig, VisionService, VisionStore
+
+    cfg = VisionConfig(endpoint='http://127.0.0.1:24961/v1')
+    runtime = process(tmp_path)
+    runtime.vision = VisionService(VisionStore(tmp_path/'vision', cfg), cfg)
+    scheduled = []
+
+    @contextmanager
+    def send(provider, request):
+        endpoint = provider.service['endpoint']
+        state = mlx_scheduler._endpoint(endpoint)
+        with state.condition:
+            active = state.background[0]
+            scheduled.append((active[1], active[4]))
+        payload = json.loads(request.data)
+        assert not any(k.startswith('_') for k in payload)
+        if payload['stream']:
+            with mlx_scheduler.quick_look(endpoint):
+                yield BytesIO(b'data: {"choices":[{"delta":{"content":"{}"},"finish_reason":"stop"}]}\n'
+                              b'data: [DONE]\n')
+        else:
+            yield BytesIO(b'{"choices":[{"message":{"content":"live"}}]}')
+
+    try:
+        ModelSettings(tmp_path, runtime, None)
+        monkeypatch.setattr(ProviderModel, '_open', send)
+        model = runtime.vision.model
+        with pytest.raises(mlx_scheduler.LocalQueueBusy):
+            model.review_archive('place', [('图', '', '', b'image')])
+        assert model.describe(b'current', question='看到了什么？') == 'live'
+        assert scheduled == [(20, 'vision_archive'), (0, 'vision')]
+    finally:
+        runtime.vision.close()
 
 
 def test_online_field_fallback_and_schema_retry_share_budget_and_never_spill_to_camera(tmp_path, monkeypatch):

@@ -562,6 +562,7 @@ class VisualArrival:
         if self.sayhello is None:
             return self._arbitrate_focus(candidates, allow_merge=allow_merge)
         from jshi.sayhello import AudienceContext
+        from jshi.sayhello.newcomer import arrival_time, newcomer_greeting
         from jshi.vision.evidence import confirmed_object_ids, frame_faces
 
         session_id = getattr(conversation, 'session_id', '')
@@ -583,7 +584,21 @@ class VisualArrival:
                           and any(item.kind == 'question' for item in candidates)
                           and await asyncio.to_thread(self._has_visible_person, {}, session_id))
         speaking = getattr(conversation, 'speech_active', None)
+        newcomer_watches = ()
+        if fresh and count == 2 and session_id:
+            possible = [item.raw for item in candidates if item.kind == 'watch' and isinstance(item.raw, dict)
+                        and item.raw.get('id') and item.raw.get('revision')
+                        and item.raw.get('session') == session_id and item.raw.get('subject') == self.subject_id
+                        and item.raw.get('status') == '待兑现'
+                        and not item.raw.get('audience_id') and not item.raw.get('target_object_id')
+                        and newcomer_greeting(item.raw)]
+            if possible:
+                arrival = await asyncio.to_thread(arrival_time, self.store, self.subject_id, frame)
+                newcomer_watches = tuple(
+                    (f"watch:{self.subject_id}:W{w['id']}", w['revision'], w['owner'], w['goal'])
+                    for w in possible if arrival and w.get('created_at') and arrival > w['created_at'])
         audience = AudienceContext(
+            newcomer_watches=newcomer_watches,
             channel='voice' if conversation is not None else 'web_text',
             session_id=session_id, scene_scope=(scope['field_stream'], scope['start_seq']) if scope else (),
             visible_person_count=count, identified_object_ids=ids, identity_confirmed=bool(ids),

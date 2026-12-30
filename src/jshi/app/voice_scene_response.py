@@ -40,7 +40,26 @@ def _has_face_evidence(rows, target_frame):
     return any(r.get('module') == 'face' and r.get('frame') == target_frame for r in (rows or ()))
 
 
+def _ordinary_contact(batch):
+    """Only opportunistic camera contact can be retired by a newer answer."""
+    return bool(batch) and all(
+        w.source == 'visual_contact' and not w.urgent and not w.presence_change
+        and not w.return_key and not w.place_target and not w.review_anchor
+        and all(o.source_kind == 'perception' for o in w.opportunities) for w in batch)
+
+
 class VoiceSceneResponseMixin:
+    def _answered_since_sample(self, captured):
+        """The player may have answered while the observation was being reviewed."""
+        if not captured or not self.played_history:
+            return False
+        last = self.played_history[-1]
+        key = self.reply_epochs.get(last.get('reply_id'))
+        return bool(key and self.reply_input_ids.get(key)
+                    and self.answer_status.get(key) == 'completed'
+                    and not self._is_waiting_ack(key)
+                    and last['at'] >= captured * 1000)
+
     def _remember_scene_participation(self, current, items, record, *, valid):
         """Keep the accepted voice decision on its input, never on the latest face."""
         ids = record.get('input_ids') or [u.input_id for u in current]
@@ -292,8 +311,8 @@ class VoiceSceneResponseMixin:
                 if previous_feature:
                     material['地点经验']['以前在该地点记下的特征'] = previous_feature
         elif place.get('status') in ('unknown', 'previously_reported'):
-            status = ('已连续观察并记下这处空间的布局，地名称呼尚待了解。'
-                      if observation.get('witnessed_place') else '本帧尚无足够依据辨认地点')
+            from jshi.vision.scene import WITNESSED_LAYOUT_NOTE
+            status = WITNESSED_LAYOUT_NOTE if observation.get('witnessed_place') else '本帧尚无足够依据辨认地点'
             material['地点经验'] = {'适用状态': status}
             if place.get('familiarity'):
                 material['地点经验']['空间熟悉感'] = place['familiarity']
@@ -457,6 +476,26 @@ class VoiceSceneResponseMixin:
             if not queued:
                 self.wakeups.finish(retry or batch, success=accepted or stale or not retry or self.closed or epoch != self.epoch)
 
+    def _yield_ordinary_contact(self, reason, key=None):
+        """Withdraw a pending social observation before it can block a human answer."""
+        if not getattr(self, '_ordinary_contacts', None):
+            return
+        if key is not None:
+            work = self.slow_work.by_key.get(key)
+            if (not work or work.closed or work.origin_source not in _CONVERSATION_SOURCES
+                    or work.disposition != 'keep' or work.coverage):
+                return
+        for iid, (ticket, state) in tuple(self._ordinary_contacts.items()):
+            if key is not None and iid not in work.pending:
+                continue
+            if self.slow_work.withdraw_pending(ticket):
+                # The model may still finish. It no longer owns a decision,
+                # playback control or a retry of this same stale observation.
+                state.update(yielded=True, aborted=True, stale=True)
+                self._audio_review_changed.set()
+                self.record('visual_review_yielded', {'input_id': iid, 'reason': reason})
+            self._ordinary_contacts.pop(iid, None)
+
     async def _respond_to_scene(self, envelope, epoch, *, during_work=False):
         if envelope.source != 'initiative' or not envelope.visual_snapshot_id:
             return False, None, envelope
@@ -476,6 +515,12 @@ class VoiceSceneResponseMixin:
         ticket = self.slow_work.ticket(ids)
         settled = False
         review_state = {'aborted': False, 'stale': False}
+        if cards and during_work:
+            from jshi.situation.field_watches import extract_watch_id
+            batch = self.wake_batches.get(envelope.input_id, ((),))[0]
+            if extract_watch_id(envelope.wake_context) is None and _ordinary_contact(batch):
+                self._ordinary_contacts[envelope.input_id] = (ticket, review_state)
+
         async def settle(updates, reason='', *, clear_missing=False, **assignment):
             nonlocal settled
             if cards:
@@ -492,6 +537,7 @@ class VoiceSceneResponseMixin:
                 return True, None, envelope
             return result
         finally:
+            self._ordinary_contacts.pop(envelope.input_id, None)
             if self.active_turn and self.active_turn.get('visual_review') is review_state:
                 self.active_turn.pop('visual_review')
             if review_state['stale']:
@@ -578,6 +624,11 @@ class VoiceSceneResponseMixin:
                     self._scene_material(envelope, vision, observation, voice_versions=voice_versions),
                     timeout=SCENE_PREPARE_TIMEOUT_S,
                 )
+                ordinary = (passive and not return_wake and not delayed_anchor and
+                            _ordinary_contact(self.wake_batches.get(envelope.input_id, ((),))[0]))
+                if ordinary and self._answered_since_sample(sample.get('captured')):
+                    await _abort(stale=True, reason='answered_since_observation')
+                    return True, None, envelope
                 if delayed_anchor:
                     from jshi.vision.jev_field import current_sample_material
                     current_field = current_sample_material(material.get('视觉观察与新采样') or {})
@@ -710,6 +761,9 @@ class VoiceSceneResponseMixin:
                           'deadline' if monotonic() >= deadline else
                           'delivery_busy')
                 await _abort(reason=reason)
+                return True, None, envelope
+            if ordinary and self._answered_since_sample(sample.get('captured')):
+                await _abort(stale=True, reason='answered_during_observation_review')
                 return True, None, envelope
             if any(q['at_ms'] > read_at*1000 for q in self.interaction_feedback.snapshot()['questions']):
                 await _abort(reason='new_interaction_question')
@@ -844,12 +898,22 @@ class VoiceSceneResponseMixin:
                     recipient = envelope.speaker.object_id
                     if speech_refs and item.channel == 'verbal':
                         from .voice_receipts import WatchRefs, lone_greeting_recipient, return_greeting
-                        self._watch_turns[call['prompt_activity_id']] = WatchRefs(speech_refs, actions)
                         if len(item.target_ids) == 1:
                             recipient = item.target_ids[0]
                         elif not item.target_ids and live and not delayed_anchor and return_greeting(item.text):
                             offered = getattr(gate, '_scene_recipient_ids', {})
                             recipient = lone_greeting_recipient(sample, offered) or recipient
+                        refs = WatchRefs(speech_refs, actions)
+                        from jshi.sayhello.newcomer import arrival_time, greeting_segment
+                        from jshi.voice.delivery import sentences
+                        if (refs.explicit and not item.target_ids and not delayed_anchor
+                                and recipient == 'scene:' + self.subject_id
+                                and any(greeting_segment(s) for s in sentences(item.text))
+                                and ((live and reviewed_frame == sample['frame']) or await self._visual_review_live(
+                                    vision, envelope.visual_snapshot_id, '', sample['frame']))):
+                            refs.arrival_at = await asyncio.to_thread(
+                                arrival_time, vision.store, self.subject_id, sample['frame'])
+                        self._watch_turns[call['prompt_activity_id']] = refs
                     await self._direct_reply(item.text, recipient, epoch, envelope, (), call,
                                              channel=item.channel)
                 if not target:

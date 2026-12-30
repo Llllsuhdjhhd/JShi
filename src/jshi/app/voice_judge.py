@@ -49,6 +49,7 @@ class JudgeMaterial:
     situation: object = None
     work_ticket: dict = field(default_factory=dict)
     early_speech: dict = field(default_factory=dict)
+    recall_activity: str = ""
 
 
 @dataclass
@@ -353,7 +354,10 @@ class VoiceJudgmentMixin:
             stopped = False
         elif stopped:
             self._note_interruption(self.delivery.snapshot(), '停止本次播放', ids, utterances=current)
-            await self.stop('semantic_' + control)
+            if control == 'redirect' and valid_judgment and record.get('mode') == 'combined':
+                await self.stop('semantic_redirect', redirect_activity=record.get('prompt_activity_id'))
+            else:
+                await self.stop('semantic_' + control)
         if record.get('judged') and not record.get('failure_kind'):
             for iid in ids:
                 self.unsettled_work_inputs.pop(iid, None)
@@ -548,12 +552,27 @@ class VoiceJudgmentMixin:
             try:
                 attempt = await self._judge_call(judgment, entry_job, retry_labels)
             except BaseException:
+                if judgment.recall_activity:
+                    self.combined_recall.cancel(judgment.recall_activity)
                 await self._retract_early_speech()
                 raise
         if attempt is None:
+            if judgment.recall_activity:
+                self.combined_recall.cancel(judgment.recall_activity)
             await self._retract_early_speech()
             return await self._judge(utterances, speaker, overlap, judgment.envelope, retry_labels=False)
-        return await self._judge_record(judgment, attempt, schedule_scope)
+        try:
+            decision, record, items = await self._judge_record(judgment, attempt, schedule_scope)
+        except BaseException:
+            if judgment.recall_activity:
+                self.combined_recall.cancel(judgment.recall_activity)
+            raise
+        if judgment.recall_activity and (
+                decision.action != 'respond' or record.get('route') != 'main' or not record.get('judged')
+                or record.get('model_error') or record.get('stale_causes') or record.get('timed_out')
+                or not (record.get('main_prompt_hint') or {}).get('recall_memory', True)):
+            self.combined_recall.cancel(judgment.recall_activity)
+        return decision, record, items
 
     def _warm_synthesis(self, utterances):
         # Hide cold TTS transport setup under semantic judgment. It sends no text
@@ -642,6 +661,17 @@ class VoiceJudgmentMixin:
         judgment.delivery['conversation'] = self.dialogue.recent(self.subject_id, cutoff=judgment.cutoff,
             exclude={u.input_id for u in judgment.utterances}, session=self.session_id, include_ids=True)
         judgment.delivery = self.dialogue.clean(judgment.delivery, subject=self.subject_id)
+        if (getattr(self.jev, 'mode', '') == 'combined' and judgment.state == 'completed'
+                and self.played_history and len(judgment.utterances) == 1):
+            # Private evidence, never another way to establish contact.
+            last = self.played_history[-1]
+            u = judgment.utterances[0]
+            targets = set(last.get('targets', ())) - {self.scene_id, self.identities.unassigned.object_id}
+            if (last.get('reply_id') and last['reply_id'] == (judgment.snapshot or {}).get('reply_id')
+                    and last.get('text', '').rstrip().endswith(('?', '？'))
+                    and (not targets or targets == {u.speaker.object_id})
+                    and 0 <= judgment.cutoff - last['at'] <= 15_000):
+                judgment.delivery['_answered_question'] = True
         # Historical dialogue hides unplayed plans. The control judge still
         # needs the specific expression it is deciding whether to stop.
         # Restore only a bounded live snapshot, explicitly not external proof.
@@ -1072,7 +1102,10 @@ class VoiceJudgmentMixin:
                     return self.epoch
                 self._note_interruption(self.delivery.snapshot(), '停止本次播放',
                                         [u.input_id for u in judgment.utterances], utterances=judgment.utterances)
-                await self.stop('semantic_' + result.control)
+                if result.control == 'redirect' and judgment.recall_activity:
+                    await self.stop('semantic_redirect', redirect_activity=judgment.recall_activity)
+                else:
+                    await self.stop('semantic_' + result.control)
                 validity['epoch'] = self.epoch
                 entry_result = replace(result, control_applied=True, applied_epoch=self.epoch)
                 return self.epoch
@@ -1089,6 +1122,17 @@ class VoiceJudgmentMixin:
         from jshi.voice.speech_stream import SentenceFeed
         feed = SentenceFeed(loop, quick=True)
         gate_snapshot = copy(self.jev)
+        # Only a closed combined plan can replace the original query.
+        # The event loop rechecks the batch before dispatch and at handoff.
+        if getattr(gate_snapshot, 'mode', '') == 'combined' and hasattr(self, 'combined_recall'):
+            def receive_query(query):
+                if (not validity['expired'] and not self.closed and not playback_changed
+                        and (entry_job is None or entry_job.valid) and same_sources()):
+                    self.combined_recall.select(self, judgment, prompt_activity_id, query)
+            def notify_query(query):
+                if not validity['expired'] and not loop.is_closed():
+                    loop.call_soon_threadsafe(receive_query, query)
+            gate_snapshot._on_recall = notify_query
         gate_snapshot._sentence_feed = feed
         gate_snapshot._cooldown_owner = self.jev
         gate_snapshot.capability_activity = prompt_activity_id
@@ -1224,6 +1268,9 @@ class VoiceJudgmentMixin:
             result = open_batch("上一次初判尚未结束")
         else:
             self.jev_future = loop.run_in_executor(self.jev_executor, run)
+            if getattr(gate_snapshot, 'mode', '') == 'combined' and hasattr(self, 'combined_recall'):
+                judgment.recall_activity = prompt_activity_id
+                self.combined_recall.start(self, judgment, prompt_activity_id)
             model_call = self.jev_future
             self.jev_running.add(model_call)
             if entry_job is not None:
@@ -1394,8 +1441,9 @@ class VoiceJudgmentMixin:
                            else 'visual_environment' if u.speaker.method == 'visual_scene' else 'voice'} for u in judgment.utterances],
                 'state': {'names': judgment.names}, 'environment': packet.get('environment') or attempt.delivery.get('environment'),
                 'visual_field': packet.get('visual_field'),
+                'current_image': mode == 'combined' and any(r.get('current_image') for r in result.stage_records),
                 'availability': {'image_available': bool((attempt.delivery.get('environment') or {}).get('image_available'))}},
-                text_only=mode in {'split', 'serial'}, observed=observed_speech(judgment.batch,
+                text_only=mode in {'split', 'serial', 'combined'}, observed=observed_speech(judgment.batch,
                     set(result.process_refs + result.pending_refs).intersection(result.decision_refs)))
             if origin and result.control != 'stop':
                 self.jev_interaction_origin = {**origin, 'at_ms': judgment.cutoff}

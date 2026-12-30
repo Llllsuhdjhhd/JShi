@@ -91,6 +91,67 @@ def test_archive_failure_keeps_observation_and_photo(store):
         service.close()
 
 
+def test_yielded_review_requeues_once_and_keeps_original_photo(store):
+    from threading import Event
+    from jshi.models.mlx_scheduler import LocalQueueBusy
+
+    retrying, release = Event(), Event()
+    calls = []
+
+    class Busy(Review):
+        def local_vision_route(self):
+            return 'local', 'local-endpoint'
+
+        def review_archive(self, kind, inputs):
+            calls.append(inputs)
+            if len(calls) == 1:
+                raise LocalQueueBusy(0)
+            retrying.set()
+            assert release.wait(3)
+            return super().review_archive(kind, inputs)
+
+    # The local first choice has a cloud fallback. Yielding must not
+    # reserve the fallback budget again or fall through to that provider.
+    service = VisionService(store, store.config, Busy())
+    archive = service.archive_experience
+    archive.RETRY_DELAY = 0
+    try:
+        s = snapshot(store, 'red', 1_700_000_000, '桌上一本书')
+        store.record_place('stone', s['frame'], '客厅', '桌', s['description'], '一次')
+        cards, findings = archive.read('stone', 'place', '客厅', wait=True)
+        assert not findings and 'archive_description' not in cards[0]
+        assert retrying.wait(2)
+        assert archive.note('stone', 'place', '客厅') == ''
+        release.set()
+        cards, _ = archive.read('stone', 'place', '客厅', wait=True)
+        assert len(calls) == 2 and calls[0] == calls[1]
+        assert cards[0]['frame'] == s['frame'] and cards[0]['archive_description'] == '画面 0'
+        with store.db() as db:
+            assert db.execute('select count(*) from calls').fetchone()[0] == 1
+    finally:
+        release.set()
+        service.close()
+
+
+def test_reassigned_photo_cannot_be_cached_by_stale_archive_job(store):
+    s = snapshot(store, 'red', 1_700_000_000, '桌上一本书')
+    store.record_place('stone', s['frame'], '客厅', '桌', s['description'], '一次')
+
+    class Reassigned(Review):
+        def review_archive(self, kind, inputs):
+            store.record_place('stone', s['frame'], '书房', '桌', s['description'], '更正')
+            return super().review_archive(kind, inputs)
+
+    service = VisionService(store, store.config, Reassigned())
+    try:
+        assert service.archive_experience.read('stone', 'place', '客厅', wait=True) == ([], [])
+        with store.db() as db:
+            assert not db.execute('select 1 from archive_captions').fetchone()
+            assert not db.execute('select 1 from archive_reviews').fetchone()
+    finally:
+        service.close()
+
+
 def test_ordinary_place_keeps_first_and_later_visit_with_same_layout(store):
     start = 1_700_000_000
     def visit(offset, color):

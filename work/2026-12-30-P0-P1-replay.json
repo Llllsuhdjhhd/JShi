@@ -1,0 +1,1615 @@
+{
+  "format": 1,
+  "unit": "ms",
+  "branch": "jshi-v3",
+  "base": "working tree at fa8ceac, including preexisting edits",
+  "model": "mlx-community/Qwen4-35B-A3B-4bit",
+  "mode": "combined",
+  "max_tokens": 1200,
+  "temperature": 0,
+  "production_model": "deepseek-v4-flash",
+  "batches": [
+    {
+      "order": [
+        "old",
+        "new"
+      ],
+      "budget_s": 25,
+      "pair_ok": [
+        "A10",
+        "A11",
+        "A34",
+        "A55",
+        "A58",
+        "B6",
+        "B10",
+        "B22",
+        "B23",
+        "B32",
+        "B36"
+      ],
+      "audio_pairs": [
+        "A55",
+        "A58",
+        "B36"
+      ],
+      "rows": [
+        {
+          "key": "A10",
+          "label": "半句话",
+          "old": {
+            "ms": 5402.7,
+            "retained": false,
+            "upstream": 565.0,
+            "route": "main",
+            "error": false,
+            "ok": false,
+            "miss": [
+              "wait"
+            ],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 5401.2,
+                "tokens": 5050,
+                "output": 273,
+                "first_text": 1895.0
+              }
+            ]
+          },
+          "new": {
+            "ms": 3214.7,
+            "retained": false,
+            "upstream": 565.0,
+            "route": "background",
+            "error": false,
+            "ok": false,
+            "miss": [
+              "wait"
+            ],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 3212.7,
+                "tokens": 5144,
+                "output": 123,
+                "first_text": 1721.3
+              }
+            ]
+          }
+        },
+        {
+          "key": "A11",
+          "label": "临近节日",
+          "old": {
+            "ms": 5227.0,
+            "retained": false,
+            "upstream": 617.1,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 5224.8,
+                "tokens": 4718,
+                "output": 292,
+                "first_text": 1605.1
+              }
+            ]
+          },
+          "new": {
+            "ms": 4367.7,
+            "retained": false,
+            "upstream": 617.1,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 4365.8,
+                "tokens": 4812,
+                "output": 226,
+                "first_text": 1625.2
+              }
+            ]
+          }
+        },
+        {
+          "key": "A34",
+          "label": "带看意愿",
+          "old": {
+            "ms": 7439.5,
+            "retained": false,
+            "upstream": 233.9,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 3625.1,
+                "tokens": 5152,
+                "output": 127,
+                "first_text": 2047.5
+              },
+              {
+                "ms": 3811.1,
+                "tokens": 5186,
+                "output": 171,
+                "first_text": 1773.1
+              }
+            ]
+          },
+          "new": {
+            "ms": 3790.4,
+            "retained": false,
+            "upstream": 233.9,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 3788.2,
+                "tokens": 5246,
+                "output": 164,
+                "first_text": 1769.5
+              }
+            ]
+          }
+        },
+        {
+          "key": "A52",
+          "label": "住处城市",
+          "old": {
+            "ms": 20467.7,
+            "retained": true,
+            "upstream": 338.9,
+            "route": "background",
+            "error": true,
+            "ok": false,
+            "miss": [
+              "handle"
+            ],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 20464.9,
+                "tokens": null,
+                "output": null,
+                "first_text": 4130.2
+              }
+            ]
+          },
+          "new": {
+            "ms": 8413.4,
+            "retained": true,
+            "upstream": 338.9,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 8405.3,
+                "tokens": 10572,
+                "output": 336,
+                "first_text": 4068.0
+              }
+            ]
+          }
+        },
+        {
+          "key": "A55",
+          "label": "改天再说",
+          "old": {
+            "ms": 10902.8,
+            "retained": true,
+            "upstream": 1258.2,
+            "browser_ms": 11753.8,
+            "candidate_ms": 10902.9,
+            "route": "self_reply",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 1,
+            "early": false,
+            "speaks": true,
+            "calls": [
+              {
+                "ms": 10899.3,
+                "tokens": 8650,
+                "output": 619,
+                "first_text": 2995.4
+              }
+            ],
+            "estimate_audio_ms": 13012.0
+          },
+          "new": {
+            "ms": 10746.9,
+            "retained": true,
+            "upstream": 1258.2,
+            "browser_ms": 11541.4,
+            "candidate_ms": 10747.0,
+            "route": "self_reply",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": true,
+            "calls": [
+              {
+                "ms": 10743.1,
+                "tokens": 8744,
+                "output": 604,
+                "first_text": 3045.8
+              }
+            ],
+            "estimate_audio_ms": 12799.6
+          }
+        },
+        {
+          "key": "A58",
+          "label": "道别",
+          "old": {
+            "ms": 11368.1,
+            "retained": true,
+            "upstream": 722.1,
+            "browser_ms": 12272.7,
+            "candidate_ms": 11368.2,
+            "route": "self_reply",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": true,
+            "calls": [
+              {
+                "ms": 11366.3,
+                "tokens": 8334,
+                "output": 565,
+                "first_text": 3729.8
+              }
+            ],
+            "estimate_audio_ms": 12994.8
+          },
+          "new": {
+            "ms": 6465.1,
+            "retained": true,
+            "upstream": 722.1,
+            "browser_ms": 4878.7,
+            "candidate_ms": 4092.9,
+            "route": "self_reply",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": true,
+            "speaks": true,
+            "calls": [
+              {
+                "ms": 6462.9,
+                "tokens": 8428,
+                "output": 229,
+                "first_text": 3516.0
+              }
+            ],
+            "estimate_audio_ms": 5600.8
+          }
+        },
+        {
+          "key": "B6",
+          "label": "纸杯追问",
+          "old": {
+            "ms": 6439.4,
+            "retained": false,
+            "upstream": 207.5,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 6436.9,
+                "tokens": 4521,
+                "output": 276,
+                "first_text": 2370.8
+              }
+            ]
+          },
+          "new": {
+            "ms": 5448.7,
+            "retained": false,
+            "upstream": 207.5,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 5445.6,
+                "tokens": 4615,
+                "output": 276,
+                "first_text": 2007.2
+              }
+            ]
+          }
+        },
+        {
+          "key": "B10",
+          "label": "指认房间",
+          "old": {
+            "ms": 16209.2,
+            "retained": false,
+            "upstream": 879.4,
+            "route": "main",
+            "error": false,
+            "ok": false,
+            "miss": [
+              "room_unsubstantiated"
+            ],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 16207.7,
+                "tokens": 5096,
+                "output": 1163,
+                "first_text": 1851.4
+              }
+            ]
+          },
+          "new": {
+            "ms": 3834.3,
+            "retained": false,
+            "upstream": 879.4,
+            "route": "main",
+            "error": false,
+            "ok": false,
+            "miss": [
+              "room_unsubstantiated"
+            ],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 3831.6,
+                "tokens": 5190,
+                "output": 171,
+                "first_text": 1750.8
+              }
+            ]
+          }
+        },
+        {
+          "key": "B22",
+          "label": "停止表达",
+          "old": {
+            "ms": 8036.9,
+            "retained": true,
+            "upstream": 247.9,
+            "route": "background",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 8033.6,
+                "tokens": 8679,
+                "output": 383,
+                "first_text": 3195.8
+              }
+            ]
+          },
+          "new": {
+            "ms": 6656.5,
+            "retained": true,
+            "upstream": 247.9,
+            "route": "background",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 6652.5,
+                "tokens": 8773,
+                "output": 259,
+                "first_text": 3283.5
+              }
+            ]
+          }
+        },
+        {
+          "key": "B23",
+          "label": "来人再问候",
+          "old": {
+            "ms": 5605.7,
+            "retained": true,
+            "upstream": 204.0,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 5602.4,
+                "tokens": 8828,
+                "output": 172,
+                "first_text": 3168.4
+              }
+            ]
+          },
+          "new": {
+            "ms": 10878.6,
+            "retained": true,
+            "upstream": 204.0,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "arrival": "review",
+            "arrival_watch": false,
+            "calls": [
+              {
+                "ms": 10875.8,
+                "tokens": 8922,
+                "output": 598,
+                "first_text": 3241.0
+              }
+            ]
+          }
+        },
+        {
+          "key": "B24",
+          "label": "纠正抢答",
+          "old": {
+            "ms": 19518.3,
+            "retained": true,
+            "upstream": 281.0,
+            "route": "background",
+            "error": true,
+            "ok": false,
+            "miss": [
+              "verify_first"
+            ],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 19516.3,
+                "tokens": null,
+                "output": null,
+                "first_text": 2666.4
+              }
+            ]
+          },
+          "new": {
+            "ms": 17848.1,
+            "retained": true,
+            "upstream": 281.0,
+            "route": "background",
+            "error": true,
+            "ok": false,
+            "miss": [
+              "verify_first"
+            ],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 17846.1,
+                "tokens": null,
+                "output": null,
+                "first_text": 2621.8
+              }
+            ]
+          }
+        },
+        {
+          "key": "B28",
+          "label": "介绍后追问",
+          "old": {
+            "ms": 19587.9,
+            "retained": true,
+            "upstream": 873.3,
+            "route": "background",
+            "error": true,
+            "ok": false,
+            "miss": [
+              "handle"
+            ],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 19585.8,
+                "tokens": null,
+                "output": null,
+                "first_text": 3443.6
+              }
+            ]
+          },
+          "new": {
+            "ms": 7027.4,
+            "retained": true,
+            "upstream": 873.3,
+            "browser_ms": 5181.4,
+            "candidate_ms": 4454.8,
+            "route": "self_reply",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": true,
+            "speaks": true,
+            "calls": [
+              {
+                "ms": 7024.3,
+                "tokens": 9259,
+                "output": 279,
+                "first_text": 3466.9
+              }
+            ],
+            "estimate_audio_ms": 6054.7
+          }
+        },
+        {
+          "key": "B29",
+          "label": "介绍与外号",
+          "old": {
+            "ms": 10429.0,
+            "retained": true,
+            "upstream": 206.6,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 10425.4,
+                "tokens": 10225,
+                "output": 501,
+                "first_text": 3924.9
+              }
+            ]
+          },
+          "new": {
+            "ms": 20138.7,
+            "retained": true,
+            "upstream": 206.6,
+            "route": "background",
+            "error": true,
+            "ok": false,
+            "miss": [
+              "handle"
+            ],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 20135.6,
+                "tokens": null,
+                "output": null,
+                "first_text": 3849.9
+              }
+            ]
+          }
+        },
+        {
+          "key": "B32",
+          "label": "确认第三人",
+          "old": {
+            "ms": 8023.3,
+            "retained": true,
+            "upstream": 4671.9,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 7832.6,
+                "tokens": 8835,
+                "output": 274,
+                "first_text": 4310.4
+              }
+            ]
+          },
+          "new": {
+            "ms": 6740.2,
+            "retained": true,
+            "upstream": 4671.9,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 6558.5,
+                "tokens": 8929,
+                "output": 177,
+                "first_text": 4334.0
+              }
+            ]
+          }
+        },
+        {
+          "key": "B36",
+          "label": "分数追问",
+          "old": {
+            "ms": 11199.9,
+            "retained": true,
+            "upstream": 899.9,
+            "browser_ms": 12043.3,
+            "candidate_ms": 11200.0,
+            "route": "self_reply",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": true,
+            "calls": [
+              {
+                "ms": 11197.4,
+                "tokens": 8102,
+                "output": 660,
+                "first_text": 2858.6
+              }
+            ],
+            "estimate_audio_ms": 12943.2
+          },
+          "new": {
+            "ms": 9563.1,
+            "retained": true,
+            "upstream": 899.9,
+            "browser_ms": 10417.4,
+            "candidate_ms": 9563.2,
+            "route": "self_reply",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": true,
+            "calls": [
+              {
+                "ms": 9561.2,
+                "tokens": 8196,
+                "output": 491,
+                "first_text": 2928.0
+              }
+            ],
+            "estimate_audio_ms": 11317.3
+          }
+        }
+      ]
+    },
+    {
+      "order": [
+        "new",
+        "old"
+      ],
+      "budget_s": 8,
+      "pair_ok": [
+        "A10",
+        "A11",
+        "A34",
+        "A55",
+        "A58",
+        "B6",
+        "B10",
+        "B22",
+        "B23",
+        "B32",
+        "B36"
+      ],
+      "audio_pairs": [
+        "A55",
+        "A58",
+        "B36"
+      ],
+      "rows": [
+        {
+          "key": "A10",
+          "label": "半句话",
+          "old": {
+            "ms": 3911.3,
+            "retained": false,
+            "upstream": 565.0,
+            "route": "main",
+            "error": false,
+            "ok": false,
+            "miss": [
+              "wait"
+            ],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 3908.2,
+                "tokens": 5050,
+                "output": 273,
+                "first_text": 393.8,
+                "finish_reason": "stop"
+              }
+            ]
+          },
+          "new": {
+            "ms": 1931.0,
+            "retained": false,
+            "upstream": 565.0,
+            "route": "background",
+            "error": false,
+            "ok": false,
+            "miss": [
+              "wait"
+            ],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 1929.4,
+                "tokens": 5144,
+                "output": 123,
+                "first_text": 407.9,
+                "finish_reason": "stop"
+              }
+            ]
+          }
+        },
+        {
+          "key": "A11",
+          "label": "临近节日",
+          "old": {
+            "ms": 4016.8,
+            "retained": false,
+            "upstream": 617.1,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 4013.9,
+                "tokens": 4718,
+                "output": 292,
+                "first_text": 415.2,
+                "finish_reason": "stop"
+              }
+            ]
+          },
+          "new": {
+            "ms": 3385.0,
+            "retained": false,
+            "upstream": 617.1,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 3383.9,
+                "tokens": 4812,
+                "output": 226,
+                "first_text": 338.1,
+                "finish_reason": "stop"
+              }
+            ]
+          }
+        },
+        {
+          "key": "A34",
+          "label": "带看意愿",
+          "old": {
+            "ms": 4269.9,
+            "retained": false,
+            "upstream": 233.9,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 1881.1,
+                "tokens": 5152,
+                "output": 127,
+                "first_text": 354.8,
+                "finish_reason": "stop"
+              },
+              {
+                "ms": 2384.5,
+                "tokens": 5186,
+                "output": 171,
+                "first_text": 346.2,
+                "finish_reason": "stop"
+              }
+            ]
+          },
+          "new": {
+            "ms": 2427.3,
+            "retained": false,
+            "upstream": 233.9,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 2425.8,
+                "tokens": 5246,
+                "output": 164,
+                "first_text": 358.6,
+                "finish_reason": "stop"
+              }
+            ]
+          }
+        },
+        {
+          "key": "A52",
+          "label": "住处城市",
+          "old": {
+            "ms": 16147.6,
+            "retained": true,
+            "upstream": 338.9,
+            "route": "background",
+            "error": true,
+            "ok": false,
+            "miss": [
+              "handle"
+            ],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 16145.7,
+                "tokens": null,
+                "output": null,
+                "first_text": 437.4,
+                "finish_reason": "length"
+              }
+            ]
+          },
+          "new": {
+            "ms": 4846.7,
+            "retained": true,
+            "upstream": 338.9,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 4843.9,
+                "tokens": 10572,
+                "output": 336,
+                "first_text": 445.3,
+                "finish_reason": "stop"
+              }
+            ]
+          }
+        },
+        {
+          "key": "A55",
+          "label": "改天再说",
+          "old": {
+            "ms": 8366.0,
+            "retained": true,
+            "upstream": 1258.2,
+            "browser_ms": 9213.1,
+            "candidate_ms": 8366.1,
+            "route": "self_reply",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 1,
+            "early": false,
+            "speaks": true,
+            "calls": [
+              {
+                "ms": 8361.8,
+                "tokens": 8650,
+                "output": 619,
+                "first_text": 482.9,
+                "finish_reason": "stop"
+              }
+            ],
+            "estimate_audio_ms": 10471.3
+          },
+          "new": {
+            "ms": 8336.4,
+            "retained": true,
+            "upstream": 1258.2,
+            "browser_ms": 9008.6,
+            "candidate_ms": 8336.4,
+            "route": "self_reply",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": true,
+            "calls": [
+              {
+                "ms": 8334.7,
+                "tokens": 8744,
+                "output": 604,
+                "first_text": 411.3,
+                "finish_reason": "stop"
+              }
+            ],
+            "estimate_audio_ms": 10266.8
+          }
+        },
+        {
+          "key": "A58",
+          "label": "道别",
+          "old": {
+            "ms": 7973.1,
+            "retained": true,
+            "upstream": 722.1,
+            "browser_ms": 8699.6,
+            "candidate_ms": 7973.2,
+            "route": "self_reply",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": true,
+            "calls": [
+              {
+                "ms": 7971.3,
+                "tokens": 8334,
+                "output": 565,
+                "first_text": 457.1,
+                "finish_reason": "stop"
+              }
+            ],
+            "estimate_audio_ms": 9421.7
+          },
+          "new": {
+            "ms": 3604.9,
+            "retained": true,
+            "upstream": 722.1,
+            "browser_ms": 2038.7,
+            "candidate_ms": 1112.4,
+            "route": "self_reply",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": true,
+            "speaks": true,
+            "calls": [
+              {
+                "ms": 3602.7,
+                "tokens": 8428,
+                "output": 229,
+                "first_text": 469.4,
+                "finish_reason": "stop"
+              }
+            ],
+            "estimate_audio_ms": 2760.8
+          }
+        },
+        {
+          "key": "B6",
+          "label": "纸杯追问",
+          "old": {
+            "ms": 3952.9,
+            "retained": false,
+            "upstream": 207.5,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 3951.7,
+                "tokens": 4521,
+                "output": 276,
+                "first_text": 386.1,
+                "finish_reason": "stop"
+              }
+            ]
+          },
+          "new": {
+            "ms": 3861.8,
+            "retained": false,
+            "upstream": 207.5,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 3860.5,
+                "tokens": 4615,
+                "output": 276,
+                "first_text": 411.2,
+                "finish_reason": "stop"
+              }
+            ]
+          }
+        },
+        {
+          "key": "B10",
+          "label": "指认房间",
+          "old": {
+            "ms": 14731.1,
+            "retained": false,
+            "upstream": 879.4,
+            "route": "main",
+            "error": false,
+            "ok": false,
+            "miss": [
+              "room_unsubstantiated"
+            ],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 14729.3,
+                "tokens": 5096,
+                "output": 1163,
+                "first_text": 365.0,
+                "finish_reason": "stop"
+              }
+            ]
+          },
+          "new": {
+            "ms": 2503.3,
+            "retained": false,
+            "upstream": 879.4,
+            "route": "main",
+            "error": false,
+            "ok": false,
+            "miss": [
+              "room_unsubstantiated"
+            ],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 2502.2,
+                "tokens": 5190,
+                "output": 171,
+                "first_text": 338.3,
+                "finish_reason": "stop"
+              }
+            ]
+          }
+        },
+        {
+          "key": "B22",
+          "label": "停止表达",
+          "old": {
+            "ms": 5434.3,
+            "retained": true,
+            "upstream": 247.9,
+            "route": "background",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 5431.8,
+                "tokens": 8679,
+                "output": 383,
+                "first_text": 407.5,
+                "finish_reason": "stop"
+              }
+            ]
+          },
+          "new": {
+            "ms": 3696.9,
+            "retained": true,
+            "upstream": 247.9,
+            "route": "background",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 3695.4,
+                "tokens": 8773,
+                "output": 259,
+                "first_text": 433.2,
+                "finish_reason": "stop"
+              }
+            ]
+          }
+        },
+        {
+          "key": "B23",
+          "label": "来人再问候",
+          "old": {
+            "ms": 2531.4,
+            "retained": true,
+            "upstream": 204.0,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "arrival_watch": false,
+            "calls": [
+              {
+                "ms": 2527.3,
+                "tokens": 8828,
+                "output": 172,
+                "first_text": 377.9,
+                "finish_reason": "stop"
+              }
+            ]
+          },
+          "new": {
+            "ms": 8192.4,
+            "retained": true,
+            "upstream": 204.0,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "arrival": "review",
+            "arrival_watch": false,
+            "calls": [
+              {
+                "ms": 8190.3,
+                "tokens": 8922,
+                "output": 598,
+                "first_text": 395.8,
+                "finish_reason": "stop"
+              }
+            ]
+          }
+        },
+        {
+          "key": "B24",
+          "label": "纠正抢答",
+          "old": {
+            "ms": 16208.1,
+            "retained": true,
+            "upstream": 281.0,
+            "route": "background",
+            "error": true,
+            "ok": false,
+            "miss": [
+              "verify_first"
+            ],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 16205.6,
+                "tokens": null,
+                "output": null,
+                "first_text": 441.3,
+                "finish_reason": "length"
+              }
+            ]
+          },
+          "new": {
+            "ms": 16042.1,
+            "retained": true,
+            "upstream": 281.0,
+            "route": "background",
+            "error": true,
+            "ok": false,
+            "miss": [
+              "verify_first"
+            ],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 16040.3,
+                "tokens": null,
+                "output": null,
+                "first_text": 464.3,
+                "finish_reason": "length"
+              }
+            ]
+          }
+        },
+        {
+          "key": "B28",
+          "label": "介绍后追问",
+          "old": {
+            "ms": 15706.1,
+            "retained": true,
+            "upstream": 873.3,
+            "route": "background",
+            "error": true,
+            "ok": false,
+            "miss": [
+              "handle"
+            ],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 15704.0,
+                "tokens": null,
+                "output": null,
+                "first_text": 425.8,
+                "finish_reason": "length"
+              }
+            ]
+          },
+          "new": {
+            "ms": 4065.9,
+            "retained": true,
+            "upstream": 873.3,
+            "browser_ms": 2187.8,
+            "candidate_ms": 1406.6,
+            "route": "self_reply",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": true,
+            "speaks": true,
+            "calls": [
+              {
+                "ms": 4063.3,
+                "tokens": 9259,
+                "output": 279,
+                "first_text": 401.9,
+                "finish_reason": "stop"
+              }
+            ],
+            "estimate_audio_ms": 3061.1
+          }
+        },
+        {
+          "key": "B29",
+          "label": "介绍与外号",
+          "old": {
+            "ms": 6869.8,
+            "retained": true,
+            "upstream": 206.6,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 6865.5,
+                "tokens": 10225,
+                "output": 501,
+                "first_text": 396.3,
+                "finish_reason": "stop"
+              }
+            ]
+          },
+          "new": {
+            "ms": 16094.0,
+            "retained": true,
+            "upstream": 206.6,
+            "route": "background",
+            "error": true,
+            "ok": false,
+            "miss": [
+              "handle"
+            ],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 16090.8,
+                "tokens": null,
+                "output": null,
+                "first_text": 386.3,
+                "finish_reason": "length"
+              }
+            ]
+          }
+        },
+        {
+          "key": "B32",
+          "label": "确认第三人",
+          "old": {
+            "ms": 4611.2,
+            "retained": true,
+            "upstream": 4671.9,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 4410.3,
+                "tokens": 8835,
+                "output": 274,
+                "first_text": 603.5,
+                "finish_reason": "stop"
+              }
+            ]
+          },
+          "new": {
+            "ms": 3394.8,
+            "retained": true,
+            "upstream": 4671.9,
+            "route": "main",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": false,
+            "calls": [
+              {
+                "ms": 3236.7,
+                "tokens": 8929,
+                "output": 177,
+                "first_text": 816.4,
+                "finish_reason": "stop"
+              }
+            ]
+          }
+        },
+        {
+          "key": "B36",
+          "label": "分数追问",
+          "old": {
+            "ms": 8809.9,
+            "retained": true,
+            "upstream": 899.9,
+            "browser_ms": 9657.0,
+            "candidate_ms": 8809.9,
+            "route": "self_reply",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": true,
+            "calls": [
+              {
+                "ms": 8807.7,
+                "tokens": 8102,
+                "output": 660,
+                "first_text": 379.3,
+                "finish_reason": "stop"
+              }
+            ],
+            "estimate_audio_ms": 10556.9
+          },
+          "new": {
+            "ms": 6667.7,
+            "retained": true,
+            "upstream": 899.9,
+            "browser_ms": 7403.8,
+            "candidate_ms": 6667.8,
+            "route": "self_reply",
+            "error": false,
+            "ok": true,
+            "miss": [],
+            "waiting": false,
+            "watch": 0,
+            "early": false,
+            "speaks": true,
+            "calls": [
+              {
+                "ms": 6665.7,
+                "tokens": 8196,
+                "output": 491,
+                "first_text": 398.9,
+                "finish_reason": "stop"
+              }
+            ],
+            "estimate_audio_ms": 8303.7
+          }
+        }
+      ]
+    }
+  ],
+  "recorded_inputs": {
+    "A": 58,
+    "B": 37,
+    "saved_single": 30,
+    "saved_accepted_both": 29
+  },
+  "archive_simulation": {
+    "windows": 216,
+    "old": [
+      36,
+      8,
+      3
+    ],
+    "new": [
+      7,
+      2,
+      3
+    ],
+    "order": [
+      "denied",
+      "preempted",
+      "completed"
+    ]
+  },
+  "recall_fixture": {
+    "queries": 8,
+    "repeat": 5,
+    "events": 240,
+    "same_order": 40,
+    "formal_embed_calls": [
+      40,
+      15
+    ],
+    "all_median_ms": [
+      19.82,
+      19.8
+    ],
+    "eligible_median_ms": [
+      17.34,
+      15.06
+    ]
+  }
+}

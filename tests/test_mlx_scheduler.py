@@ -338,6 +338,19 @@ def test_background_slot_prioritizes_higher_priority_over_experience_and_strips_
     assert '_mlx_preemptible' not in sent_payloads[0]
 
 
+def test_standalone_photo_archive_rejects_dropped_stream_even_after_valid_json(monkeypatch):
+    url = 'http://127.0.0.1:24690/v1'
+    model = VisionModel(VisionConfig(endpoint=url))
+    def dropped(request, timeout):
+        payload = json.loads(request.data)
+        assert payload['stream'] and not any(key.startswith('_') for key in payload)
+        assert mlx_scheduler._endpoint(url).background[0][1] == 20
+        return io.BytesIO(b'data: {"choices":[{"delta":{"content":"{}"},"finish_reason":"stop"}]}\n')
+    monkeypatch.setattr('jshi.vision.model.urlopen', dropped)
+    with pytest.raises(RuntimeError, match='中途结束'):
+        model.review_archive('person', [('图', '', '', b'image')])
+
+
 def test_background_experience_stream_preempts_on_quick_look(monkeypatch):
     url = 'http://127.0.0.1:24690/v1'
     model = VisionModel(VisionConfig(endpoint=url))

@@ -25,6 +25,7 @@ class AudioTimeline:
         self.segments = ()
         self.last_bounds = (0, 0)
         self.windows = deque(maxlen=32)
+        self.recheck_at_ms = None
         self.wake = asyncio.Event()
         self.closed = False
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='audio-timeline')
@@ -33,8 +34,12 @@ class AudioTimeline:
     def feed(self):
         if not self.closed:
             self.end_ms = (self.audio.offset + len(self.audio.data)) // 32
-            if self.end_ms - self._computed_end() >= self.step_ms:
+            if self._due(self._computed_end()):
                 self.wake.set()
+
+    def _due(self, previous):
+        return (self.end_ms - previous >= self.step_ms or
+                self.recheck_at_ms is not None and previous < self.recheck_at_ms <= self.end_ms)
 
     def _computed_end(self):
         return max(self.covered_ms, getattr(self.analyzer, 'computed_end_ms', 0))
@@ -46,8 +51,9 @@ class AudioTimeline:
             # A demand from 04 may have filled the tail since feed() woke us.
             # Count actual model work, never a cache read, as the new cadence.
             self.covered_ms = self._computed_end()
-            if self.end_ms-self.covered_ms < self.step_ms:
+            if not self._due(self.covered_ms):
                 continue
+            self.recheck_at_ms = None
             # Only one executing window and one coalesced wakeup, never one job/packet.
             end = self.end_ms
             start = max(0, end - self.window_ms)
@@ -87,12 +93,16 @@ class AudioTimeline:
                 self.windows.append(evidence)
                 self.report('audio_timeline_window', evidence)
                 if self.on_window is not None:
-                    await self.on_window(segments, start, end)
+                    # A closing speech boundary can request one earlier analysis.
+                    # Only newly captured PCM can satisfy this sample-clock target.
+                    target = await self.on_window(segments, start, end)
+                    if type(target) is int and end < target < end + self.step_ms:
+                        self.recheck_at_ms = target
             except Exception as exc:
                 self.report('audio_timeline_error', {'start_ms': start, 'end_ms': end,
                     'error_type': type(exc).__name__, 'shadow': self.on_window is None})
             self.covered_ms = max(end, self._computed_end())
-            if self.end_ms - self.covered_ms >= self.step_ms:
+            if self._due(self.covered_ms):
                 self.wake.set()
 
     async def close(self):

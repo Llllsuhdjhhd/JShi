@@ -67,6 +67,15 @@ def test_capacity_and_age_clean_audio_and_mark_removed_clips_unavailable(tmp_pat
     assert not archive.recent() and not list(tmp_path.glob('*.pcm'))
 
 
+def test_close_drains_pending_capture_and_releases_writer(tmp_path):
+    archive = RecentAudio(tmp_path)
+    archive.enqueue('last', 0, pcm())
+    archive.close()
+    archive.close()
+    assert not archive._writer.is_alive()
+    assert archive.segment('last', 0, 1000) == pcm()
+
+
 def test_disk_failure_does_not_break_live_memory_audio(tmp_path,monkeypatch):
     archive=RecentAudio(tmp_path)
     def fail(*a):raise OSError('disk unavailable')

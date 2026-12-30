@@ -74,6 +74,7 @@ class FieldInbox:
         meta = {k: v for k, v in material.items() if k not in (PLACE, PEOPLE, EVENTS)}
         place_target = meta.pop('_place_target', None)
         field_question = meta.pop('_field_question', None)
+        unbound = meta.pop('_unbound_statement', False)
         played_link = reply_to = None
         cut = False
         published = None
@@ -180,7 +181,7 @@ class FieldInbox:
                     # Freeze the played question, not unrelated background speech or its times.
                     question = place_dialogue.pending(db, subject, session, place_segments.active(db, subject, session, at),
                                                       at, journal.statement_speaker(meta), inserted.lastrowid, speech_breaks)
-                    if getattr(self, 'sayhello', None):
+                    if not unbound and getattr(self, 'sayhello', None):
                         reply_to = field_questions.reply_to(
                             db, subject, session, inserted.lastrowid, at, sid_speaker,
                             question and question['question'], speech_breaks)
@@ -354,10 +355,28 @@ class FieldInbox:
                             ),
                         )
                 continue
-            if row['类型'] == '现场陈述':
+            target = state.get('facts', {}).get(row.get('事实') or row.get('问题'))
+            cited = [refs[c] for c in row['新证据']]
+            unbound = False
+            if row['类型'] == '回答':
+                if not target or target['kind'] != '疑问':
+                    continue
+                match = field_questions.matching_reply(self.store, subject, session, target, cited)
+                unbound = not field_questions.supports_answer(target, row, cited, match)
+                if not unbound and match and getattr(self, 'sayhello', None):
+                    try:
+                        field_questions.explicit_reply(self.sayhello, subject, session, match)
+                    except Exception:
+                        logging.getLogger(__name__).warning('Failed to sync cited field reply', exc_info=True)
+            if row['类型'] == '现场陈述' or unbound:
                 for code in row['新证据']:
                     utterance = refs[code]
-                    if getattr(utterance, 'visual', False) or not utterance.text or row['摘录'] not in utterance.text:
+                    if getattr(utterance, 'visual', False) or not utterance.text:
+                        continue
+                    if unbound:
+                        if not code.startswith(('I', 'N')) or not field_questions.statements(utterance.text):
+                            continue
+                    elif row['摘录'] not in utterance.text:
                         continue
                     # The voice reader has already removed provisional and mixed ownership.
                     sid = utterance.people[0] if len(utterance.people) == 1 else ''
@@ -378,6 +397,7 @@ class FieldInbox:
                         {
                             EVENTS: (who or '对方') + '说：' + utterance.text[:240],
                             'speaker_words': utterance.text[:240],
+                            '_unbound_statement': unbound,
                             'evidence': [utterance.material_id],
                             'owners': owners,
                             'speaker_object': sid,
@@ -385,15 +405,8 @@ class FieldInbox:
                         },
                     )
                 continue
-            target = state.get('facts', {}).get(row.get('事实') or row.get('问题'))
             if not target:
                 continue
-            cited = [refs[c] for c in row['新证据']]
-            if row['类型'] == '回答' and getattr(self, 'sayhello', None):
-                try:
-                    field_questions.explicit_reply(self.store, self.sayhello, subject, session, target, cited)
-                except Exception:
-                    logging.getLogger(__name__).warning('Failed to sync cited field reply', exc_info=True)
             raw = list(
                 dict.fromkeys(
                     i for r in cited for i in (r.related if r.visual and r.related else (r.material_id,))

@@ -365,7 +365,7 @@ class SituationStore:
                 from .field_experience import recall
                 from .field_journal import coverage
                 environment['field_state']['coverage']=coverage(c,subject_id,session_id,evidence_refs)
-                from . import place_segments as segments
+                from . import field_live, place_segments as segments
                 from .field_places import current_visit
                 anchors = [('person', p) for p in people]
                 visit = current_visit(c, subject_id, session_id, now) or {}
@@ -373,13 +373,38 @@ class SituationStore:
                 latest = segment and segments.last_view(c, subject_id, segment['id'], now)
                 observed = (latest and segments.owner(c, subject_id, latest['input_id'])) or {}
                 room = visit.get('room_anchor')
+                live = environment['field_state'].get('live_space')
+                if (room and live and live['location_status'] == '已确认' and not visit.get('conflict')
+                        and live['room_id'] == visit['room'] and live['room_anchor'] == room
+                        and not live['home_id'] and not visit.get('home') and segment
+                        and live['segment_id'] == segment['id']):
+                    # The room is confirmed. Its parent in the archive is
+                    # separate evidence, never a declaration of residence.
+                    parent = c.execute("""select h.name from field_profiles r join field_profiles h
+                        on h.id=r.parent and h.subject=r.subject and h.active=1 and h.kind='place'
+                        where r.subject=? and r.id=? and h.category='住宅' and h.name<>''
+                        and not exists(select 1 from field_place_quarantine q
+                            where q.subject=r.subject and q.profile=h.id)""", (subject_id, visit['room'])).fetchone()
+                    if parent:
+                        live['recorded_home'] = parent[0]
+                recent = not visit.get('conflict') and field_live.current_room_match(latest, live, now)
+                matched_frame = latest and latest['frame']
+                if recent and not room and not observed.get('revision') and not observed.get('held'):
+                    match = field_live.recent_room_match(c, subject_id, latest, live)
+                    if match:
+                        matched_frame, observed = match
+                witness = None
                 if observed.get('tentative') and not observed.get('held'):
                     # A visual match can retrieve a place's history only while
                     # an independent reference is still eligible. Never let
                     # the matched image serve as its own historical witness.
                     from .place_view_audit import references
-                    if not any(v['profile'] == observed['room'] and not v['reasons'] and v['frame'] != latest['frame']
-                               for v in references(c, subject_id, profile=observed['room'])):
+                    witness = next((v for v in references(c, subject_id, profile=observed['room'])
+                                    if v['profile'] == observed['room'] and not v['reasons']
+                                    and v['frame'] != matched_frame), None)
+                    if not witness:
+                        if live and live['room_id'] == observed['room']:
+                            live['match_invalid'] = True
                         observed = {}
                 if observed.get('held'):
                     room = None
@@ -390,8 +415,18 @@ class SituationStore:
                         room = None
                     else:
                         room = observed['room_anchor']
+                if live and live['location_status'] == '视觉暂认' and (
+                        visit.get('conflict') or observed.get('held') or latest and room != live['room_anchor']):
+                    live['match_invalid'] = True
                 if room:
                     anchors.append(('place', room))
+                    if (recent and witness and witness['grounded'] and not witness['name']
+                            and not live['room_name'] and witness['profile'] == live['room_id']
+                            and witness['category'] == live['room_category'] and witness['parent'] == live['home_id']):
+                        from .place_admission import specific_room_concept
+                        if specific_room_concept(c, subject_id, witness['category']):
+                            # Read-only cue. Never persist a category as a name or a confirmation.
+                            live['room_category_hint'] = witness['category']
                 home = visit.get('home_anchor') or observed.get('home_anchor')
                 if home:
                     anchors.append(('place', home))

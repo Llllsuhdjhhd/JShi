@@ -1820,6 +1820,9 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
         if current.recall_batch is not None:
             try:
                 ratings = self.recall_flow.complete(current.recall_batch, visible, response, reference_map)
+                # The quote belongs only to recall feedback. Keep the priority signal for scene scheduling.
+                if response.memory_ratings.previous_correction:
+                    response = replace(response, metadata={**(response.metadata or {}), 'has_previous_correction': True})
                 response = replace(response, memory_ratings=ratings)
             except Exception:
                 logger.exception('recall working set completion failed')

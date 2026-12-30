@@ -98,6 +98,9 @@ class AudienceContext:
     conversation_active: bool = False
     scene_scope: tuple[Any, ...] = ()
     session_id: str = ""
+    # Public, role-addressed greetings verified on this sample only. No new
+    # identities are added to identified_object_ids.
+    newcomer_watches: tuple[tuple[str, int, str, str], ...] = ()
 
     def is_conservatively_private_for(self, target_object_id: str) -> tuple[bool, str]:
         """Conservative privacy check for sensitive matters."""

@@ -603,7 +603,16 @@ def observe_live(model, group, current, *, quick, shared, still_current, local):
     if change is True:
         # Do not call the sequence observer across an optical cut. In
         # particular, intervening frames cannot vouch for a doorway crossing.
+        from jshi.situation.place_segments import PAN_GAP, shifted_overlap, _thumbnail
+        earlier = pages[-2]
         group.views = [latest]
+        if (0 < latest['captured'] - earlier['captured'] <= PAN_GAP and shifted_overlap(*(
+                _thumbnail(sha256(view['image']).hexdigest(), view['image']) for view in (earlier, latest)))):
+            # The journal independently checks the capture, segment anchor
+            # and hard boundaries. Never claim a place from a displacement.
+            now.update(scene_relation='uncertain', place_relation='unknown',
+                       change_reason='相邻取景外围可平移对齐，所在地点待核。', 现场衔接='看不清')
+            return now
         now.update(scene_relation='new', change_reason='相邻取景的外围背景中断。', 现场衔接='疑似换场')
         return now
 

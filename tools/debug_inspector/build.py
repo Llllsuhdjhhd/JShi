@@ -233,6 +233,7 @@ def prompt_usage_states(roots):
         'P75-40.0': state('默认关闭', '匠石的外部记忆由带对象的记忆入口写入。本提示词只用于外部引擎开启装饰的普通事件分支。', archived=True),
         'P80-40.0': state('兼容回顾', '回忆评价后走旧回顾执行路径时仍可调用。统一入口把后续问题交给自省，旧队列仍可接续。'),
         'P90-10.0': state('仅手动测试', '点击「测试首选连接」才发送，不进入正常交谈或后台整理。', archived=True),
+        'P90-30.0': state('仅手动测试', '仅本机回放脚本指定 --live 时发送。正式交谈不会调用。', archived=True),
         'P90-20.0': state('启动时按需使用', '启动本机 MLX 时按首选路由预热 35B 的匹配前缀，并同时启动快看 4B。'),
     }
     if any(config.get('jev_mode') == 'legacy' for config in models):
@@ -294,7 +295,25 @@ def collect_prompts(versions, roots=()):
             content = document_section(content, code, anchor) or content
         current = [] if code in retired else current_requests(REPO, code, content, overview, doc_texts)
         current = [variant for variant in current if variant['parts']]
+        if code in ('P10-27.0', 'P10-30.0', 'P10-35.0', 'P10-80.0',
+                    'P20-10.0', 'P20-20.0', 'P20-50.0', 'P20-60.0'):
+            for sample in fenced(content, '已确认房间的档案归属'):
+                for variant in current:
+                    variant['condition'] += '房间已确认、当前住宅未确认时，单列房间的档案归属。住宅仍待现场确认。'
+                    variant['parts'].append(part('User · 已确认房间的档案归属', sample, optional=True))
         for variant in current:
+            if code in ('P10-27.0', 'P20-10.0', 'P20-20.0', 'P20-50.0', 'P20-60.0'):
+                variant['condition'] += ('仅视觉暂认的住宅与房间同列暂认。无房名时只提示有独立参考的具体类别。待识别新帧最多沿用同段 10 秒内的有效档案历史。'
+                                         '连续布局未能单独认出地点时，保留环境场已确认的范围。')
+                if code.startswith('P20-'):
+                    variant['condition'] += '正式回忆分别核对原话和最终检索词，只有两者、说话人、版本和检索范围都一致，才复用就绪的预读结果。仅流式改写检索词时，若主体的事件总数或预读命中数达到候选上限，只复用同一查询的向量。主认知正式回忆时仍查当前索引、过滤和核实。未就绪、过期或不匹配时按正式请求检索。预读候选不发给快思考。'
+                    variant['condition'] += ('同期地点判断已列出的布局说明不在视觉段重复。'
+                                             '有本轮人物原话和同帧有效描述，且本帧仅得候选或未辨认地点时，附答复范围。'
+                                             '装入工具时，仅省略超过 24 小时未更新且无关的待补信息。追问、话题命中或指定交付仍可取回。')
+                labels = ('暂认住宅和房间（择一）', '连续布局的适用范围', '同期地点判断的答复范围')
+                blocks = fenced(content, '暂认房间与连续观察')
+                variant['parts'].extend(part('User · ' + label, body, optional=True)
+                                        for label, body in zip(labels, blocks))
             if code == 'P10-27.0':
                 variant['condition'] += ('有人在场时优先选已有疑问。同段多次慢看达到停留时长仍未认回时，可临时询问地点、住宅内哪一间或与前一间的关系。'
                                          '临时询问不带问题编号。已确认房间没有专名也不追问。已选问题优先于原画面的唤醒线索。'
@@ -427,7 +446,8 @@ def call_identity(purpose, system):
             return 'P10-75.0', '旧批量入口'
         if '单条兼容JEV' in system:
             return 'P10-70.0', '单条兼容 JEV'
-        if ('于同一次请求决定是否直接回应' in system
+        if ('【preparation】' in system
+                or '于同一次请求决定是否直接回应' in system
                 or '在同一次请求里决定' in system):
             return 'P10-30.0', '快思考 · 合并'
     return code, title

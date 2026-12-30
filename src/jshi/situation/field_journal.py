@@ -853,28 +853,54 @@ def clarity_header(state):
     return _clarity_header(state, *_current_projection(state))
 
 
+def _place_projection(state, rows):
+    """Use the same authority for the headline and the live card, independently of sightlines."""
+    confirmed = next((r['owner'] for _, r in rows if r.get('kind') == '地点识别'
+                      and not r.get('gap') and not _is_generic_place(r.get('owner'))
+                      and (r.get('basis_type') or r.get('basis')) in ('自述', '目击', '识别结果')), '')
+    live = state.get('live_space') or {}
+    if live.get('location_status') == '视觉暂认':
+        home = state.get('stated_place')
+        if (confirmed or state.get('stated_room') or live.get('match_invalid')
+                or home and home != live.get('home_name')):
+            # The camera may still have a newer sighting, even if its place
+            # hypothesis conflicts with an explicit identification.
+            live = {k:live[k] for k in ('observed_at', 'seen_now', 'seen_before') if k in live}
+    return confirmed, live
+
+
 def _clarity_header(state, rows, live_people):
     facts_rows = [row for _, row in rows]
     watches = state.get('watches') or {}
-    live_space = state.get('live_space') or {}
-    has_live_place = bool(live_space.get('room_name') or live_space.get('home_name') or live_space.get('seen_now'))
+    confirmed, live_space = _place_projection(state, rows)
+    hint = live_space.get('room_category_hint')
+    has_live_place = bool(live_space.get('room_name') or hint or live_space.get('home_name')
+                          or live_space.get('recorded_home') or live_space.get('seen_now'))
     if not facts_rows and not (state.get('stated_place') or state.get('stated_room')) and not has_live_place and not live_people:
         if watches:
             return f'地点：未知；人物：暂无在场记录；未解疑问：无；留心：{len(watches)}项'
         return ''
     places = [r for r in facts_rows if r.get('kind') == '地点识别']
-    if state.get('stated_room'):
+    if (live_space.get('location_status') == '已确认' and live_space.get('recorded_home')
+            and not state.get('stated_place')):
+        detail = live_space.get('room_name') or '未命名房间'
+        place_text = f"已确认（{detail}，档案归属{live_space['recorded_home']}）"
+    elif state.get('stated_room'):
         place_text = '自述确认（' + '，'.join(filter(None, (state.get('stated_place'), state['stated_room']))) + '）'
-    elif live_space.get('location_status') == '视觉暂认' and live_space.get('room_name'):
-        room = f"视觉暂认（{live_space['room_name']}）"
+    elif live_space.get('location_status') == '视觉暂认' and (
+            live_space.get('room_name') or hint or (live_space.get('home_name') and not state.get('stated_place'))):
+        detail = live_space.get('room_name') or (f'类别可能是{hint}，房名未定' if hint else '未命名房间')
+        if live_space.get('home_name') and not state.get('stated_place'):
+            detail = f"{live_space['home_name']}·{detail}"
+        room = f'视觉暂认（{detail}）'
         place_text = f"自述确认（{state['stated_place']}），{room}" if state.get('stated_place') else room
     elif state.get('stated_place'):
         place_text = f"自述确认（{state['stated_place']}，具体房间未命名）"
     elif live_space.get('location_status') == '已确认' and (live_space.get('home_name') or live_space.get('room_name')):
         parts_p = [p for p in (live_space.get('home_name'), live_space.get('room_name')) if p]
         place_text = f"已确认（{'，'.join(parts_p)}）"
-    elif places and any(r.get('basis') != '待核' and not r.get('gap') for r in places):
-        place_text = '已确认（' + next(r['owner'] for r in places if r.get('basis') != '待核' and not r.get('gap')) + '）'
+    elif confirmed:
+        place_text = '已确认（' + confirmed + '）'
     elif places or any(r.get('kind') in ('所在与所见', '布局与地标') for r in facts_rows) or live_space.get('seen_now'):
         place_text = '待确认'
     else:
@@ -939,19 +965,22 @@ def view(state, limit, *, max_events=None):
     live_overlay = {}
     max_space_at = max((r.get('captured') or 0.0 for _, r in rows
                         if r.get('kind') in ('所在与所见', '地点识别')), default=0.0)
-    live_space = state.get('live_space') or {}
-    if live_space and (live_space.get('observed_at') or 0.0) > max_space_at and (
-        live_space.get('room_name') or live_space.get('home_name') or live_space.get('seen_now')
-        or live_space.get('segment_reason') in ('换场', '观察中断', '视角中断', '明确换房', '否认原地点', '采集重启')
-    ):
-        space_card = {'状态': live_space.get('location_status', '待确认')}
+    _, live_space = _place_projection(state, rows)
+    fresh = (live_space.get('observed_at') or 0.0) > max_space_at
+    identified = live_space.get('room_name') or live_space.get('home_name')
+    if (live_space.get('recorded_home') or (identified and (fresh or live_space.get('location_status') == '视觉暂认'))
+            or fresh and (live_space.get('seen_now') or live_space.get('segment_reason')
+                          in ('换场', '观察中断', '视角中断', '明确换房', '否认原地点', '采集重启'))):
+        space_card = {'状态': live_space['location_status']} if live_space.get('location_status') else {}
         if live_space.get('home_name'):
             space_card['住宅'] = live_space['home_name']
+        elif live_space.get('recorded_home'):
+            space_card['档案归属'] = live_space['recorded_home']
         if live_space.get('room_name'):
             space_card['房间'] = live_space['room_name']
-        if live_space.get('seen_now'):
+        if fresh and live_space.get('seen_now'):
             space_card['眼前所见'] = live_space['seen_now'][:80]
-        if live_space.get('seen_before'):
+        if fresh and live_space.get('seen_before'):
             space_card['刚才曾见'] = live_space['seen_before'][:60]
         live_overlay['空间'] = space_card
     if fresher_people:
@@ -1362,6 +1391,19 @@ def _find_matching_person(db, subject, session, item, cited):
                 continue
             # A coarse appearance estimate cannot split the same confirmed object.
             return old_person
+    # A frame can contain several people without making a specific, stable
+    # tracker interval ambiguous. Never use a bare track number across cuts.
+    segment = track_binding.get('segment') or {}
+    if (segment.get('run') and segment.get('track') is not None and segment.get('start') is not None
+            and not (track_conflict or segment.get('identity_pending') or track_binding.get('local_hidden'))):
+        for old_person in active_people:
+            prior = json.loads(old_person['track_binding'] or 'null') or {}
+            other = prior.get('segment') or {}
+            if (not any(prior.get(k) for k in ('local_hidden', 'withdrawn_owner', 'candidate_only'))
+                    and not (other.get('conflict') or other.get('identity_pending'))
+                    and all(other.get(k) == segment[k] for k in ('run', 'track', 'start'))
+                    and not _binding_owner(prior) and not _saved_visual_identity(dict(old_person))):
+                return old_person
     if multi_cue or (track_counts and max(track_counts) >= 2):
         return None
     # A speaker or an introduced person need not be the only visible person.
@@ -1804,8 +1846,13 @@ def _remember_identity_claim(db, subject, session, fact_id, item, cited=()):
         # greeting or unrelated sentence (e.g. "哈喽，匠石") when the claimed
         # name does not actually appear in the cited spoken words.
         needle = name.casefold()
-        if not any(needle in (speaker_words(row) or '').casefold() for row in speech):
+        named = [r for r in speech if needle in speaker_words(r).casefold()]
+        if not named:
             return
+        if source == '他人介绍':
+            # A later comment about the child does not supply a second name
+            # or replace the identity of the actual introducer.
+            speech = named
     speech.sort(key=lambda row: (dict(row).get('captured', 0), row['id']))
     now = time()
     if len(speech) == 1:
@@ -1815,6 +1862,12 @@ def _remember_identity_claim(db, subject, session, fact_id, item, cited=()):
             evidence.update(speaker_status=meta.get('speaker_status') or 'confirmed', speaker_object=speaker)
     else:
         evidence = {'inputs': [row['id'] for row in speech]}
+        if source == '他人介绍' and item['类别'] == '人物现况':
+            speakers = {statement_speaker(json.loads(row['meta'])) for row in speech}
+            if len(speakers) != 1:
+                return
+            if speaker := next(iter(speakers)):
+                evidence.update(speaker_object=speaker, speaker_status=json.loads(speech[-1]['meta']).get('speaker_status') or 'confirmed')
     units = []
     if item['类别'] == '地点识别':
         if any(json.loads(r['meta']).get('place_decision') for r in speech):
@@ -2005,6 +2058,9 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
     event_ids = {}
     links = []
     late_introductions = []
+    from . import person_introduction
+    introductions = {row['id']: hint for row in batch.values()
+                     if (hint := person_introduction.prepare(db, subject, session, row, labels))}
     for key, items in actions.items():
         origin = batch[key]
         receipt = []
@@ -2069,6 +2125,9 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                     continue
             if item['类别'] == '所在与所见' and '人形' in (item.get('内容') or ''):
                 raise ValueError('所在与所见不写人物。人物写到人物现况。')
+            if person_introduction.conflicts(item, target, cited, introductions, labels):
+                receipt[-1].update(操作='不写', 原因='区分介绍人和被介绍人，不能将介绍写入发言人或冲突的人物卡')
+                continue
             if item.get('称呼来源') == '他人介绍' and item.get('介绍人') and item.get('介绍人') == item.get('对象'):
                 raise ValueError('他人介绍的介绍人不能是被介绍的这张卡本身。')
             if (not target and op in ('新增', '待核') and any(r['source'] in _DIALOGUE_SOURCES for r in cited)
@@ -2501,6 +2560,8 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                     '前段': item.get('前段'), '轨迹对应': item.get('轨迹对应'),
                 }
             )
+        if proposal := introductions.get(origin['id']):
+            person_introduction.submit(db, subject, session, origin, proposal, receipt)
         db.executemany(
             "update field_inputs set done=1,receipt=?,last_error='',retry=0 where id=?",
             [(pack(receipt), i) for i in origin.get('members', [origin['id']])],

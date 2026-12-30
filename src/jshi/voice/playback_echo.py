@@ -51,6 +51,20 @@ class PlaybackEcho:
         if self.openings and self.openings[-1].reply_id == reply_id and self.openings[-1].end_ms is None:
             self.openings[-1].end_ms = capture_ms
 
+    def render_dominates(self, start_ms, end_ms):
+        """Do not reserve the floor for a speaker-like reflection of our own TTS."""
+        rendered = coherent = 0
+        for at, reference, echo, near in reversed(self.render_evidence):
+            if at + 20 <= start_ms:
+                break
+            if at < end_ms:
+                if near:
+                    return False
+                rendered += 20 if reference else 0
+                coherent += 20 if echo else 0
+        span = end_ms - start_ms
+        return span > 0 and rendered >= .6 * span and coherent >= .8 * span
+
     def confirmed_playback_echo(self, row):
         # Independent finals are stronger than speculative fragments. Require
         # continuous render coverage with no unexplained near-end speech.

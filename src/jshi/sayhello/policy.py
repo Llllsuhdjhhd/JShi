@@ -12,6 +12,7 @@ from .models import (
     PrivacyLevel,
     RouteKind,
     ScopeKind,
+    SourceKind,
 )
 
 
@@ -56,7 +57,12 @@ def evaluate_opportunity(
             return "drop", "session_ended", ""
 
     # Audience verification: targeted commitments/results must never leak to another person.
-    if opp.target_object_id:
+    public_arrival = (
+        opp.source_kind == SourceKind.WATCH and opp.privacy != PrivacyLevel.SENSITIVE
+        and opp.scope == ScopeKind.SESSION and scene.session_id and scene.session_id == opp.session_id
+        and scene.channel == 'voice' and scene.visible_person_count == 2
+        and (opp.opportunity_id, opp.source_version, opp.target_object_id, opp.goal) in scene.newcomer_watches)
+    if opp.target_object_id and not public_arrival:
         if not scene.identity_confirmed:
             if opp.form == MatterForm.INSTANT:
                 return "drop", "target_unconfirmed_for_instant", ""

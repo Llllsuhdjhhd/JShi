@@ -2,7 +2,7 @@
 import json
 import re
 
-from . import place_segments as segments
+from . import place_confirmation, place_segments as segments
 
 
 def initialize(db):
@@ -169,7 +169,7 @@ def _comparison(words):
 
 def is_question(question):
     from jshi.vision.scene import asks_current_place
-    return bool(asks_current_place(question) or segments.is_place_question('', question)
+    return bool(place_confirmation.proposal(question) or asks_current_place(question) or segments.is_place_question('', question)
                 or re.search('(?:这里|这边|这儿|这)(?:就是|是)你(?:们)?家(?:吗|对吗|呀|[？?])', question)
                 or re.search('(?:这间房间?|这个房间|这里|这边|家里)(?:平时|一般|的|是|算|你家|家里|在){0,4}'
                              '(?:哪一?间|什么房间|怎么称呼|叫什么|同一间|另一间)', question)
@@ -218,6 +218,8 @@ def played(db, subject, session, ident, at, words, *, place_target=None, recipie
     if recipient:
         info['recipient'] = recipient
     info['kind'] = 'open'
+    if not compare and not info['room'] and place_confirmation.proposal(question):
+        info['proposed_room'] = place_confirmation.anchor(db, subject, segment['id'], at)
     if compare:
         names = re.fullmatch('这里之前叫(.+?)，现在说的(.+?)是同一间还是另一间？', info['conflict'])
         prior = info['prior']

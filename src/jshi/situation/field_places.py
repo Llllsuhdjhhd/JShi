@@ -430,7 +430,8 @@ def inferred_session_home(db, subject, session, speaker, at):
     home_id = home_row[0]
     if not available(db, subject, home_id):
         return None
-    since = max(0., at - 120.)
+    from .place_confirmation import SESSION_EVIDENCE_SECONDS
+    since = max(0., at - SESSION_EVIDENCE_SECONDS)
     boundary = db.execute(
         '''select max(confirmed_at) from field_place_visits where subject=? and session=? and speaker=?
            and boundary=1 and home is null and confirmed_at<=?''',
@@ -527,7 +528,8 @@ def refine_category(db, subject, room, category):
 
 def record_visit(db, subject, session, speaker, name, input_id, at, original, *,
                  visit, segment, question, view, stated_home, room_stated, other,
-                 choice, label, naming, repeated=False, explicit=False, category='房间', walk=None, infer_home=True):
+                 choice, label, naming, repeated=False, explicit=False, category='房间', walk=None, infer_home=True,
+                 corroboration=None):
     # Only consume grounded decisions. Names never establish visual identity.
     prior = question['context'].get('prior') if question and question['context']['kind'] == 'compare' else None
     observed = (view and segments.owner(db, subject, view['input_id'])) or {}
@@ -575,6 +577,13 @@ def record_visit(db, subject, session, speaker, name, input_id, at, original, *,
                 and (segment['reason'] == '视角中断'
                      or not label and category == unit(db, subject, previous)['category'])):
             raise ValueError(place_resolution.UNCERTAIN)
+    if corroboration:
+        candidate, original_view, _ = corroboration
+        if (not explicit or choice != 'same' or room not in (None, candidate)
+                or view['input_id'] != original_view['input_id'] or observed.get('room') != candidate
+                or not observed['tentative'] or observed['held'] or home != observed['home']):
+            raise ValueError(place_resolution.AMBIGUOUS)
+        room = candidate
     if prior and (choice == 'same' or label and not other and label in (prior['name'], *prior['aliases'])):
         if room and room != prior['room']:
             return
@@ -611,7 +620,7 @@ def record_visit(db, subject, session, speaker, name, input_id, at, original, *,
         room = _reusable_prior_room(db, subject, home, specific, previous, other, original)
     if not room and (other or room_stated):
         room = new_unit(db, subject, category=category)
-    if explicit and room and room_stated:
+    if explicit and room and room_stated and not corroboration:
         refine_category(db, subject, room, category)
     if room and confirmed_home and not unit(db, subject, room)['parent']:
         bind(db, subject, room, '', [input_id], parent=confirmed_home, relation='inside')
@@ -640,6 +649,8 @@ def record_visit(db, subject, session, speaker, name, input_id, at, original, *,
         if (observed.get('room') or observed.get('home')) in (None, target, home) or (
                 observed.get('tentative') and target == room):
             parts = list(question['parts']) if question else []
+            if corroboration:
+                parts.extend(corroboration[2])
             if matched:
                 parts.append(matched[1])
             if walk:
@@ -674,7 +685,7 @@ def record_visit(db, subject, session, speaker, name, input_id, at, original, *,
             home_name=home_row['name'] if home_row else '',
             source='现场回答' if question else '现场自述',
             confidence='已确认',
-            frame=view['frame'] if view else '',
+            frame=view['frame'] if view and not corroboration else '',
             input_id=input_id,
         )
     if view and not conflict and target == room and room:

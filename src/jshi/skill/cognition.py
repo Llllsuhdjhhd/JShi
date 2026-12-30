@@ -768,7 +768,9 @@ class CognitionSkill(Skill[ModelResponse]):
             if key == "mode" and isinstance(value, str):
                 mode = value.strip().lower()
             reply = data.get("reply")
-            if not delivered and not (feed and feed.first) and on_reply is not None and mode == "respond" and isinstance(reply, str) and reply.strip():
+            # The voice feed owns every preview, including a deliberately held
+            # name question. A second whole-field callback would bypass it.
+            if not delivered and feed is None and on_reply is not None and mode == "respond" and isinstance(reply, str) and reply.strip():
                 delivered = True
                 on_reply(reply)
         finish_stream(stream)

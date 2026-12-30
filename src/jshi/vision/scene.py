@@ -9,6 +9,10 @@ from uuid import NAMESPACE_URL, uuid5
 from jshi.textutil import query_terms
 
 
+# A visual visit can be unnamed even when the speaker has confirmed the home or room.
+WITNESSED_LAYOUT_NOTE = "已连续观察到这处布局，单凭画面未能核定地点。所在及称呼以当前环境场的确认范围为准。"
+
+
 def observation_excerpt(description, terms, limit):
     """Take a continuous passage from the recorded observation, within its text budget."""
     text = ' '.join(description.split())

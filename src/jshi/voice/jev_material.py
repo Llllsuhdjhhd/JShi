@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 import math
+import re
 
 
 SUPPORT_BANDS = ('强不支持', '不支持', '区分不明显', '支持', '强支持')
@@ -81,7 +82,34 @@ def _visual_for_question(snapshot, delivery):
         snapshot['environment'] = {k: env[k] for k in ('status', 'image_available') if k in env}
 
 
-def build_snapshot(payload, batch, delivery, *, source_ids=None):
+def _played_context(candidates, lines):
+    """Reserve a recent played question relevant to a follow-up, even after a greeting."""
+    def terms(text):
+        words = re.findall(r'[\u3400-\u9fff]{2,}|[a-z0-9]{2,}', text.lower())
+        return {w[i:i+2] for w in words for i in range(len(w)-1)}
+
+    spoken = terms(' '.join(str(line.get('text') or '') for line in lines))
+    questions = []
+    for row, _ in candidates:
+        if (row.get('scope') == 'previous_session' or row.get('basis') not in
+                ('已播', '已播出', 'JEV回复已播出') or row.get('who', row.get('p')) != '匠石'):
+            continue
+        words = row.get('text') or ''
+        if len(words) > 300 or not any(q in words for q in ('?', '？')):
+            continue
+        at = row.get('at')
+        if type(at) in (int, float) and math.isfinite(at):
+            questions.append((len(terms(words) & spoken), at, words))
+    if not questions:
+        return set()
+    # Lexical overlap is a ranking signal only. It cannot establish who spoke,
+    # whether the user is addressing us, or whether they answered a question.
+    latest = max(questions, key=lambda x: x[1])
+    best = max(questions)
+    return {(latest[1], latest[2]), (best[1], best[2])}
+
+
+def build_snapshot(payload, batch, delivery, *, source_ids=None, combined=False):
     """Payload has already been compacted ONCE; both stages reuse its aliases."""
     lines, evidence, shared, first_of = [], [], {}, {}
     for row, original in zip(payload['input']['lines'], batch):
@@ -127,11 +155,14 @@ def build_snapshot(payload, batch, delivery, *, source_ids=None):
     # Reserve new corrections, then the nearest event neighborhood. Filling
     # from oldest first used to retain an old assistant question but drop the
     # recent human exchange that explains the current addressee.
+    reserved = _played_context(candidates, lines) if combined else set()
     def priority(row):
         from .scene_material import mark_evidence_role
         at = row.get('at')
         timed = type(at) in (int, float) and math.isfinite(at)
-        return (row.get('kind') != 'understanding_update',
+        keep = (reserved and timed and isinstance(row.get('text'), str)
+                and (at, row['text']) in reserved and row.get('basis') in ('已播', '已播出', 'JEV回复已播出'))
+        return (row.get('kind') != 'understanding_update', not keep,
                 mark_evidence_role(row).get('evidence_role') == 'self_output',
                 not timed, -at if timed else 0)
     candidates.sort(key=lambda item: priority(item[0]))

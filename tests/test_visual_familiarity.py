@@ -76,6 +76,41 @@ def test_revisit_recognizes_unnamed_surroundings_without_identifying_the_locatio
         assert c.execute('select count(*) from place_facts').fetchone()[0] == 0
 
 
+def test_continuous_layout_match_only_limits_visual_evidence_in_both_requests(store, process):
+    from jshi.app.voice import VoiceConversation
+    from jshi.core.envelope_sources import initiative_envelope
+    from jshi.models.prompt import build_user
+
+    seen = see(store, 'walk', time()-2, data=split_colors())
+    assert seen['environment_experience']['status'] == 'unknown'
+    seen['witnessed_place'] = 'unlabelled-visit'
+    vision = process.vision = SimpleNamespace(config=store.config, store=store)
+    entry, ids = envelope(process, '你还记得我家这个房间吗？')
+    process.experience('stone', entry.text, envelope=entry, resolved_speaker=ids.candidate(entry.speaker),
+                       visual_snapshot=seen, defer_write=True)
+    request = next(r for r in process.cognition.requests if r.purpose == 'subject_activity')
+    prompt = build_user(request)
+    assert '地名称呼尚待了解' not in prompt
+    assert '单凭画面未能核定地点' in request.current_place_note
+    assert prompt.count('已连续观察到这处布局') == 1
+    assert '人在哪、哪间房和家在哪' in request.current_place_note
+    assert '镜头所见不等于人所在' in request.current_place_note
+    assert prompt.count('不逐级追问住址') == 1 and '改天再说就停止追问' in prompt
+    assert 'unlabelled-visit' not in prompt
+
+    async def scene_review():
+        conversation = VoiceConversation(process, 'stone', FakeCloud(), AsyncMock())
+        try:
+            signal = initiative_envelope(conversation.session_id, 'stone', contact=SimpleNamespace(snapshot=seen['id']),
+                                         wake_context='', delivery_context='')
+            material, *_ = await conversation._scene_material(signal, vision, seen)
+            status = material['地点经验']['适用状态']
+            assert '单凭画面未能核定地点' in status and status in request.current_place_note
+        finally:
+            await conversation.close()
+    asyncio.run(scene_review())
+
+
 @pytest.mark.parametrize('case', ['prior_photo','current_photo','prior_recall','current_local','same_capture',
                                   'other_subject','stale_description','person_only','other_layout'])
 def test_revisit_requires_independent_current_and_earlier_spatial_evidence(store, case):

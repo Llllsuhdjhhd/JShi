@@ -21,6 +21,7 @@ from .prompt import build_system, build_user
 
 
 MLX_FIELD_ROUTES = {'vision', 'voice_jev_scene', 'write_zone'}
+MLX_VISION_ARCHIVES = {'environment_experience', 'vision_archive'}
 MLX_FIELD_THINKING_TOKENS = {'minimal': 128, 'low': 256}
 # Saved "low" is the 256-token budget. Keep it separate from Qwen4's
 # template-level "low", which does not impose a fixed thinking budget.
@@ -398,7 +399,7 @@ class ProviderModel:
                 # Live room comparisons yield to the camera (0), but a deferred
                 # scene write (10) on another loopback port must not veto them.
                 else 5 if key == 'place_unit_recognition'
-                else 20 if key == 'environment_experience'
+                else 20 if key in MLX_VISION_ARCHIVES
                 else 10
             )
             return background_slot(self.service['endpoint'], timeout=self.timeout, priority=priority, purpose=key)
@@ -447,7 +448,7 @@ class ProviderModel:
             purpose = schema_name
         archive_endpoint = None
         if (self.route == 'vision' and self.service['protocol'] == 'mlx'
-                and purpose == 'environment_experience'):
+                and purpose in MLX_VISION_ARCHIVES):
             archive_endpoint = self.service['endpoint']
         stream = bool(archive_endpoint) or bool((purpose or self.route) in {'voice_jev_scene', 'memory', 'write_zone'}
                       and self.service['protocol'] == 'chat' and self.service.get('thinking_supported')
@@ -496,7 +497,12 @@ class ProviderModel:
         except BaseException as exc:
             phase = 'response_body' if response is not None else 'connection_or_headers'
             if isinstance(exc, LocalQueueBusy):
-                phase, queue_ms = 'local_queue', exc.elapsed_ms
+                if response is not None and archive_endpoint:
+                    # The HTTP request was already admitted. Preserve the real
+                    # queue delay and partial first-text timing when yielding.
+                    phase = 'local_stream_preempted'
+                else:
+                    phase, queue_ms = 'local_queue', exc.elapsed_ms
             from jshi.subject.cancellation import TurnCancelled
             error = 'cancelled' if isinstance(exc, TurnCancelled) else type(exc).__name__
             self._log(started, response, purpose=purpose, stream=stream, error=error, usage=usage, finish_reason=finish,
@@ -822,13 +828,15 @@ class RoutedModel:
     def _retryable(self, exc):
         return isinstance(exc,ProviderFailure) and exc.retryable or isinstance(exc,(TimeoutError,ConnectionError,URLError,ImageInputUnsupported))
 
-    def chat(self, messages, max_tokens=None, *, response_format=None):
+    def chat(self, messages, max_tokens=None, *, response_format=None, purpose=''):
         chain = self._snapshot()
         failed = []
         for index, model in enumerate(chain):
             try:
                 with self._attempt(model):
                     options = {'response_format': response_format} if response_format else {}
+                    if purpose and isinstance(model, ProviderModel):
+                        options['purpose'] = purpose
                     result = model.chat(messages,max_tokens=max_tokens, **options)
                 reason = failed[0]['reason'] if failed else ''
                 self._note(model, index, degraded=bool(failed), fallback_reason=reason, failed=failed)

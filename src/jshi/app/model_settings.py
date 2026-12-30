@@ -210,6 +210,8 @@ class ModelSettings:
             def send(payload):
                 fmt = payload.get('response_format', {})
                 options = {'response_format': fmt if 'json_schema' in fmt else fmt['type']} if fmt else {}
+                if payload.get('_vision_purpose') == 'vision_archive':
+                    options['purpose'] = 'vision_archive'
                 schema = fmt.get('json_schema', {})
                 route = (place_review if place_review and schema.get('name') == 'environment_experience'
                          and '空间关系' in schema.get('schema', {}).get('properties', {}) else vision_route)

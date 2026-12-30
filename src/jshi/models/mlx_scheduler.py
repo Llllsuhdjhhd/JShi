@@ -56,6 +56,7 @@ def background_scope(still_current, *, queue_wait=None):
 class _Endpoint:
     def __init__(self, lock=None):
         self.condition = Condition(lock)
+        self.last_change = 0.0
         self.quick_looks = 0
         self.preparing = {}
         self.background = []
@@ -118,8 +119,10 @@ def _loopback_peers(key, state):
 
 
 def _notify_peers(key, state):
+    state.last_change = monotonic()
     state.condition.notify_all()
     for peer in _loopback_peers(key, state):
+        peer.last_change = state.last_change
         peer.condition.notify_all()
 
 
@@ -137,6 +140,45 @@ def _peer_blocking(key, state, priority, now):
             blocked = True
             wake_at = peer_prep if wake_at == 0.0 else min(wake_at, peer_prep)
     return blocked, wake_at
+
+
+def wait_for_archive_idle(endpoint, stopping, *, earliest, deadline, quiet, retry_since=None):
+    """Wait off-queue until the camera and local writers have yielded a quiet interval.
+
+    The deadline allows another *normal priority-20 attempt*, never direct admission.
+    The archive worker holds no ticket here, so readers and interactive work can pass.
+    """
+    key = endpoint_key(endpoint)
+    state = _endpoint(endpoint)
+    pending_change, expired_at = None, 0.0
+    with state.condition:
+        while not stopping.is_set():
+            now = monotonic()
+            if now >= deadline:
+                return
+            peer_busy, peer_wake = _peer_blocking(key, state, 20, now)
+            preparing = max(state.preparing.values(), default=0)
+            if state.quick_looks or state.background or preparing > now or peer_busy:
+                pending_change = state.last_change
+                wake = min(t for t in (deadline, peer_wake, preparing) if t > now)
+            else:
+                # A face-preparation reservation can expire without a notify.
+                # In that case begin the quiet interval at observed expiry.
+                if pending_change is not None and state.last_change == pending_change:
+                    expired_at = now
+                pending_change = None
+                released = max(expired_at, state.last_change)
+                if retry_since is not None and released <= retry_since:
+                    # No observed release. Keep backing off rather than treating
+                    # an endpoint without camera signals as permanently idle.
+                    wake = deadline
+                else:
+                    wake = max(earliest, released + quiet)
+                    if now >= wake:
+                        return
+            # Releases signal this condition, including from another loopback
+            # port. Bound cancellation latency if an endpoint never drains.
+            state.condition.wait(min(wake - now, deadline - now, .25))
 
 
 @contextmanager

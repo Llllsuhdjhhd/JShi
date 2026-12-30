@@ -7,8 +7,10 @@ from uuid import uuid4
 import re
 
 
-_CLOSERS = "”’」』）)》〉】\"'"
-_SENTENCE = re.compile(rf"[^。！？!?\n]+[。！？!?\n…]*[{re.escape(_CLOSERS)}]*")
+_CLOSERS = "”’」』）)》〉】]\"'"
+_PAIRS = dict(zip('“‘「『（(《〈【[', '”’」』）)》〉】]', strict=True))
+_END = re.compile(rf'(?:[。！？!?][。！？!?…]*|\.(?=\s)|\n+)[{re.escape(_CLOSERS)}]*')
+_ABBREVIATION = re.compile(r'(?:\b(?:[A-Za-z]|Dr|Mr|Mrs|Ms|Prof|Sr|Jr|vs|e\.g|i\.e)|(?:^|\n)\s*\d+)\.$', re.I)
 _PAUSES = "，,；;：:、 "
 _MAX_SEGMENT = 180
 
@@ -25,17 +27,43 @@ def _bounded(part: str) -> list[str]:
     return [*chunks, part]
 
 
-def sentences(text: str) -> tuple[str, ...]:
-    """Keep sentence order and punctuation; bound very long synthesis requests.
+def sentence_ends(text: str):
+    """Shared by the incremental reader and the final TTS segmenter."""
+    closing = []
+    scanned = 0
+    for match in _END.finditer(text):
+        end = match.end()
+        for pos in range(scanned, end):
+            char = text[pos]
+            if closing and closing[-1] == char:
+                closing.pop()
+            elif char in _PAIRS:
+                closing.append(_PAIRS[char])
+            elif char == '"':
+                closing.append(char)
+        scanned = end
+        if closing:
+            continue
+        if text[match.start()] == '.' and _ABBREVIATION.search(text[:end]):
+            continue
+        if text[match.start()] == '\n' and text[:match.start()].rstrip().endswith(tuple(_PAUSES)):
+            continue
+        yield end
 
-    A segment never starts with punctuation: the TTS service rejects such requests.
-    """
-    parts = _SENTENCE.findall(text.strip())
+
+def sentences(text: str, *, continuation=False) -> tuple[str, ...]:
+    """Keep sentence order, quotes and punctuation; bound long TTS requests."""
+    text = text.rstrip() if continuation else text.strip()
     merged: list[str] = []
-    for part in parts:
+    start = 0
+    for end in (*sentence_ends(text), len(text)):
+        part = text[start:end]
+        if not part or (not merged and continuation and part.isspace()):
+            continue
+        start = end
         if merged and not re.search(r"\w", part):
             merged[-1] += part
-        else:
+        elif part.strip('。！？!?\n'):
             merged.append(part)
     return tuple(chunk for part in merged for chunk in _bounded(part) if chunk.strip())
 

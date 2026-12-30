@@ -767,7 +767,10 @@ class VoiceJEV:
                 from jshi.models.base import ModelResponse
                 from jshi.voice.speech_stream import consume_spoken
                 feed = getattr(self, '_sentence_feed', None) if request.purpose == 'voice_jev_entry' else None
-                text = consume_spoken(target.generate_stream(request), speak, feed)
+                compact = getattr(self, '_combined_compact', None) if request.purpose == 'voice_jev' else None
+                on_recall = getattr(self, '_on_recall', None) if compact is not None else None
+                text = consume_spoken(target.generate_stream(request), speak, feed, combined_compact=compact,
+                                      on_recall=on_recall)
                 if not text.strip():
                     raise RuntimeError('模型未返回正文')
                 return ModelResponse(text=text, model=getattr(target, 'name', ''), metadata={'stream': True})

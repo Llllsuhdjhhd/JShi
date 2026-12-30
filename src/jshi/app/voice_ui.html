@@ -866,6 +866,7 @@ function displayedSpeaker(speaker,certainty='',ranked=[],view=null){
   return identityCaption({label:speaker.label||'归属待定',source,state,score});
 }
 function refreshIdentityDetails(row){
+  if(row?.group&&conflictingSpeakers(row.group.rows))splitFragments(row.group);
   if(!row?.identityDetails)return;
   const models=(row.personalPrediction?.result?.ranking||[]).filter(r=>Number.isFinite(r.score)).slice().sort((a,b)=>b.score-a.score);
   const lines=['句首：'+row.who.textContent.replace(/：$/,''),'显示依据：'+(row.identityView?.reason||'按本句当前证据显示；尚无额外说明'),row.ranking.textContent||'声纹：没有有效比较'];
@@ -1232,28 +1233,75 @@ function log(text, kind='notice', atMs=null, before=null, author='') {
   const sameKind=Array.from($('log').children).filter(row=>(row.className==='notice model-info')===modelRow);
   if(sameKind.length>100){
     const old=sameKind[0];
-    if(old.inputId){inputRows.delete(old.inputId);selectedInputs.delete(old.inputId);selectionChanged();}
+    if(old.inputId){
+      for(const [id,row] of inputRows)if(row.p===old||old.contains?.(row.p)){
+        row.anchor?.remove();inputRows.delete(id);selectedInputs.delete(id);
+      }
+      selectionChanged();
+    }
     old.remove();
   }
-  if(kind==='input')modelInput(p,!before);
+  // An ASR result inserted before a reply may still be the latest user input.
+  if(kind==='input')modelInput(p,!before||sameKind.filter(row=>row.inputId||row===p).at(-1)===p);
   return p;
 }
 // A live recognizer can publish a leading fragment after the rest of the sentence.
 function audioRowOrder(m){
   if(m.speaker.method==='user_selected'||m.pipeline?.audio_timing_expected===false)return null;
   const capture=m.capture_id||captureId, absolute=m.recorded_start_at_ms;
-  if(capture&&Number.isFinite(m.start_ms))return {axis:'capture:'+capture,start:m.start_ms};
-  return Number.isFinite(absolute)?{axis:'recorded',start:absolute}:null;
+  if(capture&&Number.isFinite(m.start_ms))return {axis:'capture:'+capture,start:m.start_ms,absolute};
+  return Number.isFinite(absolute)?{axis:'recorded',start:absolute,absolute}:null;
 }
 const utteranceUpdates = new Map();
 function mergeUtteranceUpdate(update){
   const previous=utteranceUpdates.get(update.utterance_id);
-  if(!update.delta||!previous)return update;  // a full snapshot replaces old state
+  if(Number.isFinite(previous?.version)&&update.version<previous.version)return null;
+  const ordered=(a,b)=>a.start_ms-b.start_ms||a.end_ms-b.end_ms;
+  if(!update.delta||!previous)return {...update,parts:[...update.parts].sort(ordered)};
   const key=(a,b)=>a+':'+b;
   const parts=new Map(previous.parts.map(p=>[key(p.start_ms,p.end_ms),p]));
   for(const [a,b] of update.removed||[])parts.delete(key(a,b));
   for(const p of update.parts)parts.set(key(p.start_ms,p.end_ms),p);
-  return {...update,parts:[...parts.values()].sort((a,b)=>a.start_ms-b.start_ms||a.end_ms-b.end_ms)};
+  return {...update,parts:[...parts.values()].sort(ordered)};
+}
+// Presentation groups are reversible. A revision may split a previous group,
+// so retain each speaker, recording and original position in the timeline.
+function conflictingSpeakers(rows){
+  const labels=rows.map(r=>r.identityView?
+    (r.identityView.state==='确定'?r.identityView.label:null):r.recognizedSpeaker);
+  return new Set(labels.filter(Boolean)).size>1;
+}
+function splitFragments(group){
+  if(!group)return;
+  for(const row of group.rows){
+    row.body.textContent=row.finalRevisionText||row.originalText;
+    if(row.anchor){row.anchor.replaceWith(row.p);delete row.anchor;}
+    if(row.p===latestModelInput){row.p.appendChild(row.modelUi.panel);row.p.appendChild(row.modelUi.button);}
+    row.utteranceState?.remove();delete row.utteranceState;delete row.p.dataset.utterance;
+    delete row.group;
+  }
+  group.details.remove();
+  delete group.rows[0].fragmentDetails;
+}
+function groupFragments(rows,text,utterance=null){
+  if(rows.length<2||new Set(rows).size!==rows.length||
+     rows.some(r=>!r?.extra||r.mergedInto||r.overlap)||conflictingSpeakers(rows))return;
+  for(const row of rows)splitFragments(row.group);
+  const first=rows[0],details=document.createElement('details'),summary=document.createElement('summary');
+  const group={rows,utterance,details};
+  first.body.textContent=text;
+  first.fragmentDetails=details;
+  summary.textContent=utterance?'同次发言的声音片段':'连续发言 · 逐段转写与声音';
+  details.appendChild(summary);first.extra.appendChild(details);
+  detailLine(details,'首段原文：'+(first.finalRevisionText||first.originalText));
+  for(const row of rows){
+    row.group=group;
+    if(row===first)continue;
+    row.anchor=document.createComment('voice fragment');
+    row.p.replaceWith(row.anchor);
+    if(row.p===latestModelInput){first.p.appendChild(row.modelUi.panel);first.p.appendChild(row.modelUi.button);}
+    details.appendChild(row.p);
+  }
 }
 function refreshUtteranceGroups(updates=utteranceUpdates.values()){
   const states={unknown:'表达状态待定',paused:'停顿待续',interrupted:'被插话',complete:'表达结束'};
@@ -1261,6 +1309,11 @@ function refreshUtteranceGroups(updates=utteranceUpdates.values()){
   for(const update of updates){
     let group=[];
     for(const part of update.parts||[]){
+      const row=inputRows.get(part.input_id);
+      if(row?.group?.utterance===null||row?.mergedInto){
+        if(group.length)displayUpdates.push({...update,parts:group});
+        group=[];continue;
+      }
       const previous=group.at(-1);
       if(previous&&Number.isFinite(part.start_ms)&&Number.isFinite(previous.end_ms)&&part.start_ms-previous.end_ms>1200){
         displayUpdates.push({...update,parts:group});group=[];
@@ -1274,14 +1327,12 @@ function refreshUtteranceGroups(updates=utteranceUpdates.values()){
     if(!parts.length)continue;
     const first=inputRows.get(parts[0].input_id);
     if(!first?.body)continue;
-    first.body.textContent=parts.map(p=>inputRows.get(p.input_id).finalRevisionText||p.text).join('');
+    const text=parts.map(p=>inputRows.get(p.input_id).finalRevisionText||p.text).join('');
+    if(parts.length===1)first.body.textContent=text;
+    else groupFragments(parts.map(p=>inputRows.get(p.input_id)),text,update.utterance_id);
     first.p.dataset.utterance=update.utterance_id;
     if(!first.utteranceState){first.utteranceState=document.createElement('small');first.utteranceState.className='jev-detail';first.extra.appendChild(first.utteranceState);}
     first.utteranceState.textContent=states[update.state]||'表达状态待定';
-    if(parts.length>1){
-      if(!first.fragmentDetails){const details=document.createElement('details'),summary=document.createElement('summary');summary.textContent='同次发言的声音片段';details.appendChild(summary);first.extra.appendChild(details);first.fragmentDetails=details;}
-      for(const part of parts.slice(1)){const row=inputRows.get(part.input_id);if(row?.p&&row.p!==first.p){if(row.p===latestModelInput){first.p.appendChild(row.p.modelUi.panel);first.p.appendChild(row.p.modelUi.button);}first.fragmentDetails.appendChild(row.p);}}
-    }
   }
 }
 function inputDetails(p){
@@ -1319,20 +1370,41 @@ async function devices() {
   $('device').value = previous || (preferred ? preferred.deviceId : '');
 }
 const playbackClocks = new Map();
-function showPlaybackClock(id,phase,at=Date.now()) {
+function showPlaybackClock(id,phase,at) {
   const entry=playbackClocks.get(id);if(!entry)return;
-  if(phase==='started'&&!entry.started)entry.started=at;
-  if(phase==='completed'&&!entry.completed)entry.completed=at;
-  const fmt=t=>Number.isFinite(t)?new Date(t).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false,hour:'2-digit',minute:'2-digit',second:'2-digit',fractionalSecondDigits:3}):'待定';
-  for(const el of entry.nodes)el.textContent='生成 '+fmt(entry.generated)+' · 开始播放 '+(entry.started?fmt(entry.started):'尚未播放')+' · 播完 '+(entry.completed?fmt(entry.completed):'尚未播完');
+  if(phase==='started'&&(!Number.isFinite(entry.started)||(Number.isFinite(at)&&at<entry.started)))entry.started=at??null;
+  if(phase==='completed'&&entry.completed===undefined)entry.completed=at??null;
+  if(phase==='paused'||phase==='resumed')entry.paused=phase==='paused';
+  if(['stopped','replaced','disconnected'].includes(phase))entry.closed=phase;
+  const fmt=t=>Number.isFinite(t)?new Date(t).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false,hour:'2-digit',minute:'2-digit',second:'2-digit',fractionalSecondDigits:3}):'时间未记录';
+  const origin=Number.isFinite(entry.generated)?'生成 '+fmt(entry.generated):
+    Number.isFinite(entry.sent)?'发出 '+fmt(entry.sent):'生成时间未记录';
+  const start=entry.started!==undefined?fmt(entry.started):(entry.closed||entry.completed!==undefined?'未收到开始回执':'尚未播放');
+  const closed={stopped:'已停止播放',replaced:'已切换回复，播完未确认',disconnected:'已断开，播完未确认'};
+  const end=entry.completed!==undefined?'播完 '+fmt(entry.completed):closed[entry.closed]||
+    (entry.paused?'已暂停':'尚未播完');
+  for(const el of entry.nodes)el.textContent=origin+' · 开始播放 '+start+' · '+end;
 }
-function finishPlaybackClock(at=Date.now()) {
-  if(audioDone&&!playing&&!queue.length&&endedSegments.size>0&&
-     [...endedSegments].every(n=>finishedSegments.has(n)))showPlaybackClock(replyId,'completed',at);
+// Phone acknowledgements and synthesis events can arrive in either order.
+// Keep them on the original row, independent of which reply is playing now.
+function finishPlaybackClock(id=replyId) {
+  const entry=playbackClocks.get(id);
+  if(!entry?.audioDone||!entry.ended.size||entry.completed!==undefined)return;
+  const last=Math.max(...entry.ended);
+  if(entry.ended.size!==last+1||entry.receipts.size!==entry.ended.size)return;
+  for(const n of entry.ended)if(!entry.receipts.has(n))return;
+  showPlaybackClock(id,'completed',entry.receipts.get(last));
+}
+function playbackReceipt(id,segment,phase,at){
+  const entry=playbackClocks.get(id);if(!entry)return;
+  if(phase==='started')showPlaybackClock(id,'started',at);
+  if(phase==='completed'&&!entry.receipts.has(segment)){
+    entry.receipts.set(segment,at);finishPlaybackClock(id);
+  }
 }
 function ack(segment,phase) {
   const at=Date.now();
-  if(phase==='started')showPlaybackClock(replyId,'started',at);
+  if(startedSegments.has(segment))playbackReceipt(replyId,segment,phase,at);
   const clock=playbackClocks.get(replyId);
   send({type:'played',reply_id:replyId,segment,phase,browser_at_ms:at,
     audio_received_at_ms:clock?.firstAudio, audio_wait_ms:clock?.firstAudioMono!=null?performance.now()-clock.firstAudioMono:null});
@@ -1344,7 +1416,7 @@ function refreshStatus() {
 function complete(segment) {
   if (finishedSegments.has(segment) || !endedSegments.has(segment)) return;
   if ((playing && playing.segment === segment) || queue.some(x=>x.segment===segment)) return;
-  finishedSegments.add(segment); ack(segment,'completed');finishPlaybackClock();
+  finishedSegments.add(segment); ack(segment,'completed');
 }
 function play() {
   if (paused || playing || !queue.length || !outputContext || nextHolds.size) return;
@@ -1365,7 +1437,7 @@ function play() {
 }
 function pause() {
   window.jshiAvatar?.mouth(-1);
-  paused = true;
+  paused = true;showPlaybackClock(replyId,'paused');
   if (source && playing) {
     const consumed = Math.floor((outputContext.currentTime-playing.startedAt)*playing.rate);
     const remaining = playing.samples.slice(Math.max(0,consumed));
@@ -1377,7 +1449,8 @@ function pause() {
   }
   $('status').textContent='正在听你说';
 }
-function clearPlayback() {
+function clearPlayback(reason='stopped') {
+  showPlaybackClock(replyId,reason);
   window.jshiAvatar?.mouth(-1);
   if (replyId) { invalidReplies.add(replyId); if(invalidReplies.size>100) invalidReplies.delete(invalidReplies.values().next().value); }
   if(source) { source.onended=null; source.stop(); source.disconnect(); }
@@ -1536,12 +1609,21 @@ function message(m) {
   else if(m.type==='utterance_updates') {
     const changed=[];
     for(const update of m.updates||[]){
-      const merged=mergeUtteranceUpdate(update);
+      const merged=mergeUtteranceUpdate(update);if(!merged)continue;
+      const prior=utteranceUpdates.get(merged.utterance_id);
+      for(const part of prior?.parts||[]){
+        const row=inputRows.get(part.input_id);
+        if(row?.group?.utterance===merged.utterance_id)splitFragments(row.group);
+      }
       utteranceUpdates.set(merged.utterance_id,merged);
       changed.push(merged);
     }
     while(utteranceUpdates.size>128)utteranceUpdates.delete(utteranceUpdates.keys().next().value);
     refreshUtteranceGroups(changed);
+  }
+  else if(m.type==='voice_continuation_join'){
+    const rows=(m.input_ids||[]).map(id=>inputRows.get(id));
+    if(m.text)groupFragments(rows,m.text);
   }
   else if(m.type==='transcript_revision_pending') {
     const first=inputRows.get((m.input_ids||[])[0]);
@@ -1555,6 +1637,7 @@ function message(m) {
     }
   }
   else if(m.type==='transcript_revision') {
+    for(const id of m.input_ids||[])splitFragments(inputRows.get(id)?.group);
     const first=inputRows.get((m.input_ids||[])[0]);
     if(first?.extra){
       if(!first.revisionHistory){
@@ -1626,6 +1709,7 @@ function message(m) {
     if(row?.meta&&row?.who&&row?.jevNote&&row.training?.savedSource!=='manual'){
       const routed=row.meta.textContent.includes('未交主流程') ? ' · 未交主流程' : '';
       row.who.textContent=displayedSpeaker(m.speaker,m.certainty,row.voiceprintCandidates,m.identity_display)+'：';
+      row.recognizedSpeaker=m.speaker.status==='recognized'?m.speaker.label:null;
       row.identityView=m.identity_display;row.who.title=(m.identity_display?.label||m.speaker.label)+'：'+(m.identity_display?.reason||m.reason||'');
       row.meta.textContent=personLabel(m.speaker.label)+' · 轨迹 '+m.speaker.track_id+' · '+verdict+(row.overlap ? ' · 声音重叠' : '')+routed;
       row.jevNote.hidden=false;row.jevNote.textContent=(m.identity_display?'句首显示：'+displayedSpeaker(m.speaker,m.certainty,row.voiceprintCandidates,m.identity_display)+'\n'+m.identity_display.reason+'\n':'')+'原始声音判断：'+personLabel(m.voice_initial.label)+'\n'+verdict+'\n'+(m.certainty==='可能'?'JEV推测：'+personLabel(m.speaker.label)+'（尚未确认；JEV未提供数值置信度）\n':'')+'最终归属依据：'+(m.reason||'未提供');
@@ -1641,7 +1725,9 @@ function message(m) {
     const time=ms=>Math.floor(ms/60000)+':'+((ms%60000)/1000).toFixed(1).padStart(4,'0');
     const wall=ms=>new Date(ms).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});
     const audioOrder=audioRowOrder(m);
-    const before=audioOrder&&Array.from($('log').children).find(row=>row.audioOrder?.axis===audioOrder.axis&&row.audioOrder.start>audioOrder.start);
+    const before=audioOrder&&Array.from($('log').children).find(row=>
+      (row.audioOrder?.axis===audioOrder.axis&&row.audioOrder.start>audioOrder.start)||
+      (Number.isFinite(audioOrder.absolute)&&row.replySentAt>audioOrder.absolute));
     const stamp='音频 +'+time(m.start_ms)+'–'+time(m.end_ms), meta=document.createElement('span');
     const p=log(m.text,'input',m.received_at_ms,before,displayedSpeaker(m.speaker,'',[],m.identity_display)+'：');
     const who=p.author,body=p.body;
@@ -1664,7 +1750,7 @@ function message(m) {
     if(m.input_id){const button=document.createElement('button');button.className='select-input';button.textContent=m.overlap ? '重叠，无法登记' : '选择声音';button.disabled=!!m.overlap;
       button.onclick=()=>{if(selectedInputs.has(m.input_id)){selectedInputs.delete(m.input_id);p.classList.remove('selected');button.textContent='选择声音';}
         else if(selectedInputs.size<32){selectedInputs.set(m.input_id,true);p.classList.add('selected');button.textContent='已选择 ✓';}selectionChanged();};
-      extra.appendChild(button);p.inputId=m.input_id;const row={p,meta,body,button,who,extra,toggle,ranking,jevNote,time:stamp,overlap:m.overlap,voiceprintCandidates:trainingCandidates,identityView:m.identity_display,identityComparison:m.identity_comparison,modelUi:p.modelUi};inputRows.set(m.input_id,row);trainingLabel(row,m.input_id,trainingCandidates,m.personal_prediction,m.identity_comparison);attachIdentityDetails(row,m.input_id);if(!before)latestInputId=m.input_id;
+      extra.appendChild(button);p.inputId=m.input_id;const row={p,meta,body,button,who,extra,toggle,ranking,jevNote,originalText:m.text,recognizedSpeaker:m.speaker.status==='recognized'?m.speaker.label:null,time:stamp,overlap:m.overlap,voiceprintCandidates:trainingCandidates,identityView:m.identity_display,identityComparison:m.identity_comparison,modelUi:p.modelUi};inputRows.set(m.input_id,row);trainingLabel(row,m.input_id,trainingCandidates,m.personal_prediction,m.identity_comparison);attachIdentityDetails(row,m.input_id);if(p===latestModelInput)latestInputId=m.input_id;
       const pipelineLine=document.createElement('small');pipelineLine.className='jev-detail';pipelineLine.style.whiteSpace='pre-line';extra.appendChild(pipelineLine);row.pipelineLine=pipelineLine;
       const timing=document.createElement('small');timing.className='jev-detail';timing.style.whiteSpace='pre-line';timing.textContent=voiceLatencyText(m.voice_latency);extra.appendChild(timing);row.voiceLatency=timing;
       applyPipeline(row,{audio_timing_expected:true,asr_returned_at_ms:m.received_at_ms,...(m.pipeline||{})});
@@ -1721,8 +1807,15 @@ function message(m) {
   else if(m.type==='jev') {const labels={ignore:'只记录现场',resume:'继续当前状态',stop:'停止',respond:'接话',clarify:'澄清'}; $('judge').textContent='JEV：'+(m.direct_reply?'我回答':(labels[m.action] || m.action))+' · '+m.reason;}
   else if(m.type==='jev_reply') {if(m.route==='self_reply')for(const owner of progressOwners(m))modelProgress(owner,'快思考已直接作答',true);$('judge').textContent=m.route==='waiting_ack'?'JEV短答 · 主认知正在处理':'JEV直接回答 · 本轮未进入主认知和记忆写入';}
   else if(m.type==='reply') {
-    clearPlayback(); replyId=m.reply_id; paused=m.paused;audioDone=false;refreshStatus();
-    const clockEntry={generated:m.generated_at_ms,nodes:[]};playbackClocks.set(replyId,clockEntry);
+    const existing=playbackClocks.get(m.reply_id);
+    if(existing){
+      existing.generated??=m.generated_at_ms;existing.sent??=m.sent_at_ms;
+      showPlaybackClock(m.reply_id,'generated');return;
+    }
+    if(invalidReplies.has(m.reply_id))return;
+    clearPlayback('replaced'); replyId=m.reply_id; paused=m.paused;audioDone=false;refreshStatus();
+    const clockEntry={generated:m.generated_at_ms,sent:m.sent_at_ms,paused:m.paused,
+      nodes:[],ended:new Set(),receipts:new Map()};playbackClocks.set(replyId,clockEntry);
     while(playbackClocks.size>64)playbackClocks.delete(playbackClocks.keys().next().value);
     let lastRow;
     if(m.items) for(const item of m.items) {
@@ -1730,8 +1823,8 @@ function message(m) {
       const known=(item.target_ids||[]).map(id=>speakerLabels.get(id)).filter(name=>name && !String(name).startsWith('OBJ-'));
       const to=(named.length?named:known).join('、') || '现场';
       lastRow=log(item.text,'reply',m.generated_at_ms,null,'匠石 → '+to);
-      clockEntry.nodes.push(lastRow.querySelector('time'));
-    } else {lastRow=log(m.text,'reply',m.generated_at_ms,null,'匠石');clockEntry.nodes.push(lastRow.querySelector('time'));}
+      lastRow.replySentAt=m.sent_at_ms;clockEntry.nodes.push(lastRow.querySelector('time'));
+    } else {lastRow=log(m.text,'reply',m.generated_at_ms,null,'匠石');lastRow.replySentAt=m.sent_at_ms;clockEntry.nodes.push(lastRow.querySelector('time'));}
     clockEntry.row=lastRow;
     showPlaybackClock(replyId,'generated');
     const displayedReply=replyId;
@@ -1746,11 +1839,13 @@ function message(m) {
   else if(m.type==='phone_viseme' && phoneOutput && m.reply_id===replyId && phoneSpeaking && !paused) {
     window.jshiAvatar?.mouth(m.shape);
   }
-  else if(m.type==='phone_played' && phoneOutput && m.reply_id===replyId){
+  else if(m.type==='phone_played' && phoneOutput){
+    playbackReceipt(m.reply_id,m.segment,m.phase,m.browser_at_ms);
+    if(m.reply_id!==replyId)return;
     if(m.phase==='started'){
-      phoneSpeaking=true;startedSegments.add(m.segment);showPlaybackClock(replyId,'started',m.browser_at_ms);
+      phoneSpeaking=true;startedSegments.add(m.segment);
     }else if(m.phase==='completed'){
-      window.jshiAvatar?.mouth(-1);phoneSpeaking=false;finishedSegments.add(m.segment);finishPlaybackClock(m.browser_at_ms);
+      window.jshiAvatar?.mouth(-1);phoneSpeaking=false;finishedSegments.add(m.segment);
     }
     refreshStatus();
   }
@@ -1763,8 +1858,15 @@ function message(m) {
     for(let i=0;i<samples.length;i++) samples[i]=view.getInt16(i*2,true)/32768;
     queue.push({segment:m.segment,samples,rate:m.rate}); play();
   }
-  else if(m.type==='segment_end' && m.reply_id===replyId) { endedSegments.add(m.segment); if(!phoneOutput)complete(m.segment); }
-  else if(m.type==='audio_end' && m.reply_id===replyId) {audioDone=true;finishPlaybackClock();refreshStatus();}
+  else if(m.type==='segment_end') {
+    playbackClocks.get(m.reply_id)?.ended.add(m.segment);finishPlaybackClock(m.reply_id);
+    if(m.reply_id===replyId){endedSegments.add(m.segment);if(!phoneOutput)complete(m.segment);}
+  }
+  else if(m.type==='audio_end') {
+    const entry=playbackClocks.get(m.reply_id);
+    if(entry){entry.audioDone=true;finishPlaybackClock(m.reply_id);}
+    if(m.reply_id===replyId){audioDone=true;refreshStatus();}
+  }
   else if(m.type==='block_next' || m.type==='clear_block') {
     if(Number.isFinite(m.permit_seq) && m.permit_seq < permitSeq) return;
     if(Number.isFinite(m.permit_seq)) permitSeq=m.permit_seq;
@@ -1783,9 +1885,10 @@ function message(m) {
     for(const id of m.cleared||[]) {holdReasons.delete(id);nextHolds.delete(id);}
     if(m.reason_id) holdReasons.delete(m.reason_id);
     if(holdReasons.size) return;
-    paused=false; play(); refreshStatus();
+    paused=false; showPlaybackClock(replyId,'resumed'); play(); refreshStatus();
   }
-  else if(m.type==='stop' && (!m.reply_id || m.reply_id===replyId)) {
+  else if(m.type==='stop' && m.reply_id && m.reply_id!==replyId)showPlaybackClock(m.reply_id,'stopped');
+  else if(m.type==='stop') {
     if(Number.isFinite(m.permit_seq) && m.permit_seq < permitSeq) return;
     if(Number.isFinite(m.permit_seq)) permitSeq = m.permit_seq;
     holdReasons.clear(); nextHolds.clear(); clearPlayback(); $('status').textContent='已停止播放';
@@ -1802,7 +1905,7 @@ async function closeVoice() {
   captureToken='';captureId='';stopVision();inputMode('text');
   if(pendingTyped){pendingTyped.badge.textContent='连接已关闭，接收状态待确认';if(!$('typed').value)$('typed').value=pendingTyped.text;refreshTextToggle();pendingTyped=null;textSending=false;$('send-text').disabled=false;}
   $('voice-dock').classList.remove('active');$('voice-hint').textContent='语音已停止，点击「开始对话」重新连接';
-  ready=false;voiceButton(false); mainBusy=false;clearTimeout(silenceTimer); clearPlayback();
+  ready=false;voiceButton(false); mainBusy=false;clearTimeout(silenceTimer); clearPlayback('disconnected');
   $('match-threshold').disabled=true;
   const oldWs=ws, oldCapture=captureContext, oldOutput=outputContext;
   window.jshiAvatar?.reset();

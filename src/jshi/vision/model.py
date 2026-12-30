@@ -142,6 +142,7 @@ class VisionModel:
         send_payload = dict(payload)
         priority = send_payload.pop('_mlx_priority', 10)
         preemptible = bool(send_payload.pop('_mlx_preemptible', False))
+        purpose = send_payload.pop('_vision_purpose', '')
         endpoint = self.config.endpoint.rstrip('/')
         if not endpoint.endswith('/chat/completions'):
             endpoint += '/chat/completions'
@@ -151,14 +152,17 @@ class VisionModel:
         if not self.config.local_mlx:
             headers["Authorization"] = "Bearer " + self.config.api_key
         request = Request(endpoint, data=json.dumps(send_payload).encode(), headers=headers)
-        slot = background_slot(endpoint, timeout=self.config.timeout_seconds, priority=priority) if self.config.local_mlx else nullcontext()
+        options = {'purpose': purpose} if purpose else {}
+        slot = (background_slot(endpoint, timeout=self.config.timeout_seconds, priority=priority, **options)
+                if self.config.local_mlx else nullcontext())
         with slot, urlopen(request, timeout=self.config.timeout_seconds) as response:
             if preemptible and send_payload.get('stream'):
-                return self._collect_preemptible_stream(response, endpoint, priority)
+                return self._collect_preemptible_stream(response, endpoint, priority,
+                                                        require_complete=purpose == 'vision_archive')
             return json.load(response)
 
     @staticmethod
-    def _collect_preemptible_stream(response, endpoint, priority):
+    def _collect_preemptible_stream(response, endpoint, priority, *, require_complete=False):
         parts, finish = [], None
         for raw_line in response:
             if is_preempted(endpoint, my_priority=priority):
@@ -168,6 +172,8 @@ class VisionModel:
                 continue
             body = line[5:].strip()
             if body == '[DONE]':
+                if require_complete and finish not in ('stop', 'length'):
+                    raise RuntimeError('视觉档案归纳缺少结束状态')
                 break
             event = json.loads(body)
             if event.get('error'):
@@ -178,6 +184,9 @@ class VisionModel:
                 parts.append(chunk)
             if reason := choice.get('finish_reason'):
                 finish = reason
+        else:
+            if require_complete:
+                raise RuntimeError('视觉档案归纳流中途结束')
         return {'choices': [{'message': {'content': ''.join(parts)}, 'finish_reason': finish or 'stop'}]}
 
     def local_vision_route(self):
@@ -253,9 +262,9 @@ class VisionModel:
                             ('\n当时的观察：' + description if description else '')})
             content.append({'type':'image_url','image_url':{'url':'data:image/jpeg;base64,' + base64.b64encode(photo).decode()}})
         payload = {'model':self.config.model,'messages':[{'role':'user','content':content}],
-                   'max_tokens':1600, 'stream':False}
+                   'max_tokens':1600, 'stream':False, '_vision_purpose':'vision_archive'}
         if self.config.local_mlx:
-            payload['enable_thinking'] = False
+            payload.update(enable_thinking=False, stream=True, _mlx_priority=20, _mlx_preemptible=True)
         choice = self.transport(payload)['choices'][0]
         if choice.get('finish_reason') == 'length':
             raise ValueError('视觉档案归纳不完整')

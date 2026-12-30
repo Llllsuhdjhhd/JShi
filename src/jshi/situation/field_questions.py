@@ -2,6 +2,8 @@
 import json
 import re
 
+from jshi.textutil import query_terms
+
 from . import field_journal as journal, place_dialogue, place_segments
 
 
@@ -83,7 +85,7 @@ def reply_to(db, subject, session, ident, at, speaker, place, speech_breaks):
     return link, prior['event'].removeprefix('played:'), prior['captured']
 
 
-def explicit_reply(store, sayhello, subject, session, target, cited):
+def matching_reply(store, subject, session, target, cited):
     """A text answer can arrive as cited feedback, without a microphone event."""
     words = [r for r in cited if not r.visual and r.text]
     if not words or len(words[0].people) != 1 or any(r.people != words[0].people for r in words):
@@ -94,7 +96,61 @@ def explicit_reply(store, sayhello, subject, session, target, cited):
     if match:
         link, delivery, played = match
         if link['ref'] == f"Q{target['id']}" and link['version'] == target['version']:
-            sayhello.note_field_question_played(subject, link, delivery, now=played)
-            sayhello.note_field_question_reply(
-                subject, link['ref'], session_id=session, reply_ref=first.material_id, now=first.at,
-                link=link, delivery_id=delivery, speaker=first.people[0])
+            return first, link, delivery, played
+
+
+def explicit_reply(sayhello, subject, session, match):
+    first, link, delivery, played = match
+    sayhello.note_field_question_played(subject, link, delivery, now=played)
+    sayhello.note_field_question_reply(
+        subject, link['ref'], session_id=session, reply_ref=first.material_id, now=first.at,
+        link=link, delivery_id=delivery, speaker=first.people[0])
+
+
+_SHORT = re.compile(r'(?:嗯+|对的?|是的?|没错|不对|不是的?|没有|在|不在|还在|有|没了)[啊呀哦啦呢吧]*')
+_NEGATIVE = re.compile(r'没(?!错)|不(?:是|对|在|再|属)|并非|否认|未(?:曾|有|见|在)')
+_QUESTION = re.compile(r'[？?]|[吗么呢]$|是否|([\u4e00-\u9fff])(?:不|没)\1|有没有')
+
+
+def statements(words):
+    """A follow-up question cannot supply the object missing from a statement."""
+    parts = (s.strip(' ，,。.!！') for s in re.findall(r'[^。！？?!.]+[。！？?!.]?', words))
+    return tuple(s for s in parts if s and not _SHORT.fullmatch(s) and not _QUESTION.search(s))
+
+
+def _terms(text):
+    # Match a named object, not single characters or bigrams spanning punctuation.
+    return {w for part in re.findall(r'[\u4e00-\u9fff]+|[a-zA-Z0-9]+', text)
+            for w in query_terms(part) if len(w) > 1}
+
+
+def supports_answer(target, row, cited, match):
+    """Only the answer and new evidence can support the target, never the residual gap."""
+    question, answer = target['text'], row['内容'].strip(' ，,。.!！')
+    # With a composite owner the speaker alone cannot identify the subject in question.
+    owner = re.split('[与、和，,的]', target.get('owner') or '')[-1]
+    topic = _terms(owner) & _terms(question)
+    if not topic:
+        topic = _terms(re.sub(r'是否|当前|仍然|已经|什么|哪里|哪个|这个|那个', ' ', question))
+    spoken = [r.text for r in cited if not r.visual and r.text]
+    # A pending observation about the question cannot turn unrelated speech into a reply.
+    evidence = spoken or [r.text for r in cited if r.visual and r.text]
+    answer_terms = _terms(answer)
+    open_slot = re.search(r'谁|哪|什么|怎么|多少', question)
+    negative = bool(_NEGATIVE.search(answer))
+    if match and not open_slot and len(spoken) == 1:
+        text = spoken[0].strip(' ，,。.!！')
+        if _SHORT.fullmatch(text):
+            return (bool(_NEGATIVE.search(text)) == negative
+                    and bool(_SHORT.fullmatch(answer) or topic & answer_terms))
+    for words in evidence:
+        for text in statements(words):
+            if spoken and bool(_NEGATIVE.search(text)) != negative:
+                continue
+            if topic & answer_terms & _terms(text):
+                return True
+            # A name or place can fill the requested slot without repeating the question.
+            if open_slot and answer_terms and answer in text and (match or (
+                    row['记入'] == '所处环境' and re.search(r'哪[一儿里个间]|什么(?:地方|地点|房间)', question))):
+                return True
+    return False

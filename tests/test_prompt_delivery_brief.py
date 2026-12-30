@@ -19,3 +19,18 @@ def test_old_unrelated_open_work_is_not_repeated_but_related_work_can_return():
         'used_at':now-timedelta(days=14),'need':'banana milk supermarket','tool_name':'search'}
     assert not select_tool_related_entries([item], query='geometry algebra homework',now=now,ttl_s=1)
     assert select_tool_related_entries([item],query='banana milk supermarket',now=now,ttl_s=1)
+
+
+def test_waiting_intake_is_not_a_perpetually_executing_job():
+    now = utc_now()
+    stamp = now - timedelta(days=40)
+    item = {'section': 'in_use', 'status': '待补信息', 'need': '打开 deep sea 网页版',
+            'used_at': stamp, 'updated_at': stamp, 'waiting_for': ['要查什么？']}
+    def selected(query, **changes):
+        return select_tool_related_entries([{**item, **changes}], query=query, now=now, ttl_s=1)
+    assert not selected('你想知道我家在哪里吗？')
+    assert not selected('这里的景色怎么样？')
+    assert selected('上次那个任务还缺什么？')
+    assert selected('打开 deep sea 网页版')
+    assert selected('我家在杭州。', updated_at=now)
+    assert selected('我家在杭州。', status='使用中')

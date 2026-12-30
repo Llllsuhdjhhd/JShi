@@ -5,7 +5,8 @@ import re
 from dataclasses import dataclass
 
 from jshi.core.tool_handling import parse_tool_handling
-from jshi.sayhello import SayHelloCoordinator
+from jshi.sayhello import PrivacyLevel, SayHelloCoordinator
+from jshi.sayhello.newcomer import greeting_segment, newcomer_greeting
 from jshi.situation.field_watches import parse_watch_id, speech_actions
 
 
@@ -17,6 +18,7 @@ class WatchRefs(dict):
         self.port = port
         self.expected = expected
         self.late = late
+        self.arrival_at = None
         self.explicit = {parse_watch_id(a.get('编号')) for a in actions or ()
                          if isinstance(a, dict) and str(a.get('操作') or '').strip() == '兑现'}
 
@@ -128,9 +130,11 @@ def settle_speech(process, coordinator, subject, session, snapshot, refs, *, web
             # Owner can be a stable id or a display name. Require a unique profile
             # for a name and only attach it to its own recipient's segments.
             owner = row['owner']
+            anonymous = False
             if owner and process.profiles.get(owner) is None:
                 matches = [p for p in process.profiles.find_by_names(owner)
                            if p.status != 'rejected' and p.source != 'voice_scene']
+                anonymous = not matches
                 if len(matches) == 1:
                     targets = [(*ids, owner) if matches[0].object_id in ids else ids for ids in targets]
             opp = coordinator.sync_watch_row(subject, session, row) if coordinator else None
@@ -138,6 +142,20 @@ def settle_speech(process, coordinator, subject, session, snapshot, refs, *, web
                 continue
             indices = [i for i, ids in enumerate(tags)
                        if opp.opportunity_id in ids or opp.source_ref in ids]
+            # The scene has no profile ID for an unnamed newcomer. Authorize
+            # this role for one verified greeting segment only. Never map it
+            # to the speaker, infer an identity, or widen the actual audience.
+            arrival = getattr(refs, 'arrival_at', None)
+            if (anonymous and not web and not snapshot.get('recipient_pending')
+                    and arrival and row.get('created_at') and arrival > row['created_at']
+                    and opp.privacy != PrivacyLevel.SENSITIVE and opp.target_object_id == owner
+                    and opp.goal == row['goal']
+                    and len(refs) == 1 and wid in refs.explicit and newcomer_greeting(row)):
+                greetings = [i for i, text in enumerate(texts) if greeting_segment(text)]
+                if (len(greetings) == 1 and (not indices or indices == greetings)
+                        and targets[greetings[0]] == ('scene:' + subject,)):
+                    indices = greetings
+                    targets[indices[0]] = (*targets[indices[0]], owner)
             if not indices:
                 # A cue is context, never a fulfillment. Accept a complete quoted
                 # goal, or a single explicit model fulfillment covering the reply.

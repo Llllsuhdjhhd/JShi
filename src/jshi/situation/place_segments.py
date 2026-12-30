@@ -6,6 +6,7 @@ observations change owners. All writes share the caller's journal transaction.
 import json
 import re
 from collections import OrderedDict
+from functools import lru_cache
 from hashlib import sha256
 from io import BytesIO
 from statistics import correlation, fmean, median, pstdev
@@ -158,6 +159,9 @@ _thumb_lock = Lock()
 
 
 def _thumbnail(digest, data):
+    with _thumb_lock:
+        if digest in _thumbs:
+            return _thumbs[digest]
     from PIL import Image
     try:
         with Image.open(BytesIO(data)) as image:
@@ -182,11 +186,7 @@ def prepare_view(source, meta, data):
     """Precompute outside the journal write transaction for the inputs we compare."""
     if not data or not (source == '慢看' or _alert(meta) or meta.get('scene_relation') in ('new', 'changed')):
         return
-    digest = sha256(data).hexdigest()
-    with _thumb_lock:
-        if digest in _thumbs:
-            return
-    _thumbnail(digest, data)
+    _thumbnail(sha256(data).hexdigest(), data)
 
 
 def _samples(db, subject, frame):
@@ -231,6 +231,66 @@ def _view_change(before, after):
     return None
 
 
+PAN_GAP = 4.0
+_PATCH = tuple(y * 16 + x for y in range(3) for x in range(4))
+
+
+@lru_cache(maxsize=64)
+def shifted_overlap(before, after):
+    """Veto a pixel jump only for one clear offset across all four corners.
+
+    On the 16x12 grid retain at least three quarters of each dimension.
+    Use a common brightness offset and distributed texture, never a single
+    matching edge or a periodic pattern. Reuse this test in the slow observer.
+    """
+    if not before or not after:
+        return False
+    found = False
+    for dx in range(-4, 5):
+        for dy in range(-3, 4):
+            if dx == dy == 0:
+                continue
+            corners = [x + y * 16 for x in (max(0, -dx), min(0, -dx) + 12)
+                       for y in (max(0, -dy), min(0, -dy) + 9)]
+            offset = dx + 16 * dy
+            left = [before[c + k] for c in corners for k in _PATCH]
+            right = [after[c + k + offset] for c in corners for k in _PATCH]
+            delta = [a-b for a,b in zip(left, right)]
+            exposure = fmean(delta)
+            errors = [abs(d-exposure) for d in delta]
+            if abs(exposure) > 40 or fmean(errors) > 12:
+                continue
+            if any(fmean(errors[i:i+12]) > 16 or min(pstdev(v[i:i+12]) for v in (left,right)) < 12
+                   for i in range(0, 48, 12)):
+                continue
+            if correlation(left, right) < .9:
+                continue
+            if found:
+                return False
+            found = True
+    return found
+
+
+def _linked_pan(db, subject, reference, at, frame, capture, stream, before, after):
+    if (not stream or stream != reference['stream'] or not capture or capture != reference['capture']
+            or not 0 < at - reference['captured'] <= PAN_GAP or not shifted_overlap(before, after)):
+        return False
+    # Do not accumulate small shifts into an unlimited tour. Require
+    # direct overlap with the segment's first slow view as well.
+    from .place_evidence import withdrawn
+    first = db.execute("""select frame,input_id,stream,capture from field_place_observations
+        where subject=? and segment=? and source='慢看' order by captured,input_id limit 1""",
+        (subject, reference['segment'])).fetchone()
+    if (not first or first['stream'] != stream or first['capture'] != capture
+            or withdrawn(db, subject, frame)
+            or any(owner(db, subject, ident)['held'] for ident in {first['input_id'], reference['input_id']})):
+        return False
+    if first['frame'] == reference['frame']:
+        return True
+    anchor = _samples(db, subject, first['frame'])
+    return anchor == after or shifted_overlap(anchor, after)
+
+
 def _boundary(db, subject, segment, at, source, frame, meta, capture, stream, marker):
     if not segment:
         return '首次观察'
@@ -257,7 +317,12 @@ def _boundary(db, subject, segment, at, source, frame, meta, capture, stream, ma
         return ''
     alert = _alert(meta) or meta.get('scene_relation') in ('new', 'changed')
     if source == '慢看' or alert:
-        change = _view_change(_samples(db, subject, reference['frame']), _samples(db, subject, frame))
+        before, after = _samples(db, subject, reference['frame']), _samples(db, subject, frame)
+        change = _view_change(before, after)
+        if (change and not alert and source == '慢看' and slow and not meta.get('urgent')
+                and meta.get('trigger') != '紧急切换' and not meta.get('visual_correction')
+                and _linked_pan(db, subject, slow, at, frame, capture, stream, before, after)):
+            return ''
         if change or (alert and change is None):
             return '视角中断'
     return ''

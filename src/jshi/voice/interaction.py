@@ -19,14 +19,18 @@ _PLACE_QUESTION = re.compile(
     + _HERE + _PLACE + r'(?:吗|呢|啊|呀|么)?')
 
 
-def current_place_question(text, names=()):
+_SPEAKER_HERE = re.compile(r'(?:那|那么|请问)?(?:(?:你|您)?(?:还)?(?:知道|记得|认得|能认出|能看出))?'
+                           r'我(?:现在|此刻)?(?:身处|在)' + _PLACE + r'(?:吗|呢|啊|呀|么)?')
+
+
+def current_place_question(text, names=(), *, include_speaker=False):
     """Only a standalone question about here. Leave other referents to JEV."""
     words = re.sub(r'[\s，,。.!！?？]', '', text)
     for name in names:
         if isinstance(name, str) and name and words.startswith(name):
             words = words[len(name):]
             break
-    return bool(_PLACE_QUESTION.fullmatch(words))
+    return bool(_PLACE_QUESTION.fullmatch(words) or include_speaker and _SPEAKER_HERE.fullmatch(words))
 
 
 # The entry model has no search tool. Inspect its proposed speech, never

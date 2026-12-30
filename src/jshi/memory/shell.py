@@ -143,6 +143,7 @@ class MemoryShell:
         _candidate_mode: bool = False,
         _trace=None,
         _derived_request=None,
+        _early=None,
     ) -> Sequence[RecalledFragment]:
         context_object = interlocutor_object_id or object_id
         store = self.reflection_store
@@ -196,7 +197,13 @@ class MemoryShell:
             if _trace is not None:
                 _trace['blocked'] = 'withdrawal'
         elif _trace is not None and callable(trace):
+            if (_early and not added and not positive and _early.query.matches(_derived_request)
+                    and self._combined_allowed(_early.query)):
+                options['_early'] = _early
             fragments, _trace['lanes'] = trace(subject_id, query, **options)
+            if _early:
+                _trace['combined_event_reused'] = _early.used
+                _trace['combined_embedding_reused'] = getattr(_early, 'embedding_used', False)
             fragments = tuple(fragments)
         else:
             fragments = tuple(self._backend.recall(subject_id, query, **options))
@@ -293,12 +300,26 @@ class MemoryShell:
             return dict(result, fragments=safe, lanes={}, truncated=True)
         return dict(result, fragments=safe)
 
-    def traced_candidates(self, request, *, derived_request=None):
+    def _combined_allowed(self, query):
+        subject_id = query.subject
+        policy = getattr(self.reflection_store, 'withdrawal_policy', None)
+        links = getattr(self, 'person_links', None)
+        return not (self.backend_quarantined(subject_id) or policy and subject_id in policy.refs
+                    or links and any(query.speaker in (row['source'], row['target'])
+                                         for row in links.links(subject_id)))
+
+    def prepare_combined(self, query, *, cancelled=None):
+        prepare = getattr(self._backend, 'prepare_combined', None)
+        if callable(prepare) and self._combined_allowed(query):
+            return prepare(query, cancelled=cancelled)
+
+    def traced_candidates(self, request, *, derived_request=None, early=None):
         trace = {}
         fragments = self.recall(request.subject_id, request.query_text, object_ids=request.object_ids,
                                 interlocutor_object_id=request.interlocutor_object_id,
                                 level=request.level, limit=request.candidate_limit,
-                                _candidate_mode=True, _trace=trace, _derived_request=derived_request or request)
+                                _candidate_mode=True, _trace=trace, _derived_request=derived_request or request,
+                                _early=early)
         return fragments, trace
 
     def recall_candidates(self, request):

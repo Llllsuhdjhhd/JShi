@@ -221,6 +221,14 @@ _ACTIVITY = re.compile(r'阅读|读书|看书|游戏|玩耍|做饭|烹饪|洗菜
 _DOUBT = re.compile(r'吗|[?？]|可能|好像|像是|如果|假如|不是|打算|等会|要去|他说|她说|照片|录像|视频|刚才|以前|之前')
 
 
+def specific_room_concept(db, subject, concept):
+    """A type hint must pass the same noun and person checks as an archive entry."""
+    return bool(concept and concept not in field_places._GENERIC_ROOM_CATEGORIES
+                and concept not in ('住宅', '室内', '室外', '未命名房间')
+                and _NOUN.fullmatch(concept) and not _LOCAL.search(concept)
+                and not field_places.suspect(concept, '', field_places.person_names(db, subject)))
+
+
 def _direct(words, concept):
     return (not _DOUBT.search(words) and
             re.search(r'(?:这[里儿边]?|这间|这片|这个|这块|此处|现在).{0,5}(?:是|叫|称为|作为|到了|在).{0,12}'

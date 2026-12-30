@@ -647,6 +647,10 @@ class Rems3MemoryBackend:
         result = investigate(subject_id, query, object_id=object_id, cutoff=cutoff, limit=limit)
         return dict(result, fragments=from_recalled_fragments(result["fragments"]))
 
+    def prepare_combined(self, query, *, cancelled=None):
+        from .early import prepare_events
+        return prepare_events(self._pipeline, query, cancelled=cancelled)
+
     def recall_with_lanes(self, subject_id, query, **kwargs):
         lanes = {}
         fragments = self.recall(subject_id, query, _lanes=lanes, **kwargs)
@@ -666,6 +670,7 @@ class Rems3MemoryBackend:
         include_derived: bool = True,
         derived_object_id: str | None = None,
         _lanes: dict | None = None,
+        _early=None,
     ) -> Sequence[RecalledFragment]:
         options = dict(
             object_id=object_id,
@@ -689,12 +694,19 @@ class Rems3MemoryBackend:
             options["include_derived"] = bool(include_derived and (
                 interlocutor_object_id or len(options["object_ids"]) <= 1
             ))
-        traced = getattr(self._pipeline, "recall_with_lanes", None)
+        pipeline = self._pipeline
+        if _early:
+            try:
+                if _early.valid(pipeline):
+                    pipeline = _early.for_call(pipeline)
+            except Exception:
+                logger.debug("Combined recall unavailable", exc_info=True)
+        traced = getattr(pipeline, "recall_with_lanes", None)
         if _lanes is not None and callable(traced):
             raw, lanes = traced(subject_id, query, **options)
             _lanes.update(lanes)
         else:
-            raw = self._pipeline.recall(subject_id, query, **options)
+            raw = pipeline.recall(subject_id, query, **options)
         fragments = from_recalled_fragments(raw)
         if interlocutor_object_id:
             # 只在相关度接近时把本轮对话人关联结果前移；明显更相关的其他对象不被压过。

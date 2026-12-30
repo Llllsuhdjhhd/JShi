@@ -350,6 +350,12 @@ class QuestionLedger:
         if not activity_id or not receipt_id or medium not in {'audio','display'} or not text:
             return False
         with closing(self._db()) as db, db:
+            # Most played replies never asked a registered question. Look up
+            # the indexed evidence first and recheck the active process under
+            # the write lock only for actual candidates.
+            if not db.execute("""select 1 from situation_question_events
+                    where subject=? and evidence=? and action='ask'""", (subject_id, activity_id)).fetchone():
+                return False
             db.execute('begin immediate')
             row = db.execute("""select e.*,q.process,q.state,q.last_evidence from situation_question_events e join
                 situation_questions q on q.id=e.question_id join situation_heads h on h.subject_id=q.subject and
