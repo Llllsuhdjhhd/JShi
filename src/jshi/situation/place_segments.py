@@ -281,6 +281,10 @@ def observe(db, subject, session, ident, at, source, frame, text, meta):
                 else meta.get('原描述') or ('' if meta.get('visual_correction') else text))
     db.execute("insert into field_place_observations values(?,?,?,?,?,?,?,?,?,?,?)",
                (ident, subject, session, sid, at, frame, capture, marker, source, original, stream))
+    from . import field_live
+    field_live.note_space_observation(
+        db, subject, session, sid, cut, at, source, frame, original, meta, input_id=ident
+    )
     from .place_evidence import on_observation
     on_observation(db, subject, ident)
     if source == '慢看' and original and meta.get('independent_view'):
@@ -555,14 +559,35 @@ def attach(db, subject, input_ids, profile_id, *, basis=None, reason='原件确�
 
 
 def recognize(db, subject, ident, anchor):
-    profile = db.execute("""select id from field_profiles where subject=? and anchor=?
+    profile = db.execute("""select id, name, category, parent from field_profiles where subject=? and anchor=?
         and kind='place' and active=1""", (subject, anchor)).fetchone()
     if not profile:
         return
     try:
-        if attach(db, subject, [ident], profile[0], reason='原图复认'):
+        attached = attach(db, subject, [ident], profile['id'], reason='原图复认')
+        if attached:
             from . import place_learning
             place_learning.queue_return(db, subject, ident)
+        obs = db.execute(
+            "select session, segment, captured, frame from field_place_observations where subject=? and input_id=?",
+            (subject, ident),
+        ).fetchone()
+        if obs:
+            home_row = (
+                db.execute("select id, name from field_profiles where subject=? and id=? and active=1",
+                           (subject, profile['parent'])).fetchone()
+                if profile['parent'] else None
+            )
+            from . import field_live
+            field_live.note_space_recognition(
+                db, subject, obs['session'],
+                segment_id=obs['segment'], at=obs['captured'],
+                room_id=profile['id'], room_anchor=anchor,
+                room_name=profile['name'], room_category=profile['category'],
+                home_id=home_row['id'] if home_row else None,
+                home_name=home_row['name'] if home_row else '',
+                source='原图复认', confidence='暂认', frame=obs['frame'], input_id=ident,
+            )
     except ValueError:
         # Neither a late recognition nor an older queued action may override a correction.
         from . import place_evidence

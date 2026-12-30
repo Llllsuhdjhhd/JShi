@@ -95,6 +95,7 @@ class FieldInbox:
                     meta['sample_frame'], meta.get('capture_id'))).fetchone()
                 urgent = urgent and not already_urgent
             journal.save_pixels(db, subject, images)
+            retired_question_ids = []
             for part, text in parts.items():
                 part_meta = {**meta, 'evidence': by_part[part]} if part in by_part else meta
                 if part == EVENTS and process_window:
@@ -128,12 +129,37 @@ class FieldInbox:
                         # Only the boundary belongs to the uncited last sample.
                         original = ''
                         part_meta = {**part_meta, '原描述': ''}
+                    before_q = {
+                        r[0] for r in db.execute(
+                            "select id from field_facts where subject=? and session=? and active=1 and kind='疑问'",
+                            (subject, session),
+                        )
+                    }
                     place_segments.observe(db, subject, session, inserted.lastrowid, at, source,
                                            meta['sample_frame'], original, part_meta)
+                    after_q = {
+                        r[0] for r in db.execute(
+                            "select id from field_facts where subject=? and session=? and active=1 and kind='疑问'",
+                            (subject, session),
+                        )
+                    }
+                    retired_question_ids.extend(sorted(before_q - after_q))
                 if inserted.rowcount and receipt_only:
                     from .field_places import played_question
                     played_question(db, subject, session, inserted.lastrowid, at, meta.get('played_words', ''),
                                     place_target=place_target)
+                if inserted.rowcount and source == '人物' and part_meta.get('tracks'):
+                    from . import field_live
+                    field_live.note_tracks(db, subject, session, at, part_meta, input_id=inserted.lastrowid)
+                if (inserted.rowcount and source == '交谈陈述'
+                        and meta.get('speaker_words') and journal.statement_speaker(meta)):
+                    from . import field_live
+                    sid_speaker = journal.statement_speaker(meta)
+                    field_live.note_speaker(
+                        db, subject, session, at, sid_speaker,
+                        (meta.get('owners') or {}).get(sid_speaker, ''),
+                        input_id=inserted.lastrowid,
+                    )
                 if (not self.legacy_places and inserted.rowcount and source == '交谈陈述'
                         and meta.get('speaker_words') and journal.statement_speaker(meta)):
                     from . import place_dialogue
@@ -159,6 +185,10 @@ class FieldInbox:
                         db.execute('release visit')
         if receipt_only:
             return
+        if retired_question_ids:
+            self._sync_field_questions_to_sayhello(
+                subject, session, closed_ids=retired_question_ids, reason='scene_boundary', updated_at=time()
+            )
         with self.condition:
             self.condition.notify_all()
 
@@ -377,6 +407,22 @@ class FieldInbox:
         except Exception:
             logging.getLogger(__name__).warning('Failed to sync field_watches to SayHello', exc_info=True)
 
+    def _sync_field_questions_to_sayhello(
+        self, subject, session, *, closed_ids=(), active_rows=(), reason='field_resolved', updated_at=None
+    ):
+        sayhello = getattr(self, 'sayhello', None)
+        if sayhello is None or not subject or not session:
+            return
+        try:
+            if closed_ids and hasattr(sayhello, 'resolve_field_questions'):
+                sayhello.resolve_field_questions(subject, closed_ids, reason=reason, now=updated_at)
+            if active_rows and hasattr(sayhello, 'sync_field_question'):
+                for row in active_rows:
+                    if not journal.internal_question(row):
+                        sayhello.sync_field_question(subject, session, row, now=updated_at)
+        except Exception:
+            logging.getLogger(__name__).warning('Failed to sync field questions to SayHello', exc_info=True)
+
     def apply_watches(self, subject, session, actions, *, origin=''):
         if not subject or not session or not actions:
             return False
@@ -534,7 +580,9 @@ class EnvironmentField(FieldInbox):
             dispatch = None
             error = None
             try:
-                if kind == 'place_learning':
+                if kind == 'space_recall':
+                    self._run_space_recall(subject, rows[0])
+                elif kind == 'place_learning':
                     with background_scope(None, queue_wait=0):
                         place_learning.process(self.store, subject, rows[0], ask=self.ask)
                 elif kind == 'experience':
@@ -584,7 +632,20 @@ class EnvironmentField(FieldInbox):
                         self._settle(subject, rows)
             except Exception as exc:
                 error = str(exc)[:240]
-                if kind == 'place_learning':
+                if kind == 'space_recall':
+                    row = rows[0]
+                    meta = json.loads(row['meta'] or '{}')
+                    if isinstance(exc, LocalQueueBusy):
+                        meta['place_recall'] = 'busy'
+                    else:
+                        meta['live_recalled'] = True
+                        meta['place_recall'] = 'error'
+                    with self.store._transaction(write=True) as db:
+                        db.execute(
+                            'update field_inputs set meta=?, retry=max(retry,?) where id=? and done=0',
+                            (journal.pack(meta), time() + (2.0 if isinstance(exc, LocalQueueBusy) else 0.0), row['id']),
+                        )
+                elif kind == 'place_learning':
                     with self.store._transaction(write=True) as db:
                         place_learning.failed(db, rows[0], time(), busy=isinstance(exc, LocalQueueBusy))
                 elif kind == 'experience':
@@ -726,8 +787,12 @@ class EnvironmentField(FieldInbox):
             kind = 'field' if lane == 'field' else 'slow'
             delay = None
             if lane == 'field':
+                from . import field_live
                 job, delay = field_batch.choose(db, now)
-                if job:
+                if job is None:
+                    if recall_job := field_live.next_space_recall(db, now):
+                        return recall_job, None
+                else:
                     return job, None
             else:
                 row = db.execute("""select * from field_inputs where lane='slow' and done=0 and retry<=?
@@ -940,6 +1005,44 @@ class EnvironmentField(FieldInbox):
                 journal.save_pixels(wdb, subject, recovered)
                 place_admission.arrivals(wdb, subject, recovered, session=session)
 
+    def _run_space_recall(self, subject, row):
+        """Event-driven real-time place recall decoupled from the 10s organizer batch."""
+        from .place_recall import recognize
+        from . import place_segments
+
+        session = row['session']
+        meta = json.loads(row['meta'] or '{}')
+        batch = {'E1': row}
+        metas = {'E1': meta}
+        self._restore_originals(subject, session, batch, metas, row['captured'])
+        with background_scope(None, queue_wait=1.0):
+            try:
+                result = recognize(self.store, subject, row, meta, self.ask) or {}
+            except LocalQueueBusy:
+                meta['place_recall'] = 'busy'
+                with self.store._transaction(write=True) as db:
+                    db.execute('update field_inputs set meta=? where id=? and done=0',
+                               (journal.pack(meta), row['id']))
+                return False
+        meta.update(result)
+        meta['live_recalled'] = True
+        matched = bool(result.get('recognized_unit'))
+        with self.store._transaction(write=True) as db:
+            row_live = db.execute(
+                'select done from field_inputs where id=?', (row['id'],)
+            ).fetchone()
+            if not row_live or row_live[0]:
+                return False
+            db.execute('update field_inputs set meta=? where id=?', (journal.pack(meta), row['id']))
+            if matched:
+                place_segments.recognize(db, subject, row['id'], result['recognized_unit'])
+        if matched and self.on_commit:
+            try:
+                self.on_commit(subject, session)
+            except Exception:
+                pass
+        return matched
+
     def _settle(self, subject, rows):
         if len(rows) == 1 and rows[0].get('local_presence'):
             if field_tracks.settle_local_presence(self.store, rows[0], time()) and self.on_commit:
@@ -977,11 +1080,18 @@ class EnvironmentField(FieldInbox):
                 if row['source'] not in ('慢看', '固定场景') or row.get('carry'):
                     continue
                 m = metas[key]
+                identity = (row['event'], row['source'])
+                if m.get('live_recalled') and m.get('place_recall') not in (None, '', 'busy', 'stale'):
+                    verified[identity] = {
+                        k: m[k]
+                        for k in ('recognized_unit', 'unit_name', 'unit_basis', 'place_recall', 'overlap_input')
+                        if k in m
+                    }
+                    continue
                 # A failed/late comparison must not inherit the answer of an
                 # earlier attempt on the same input (including replayed rows).
                 for field in ('recognized_unit', 'unit_name', 'unit_basis', 'place_recall', 'overlap_input'):
                     m.pop(field, None)
-                identity = (row['event'], row['source'])
                 if identity not in verified and not busy:
                     try:
                         verified[identity] = recognize(self.store, subject, row, m, self.ask) or {}
@@ -1346,11 +1456,19 @@ class EnvironmentField(FieldInbox):
             if owner and isinstance(name, str) and name.strip()
             and name.strip() not in ('本句已确认发言人', '已确认人物')
         }
+        closed_q_ids = []
+        active_q_rows = []
         with self.store._transaction(write=True) as db:
             if db.execute(
                 'select count(*) from field_inputs where done=0 and id in (select value from json_each(?))',
                 (journal.pack([r['id'] for r in rows]),),
             ).fetchone()[0] == len(rows):
+                before_q_ids = {
+                    r[0] for r in db.execute(
+                        "select id from field_facts where subject=? and session=? and active=1 and kind='疑问'",
+                        (subject, session),
+                    )
+                }
                 journal.save_pixels(db, subject, path_images)
                 if path_images:
                     from . import place_admission
@@ -1369,6 +1487,19 @@ class EnvironmentField(FieldInbox):
                     for key, meta in metas.items():
                         if meta.get('recognized_unit') and not batch[key].get('carry'):
                             place_segments.recognize(db, subject, batch[key]['id'], meta['recognized_unit'])
+                    after_rows = [
+                        dict(r) for r in db.execute(
+                            "select * from field_facts where subject=? and session=? and active=1 and kind='疑问'",
+                            (subject, session),
+                        )
+                    ]
+                    after_q_ids = {r['id'] for r in after_rows}
+                    closed_q_ids = sorted(before_q_ids - after_q_ids)
+                    active_q_rows = after_rows
+        if committed and (closed_q_ids or active_q_rows):
+            self._sync_field_questions_to_sayhello(
+                subject, session, closed_ids=closed_q_ids, active_rows=active_q_rows, updated_at=time()
+            )
         _, watch_ready = self._evaluate_watches(subject, session, batch, metas, latest)
         if (committed or watch_ready) and self.on_commit:
             try:

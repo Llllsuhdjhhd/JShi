@@ -349,12 +349,17 @@ def deny_room(db, subject, session, input_id, noun, label, at, *, words=''):
 
 def leave(db, subject, session, speaker, input_id, at, visit):
     if visit or segments.active(db, subject, session, at):
-        segments.start(db, subject, session, at, input_id, '否认原地点')
+        sid = segments.start(db, subject, session, at, input_id, '否认原地点')
         db.execute("insert into field_place_visits values(?,?,?,null,null,?,?,1,'')",
                    (subject, session, speaker, input_id, at))
         db.execute("""update field_facts set active=0 where subject=? and session=? and active=1
                    and kind in ('地点识别','所在与所见','物品与状况','布局与地标') and captured<?""",
                    (subject, session, at))
+        from . import field_live
+        field_live.note_space_recognition(
+            db, subject, session, segment_id=sid, at=at,
+            source='现场否认', confidence='待核', input_id=input_id, leave=True,
+        )
 
 
 def household(db, subject, speaker, name, input_id):
@@ -369,7 +374,11 @@ def household(db, subject, speaker, name, input_id):
 
 ROOM_NAME_UNCLEAR = '同一住宅内已有同名房间，缺少区分依据'
 _GENERIC_ROOM_CATEGORIES = frozenset({'房间', '空间', '地方', '屋子', '小房间', '大房间'})
-_PRIOR_VISIT_REF_RE = re.compile(r'(?:昨天|昨晚|上次|之前|以前|刚才|原来)(?:带你)?(?:看过?|去过|到过)?的?那(?:个|间)|还是那(?:个|间)')
+_PRIOR_VISIT_REF_RE = re.compile(
+    r'(?:昨天|昨晚|上次|之前|以前|刚才|原来)(?:带你)?(?:看过?|去过|到过)?的?那(?:个|间)'
+    r'|还是(?:那(?:个|间)|原来的)'
+    r'|回(?:到|来)?'
+)
 
 
 def inferred_session_home(db, subject, session, speaker, at):
@@ -399,10 +408,17 @@ def inferred_session_home(db, subject, session, speaker, at):
     ).fetchone()[0]
     if boundary is not None:
         since = max(since, boundary)
+    seg_boundary = db.execute(
+        """select max(started) from field_place_segments where subject=? and session=?
+           and reason in ('采集重启','换场','否认原地点','明确换房') and started<=?""",
+        (subject, session, at),
+    ).fetchone()[0]
+    if seg_boundary is not None:
+        since = max(since, seg_boundary)
     # Only use live assignments. A cached recognized_unit may outlive a correction,
     # a retracted original or the end of a visit.
     rows = db.execute(
-        """select o.input_id, f.hash from field_place_observations o
+        """select o.input_id, o.captured, f.hash from field_place_observations o
            join field_frames f on f.subject=o.subject and f.frame=o.frame
            join field_pixels px on px.hash=f.hash
            join field_place_assignments a on a.revision=(
@@ -415,6 +431,7 @@ def inferred_session_home(db, subject, session, speaker, at):
         (subject, session, since, at),
     )
     originals = set()
+    match_times = []
     for row in rows:
         owner = segments.owner(db, subject, row['input_id'])
         if owner['held'] or not owner['home']:
@@ -422,9 +439,16 @@ def inferred_session_home(db, subject, session, speaker, at):
         if owner['home'] != home_id:
             return None
         originals.add(row['hash'])
+        match_times.append(row['captured'])
     if latest and latest['home'] and latest['confirmed_at'] > since:
         return home_id if latest['home'] == home_id else None
-    return home_id if len(originals) >= 2 else None
+    if len(originals) < 2 or not match_times:
+        return None
+    if max(match_times) - min(match_times) < 1.5:
+        return None
+    if _restart(db, subject, session, max(match_times), at):
+        return None
+    return home_id
 
 
 def _reusable_prior_room(db, subject, home, specific, previous, other, words):
@@ -448,10 +472,13 @@ def _reusable_prior_room(db, subject, home, specific, previous, other, words):
             candidates.append(row)
     if not candidates:
         return None
-    # A room noun in an unrelated clause is not a pointer to a prior visit.
-    points_back = any(_PRIOR_VISIT_REF_RE.search(part) and specific in part
-                      for part in re.split(r'[，,。；;！？!?]', words))
-    if len(candidates) > 1 or not points_back or re.search(r'[吗？?]|是不是|是否', words):
+    # Evaluate back-reference and question markers on the clause(s) referring to this room,
+    # so a trailing conversational check ("你看到了吗？") does not invalidate an explicit link.
+    clauses = [c.strip() for c in re.split(r'(?<=[，,。；;！？!?])', words) if c.strip()]
+    referring = [c for c in clauses if specific in c]
+    points_back = any(_PRIOR_VISIT_REF_RE.search(c) for c in referring)
+    questioned = any(re.search(r'[吗？?]|是不是|是否', c) for c in referring)
+    if len(candidates) > 1 or not points_back or questioned:
         raise ValueError(ROOM_NAME_UNCLEAR)
     candidate = candidates[0]['id']
     if not other and previous and different(db, subject, previous, candidate):
@@ -473,9 +500,12 @@ def record_visit(db, subject, session, speaker, name, input_id, at, original, *,
     # Only consume grounded decisions. Names never establish visual identity.
     prior = question['context'].get('prior') if question and question['context']['kind'] == 'compare' else None
     observed = (view and segments.owner(db, subject, view['input_id'])) or {}
-    home = (household(db, subject, speaker, name, input_id) if stated_home
-            else visit['home'] if (visit and visit['home'])
-            else inferred_session_home(db, subject, session, speaker, at) if infer_home else None)
+    confirmed_home = (household(db, subject, speaker, name, input_id) if stated_home
+                      else visit['home'] if (visit and visit['home'])
+                      else None)
+    inferred_home = (inferred_session_home(db, subject, session, speaker, at)
+                     if (confirmed_home is None and infer_home) else None)
+    home = confirmed_home or inferred_home
     previous = visit['room'] if visit else None
     same = bool(visit and (not segment or segment['started'] <= visit['confirmed_at']))
     room = previous if same or explicit and choice == 'same' else None
@@ -552,8 +582,11 @@ def record_visit(db, subject, session, speaker, name, input_id, at, original, *,
         room = new_unit(db, subject, category=category)
     if explicit and room and room_stated:
         refine_category(db, subject, room, category)
-    if room and home and not unit(db, subject, room)['parent']:
-        bind(db, subject, room, '', [input_id], parent=home, relation='inside')
+    if room and confirmed_home and not unit(db, subject, room)['parent']:
+        bind(db, subject, room, '', [input_id], parent=confirmed_home, relation='inside')
+    persisted_home = confirmed_home or (
+        inferred_home if room and unit(db, subject, room)['parent'] == inferred_home else None
+    )
     compared = prior['room'] if prior else previous
     if other and compared and room and room != compared:
         distinguish(db, subject, compared, room, [input_id])
@@ -593,7 +626,25 @@ def record_visit(db, subject, session, speaker, name, input_id, at, original, *,
     db.execute('insert into field_place_statements values(?,?,?,?,?,?)',
                (input_id, subject, segment_id, view and view['input_id'], original, int(other)))
     db.execute("insert into field_place_visits values(?,?,?,?,?,?,?,?,?)",
-               (subject, session, speaker, home, room, input_id, at, int(other and not view), conflict))
+               (subject, session, speaker, persisted_home, room, input_id, at, int(other and not view), conflict))
+    if not conflict and (room or persisted_home):
+        room_row = unit(db, subject, room) if room else None
+        home_row = unit(db, subject, persisted_home) if persisted_home else None
+        from . import field_live
+        field_live.note_space_recognition(
+            db, subject, session,
+            segment_id=segment_id, at=at,
+            room_id=room_row['id'] if room_row else None,
+            room_anchor=room_row['anchor'] if room_row else '',
+            room_name=room_row['name'] if room_row else '',
+            room_category=room_row['category'] if room_row else '',
+            home_id=home_row['id'] if home_row else None,
+            home_name=home_row['name'] if home_row else '',
+            source='现场回答' if question else '现场自述',
+            confidence='已确认',
+            frame=view['frame'] if view else '',
+            input_id=input_id,
+        )
     if view and not conflict and target == room and room:
         from .place_evidence import confirmed
         confirmed(db, subject, view['input_id'], input_id)

@@ -1,5 +1,6 @@
 """Choose one evidence batch without changing receipts or removing pending material."""
 import json
+import re
 import sqlite3
 from collections import defaultdict
 
@@ -8,8 +9,25 @@ from . import field_tracks, field_watches
 WINDOW = 10.0
 WATCH_WINDOW = 6.0
 DIALOGUE_WINDOW = 2.5
+FAST_GROUNDING_WINDOW = 0.4
 ROUND_LIMIT = {'快看': 5, '慢看': 1}
 CARRY_LIMIT = 16
+
+_FAST_GROUNDING_RE = re.compile(
+    r'这(?:里|儿|边|间|个)?(?:是|就是|不是|不算|算)|那(?:里|儿|边|间|个)?(?:是|不是)|'
+    r'我家|我叫|中文名|名字叫|同一个房间|同一间|另一个房间|另一间|不算房间|不是房间|'
+    r'回(?:到)?(?:卧室|书房|客厅|房间)|说错|纠正|改叫|也叫'
+)
+
+
+def _is_fast_grounding(row) -> bool:
+    if row['source'] != '交谈陈述' or row['event'].startswith('played:'):
+        return False
+    meta = json.loads(row['meta'])
+    words = (meta.get('speaker_words') or '').strip()
+    if not words or meta.get('more_speech'):
+        return False
+    return bool(meta.get('place_receipt') or _FAST_GROUNDING_RE.search(words))
 
 
 def _open_signals(db, subject, session, now):
@@ -63,6 +81,7 @@ def choose(db, now):
         dialogue = next((r for r in rows if r['source'] == '交谈陈述'
                          and not r['event'].startswith('played:')
                          and json.loads(r['meta']).get('speaker_words')), None)
+        fast_dialogue = next((r for r in rows if _is_fast_grounding(r)), None)
         if urgent or retry:
             trigger = urgent or retry
             deadline = trigger['retry'] if trigger['attempts'] else trigger['received']
@@ -87,20 +106,27 @@ def choose(db, now):
                 if dialogue and DIALOGUE_WINDOW < effective_window:
                     effective_window = DIALOGUE_WINDOW
                     reason = f'交谈陈述合批（{DIALOGUE_WINDOW:g}秒）'
-            deadline = first['received'] + (0 if bootstrap else effective_window)
+                if fast_dialogue and FAST_GROUNDING_WINDOW < effective_window:
+                    effective_window = FAST_GROUNDING_WINDOW
+                    reason = f'指认与纠错快速合批（{FAST_GROUNDING_WINDOW:g}秒）'
+            base_received = fast_dialogue['received'] if (fast_dialogue and not bootstrap) else first['received']
+            deadline = base_received + (0 if bootstrap else effective_window)
             if bootstrap:
                 reason = '首轮建立现场'
-            trigger = next((row for row in rows if row['source'] in ROUND_LIMIT), first) if bootstrap else first
+            trigger = (next((row for row in rows if row['source'] in ROUND_LIMIT), first)
+                       if bootstrap else (fast_dialogue or first))
         is_latest_sess = 0 if (latest_session.get(subject) or (None, ''))[1] == session else 1
         # Once due, a person's words compete by time with urgent visual events.
         # Keep them in the bounded batch even after many played receipts.
-        due_words = dialogue and dialogue['received'] + DIALOGUE_WINDOW <= now
+        priority_dialogue = fast_dialogue or dialogue
+        dialogue_wait = FAST_GROUNDING_WINDOW if fast_dialogue else DIALOGUE_WINDOW
+        due_words = priority_dialogue and priority_dialogue['received'] + dialogue_wait <= now
         if due_words:
-            deadline = min(deadline, dialogue['received'] + DIALOGUE_WINDOW)
+            deadline = min(deadline, priority_dialogue['received'] + dialogue_wait)
             if not urgent:
-                trigger = dialogue
-            elif dialogue is not trigger:
-                rows = [dialogue, *(r for r in rows if r is not dialogue)]
+                trigger = priority_dialogue
+            elif priority_dialogue is not trigger:
+                rows = [priority_dialogue, *(r for r in rows if r is not priority_dialogue)]
         options.append((is_latest_sess, 0 if urgent or due_words else 1, deadline, first['id'], reason, family, rows, trigger))
     due = [option for option in options if option[2] <= now]
     if not due:

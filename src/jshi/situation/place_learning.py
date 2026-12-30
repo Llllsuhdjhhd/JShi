@@ -311,11 +311,21 @@ def _bridge(db, subject, scope, *, expected=None):
     a, b = (resolution.observation(db, subject, v.ident) for v in (origin, view))
     if not _same_camera(a,b) or not 0 < b['captured']-a['captured'] <= LOOK_BACK:
         return
-    if not db.execute("""select 1 from field_place_statements s join field_place_visits v
+    has_statement = db.execute("""select 1 from field_place_statements s join field_place_visits v
             on v.subject=s.subject and v.last_input=s.input_id
             where s.subject=? and s.target=? and v.room=? and v.boundary=0 and v.conflict=''""",
-            (subject,origin.ident,origin.room)).fetchone():
-        return
+            (subject, origin.ident, origin.room)).fetchone()
+    if not has_statement:
+        # Also allow a confirmed non-tentative archive anchor (depth=1 only, never GROWTH or tentative)
+        # when no later boundary or conflict invalidated the visit before `b`.
+        latest_ref = segments._latest(db, subject, origin.ident)
+        if (not latest_ref or latest_ref['profile'] != origin.room or latest_ref['tentative']
+                or latest_ref['reason'] != '原件确认'):
+            return
+        if db.execute("""select 1 from field_place_visits where subject=? and session=?
+                and confirmed_at>? and confirmed_at<=? and (boundary=1 or conflict<>'') limit 1""",
+                (subject, a['session'], a['captured'], b['captured'])).fetchone():
+            return
     rows = db.execute("""select o.* from field_place_observations o
         join field_inputs i on i.subject=o.subject and i.id=o.input_id
         where o.subject=? and o.session=? and o.captured>? and o.captured<?

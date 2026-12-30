@@ -26,6 +26,17 @@ def visual_opportunity(registry, subject, item, index, scene, now):
             return replace(current, target_object_id=raw.get("audience_id") or current.target_object_id or target,
                            do_not_mention=current.do_not_mention or stale,
                            context_text=item.text, captured_at=now)
+    elif item.kind == "question" and isinstance(raw.get("id"), int) and not raw.get("inferred"):
+        ref = f"Q{raw['id']}"
+        oid = f"field_q:{subject}:{ref}"
+        current = registry.get(oid)
+        if current is not None:
+            return replace(
+                current,
+                target_object_id=raw.get("audience_id") or current.target_object_id or target,
+                context_text=item.text,
+                captured_at=now,
+            )
     return Opportunity(
         opportunity_id=oid, subject_id=subject,
         source_kind=SourceKind.PERCEPTION if instant else SourceKind.WATCH if watch else SourceKind.FIELD,

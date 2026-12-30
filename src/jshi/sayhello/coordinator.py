@@ -447,6 +447,10 @@ class SayHelloCoordinator:
                     return False
                 # Keep the unique profile ID resolved from this revision's owner.
                 item = replace(current, target_object_id=item.target_object_id or current.target_object_id)
+            elif item.source_kind == SourceKind.FIELD and item.opportunity_id.startswith("field_q:"):
+                current = self.registry.get(item.opportunity_id)
+                if current is not None and (current.state == OpportunityState.RESOLVED or current.do_not_mention):
+                    return False
             if evaluate_opportunity(item, scene, now=ts)[0] != "eligible":
                 return False
         return True
@@ -572,6 +576,117 @@ class SayHelloCoordinator:
                 opp, trigger_kinds=get("trigger_kinds"), condition=get("condition", ""), now=now,
             )
         return opp
+
+    def sync_field_question(
+        self,
+        subject_id: str,
+        session_id: str,
+        row: Any,
+        *,
+        now: float | None = None,
+    ) -> Opportunity | None:
+        """Synchronize an Environment Field question into SayHello's registry.
+
+        Two-state separation:
+        - SayHello tracks whether the question was spoken and whether the user replied.
+        - Environment Field owns whether the underlying ambiguity is actually solved and
+          closes this opportunity (including spontaneous user statements before asking).
+        """
+        if not subject_id or row is None:
+            return None
+        get = row.get if isinstance(row, dict) else (lambda k, d=None: row[k] if k in row.keys() else d)
+        qid = get("id")
+        if qid is None:
+            return None
+        source_ref = str(qid) if str(qid).startswith("Q") else f"Q{qid}"
+        active = bool(get("active", 1))
+        q_state = str(get("question_state", "") or "")
+        closed = (not active) or q_state == "已解决"
+        version = int(get("version", 1) or 1)
+        text = str(get("text", "") or "").strip()
+        target = ""
+        raw_details = get("details")
+        if isinstance(raw_details, str) and raw_details.strip():
+            try:
+                import json as _json
+                parsed = _json.loads(raw_details)
+                if isinstance(parsed, dict):
+                    target = str(parsed.get("空间核对") or "").strip()
+            except ValueError:
+                pass
+        opp = Opportunity(
+            opportunity_id=f"field_q:{subject_id}:{source_ref}",
+            subject_id=subject_id,
+            source_kind=SourceKind.FIELD,
+            source_ref=source_ref,
+            source_version=version,
+            form=MatterForm.COMMITMENT,
+            scope=ScopeKind.SESSION,
+            session_id=session_id or "",
+            target_object_id=target,
+            privacy=PrivacyLevel.NORMAL,
+            goal=(text or source_ref)[:160],
+            summary=(text or source_ref)[:240],
+            context_text=text or source_ref,
+            priority=50,
+            urgency=0,
+            needs_main_cognition=False,
+            requires_confirmation=False,
+            state=OpportunityState.RESOLVED if closed else OpportunityState.ELIGIBLE,
+            resolution_reason="field_resolved" if closed else "",
+        )
+        return self.registry.register(opp, now=now)
+
+    def resolve_field_questions(
+        self,
+        subject_id: str,
+        question_ids: Sequence[int | str],
+        *,
+        reason: str = "field_resolved",
+        now: float | None = None,
+    ) -> int:
+        """Cancel/close SayHello question opportunities once Environment Field solves or retires them."""
+        if not subject_id or not question_ids:
+            return 0
+        closed = 0
+        for qid in question_ids:
+            ref = str(qid) if str(qid).startswith("Q") else f"Q{qid}"
+            if self.registry.withdraw(subject_id, SourceKind.FIELD, ref, reason=reason, now=now):
+                closed += 1
+        return closed
+
+    def note_field_question_reply(
+        self,
+        subject_id: str,
+        question_id: int | str,
+        *,
+        session_id: str = "",
+        reply_ref: str = "",
+        now: float | None = None,
+    ) -> bool:
+        """Record that SayHello routed a user reply to a spoken field question.
+
+        Does NOT resolve the opportunity: Environment Field independently decides whether
+        the user's reply actually solved the underlying ambiguity (e.g. "你猜猜看" does not).
+        """
+        if not subject_id or not question_id:
+            return False
+        ref = str(question_id) if str(question_id).startswith("Q") else f"Q{question_id}"
+        oid = f"field_q:{subject_id}:{ref}"
+        ts = float(time() if now is None else now)
+        trace = DecisionTrace(
+            trace_id=uuid4().hex[:12],
+            subject_id=subject_id,
+            session_id=session_id,
+            occurred_at=ts,
+            channel="field_question_reply",
+            shadow_mode=self.shadow_mode,
+            route=RouteKind.QUIET.value,
+            selected_ids=(oid,),
+            reason=f"field_question_replied:{reply_ref}" if reply_ref else "field_question_replied",
+        )
+        self.registry.record_trace(trace)
+        return True
 
     @staticmethod
     def tool_result_version(record: Any) -> int:

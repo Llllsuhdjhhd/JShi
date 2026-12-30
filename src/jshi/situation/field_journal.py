@@ -76,6 +76,8 @@ def initialize(db):
     continuity.initialize(db)
     from . import field_watches
     field_watches.initialize(db)
+    from . import field_live
+    field_live.initialize(db)
     if 'track_binding' not in columns:
         db.execute("alter table field_facts add column track_binding text not null default 'null'")
     if 'details' not in columns:
@@ -581,10 +583,12 @@ def snapshot(db, subject, session):
     period, _ = continuity.recent(db, subject, session, now, rows)
     as_of = max((float(r.get('captured') or 0.0) for r in rows.values()), default=0.0)
     visit = current_visit(db, subject, session, now)
-    from . import place_segments
+    from . import place_segments, field_live
+    live_state = field_live.read(db, subject, session, now)
     return {**place_segments.views(db, subject, session, now),
             'period':period, 'version': version(db, subject), 'facts': rows,
             **({'stated_place': visit['home_name'], 'stated_room':visit['room_name']} if visit else {}),
+            'live_space': live_state['space'], 'live_people': live_state['people'],
             'pending': unprocessed, 'pending_refs':bindings, 'captured_at': now, 'as_of': as_of,
             'watches': watches_view,
             'watch_receipts': field_watches.recent_speech(db, subject, session, now),
@@ -796,7 +800,10 @@ def clarity_header(state):
     """One-line situational clarity header so fast/slow thinking knows its grounding confidence."""
     facts_rows = [row for _, row in _conversation_rows(state.get('facts') or {})]
     watches = state.get('watches') or {}
-    if not facts_rows and not (state.get('stated_place') or state.get('stated_room')):
+    live_space = state.get('live_space') or {}
+    live_people = state.get('live_people') or []
+    has_live_place = bool(live_space.get('room_name') or live_space.get('home_name') or live_space.get('seen_now'))
+    if not facts_rows and not (state.get('stated_place') or state.get('stated_room')) and not has_live_place and not live_people:
         if watches:
             return f'地点：未知；人物：暂无在场记录；未解疑问：无；留心：{len(watches)}项'
         return ''
@@ -806,14 +813,44 @@ def clarity_header(state):
         place_text = f"自述确认（{state['stated_place']}，{room}）"
     elif state.get('stated_room'):
         place_text = f"自述确认（{state['stated_room']}）"
+    elif live_space.get('location_status') == '已确认' and (live_space.get('home_name') or live_space.get('room_name')):
+        parts_p = [p for p in (live_space.get('home_name'), live_space.get('room_name')) if p]
+        place_text = f"已确认（{'，'.join(parts_p)}）"
+    elif live_space.get('location_status') == '视觉暂认' and live_space.get('room_name'):
+        place_text = f"视觉暂认（{live_space['room_name']}）"
     elif places and any(r.get('basis') != '待核' and not r.get('gap') for r in places):
         place_text = '已确认（' + next(r['owner'] for r in places if r.get('basis') != '待核' and not r.get('gap')) + '）'
-    elif places or any(r.get('kind') in ('所在与所见', '布局与地标') for r in facts_rows):
+    elif places or any(r.get('kind') in ('所在与所见', '布局与地标') for r in facts_rows) or live_space.get('seen_now'):
         place_text = '待确认'
     else:
         place_text = '未知'
     people = [r for r in facts_rows if visible_person(r)]
-    if people:
+    max_person_fact_at = max(
+        (float(r.get('last_seen') or r.get('captured') or 0.0) for r in facts_rows if r.get('kind') == '人物现况'),
+        default=0.0,
+    )
+    fresher_live_people = [
+        p for p in live_people
+        if float(p.get('observed_at') or 0.0) > max_person_fact_at
+        and (p.get('presence') == '可见' or (p.get('confidence') == '已确认' and (p.get('speaking') or p.get('companion') or p.get('holding_phone'))))
+    ]
+    if fresher_live_people:
+        known, unknown_count = [], 0
+        for p in fresher_live_people:
+            if p.get('confidence') == '已确认' and p.get('label'):
+                suffix = '' if p.get('presence') == '可见' else '（暂不可见）'
+                entry = p['label'] + suffix
+                if entry not in known:
+                    known.append(entry)
+            elif p.get('presence') == '可见':
+                unknown_count += 1
+        parts = []
+        if known:
+            parts.append('、'.join(known[:3]))
+        if unknown_count:
+            parts.append(f'{unknown_count}人待核')
+        people_text = '，'.join(parts) if parts else '暂无在场记录'
+    elif people:
         known, unknown_count = [], 0
         confirmed_owners = set()
         for row in people:
@@ -865,8 +902,42 @@ def view(state, limit, *, max_events=None):
         if grouped['未解疑问']
         else COLUMNS
     )
+    live_overlay = {}
+    max_fact_at = max((float(r.get('captured') or 0.0) for _, r in _conversation_rows(state['facts'])), default=0.0)
+    live_space = state.get('live_space') or {}
+    if live_space and float(live_space.get('observed_at') or 0.0) > max_fact_at and (
+        live_space.get('room_name') or live_space.get('home_name') or live_space.get('segment_reason') in ('换场', '视角中断', '明确换房', '否认原地点')
+    ):
+        space_card = {'状态': live_space.get('location_status', '待确认')}
+        if live_space.get('home_name'):
+            space_card['住宅'] = live_space['home_name']
+        if live_space.get('room_name'):
+            space_card['房间'] = live_space['room_name']
+        if live_space.get('seen_now'):
+            space_card['眼前所见'] = live_space['seen_now'][:80]
+        if live_space.get('seen_before'):
+            space_card['刚才曾见'] = live_space['seen_before'][:60]
+        live_overlay['空间'] = space_card
+    fresher_people = [
+        p for p in (state.get('live_people') or [])
+        if float(p.get('observed_at') or 0.0) > max_fact_at
+        and (p.get('presence') == '可见' or p.get('confidence') == '已确认')
+    ]
+    if fresher_people:
+        live_overlay['人物'] = [
+            {
+                '人物': p.get('label') or p.get('person_key'),
+                '在场': p.get('presence', '未知'),
+                '确认': p.get('confidence', '待核'),
+                **({'持机': p['holding_phone']} if p.get('holding_phone') else {}),
+                **({'同行': p['companion']} if p.get('companion') else {}),
+                **({'交谈': p['talking_to']} if p.get('talking_to') else {}),
+            }
+            for p in fresher_people[:4]
+        ]
     result = (
         ({'现场清晰度': header} if header else {})
+        | ({'实时现场': live_overlay} if live_overlay else {})
         | ({'当前留心事项': watches} if watches else {})
         | {k: {} for k in column_order}
     )
@@ -2074,6 +2145,25 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                     receipt[-1]['操作'] = op
                     receipt[-1]['目标'] = target['id']
             _check_statement_owner(item, target, cited, labels)
+            if (item['类别'] in ('所在与所见', '地点识别', '布局与地标', '物品与状况')
+                    and op not in ('撤回', '已解决')):
+                from . import field_live
+                if field_live.space_is_stale(db, subject, session, stamp):
+                    receipt[-1]['处置'] = '补记当时'
+                    changes.append(
+                        {
+                            '处置': '补记当时',
+                            '类别': item['类别'],
+                            '对象': item['对象'],
+                            '事实': target['id'] if target else None,
+                            '内容': item['内容'],
+                            '依据': basis,
+                            '时刻': stamp,
+                            '前段': item.get('前段'),
+                            '轨迹对应': item.get('轨迹对应'),
+                        }
+                    )
+                    continue
             if target:
                 current = db.execute('select * from field_facts where id=?', (target['id'],)).fetchone()
                 if op in ('刷新', '补充', '修正', '待核') and all(r['source'] == '快看' for r in cited):
@@ -2227,7 +2317,8 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                         preserve = ('所在',)
                         if item['类别'] == '人物现况':
                             last_seen = current['last_seen'] if current['last_seen'] is not None else current['captured']
-                            preserve = ROLE_KEYS if stamp - last_seen <= _OFFSCREEN_ROLE_SECONDS else ()
+                            offscreen = detail.get('在场', old.get('在场', '')) in ('暂不可见', '未知')
+                            preserve = ('持机', '同行') if offscreen and stamp - last_seen <= _OFFSCREEN_ROLE_SECONDS else ()
                         for field_name in preserve:
                             if old.get(field_name) and field_name not in detail:
                                 detail[field_name] = old[field_name]
@@ -2354,6 +2445,11 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                 'insert or ignore into field_fact_evidence values(?,?)', [(ident, i) for i in basis]
             )
             saved = dict(db.execute('select * from field_facts where id=?', (ident,)).fetchone())
+            from . import field_live
+            if saved['kind'] == '人物现况':
+                field_live.sync_person_from_organizer(db, subject, session, saved, stamp)
+            elif saved['kind'] in ('所在与所见', '地点识别', '布局与地标', '物品与状况'):
+                field_live.sync_space_from_organizer(db, subject, session, saved, stamp)
             db.execute(
                 'insert or replace into field_fact_history values(?,?,?,?,?,?)',
                 (subject, session, ident, number, max(stamp, seen or stamp), pack(saved)),
