@@ -288,3 +288,14 @@ def test_sibling_entry_cannot_smuggle_old_furnishings_into_new_room(store):
     with store._transaction() as db:
         assert [r[0] for r in db.execute('select content from field_experiences')] == [SCENE]
         assert db.execute('select count(*) from field_profiles').fetchone()[0] == 1
+
+
+@pytest.mark.parametrize('selfie', [True,False])
+def test_selfie_and_partial_hall_are_not_independent_rooms(store, selfie):
+    with store._transaction(write=True) as db:
+        observe(db,1,text=SCENE if selfie else '入口左侧为墙面，右侧为门，门对面为通道。',
+                extra={'tracks':[{'box':[0.1,0,0.9,1]}]} if selfie else {})
+        version(db,[1])
+    experience.review(store,SUBJECT,lambda *a,**kw:new(场所概念词='房间' if selfie else '门厅',单列理由='独立围合空间'))
+    with store._transaction() as db:
+        assert not db.execute('select id from field_profiles').fetchone()

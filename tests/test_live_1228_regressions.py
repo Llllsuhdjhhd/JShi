@@ -370,7 +370,7 @@ def test_person_visual_appearance_guard_distinguishes_visual_from_spoken():
     assert not _VISUAL_APPEARANCE_RE.search('lux在2026年12月交谈中自称会不停地去做测试。')
 
 
-def test_streaming_voice_jev_entry_uses_extended_live_open_timeout():
+def test_streaming_voice_jev_entry_uses_extended_live_open_timeout(monkeypatch):
     from jshi.core import SubjectState
     from jshi.models import ModelRequest
     from jshi.models.routing import ProviderModel
@@ -392,7 +392,11 @@ def test_streaming_voice_jev_entry_uses_extended_live_open_timeout():
         'm',
         timeout=7.0,
     )
-    model._open = lambda payload, *, timeout=None: (seen_timeouts.append(timeout), _FakeResp())[1]
+    model.service['label'] = 'test'
+    def fake_urlopen(request, *, timeout):
+        seen_timeouts.append(timeout)
+        return _FakeResp()
+    monkeypatch.setattr('jshi.models.routing.urlopen', fake_urlopen)
     req = ModelRequest(
         purpose='voice_jev_entry',
         input_text='hi',

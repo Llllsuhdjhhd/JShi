@@ -186,6 +186,25 @@ def _household_only(claim):
             and not claim.get('称呼', '').strip())
 
 
+_COLLOQUIAL_PLACE_MOD_RE = re.compile(
+    r'(?:这个|那个|这间|那间|这一|那一|这处|那处)'
+)
+_PURE_RECALL_QUESTION_RE = re.compile(
+    r'(?:你还|还)?记得.{0,30}[吗不][？?。！! ]*$'
+)
+_SAME_ROOM_PHRASE_RE = re.compile(r'同一(?:间(?:房间|房|屋子)?|个(?:房间|屋子|地方|空间))')
+
+
+def _grounded_in_quote(term, quote):
+    if not term:
+        return True
+    if term in quote:
+        return True
+    clean_term = _COLLOQUIAL_PLACE_MOD_RE.sub('', term).strip()
+    clean_quote = _COLLOQUIAL_PLACE_MOD_RE.sub('', quote).strip()
+    return bool(len(clean_term) >= 2 and clean_term in clean_quote)
+
+
 def _tour_quote(claim, state, ctx, words):
     """Repair source pointers only for a model-confirmed, directly quoted tour."""
     tour = claim.get('环看原话', '').strip()
@@ -228,8 +247,8 @@ def prepare_walks(db, subject, batch, ctx, claims):
         words = journal.speaker_words(batch[key])
         _tour_quote(claim, state, ctx, words)
         if (not state['speaker'] or not view or claim['指向']!='眼前' or _household_only(claim)
-                or claim.get('换处原话')
-                or claim.get('关系') not in ('本处','同一处') or claim.get('住宅')=='离开或否认'
+                or (claim.get('换处原话') and not (claim.get('关系') == '另一处' and claim.get('环看原话', '').strip()))
+                or claim.get('关系') not in ('本处','同一处','另一处') or claim.get('住宅')=='离开或否认'
                 or not claim.get('原话','').strip() or claim['原话'] not in words
                 or not state['state'] or state['state'][1] or not state['state'][2]):
             continue
@@ -259,7 +278,9 @@ def _past(db, subject, session, row, ctx, claim, visit, speaker, name):
         raise ValueError('多个观察段有相同参照或归属已变')
     owner = segments.owner(db, subject, ref['ident'])
     home = (places.household(db, subject, speaker, name, ident) if claim['住宅'] == '本人家'
-            else visit['home'] if visit and claim['住宅'] == '沿用' else None)
+            else visit['home'] if (visit and visit['home'] and claim['住宅'] == '沿用')
+            else places.inferred_session_home(db, subject, session, speaker, at) if claim['住宅'] == '沿用'
+            else None)
     room = owner['room'] if not owner['tentative'] else None
     if (owner['held'] or owner['home'] and owner['home'] != home or claim['关系'] == '仅住宅'
             or claim['住宅'] == '离开或否认'):
@@ -321,10 +342,33 @@ def _apply(db, subject, session, row, ctx, claim, committed):
             raise ValueError(place_resolution.UNCERTAIN)
     elif claim.get('换处原话'):
         raise ValueError('换处依据与所指关系不一致')
-    if ((label and label not in quote) or (noun and noun not in quote)
-            or bool(label) != (claim['称呼作用'] != '无')
-            or any(places.suspect(s, '', places.person_names(db, subject)) for s in (label, noun) if s)):
+    pnames = places.person_names(db, subject)
+    if any(places.suspect(s, '', pnames) for s in (label, noun) if s):
         raise ValueError('场所概念或称呼缺少依据')
+    same_phrase = _SAME_ROOM_PHRASE_RE.search(quote)
+    if same_phrase and claim['关系'] in ('同一处', '本处'):
+        # Do not turn a denial, comparison or question into a positive link.
+        offset = words.index(quote)
+        before = words[:offset + same_phrase.start()]
+        after = words[offset + same_phrase.end():]
+        if (re.search(r'(?:不(?:是|算|属于)?|非|是否)\s*$', before)
+                or re.search(r'吗|[？?]|还是另一|不对', after.split('。')[0])):
+            raise ValueError(place_resolution.UNCERTAIN)
+        if not noun or not _grounded_in_quote(noun, quote):
+            noun = '房间'
+            claim = {**claim, '场所名词': noun}
+        if claim['关系'] == '本处' and (state.get('prior') or {}).get('地点'):
+            claim = {**claim, '关系': '同一处'}
+    elif noun and not _grounded_in_quote(noun, quote):
+        raise ValueError('场所概念或称呼缺少依据')
+    # A relationship may stand on its own. Never turn a stray field into a name.
+    if label and not _grounded_in_quote(label, quote):
+        if claim['关系'] != '同一处' or not same_phrase:
+            raise ValueError('场所概念或称呼缺少依据')
+        label = ''
+    if not label or claim['称呼作用'] == '无':
+        label = ''
+        claim = {**claim, '称呼': '', '称呼作用': '无'}
     if (scope == '眼前' and claim.get('关系') == '本处' and label
             and claim.get('称呼作用') == '名称'
             and places.is_adjacent_mention(quote, label)):
@@ -339,6 +383,13 @@ def _apply(db, subject, session, row, ctx, claim, committed):
     visit, segment = places.visit_context(db, subject, session, speaker, ident, at)
     if scope == '回指':
         return _past(db, subject, session, row, ctx, claim, visit, speaker, name)
+    if (scope == '眼前' and state.get('current') is not None
+            and re.search(r'这里|这儿|这边|眼前|这间|现在所在', quote)
+            and not re.search(r'刚才|以前|之前|昨[天晚]|上次|那间|隔壁|门外|门那边', words)
+            and not any(t and t in words for t in claim['参照词'])):
+        # Current-view pointing anchors directly on state['current']; ignore stray
+        # retrospective fields emitted by the organizer on a multi-clause turn.
+        claim = {**claim, '回指图': '无', '参照词': []}
     if claim['回指图'] != '无' or claim['参照词']:
         # A single utterance may name both the new room and a landmark
         # passed earlier. Use only the independently grounded current clause.
@@ -415,7 +466,7 @@ def _apply(db, subject, session, row, ctx, claim, committed):
                         visit=visit, segment=segment, question=q, view=view, stated_home=home,
                         room_stated=relation != '仅住宅', other=relation == '另一处',
                         choice='same' if relation == '同一处' else '', label=label, naming=naming,
-                        repeated=True, explicit=True, category=noun or '房间', walk=walk)
+                        repeated=True, explicit=True, category=noun or '房间', walk=walk, infer_home=claim['住宅'] == '沿用')
     result = db.execute('select target from field_place_statements where input_id=?', (ident,)).fetchone()
     if not result:
         raise ValueError('地点归属有冲突')
@@ -478,6 +529,12 @@ def commit(db, subject, session, batch, ctx, claims):
         if claim.get('称呼作用') == '名称' and claim.get('称呼') in ('房间', '屋子', '地方', '空间'):
             claim.update(称呼='', 称呼作用='无')
         decision = dict(scope=claim['指向'], quote=claim.get('原话',''), naming=claim.get('称呼作用','无'))
+        words_text = journal.speaker_words(row).strip()
+        if (claim['指向'] in ('回指', '眼前', '待核')
+                and _PURE_RECALL_QUESTION_RE.search(words_text)
+                and not re.search(r'这[里儿边]是|现在在|已经到', words_text)):
+            decision.update(scope='无指认', reason='描述或提问')
+            claim['指向'] = '无指认'
         if claim['指向'] in ('指物', '描述或提问', '计划或邀请'):
             decision.update(scope='无指认', reason=claim['指向'])
             claim['指向'] = '无指认'
@@ -512,6 +569,8 @@ def commit(db, subject, session, batch, ctx, claims):
                 label = (claim['称呼'] or claim['场所名词']).strip()
                 if claim['指向'] == '回指' and terms and label and label in claim['原话']:
                     decision['question'] = f"刚才看到{'和'.join(terms)}的地方是{label}吗？"
+                elif decision['pending'] == places.ROOM_NAME_UNCLEAR and label:
+                    decision['question'] = f'这里是之前看过的{label}，还是家里另一间？'
                 elif decision['pending'] in (place_resolution.UNCERTAIN, place_resolution.AMBIGUOUS):
                     decision['question'] = '这里还是刚才那一间，还是换到另一间了？'
                 elif decision['pending'] == '所指待核' and label and label in claim['原话']:

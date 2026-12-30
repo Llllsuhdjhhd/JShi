@@ -28,7 +28,7 @@ def test_pi_spawn_cwd_is_scratch(monkeypatch) -> None:
         engine = PiEngine(home_dir=home, executable="pi")
         with pytest.raises(RuntimeError, match="stop"):
             engine._spawn()
-        assert seen["cwd"] == home / "scratch"
+        assert seen["cwd"] == (home / "scratch").resolve()
         assert (home / "scratch").is_dir()
 
 

@@ -637,3 +637,38 @@ def test_person_return_while_main_turn_is_busy_wakes_fast_thinking():
     assert offered
     conversation.enqueue_turn.assert_not_called()
 
+
+@pytest.mark.parametrize('speaking', [False, True])
+def test_late_replacement_gets_own_arbitration(space_arrival, tmp_path, speaking):
+    from jshi.sayhello import SayHelloCoordinator, SourceKind
+
+    deliver, wakes, conversation, arrival = space_arrival
+    assert deliver(0) is None
+    arrival.sayhello = SayHelloCoordinator(tmp_path / 'sayhello.db')
+    conversation.speech_active = Mock(side_effect=[False, speaking])
+    arrival._new_review_sample = Mock(return_value={'frame': 'room-new', 'captured': 1057.})
+    late = deliver(40, lag=18.)
+    assert conversation.speech_active.call_count == 2
+    arrival.process.note_entry_background.assert_called_once()
+    if speaking:
+        assert late is None and not arrival.space_review.retry_at
+    else:
+        assert late.review_anchor == 'room-new' and late.route == 'fast'
+        opportunity, = late.opportunities
+        assert opportunity.source_kind == SourceKind.FIELD and opportunity.source_ref == 'room-new'
+
+
+def test_rejected_question_with_identical_pending_text_does_not_consume_attempt(space_arrival):
+    from jshi.app.visual_arrival import FocusItem
+
+    _, wakes, conversation, arrival = space_arrival
+    conversation.session_id = 's1'
+    arrival._last_live = ({'id': 'snap', 'frame': 'room-1', 'captured': 1000.}, None, 'in1')
+    question = FocusItem('question', 50, '还有人在吗？', 'same', raw={'id': 1, 'text': '还有人在吗？'})
+    async def focus(session_id):
+        return question
+    arrival._question_focus = focus
+    wakes.offer('visual_contact', 'old', question.text, fingerprint='same', ttl=10, review_anchor='earlier')
+    asyncio.run(arrival._offer_field_question_from_latest('s1'))
+    assert wakes.pending['visual_contact'].key == 'old'
+    assert not arrival._woken_field_questions[1]

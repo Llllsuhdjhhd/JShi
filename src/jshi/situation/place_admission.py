@@ -322,6 +322,24 @@ def admit(db, subject, action, rows, owners, names):
         if not (_BOUNDARY.search(seen) and len(set(_FIXTURE.findall(seen)) - {'墙'}) >= 2 and _RELATION.search(seen)):
             raise ValueError('独立围合空间缺少边界与布局依据')
         if not has_direct_user:
+            from . import place_view_audit
+            obs_frames = [f for obs in observations if (f := place_evidence.frame_of(obs))]
+            if obs_frames:
+                fboxes = place_view_audit.frame_boxes(db, subject, obs_frames)
+                dominant = True
+                for obs in observations:
+                    f = place_evidence.frame_of(obs)
+                    boxes = (fboxes.get(f, set()) if f else set()) | place_view_audit.track_boxes(json.loads(obs['meta']))
+                    max_area = max(((r - l) * (b - t) for l, t, r, b in boxes), default=0.0)
+                    if max_area < 0.35:
+                        dominant = False
+                        break
+                if dominant:
+                    raise ValueError('人物近景遮挡过多，不足以在无指认时单独建地点档')
+            if concept in ('门厅', '玄关', '走廊', '过道', '通道'):
+                distinct_fixtures = set(_FIXTURE.findall(seen)) - {'门', '墙', '入口', '出口', '通道', '天花板', '吊顶', '地板'}
+                if not distinct_fixtures:
+                    raise ValueError('仅凭门框或通道局部不足以在无指认时单列门厅或走廊')
             # A room seen through an open doorway or reflected in a mirror is an
             # adjacent sightline, not evidence that the camera occupies it.
             stripped = re.sub(

@@ -153,6 +153,25 @@ def references(db, subject, *, profile=None, same_pixels_as=None, audit_all=Fals
     if not rows:
         return
     flags = profile_flags(db, subject)
+    grounded_ids = {
+        r['profile']
+        for r in rows
+        if r.get('parent') is not None or (r.get('name') or '').strip()
+    }
+    if _has(db, 'field_place_visits'):
+        grounded_ids.update(
+            r[0] for r in db.execute(
+                'select distinct room from field_place_visits where subject=? and room is not null',
+                (subject,),
+            )
+        )
+    if _has(db, 'field_place_bindings'):
+        grounded_ids.update(
+            r[0] for r in db.execute(
+                "select distinct place_unit from field_place_bindings where subject=? and status='active'",
+                (subject,),
+            )
+        )
     withdrawn = set()
     if _has(db, 'withdrawn_frames'):
         withdrawn = {r[0] for r in db.execute('select frame from withdrawn_frames where subject=?', (subject,))}
@@ -192,6 +211,7 @@ def references(db, subject, *, profile=None, same_pixels_as=None, audit_all=Fals
         except (ValueError, TypeError, OverflowError):
             reasons.add('invalid_vector')
         row['reasons'] = sorted(reasons)
+        row['grounded'] = row['profile'] in grounded_ids
         row['boxes'] = tuple(sorted(boxes[row['frame']]))
         if not reasons:
             accepted[row['frame']].add(row['profile'])

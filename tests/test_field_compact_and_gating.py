@@ -397,7 +397,7 @@ def test_commit_field_folds_room_fragments_and_prevents_single_person_split(tmp_
     with store._transaction(write=True) as db:
         journal.initialize(db)
         batch = {
-            'E1': {'id': 1, 'source': '慢看', 'captured': now, 'text': '白墙室内可见银色开关。', 'meta': '{}', 'members': [1]},
+            'E1': {'id': 1, 'source': '慢看', 'captured': now, 'text': '白墙室内可见银色开关，门外可见洗手台。', 'meta': '{}', 'members': [1]},
             'E2': {'id': 2, 'source': '固定场景', 'captured': now + 1, 'text': '木质橱柜带玻璃门。', 'meta': '{}', 'members': [2]},
             'E3': {'id': 3, 'source': '固定场景', 'captured': now + 2, 'text': '红色灯罩边缘可见。', 'meta': '{}', 'members': [3]},
             'E4': {'id': 4, 'source': '固定场景', 'captured': now + 3, 'text': '带门洞与吊柜的室内。', 'meta': '{}', 'members': [4]},
@@ -407,7 +407,8 @@ def test_commit_field_folds_room_fragments_and_prevents_single_person_split(tmp_
         actions = {
             'E1': [{'操作': '新增', '目标': '新', '类别': '所在与所见', '对象': '室内近景',
                     '内容': '白墙室内可见银色开关。', '缺口': '', '依据性质': '目击',
-                    '实见人体': False, '依据': ['E1'], '关联经过': [], '细项': {}}],
+                    '实见人体': False, '依据': ['E1'], '关联经过': [],
+                    '细项': {'所在': '白墙室内', '所见': '银色开关', '望见': '门外洗手台', '曾见': ''}}],
             'E2': [{'操作': '新增', '目标': '新', '类别': '布局与地标', '对象': '木质橱柜',
                     '内容': '木质橱柜带玻璃门。', '缺口': '', '依据性质': '目击',
                     '实见人体': False, '依据': ['E2'], '关联经过': [], '细项': {}}],
@@ -432,8 +433,60 @@ def test_commit_field_folds_room_fragments_and_prevents_single_person_split(tmp_
         person_facts = [f for f in facts if f['kind'] == '人物现况']
         assert len(env_facts) == 1
         assert '木质橱柜' in env_facts[0]['text'] and '红色灯罩' in env_facts[0]['text']
+        assert journal.describe_fact(env_facts[0])['细项'] == {
+            '所在': '白墙室内', '所见': '银色开关', '望见': '门外洗手台'}
         assert len(person_facts) == 1
         assert '灰外套' in person_facts[0]['text']
+
+
+@pytest.fixture
+def field_change(tmp_path):
+    store = SituationStore(tmp_path / 'sightlines.db')
+    with store._transaction(write=True) as db:
+        journal.initialize(db)
+
+        def apply(at, kind, owner, text, details, op='新增'):
+            version = journal.version(db, 'stone')
+            ident = version + 1
+            batch = {'E1': {'id': ident, 'source': '慢看', 'captured': at, 'text': text,
+                            'meta': '{}', 'members': [ident]}}
+            targets = {} if op == '新增' else {'F1': next(
+                f for f in journal.facts(db, 'stone', 's1') if f['kind'] == kind)}
+            actions = {'E1': [{'操作': op, '目标': 'F1' if targets else '新', '类别': kind, '对象': owner,
+                               '内容': text, '缺口': '', '依据性质': '目击', '实见人体': details.get('在场') == '可见',
+                               '依据': ['E1'], '关联经过': [], '细项': details}]}
+            assert journal.commit_field(db, 'stone', 's1', batch, targets, actions, version)
+            return {f['kind']: journal.describe_fact(f) for f in journal.facts(db, 'stone', 's1')}
+
+        yield apply
+
+
+def test_sightline_correction_replaces_old_details_even_when_summary_is_unchanged(field_change):
+    room = ('所在与所见', '书房', '书房门边有洗手台。')
+    field_change(1, *room, {'所在': '书房', '所见': '洗手台'})
+    facts = field_change(2, *room, {'所在': '书房', '望见': '门外洗手台'})
+    assert facts['所在与所见']['细项'] == {'所在': '书房', '望见': '门外洗手台'}
+    facts = field_change(3, '所在与所见', '书房', '转身看到书柜。', {'所见': '书柜', '曾见': '门边'}, '补充')
+    assert facts['所在与所见']['细项'] == {'所在': '书房', '所见': '书柜', '曾见': '门边'}
+
+
+@pytest.mark.parametrize('followup', ['离场', '纠正', '过期'])
+def test_offscreen_roles_are_independent_and_bounded(field_change, followup):
+    person = ('人物现况', '灰衣男子')
+    field_change(1, *person, '灰衣男子同行，手持手机。', {'在场': '可见', '持机': '手持手机', '同行': '一起走'})
+    facts = field_change(2, *person, '镜头转向书柜。', {'在场': '暂不可见', '交谈对象': ''}, '补充')
+    assert facts['人物现况']['细项'] == {'在场': '暂不可见', '持机': '手持手机', '同行': '一起走'}
+    if followup == '过期':
+        scene = ('所在与所见', '书房', '书房可见书柜。', {'所在': '书房'})
+        assert '人物现况' in field_change(40, *scene)
+        assert '人物现况' not in field_change(62, *scene)
+    elif followup == '离场':
+        facts = field_change(3, *person, '灰衣男子出门离开。',
+                             {'在场': '确认离场', '同行': '同行', '交谈对象': '正在交谈'}, '修正')
+        assert facts['人物现况']['细项'] == {'在场': '确认离场'}
+    else:
+        facts = field_change(3, *person, '灰衣男子已交还手机。', {'在场': '可见', '同行': '一起走'}, '修正')
+        assert facts['人物现况']['细项'] == {'在场': '可见', '同行': '一起走'}
 
 
 def test_experience_review_skips_generic_place_names_and_caps_five(tmp_path):

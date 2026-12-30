@@ -6,9 +6,11 @@ import re
 from hashlib import sha256
 from time import time
 
-from .field_protocol import COLUMN, COLUMNS, TRACK_KIND, frame_refs
+from .field_protocol import COLUMN, COLUMNS, ROLE_KEYS, SPACE_KEYS, TRACK_KIND, frame_refs
 from .budget import cost
 from . import field_continuity as continuity
+
+_OFFSCREEN_ROLE_SECONDS = 60
 
 
 def pack(value):
@@ -615,7 +617,7 @@ def coverage(db, subject, session, refs):
     return result
 
 
-def describe_fact(row):
+def describe_fact(row, *, speakers=None):
     out = {'类别': row['kind'], '对象': row['owner'], '内容': row['text']}
     if row.get('basis_type'):
         out['依据性质'] = row['basis_type']
@@ -632,7 +634,13 @@ def describe_fact(row):
             out['最近依据'] = compact_proof
         else:
             out['最近依据'] = proof_val
-    if detail := json.loads(row.get('details', '{}')):
+    detail = json.loads(row.get('details') or '{}')
+    if detail and '空间核对' in detail:
+        # Keep the durable speaker id only in the journal for matching replies.
+        speaker = detail.pop('空间核对')
+        if speakers and speaker in speakers:
+            detail['空间核对'] = speakers[speaker]
+    if detail:
         out['细项'] = detail
     if binding := json.loads(row.get('track_binding') or 'null'):
         out['轨迹对应'] = continuity.describe_binding(binding)
@@ -2048,13 +2056,21 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                             op = '刷新'
                         elif new_text and new_text not in old_text:
                             combined = _append_place(old_text, new_text)
-                            item = {**item, '类别': existing['kind'], '对象': existing['owner'], '内容': combined[:260]}
+                            item = {**item, '类别': existing['kind'], '对象': existing['owner'],
+                                    '内容': combined[:260], '细项': json.loads(existing['details'] or '{}')}
                             op = '修正'
                         else:
                             item = {**item, '类别': existing['kind'], '对象': existing['owner'], '内容': old_text}
                             op = '刷新'
                     else:
-                        op = '修正' if new_text and new_text != old_text else '刷新'
+                        # A correction can move a sighting across a doorway or
+                        # change who is holding the phone without changing the summary.
+                        prior_detail = json.loads(existing['details'] or '{}')
+                        fields = (SPACE_KEYS if kind == '所在与所见' else
+                                  ('在场', *ROLE_KEYS) if kind == '人物现况' else ())
+                        changed = any(item['细项'].get(k) and item['细项'][k] != prior_detail.get(k)
+                                      for k in fields)
+                        op = '修正' if new_text and (new_text != old_text or changed) else '刷新'
                     receipt[-1]['操作'] = op
                     receipt[-1]['目标'] = target['id']
             _check_statement_owner(item, target, cited, labels)
@@ -2201,6 +2217,24 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                     ),
                 ).lastrowid
             if not target or updated:
+                if item['类别'] in ('所在与所见', '人物现况'):
+                    detail = dict(item['细项'])
+                    for field_name in (*SPACE_KEYS, *ROLE_KEYS):
+                        if not detail.get(field_name, '').strip():
+                            detail.pop(field_name, None)
+                    if target and op == '补充':
+                        old = json.loads(current['details'] or '{}')
+                        preserve = ('所在',)
+                        if item['类别'] == '人物现况':
+                            last_seen = current['last_seen'] if current['last_seen'] is not None else current['captured']
+                            preserve = ROLE_KEYS if stamp - last_seen <= _OFFSCREEN_ROLE_SECONDS else ()
+                        for field_name in preserve:
+                            if old.get(field_name) and field_name not in detail:
+                                detail[field_name] = old[field_name]
+                    if detail.get('在场') == '确认离场':
+                        for field_name in ROLE_KEYS:
+                            detail.pop(field_name, None)
+                    item = {**item, '细项': detail}
                 db.execute(
                     'update field_facts set details=?,basis_type=? where id=?',
                     (pack(item['细项']), item['依据性质'], ident),
@@ -2359,9 +2393,14 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
             visit = dict(confirmed_at=origin['captured'], speaker=statement_speaker(meta),
                          conflict=decision.get('question', ''), boundary=False)
         stamp, question = visit['confirmed_at'], visit['conflict']
-        from .field_places import last_boundary
+        from .field_places import ROOM_NAME_UNCLEAR, last_boundary
         if stamp < (last_boundary(db, subject, session, time()) or 0):
             continue
+        if not question and not past_question and decision.get('target') and visit['room']:
+            # A fresh, grounded answer can arrive before the queued question is spoken.
+            db.execute("""update field_facts set active=0,version=? where subject=? and session=?
+                       and active=1 and kind='疑问' and gap=? and json_extract(details,'$.空间核对')=?
+                       and captured<=?""", (number, subject, session, ROOM_NAME_UNCLEAR, visit['speaker'], stamp))
         opened = db.execute("""select id,text from field_facts where subject=? and session=? and active=1
                             and kind='疑问' and json_extract(details,'$.空间核对')=?
                             and coalesce(json_extract(details,'$.核对旧图'),0)=?""",
@@ -2394,7 +2433,7 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
     if changes:
         # Once any structured 人物现况 exists in this session, auto-retire standalone raw tracker placeholder cards.
         active_person_rows = db.execute(
-            "select id,details,last_seen from field_facts where subject=? and session=? and kind='人物现况' and active=1",
+            "select id,details,last_seen,captured from field_facts where subject=? and session=? and kind='人物现况' and active=1",
             (subject, session),
         ).fetchall()
         if active_person_rows:
@@ -2403,16 +2442,25 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
                 (number, subject, session, TRACK_KIND),
             )
             latest_stamp = max(c['时刻'] for c in changes)
-            if any(json.loads(r['details'] or '{}').get('在场') == '可见' for r in active_person_rows):
-                stale_ids = [
-                    (number, r['id'])
-                    for r in active_person_rows
-                    if r['last_seen'] is not None
-                    and latest_stamp - r['last_seen'] > 30
-                    and json.loads(r['details'] or '{}').get('在场') in ('暂不可见', '确认离场')
-                ]
-                if stale_ids:
-                    db.executemany('update field_facts set active=0, version=? where id=?', stale_ids)
+            states = {r['id']: json.loads(r['details'] or '{}') for r in active_person_rows}
+            visible = any(state.get('在场') == '可见' for state in states.values())
+            stale_ids = set()
+            for row in active_person_rows:
+                state = states[row['id']]
+                if state.get('在场') not in ('暂不可见', '确认离场'):
+                    continue
+                last_seen = row['last_seen'] if row['last_seen'] is not None else row['captured']
+                # Retire stale companions even if the camera stays on an empty room.
+                # Retiring the card does not assert that the person walked away.
+                if state.get('同行') or state.get('持机'):
+                    if latest_stamp - last_seen > _OFFSCREEN_ROLE_SECONDS:
+                        stale_ids.add(row['id'])
+                elif visible and latest_stamp - last_seen > 30:
+                    stale_ids.add(row['id'])
+            if stale_ids:
+                db.executemany('update field_facts set active=0, version=? where id=?',
+                               [(number, ident) for ident in stale_ids])
+                active_person_rows = [r for r in active_person_rows if r['id'] not in stale_ids]
             confirmed_names = [
                 ident_name
                 for r in active_person_rows

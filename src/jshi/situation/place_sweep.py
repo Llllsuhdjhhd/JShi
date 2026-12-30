@@ -199,3 +199,27 @@ def process(store, subject, job, ask):
                 basis.append(job['statement'])
             basis.extend([window.end.ident,witness.ident])
             segments.revise(db,subject,{view.ident:view.revision},window.root.room,basis,segments.GROWTH)
+
+
+PAN = (
+    '同一相机按时间拍摄的起点、过渡、图1。仅在相邻画面有固定结构衔接，能判断相机仍在起点房间，'
+    '且图1清楚展示本房新布局时，填跨界未见、图1背景可辨。隔门远景、镜中景、特写或遮挡填不足。'
+    '穿过出入口填穿过，无法判断是否换处填不确定。简述固定结构依据，只输出JSON。'
+)
+
+
+def pan_schema():
+    return contract('place_sweep_review', {
+        '画面依据':string(60), '跨界':choices(('未见','穿过','不确定')),
+        '图1':choices(('背景可辨','不足'))})
+
+
+def pan_images(db, subject, start, middle, end):
+    from jshi.vision.scene import encoded_view
+    return [(label, encoded_view(place_recall.image(db,subject,v.frame),side=352))
+            for label,v in zip(('起点','过渡','图1'),(start,middle,end))]
+
+
+def check_pan(ask, images):
+    result = checked(lambda p,**kw: ask(p,images=images,**kw), PAN, {'带看':'单向转动'}, pan_schema())
+    return (result['跨界']=='未见' and result['图1']=='背景可辨' and bool(result['画面依据'].strip()))

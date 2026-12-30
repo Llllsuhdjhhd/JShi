@@ -76,6 +76,17 @@ class FocusItem:
     opportunities: tuple = field(default=(), compare=False, repr=False)
 
 
+def _offer_contact(wakes, input_id, context, **options):
+    """A rejected offer can leave a prior signal with identical wording in the queue."""
+    pending = getattr(wakes, 'pending', None)
+    previous = pending.get('visual_contact') if isinstance(pending, dict) else None
+    wakes.offer('visual_contact', input_id, context, **options)
+    if not isinstance(pending, dict):
+        return True
+    accepted = pending.get('visual_contact')
+    return accepted is not previous and getattr(accepted, 'key', None) == input_id
+
+
 async def prepare_scene_review(envelope, vision, subject_id, environment_scene, interaction_store):
     """Give an autonomous turn the scene available when the host takes the turn."""
     envelope = await asyncio.to_thread(pack_input, envelope, vision, subject_id)
@@ -511,14 +522,13 @@ class VisualArrival:
                 or conversation is not self.conversation() or self.busy() or space_wakes.pending_contact()
                 or last_live is not self._last_live):
             return
-        space_wakes.offer(
-            'visual_contact', input_id, context, fingerprint=primary.fingerprint, snapshot=env['id'],
+        accepted = _offer_contact(
+            space_wakes, input_id, context, fingerprint=primary.fingerprint, snapshot=env['id'],
             ttl=max(float(VISUAL_CONTACT_SECONDS), primary.min_ttl), urgent=primary.urgent,
             scene_scope=(scope['field_stream'], scope['start_seq']) if scope else (),
             route=primary.route, opportunities=primary.opportunities, **self._place_routing(primary),
         )
-        pending = getattr(space_wakes, 'pending', None)
-        if not isinstance(pending, dict) or getattr(pending.get('visual_contact'), 'description', None) == context:
+        if accepted:
             if primary.kind == 'watch':
                 self._mark_ready_watch_woken(session_id, primary.raw)
             else:
@@ -953,15 +963,10 @@ class VisualArrival:
                 routing.update(self._place_routing(primary, *merged))
                 if returning and conversation and primary.kind == 'instant' and not merged:
                     routing['return_key'] = rkey
-                wakes.offer('visual_contact', envelope.input_id, context,
+                accepted = _offer_contact(wakes, envelope.input_id, context,
                             fingerprint=primary.fingerprint, snapshot=environment['id'], ttl=ttl,
                             **routing, **transition, **watch_urgent,
                             scene_scope=(scope['field_stream'], scope['start_seq']) if scope else ())
-                pending = getattr(wakes, 'pending', None)
-                accepted = (
-                    not isinstance(pending, dict)
-                    or getattr(pending.get('visual_contact'), 'description', None) == context
-                )
                 if accepted:
                     sess_id = getattr(conversation, 'session_id', '')
                     for item in (primary, *merged):
@@ -976,15 +981,26 @@ class VisualArrival:
                 current = await asyncio.to_thread(self._new_review_sample, environment['id'])
                 if current and self.captures.active is session and session.accepting and self.conversation() is conversation:
                     ttl = VISUAL_CONTACT_SECONDS - (time() - current['captured'])
-                    if ttl > 0:
+                    if 0 < ttl <= VISUAL_CONTACT_SECONDS:
                         fallback_ctx = primary.text if primary.kind == 'space' else '新采样已到，结合当前能核对的材料审视现场。'
-                        conversation.wakeups.offer('visual_contact', envelope.input_id, fallback_ctx,
-                            fingerprint=environment['frame'], snapshot=environment['id'], ttl=ttl,
-                            scene_scope=(scope['field_stream'], scope['start_seq']), review_anchor=current['frame'])
-                        if primary.kind == 'space':
-                            self.space_review.offered(conversation.wakeups, envelope.input_id, scope,
-                                                      current['captured'], dwell=self.space_dwell,
-                                                      horizon=self.review_interval)
+                        # A replacement sample is a new spatial review, never a replay of
+                        # an expired greeting, question or watch with its old audience.
+                        review = FocusItem(kind='space', priority=40, text=fallback_ctx,
+                                           fingerprint=current['frame'])
+                        chosen, description, _ = await self._choose_focus(
+                            [review], conversation, current, scope, allow_merge=False)
+                        ttl = VISUAL_CONTACT_SECONDS - (time() - current['captured'])
+                        if (chosen and 0 < ttl <= VISUAL_CONTACT_SECONDS and not self.busy()
+                                and self.captures.active is session and session.accepting
+                                and self.conversation() is conversation and not conversation.wakeups.pending_contact()):
+                            accepted = _offer_contact(conversation.wakeups, envelope.input_id, description,
+                                route=chosen.route, opportunities=chosen.opportunities,
+                                fingerprint=chosen.fingerprint, snapshot=environment['id'], ttl=ttl,
+                                scene_scope=(scope['field_stream'], scope['start_seq']), review_anchor=current['frame'])
+                            if accepted and primary.kind == 'space':
+                                self.space_review.offered(conversation.wakeups, envelope.input_id, scope,
+                                                          current['captured'], dwell=self.space_dwell,
+                                                          horizon=self.review_interval)
         # A completed structured observation may contribute only background
         # (e.g. an unchanged interaction already reviewed). Sending that frame
         # down the generic perception path would wake the subject a second time.

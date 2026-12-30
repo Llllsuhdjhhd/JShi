@@ -586,7 +586,7 @@ class EnvironmentField(FieldInbox):
                 error = str(exc)[:240]
                 if kind == 'place_learning':
                     with self.store._transaction(write=True) as db:
-                        place_learning.failed(db, rows[0], time())
+                        place_learning.failed(db, rows[0], time(), busy=isinstance(exc, LocalQueueBusy))
                 elif kind == 'experience':
                     if isinstance(exc, LocalQueueBusy):
                         self.review_retry = time() + 10
@@ -1235,7 +1235,7 @@ class EnvironmentField(FieldInbox):
                 item['连续采样数'] = len(row['members'])
                 item['连续采样起点距批末秒'] = round(row['start'] - latest, 1)
             evidence[key] = item
-        old_field = {k: journal.describe_fact(r) for k, r in targets.items()}
+        old_field = {k: journal.describe_fact(r, speakers=speakers) for k, r in targets.items()}
         field_limit = params.environment_field_budget_chars()
         material = {'旧场': old_field, '新材料': evidence}
         claims = {}

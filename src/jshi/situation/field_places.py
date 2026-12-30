@@ -348,7 +348,7 @@ def deny_room(db, subject, session, input_id, noun, label, at, *, words=''):
 
 
 def leave(db, subject, session, speaker, input_id, at, visit):
-    if visit:
+    if visit or segments.active(db, subject, session, at):
         segments.start(db, subject, session, at, input_id, '否认原地点')
         db.execute("insert into field_place_visits values(?,?,?,null,null,?,?,1,'')",
                    (subject, session, speaker, input_id, at))
@@ -367,6 +367,98 @@ def household(db, subject, speaker, name, input_id):
     return home
 
 
+ROOM_NAME_UNCLEAR = '同一住宅内已有同名房间，缺少区分依据'
+_GENERIC_ROOM_CATEGORIES = frozenset({'房间', '空间', '地方', '屋子', '小房间', '大房间'})
+_PRIOR_VISIT_REF_RE = re.compile(r'(?:昨天|昨晚|上次|之前|以前|刚才|原来)(?:带你)?(?:看过?|去过|到过)?的?那(?:个|间)|还是那(?:个|间)')
+
+
+def inferred_session_home(db, subject, session, speaker, at):
+    """Infer the speaker's active household when visual recall in this session matched its rooms."""
+    if not speaker or speaker.startswith(('scene:', 'input:')) or not session:
+        return None
+    home_row = db.execute(
+        "select id from field_profiles where subject=? and kind='place' and anchor=? and active=1",
+        (subject, 'home:' + speaker),
+    ).fetchone()
+    if not home_row:
+        return None
+    home_id = home_row[0]
+    if not available(db, subject, home_id):
+        return None
+    since = max(0., at - 120.)
+    latest = db.execute(
+        """select home, confirmed_at from field_place_visits
+           where subject=? and session=? and speaker=? and confirmed_at<=?
+           order by confirmed_at desc, last_input desc limit 1""",
+        (subject, session, speaker, at),
+    ).fetchone()
+    boundary = db.execute(
+        '''select max(confirmed_at) from field_place_visits where subject=? and session=? and speaker=?
+           and boundary=1 and home is null and confirmed_at<=?''',
+        (subject, session, speaker, at),
+    ).fetchone()[0]
+    if boundary is not None:
+        since = max(since, boundary)
+    # Only use live assignments. A cached recognized_unit may outlive a correction,
+    # a retracted original or the end of a visit.
+    rows = db.execute(
+        """select o.input_id, f.hash from field_place_observations o
+           join field_frames f on f.subject=o.subject and f.frame=o.frame
+           join field_pixels px on px.hash=f.hash
+           join field_place_assignments a on a.revision=(
+               select max(revision) from field_place_assignments
+               where subject=o.subject and input_id=o.input_id)
+           where o.subject=? and o.session=? and o.captured>? and o.captured<=?
+             and o.source in ('慢看','固定场景') and a.reason='原图复认'
+             and not exists(select 1 from field_place_quarantine q where q.subject=o.subject and q.profile=a.profile)
+           order by o.captured desc""",
+        (subject, session, since, at),
+    )
+    originals = set()
+    for row in rows:
+        owner = segments.owner(db, subject, row['input_id'])
+        if owner['held'] or not owner['home']:
+            continue
+        if owner['home'] != home_id:
+            return None
+        originals.add(row['hash'])
+    if latest and latest['home'] and latest['confirmed_at'] > since:
+        return home_id if latest['home'] == home_id else None
+    return home_id if len(originals) >= 2 else None
+
+
+def _reusable_prior_room(db, subject, home, specific, previous, other, words):
+    """Link an explicit reference to a previously visited named room back to its existing profile."""
+    if (not home or not specific or specific in _GENERIC_ROOM_CATEGORIES
+            or re.search(r'不是|不同|另外|另一间|新的一间', words)):
+        return None
+    candidates = []
+    for row in db.execute(
+        """select id, name, category, aliases from field_profiles
+           where subject=? and parent=? and kind='place' and active=1
+             and category!='住宅' and anchor not like 'home:%'
+             and not exists(select 1 from field_place_quarantine q
+                            where q.subject=field_profiles.subject and q.profile=field_profiles.id)""",
+        (subject, home),
+    ):
+        if other and previous and row['id'] == previous:
+            continue
+        aliases = json.loads(row['aliases'] or '[]')
+        if specific in (row['name'], row['category'], *aliases):
+            candidates.append(row)
+    if not candidates:
+        return None
+    # A room noun in an unrelated clause is not a pointer to a prior visit.
+    points_back = any(_PRIOR_VISIT_REF_RE.search(part) and specific in part
+                      for part in re.split(r'[，,。；;！？!?]', words))
+    if len(candidates) > 1 or not points_back or re.search(r'[吗？?]|是不是|是否', words):
+        raise ValueError(ROOM_NAME_UNCLEAR)
+    candidate = candidates[0]['id']
+    if not other and previous and different(db, subject, previous, candidate):
+        raise ValueError(place_resolution.AMBIGUOUS)
+    return candidate
+
+
 def refine_category(db, subject, room, category):
     """Only specialize generic concepts. Keep names and existing specific concepts intact."""
     if category and category not in ('地方', '空间'):
@@ -377,11 +469,13 @@ def refine_category(db, subject, room, category):
 
 def record_visit(db, subject, session, speaker, name, input_id, at, original, *,
                  visit, segment, question, view, stated_home, room_stated, other,
-                 choice, label, naming, repeated=False, explicit=False, category='房间', walk=None):
+                 choice, label, naming, repeated=False, explicit=False, category='房间', walk=None, infer_home=True):
     # Only consume grounded decisions. Names never establish visual identity.
     prior = question['context'].get('prior') if question and question['context']['kind'] == 'compare' else None
     observed = (view and segments.owner(db, subject, view['input_id'])) or {}
-    home = household(db, subject, speaker, name, input_id) if stated_home else visit['home'] if visit else None
+    home = (household(db, subject, speaker, name, input_id) if stated_home
+            else visit['home'] if (visit and visit['home'])
+            else inferred_session_home(db, subject, session, speaker, at) if infer_home else None)
     previous = visit['room'] if visit else None
     same = bool(visit and (not segment or segment['started'] <= visit['confirmed_at']))
     room = previous if same or explicit and choice == 'same' else None
@@ -451,6 +545,9 @@ def record_visit(db, subject, session, speaker, name, input_id, at, original, *,
         segment_id = segment['id']
     if other and room == previous:
         room = None
+    if not room and explicit and room_stated:
+        specific = label or (category if category not in _GENERIC_ROOM_CATEGORIES else '')
+        room = _reusable_prior_room(db, subject, home, specific, previous, other, original)
     if not room and (other or room_stated):
         room = new_unit(db, subject, category=category)
     if explicit and room and room_stated:
@@ -522,6 +619,15 @@ def current_visit(db, subject, session, at):
     if len(rows) != 1:
         return None
     result = dict(rows[0])
+    if not result.get('home') and result.get('speaker') and not result.get('boundary'):
+        inf_home = inferred_session_home(db, subject, session, result['speaker'], at)
+        if inf_home:
+            hrow = db.execute(
+                "select id, name, anchor from field_profiles where subject=? and id=? and active=1",
+                (subject, inf_home),
+            ).fetchone()
+            if hrow:
+                result.update(home=hrow['id'], home_name=hrow['name'], home_anchor=hrow['anchor'])
     segment = segments.active(db, subject, session, at)
     if _restart(db, subject, session, result['confirmed_at'], at):
         return None

@@ -46,7 +46,9 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     assert '成组陈设' in layout['condition'] and '不据此建档' in layout['condition']
     assert '室外近景' in layout['condition'] and '室外近景' not in recognition['condition']
     assert '两张不同原图' in rows['P10-29.5.0']['review']['advice']
+    assert '无有效绑定的候选后排' in recognition['condition']
     assert '完整播出' in rows['P10-27.0']['current'][0]['condition']
+    assert '重新交给 SayHello 仲裁' in rows['P10-27.0']['current'][0]['condition']
     assert '本帧所见' in rows['P20-10.0']['current'][0]['condition']
     for n, request in enumerate(rows['P80-72.0']['current'], 1):
         assert request['parts'][0]['text'].startswith(field_protocol.ARCHIVE_PLACE_IMAGES)
@@ -67,6 +69,7 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     assert '人工确认' in rows['P80-10.0']['current'][0]['condition']
     assert '快答也重计空闲时间' in recall['current'][0]['condition']
     lanes = rows['P80-70.0']['current']
+    assert '35%' in lanes[2]['condition']
     assert [x['parts'][0]['text'] for x in lanes] == [
         field_protocol.ARCHIVE_IDENTITY, field_protocol.ARCHIVE_PERSON,
         field_protocol.ARCHIVE_PLACE, field_protocol.ARCHIVE_PORTRAIT]
@@ -323,6 +326,36 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     assert states['P10-70.0']['archived'] and not states['P10-75.0']['archived']
 
 
+def test_field_templates_follow_batch_schemas(monkeypatch):
+    monkeypatch.syspath_prepend(str(INSPECTOR))
+    from build import collect_prompts
+    row = next(item for item in collect_prompts(0)[0] if item['code'] == 'P10-29.0')
+    visual, history, _, general = row['current'][:4]
+    for variant in (visual, history, general):
+        user, schema = variant['parts']
+        material = json.loads(user['text'].splitlines()[-1])
+        expected = json.loads(schema['text'])['json_schema']
+        targets = {k: {'kind': item['类别']} for k, item in material['旧场'].items()}
+        predecessors = material['近半小时变化']['变化']
+        batch = {k: {'source': item['来源'], 'part': item['栏目']} for k, item in material['新材料'].items()}
+        if variant is general:
+            assert expected == field_protocol.field_schema(batch, targets, predecessors)
+            continue
+
+        # Rebuild the original observations from this template's short quote references.
+        quotes = material.pop('引文')
+        for key, item in batch.items():
+            item['text'] = '。'.join(t for ref, t in quotes.items() if ref.startswith(key + '.'))
+
+        def ask(prompt, *, material, response_schema):
+            assert prompt == field_visual.TASK
+            assert material['引文'] == quotes
+            assert response_schema == expected
+            return {key: [] for key in response_schema['schema']['properties']}
+
+        field_visual.settle(ask, material, batch, targets, segments=material['轨迹段'], predecessors=predecessors)
+
+
 def test_place_layout_template_matches_visual_request(monkeypatch, tmp_path):
     from base64 import b64decode
     from jshi.situation import place_recall
@@ -375,7 +408,8 @@ def test_place_sweep_templates_follow_visual_request(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(INSPECTOR))
     from build import collect_prompts
     row = next(row for row in collect_prompts(0)[0] if row['code'] == 'P10-29.6.0')
-    guided, ordinary = row['current']
+    guided, ordinary, pan = row['current']
+    assert '过渡图' in pan['condition']
     assert '带看原话' in guided['condition'] and '共同背景' in ordinary['condition']
     assert '穿门再返回' in row['review']['advice']
 
@@ -412,6 +446,14 @@ def test_place_sweep_templates_follow_visual_request(monkeypatch, tmp_path):
         assert json.loads(schema['text']) == payload['response_format']
         assert [b64decode(item['image_url']['url'].split(',')[1]).decode() for item in content
                 if item['type'] == 'image_url'] == [v.frame for v in views]
+
+    images = place_sweep.pan_images(db, 'test', *views[:3])
+    assert not place_sweep.check_pan(model.background_json, images)
+    payload = calls.pop()
+    msg, = payload['messages']
+    user, schema = pan['parts']
+    assert user['text'] == '\n'.join(item['text'] for item in msg['content'] if item['type'] == 'text')
+    assert json.loads(schema['text']) == payload['response_format']
 
 
 def test_place_concept_reviews_follow_visual_requests(monkeypatch, tmp_path):

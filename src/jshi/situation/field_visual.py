@@ -4,11 +4,11 @@ import json
 
 from .field import PEOPLE, PLACE
 from .field_journal import _saved_visual_identity, only_track_number
-from .field_protocol import KINDS, PRIOR_CONTEXT, array, checked, choices, contract, obj, string
+from .field_protocol import KINDS, PERSPECTIVE, SPACE_KEYS, ROLE_KEYS, PRIOR_CONTEXT, array, checked, choices, contract, obj, string
 
 _UNRESOLVED_MENTION = '这条人物观察与所引原句是否指向同一人？'
 
-TASK = PRIOR_CONTEXT + (
+TASK = PRIOR_CONTEXT + PERSPECTIVE + (
     '把最近快看、最新慢看和同期人物轨迹一起对照旧场，维护唯一一份跨越近约30分钟、始终以当下为重心的当前环境场（以原地增删改为主，严禁流水账式叠建重复条）。旧轮待核保留可能遗漏的事实及其原时段，逐项核对。每栏只交有依据的变化或复见，无新变化可以留空。'
     '【静态环境·维护一份】同一房间或空间只维护1条当前环境主卡：把本轮看清的布局、门框、橱柜、吊灯、开关及常规物品全部整合进唯一的“所在与所见”主卡（已有则原地修正/补充/刷新）；“布局与地标”“物品与状况”直接留空[]，严禁在所处环境里写人物；没有明确具体地名时“地点识别”也必须留空[]。'
     '【动态换场·重心切新】严禁另起第二个环境场。同一大环境内切换子场所（如商场里从商店A到商店B、家里从客厅到厨房）时，保留大环境脉络，把当下“所在与所见”重心切到新子场所持续增删改，并在“经过”将前子场所压成简明背景交代；确认彻底离开旧大环境进入全新处所（如从教室进入体育馆）时，撤回旧场所的环境卡及过时旧场疑问，在“经过”留1条100至200字的前一处环境简要总结（写清从哪来、关键人与事及如何进入新处），再把重心切到新空间的唯一1条“所在与所见”主卡。'
@@ -199,6 +199,7 @@ def settle(ask, material, batch, targets, *, segments=None, predecessors=None):
             props['接续前段'] = choices(('无',*predecessors))
         if kind == '人物现况':
             props['指人原词'] = string(80)
+            props.update({k:string(48) for k in ROLE_KEYS})
             props['关联经过'] = array(choices(old_events),3) if old_events else array(string(64),0)
             if segments:
                 props['对应轨迹段'] = choices(('未定',*segments))
@@ -210,6 +211,8 @@ def settle(ask, material, batch, targets, *, segments=None, predecessors=None):
                          活动=string(80),首次所见或入场=string(48),去向及依据=string(64))
             fields[kind] = array(obj(props), 4 if people else 0)
         else:
+            if kind == '所在与所见':
+                props.update({k:string(72) for k in SPACE_KEYS})
             if kind == '经过' and people:
                 props['参与者的人物引文'] = array(choices(people),4)
             if kind == '关系':
@@ -381,7 +384,7 @@ def settle(ask, material, batch, targets, *, segments=None, predecessors=None):
                         '细项':{'仅内部核对':True},'实见人体':False,'关联经过':[]})
                     continue
             details = {k:v for k,v in item.items() if k in
-                       ('身份','在场','首次所见或入场','位置','活动','去向及依据','一方','另一方','可观察的联系')}
+                       ('身份','在场','首次所见或入场','位置','活动','去向及依据','一方','另一方','可观察的联系',*ROLE_KEYS,*SPACE_KEYS) and (v or k not in (*ROLE_KEYS,*SPACE_KEYS))}
             action = {'操作':op,'目标':target or '新','类别':kind,'对象':owner,'内容':item['内容'],
                 '依据':refs,'选中原句':excerpts,'追加':op == '补充' and not (kind == '人物现况' and binding),'依据性质':item['性质'],'缺口':item['缺口'],'细项':details,
                 '实见人体':details.get('在场') == '可见' and item['性质'] == '目击',

@@ -172,3 +172,78 @@ def test_revisit_needs_direct_model_check_plus_two_real_matches(store,monkeypatc
             assert not segments.owner(db,S,8)['room']
             segments.revise(db,S,{8:0},None,[8],'暂停参考')
             assert segments.owner(db,S,9)['held']
+
+
+@pytest.mark.parametrize('case', ['valid','quick','busy','no_link','crossed','withdraw','unknown'])
+def test_one_way_pan_requires_live_bridge_and_rechecks_before_commit(live, monkeypatch, case):
+    photos(live)
+    root = shot(live,1)
+    tell(live,2,'这里是卧室。')
+    submit(live, finding('这里是卧室。',noun='卧室'))
+    if case == 'quick':
+        from jshi.situation.field import PLACE
+        live.submit(S, 's', '快看', 'f3', 3, {PLACE: '可见窗台与窗帘', 'capture_id': 'a',
+                                           'independent_view': True, 'place_relation': 'same'})
+    else:
+        shot(live,3)
+    end = shot(live,6)
+    geometry(monkeypatch, (1,3), (3,6) if case!='no_link' else (4,5))
+    with live.store._transaction(write=True) as db:
+        segments.start(db,S,'s',6,end,'视角中断')
+        job = dict(db.execute('select * from field_place_learning where input_id=?',(end,)).fetchone())
+        room_id = segments.owner(db,S,root)['room']
+        if case=='busy':
+            for i in range(4):
+                learning.failed(db,job,10+i,busy=True)
+            row = db.execute('select attempts,retry from field_place_learning where input_id=?',(end,)).fetchone()
+            assert tuple(row)==(0,23)
+    called = []
+    def ask(prompt, *, images, material, response_schema):
+        assert [k for k,_ in images]==['起点','过渡','图1']
+        called.append(prompt)
+        if case=='withdraw':
+            with live.store._transaction(write=True) as db:
+                db.execute("delete from field_frames where frame='f3'")
+        return {'画面依据':'相邻两图有固定结构衔接','图1':'背景可辨',
+                '跨界':{'crossed':'穿过','unknown':'不确定'}.get(case,'未见')}
+    learning.process(live.store,S,job,ask=ask)
+    assert bool(called) == (case!='no_link')
+    with live.store._transaction(write=True) as db:
+        assert segments.owner(db,S,end)['room']==(room_id if case in ('valid','quick','busy') else None)
+        if case=='valid':
+            db.execute("delete from field_frames where frame='f3'")
+            assert not segments.owner(db,S,end)['room']
+
+
+def test_pan_with_real_feature_matches_and_no_endpoint_overlap(live):
+    """Exercise the image matcher and normal job order, with only model answers controlled."""
+    pytest.importorskip('cv2')
+    from tests.test_place_overlap_match import _encode, _view, np
+
+    left, right = _view(10), np.fliplr(_view(11))
+    middle = np.hstack([left[:, 320:], right[:, :320]])
+    pixels = {'f1': _encode(left), 'f3': _encode(middle), 'f6': _encode(right)}
+    live.original = lambda _, key: pixels[key]
+    root = shot(live, 1)
+    tell(live, 2, '这里是卧室。')
+    submit(live, finding('这里是卧室。', noun='卧室'))
+    shot(live, 3)
+    end = shot(live, 6)
+    with live.store._transaction() as db:
+        assert not resolution.strong_overlap(db, S, 'f1', 'f6')
+        room_id = segments.owner(db, S, root)['room']
+    calls = []
+
+    def ask(prompt, *, images, **options):
+        calls.append([k for k, _ in images])
+        return {'画面依据': '相邻图固定结构衔接', '图1': '背景可辨', '跨界': '未见'}
+
+    for _ in range(2):
+        with live.store._transaction() as db:
+            job = learning.pending(db)
+        assert job
+        learning.process(live.store, *job, ask=ask)
+    assert calls == [['起点', '过渡', '图1']]
+    with live.store._transaction() as db:
+        assert room_id and segments.owner(db, S, end)['room'] == room_id
+        assert {r[0] for r in db.execute('select frame from field_place_views where profile=?', (room_id,))} == set(pixels)

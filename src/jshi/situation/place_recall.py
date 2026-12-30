@@ -135,6 +135,10 @@ def _ranked_groups(candidates, current, boxes, home):
     for row in sorted(candidates, key=score):
         groups.setdefault(row['profile'], {}).setdefault(row['hash'], row)
     ranked = [list(group.values()) for group in groups.values()]
+    ranked = (
+        [g for g in ranked if g[0].get('grounded', True)]
+        + [g for g in ranked if not g[0].get('grounded', True)]
+    )
     if home:
         inside = [g for g in ranked if g[0]['parent'] == home]
         outside = [g for g in ranked if g[0]['parent'] != home]

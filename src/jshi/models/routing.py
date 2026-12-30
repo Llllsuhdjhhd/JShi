@@ -324,6 +324,8 @@ class ProviderModel:
             # inference may abandon a reused connection after five seconds.
             request.field_deadline = monotonic() + self.timeout
         try:
+            if timeout is None:
+                timeout = getattr(request, 'open_timeout', None)
             return urlopen(request, timeout=self.timeout if timeout is None else timeout)
         except HTTPError as exc:
             transport = getattr(exc.fp, 'transport', None)
@@ -469,7 +471,9 @@ class ProviderModel:
                 else None
             )
             with self._local_slot(purpose) as queue_ms:
-                with (self._open(payload, timeout=live_timeout) if live_timeout is not None else self._open(payload)) as response:
+                if live_timeout is not None:
+                    payload.open_timeout = live_timeout
+                with self._open(payload) as response:
                     result = (self._collect_background_response(response, note_first_text, archive_endpoint=archive_endpoint)
                               if stream else json.load(response))
                     body_ready_ms = round((monotonic()-started)*1000, 1)
@@ -588,11 +592,9 @@ class ProviderModel:
                 and self.service['protocol'] != 'mlx'
                 else None
             )
-            with self._local_slot(request.purpose) as queue_ms, (
-                self._open(payload, timeout=live_open_timeout)
-                if live_open_timeout is not None
-                else self._open(payload)
-            ) as response:
+            if live_open_timeout is not None:
+                payload.open_timeout = live_open_timeout
+            with self._local_slot(request.purpose) as queue_ms, self._open(payload) as response:
                 for line in response:
                     line = line.decode('utf8').strip()
                     if not line.startswith('data:'): continue

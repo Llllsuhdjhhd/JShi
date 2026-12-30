@@ -106,11 +106,14 @@ def pending(db):
     return (sweep['subject'], dict(sweep)) if sweep else None
 
 
-def failed(db, job, now):
+def failed(db, job, now, *, busy=False):
     # Keep raw observations. A corrupt original must not block other subjects.
     args = (job['input_id'], job['version'])
     table = 'field_place_sweeps' if 'guided' in job else 'field_place_learning'
-    if job['attempts'] >= 2:
+    if busy:
+        # No inference took place. Defer this version without spending a bad-input retry.
+        db.execute(f'update {table} set retry=? where input_id=? and version=?', (now+10,*args))
+    elif job['attempts'] >= 2:
         db.execute(f'delete from {table} where input_id=? and version=?', args)
     else:
         db.execute(f"""update {table} set attempts=attempts+1,retry=?
@@ -263,12 +266,15 @@ def _tour(db, subject, origin, other):
     return angles
 
 
-def _compare(db, subject, scope):
-    origin, view, second = scope
+def _adds_angle(db, subject, scope):
+    origin, view, _ = scope
     current = [v for v in audit.references(db, subject, profile=origin.room)
                if v['profile'] == origin.room and not v['reasons']]
-    if not place_gallery.adds_background(db,subject,view.frame,view.boxes,current):
-        return
+    return place_gallery.adds_background(db, subject, view.frame, view.boxes, current)
+
+
+def _compare(db, subject, scope):
+    origin, view, second = scope
     direct = resolution.strong_overlap(db, subject, origin.frame, view.frame)
     if isinstance(second,tuple):
         if direct:
@@ -297,6 +303,51 @@ def _compare(db, subject, scope):
             matched[state.ident] = state
 
 
+def _bridge(db, subject, scope, *, expected=None):
+    """One short forward pan. Require two overlapping steps across a distinct middle view."""
+    origin, view, second = scope
+    if second or view.revision or view.guess:
+        return
+    a, b = (resolution.observation(db, subject, v.ident) for v in (origin, view))
+    if not _same_camera(a,b) or not 0 < b['captured']-a['captured'] <= LOOK_BACK:
+        return
+    if not db.execute("""select 1 from field_place_statements s join field_place_visits v
+            on v.subject=s.subject and v.last_input=s.input_id
+            where s.subject=? and s.target=? and v.room=? and v.boundary=0 and v.conflict=''""",
+            (subject,origin.ident,origin.room)).fetchone():
+        return
+    rows = db.execute("""select o.* from field_place_observations o
+        join field_inputs i on i.subject=o.subject and i.id=o.input_id
+        where o.subject=? and o.session=? and o.captured>? and o.captured<?
+          and (o.source='慢看' or (o.source='快看' and json_extract(i.meta,'$.independent_view')=1))
+        order by o.captured,o.input_id limit 7""",
+        (subject,a['session'],a['captured'],b['captured'])).fetchall()
+    if not rows or len(rows)>6:
+        return
+    candidates = []
+    for row in rows:
+        mid = _state(db, subject, row, origin.room)
+        # A quick observation may omit the slow observer's place marker.
+        same_camera = (_same_camera(a, row) or
+                       (row['source'] == '快看' and not row['marker'] and a['capture']
+                        and row['capture'] == a['capture'] and row['stream'] == a['stream']))
+        if (not mid or not same_camera or mid.guess not in ('',origin.anchor)
+                or not resolution._uninterrupted(db,subject,b,row)):
+            return
+        if mid.digest not in (origin.digest,view.digest):
+            candidates.append(mid)
+    # The immutable states include pixel hashes, occlusions and attribution revisions.
+    # Do not repeat geometric matching under the write lock.
+    if expected is not None:
+        return expected if expected in candidates else None
+    if not candidates or not place_gallery.inspectable(db, subject, view.frame):
+        return
+    for mid in candidates:
+        if (resolution.strong_overlap(db,subject,origin.frame,mid.frame)
+                and resolution.strong_overlap(db,subject,mid.frame,view.frame)):
+            return mid
+
+
 def process(store, subject, job, *, ask=None):
     """Match without a writer. Recheck provenance and only retain an admitted new angle."""
     if 'guided' in job:
@@ -304,14 +355,24 @@ def process(store, subject, job, *, ask=None):
         return place_sweep.process(store, subject, job, ask)
     with store._transaction() as db:
         scope = _scope(db,subject,job)
-        links = _compare(db,subject,scope) if scope else None
+        fresh = scope and _adds_angle(db, subject, scope)
+        links = _compare(db, subject, scope) if fresh else None
+        bridge = _bridge(db, subject, scope) if fresh and links is None and ask else None
+        if bridge:
+            from . import place_sweep
+            images = place_sweep.pan_images(db,subject,scope[0],bridge,scope[1])
+    if bridge and place_sweep.check_pan(ask,images):
+        links = (bridge,)
     with store._transaction(write=True) as db:
         claimed = db.execute('delete from field_place_learning where input_id=? and subject=? and version=?',
                              (job['input_id'],subject,job['version']))
         if not claimed.rowcount or links is None or _scope(db,subject,job)!=scope:
             return
         origin, view, second = scope
-        if links and not second:
+        if bridge:
+            if _bridge(db, subject, scope, expected=bridge) != bridge:
+                return
+        elif links and not second:
             angles = _tour(db,subject,origin,view)
             if any(state.ident not in angles or angles[state.ident][0] != state for state in links):
                 return
