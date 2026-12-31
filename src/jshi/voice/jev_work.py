@@ -2,7 +2,7 @@
 import re
 
 
-SPEECH_CONTINUATION = '同一人后一句补全前一请求时，先把“问题和条件”与本句合读。先说时机再说动作或速度，原条件仍有效。需要改变在途回答时用 revise，work_target 指向原项，交主认知合在一起处理。只有独立的新请求才另办。'
+SPEECH_CONTINUATION = '同一人后一句补全前一请求时，先把“问题和条件”与本句合读。先说时机再说动作或速度，原条件仍有效。续修用 revise，work_target 指向原项，交主认知合答，不另发快答。独立的新请求才另办。'
 THINKING_TURN = ('判断本轮开口许可时，把只有慢思考在途、尚无待播或播放的时段视为表达空闲。'
                  '旧表达获准暂停或停止后也可让出话轮。此时可以直接快答或先接一句，仍须符合本轮short_chat或waiting许可。')
 WORK_TASK = (
@@ -117,7 +117,7 @@ def handoff_instruction(material, schema, *, input_refs, speech=False):
     return ''.join('\n\n' + note for note in notes)
 
 
-def reconcile_wait(data, material, input_refs, *, before=()):
+def reconcile_wait(data, material, input_refs, *, before=(), playing_work=None):
     """Resolve contradictory waits only when the whole current speech scope is known."""
     pending = data.get('pending_refs')
     links = data.get('work_links', {})
@@ -151,15 +151,24 @@ def reconcile_wait(data, material, input_refs, *, before=()):
         valid = {iid: ref for iid, ref in links.items() if updates[ref] == 'keep'}
         return {**data, 'route': 'prepare', 'pending_refs': [], 'process_refs': list(input_refs),
                 'work_links': valid}, 'complete_speech_during_pause'
-    if (not state and not data.get('work_playback') and data.get('control') == 'keep'
-            and isinstance(target, str) and updates.get(target) == 'revise'
+    if (isinstance(target, str) and updates.get(target) == 'revise'
             and all(action in ('keep', 'hold') for ref, action in updates.items() if ref != target)
             and pending == list(input_refs) and all(ref == target for ref in links.values())):
-        if complete == 'incomplete':
+        keeping = not state and not data.get('work_playback') and data.get('control') == 'keep'
+        if keeping and complete == 'incomplete':
             # No revision can start while the speaker still owns the floor.
             return {**data, 'work_updates': {**updates, target: 'hold'}, 'work_target': '',
                     'work_links': {}}, 'unfinished_revision_waits_for_speech'
-        if complete == 'complete' and links.keys() == set(input_refs):
+        # A correction can precede playback of the very answer it revises.
+        # Only honor an explicit pause of that same versioned work, never
+        # infer an interruption of a different player from the correction.
+        participation = data.get('participation')
+        revising = (data.get('control') == 'redirect' and isinstance(participation, dict)
+                    and participation.get('verdict') == 'continue'
+                    and ((not state and not data.get('work_playback'))
+                         or (state in ('播放中', '已暂停') and data.get('work_playback') == 'pause'
+                             and playing_work == target)))
+        if (keeping or revising) and complete == 'complete' and links.keys() == set(input_refs):
             return {**data, 'route': 'prepare', 'pending_refs': [],
                     'process_refs': pending}, 'complete_inputs_revise_work'
     return data, ''

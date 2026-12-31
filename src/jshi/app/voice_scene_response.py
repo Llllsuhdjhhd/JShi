@@ -134,6 +134,8 @@ class VoiceSceneResponseMixin:
             details = {'发言人': name, '声音归属': '确认' if latest.status == 'recognized' else '暂定'}
         if latest.object_id == speaker.object_id:
             details['语音当时判断'] = note
+            if source.get('entry_interaction') == 'direct' and any(self._completed_answers(iid, version)):
+                details['已应答'] = True
         return details
 
     async def _visual_review_live(self, vision, snapshot, delayed_anchor, reviewed_frame):
@@ -282,6 +284,8 @@ class VoiceSceneResponseMixin:
                 basis = row['basis'] + '，声音归属' + details['声音归属']
                 if '语音当时判断' in details:
                     basis += '，语音当时判断为' + details['语音当时判断']
+                if details.get('已应答'):
+                    basis += '，对应答复已播完'
                 row = {**row, 'who': details['发言人'], 'basis': basis}
             lines.append(row)
         material['近期交谈和交付'] = self.dialogue.format_note(lines)[-1800:]

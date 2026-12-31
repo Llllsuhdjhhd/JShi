@@ -533,8 +533,9 @@ def record_visit(db, subject, session, speaker, name, input_id, at, original, *,
     # Only consume grounded decisions. Names never establish visual identity.
     prior = question['context'].get('prior') if question and question['context']['kind'] == 'compare' else None
     observed = (view and segments.owner(db, subject, view['input_id'])) or {}
+    # An unrelated household leaves the speaker's previous room available for comparison.
     confirmed_home = (household(db, subject, speaker, name, input_id) if stated_home
-                      else visit['home'] if (visit and visit['home'])
+                      else visit['home'] if infer_home and visit
                       else None)
     inferred_home = (inferred_session_home(db, subject, session, speaker, at)
                      if (confirmed_home is None and infer_home) else None)

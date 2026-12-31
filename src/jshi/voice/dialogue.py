@@ -9,6 +9,7 @@ from threading import RLock
 from time import time
 
 from jshi.core.envelope import DELIVERY_CONTEXT_CHARS, DELIVERY_CONTEXT_TURNS
+from jshi.core.scene_text import scoped_voice_label
 
 from .delivery import sentences
 
@@ -90,15 +91,27 @@ class VoiceDialogue:
             loaded.append(subject)
             self._save()
 
-    def input(self, subject, event_id, text, label, at=None, *, actor_id="", session=""):
+    def input(self, subject, event_id, text, label, at=None, *, actor_id="", session="", speaker_status=""):
         with self.lock:
             rows = self.state['inputs']
-            if not any(r['subject'] == subject and r['id'] == event_id for r in rows):
-                rows.append({'subject': subject, 'id': event_id, 'text': text, 'who': label,
-                             'at': at if at is not None else time()*1000, 'actor_id':actor_id,
-                             **({'session': session} if session else {})})
+            row = next((r for r in rows if r['subject'] == subject and r['id'] == event_id), None)
+            if row is None:
+                row = {'subject': subject, 'id': event_id, 'text': text,
+                       'at': at if at is not None else time()*1000, **({'session': session} if session else {})}
+                rows.append(row)
                 self.state['inputs'] = rows[-256:]
-                self._save()
+            elif not speaker_status or (row['who'], row.get('actor_id'), row.get('speaker_status')) == (
+                    label, actor_id, speaker_status):
+                return
+            # A later judgment may resolve the same input. Keep its original words and timestamp.
+            row.update(who=label, actor_id=actor_id, speaker_status=speaker_status)
+            self._save()
+
+    @staticmethod
+    def _input_label(row):
+        if links := row.get('person_links'):
+            return next(reversed(links.values()))['who']
+        return scoped_voice_label(row['who'], provisional=row.get('speaker_status') == 'provisional')
 
     def plan(self, subject, key, session, texts, *, shown=False, hide_until_played=True, owner='', text_basis='',
              input_ids=()):
@@ -223,7 +236,7 @@ class VoiceDialogue:
                group_replies=False, with_sources=False, turn_limit=24, char_limit=4000):
         cutoff = time()*1000 if cutoff is None else cutoff
         with self.lock:
-            rows = [{'who': list(r.get('person_links', {}).values())[-1]['who'] if r.get('person_links') else r['who'], 'text': r['text'], 'at': r['at'], 'basis': '收到的原话',
+            rows = [{'who': self._input_label(r), 'text': r['text'], 'at': r['at'], 'basis': '收到的原话',
                      **({'input_id': r['id']} if include_ids else {}),
                      **({'source_ids': (r['id'], *r.get('source_ids', ()))} if with_sources else {})}
                     for r in self.state['inputs'] if r['subject'] == subject and r['id'] not in exclude
@@ -263,11 +276,30 @@ class VoiceDialogue:
         return self.format_note(self.recent(subject, **kwargs))
 
     def delivery_fields(self, subject, **kwargs):
+        return self.delivery_snapshot(subject, **kwargs)[0]
+
+    def delivery_snapshot(self, subject, **kwargs):
         """Freeze the note and its references from one bounded, ordered snapshot."""
         rows = self.recent(subject, with_sources=True, turn_limit=DELIVERY_CONTEXT_TURNS,
                            char_limit=DELIVERY_CONTEXT_CHARS, **kwargs)
         refs = tuple(dict.fromkeys(ref for row in rows for ref in row['source_ids'] if ref))
-        return dict(delivery_context=self.format_note(rows), delivery_source_ids=refs)
+        return dict(delivery_context=self.format_note(rows), delivery_source_ids=refs), rows
+
+    @staticmethod
+    def covers_fast_exchange(rows, item):
+        """A completed exchange can be omitted only if both sides survived the snapshot cutoff."""
+        if not rows or item.playback_state != 'completed' or not item.reply_id or not item.effective_reply:
+            return False
+        if item.user_text and not any(
+            row['basis'] == '收到的原话' and item.input_id in row['source_ids']
+            and item.user_text == f"{row['who']}：{row['text']}" for row in rows
+        ):
+            return False
+        # Dialogue plans are keyed by session and turn. The player UUID is a different ID.
+        prefix = f'reply:{item.session_id}:{item.reply_id}:'
+        played = [row for row in rows if row['basis'] == '已播' and row['source_ids'][0].startswith(prefix)]
+        return (all(row['source_ids'][0] == prefix + str(i) for i, row in enumerate(played))
+                and ''.join(row['text'] for row in played) == item.effective_reply)
 
     @staticmethod
     def format_note(rows):

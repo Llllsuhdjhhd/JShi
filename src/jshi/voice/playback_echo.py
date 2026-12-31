@@ -5,6 +5,10 @@ from dataclasses import dataclass
 from time import monotonic
 
 
+def _words(text):
+    return ''.join(c for c in text.casefold() if c.isalnum())
+
+
 @dataclass
 class PlayedOpening:
     reply_id: str
@@ -12,6 +16,21 @@ class PlayedOpening:
     text: str
     start_ms: int
     end_ms: int | None = None
+    confirmed_prefix: str = ''
+    prefix_end_ms: int | None = None
+
+    @staticmethod
+    def matches_word_times(row, words):
+        """A provider split must still account for every word on the capture clock."""
+        return (bool(row.words) and _words(''.join(w.text for w in row.words)) == words
+                and all(row.start_ms <= w.start_ms < w.end_ms <= row.end_ms for w in row.words))
+
+    def matches_short_clause(self, row, words):
+        # A lone short answer is ambiguous. Only consider a timed first clause
+        # separated from the rest of the segment by a comma.
+        head, _, tail = self.text.replace('，', ',').partition(',')
+        return (bool(_words(tail)) and _words(head) == words and row.end_ms - row.start_ms >= 400
+                and self.matches_word_times(row, words))
 
 
 class PlaybackEcho:
@@ -65,50 +84,78 @@ class PlaybackEcho:
         span = end_ms - start_ms
         return span > 0 and rendered >= .6 * span and coherent >= .8 * span
 
-    def confirmed_playback_echo(self, row):
+    def confirmed_playback_echo(self, row, *, claim=None):
         # Independent finals are stronger than speculative fragments. Require
         # continuous render coverage with no unexplained near-end speech.
-        if (row.replaces or row.replaces_input_ids or not row.final
-                or row.end_ms - row.start_ms > 1500
-                or sum(c.isalnum() for c in row.text) < 4):
+        if (row.replaces or row.replaces_input_ids or not row.final or not self.openings
+                or not 0 < row.end_ms - row.start_ms <= 1500):
+            return
+        opening = self.openings[-1]
+        words = _words(row.text)
+        continuation = row.start_ms == opening.prefix_end_ms
+        short_clause = len(words) < 4
+        if short_clause and (continuation or not opening.matches_short_clause(row, words)):
+            return
+        if continuation and not opening.matches_word_times(row, words):
             return
         match = self.possible_recovered_echo(row, final=True)
-        if (match and not match['unexplained_mic_ms']
-                and match['echo_evidence_ms'] >= .8 * (row.end_ms - row.start_ms)
-                and match['reference_ms'] >= .6 * (row.end_ms - row.start_ms)):
+        if not match:
+            return
+        span = match.get('verified_span_ms', row.end_ms - row.start_ms)
+        if (not match['unexplained_mic_ms']
+                and match['echo_evidence_ms'] >= .8 * span
+                and match['reference_ms'] >= .6 * span
+                and (claim is None or claim(row.start_ms, row.end_ms))):
+            if short_clause:
+                match['split_opening'] = True
+                opening.confirmed_prefix = words
+                opening.prefix_end_ms = row.end_ms
             return match
 
     def possible_recovered_echo(self, row, *, final=False):
         if row.overlap or row.voiceprint_id or row.audio_kind != 'original':
             return
-        words = ''.join(c for c in row.text.casefold() if c.isalnum())
-        if len(words) < 2 or row.end_ms <= row.start_ms:
+        words = _words(row.text)
+        if not words or (not final and len(words) < 2) or row.end_ms <= row.start_ms:
             return
         short_fragment = len(words) < 4
         for index in range(len(self.openings)-1, -1, -1):
             opening = self.openings[index]
+            if final and index != len(self.openings)-1:
+                break
+            continuation = final and row.start_ms == opening.prefix_end_ms
+            end_ms = row.end_ms
+            if continuation and opening.end_ms is not None:
+                # A stop can land before the provider flushes trailing silence.
+                # Keep checking the entire envelope for independent speech below.
+                end_ms = max(w.end_ms for w in row.words)
             # The room filter covers up to 400 ms. Match the opening itself,
             # never arbitrary earlier text or a phrase later in an unplayed segment.
             onset = row.start_ms - opening.start_ms
             max_onset = 600 if short_fragment or final else 400
-            if not -20 <= onset <= max_onset or row.end_ms - opening.start_ms > 3000:
+            if (not continuation and not -20 <= onset <= max_onset) or row.end_ms - opening.start_ms > 3000:
                 continue  # Only short opening fragments are ambiguous enough to defer.
-            if opening.end_ms is not None and row.end_ms > opening.end_ms + 400:
+            if opening.end_ms is not None and end_ms > opening.end_ms + 400:
                 continue
             if index+1 < len(self.openings) and self.openings[index+1].start_ms < row.end_ms:
                 continue  # A different segment's loudspeaker signal would contaminate this comparison.
-            spoken = ''.join(c for c in opening.text.casefold() if c.isalnum())
-            if not spoken.startswith(words):
+            prefix = opening.confirmed_prefix if continuation else ''
+            if not _words(opening.text).startswith(prefix + words):
                 continue
             frames = [f for f in self.render_evidence if opening.start_ms <= f[0] < row.end_ms
                       and f[0] >= row.start_ms - 400]
-            rendered = sum(f[1] for f in frames if (not final or f[0]+20 > row.start_ms)
+            if final and short_fragment and not all(
+                    any(at < word.end_ms and at + 20 > word.start_ms and echo for at, _, echo, _ in frames)
+                    for word in row.words):
+                continue
+            rendered = sum(f[1] for f in frames if (not final or f[0]+20 > row.start_ms) and f[0] < end_ms
                            and (opening.end_ms is None or f[0] < opening.end_ms))
-            coherent = sum(f[2] for f in frames if f[0]+20 > row.start_ms)
+            coherent = sum(f[2] for f in frames if f[0]+20 > row.start_ms and f[0] < end_ms)
             near = sum(f[3] for f in frames if f[0]+20 > row.start_ms)
             max_near = 3 if short_fragment else 5
             if rendered >= 3 and coherent >= 3 and near < max_near:
                 return {'reply_id':opening.reply_id, 'segment':opening.segment,
+                        **({'split_continuation': True, 'verified_span_ms':end_ms-row.start_ms} if continuation else {}),
                         'playback_start_ms':opening.start_ms, 'onset_delta_ms':onset,
                         'reference_ms':rendered*20, 'echo_evidence_ms':coherent*20, 'unexplained_mic_ms':near*20}
 

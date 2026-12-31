@@ -72,6 +72,11 @@ def test_main_and_initiative_read_and_update_the_same_situation(tmp_path, pack, 
     assert 'fast-private-id' not in build_user(model.request)
     system = CognitionSkill(model).system_extra(model.request)
     prompt = build_system(replace(model.request, system_extra=system))
+    if not initiative:
+        assert prompt.count('只承接他确认的那一点') == 1
+        assert '不换个问法继续追问' in prompt
+        assert '眼前所见不能代替回忆' in prompt
+        assert '有对应的保存结果才说已经记下' in prompt
     assert '发现矛盾' in prompt and '独立线索沿用原scope' not in prompt
     assert ('在response_plan.items写入channel为verbal' if pack == 'wood' else '在reply写出要说的原句') in system
     assert 'recheck_ref' not in system and '"decision":' not in system and '核1' not in system

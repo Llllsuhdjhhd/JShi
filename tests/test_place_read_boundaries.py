@@ -193,3 +193,25 @@ def test_main_visual_description_must_match_exact_sample():
     material = TurnPromptMixin._visual_material(process, current, None, 'stone', current.input_text,
                                                 None, {}, False, visual_anchor='frame-B')
     assert material.input_parts == material.input_items[0]['parts'] == current.input_parts[1:]
+
+
+@pytest.mark.parametrize('legacy', [{'status':'unknown'}, {'status':'candidate', 'place':'旧房间'}])
+def test_single_place_authority_keeps_the_camera_observation(monkeypatch, legacy):
+    monkeypatch.setattr('jshi.vision.scene.scene_history', lambda *args: [])
+    process = SimpleNamespace(vision=SimpleNamespace(store=VisionStore,
+                              config=SimpleNamespace(face_enabled=False, cognition_images=False)))
+    current = replace(state(scene(), '这里是哪里？'), input_items=({'source':'audio', 'text':'这里是哪里？'},))
+    stamp = time()
+    visual = dict(frame='frame-B', captured=stamp, described_at=stamp, description_frame='frame-B',
+                  description='窗边有白色风扇', detections=[], environment_experience=legacy,
+                  analysis=[{'module':'fixed_room', 'result':{'place':'旧房间'}}])
+    profile = SimpleNamespace(scene_view=2, main_image='omit')
+    def render(turn):
+        return TurnPromptMixin._visual_material(process, turn, visual, 'stone', turn.input_text, profile, {}, False)
+    out = render(current)
+    body = situation_material(process, out) + out.transport_context
+    assert '橱柜之家' in body and '窗边有白色风扇' in body
+    assert not out.current_place_note and '旧房间' not in body and '本帧没有辨认出地点' not in body
+    assert visual['environment_experience'] == legacy and visual['analysis']
+    fallback = render(replace(current, situation_snapshot=None))
+    assert '地点判断' in fallback.current_place_note

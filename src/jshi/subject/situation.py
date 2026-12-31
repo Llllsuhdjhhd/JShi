@@ -3,7 +3,7 @@ import re
 import json
 from dataclasses import replace
 from jshi.situation import SPATIAL_SCOPE, SUMMARY_SCOPE, question_context, thinking_fields
-from jshi.situation.place_read import field_for_question, room_recall_request, sight_scope
+from jshi.situation.place_read import field_for_question, recall_clarification, room_recall_request, sight_scope
 from jshi.core.scene_context import SITUATION_OVERVIEW_TASK
 
 SITUATION_INSTRUCTION = ('【逐渐熟悉眼前的事】\n' + SITUATION_OVERVIEW_TASK +
@@ -113,7 +113,7 @@ def remember_place_statement(process, subject, session, line, *, anchor, snapsho
     return process.situation.apply(proposal)
 
 
-def _question_text(current):
+def question_text(current):
     # A voice envelope may prefix its rendered text with an attributed speaker.
     # Interpret the selected utterance itself, never a guessed name prefix.
     if len(current.input_items) == 1 and current.input_items[0].get('source') in ('audio', 'text'):
@@ -121,7 +121,7 @@ def _question_text(current):
     return current.input_text
 
 
-def freeze_situation(process, current, *, visual_initiative=False, visual_frame=None):
+def freeze_situation(process, current, *, visual_initiative=False, visual_frame=None, recall_query=''):
     sid = current.subject_state.subject_id
     people, place = current_anchors(current)
     visual = current.visual_snapshot or {}
@@ -149,8 +149,9 @@ def freeze_situation(process, current, *, visual_initiative=False, visual_frame=
                 reviewed_sample = {'id':visual['frame'], 'captured':visual['captured']}
     short = current.prompt_level == 3
     session = current.source_session_id or process._media_context
+    question = question_text(current)
     snap = process.situation.current(sid, session,
-        room_history=room_recall_request(_question_text(current)),
+        room_history=room_recall_request(recall_query if recall_query and recall_clarification(question) else question),
         people=people, places=(place,) if place else (), field_chars=520 if short else 1000,
         review_chars=750 if short else 1350, visual_initiative=visual_initiative,
         interaction_frame=(visual_frame or visual.get('frame','')) if visual_initiative else None)
@@ -267,7 +268,7 @@ def inspect_unattached_sample(process, current, sample):
 def situation_material(process, current):
     snap = current.situation_snapshot
     native = snap is not None and 'field_state' in snap
-    visual_scope = sight_scope(_question_text(current)) if native else ''
+    visual_scope = sight_scope(question_text(current)) if native else ''
     inputs = {i['input_id']:i['text'] for i in current.input_items if i.get('input_id') and i.get('text')}
     groups = thinking_fields(snap or {}, scene_text=current.interaction_scene, inputs=inputs)
     labels = dict(current.object_codes)

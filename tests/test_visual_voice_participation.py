@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 
 from jshi.app.voice import VoiceConversation
 from jshi.core.envelope import InputEnvelope, SceneUtterance, SpeakerEvidence
-from jshi.models import ModelResponse
+from jshi.models import ModelResponse, ResponseItem
 from jshi.recognition import ObjectProfile
 from jshi.vision.config import VisionConfig
 from jshi.vision.store import VisionStore
@@ -84,6 +84,53 @@ def test_visual_request_keeps_voice_direction_and_speaker_per_input(process, tmp
             assert 'lux（收到的原话，声音归属确认' in rows[2] and '交主认知，指向匠石' in rows[2]
             assert packet['近期片场事件'][0]['语音当时判断'] == '留作背景，未见指向匠石'
             assert packet['近期片场事件'][0]['人物'] == '乙'
+        finally:
+            await c.close()
+    asyncio.run(run())
+
+
+def test_later_visual_review_matches_a_finished_answer_to_its_exact_voice_line(process, tmp_path):
+    async def run():
+        c, env, snap, at = session(process, tmp_path)
+        try:
+            speaker = SpeakerEvidence('a', 'lux-id', 'lux', 'recognized', 'score_confirmation')
+            line = heard(c, at-14, 'voice-' + '3'*32, speaker, '我没说是哪一场。')
+            await settle(c, [line], interaction='direct', route='self_reply', process_refs=['I1'])
+
+            async def packet():
+                material, *_ = await c._scene_material(env, process.vision, snap)
+                requests = []
+                model = SimpleNamespace(generate=lambda _: ModelResponse(
+                    text='{"route":"quiet","expression":""}', model='test'))
+                VoiceJEV(model, fallback_models=[]).visual_response('stone', material, on_request=requests.append)
+                request, = requests
+                assert '已经回应过的纠正或打趣' in request.system_extra
+                assert line.input_id not in request.input_text
+                return json.loads(request.input_text)
+
+            key = 'jev-early'
+            c.reply_input_ids[key] = [line.input_id]
+            c._remember_reply_origin(key, 'judgment', {line.input_id: 0})
+            await c._start_plan((ResponseItem('verbal', '我问岔了。', ('lux-id',)),), 'lux-id', c.epoch, key)
+            reply_id = c.delivery.current.reply_id
+            await c.acknowledge(dict(reply_id=reply_id, segment=0, phase='started'))
+            assert '对应答复已播完' not in (await packet())['近期交谈和交付']
+            await c.acknowledge(dict(reply_id=reply_id, segment=0, phase='completed'))
+            answer = await packet()
+            assert '同场邻近发言' not in answer
+            assert '对应答复已播完）：我没说是哪一场。' in answer['近期交谈和交付']
+            assert next(r for r in answer['近期片场事件'] if r['内容'] == line.text)['已应答'] is True
+
+            # Shared replies and changed transcripts cannot settle a particular line.
+            c.reply_input_ids[key].append('other-input')
+            assert '对应答复已播完' not in (await packet())['近期交谈和交付']
+            c.reply_input_ids[key] = [line.input_id]
+            await c._revise_transcript(Transcript('我说的是哪一场？', 'a', 0, 700, True,
+                                                  replaces_input_ids=(line.input_id,)))
+            await settle(c, c._latest_utterances([line]), interaction='direct', route='main', process_refs=['I1'])
+            revised = await packet()
+            assert '我说的是哪一场？' in revised['近期交谈和交付']
+            assert '对应答复已播完' not in revised['近期交谈和交付']
         finally:
             await c.close()
     asyncio.run(run())

@@ -134,8 +134,8 @@ def _has_table(db, name):
     return bool(db.execute("select 1 from sqlite_master where type='table' and name=?", (name,)).fetchone())
 
 
-def _protected_frames(db):
-    """Collect frame references that must never be evicted from the field pixel pool."""
+def _protected_frames(db, *, capture_times=None):
+    """Collect protected references and, for eviction, the latest capture of each original."""
     protected = set()
     if _has_table(db, 'field_place_views'):
         for subj, frame in db.execute('select subject, frame from field_place_views'):
@@ -196,37 +196,32 @@ def _protected_frames(db):
             except (TypeError, ValueError):
                 continue
     if _has_table(db, 'field_inputs'):
+        # Reclamation holds the shared writer lock. Rank each history once
+        # instead of looking for a newer row separately for every input.
         latest_sessions = {
             subj: sess
             for subj, sess in db.execute(
-                """select subject, session from field_inputs fi
-                   where not exists(
-                       select 1 from field_inputs newer
-                       where newer.subject=fi.subject and (newer.received, newer.id)>(fi.received, fi.id)
-                   )"""
+                """select subject, session from (
+                       select subject, session, row_number() over (
+                           partition by subject order by received desc, id desc
+                       ) as position from field_inputs
+                   ) where position=1"""
             )
         }
-        review_inputs = set()
         if _has_table(db, 'field_review_items') and _has_table(db, 'field_versions'):
-            for subj, version, idx in db.execute(
-                """select subject, version, change_idx from field_review_items
-                   where status in ('待处理','失败待复核','待补证')"""
+            for subj, raw, idx in db.execute(
+                """select i.subject, v.changes, i.change_idx from field_review_items i
+                   join field_versions v using(subject, version)
+                   where i.status in ('待处理','失败待复核','待补证')"""
             ):
-                row = db.execute(
-                    'select changes from field_versions where subject=? and version=?',
-                    (subj, version),
-                ).fetchone()
-                if not row:
-                    continue
                 try:
-                    changes = json.loads(row[0] or '[]')
+                    changes = json.loads(raw or '[]')
                     if 0 <= idx < len(changes):
                         for ident in changes[idx].get('依据', ()):
                             if type(ident) is int:
-                                review_inputs.add((subj, ident))
+                                protected_inputs.add((subj, ident))
                 except (TypeError, ValueError):
                     continue
-        protected_inputs.update(review_inputs)
         max_captured = {}
         for subj, cap in db.execute('select subject, max(captured) from field_inputs group by subject'):
             if cap is not None:
@@ -240,42 +235,43 @@ def _protected_frames(db):
                 or sess == latest_sessions.get(subj)
                 or (subj in max_captured and cap >= max_captured[subj] - 7200.0)
             )
-            if not is_protected:
+            if not is_protected and capture_times is None:
                 continue
             try:
                 meta = json.loads(meta_raw or '{}')
             except (TypeError, ValueError):
                 continue
-            for ref in (meta.get('sample_frame'), *(meta.get('evidence') or ())):
-                if isinstance(ref, str) and ref:
-                    protected.add((subj, ref))
+            # A later mention may protect a picture but is not a new capture.
+            frame = meta.get('sample_frame')
+            if capture_times is not None and frame:
+                key = (subj, frame)
+                capture_times[key] = max(cap, capture_times.get(key, cap))
+            if is_protected:
+                for ref in (frame, *(meta.get('evidence') or ())):
+                    if isinstance(ref, str) and ref:
+                        protected.add((subj, ref))
     if _has_table(db, 'field_place_observations'):
-        latest_obs_sessions = {
-            subj: sess
-            for subj, sess in db.execute(
-                """select subject, session from field_place_observations o
-                   where not exists(
-                       select 1 from field_place_observations newer
-                       where newer.subject=o.subject and (newer.captured, newer.input_id)>(o.captured, o.input_id)
-                   )"""
+        latest_obs = {
+            subj: (sess, cap)
+            for subj, sess, cap in db.execute(
+                """select subject, session, captured from (
+                       select subject, session, captured, row_number() over (
+                           partition by subject order by captured desc, input_id desc
+                       ) as position from field_place_observations
+                   ) where position=1"""
             )
-        }
-        max_obs = {
-            subj: float(cap)
-            for subj, cap in db.execute('select subject, max(captured) from field_place_observations group by subject')
-            if cap is not None
         }
         for subj, sess, ident, frame, cap in db.execute(
             'select subject, session, input_id, frame, captured from field_place_observations'
         ):
             if not frame:
                 continue
-            if (
-                sess == latest_obs_sessions.get(subj)
-                or (subj in max_obs and cap >= max_obs[subj] - 7200.0)
-                or (subj, ident) in protected_inputs
-            ):
-                protected.add((subj, frame))
+            key = (subj, frame)
+            if capture_times is not None:
+                capture_times[key] = max(cap, capture_times.get(key, cap))
+            session, latest = latest_obs[subj]
+            if sess == session or cap >= latest - 7200.0 or (subj, ident) in protected_inputs:
+                protected.add(key)
     return protected
 
 
@@ -286,27 +282,11 @@ def _reclaim_unreferenced_pixels(db, needed, limit, *, reserved=(), reserved_has
         return 0
     cushion = min(limit // 8, 8 * 1024 * 1024)
     target = max(0, limit - needed - cushion)
-    protected = _protected_frames(db)
+    obs_time = {}
+    protected = _protected_frames(db, capture_times=obs_time)
     protected.update(reserved)
     protected_hashes = set(reserved_hashes)
     candidates = {}
-    obs_time = {}
-    if _has_table(db, 'field_place_observations'):
-        for subj, frame, cap in db.execute(
-            'select subject, frame, max(captured) from field_place_observations group by subject, frame'
-        ):
-            obs_time[(subj, frame)] = float(cap or 0.0)
-    if _has_table(db, 'field_inputs'):
-        for subj, cap, meta_raw in db.execute('select subject, captured, meta from field_inputs'):
-            try:
-                frame = json.loads(meta_raw or '{}').get('sample_frame')
-            except (TypeError, ValueError):
-                frame = None
-            if frame:
-                key = (subj, frame)
-                prev = obs_time.get(key)
-                if prev is None or float(cap or 0.0) > prev:
-                    obs_time[key] = float(cap or 0.0)
     # Blobs, not frame names, consume the budget. Treat all aliases of a
     # digest as a unit, including aliases belonging to another subject.
     for rowid, subj, frame, digest in db.execute(
@@ -2586,9 +2566,11 @@ def commit_field(db, subject, session, batch, targets, actions, base_version, *,
             continue
         if not question and not past_question and decision.get('target') and visit['room']:
             # A fresh, grounded answer can arrive before the queued question is spoken.
+            from .place_resolution import UNCERTAIN, AMBIGUOUS
             db.execute("""update field_facts set active=0,version=? where subject=? and session=?
-                       and active=1 and kind='疑问' and gap=? and json_extract(details,'$.空间核对')=?
-                       and captured<=?""", (number, subject, session, ROOM_NAME_UNCLEAR, visit['speaker'], stamp))
+                       and active=1 and kind='疑问' and gap in (?,?,?) and json_extract(details,'$.空间核对')=?
+                       and coalesce(json_extract(details,'$.核对旧图'),0)=0 and captured<=?""",
+                       (number, subject, session, ROOM_NAME_UNCLEAR, UNCERTAIN, AMBIGUOUS, visit['speaker'], stamp))
         opened = db.execute("""select id,text from field_facts where subject=? and session=? and active=1
                             and kind='疑问' and json_extract(details,'$.空间核对')=?
                             and coalesce(json_extract(details,'$.核对旧图'),0)=?""",

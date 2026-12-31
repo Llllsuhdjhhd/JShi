@@ -16,9 +16,10 @@ def observation_text(text):
     return re.sub(r'\[入口观察，input_id=[^,，\]\s]+[,，]\s*at=([0-9.]+)\]', compact, text)
 
 
-def scoped_voice_label(label, object_id):
+def scoped_voice_label(label, object_id='', *, provisional=False):
+    """Show tentative speakers as candidates wherever speech becomes plain text."""
     # Stable anonymous visitors already have persistent profile identifiers.
     if label.startswith('待定声音 ') and object_id:
         from hashlib import sha256
-        return label + '〔声音' + sha256(object_id.encode()).hexdigest()[:10] + '〕'
-    return label
+        label += '〔声音' + sha256(object_id.encode()).hexdigest()[:10] + '〕'
+    return f'待核声音（可能为{label}）' if provisional and label else label

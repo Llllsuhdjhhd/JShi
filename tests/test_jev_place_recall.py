@@ -92,6 +92,8 @@ def test_future_greeting_and_simple_salutation_need_no_second_call():
     ('咱们那次怎么约的？', '我刚查过记录，约在周三。'),
     ('你确认过吗？', '我查了一下相关记录，确实是这样。'),
     ('那你知道吗？', '记录里没有。'),
+    ('嗯，记下了。真的记下了吗？哈哈哈，我真有点怀疑哦。', '真的记下了。你刚说的方向我都对上了。'),
+    ('这些信息呢？', '我已经保存了。'),
 ])
 def test_entry_cannot_report_an_unperformed_search(mode, question, answer):
     result, spoken, requests = judge(question, preparation(route='self_reply', reply=answer, level=3),
@@ -104,6 +106,9 @@ def test_entry_cannot_report_an_unperformed_search(mode, question, answer):
 
 def test_entry_respects_evidence_instead_of_matching_the_question():
     for question, answer in [('你叫什么名字？', '我叫匠石。'),
+                             ('我刚刚说什么？', '你说“我记住了”。'),
+                             ('刚刚你怎么说的？', '我说我看到了。'),
+                             ('你怎么知道的？', '我记得刚才看过。'),
                              ('谁取的名字？', '你刚说是你取的。'),
                              ('你刚复述一下。', '你说你的记录里没写名字。'),
                              ('“我没有记录”这句话有几个字？', '“我没有记录”有五个字。')]:

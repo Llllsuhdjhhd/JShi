@@ -386,7 +386,9 @@ SCENE_REVIEW = (
     '你收到的是文字。按采样先后理解整段交往。最近的姿态说明眼前状态；刚才朝你做了什么、你是否已经回应，决定此刻还有什么可以接上。'
     '其后尚未解释的新帧只采用各自已有的人脸、物体或变化检测线索。'
     '上次独立看到的颜色、姿势和物体位置只属于上次采样。检测未过阈值也无法确认它们仍然相同。'
-    '像人与人相处一样，事情发展到了你想问或想说的时候，就可以主动开口，无需事先约定或点名。'
+    '新示意、还没答的请求或到了兑现时机的约定都可以主动接，无需点名。'
+    '核对原话和实际播出的答复。已经回应过的纠正或打趣，不重复解释，也不换个问法追问。'
+    '若这次只核清了身份或地点，没有新的交往线索或待办，选quiet。'
     '首次照面时，若本帧已确认熟人正面向你、当下有空、本次尚未问候，且没有旁聊或请你安静的约定，主动简短致意，不必等对方先开口或挥手。对方明确向你示意就自然回应，不再反问是不是在叫你。持续在场或重复采样不算再次照面。'
     '按本帧识脸结果理解眼前是谁，结合当时的声音和交往判断谁在开口、说给谁。只有本帧确认到已命名人物，才按已有关系和本人给过的称呼接话；只匹配到匿名面孔、或面孔仍在复核、前后身份有冲突时，不因熟悉感问“我们以前见过吗”，也不猜姓名或称呼，先作普通问候或等新观察。匿名熟悉只说明可能见过，不等于当前身份已确认。对方说“你不认识我了”也不能充当身份证据；当前环境场已确认眼前人时，按已确认身份接话并纠正先前的误说，不把同场另一个人的话或经历接到眼前人身上。'
     '有人刚向你示意时，即使还不知道怎么称呼，也应自然接话。新示意的对象确实不清楚时，可以问一句。已经接上话就从实际播出的那句话往下想。同一个人继续在场或继续看你，本身不足以重新招呼、再问他是不是在和你说话。'
@@ -1317,7 +1319,7 @@ class VoiceJEV:
             grounded = bool(model_explained and type(evidence_index) is int and 1 <= evidence_index <= len(evidence))
             if grounded and evidence_index in source.get('_prior_speaker_refs', {}):
                 grounded = source['_prior_speaker_refs'][evidence_index] == pick
-            explicit_override = grounded and row.get('score_override') is True
+            explicit_override = grounded and row.get('score_override') is True and row.get('media_playback') is not True
             candidates = source.get('candidates', ())
             repeated = (bool(source.get('short_voice_hint')) or any(c.get('source') == 'repeated_short_audio'
                         or c.get('repeated_short_audio') for c in candidates)
@@ -1338,7 +1340,10 @@ class VoiceJEV:
             visual_alternative = (model_explained and not bound and not joint.get('confirmation_conflict')
                                   and scored_person in allowed and pick not in ('unknown', scored_person)
                                   and visible)
-            override = explicit_override or visual_alternative
+            media = (model_explained and row.get('media_playback') is True and pick == 'unknown'
+                     and source.get('source') == 'voice' and not bound and not source.get('overlap')
+                     and source.get('basis') not in ('manual_annotation', 'context_score_override', 'self_introduction'))
+            override = explicit_override or visual_alternative or media
             if visual_alternative and not grounded:
                 certainty = 'tentative'
             if not bound and not override and scored_person in allowed and not joint.get('confirmation_conflict'):
@@ -1346,13 +1351,14 @@ class VoiceJEV:
                 why = '程序按同人三档分数条件确认：' + confirmation.get('rule', '')
             prior_override = (not bound and explicit_override and
                               source.get('basis') in {'manual_annotation', 'context_score_override'})
-            relation = ('attribution_revision' if prior_override else 'score_override' if confirmation and override else
+            relation = ('media_playback' if media else 'attribution_revision' if prior_override else
+                        'score_override' if confirmation and override else
                         'scene_attribution' if grounded and pick != 'unknown' else
                         "voice_only" if pick == voice.get("pick") else "semantic_only" if pick != "unknown" else "insufficient")
             if relation == 'semantic_only' and any(c['who'] == pick and c.get('source') in
                     {'scene', 'visual_presence', 'recent_speaker', 'partial_audio', 'partial_audio_conflict'} for c in source.get('candidates', [])):
                 relation = 'scene_attribution'
-            answer = reviewed_face_binding(row.get('face_name_answer'), source)
+            answer = None if media else reviewed_face_binding(row.get('face_name_answer'), source)
             items.append(BatchItem(row["i"], "", reason=why, relevance="", identity_only=True, face_name_answer=answer,
                 attribution_basis=evidence[evidence_index-1] if grounded else '',
                 speaker_pick=pick, speaker_level={"confirmed": "确定", "tentative": "可能", "unknown": "不确定"}[certainty],

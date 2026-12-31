@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+from contextlib import contextmanager, ExitStack
 from math import isfinite
 from functools import cached_property
 from threading import Condition, Thread
@@ -1099,7 +1100,23 @@ class EnvironmentField(FieldInbox):
             meta.pop(key, None)
         meta.update(result)
 
-    def _compare_frame(self, subject, row, meta):
+    @contextmanager
+    def _comparison_pass(self):
+        """Share one queue deadline from the first model request, after image alignment."""
+        with ExitStack() as stack:
+            started = False
+
+            def submit(*args, **kwargs):
+                nonlocal started
+                if not started:
+                    # The enclosing batch's observation expiry still applies.
+                    stack.enter_context(background_scope(None, queue_wait=1.0))
+                    started = True
+                return self.ask(*args, **kwargs)
+
+            yield submit
+
+    def _compare_frame(self, subject, row, meta, submit):
         from . import field_live, place_recall
         # A fixed-scene result can arrive after the original slow view has
         # been settled. Reuse only the exact sample with revalidated evidence.
@@ -1122,7 +1139,7 @@ class EnvironmentField(FieldInbox):
         def ask(*args, **kwargs):
             nonlocal requests
             requests += 1
-            return self.ask(*args, **kwargs)
+            return submit(*args, **kwargs)
 
         try:
             return place_recall.recognize(self.store, subject, row, meta, ask) or {}
@@ -1136,9 +1153,9 @@ class EnvironmentField(FieldInbox):
         session = row['session']
         meta = json.loads(row['meta'])
         self._restore_originals(subject, session, {'E1': row}, {'E1': meta}, row['captured'])
-        with background_scope(None, queue_wait=1.0):
+        with self._comparison_pass() as submit:
             try:
-                result = self._compare_frame(subject, row, meta)
+                result = self._compare_frame(subject, row, meta, submit)
             except LocalQueueBusy:
                 # The ordinary batch may try again once the GPU is available.
                 result = {'place_recall': 'busy'}
@@ -1181,7 +1198,7 @@ class EnvironmentField(FieldInbox):
             session = rows[0]['session']
             batch = {'E' + str(i): row for i, row in enumerate(rows, 1)}
             metas = {k: json.loads(r['meta']) for k, r in batch.items()}
-            _, watch_ready = self._evaluate_watches(subject, session, batch, metas, rows[0]['captured'])
+            _, watch_ready = self._evaluate_watches(subject, session, batch, metas, max(r['captured'] for r in rows))
             if watch_ready and self.on_commit:
                 try:
                     self.on_commit(subject, session)
@@ -1211,7 +1228,7 @@ class EnvironmentField(FieldInbox):
                 if result is None and not busy:
                     self._replace_recall(meta, {})
                     try:
-                        result = self._compare_frame(subject, row, meta)
+                        result = self._compare_frame(subject, row, meta, submit)
                     except LocalQueueBusy:
                         busy = True
                 if receipt and prior != (result or {}).get('recognized_unit'):
@@ -1223,8 +1240,7 @@ class EnvironmentField(FieldInbox):
             return bool(meta.get('recognized_unit'))
 
         # All columns use the same decision, including older clear frames.
-        # Share one queue deadline across the whole optional comparison pass.
-        with background_scope(None, queue_wait=1.0):
+        with self._comparison_pass() as submit:
             carry = {}
             for key, row in batch.items():
                 if row['source'] not in ('慢看', '固定场景'):

@@ -305,11 +305,17 @@ class SubjectTurnMixin:
         turn.clock.sub("①输入事实")
         from jshi.core.prompt_profile import select_profile, PromptProfile
         turn.profile = select_profile((u.input_id for u in turn.envelope.current_utterances), turn.envelope.jev_calls) if turn.envelope is not None else PromptProfile()
+        # The rendered voice handoff contains attribution and JEV annotations.
+        # Use the same selected words here as in the later field and media reads.
+        question = turn.text
+        if (turn.envelope and len(turn.envelope.current_utterances) == 1
+                and turn.envelope.source in ('microphone', 'voice', 'web_text', 'text', 'cli')):
+            question = turn.envelope.current_utterances[0].text or question
         if turn.internal_tool:
             turn.profile = PromptProfile(level=1, recall_memory=False)
         elif getattr(self.vision, 'field_organizer', None):
             from jshi.situation.place_read import sight_scope
-            if sight_scope(turn.text) == 'current':
+            if sight_scope(question) == 'current':
                 turn.profile = replace(turn.profile, recall_memory=False, recall_query='')
         turn.activity_id = new_id()
         turn.recall_request = self._recall_request(subject_id, turn.text, turn.speaker, turn.envelope, turn.profile, turn.activity_id, turn.fact.id)
@@ -332,7 +338,7 @@ class SubjectTurnMixin:
             elif not (turn.envelope and turn.envelope.visual_context_fixed):
                 from jshi.situation.place_read import sight_scope
                 if (getattr(self.vision, 'field_organizer', None)
-                        and sight_scope(turn.text) in ('current', 'mixed')):
+                        and sight_scope(question) in ('current', 'mixed')):
                     turn.observed_environment = self.vision.store.latest_sample(subject_id, read_only=True)
                 else:
                     turn.observed_environment = self.vision.store.latest_completed(subject_id)
@@ -435,6 +441,27 @@ class SubjectTurnMixin:
         modes = tuple(dict.fromkeys(str(mode).strip() for mode in turn.processing_modes if str(mode).strip()))
         turn.current = replace(turn.current, processing_modes=modes or ("interaction",),
                           screen_avatar=bool(envelope and envelope.screen_avatar))
+        # Freeze the field before rendering the camera view. A frame supplies
+        # observations, but must not override the field's place or person state.
+        visual = turn.observed_environment
+        if self.vision and visual and visual.get('reason') != 'recall_image':
+            from jshi.vision.store import image_current
+            if image_current(visual, time.time()):
+                turn.current = replace(turn.current, visual_snapshot=visual)
+        if envelope is not None:
+            # Keep the exact profile that determined this turn's recall and prefetch.
+            turn.current = replace(turn.current, source_session_id=envelope.session_id,
+                              object_codes=tuple((turn.object_codes or {}).items()),
+                              prompt_level=turn.profile.level, prompt_modules=turn.profile.modules,
+                              recall_memory=turn.profile.recall_memory, main_image=turn.profile.main_image,
+                              media_context=envelope.session_id,
+                              media_source_ids=(fact.id,), force_image_review=bool(re.search(r'(?:重新|重|再)(?:看|检查|观察).{0,12}(?:图|照片|画面)|(?:图|照片|画面).{0,12}(?:重新|再)(?:看|检查|观察)', turn.text)))
+        from .situation import freeze_situation
+        visual_initiative = bool(envelope and envelope.source == 'initiative'
+                                 and (envelope.visual_snapshot_id or envelope.visual_field_anchor))
+        turn.current = freeze_situation(self, turn.current, visual_initiative=visual_initiative,
+            recall_query=turn.profile.recall_query,
+            visual_frame=envelope.visual_field_anchor if envelope else None)
         turn.current = self._visual_material(turn.current, turn.observed_environment, subject_id, turn.text,
                                              turn.profile, turn.object_codes, turn.retained,
                                              visual_anchor=envelope.visual_field_anchor if envelope else None)
@@ -463,19 +490,9 @@ class SubjectTurnMixin:
                 if scene:
                     scene_note = '【输入当时的信封现场材料】\n' + dumps(
                         scene, ensure_ascii=False, separators=(',', ':'))
-            turn.current = replace(turn.current, audio_delivery=envelope.voice_delivery or any(p.kind == "audio" for p in envelope.parts), source_session_id=envelope.session_id, input_review_text='',
+            turn.current = replace(turn.current, audio_delivery=envelope.voice_delivery or any(p.kind == "audio" for p in envelope.parts), input_review_text='',
                               transport_context='\n'.join(filter(None, (turn.current.transport_context, envelope.delivery_context, entry_context, scene_note))),
-                              interaction_scene=envelope.interaction_scene,
-                              object_codes=tuple((turn.object_codes or {}).items()))
-            # Keep the exact profile that determined this turn's recall and prefetch.
-            turn.current = replace(turn.current, prompt_level=turn.profile.level, prompt_modules=turn.profile.modules, recall_memory=turn.profile.recall_memory,
-                              main_image=turn.profile.main_image, media_context=envelope.session_id,
-                              media_source_ids=(fact.id,), force_image_review=bool(re.search(r'(?:重新|重|再)(?:看|检查|观察).{0,12}(?:图|照片|画面)|(?:图|照片|画面).{0,12}(?:重新|再)(?:看|检查|观察)', turn.text)))
-        from .situation import freeze_situation
-        visual_initiative = bool(envelope and envelope.source == 'initiative'
-                                 and (envelope.visual_snapshot_id or envelope.visual_field_anchor))
-        turn.current = freeze_situation(self, turn.current, visual_initiative=visual_initiative,
-            visual_frame=envelope.visual_field_anchor if envelope else None)
+                              interaction_scene=envelope.interaction_scene)
         clock.sub("③输入与视觉整理")
         self.repository.add_history(
             HistoryRecord(

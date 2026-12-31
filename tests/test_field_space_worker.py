@@ -5,6 +5,7 @@ from time import time
 
 import pytest
 
+from jshi.models import mlx_scheduler
 from jshi.models.mlx_scheduler import LocalQueueBusy
 from jshi.situation import field_batch, field_journal as journal, field_live, place_recall, place_segments
 from jshi.situation.environment import EnvironmentField
@@ -109,6 +110,53 @@ def test_waiting_comparison_excludes_only_its_own_frame(tmp_path):
         field.close()
     assert not errors
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize('lane,outer,expected', [
+    ('space', None, [.75, .25]),
+    ('field', None, [.75, .25]),
+    ('field', 1.5, [.6]),
+])
+def test_room_queue_window_starts_after_alignment_and_is_shared(live, monkeypatch, lane, outer, expected):
+    with live.store._transaction(write=True) as db:
+        reference(db, label='卧室')
+    send(live, time())
+    with live.store._transaction() as db:
+        row = field_live.next_space_recall(db, time())[2][0]
+        batch, _ = field_batch.choose(db, time()+11)
+
+    clock, waits = [100.0], []
+    endpoint = 'http://localhost:12519'
+    state = mlx_scheduler._endpoint(endpoint)
+    monkeypatch.setattr(mlx_scheduler, 'monotonic', lambda: clock[0])
+
+    def wait(timeout):
+        waits.append(timeout)
+        clock[0] += timeout
+
+    def ask(prompt, *, response_schema, **kwargs):
+        if response_schema['name'] != 'place_unit_recognition':
+            return empty(prompt, response_schema=response_schema)
+        with mlx_scheduler.background_slot(endpoint, priority=5):
+            return first()
+
+    def recognize(store, subject, row, meta, submit):
+        clock[0] += .9  # Reference selection, image alignment and encoding.
+        schema = {'name': 'place_unit_recognition'}
+        with mlx_scheduler.quick_look(endpoint, until=clock[0] + .75):
+            submit('compare', response_schema=schema)
+        with mlx_scheduler.quick_look(endpoint):
+            submit('compare', response_schema=schema)
+
+    monkeypatch.setattr(state.condition, 'wait', wait)
+    monkeypatch.setattr(place_recall, 'recognize', recognize)
+    live.ask = ask
+    with mlx_scheduler.background_scope(None, queue_wait=outer):
+        if lane == 'space':
+            assert not live._run_space_recall('s', row)
+        else:
+            live._settle('s', batch[2])
+    assert waits == pytest.approx(expected)
 
 
 def test_busy_space_retries_once_at_settlement(live, monkeypatch):

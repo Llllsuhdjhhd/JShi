@@ -1128,13 +1128,11 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             # The end packet normally replaces the disconnect watchdog with
             # a short grace period for a final ASR packet and its decision.
             await asyncio.sleep(15 if active else self.entry_scheduler.schedule.asr_wait_s)
-            if not self.input_idle.is_set():
-                # Let the decision for this utterance claim a semantic pause
-                # first. A failed judge must not strand the player forever.
-                try:
-                    await asyncio.wait_for(self.input_idle.wait(), self.entry_scheduler.schedule.asr_wait_s)
-                except TimeoutError:
-                    pass
+            # Silence releases a temporary hold only after every accepted
+            # utterance has had its turn. The judge has its own deadline and
+            # releases input_idle in finally, even when a decision fails.
+            while not self.input_idle.is_set():
+                await self.input_idle.wait()
             if (not self.closed and self.delivery.current is current and not self.pending_voice
                     and not self.entry_scheduler.schedule.blocks_start()
                     and self.delivery.resume(automatic=True)):
@@ -2350,7 +2348,9 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
 
     @staticmethod
     def batch_text(utterances) -> str:
-        return "\n".join(f"{u.speaker.label}：{u.text}" for u in utterances)
+        from jshi.core.scene_text import scoped_voice_label
+        return "\n".join(f"{scoped_voice_label(u.speaker.label, provisional=u.speaker.status == 'provisional')}：{u.text}"
+                         for u in utterances)
 
     def merge_envelopes(self, envelopes):
         envelope = envelopes[-1]
@@ -2878,7 +2878,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                         and item is None):
                     speaker = replace(self.identities.unassigned, track_id=speaker.track_id)
             score_identity = None if scope else self.identity_comparison(utterance.input_id).get('confirmation')
-            score_override = bool(item and item.evidence_relation == 'score_override')
+            score_override = bool(item and item.evidence_relation in {'score_override', 'media_playback'})
             revision = bool(item and item.evidence_relation == 'attribution_revision' and item.attribution_basis)
             prior_speaker = speaker
             if score_identity and not score_override and speaker.method not in {'manual_annotation', 'user_selected', 'self_introduction', 'context_score_override'}:
@@ -3127,6 +3127,38 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             self.record('spoken_face_confirmed', {**check, 'revision': revision, 'frame': capture.frame,
                                                   'basis': 'visible_self_introduction'})
 
+    async def _introduce_voice_name(self, transcript, evidence, claimed, answer=''):
+        evidence, binding_note = await asyncio.to_thread(self.identities.introduce, transcript.track_id, claimed,
+            basis='name_answer' if answer else 'explicit_self_introduction',
+            cluster_id=transcript.speaker_cluster_id, uncertain=transcript.identity_uncertain,
+            input_id=transcript.input_id, original_text=transcript.text, speaker=evidence)
+        claim = self.identities.acquaintance.name_claim(self.subject_id, self.session_id, transcript.input_id)
+        accept_voice_name = not claim or claim['certainty'] == 'confirmed'
+        if accept_voice_name and evidence.status == "introduced" and self.local_speakers is not None:
+            learned = self.local_speakers.bind(transcript.track_id, evidence.object_id)
+            if not learned and transcript.speaker_cluster_id and not transcript.identity_uncertain:
+                learned = self.local_speakers.bind(transcript.speaker_cluster_id, evidence.object_id)
+            if not learned and answer:
+                cluster = next((c for c, e in self.identities.clusters.items() if e.object_id == evidence.object_id), '')
+                if cluster:
+                    learned = self.local_speakers.bind(cluster, evidence.object_id)
+            binding_note += (" 声纹特征已保存。" if learned else " 样本不足，声纹尚未保存。")
+        if accept_voice_name and evidence.status == 'introduced' and self.local_speakers is not None:
+            for old_id, linked in list(self.identities.associations.items()):
+                old = self.process.profiles.get(old_id)
+                if linked.object_id == evidence.object_id and old_id != evidence.object_id and old and old.label.startswith('未命名访客'):
+                    self.local_speakers.forget(old_id)
+            self.local_speakers.confirm(evidence.object_id)
+        if (accept_voice_name and self.local_speakers is not None and evidence.method != 'unassigned_audio'
+                and self.process.profiles.get(evidence.object_id) is not None):
+            # Retain the already associated voice; naming does not add
+            # unverified audio or merge any same-named registration.
+            self.local_speakers.confirm(evidence.object_id)
+        if evidence.status == "introduced":
+            self.attention.engage((evidence.object_id,))
+        await self.emit("identity", **asdict(evidence), detail=binding_note)
+        return evidence
+
     async def _publish_attribution(self, utterances, items, record):
         """Update existing input rows after final entry attribution, including failures."""
         self._settle_early_recipient(utterances, record)
@@ -3136,7 +3168,21 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             if item and item.to_jiangshi == 'yes' and u.speaker.method != 'visual_scene':
                 await asyncio.to_thread(self.note_address, u.speaker, u.text, u.input_id, addressed=True)
             completed = bool(record.get("judged") and item and item.speaker_pick)
-            if self.input_records.get(u.input_id, {}).get('has_name_claim') and (
+            row = self.input_records.get(u.input_id, {})
+            pending = row.pop('pending_voice_name', None)
+            if (pending and completed and item.evidence_relation != 'media_playback'
+                    and not (record.get('stale_causes') or record.get('model_error') or record.get('routing_error')
+                             or record.get('timed_out') or row.get('superseded_by') or self.closed)
+                    and row['input_generation'] == self.input_generation):
+                transcript, original, name = pending
+                if (row.get('transcript') == transcript and u.text == transcript.text
+                        and self.annotations.get(u.input_id) == u.speaker == original):
+                    named = await self._introduce_voice_name(transcript, original, name)
+                    if self.annotations.get(u.input_id) == original:
+                        self.annotations[u.input_id] = named
+                        u = replace(u, speaker=named)
+                        self.scene = deque((u if v.input_id == u.input_id else v for v in self.scene), maxlen=24)
+            if row.get('has_name_claim') and (
                     completed or u.speaker.method in {'score_confirmation', 'manual_annotation', 'user_selected'}):
                 witness = ''
                 if u.speaker.method == 'score_confirmation' and not u.overlap:
@@ -3323,7 +3369,6 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 if collection_trigger != 'active_control':
                     batch = await self._prepare_speaker_audio(batch)
                 group_ready = monotonic()
-                binding_notes = []
                 current = []
                 from jshi.voice.jev import explicit_name
                 for transcript in batch:
@@ -3409,36 +3454,16 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                             transcript.speaker_cluster_id or transcript.track_id, evidence.object_id)
                     if claimed:
                         input_record['has_name_claim'] = True
-                        evidence, binding_note = await asyncio.to_thread(self.identities.introduce, transcript.track_id, claimed,
-                            basis='name_answer' if answer else 'explicit_self_introduction',
-                            cluster_id=transcript.speaker_cluster_id, uncertain=transcript.identity_uncertain,
-                            input_id=transcript.input_id, original_text=transcript.text, speaker=evidence)
-                        claim = self.identities.acquaintance.name_claim(self.subject_id, self.session_id, transcript.input_id)
-                        accept_voice_name = not claim or claim['certainty'] == 'confirmed'
-                        if accept_voice_name and evidence.status == "introduced" and self.local_speakers is not None:
-                            learned = self.local_speakers.bind(transcript.track_id, evidence.object_id)
-                            if not learned and transcript.speaker_cluster_id and not transcript.identity_uncertain:
-                                learned = self.local_speakers.bind(transcript.speaker_cluster_id, evidence.object_id)
-                            if not learned and answer:
-                                cluster = next((c for c, e in self.identities.clusters.items() if e.object_id == evidence.object_id), '')
-                                if cluster:
-                                    learned = self.local_speakers.bind(cluster, evidence.object_id)
-                            binding_note += (" 声纹特征已保存。" if learned else " 样本不足，声纹尚未保存。")
-                        if accept_voice_name and evidence.status == 'introduced' and self.local_speakers is not None:
-                            for old_id, linked in list(self.identities.associations.items()):
-                                old = self.process.profiles.get(old_id)
-                                if linked.object_id == evidence.object_id and old_id != evidence.object_id and old and old.label.startswith('未命名访客'):
-                                    self.local_speakers.forget(old_id)
-                            self.local_speakers.confirm(evidence.object_id)
-                        if (accept_voice_name and self.local_speakers is not None and evidence.method != 'unassigned_audio'
-                                and self.process.profiles.get(evidence.object_id) is not None):
-                            # Retain the already associated voice; naming does not add
-                            # unverified audio or merge any same-named registration.
-                            self.local_speakers.confirm(evidence.object_id)
-                        binding_notes.append(binding_note)
-                        if evidence.status == "introduced":
-                            self.attention.engage((evidence.object_id,))
-                        await self.emit("identity", **asdict(evidence), detail=binding_note)
+                        if (not answer and evidence.status == 'unknown'
+                                and evidence.method in {'anonymous_voice_cluster', 'unidentified'}
+                                and evidence.label.startswith(('未命名访客', '未命名的说话人'))
+                                and isinstance(self.jev, VoiceJEV) and self.jev.model is not None
+                                and self.jev.mode in {'split', 'combined'}):
+                            # Keep the original utterance for JEV. A TV presenter
+                            # can introduce themselves without being a local guest.
+                            input_record['pending_voice_name'] = (transcript, evidence, claimed)
+                        else:
+                            evidence = await self._introduce_voice_name(transcript, evidence, claimed, answer)
                     if remembered and evidence.label.startswith('未命名访客') and evidence.object_id not in self.remembered_voices:
                         self.remembered_voices.add(evidence.object_id)
                         await self.emit('notice', text=f'{evidence.label} 是内部名，还不知道姓名。声音已暂存；得知称呼后，会记在同一个人下面。')
@@ -4117,17 +4142,18 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     if not current:
                         await self.noise()
                         continue
+                delivery_rows = ()
                 if current:
                     speaker = current[-1].speaker if len({u.speaker.object_id for u in current}) == 1 else envelope.speaker
                     if speaker.method in {"context_attribution", "jev_attribution"} and speaker.status != "recognized":
                         if self.process.profiles.get(self.scene_id) is None:
                             self.process.profiles.create(ObjectProfile(self.scene_id, "语音现场", status="provisional", source="voice_scene"))
                         speaker = SpeakerEvidence("scene", self.scene_id, "语音现场", "unknown", "voice_scene")
+                    delivery_fields, delivery_rows = self.dialogue.delivery_snapshot(self.subject_id,
+                        cutoff=min((u.received_at_ms for u in current if u.received_at_ms is not None), default=time()*1000),
+                        exclude={u.input_id for u in current} | self.process.pending_scene.input_ids(self.subject_id))
                     envelope = replace(envelope, current_utterances=current,
-                        utterances=current, speaker=speaker,
-                        **self.dialogue.delivery_fields(self.subject_id,
-                            cutoff=min((u.received_at_ms for u in current if u.received_at_ms is not None), default=time()*1000),
-                            exclude={u.input_id for u in current} | self.process.pending_scene.input_ids(self.subject_id)),
+                        utterances=current, speaker=speaker, **delivery_fields,
                         voice_delivery=True,
                         parts=(InputPart('text', text), *envelope.parts[1:]))
                 scene, call = main_scene(envelope.jev_calls, current)
@@ -4168,7 +4194,11 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                             fast_handoff_versions = [
                                 (item.input_id, item.playback_version) for item in pending_fast
                             ]
-                            fast_block = self.fast_memory_queue.render_for_slow_thinking(pending_fast)
+                            # Keep all versions for handoff and ledger ingestion, even when
+                            # the shared dialogue already carries the complete exchange.
+                            unseen = [item for item in pending_fast
+                                      if not self.dialogue.covers_fast_exchange(delivery_rows, item)]
+                            fast_block = self.fast_memory_queue.render_for_slow_thinking(unseen)
                             if fast_block:
                                 envelope = replace(envelope, delivery_context='\n'.join(filter(None, (envelope.delivery_context, fast_block))))
                         ledger = getattr(self.process, 'activity_ledger', None)
@@ -5203,6 +5233,18 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 await asyncio.shield(self._receipt_worker(
                     d.reply_id, organizer.release_unsent_watch_speech,
                     self.subject_id, self.session_id, d.reply_id))
+
+    def _completed_answers(self, iid, version):
+        """Only a final reply to this single input and ASR revision proves delivery."""
+        source = self.input_records.get(iid, {})
+        if (not source.get('answered') or source.get('superseded_by')
+                or source.get('revision_version', 0) != version):
+            return
+        for key, ids in self.reply_input_ids.items():
+            if (ids == [iid] and self.answer_status.get(key) == 'completed'
+                    and key not in self.retired_turns and not self._is_waiting_ack(key)
+                    and self._reply_origins.get(key, {}).get('source_versions', {}).get(iid) == version):
+                yield key
 
     def _is_waiting_ack(self, key):
         return (key in self.slow_ack_owners or isinstance(key, str) and key.startswith('ack-')
@@ -6892,13 +6934,15 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
                                             and len(aligned) == 1 and not transcript.overlap
                                             and not transcript.voiceprint_id and not transcript.replaces
                                             and not transcript.replaces_input_ids
-                                            and (hit := peer.echo.confirmed_playback_echo(aligned[0]))
-                                            and conversation.delivery.accepts(hit['reply_id'])
-                                            and (recovery_intake is None or recovery_intake.claim_playback_echo(
-                                                aligned[0].start_ms, aligned[0].end_ms))):
+                                            # ASR finals may arrive after stop. Match the actual
+                                            # render interval, not permission to play new audio.
+                                            and (hit := peer.echo.confirmed_playback_echo(aligned[0],
+                                                claim=recovery_intake.claim_playback_echo if recovery_intake else None))):
                                         conversation.record('voice_playback_echo', {**hit,
                                             'start_ms':aligned[0].start_ms, 'end_ms':aligned[0].end_ms})
-                                        if conversation.input_idle.is_set() and not conversation.speech_active():
+                                        await conversation.emit('transcript', text='', final=True)
+                                        if (conversation.delivery.accepts(hit['reply_id'])
+                                                and conversation.input_idle.is_set() and not conversation.speech_active()):
                                             await conversation.noise()
                                     elif recovery_intake is not None:
                                         with stage(conversation.record, 'main_reconcile_delivery',

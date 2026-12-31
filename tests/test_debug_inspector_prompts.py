@@ -81,6 +81,10 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     assert '不能把同一次招呼或履约改成疑问' in field_protocol.FIELD
     assert '不能把同一次招呼或履约改成疑问' in field_visual.TASK
     fast = rows['P10-30.0']
+    assert '保存回执' in fast['current'][0]['condition']
+    assert any('15 秒' in v['condition'] for v in rows['P10-36.0']['current'])
+    assert '后续交代按输入合并' in rows['P10-36.0']['current'][0]['condition']
+    assert any('图片预处理' in v['condition'] for v in rows['P10-29.5.0']['current'])
     first, = fast['current']
     assert first['label'] == '分步模式 · 第一步判断'
     assert '同一输入的开播回执' in first['condition']
@@ -100,6 +104,11 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     assert '按本轮原话核对环境场、信封和近期原话' in first['parts'][0]['text']
     assert [part['label'] for part in first['parts'] if not part['optional']] == ['第一步 · System', '第一步 · User']
     combined, native = fast['otherModes']
+    for mode in (first, combined):
+        fragment, = (p['text'] for p in mode['parts'] if p['label'] == '语音输入 · 人物项可选字段')
+        assert json.loads('{' + fragment + '}')['media_playback']['type'] == 'boolean'
+        assert 'media_playback' in mode['condition']
+    assert not any('media_playback' in p['text'] for p in native['parts'])
     assert all(DEEPSEEK_FRONT_EXAMPLE not in part['text'] for mode in (combined, native) for part in mode['parts'])
     for mode in (first, combined, native):
         assert any('上次输出未通过校验' in item['text'] and item['optional'] for item in mode['parts'])
@@ -127,6 +136,8 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
         for variant in rows[code]['current']:
             handoff = [p for p in variant['parts'] if p['optional'] and '本轮抢播交接' in p['text']]
             assert bool(handoff) == ('主动' not in variant['label'])
+            assert ('后续交代按输入合并' in variant['condition']) == bool(handoff)
+            assert any('本人明确更正过的' in p['text'] for p in variant['parts']) == bool(handoff)
             assert ('previous_correction' in variant['parts'][0]['text']) == ('主动' not in variant['label'])
             assert ('previous_correction' in variant['condition']) == ('主动' not in variant['label'])
     scene = rows['P10-27.0']['current'][-1]
@@ -155,6 +166,9 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
             assert review['本机双图比对'] == '看不清' and '候选人物' not in review
             assert '核对' not in packet.get('受话对象依据', {})
     assert '语音当时判断' in scene['condition']
+    assert '已应答' in scene['condition']
+    assert any('对应答复已播完' in part['text'] for part in scene['parts'])
+    assert all('续播' in item['condition'] for item in (first, combined))
     assert any('语音当时判断为' in p['text'] for p in scene['parts'])
     assert any(WAITING_FOR_ANSWER == part['text'] for part in scene['parts'])
     assert '前20秒' in scene['condition']
@@ -246,6 +260,8 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     repair, tracks = rows['P10-29.0']['otherModes']
     assert field_watches.WATCH_EVAL_INSTRUCTION in watch_eval['parts'][0]['text']
     assert '最多六项' in watch_eval['condition']
+    assert '最近更新超过半秒' in watch_eval['condition']
+    assert all('保留同次带看' in item['condition'] for item in (online_talk, local_talk))
     assert '同批地点复核共享 1 秒排队时限' in visual['condition']
     assert all('未播草稿' in item['condition'] for item in (online_talk, local_talk))
     assert all('匹配待观察的留心信号' in item['condition'] and '比旧场更长' in item['condition']

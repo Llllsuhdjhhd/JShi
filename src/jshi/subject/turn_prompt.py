@@ -638,7 +638,9 @@ class TurnPromptMixin:
     def _visual_material(self, current, observed_environment, subject_id, text, profile, object_codes, retained,
                          *, visual_anchor=None):
         from jshi.situation.place_read import sight_scope
-        scope = sight_scope(text) if getattr(self.vision, 'field_organizer', None) else ''
+        from .situation import question_text
+        native = 'field_state' in (current.situation_snapshot or {})
+        scope = sight_scope(question_text(current)) if native or getattr(self.vision, 'field_organizer', None) else ''
         if scope in ('current', 'mixed'):
             anchor = visual_anchor or (observed_environment or {}).get('frame')
 
@@ -661,6 +663,11 @@ class TurnPromptMixin:
             from jshi.vision.store import description_current, image_current
             now = datetime.now().timestamp()
             valid_image = image_current(observed_environment, now)
+            if native and not scope:
+                # Keep the source snapshot intact for evidence handling.
+                observed_environment = {**observed_environment, 'environment_experience': {},
+                    'analysis': [row for row in observed_environment.get('analysis', ())
+                                 if row.get('module') != 'fixed_room']}
             if scope:
                 frame = observed_environment['frame']
                 anchor = visual_anchor or frame
@@ -785,7 +792,8 @@ class TurnPromptMixin:
                     archived = archives.note(subject_id,'place',place) if place else ''
                     if archived:
                         note += f'\n历史地点视觉经验（{place}）：' + archived
-                note += '\n本轮有人首次说清眼前地点的名称或纠正旧地名，又有可辨认的实物或布局时，在动作项写“记录地点 地点｜特征｜原话”。地点照抄此人用的地名，原话照抄本轮说地名的整句。特征只取一个以后还能看见的细节；地名及其归属不能当作特征。原话只交代了地名，就从与发言对得上的同场当前帧描述逐字复制一段连续原文，保留字词次序，不拼接。若人已在原话中描述了实物或布局，也可直接从原话中摘录。当下缺少可辨认的细节，仍要接住对方说清的地名，同一处空间后续取得的观察可以补上布局。具体已保存的内容以程序记录为准。'
+                if not native:
+                    note += '\n本轮有人首次说清眼前地点的名称或纠正旧地名，又有可辨认的实物或布局时，在动作项写“记录地点 地点｜特征｜原话”。地点照抄此人用的地名，原话照抄本轮说地名的整句。特征只取一个以后还能看见的细节；地名及其归属不能当作特征。原话只交代了地名，就从与发言对得上的同场当前帧描述逐字复制一段连续原文，保留字词次序，不拼接。若人已在原话中描述了实物或布局，也可直接从原话中摘录。当下缺少可辨认的细节，仍要接住对方说清的地名，同一处空间后续取得的观察可以补上布局。具体已保存的内容以程序记录为准。'
             current = replace(current, visual_snapshot=observed_environment if valid_image else None,
                               visual_material_note='有时间范围的视觉描述' if valid_description else '没有有效的当前视觉描述',
                               transport_context=(current.transport_context + '\n' + note).strip())

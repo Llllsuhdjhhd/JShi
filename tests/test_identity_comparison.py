@@ -400,3 +400,77 @@ def test_only_the_referenced_manual_audio_attribution_can_be_revised(process):
         finally:
             await c.close()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('mode', ['combined', 'split'])
+@pytest.mark.parametrize('media', [True, False])
+def test_explicit_media_source_does_not_name_a_local_speaker(process, mode, media):
+    from tests.test_jev_split_modes import Model, entry
+
+    async def run():
+        async def send(message): pass
+        c = VoiceConversation(process, 'stone', FakeCloud(), send)
+        try:
+            c.candidate_cache['clip'] = [
+                {'object_id':'lux-id', 'label':'lux', 'score':.169, 'source':'voiceprint'}]
+            c.input_records['clip'] = {'personal_classifier':{'ranking':[
+                {'object_id':'lux-id', 'label':'lux', 'score':.99841, 'verified':False}]}}
+            speaker = SpeakerEvidence('A', 'input:clip', '声音归属待定', 'unknown', 'unassigned_audio')
+            u = SceneUtterance('跨年看电视就要锁定东方卫视', speaker, 0, 800, input_id='clip')
+            batch = c._jev_batch([u])
+            batch[0]['source'] = 'voice'
+            item = dict(i=1, person='unknown', certainty='unknown', why='接续电视节目里的宣传语')
+            if media:
+                item['media_playback'] = True
+            data = entry('background', 'keep', interaction='none', items=[item])
+            data['preparation' if mode == 'combined' else 'front'] = None
+            model = Model([data])
+            gate = VoiceJEV(model, mode=mode, fallback_models=[])
+            result = gate.decide_batch('stone', batch, [], {'state': 'idle'})
+            assert result.judged and result.route == 'background', result.model_error
+            assert '"media_playback"' in model.requests[0].system_extra
+            assert len(model.requests) == 1
+            final = c._apply_attribution([u], result.items)[0].speaker
+            if media:
+                assert result.items[0].evidence_relation == 'media_playback'
+                assert final.status == 'unknown' and final.object_id != 'lux-id'
+                assert c.identity_display('clip', final)['state'] == '待定'
+                assert c._apply_attribution([u], [])[0].speaker.status == 'unknown'
+            else:
+                # A side conversation (or wording alone) cannot veto a score match.
+                assert final.status == 'recognized' and final.object_id == 'lux-id'
+        finally:
+            await c.close()
+    asyncio.run(run())
+
+
+def test_background_media_and_addressed_voice_are_evaluated_separately():
+    from tests.test_jev_split_modes import Model, entry
+    # Even inconsistent output must not let a source marker swallow an addressed line.
+    rows = [dict(n=i, source='voice', who='P1', text=text,
+                 joint_evidence={'confirmation': {'p': 'P1', 'rule': 'voice_gt_030'}},
+                 voice_evidence={'strength':'clear', 'pick':'P1'})
+            for i, text in enumerate(('接下来请看节目。', '匠石，帮我看这里。'), 1)]
+    items = [dict(i=i, media_playback=True, person='unknown', certainty='unknown', why='画面有电视')
+             for i in (1, 2)]
+    data = entry('prepare', 'keep', items=items, process_refs=['I2'], decision_refs=['I2'],
+                 preparation={'route':'main', 'level':2})
+    gate = VoiceJEV(Model([data]), mode='combined', fallback_models=[])
+    result = gate.decide_batch('stone', rows, [], {'state':'idle'})
+    assert result.judged and result.process_refs == ('I2',), result.model_error
+    assert result.items[0].evidence_relation == 'media_playback'
+    assert (result.items[1].speaker_pick, result.items[1].speaker_level) == ('P1', '确定')
+
+
+@pytest.mark.parametrize('basis', ['manual_annotation', 'self_introduction', 'context_score_override'])
+@pytest.mark.parametrize('also_override', [True, False])
+def test_media_marker_cannot_revoke_a_bound_speaker(basis, also_override):
+    row = dict(n=1, source='voice', who='P1', basis=basis, text='这里是现场直播。',
+               speaker_evidence=['电视正在播放节目'],
+               joint_evidence={'confirmation': {'p':'P1', 'rule':'voice_gt_030'}})
+    item = dict(i=1, person='unknown', certainty='unknown', media_playback=True, why='听起来像录音')
+    if also_override:
+        item.update(score_override=True, independent_basis=1)
+    identity, = VoiceJEV()._from_current([item], [row], '').items
+    assert identity.evidence_relation != 'media_playback'
+    assert identity.speaker_pick == 'P1'

@@ -295,6 +295,10 @@ def collect_prompts(versions, roots=()):
             content = document_section(content, code, anchor) or content
         current = [] if code in retired else current_requests(REPO, code, content, overview, doc_texts)
         current = [variant for variant in current if variant['parts']]
+        for note in fenced(content, '配对手机的镜头关系'):
+            for variant in current:
+                variant['condition'] += '仅在配对手机采集已启用时追加镜头关系。载体取当前部署登记，是否有图按实际取材判断。'
+                variant['parts'].append(part('部署 · 配对手机的镜头关系', note, optional=True))
         if code in ('P10-27.0', 'P10-30.0', 'P10-35.0', 'P10-80.0',
                     'P20-10.0', 'P20-20.0', 'P20-50.0', 'P20-60.0'):
             for sample in fenced(content, '已确认房间的档案归属'):

@@ -180,11 +180,15 @@ def _confirmed_terms(claim, caption):
     return confirmed
 
 
+_HOUSEHOLD_TERMS = frozenset({'家', '我家', '我们家', '住宅'})
+
+
 def _household_only(claim):
     """A repeated household concept is not a separate unit inside itself."""
-    return (claim.get('住宅') == '本人家' and claim.get('关系') in ('本处', '仅住宅')
-            and claim.get('场所名词', '').strip() in ('家', '我家', '住宅')
-            and not claim.get('称呼', '').strip())
+    terms = {claim.get(key, '').strip() for key in ('场所名词', '称呼')} - {''}
+    return (claim.get('住宅') == '本人家' and claim.get('关系') in ('本处', '仅住宅', '同一处')
+            and bool(terms) and terms <= _HOUSEHOLD_TERMS
+            and all(term in claim.get('原话', '') for term in terms))
 
 
 _COLLOQUIAL_PLACE_MOD_RE = re.compile(
@@ -515,13 +519,9 @@ def _apply(db, subject, session, row, ctx, claim, committed):
     if view and (place_evidence.withdrawn(db, subject, view['frame'])
                  or not (proof := place_dialogue._target_state(db, subject, view['input_id'])) or not proof[2]):
         raise ValueError('地点指认缺少可核验的原件')
-    if claim['住宅'] == '无关':
-        visit = None
     home = claim['住宅'] == '本人家'
     relation = claim['关系']
     naming = claim['称呼作用']
-    if _household_only(claim):
-        relation, noun = '仅住宅', ''
     if relation == '仅住宅':
         if not home or label or noun:
             raise ValueError('仅住宅不应包含房间')
@@ -635,6 +635,11 @@ def commit(db, subject, session, batch, ctx, claims):
         if 'place_decision' in meta:
             continue
         if claim.get('称呼作用') == '名称' and claim.get('称呼') in ('房间', '屋子', '地方', '空间'):
+            claim.update(称呼='', 称呼作用='无')
+        if _household_only(claim):
+            claim.update(关系='仅住宅', 场所名词='', 称呼='', 称呼作用='无')
+        elif (claim.get('住宅') == '本人家' and claim.get('称呼') in _HOUSEHOLD_TERMS
+              and claim['称呼'] in claim.get('原话', '')):
             claim.update(称呼='', 称呼作用='无')
         decision = dict(scope=claim['指向'], quote=claim.get('原话',''), naming=claim.get('称呼作用','无'))
         words_text = journal.speaker_words(row).strip()

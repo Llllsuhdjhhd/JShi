@@ -185,3 +185,67 @@ def test_review_in_flight_yields_to_current_epoch_or_corrected_source(process, m
             resume.set()
             await c.close()
     asyncio.run(run())
+
+
+def test_waiter_review_expires_while_model_runs_without_discarding_fresh_siblings(process, monkeypatch):
+    async def run():
+        c, work, who = await start(process)
+        try:
+            now = [1_798_719_717.1]
+            monkeypatch.setattr('jshi.app.voice_waiter_review.time', lambda: now[0])
+            def review(*args, **kwargs):
+                now[0] += .7
+                return {f'K{i}': {'action': 'recheck', 'reason': '旧答尚未回答', 'receipt_refs': []}
+                        for i in (1, 2)}
+            monkeypatch.setattr(c.jev, 'review_waiters', review)
+            rows = [replace(r, received_at_ms=(now[0] - delay) * 1000)
+                    for r, delay in zip(incoming(c, who, ['知道了不？', '那这里呢？']), (14.5, 5.))]
+            await link(c, work, rows)
+            await ack(c, 'started')
+            await ack(c, 'completed')
+            await asyncio.wait_for(c._waiter_review_task, 3)
+            assert c.judge_pending[0]['current'] == rows[1:]
+            assert not c.slow_work.waiter_reviews and list(c.waiter_rechecks) == [rows[1].input_id]
+        finally:
+            await c.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['linked', 'other_speaker', 'unlinked', 'older', 'old_version', 'ack', 'partial'])
+def test_review_includes_only_actual_quick_answers_to_same_work_and_person(process, monkeypatch, case):
+    from time import time
+    from jshi.voice.delivery import Delivery
+    async def run():
+        c, work, who = await start(process)
+        requests = []
+        try:
+            def review(*args, **kwargs):
+                requests.append(kwargs)
+                return {f'K{i}': {'action': 'recheck', 'reason': '另有请求未答', 'receipt_refs': []}
+                        for i in (1, 2)}
+            monkeypatch.setattr(c.jev, 'review_waiters', review)
+            t = time() * 1000
+            rows = [replace(r, received_at_ms=t - 2000 + i * 100)
+                    for i, r in enumerate(incoming(c, who, ['知道了不？', '知道了吗？']))]
+            await link(c, work, rows)
+            key = 'ack-quick' if case == 'ack' else 'quick'
+            iid = 'unrelated' if case == 'unlinked' else rows[1].input_id
+            owner = 'not-lux' if case == 'other_speaker' else who.object_id
+            quick = Delivery('quick-id', owner, ('知道了。',), state='completed', completed={0},
+                             targets=((owner,),), started_at_ms=t - (3000 if case == 'older' else 1000))
+            c.input_records[iid] = {'answered': True}
+            c.reply_records[key] = quick
+            c.answer_status[key] = 'playing' if case == 'partial' else 'completed'
+            c.direct_reply_ids.add(quick.reply_id)
+            c.reply_input_ids[key] = [iid]
+            c._remember_reply_origin(key, key, {iid: int(case == 'old_version')})
+            await ack(c, 'started')
+            await ack(c, 'completed')
+            await asyncio.wait_for(c._waiter_review_task, 3)
+            assert len(requests) == 1 and len(requests[0]['waiters']) == 2
+            expected = (['知道了。'] if case == 'linked' else []) + ['好，我不说了。']
+            assert [r['text'] for r in requests[0]['delivered']] == expected
+            assert [r['实际答复'] for r in c.waiter_recheck_material(c.waiter_rechecks)] == [expected, expected]
+        finally:
+            await c.close()
+    asyncio.run(run())

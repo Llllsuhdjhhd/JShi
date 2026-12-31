@@ -95,7 +95,7 @@ class SlowAnswer:
     waiters: dict = field(default_factory=dict)
     waiter_sources: dict = field(default_factory=dict)
     audience_revision: bool = False
-    unknown_followup: object = None
+    unknown_followups: dict = field(default_factory=dict)
     deferred_waiters: set = field(default_factory=set)
     remaining: str = ''
     after_delivery_remaining: str = ''
@@ -114,16 +114,23 @@ class SlowAnswer:
         # person is owed another announcement. Keep the question for review.
         return tuple(iid for iid in self.waiters if iid not in self.deferred_waiters)
 
-    def defer_unknown_followup(self, recipients, receipt_key):
-        source = self.unknown_followup
+    def track_unassigned(self, source):
+        if (not source.overlap and source.speaker.status == 'unknown'
+                and source.speaker.method == 'unassigned_audio' and source.speaker.object_id != self.owner):
+            self.unknown_followups[source.input_id] = source
+
+    def defer_unknown_followups(self, recipients, receipt_key, sources):
+        # An unassigned microphone track is not evidence of another listener.
+        # Defer only on this version's actual, complete, single-owner receipt.
         receipt = self.history.playback.get(receipt_key)
-        if (not source or not self.owner or self.owner != self.history.confirmed_owner
+        if (not self.owner or self.owner != self.history.confirmed_owner
                 or recipients != {self.owner} or not receipt or not receipt.text
-                or receipt.acknowledgment or receipt.partial or source.input_id in self.pending):
+                or receipt.acknowledgment or receipt.partial):
             return
-        iid = source.input_id
-        if self.waiter_sources.get(iid) == source and iid in self.waiters:
-            self.deferred_waiters.add(iid)
+        for iid in sources:
+            source = self.unknown_followups.get(iid)
+            if source and iid not in self.pending and self.waiter_sources.get(iid) == source:
+                self.deferred_waiters.add(iid)
 
     @property
     def answered_waiters(self):
@@ -177,7 +184,7 @@ class SlowAnswer:
         if spoken:
             self.candidate_reply = spoken[:160]
 
-    def card(self, *, full=False):
+    def card(self, *, full=False, followups=None):
         row = {'版本':self.version, '为谁处理':self.recipient,
                '问题和条件':self.question if full else _preview(self.question, 400),
                '进度':self.phase, '上次处置':self.last_decision}
@@ -187,7 +194,9 @@ class SlowAnswer:
             row['原委托人'] = self.history.original_recipient
         if self.field_version is not None:
             row['入口环境场版本'] = self.field_version
-        if self.corrections:
+        if followups:
+            row['后续交代'] = followups
+        elif self.corrections:
             changes = list(self.corrections)
             row['补充或更正'] = changes if full else (
                 ([f'（较早的{len(changes)-4}条省略）'] if len(changes) > 4 else [])
@@ -219,7 +228,7 @@ class SlowAnswer:
                 row['确认已播'] = spoken
         if uncertain:
             row['已开播但未确认播完'] = uncertain
-        if self.waiters:
+        if self.waiters and not followups:
             row['等这份结果的追问'] = [f'{who}：{text if full else _preview(text, 180)}'
                                   for who, text, *_ in self.waiters.values()]
         if self.answered_waiters:
@@ -311,10 +320,8 @@ class SlowWork:
                     and call.get('route') == 'main' and call.get('interaction') == 'direct'
                     and len(rows) == 1 and not envelope.overlap and not rows[0].overlap
                     and tuple(call.get('input_ids') or ()) == source_ids
-                    and (call.get('work_links') or {}).get('I1') == target
-                    and rows[0].speaker.method == 'unassigned_audio'
-                    and rows[0].speaker.status == 'unknown' and rows[0].speaker.object_id != owner):
-                work.unknown_followup = rows[0]
+                    and (call.get('work_links') or {}).get('I1') == target):
+                work.track_unassigned(rows[0])
             work.remaining = previous.remaining
             work.needs_coverage_review = previous.needs_coverage_review
             work.last_decision = 'revise'
@@ -342,6 +349,9 @@ class SlowWork:
         return work
 
     def begin_review(self, input_ids, *, force=False):
+        # A busy session may never be idle for periodic cleanup. Retire expired
+        # holds before a new review ticket would temporarily protect them.
+        self.expire_stale_holds()
         ids = tuple(i for i in input_ids if i)
         for iid in ids:
             if iid in self.reviewed and not force:
@@ -411,6 +421,9 @@ class SlowWork:
                 for iid in covered:
                     work.deferred_waiters.discard(iid)
                     if links.get(iid) == work.ref and (inputs or {}).get(iid):
+                        if (action in ('keep', 'hold') and len(ids) == 1 and iid not in work.waiters
+                                and iid in (utterances or {})):
+                            work.track_unassigned(utterances[iid])
                         work.waiters[iid] = inputs[iid]
                         if iid in (utterances or {}):
                             work.waiter_sources[iid] = utterances[iid]
@@ -422,14 +435,17 @@ class SlowWork:
                 # Playback may have finished before the fast decision linked this
                 # input. The source still owns its receipt even if a newer input
                 # has already decided the W's disposition.
-                self._settle_recipients(work, work.delivered_to,
-                                        [iid for iid in linked if arrivals[iid] <= work.delivery_review])
+                heard = [iid for iid in linked if arrivals[iid] <= work.delivery_review]
+                if work.delivered:
+                    work.defer_unknown_followups(work.delivered_to, work.last_receipt_key, heard)
+                self._settle_recipients(work, work.delivered_to, heard)
+            linked_waiter = any(i in work.waiters and i not in work.deferred_waiters for i in linked)
             # A later keep cannot rehabilitate an invalid premise. Conversely an older keep
             # or pause cannot override a newer decision. Decisions never transfer to a new version.
             if serial < work.last_review:
                 superseded = True
                 if action not in ('end', 'revise') or serial < work.revision_review:
-                    if work.delivered and work.waiters and linked and work.disposition != 'revise' and not work.coverage:
+                    if work.delivered and linked_waiter and work.disposition != 'revise' and not work.coverage:
                         self._revise_for_recipients(work)
                         work.resume_after_review = True
                     self._finish_if_ready(work)
@@ -471,9 +487,12 @@ class SlowWork:
                 work.phase = '新版待重新核对' if work.revision_paused else '已登记修订，等待新版'
             if work.disposition != 'revise' or action in ('revise', 'end'):
                 work.disposition = action
-            # A suspended replacement is still 'revise' to prevent the old
-            # answer being played. Age its hold just like an ordinary answer.
-            work.held_since = (work.held_since or monotonic()) if action == 'hold' else None
+            # Age suspended revisions too. A keep on a finished task cannot
+            # resume its player. Only new obligations renew that hold.
+            if action == 'hold':
+                work.held_since = work.held_since or monotonic()
+            elif action != 'keep' or linked or not (work.calculation_done and work.output_done):
+                work.held_since = None
             if action == 'revise':
                 self._revoke_coverage(work)
                 work.revision_reason = work.reason
@@ -492,8 +511,8 @@ class SlowWork:
                 self._revoke_coverage(work)
                 work.coverage = QuickCoverage(claim_id, tuple(covered), offer['scope'],
                                               str(offer.get('remaining') or ''), serial)
-            if (work.delivered and work.waiters and action in ('hold', 'keep')
-                    and work.disposition != 'revise' and not work.coverage and linked):
+            if (work.delivered and linked_waiter and action in ('hold', 'keep')
+                    and work.disposition != 'revise' and not work.coverage):
                 self._revise_for_recipients(work)
                 work.resume_after_review = True
             elif (work.failed and work.calculation_done and work.output_done and not work.delivered
@@ -691,7 +710,7 @@ class SlowWork:
             if receipt_key is not None and records is None and not remaining:
                 # Only a completed main answer to this exact input can pause
                 # automatic retries. Do not assume the speaker was the owner.
-                work.defer_unknown_followup(recipients, receipt_key)
+                work.defer_unknown_followups(recipients, receipt_key, work.waiters)
             outstanding = self._after_delivery(work, recipients, receipt_key, records, remaining=remaining)
             if outstanding:
                 return outstanding

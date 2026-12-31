@@ -18,6 +18,7 @@ ACTIVE_STATUSES = (OPEN, READY)
 SIGNAL_VISUAL = '视觉'
 SIGNAL_DIALOGUE = '对话'
 SIGNAL_TIME = '时间'
+VISUAL_SOURCES = ('快看', '慢看', '人物', '固定场景')
 VALID_SIGNALS = (SIGNAL_VISUAL, SIGNAL_DIALOGUE, SIGNAL_TIME)
 
 DEFAULT_TTL_SECONDS = 1800.0
@@ -595,7 +596,7 @@ def batch_signals(rows):
     signals = set()
     for row in rows:
         src = row.get('source', '')
-        if src in ('快看', '慢看', '人物', '固定场景'):
+        if src in VISUAL_SOURCES:
             signals.add(SIGNAL_VISUAL)
         elif src == '交谈陈述':
             signals.add(SIGNAL_DIALOGUE)
@@ -632,17 +633,26 @@ def evaluate_watches(store, subject, session, ask, *, batch, metas, field_summar
     ts = float(time() if now is None else now)
     with store._transaction() as db:
         active = list_active(db, subject, session, now=ts)
+    if not active:
+        return (False, False)
+    # A delayed camera batch can settle after newer progress or even a change
+    # of terms. It still belongs in the field, but cannot advance that watch.
+    # Dialogue and corrections may deliberately refer to an earlier view.
+    latest = max(float(r['captured']) for r in batch.values())
+    visual_only = all(row.get('source') in VISUAL_SOURCES and not any(
+        (metas.get(key) or {}).get(k) for k in ('feedback', 'visual_correction', 'visual_recheck')
+    ) for key, row in batch.items())
     candidates = [
         w for w in active
         if w['persisted_status'] == OPEN
         and w['status'] == OPEN
         and (set(w['trigger_kinds']) & signals)
+        and (not visual_only or latest >= w['updated_at'] - 0.5)
     ]
     if not candidates:
         return (False, False)
 
     from . import field_tracks
-    latest = max(float(r['captured']) for r in batch.values())
     clues = []
     for key, row in batch.items():
         meta = metas.get(key) or {}

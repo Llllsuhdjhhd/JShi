@@ -61,7 +61,8 @@ def _scene_turn(current, label, restore=None):
             display = item.get('display') or label
             if restore:
                 display = restore(display)
-            display = scoped_voice_label(display, item.get('actor_id', ''))
+            display = scoped_voice_label(display, item.get('actor_id', ''),
+                provisional=item.get('source') == 'audio' and item.get('identity_level') == '可能')
             rows.append(f"{display}：{item['text']}")
         return '\n'.join(rows)
     return _scene_input(current.input_text, label)
@@ -333,7 +334,8 @@ class SceneWritingMixin:
             stamp = utterance.received_at_ms
             recorded = datetime.fromtimestamp(stamp / 1000, timezone(timedelta(hours=8))).strftime('%Y-%m-%d %H:%M:%S') if stamp is not None and stamp > 0 else ''
             from jshi.core.scene_text import scoped_voice_label
-            label = scoped_voice_label(utterance.speaker.label, utterance.speaker.object_id)
+            label = scoped_voice_label(utterance.speaker.label, utterance.speaker.object_id,
+                provisional=utterance.speaker.status == 'provisional')
             text = (f"[记录于{recorded}] " if recorded else "") + f"{label}：{utterance.text}（未触发回应）"
             self.pending_scene.append(subject_id, event_id, text, blocks=(text,), input_ids=(utterance.input_id,), recorded_at=recorded)
 

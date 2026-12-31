@@ -122,3 +122,30 @@ def test_changed_transcript_is_not_deferred_by_a_receipt_for_the_earlier_words()
     receive(registry, work)
     assert work.disposition == 'revise' and work.revised_by == ('follow',)
     assert work.waiters['follow'][1] == corrected.text and not work.deferred_waiters
+
+
+@pytest.mark.parametrize('late', [False, True])
+@pytest.mark.parametrize('case', ['unknown', 'other', 'track', 'overlap', 'partial', 'ack', 'group', 'unconfirmed'])
+def test_fresh_link_and_receipt_order_agree_on_who_is_still_waiting(late, case):
+    registry = new_question(replace(KNOWN, status='provisional') if case == 'unconfirmed' else KNOWN)
+    work = registry.current['W1']
+    speaker = OTHER if case == 'other' else UNKNOWN
+    if case == 'track':
+        speaker = replace(UNKNOWN, object_id='another-track', method='unidentified')
+    row = SceneUtterance('还有呢？', speaker, 10, 30, input_id='linked', overlap=case == 'overlap')
+    registry.begin_review(['linked'])
+    def link():
+        registry.settle(['linked'], {'W1': 'keep'}, links={'linked': 'W1'}, utterances={'linked': row},
+                        inputs={'linked': (speaker.label, row.text, speaker.object_id)})
+    if not late:
+        link()
+    receive(registry, work, recipients=('owner', 'other') if case == 'group' else ('owner',),
+            partial='未完' if case == 'partial' else '', ack=case == 'ack')
+    if late:
+        link()
+    assert 'linked' in work.waiters and not registry.waiter_reviews
+    if case == 'unknown':
+        assert not work.reply_waiters and work.disposition == 'hold' and not work.resume_after_review
+        assert work.waiter_sources['linked'] == row
+    else:
+        assert work.reply_waiters == ('linked',) and work.disposition == 'revise'

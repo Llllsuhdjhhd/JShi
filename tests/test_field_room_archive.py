@@ -237,3 +237,23 @@ def test_stale_write_never_creates_anonymous_space(tmp_path):
         assert not db.execute("select id from field_profiles where kind='place'").fetchone()
         assert db.execute("select status from field_review_items").fetchone()[0]=='已跳过'
 
+
+
+def test_entry_review_uses_only_last_confirmed_delivery_to_same_speaker():
+    voice = SimpleNamespace(method='voiceprint_match', status='recognized', object_id='A')
+    line = SimpleNamespace(speaker=voice, overlap=False, text='你没觉得我在跟你说话吗？')
+    j = SimpleNamespace(utterances=[line], overlap=False, state='completed',
+                        cutoff=16750, snapshot={'reply_id': 'answer'})
+    prior = ('A', 0)
+    played = {'reply_id': 'answer', 'targets': ['A'], 'at': 11786}
+    assert not _continuing_speech(j, prior)
+    assert _continuing_speech(j, prior, played)
+    for change in [dict(at=16751), dict(at=1000), dict(targets=['B']), dict(targets=[]),
+                   dict(targets=['A', 'B']), dict(reply_id='older')]:
+        assert not _continuing_speech(j, prior, {**played, **change})
+    assert not _continuing_speech(j, None, played)
+    j.state = 'paused'
+    assert not _continuing_speech(j, prior, played)
+    j.state = 'completed'
+    voice.method = 'score_confirmation'
+    assert not _continuing_speech(j, prior, played)

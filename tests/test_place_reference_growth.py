@@ -64,6 +64,44 @@ def test_guess_cannot_add_picture_or_even_merge_an_identical_fact_until_confirme
         assert place_recall.image(db, SUBJECT, 'private-frame-1')
 
 
+@pytest.mark.parametrize('during_review', [False, True])
+def test_unassigned_view_reopens_once_on_confirmation_even_during_review(store, during_review):
+    with store._transaction(write=True) as db:
+        target = room(db)
+        observe(db, 1)
+        version(db, [1])
+
+    def unassigned(prompt, *, material, response_schema):
+        assert not material['档案']
+        if during_review:
+            with store._transaction(write=True) as db:
+                confirm(db, 1, target)
+        return {'V1':[dict(操作='沿用', 依据=['V1'])]}
+
+    def update(prompt, *, material, response_schema):
+        assert material['原描述']['E1']['已关联档案'] == ['L1']
+        return {'V1':[dict(操作='新增', 档案='L1', 目标='新', 类别='概况', 内容=SCENE, 依据=['V1'])]}
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('review repeated without new evidence')
+
+    experience.review(store, SUBJECT, unassigned)
+    if not during_review:
+        experience.review(store, SUBJECT, unexpected)
+        with store._transaction(write=True) as db:
+            assert db.execute('select status from field_review_items').fetchone()[0] == '待补证'
+            confirm(db, 1, target)
+    with store._transaction() as db:
+        assert db.execute('select status from field_review_items').fetchone()[0] == '待处理'
+        assert not db.execute('select 1 from field_experiences').fetchone()
+    experience.review(store, SUBJECT, update)
+    experience.review(store, SUBJECT, unexpected)
+    with store._transaction() as db:
+        assert db.execute('select status from field_review_items').fetchone()[0] == '已新增'
+        entry, = experience.profile_entries(db, target)
+        assert entry['content'] == SCENE and entry['basis'] == '[1]'
+
+
 def test_speech_may_correct_guess_and_review_can_move_and_restore_confirmed_reference(store):
     with store._transaction(write=True) as db:
         old, actual = room(db, 'living'), room(db)

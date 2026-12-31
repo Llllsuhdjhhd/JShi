@@ -41,11 +41,13 @@ _RECORD_CLAIM = re.compile(
     r'|(?:^|[，。！？,\s]|我(?:这边|这里)?的)(?:记录|档案)(?:里|中|上)?(?:并|确实|也)?'
     r'(?:没有|没(?:写|记载|提到|记下|留下|显示|注明)|未(?:写明|记载|提到))'
     r'|我(?:刚才|刚刚|已经|刚|也)?(?:查|翻|检索)(?:了|过)(?:一下)?(?:我的|相关的?)?(?:记录|档案|记忆|历史)'
+    r'|(?:^|[，,。！？!?\s])(?:我(?:这边)?)?(?:已经|已|真的|确实|都|全|刚|给你){0,4}'
+    r'(?:记下|记住|记录|保存|存好|建档|归档)(?:来|好)?了(?!吗|么|没|不|[?？])'
 )
 
 
 def unverified_record_claim(text):
-    """Reject an unsupported search receipt, not an attributed quotation."""
+    """Require a receipt for claims of retrieval or storage outside quoted speech."""
     return bool(_RECORD_CLAIM.search(re.sub(r'“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"', '', text or '')))
 
 

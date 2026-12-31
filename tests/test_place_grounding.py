@@ -76,15 +76,41 @@ def test_first_picture_and_containment_from_spoken_words(live):
         assert place_segments.owner(db,'stone',second)['room']==b['room']
 
 
-@pytest.mark.parametrize('relation', ['本处', '仅住宅'])
-def test_model_repeating_the_household_noun_does_not_create_a_child_home(live, relation):
+@pytest.mark.parametrize('relation', ['本处', '仅住宅', '同一处'])
+@pytest.mark.parametrize('noun,label', [('家', ''), ('家', '家'), ('我家', '家'), ('', '我家')])
+def test_model_repeating_the_household_noun_does_not_create_a_child_home(live, relation, noun, label):
     target = see(live, 1)
     tell(live, 2, '这是我家呀。')
-    submit(live, finding('这是我家呀。', noun='家', relation=relation, home='本人家'))
+    submit(live, finding('这是我家呀。', noun=noun, name=label, relation=relation, home='本人家'))
     with live.store._transaction() as db:
         owner = place_segments.owner(db, 'stone', target)
         assert owner['home'] and not owner['room']
         assert db.execute("select count(*) from field_profiles where kind='place'").fetchone()[0] == 1
+        meta = json.loads(db.execute('select meta from field_inputs where captured=2').fetchone()[0])
+        assert meta['home_confirmed'] and meta['place_decision']['naming'] == '无'
+
+
+def test_household_terms_must_still_come_from_the_quoted_statement(live):
+    see(live, 1)
+    tell(live, 2, '这是我家。')
+    submit(live, finding('这是我家。', noun='家', name='住宅', home='本人家'))
+    with live.store._transaction() as db:
+        assert not db.execute("select 1 from field_place_visits").fetchone()
+        assert not db.execute("select 1 from field_profiles where kind='place'").fetchone()
+
+
+def test_home_statement_keeps_confirmed_room_and_its_generic_category(live):
+    target = see(live, 1)
+    tell(live, 2, '这是我家的一个房间。')
+    submit(live, finding('这是我家的一个房间。', name='家', home='本人家'))
+    tell(live, 3, '这就是我家呀，我之前跟你说了。')
+    submit(live, finding('这就是我家呀', noun='家', name='家', home='本人家'))
+    with live.store._transaction() as db:
+        owner = place_segments.owner(db, 'stone', target)
+        room = field_places.unit(db, 'stone', owner['room'])
+        assert owner['home_name'] == 'lux家' and not room['name'] and room['category'] == '房间'
+        assert not db.execute("select 1 from field_place_bindings where place_unit=? and label<>''",
+                              (room['id'],)).fetchone()
 
 
 @pytest.mark.parametrize('scope,words', [

@@ -514,3 +514,45 @@ def test_stream_does_not_restart_same_query_and_close_discards_rewrite(case):
         assert slot.pool is None
     asyncio.run(run())
     assert not case.events.reinforced and not case.facade.traces
+
+
+@pytest.mark.parametrize('old_owner, expected', [('lux-id', True), ('other', False)])
+def test_room_recall_clarification_uses_the_revised_question_of_this_speaker(process, case, monkeypatch, old_owner, expected):
+    from jshi.app.voice import VoiceConversation
+    from jshi.core.envelope import SceneUtterance
+    from jshi.recognition import CarrierEntry
+    from jshi.voice.contracts import Transcript
+    from jshi.voice.jev import VoiceJEV
+    from tests.test_jev_split_modes import Model, entry
+    from tests.test_slow_work_delivery import question
+
+    prior = question('嗯，你知道我这个房间里面还有别的什么东西吗？', 'old')
+    current = '呃，我没有说，你看到我是说你记得吗？'
+    first = entry(preparation={'route':'self_reply', 'reply':'我记得。'},
+        work_updates={'W1':'revise'}, work_target='W1', work_links={'I1':'W1'},
+        work_coverage={'W1':{'scope':'partial','remaining':'说明具体陈设'}})
+    process.profiles.add_carrier('lux-id', CarrierEntry('voiceprint', 'volc:matched'))
+    monkeypatch.setattr(process.memory, '_backend', case.flow.memory._backend)
+
+    async def run():
+        sent = []
+        async def send(payload):
+            sent.append(payload)
+        gate = VoiceJEV(Model([first]), mode='combined', fallback_models=[])
+        voice = VoiceConversation(process, 'stone', FakeCloud(), send, jev=gate)
+        try:
+            voice.person_reviewer = None
+            voice.turn_sequence = 1
+            voice.jev_interaction_origin = {'text':'匠石，这个房间有什么？'}
+            voice.slow_work.open((voice.epoch, 1), prior)
+            voice.scene.append(SceneUtterance(prior.text, replace(prior.speaker, object_id=old_owner), 0, 0, input_id='old'))
+            await voice.accept(Transcript(current, 'A', 100, 1500, True, input_id='followup',
+                                          voiceprint_id='matched', confidence=.98))
+            await asyncio.wait_for(voice.queue.join(), 4)
+            await asyncio.wait_for(voice.turn_queue.join(), 4)
+            assert case.facade.traces == ([prior.text] if expected else []), [m for m in sent if m['type']=='error']
+            assert not any(m['type']=='jev_reply' for m in sent)
+        finally:
+            await voice.close()
+
+    asyncio.run(run())

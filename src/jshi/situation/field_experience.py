@@ -678,8 +678,11 @@ def _review_page(store, subject, ask, jobs, *, original=None):
                 reason = '经验处置未对应当前修订'
             elif versions[key]['处置'] == '撤回' and a['操作'] not in ('撤回','跳过','沿用'):
                 reason = '已撤回的内容不能重新登记'
-            elif lane == 'place' and a['操作'] not in ('跳过','沿用') and stale.intersection(cited):
+            elif lane == 'place' and a['操作'] != '跳过' and stale.intersection(cited):
                 reason = '原始依据或地点归属已改变'
+            elif lane == 'place' and a['操作'] == '沿用' and any(
+                    projected[r['id']].get('segment') and not projected[r['id']].get('room') for r in visual):
+                reason = '观察尚无可沿用的房间归属'
             elif (lane == 'import' and (selected.startswith('新地点') or p and p['kind'] == 'place')
                   and a['操作'] not in ('跳过','沿用')
                   and any(place_admission.tentative(r, place_segments.owner(db, subject, r['id']) or {})
@@ -919,6 +922,12 @@ def _review_page(store, subject, ask, jobs, *, original=None):
             status = next(('已'+a['操作'] for a in actions if a['操作'] not in ('沿用','跳过')),
                           rejected if any(a.get('拒绝原因') for a in actions) else
                           '已沿用' if any(a['操作']=='沿用' for a in actions) else '已跳过')
+            # Assignment normally wakes a deferred job. If it arrived while
+            # the review was in flight, the job was still pending at the time.
+            if status == '待补证' and any(
+                    (now := place_segments.owner(db, subject, i)) and now['room'] and not now['tentative']
+                    and now['revision'] != projected[i].get('revision') for i in versions[key]['依据']):
+                status = '待处理'
             archive.finish(db, job, status, pack(actions))
         db.execute('insert or replace into field_review_receipts values(?,?,?)',
                    (subject, jobs[-1]['version'], pack(answer)))

@@ -129,6 +129,34 @@ def test_delivery_note_and_sources_share_one_snapshot(tmp_path, monkeypatch):
     assert policy.intersects('s', [dict(envelope=frozen)])
 
 
+def test_fast_handoff_only_omits_complete_exchanges_already_in_delivery_snapshot(tmp_path):
+    from dataclasses import replace
+    from jshi.memorycontrol.fast_queue import FastMemoryItem
+
+    state = VoiceDialogue(tmp_path / 'dialogue.json')
+    state.input('s', 'user-id', '算吧。', '甲')
+    state.plan('s', 'mic:jev-x-early', 'mic', ['明白。', '只是偏好。'], input_ids=['user-id'])
+    state.bind('mic:jev-x-early', 'player-id')
+    state.played('player-id', 0)
+    state.displayed('player-id')
+    _, partial = state.delivery_snapshot('s')
+    state.played('player-id', 1)
+    fields, full = state.delivery_snapshot('s')
+    item = FastMemoryItem(input_id='user-id', subject_id='s', session_id='mic',
+                          reply_id='jev-x-early', speaker_object_id='actor', speaker_label='甲',
+                          user_text='甲：算吧。', reply_text='明白。只是偏好。', played_text='明白。只是偏好。',
+                          occurred_at=time(), memory_status='pending', playback_state='completed')
+    assert state.covers_fast_exchange(full, item)
+    assert not state.covers_fast_exchange(partial, item)
+    assert not state.covers_fast_exchange(full[1:], item)  # user line fell out of the window
+    assert not state.covers_fast_exchange(full, replace(item, playback_state='partial'))
+    assert not state.covers_fast_exchange(full, replace(item, reply_id='jev-other'))
+    assert not state.covers_fast_exchange(full, replace(item, input_id='earlier'))
+    assert not state.covers_fast_exchange(full, replace(item, user_text='乙：算吧。'))
+    assert not state.covers_fast_exchange(full, replace(item, user_text='乙：在。\n甲：算吧。'))
+    assert 'player-id' in fields['delivery_source_ids'] and 'player-id' not in fields['delivery_context']
+
+
 def test_delivery_source_ids_do_not_reduce_window(tmp_path):
     state = VoiceDialogue(tmp_path/'dialogue.json')
     for i in range(34):

@@ -390,3 +390,33 @@ def test_delivered_expression_references_keep_each_confirmed_segments_recipient(
     assert [item['编号'] for item in confirmed] == ['W1.D1','W1.D2']
     assert confirmed[1]['已播片段'] == [{'原话':text,'受话人':list(names)} for text, names in audience]
     assert '已开播但未确认播完' not in revised.card(full=True)
+
+
+def test_unrelated_keeps_do_not_extend_completed_work_with_an_unresolved_listener(monkeypatch):
+    now = [100.]
+    monkeypatch.setattr('jshi.voice.slow_work.monotonic', lambda: now[0])
+    registry, work = start_work()
+    review(registry, 'anonymous', {'W1': 'keep'}, links={'anonymous': 'W1'},
+           inputs={'anonymous': ('未归属', '对。', 'unknown')})
+    registry.finish(work.key)
+    assert work.disposition == 'hold' and work.held_since == 100.
+    for t in (104., 112., 124.):
+        now[0] = t
+        review(registry, str(t), {'W1': 'keep'})
+        assert work.disposition == 'hold' and work.held_since == 100.
+    now[0] = 126.
+    assert registry.begin_review(['unrelated']) == {}
+    assert work.closed and not registry.permits(work.key) and not registry.active()
+
+
+def test_fresh_linked_waiter_gets_its_own_review_window(monkeypatch):
+    now = [100.]
+    monkeypatch.setattr('jshi.voice.slow_work.monotonic', lambda: now[0])
+    registry, work = start_work()
+    for source, t in (('a', 100.), ('b', 123.)):
+        now[0] = t
+        review(registry, source, {'W1': 'keep'}, links={source: 'W1'}, inputs={source: (source, '查到了吗？')})
+        registry.finish(work.key)
+    now[0] = 126.
+    assert registry.begin_review(['next'])
+    assert work.held_since == 123. and set(work.waiters) == {'a', 'b'}

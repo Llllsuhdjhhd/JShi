@@ -174,7 +174,7 @@ def presentation_actions(process, visible, items):
             and item.text.strip() != '无动作' and (item.text not in SCREEN_ACTIONS or item.text in allowed)]
 
 
-def profile(process=None):
+def profile(process=None, *, purpose=''):
     d = _host_deployment(process)
     voice = getattr(process, 'voice_config', None)
     routes = getattr(process, 'voice_interfaces', {})
@@ -212,8 +212,12 @@ def profile(process=None):
             if observed:
                 wait = '当前主认知近期等待中位数 ' + '、'.join(observed)
     memory = getattr(process, 'memory', None)
+    relation = d['camera_relation'] + '。' + d['speech_relation']
+    if inputs['source'] == 'phone' and purpose in {
+            'subject_activity', 'voice_jev', 'voice_jev_entry', 'voice_jev_handoff', 'voice_jev_prepare', 'voice_jev_reply'}:
+        relation += f"。配对手机拍摄时，视角随手机移动。仅凭视角变化无法判断{d['carrier']}是否也移动了"
     return {
-        '载体': d['carrier'], '听': hearing, '看': sight, '镜头关系': d['camera_relation'] + '。' + d['speech_relation'],
+        '载体': d['carrier'], '听': hearing, '看': sight, '镜头关系': relation,
         '近期视频': review,
         '屏幕形象': d['screen_avatar'],
         '屏幕动作范围': '、'.join(SCREEN_ACTIONS) if d['screen_avatar'] else '未配置',
@@ -316,7 +320,7 @@ def describe(request):
 
 def bind(request, process=None, *, facts=(), observation=None):
     face = face_observation(observation, include_history=request.purpose == 'subject_activity')
-    return replace(request, deployment_profile=profile(process),
+    return replace(request, deployment_profile=profile(process, purpose='' if request.boot else request.purpose),
                    perception_facts=tuple(x for x in (*facts, face) if x))
 
 

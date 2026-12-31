@@ -15,6 +15,47 @@ def _read_snapshot(store, subject='stone', session='sess-1'):
         return journal.snapshot(db, subject, session)
 
 
+def test_late_visual_retries_cannot_advance_a_more_recent_watch(tmp_path):
+    store = SituationStore(tmp_path / 'delayed.db')
+    with store._transaction(write=True) as db:
+        journal.initialize(db)
+        watches.apply_actions(db, 'stone', 's', [
+            {'操作': '新增', '要做的事': '等转向后确认房间', '触发条件': '镜头转向',
+             '关注信号': ['视觉', '对话']},
+        ], now=100)
+        watches.apply_actions(db, 'stone', 's', [
+            {'操作': '更新', '编号': 'W1', '进展': '已见客厅，等转向另一边'},
+        ], now=160)
+
+    calls = []
+
+    def ask(prompt, *, material, response_schema):
+        calls.append(set(material['当前留心事项']))
+        return {'评估': [{'编号': k, '状态': '继续留心', '进展': '', '原因': ''} for k in calls[-1]]}
+
+    def evaluate(captured, *, extra=None, meta=None):
+        batch = {'E1': {'source': '人物', 'text': '人物仍在画面中', 'captured': captured}}
+        if extra:
+            batch['E2'] = extra
+        watches.evaluate_watches(store, 'stone', 's', ask, batch=batch, metas={'E1': meta or {}},
+                                 field_summary={}, now=170)
+
+    evaluate(105)
+    assert not calls
+    evaluate(160)
+    evaluate(105, extra={'source': '快看', 'text': '背景出现窗帘', 'captured': 161})
+    evaluate(105, extra={'source': '交谈陈述', 'text': '刚才说错了', 'captured': 110})
+    evaluate(105, meta={'visual_recheck': {'old': '窗帘'}})
+    assert calls == [{'W1'}] * 4
+
+    with store._transaction(write=True) as db:
+        watches.apply_actions(db, 'stone', 's', [
+            {'操作': '新增', '要做的事': '打招呼', '触发条件': '回来', '关注信号': ['视觉']},
+        ], now=102)
+    evaluate(105)
+    assert calls[-1] == {'W2'}
+
+
 def test_revised_watch_rejects_old_evaluation_and_old_audio(tmp_path):
     store = SituationStore(tmp_path / 'changed.db')
     def apply(action):

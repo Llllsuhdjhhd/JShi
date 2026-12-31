@@ -47,17 +47,41 @@ _REQUEST = re.compile(r'[?？]|吗|么|什么|啥|哪|几|多少|如何|怎样|�
 
 # Distinguish familiarity with the room from an inventory of what the
 # camera shows. Do not infer either from a bare "还有什么？".
-_ROOM = r'(?:这(?:个|间)房间?|这间屋子?|这里|这儿)'
+_ROOM = r'(?:(?:我的?)?这(?:[个间]房间?|间屋子?)|这里|这儿)'
 _KNOW = r'(?:你|您)?(?:现在|这次)?(?:还|能|还能)?(?:认识|认得|记得|认出|认出来)'
 _ROOM_RECALL = re.compile(
-    rf'(?:那|还有|请问)*(?:{_KNOW}{_ROOM}|{_ROOM}{_KNOW})(?:了)?(?:吗|么|呢|吧)?'
-    rf'|(?:那|还有|请问)*(?:你|您)?(?:还)?(?:知道|记得)?{_ROOM}(?:里|里面)?还(?:有|摆着|放着)'
+    rf'(?P<identity>(?:那|还有|请问)*(?:{_KNOW}{_ROOM}|{_ROOM}{_KNOW})(?:了)?(?:吗|么|呢|吧)?)'
+    rf'|(?P<contents>(?:那|还有|请问)*(?:你|您)?(?:还)?(?:知道|记得)?{_ROOM}(?:里|里面)?还(?:有|摆着|放着)'
     r'(?:些|什么|哪些|啥)?(?:别的|其他的?|别的什么)(?:东西|物件|摆设)?(?:吗|么|呢)?'
-    r'|(?:除了这些)*(?:我)?(?:之前|上次|以前)带你看过(?:别的|其他的)(?:东西|角落)?(?:了|呀|吗)?')
+    rf'|(?:你|您)?(?:还)?记得{_ROOM}(?:里面?|内)?(?:还)?(?:有|摆着|放着)'
+    r'(?:些)?(?:什么|哪些|啥)(?:东西|物件|摆设|陈设)?(?:吗|么|呢)?'
+    r'|(?:除了这些)*(?:我)?(?:之前|上次|以前)带你看过(?:别的|其他的)(?:东西|角落)?(?:了|呀|吗)?)')
+_RESTATE = re.compile(r'(?:^|[，,。.!！])(?:我的意思是|我是问|我(?:想|刚才)?问的是)[：:]?')
+
+
+def room_recall_kind(text):
+    """Match a whole utterance or its explicit first-person restatement."""
+    words = (text or '').strip()
+    if rephrase := _RESTATE.search(words):
+        # Do not extract a question from a quotation or another speaker's turn.
+        if re.search(r'[\n：:“”「」"‘’]|(?:说|转述|问我|举例|翻译)', words[:rephrase.start()]):
+            return ''
+        words = words[rephrase.end():]
+    words = re.sub(r'[，。！？、,.!?\s]', '', words)
+    match = _ROOM_RECALL.fullmatch(words.lstrip('嗯呃啊唉哎诶'))
+    return match.lastgroup if match else ''
 
 
 def room_recall_request(text):
-    return bool(_ROOM_RECALL.fullmatch(re.sub(r'[，。！？、,.!?\s]', '', text or '')))
+    return bool(room_recall_kind(text))
+
+
+def recall_clarification(text):
+    """An explicit shift to remembering with the object left to the previous turn."""
+    words = re.sub(r'[，。！？、,.!?\s]', '', text or '').lstrip('嗯呃啊唉哎诶')
+    return bool(re.fullmatch(
+        r'(?:我(?:没(?:有)?|不是)(?:说|问)你(?:能)?(?:看到|看见)(?:的)?)?'
+        r'(?:我是(?:说|问)|我问的是|我的意思是)?(?:你|您)?(?:还)?(?:记得(?:吗|么|呢)|记不记得(?:呢)?)', words))
 
 
 def past_room_views(db, subject, candidates, latest, room):
@@ -97,10 +121,12 @@ def without_visual_condition(text):
 
 def sight_scope(text):
     """Return the time range of an explicit visual question, or '' for normal reading."""
+    if room_recall_request(text):
+        return ''
     text = without_visual_condition(re.sub(r'\s+', '', text or ''))
     text = re.sub(r'转(?:身|过来)之前', '转身前', text)
     recent = _RECENT.search(text)
-    if room_recall_request(text) or not _REQUEST.search(text) or _LATER.search(text):
+    if not _REQUEST.search(text) or _LATER.search(text):
         return ''
     if not _SIGHT.search(text) and not (recent and '见过' in text):
         return ''

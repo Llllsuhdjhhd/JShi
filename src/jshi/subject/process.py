@@ -1507,10 +1507,10 @@ class SubjectProcess(SceneWritingMixin, TurnPromptMixin, SubjectTurnMixin):
 
     def _prepare_media(self, current):
         from jshi.situation.place_read import sight_scope
-        from .situation import current_sample, inspect_unattached_sample
+        from .situation import current_sample, inspect_unattached_sample, question_text
         photo_refs = {}
         pictures = {}
-        scope = (sight_scope(current.input_text) if self.vision
+        scope = (sight_scope(question_text(current)) if self.vision
                  and 'field_state' in (current.situation_snapshot or {}) else '')
         sample = None
         if scope in ('current', 'mixed'):

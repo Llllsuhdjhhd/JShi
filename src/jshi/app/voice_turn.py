@@ -84,12 +84,8 @@ class VoiceTurnMixin:
                     work.note_playback(receipt.reply_id, snap['played_text'], snap['partial_text'],
                                        acknowledgment=True, audience=self._playback_audience(receipt))
         if work.version > 1:
-            envelope = replace(envelope, delivery_context='\n'.join(filter(None, (envelope.delivery_context,
-                '【正在修订的同一事项】承接原问题和等答的人，根据已确认的交付只补足仍需处理的目标。'
-                '把原话和同一人的补充合起来理解。后句只补全动作或速度时，保留前句的执行条件，条件未到只确认约定。'
-                '逐条核对已播的原话及其实际交付对象，受话人未辨明时保留未知。'
-                '若之前列出的余项已向相应的人办完，可以安静结束。已开播但未确认播完的内容保留为未知。\n'
-                + json.dumps(work.card(full=True), ensure_ascii=False)))))
+            envelope = replace(envelope, delivery_context='\n'.join(filter(None, (
+                envelope.delivery_context, self._revision_context(work)))))
         preparation_started = monotonic()
         try:
             prepared, preparation_route = (None, 'tool_event') if envelope.source == 'tool_event' else await self.preparation.finish(envelope)
@@ -329,23 +325,42 @@ class VoiceTurnMixin:
                         for oid in ((delivery.targets[i] if delivery.targets else ()) or (delivery.object_id,)) if oid))
                 for i in sorted(delivery.completed)]
 
-    def _review_followups(self, work):
-        # A revision's input often doubles as a waiter. Pass its latest words
-        # once, in intake order, without serializing the session's input IDs.
+    def _revision_context(self, work):
+        card = work.card(full=True, followups=self._review_followups(work, full=True))
+        return ('【正在修订的同一事项】先看对方现在问什么。本人明确更正过的，按更正理解。关联发言可能只是在补充，只回答各人仍需解决的问题。'
+                '后句只补全动作或速度时，保留前句的执行条件，条件未到只确认约定。'
+                '逐条核对已播的原话及其实际交付对象，受话人未辨明时保留未知。'
+                '若之前列出的余项已向相应的人办完，可以安静结束。已开播但未确认播完的内容保留为未知。\n'
+                + json.dumps(card, ensure_ascii=False))
+
+    def _review_followups(self, work, *, full=False):
+        # ASR revisions and reviews can finish out of order. Join by source,
+        # not by wording: two people may have asked exactly the same thing.
         additions = work.history.additions
         sources = dict.fromkeys((*additions, *work.waiters))
-        ordered = sorted(sources, key=lambda iid: self.slow_work.reviewed.get(iid, 0))
+        received = {iid: self.input_records.get(iid, {}).get('received_at_ms') for iid in sources}
+        if all(at is not None for at in received.values()):
+            ordered = sorted(sources, key=received.get)
+        else:
+            ordered = sorted(sources, key=lambda iid: self.slow_work.reviewed.get(iid, 0))
         lines = []
-        if len(ordered) > 12:
+        if not full and len(ordered) > 12:
             lines.append(f'较早{len(ordered)-12}项省略')
-        for iid in ordered[-12:]:
+            ordered = ordered[-12:]
+        for iid in ordered:
             if iid in work.waiters:
                 label, text, *identity = work.waiters[iid]
-                recipient = self._recipient_reference(identity[0]) if identity and identity[0] else label
-                line = f'关联发言 {recipient or "身份待定"}：{text}'
+                source = work.waiter_sources.get(iid)
+                if source and source.speaker.status in {'provisional', 'unknown'}:
+                    from jshi.core.scene_text import scoped_voice_label
+                    recipient = scoped_voice_label(label, provisional=source.speaker.status == 'provisional')
+                else:
+                    recipient = self._recipient_reference(identity[0]) if identity and identity[0] else label
+                role = '补充或更正' if iid in work.deferred_waiters else '关联发言'
+                line = f'{role} {recipient or "身份待定"}：{text}'
             else:
                 line = '补充或更正 ' + additions[iid]
-            lines.append(line if len(line) <= 200 else line[:200] + '（后文省略）')
+            lines.append(line if full or len(line) <= 200 else line[:200] + '（后文省略）')
         return lines
 
     async def _review_remaining_plan(self, turn, work, actions, items):

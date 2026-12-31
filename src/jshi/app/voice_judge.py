@@ -64,19 +64,41 @@ class JudgeRun:
     timed_out: bool
 
 
-def _continuing_speech(judgment, prior):
-    """Only a new, independently recognized turn can continue a recent direct exchange."""
+def _continuing_speech(judgment, prior, last_played=None):
+    """Continue a direct exchange from the last turn or its actual delivery."""
     if (not prior or judgment.overlap or len(judgment.utterances) != 1
             or judgment.state in ('playing', 'paused', 'queued')):
         return False
     line = judgment.utterances[0]
     voice = line.speaker
-    return bool(not line.overlap and line.text.strip() and voice.method == 'voiceprint_match'
-                and voice.status == 'recognized' and voice.object_id and voice.object_id == prior[0]
-                and 0 < judgment.cutoff - prior[1] <= 15000)
+    owner, at = prior
+    if (line.overlap or not line.text.strip() or voice.method != 'voiceprint_match'
+            or voice.status != 'recognized' or not owner or voice.object_id != owner):
+        return False
+    # Do not count generation, another recipient's reply or a stale player.
+    if (last_played and judgment.state == 'completed'
+            and last_played.get('reply_id') and last_played['reply_id'] == (judgment.snapshot or {}).get('reply_id')
+            and set(last_played.get('targets', ())) == {owner}
+            and at < last_played['at'] < judgment.cutoff):
+        at = last_played['at']
+    return 0 < judgment.cutoff - at <= 15_000
 
 
 class VoiceJudgmentMixin:
+    def _continues_direct_exchange(self, judgment):
+        prior = getattr(self, '_recent_direct_voice', None)
+        if not prior:
+            return False
+        owner, at, iid = prior
+        last = self.played_history[-1] if self.played_history else None
+        if last:
+            # A greeting or an interim acknowledgment cannot renew an older question.
+            key = self.reply_epochs.get(last['reply_id'])
+            version = self.input_records.get(iid, {}).get('revision_version', 0)
+            if key not in self._completed_answers(iid, version):
+                last = None
+        return _continuing_speech(judgment, (owner, at), last)
+
     def field_handoff(self, reading=None, inputs=()):
         writers = getattr(self.process, 'field_writers', None)
         if not writers:
@@ -191,6 +213,23 @@ class VoiceJudgmentMixin:
             self.slow_work.finish(self.reply_epochs.get(reply_id), calculation=False)
             await self.emit('stop', reply_id=reply_id, reason_id='reviewed_playback')
 
+    def _revision_recall(self, record, line):
+        """Resolve an omitted object from the exact version being revised, never from a topic guess."""
+        from jshi.situation.place_read import recall_clarification, room_recall_request
+        target = record['work_target']
+        work = self.slow_work.current.get(target)
+        hint = record.get('main_prompt_hint') or {}
+        if (not work or work.closed or len(work.source_ids) != 1
+                or record['reviewed_work'].get(target) != work.version
+                or line.speaker.status != 'recognized' or not line.speaker.object_id
+                or not recall_clarification(line.text) or hint.get('recall_query')):
+            return
+        prior = next((u for u in reversed(self.scene) if u.input_id == work.source_ids[0]), None)
+        if (prior and not prior.overlap and prior.speaker.status == 'recognized'
+                and prior.speaker.object_id == line.speaker.object_id and room_recall_request(prior.text)):
+            record['main_prompt_hint'] = {**hint, 'level': hint.get('level', 1),
+                                          'recall_memory': True, 'recall_query': prior.text}
+
     def _new_view_followup(self, record, ids, links, updates):
         """A new visual request cannot be fulfilled by a nonvisual answer already computing."""
         if (len(ids) != 1 or ids[0] not in links or record.get('work_target')
@@ -222,7 +261,7 @@ class VoiceJudgmentMixin:
 
     def _stalled_followup(self, record, ids, links, updates):
         """Return the single reviewed answer that cannot deliver its linked question."""
-        if (record.get('route') != 'main' or record.get('interaction') != 'direct'
+        if (record.get('route') not in ('main', 'background') or record.get('interaction') != 'direct'
                 or record.get('utterance_complete') != 'complete' or record.get('pending_refs')
                 or record.get('control') not in ('keep', 'redirect') or record.get('work_target')
                 or record.get('work_playback') in ('continue', 'stop') or record.get('silent_operation')
@@ -233,6 +272,15 @@ class VoiceJudgmentMixin:
         if (not work or work.closed or work.delivered or work.coverage or not work.calculation_done
                 or work.disposition not in ('keep', 'hold') or updates.get(ref) != 'keep'
                 or record['reviewed_work'].get(ref) != work.version):
+            return
+        if record['route'] == 'background':
+            # Only a completed question explicitly routed to wait for this work
+            # can be stranded. Genuine background speech remains background.
+            if (work.output_done
+                    and set(record.get('work_links', ())) <= set(record.get('decision_refs', ()))
+                    and any(s.get('normalization') == 'complete_inputs_wait_on_work'
+                            for s in record.get('stages', ()))):
+                return ref
             return
         # A player's pause and a work's keep are separate decisions. A keeper
         # cannot satisfy this new request while the same player must stay silent.
@@ -307,6 +355,8 @@ class VoiceJudgmentMixin:
                     record['work_target'] = ref
                     record['work_updates'] = updates.copy()
                     record['linked_revision'] = 'delivery_blocked'
+                    if record.get('route') == 'background':
+                        record.update(route='main', action='respond', process_refs=list(ref_ids))
             # Listening for an unfinished continuation is not a release of older
             # deferred speech. Preserve explicit revisions, links and cancellations.
             from jshi.voice.slow_work import STALE_HOLD_SECONDS
@@ -331,6 +381,10 @@ class VoiceJudgmentMixin:
                 self._preserve_background(current)
                 return False, False
             if valid and applied:
+                if (len(current) == 1 and not current[0].overlap and record.get('route') == 'main'
+                        and record.get('interaction') == 'direct' and record.get('work_target')
+                        and links.get(ids[0]) == record['work_target']):
+                    self._revision_recall(record, current[0])
                 # A stop or background decision can return before the regular
                 # enqueue path releases the temporary listening block.
                 if (origin == 'speech' and not self.judge_pending and not self.speech_active()
@@ -433,7 +487,10 @@ class VoiceJudgmentMixin:
         return True, stopped
 
     async def _settle_playback(self, current, items, decision, calls, *, active, deferred):
-        action = decision.action
+        # Settlement can promote a linked waiter when its player has already
+        # stopped. The original entry decision is immutable diagnostic evidence.
+        record = calls[-1] if calls else {}
+        action = record.get('action', decision.action)
         if deferred and action in {'ignore', 'resume', 'stop'}:
             self.unreported_jev.extend(calls)
         if action in {'ignore', 'resume'}:
@@ -445,7 +502,6 @@ class VoiceJudgmentMixin:
             if not (calls and calls[-1].get('reviewed_work')):
                 await self.noise()
             return False, False
-        record = calls[-1] if calls else {}
         if record.get('reviewed_work'):
             return action != 'stop', False
         interrupt = active and (not calls or
@@ -1329,7 +1385,7 @@ class VoiceJudgmentMixin:
                         and result.action != 'stop' and result.utterance_complete != 'incomplete'
                         and not result.silent_operation and 'stale' not in errors
                         and (timed_out or bool(errors & {'timeout', 'routing'}) or bool(result.routing_error))
-                        and _continuing_speech(judgment, getattr(self, '_recent_direct_voice', None)))
+                        and self._continues_direct_exchange(judgment))
         if voice_review:
             text_fallback = True
             path = 'active_speech_review'
@@ -1387,7 +1443,7 @@ class VoiceJudgmentMixin:
                                     or attempt.timed_out or judgment.overlap)):
             voices = {u.speaker.object_id for u in judgment.utterances if u.speaker.method == 'voiceprint_match'
                       and u.speaker.status == 'recognized' and not u.overlap}
-            self._recent_direct_voice = ((next(iter(voices)), judgment.cutoff)
+            self._recent_direct_voice = ((next(iter(voices)), judgment.cutoff, judgment.utterances[0].input_id)
                 if len(voices) == len(judgment.utterances) == 1 and result.interaction == 'direct'
                 and result.control != 'stop' else None)
         speech_refs = {}
@@ -1750,7 +1806,7 @@ class VoiceJudgmentMixin:
             if self.input_records.get(u.input_id, {}).get('superseded_by'):
                 continue
             self.dialogue.input(self.subject_id, u.input_id, u.text, u.speaker.label, u.received_at_ms,
-                                actor_id=u.speaker.object_id, session=self.session_id)
+                                actor_id=u.speaker.object_id, session=self.session_id, speaker_status=u.speaker.status)
             if u.input_id not in self.recorded_inputs:
                 if u.speaker.method == 'user_selected':
                     self.record('web_text_input', {'input_id':u.input_id, 'text':u.text,

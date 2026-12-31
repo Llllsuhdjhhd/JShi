@@ -6,6 +6,11 @@ from time import monotonic, time
 STALE_WAITER_SECONDS = 15.0
 
 
+def _expired(row, now_ms):
+    received = getattr(row.utterance, 'received_at_ms', None)
+    return received and received >= 1_000_000_000_000 and now_ms - received > STALE_WAITER_SECONDS * 1000
+
+
 class WaiterReviewMixin:
     def _schedule_waiter_reviews(self, *, retry=False):
         pending = self.slow_work.waiter_reviews
@@ -27,28 +32,52 @@ class WaiterReviewMixin:
                 self._schedule_waiter_reviews()
         task.add_done_callback(finished)
 
+    def _waiter_receipts(self, work):
+        """A quick answer can resolve a follow-up before the main answer arrives."""
+        linked = [r for r in self.slow_work.waiter_reviews.values() if r.work is work]
+        quick = []
+        for row in linked:
+            received = getattr(row.utterance, 'received_at_ms', None)
+            if not received or not row.owner or row.owner in self._non_person_ids:
+                continue
+            speaker = self.annotations.get(row.iid, row.utterance.speaker)
+            if speaker.object_id != row.owner:
+                continue
+            version = self.input_records.get(row.iid, {}).get('revision_version', 0)
+            for key in self._completed_answers(row.iid, version):
+                d = self.reply_records.get(key)
+                if (d and d.reply_id in self.direct_reply_ids and d.reply_id != work.last_receipt_key
+                        and not d.recipient_pending and d.object_id == row.owner
+                        and d.started_at_ms and d.started_at_ms >= received
+                        and all(not targets or targets == (row.owner,) for targets in d.targets)):
+                    quick.append((d.started_at_ms, row.owner, self._playback_audience(d)))
+        # Each question can only cite replies played after it, to its own listener.
+        quick.sort(key=lambda entry: entry[0])
+        result = {}
+        for row in linked:
+            after = getattr(row.utterance, 'received_at_ms', None)
+            heard = [part for at, owner, parts in quick
+                     if owner == row.owner and after and at >= after for part in parts]
+            result[row.iid] = (*heard, *row.receipts)
+        return result
+
     async def _review_delivered_waiters(self, epoch):
         pending = self.slow_work.waiter_reviews
         while epoch == self.epoch and not self.closed:
+            now_ms = time() * 1000
+            for row in tuple(pending.values()):
+                if row.status == 'ready' and _expired(row, now_ms):
+                    del pending[row.iid]
             first = next((r for r in pending.values() if r.status == 'ready'), None)
             if first is None:
                 return
+            evidence = self._waiter_receipts(first.work)
+            receipts = evidence[first.iid]
             rows = [r for r in pending.values() if r.status == 'ready' and r.work is first.work
-                    and r.receipts == first.receipts][:6]
-            now_ms = time() * 1000.0
-            fresh_rows = []
-            for row in rows:
-                received_ms = getattr(getattr(row, 'utterance', None), 'received_at_ms', None)
-                if received_ms and received_ms >= 1_000_000_000_000 and (now_ms - received_ms) > STALE_WAITER_SECONDS * 1000.0:
-                    pending.pop(row.iid, None)
-                    continue
-                fresh_rows.append(row)
-            rows = fresh_rows
-            if not rows:
-                continue
+                    and evidence[r.iid] == receipts][:6]
             for row in rows:
                 row.status = 'reviewing'
-            delivered = [{'text':text, 'recipients':list(names)} for text, names in first.receipts]
+            delivered = [{'text':text, 'recipients':list(names)} for text, names in receipts]
             waiters = [{'text':r.text, 'recipient':self._recipient_reference(r.owner)} for r in rows]
             def record_request(request):
                 self.process._record_step_input(request, self.jev.model, subject_id=self.subject_id,
@@ -64,7 +93,15 @@ class WaiterReviewMixin:
                     if pending.get(row.iid) is row:
                         row.status = 'ready'
                 return
+            # Revalidate the evidence after the model yields. Corrections may
+            # have removed another source whose quick answer was in this batch.
+            current = self._waiter_receipts(first.work)
+            if any(current[r.iid] != receipts for r in rows if pending.get(r.iid) is r):
+                for row in rows:
+                    row.status = 'ready'
+                continue
             recheck = []
+            now_ms = time() * 1000
             for n, row in enumerate(rows, 1):
                 if pending.get(row.iid) is not row:
                     continue
@@ -74,6 +111,10 @@ class WaiterReviewMixin:
                     archive.answered_waiters = tuple(dict.fromkeys((*archive.answered_waiters, row.label)))
                     del pending[row.iid]
                 elif outcome.get('action') == 'recheck' and row.utterance is not None:
+                    if _expired(row, now_ms):
+                        del pending[row.iid]
+                        continue
+                    row.receipts = receipts
                     recheck.append(row.utterance)
                     self.waiter_rechecks[row.iid] = (row, outcome['reason'])
                 else:

@@ -22,7 +22,7 @@ from .jev_combined import (COMPACT_DIRECT, can_stream_reply, combined_instructio
 from .jev_errors import JEVStaleError, failure_details
 from .interaction import (current_place_question, explicit_person_review, remember_previous,
                           requires_visual_grounding, unverified_record_claim)
-from jshi.situation.place_read import room_recall_request
+from jshi.situation.place_read import room_recall_kind
 
 
 def short_reply_people_allowed(short, items, *, allow_unknown=False):
@@ -248,7 +248,7 @@ def unlisted_people_unknown(data, schema, batch=None):
             else:
                 row_allowed = allowed
             if item['person'] not in row_allowed:
-                item = {k: v for k, v in item.items() if k not in {'score_override', 'independent_basis'}}
+                item = {k: v for k, v in item.items() if k not in {'score_override', 'independent_basis', 'media_playback'}}
                 item.update(person='unknown', certainty='unknown')
                 changed = True
         items.append(item)
@@ -490,6 +490,11 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
     refs.update(re.findall(r'(?<![A-Za-z0-9_])E\d+(?![A-Za-z0-9_])', snapshot['scene']))
     refs.discard(None)
     schema = entry_schema(thin, refs, why_limit=160 if mode == 'split' else 120)
+    if chat_mode and any(row.get('source') == 'voice' for row in batch):
+        schema['properties']['items']['items']['properties']['media_playback'] = {
+            'type': 'boolean',
+            'description': '仅明确来自电视、录音等播放设备的原声填true，在why说明节目上下文或同期声画依据，'
+                           'person和certainty填unknown。播放声不归给现场人，不打断、不待答。旁聊、画外说话、读引文或单帧闭嘴均不足以判定。'}
     handoff = handoff_material(delivery)
     # The user finished before this unsolicited visual remark started.
     # Preserve a candidate for validation only; the host still has to confirm
@@ -517,11 +522,11 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         and current_place_question(utterance, names_in_scene))
     place_lookup = asking_place and not (place_confirmed(field) if mode == 'combined' else
                                          field.get('现场清晰度', '').startswith('地点：已确认'))
-    history_refs = {f'I{r["n"]}' for r in batch if r.get('source') != 'visual_environment'
-                    and room_recall_request(r.get('text'))}
+    history_refs = {f'I{r["n"]}': kind for r in batch if r.get('source') != 'visual_environment'
+                    and (kind := room_recall_kind(r.get('text')))}
     if history_refs:
         # A room name alone cannot answer questions about earlier visits.
-        place_refs = history_refs | (place_refs if place_lookup else set())
+        place_refs = history_refs.keys() | (place_refs if place_lookup else set())
         place_lookup = True
     followup_refs = {f'I{r["n"]}' for r in batch if r.get('source') != 'visual_environment'
                      and remember_previous(r.get('text'))}
@@ -721,15 +726,15 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                     speaking = isinstance(candidate, str) and bool(candidate.strip())
                     cards = handoff.get('在途慢思考', {})
                     target, coverage = data.get('work_target'), data.get('work_coverage')
-                    if (speaking and isinstance(target, str) and target in cards and isinstance(coverage, dict)
-                            and coverage.keys() == cards.keys() and all(isinstance(v, dict) and
-                                v.get('scope') == ('partial' if k == target else 'none') for k, v in coverage.items())
-                            and isinstance(coverage[target].get('remaining'), str)
-                            and 0 < len(coverage[target]['remaining'].strip()) <= 160
-                            and isinstance(data.get('work_updates'), dict) and data['work_updates'].get(target) == 'revise'
-                            and isinstance(data.get('work_links'), dict) and target in data['work_links'].values()):
-                        # A linked revision can proceed without the optional front reply.
-                        # Never mark any part delivered or discard the requested revision.
+                    # One owner for the answer. A revision goes to main. Only a
+                    # separately accounted waiting acknowledgement can precede it.
+                    # Discarding a draft never completes or redirects the old work.
+                    if (speaking and isinstance(target, str) and target in cards
+                            and (detail.get('route') == 'self_reply' or not coverage
+                                 or isinstance(coverage, dict) and isinstance(coverage.get(target), dict)
+                                 and coverage[target].get('scope') == 'partial')):
+                        if detail.get('route') == 'main':
+                            record['discarded_waiting_reply'] = '续修事项缺少有效的答复覆盖说明'
                         detail = {**detail, 'route':'main', 'reply':'', 'waiting_reply':''}
                         data = {**data, detail_key:detail, 'work_coverage':{}}
                         record['normalization'] = 'linked_revision_deferred_to_main'
@@ -814,8 +819,9 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                     original_route = data
                     if (chat_mode and data.get('route') == 'wait' and detail is None
                             and not overlap and all(r.get('source') != 'visual_environment' for r in batch)):
-                        before = snapshot['state'].get('expression_under_review', {}).get('before_playback', ())
-                        data, resolved = reconcile_wait(data, handoff, input_refs, before=before)
+                        expression = snapshot['state'].get('expression_under_review', {})
+                        data, resolved = reconcile_wait(data, handoff, input_refs,
+                            before=expression.get('before_playback', ()), playing_work=expression.get('work'))
                         if resolved:
                             record['normalization'] = resolved
                     links, pending = data.get('work_links'), data.get('pending_refs')
@@ -934,6 +940,17 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             validate(data, validation_schema)
             if stage == 'voice_jev_handoff' and data['recall_memory'] != bool(data['recall_query'].strip()):
                 raise ValueError('交接的记忆需求与检索意图不一致')
+            # A playback source is per utterance. It can veto automatic
+            # attribution, never reassign someone or suppress a mixed batch.
+            if stage in {'voice_jev', 'voice_jev_entry'}:
+                for item in data['items']:
+                    if item.get('media_playback'):
+                        ref = f"I{item['i']}"
+                        linked = data.get('work_links')
+                        if (item['person'] != 'unknown' or item['certainty'] != 'unknown'
+                                or ref in data['process_refs'] or ref in data['pending_refs']
+                                or isinstance(linked, dict) and ref in linked):
+                            item.pop('media_playback')
             verdict = (data.get('participation') or {}).get('verdict')
             if (verdict == 'continue' and data.get('interaction') == 'direct'
                     and data.get('control') == 'redirect' and data.get('route') == 'prepare'
@@ -1234,7 +1251,8 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             stages[-1]['waiting_offer'] = {
                 'allowed': wait.get('allowed') is True, 'level': level,
                 'expected_seconds': budget.get('expected_seconds'), 'max_chars': budget.get('max_chars'),
-                'proposed': bool(preparation and preparation.get('waiting_reply', '').strip())}
+                'proposed': bool(stages[-1].get('discarded_waiting_reply') or
+                                 preparation and preparation.get('waiting_reply', '').strip())}
         reviewed_expression = ''
         if isinstance(preparation, dict) and entry['route'] == 'prepare':
             text_field = 'reply' if preparation.get('route') == 'self_reply' else 'waiting_reply'
@@ -1319,6 +1337,18 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                 reviewed_expression = '好，下次再聊。'
                 preparation = expand_preparation({'route': 'self_reply', 'reply': reviewed_expression})
                 stages[-1]['deferred_question_ack'] = True
+        # A correction can retire the old audio without ending the conversation.
+        # Route it through the usual turn-taking checks before publishing any stop.
+        playback = snapshot['state'].get('state')
+        if (chat_mode and entry['route'] == 'wait' and entry['control'] == 'stop'
+                and entry['utterance_complete'] == 'incomplete' and not entry['process_refs']
+                and entry['pending_refs']):
+            if entry['interaction'] == 'direct' and entry['participation']['verdict'] == 'continue':
+                entry['control'] = 'redirect'
+                stages[-1]['participation_control'] = 'redirect_wait'
+            elif playback in {'stopped', 'completed', 'idle'} and entry['interaction'] == 'uncertain':
+                entry.update(control='keep', route='background', pending_refs=[])
+                stages[-1]['participation_control'] = 'idle_background'
         # Playback control has its own validity boundary. A downstream routing
         # contradiction must not swallow a valid stop grounded in this batch.
         handoff_wait = entry['control'] == 'redirect' and entry['route'] == 'wait'
@@ -1360,10 +1390,33 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         route, control = entry['route'], entry['control']
         if route == 'wait' and control == 'redirect':
             before = snapshot['state'].get('expression_under_review', {}).get('before_playback', ())
-            playback = snapshot['state'].get('state')
+            # The speaker can finish a short interjection while taking the
+            # floor. Do not turn the conflicting completion signal into a
+            # resume or an answer. Retain the explicit yield and listen.
+            if (chat_mode and playback == 'paused' and not handoff.get('在途慢思考')
+                    and entry['participation']['verdict'] == 'continue' and entry['interaction'] == 'direct'
+                    and entry['utterance_complete'] == 'complete' and not overlap
+                    and len(batch) == 1 and batch[0].get('source') == 'voice'
+                    and not process and pending == input_refs and pending[0] in entry['decision_refs']
+                    and pending[0] not in before):
+                entry['utterance_complete'] = 'uncertain'
+                stages.append({'stage': 'playback_control', 'status': 'normalized', 'mode': mode,
+                               'reason': '暂停中明确让话并等后文，完整度矛盾，保留原话待续'})
             grounded_wait = (entry['interaction'] == 'direct' and entry['utterance_complete'] != 'complete'
                              and not process and bool(set(pending) & current_refs & set(entry['decision_refs'])))
-            if grounded_wait and (playback in {'completed', 'idle'}
+            # The previous answer has already finished. Only redirect a complete,
+            # independently grounded continuation, never an ambiguous interruption.
+            if (chat_mode and playback == 'completed' and not overlap and not handoff.get('在途慢思考')
+                    and entry['interaction'] == 'direct' and entry['participation']['verdict'] == 'continue'
+                    and entry['utterance_complete'] == 'complete' and not process and pending == input_refs
+                    and set(pending) <= set(entry['decision_refs']) and not set(before).intersection(pending)
+                    and (snapshot['state'].get('interaction_origin') or observed)
+                    and all(r.get('source') == 'voice' for r in batch)):
+                control, route, process, pending = 'keep', 'prepare', pending, ()
+                entry.update(control=control, route=route, process_refs=list(process), pending_refs=[])
+                stages.append({'stage': 'playback_control', 'status': 'normalized', 'mode': mode,
+                               'reason': '原表达已结束，完整直接发言转为正常处理'})
+            elif grounded_wait and (playback in {'completed', 'idle', 'stopped'}
                                   or playback == 'thinking'
                                   and all(v in ('keep', 'hold') for v in updates.values())):
                 control = 'keep'
@@ -1596,6 +1649,8 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                                'model': result.model, 'ms': result.elapsed_ms, 'answers': dict(result.answers)})
                 if not current(): raise JEVStaleError('JEV准备返回已失效')
                 preparation = decode_prepare(result, config['entry_thresholds'][config['provider']]['address'])
+                if target and preparation['route'] == 'self_reply':
+                    preparation['route'] = 'main'
                 if preparation['route'] == 'self_reply' and not (recall_place or needs_context_review):
                     chosen = [i for i in accepted.items if f'I{i.n}' in selected]
                     short = snapshot['short_chat']
@@ -1623,15 +1678,15 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             preparation = expand_preparation({'route': 'main', 'level': 1})
         if preparation is None:
             return silent_handoff('入口已选定交接原话，本轮未取得可直接采用的回应或材料选择')
-        if (review_claim or unverified_record_claim(preparation.get('reply'))
-                or unverified_record_claim(preparation.get('waiting_reply'))):
+        if not needs_context_review and (review_claim or unverified_record_claim(preparation.get('reply'))
+                                         or unverified_record_claim(preparation.get('waiting_reply'))):
             # Keep the model's query when supplied. With no query, main already
             # uses the selected original utterance, never the rejected claim.
             preparation = {**preparation, 'route':'main', 'reply':'', 'waiting_reply':'',
                            'level':min(preparation['level'], 2),
                            'recall_memory':complete_direct or preparation['recall_memory']}
             stages.append({'stage':'record_claim', 'mode':mode, 'status':'normalized',
-                           'reason':'快答无权断言检索结果，交主认知核对原问题'})
+                           'reason':'快答没有检索或保存回执，交主认知核对原问题'})
         if needs_context_review:
             preparation = {**preparation, 'route': 'main', 'reply': '', 'waiting_reply': '', 'level': 1}
             if person_review_refs.intersection(process):
@@ -1640,11 +1695,16 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
             if followup_refs.intersection(process):
                 stages.append({'stage': 'context_review', 'mode': mode, 'status': 'accepted',
                                'reason': '记住的对象省略，交主认知核对前文和刚才所见'})
-        if recall_place and (preparation['route'] == 'self_reply' or not preparation['recall_memory'] or (snapshot['availability']['image_available'] and preparation['main_image'] != 'include')):
+        room_contents = any(history_refs.get(ref) == 'contents' for ref in process)
+        if recall_place and (preparation['route'] == 'self_reply' or not preparation['recall_memory']
+                             or (room_contents and not preparation['recall_query'].strip())
+                             or (snapshot['availability']['image_available'] and preparation['main_image'] != 'include')):
+            fallback_query = ('这个房间以前见过或介绍过的陈设、物品和布局' if room_contents
+                              else '当前场所的名称、以往确认的地点和可核对的环境特征')
             preparation = {**preparation, 'route': 'main', 'reply': '', 'recall_memory': True,
                            'main_image': 'include' if snapshot['availability']['image_available'] else preparation['main_image'],
                            'recall_query': preparation['recall_query'] if preparation['recall_memory']
-                           and preparation['recall_query'].strip() else '当前场所的名称、以往确认的地点和可核对的环境特征'}
+                           and preparation['recall_query'].strip() else fallback_query}
             stages.append({'stage': 'place_recall', 'mode': mode, 'status': 'normalized',
                            'reason': '当前地点待核或询问房间过往，交主认知核对地点经验'})
         if needs_visual_check and not jev_saw_image and (preparation['route'] == 'self_reply' or (snapshot['availability']['image_available'] and preparation['main_image'] != 'include')):
