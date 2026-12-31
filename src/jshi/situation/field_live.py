@@ -276,6 +276,8 @@ def sync_person_from_organizer(db, subject: str, session: str, fact: dict, stamp
     binding = json.loads(fact.get('track_binding') or 'null') or {}
     segment = binding.get('segment') or {}
     sid = segment_key(segment)
+    disputed = bool(segment.get('identity_pending') or segment.get('conflict') or binding.get('alternatives'))
+    # A speaker disagreement does not withdraw an independently verified face.
     oid = '' if segment.get('identity_pending') else _binding_owner(binding)
     name = _saved_visual_identity(fact) or (fact.get('owner') or '').strip()
     # Prefer the verified ID, otherwise match the very same observed interval.
@@ -285,12 +287,18 @@ def sync_person_from_organizer(db, subject: str, session: str, fact: dict, stamp
         _adopt_segment_fact(db, person, sid, stamp)
     if not oid:
         match = db.execute("""select * from field_live_people where subject=? and session=?
-                              and (segment_key=? or fact_id=?) order by segment_key=? desc limit 1""",
-                           (subject, session, sid, fact.get('id'), sid)).fetchone()
-        if not match and name and not sid and not binding:
+                              and (segment_key=? or (fact_id=? and ? is null))
+                              and (object_id='' or not ?)
+                              order by track_key is not null desc, roles_at desc limit 1""",
+                           (subject, session, sid, fact.get('id'), sid, disputed)).fetchone()
+        if not match and name and not binding:
+            # A legacy role-only update can describe the one visible named
+            # track, never turn an off-screen namesake into that face.
             named = db.execute("""select * from field_live_people where subject=? and session=?
                                   and label=? and object_id!='' limit 2""", (subject, session, name)).fetchall()
-            match = named[0] if len(named) == 1 else None
+            if (len(named) == 1 and named[0]['track_key'] and named[0]['presence'] == '可见'
+                    and named[0]['presence_at'] and 0 <= named[0]['presence_at'] - stamp <= VISIBLE_SECONDS):
+                match = named[0]
         key = f"fact:{fact['id']}" if fact.get('id') else f'name:{name}'
         person = dict(match) if match else _person(db, subject, session, key)
     if not fact.get('active', 1):
@@ -305,6 +313,14 @@ def sync_person_from_organizer(db, subject: str, session: str, fact: dict, stamp
             db.execute("delete from field_live_people where subject=? and session=? and person_key=?",
                        (subject, session, person['person_key']))
         return True
+    if fact.get('id') and (oid or person.get('track_key')):
+        # A previous organizer pass may have projected this very fact
+        # without a segment. Retire only its placeholder, never another
+        # measurement or a speaker whose display label happens to agree.
+        db.execute('''delete from field_live_people where subject=? and session=?
+                      and person_key=? and fact_id=? and object_id='' and track_key is null
+                      and spoken_at is null and observed_at<=?''',
+                   (subject, session, f"fact:{fact['id']}", fact['id'], stamp))
     presence = details.get('在场') or '可见'
     source_at = segment.get('to') if presence == '可见' else None
     measured_at = min(source_at, stamp) if source_at is not None else stamp
@@ -317,7 +333,7 @@ def sync_person_from_organizer(db, subject: str, session: str, fact: dict, stamp
                 person['spoken_at'] = None
         person.update(presence=presence, presence_at=measured_at, segment_key=sid)
     if not person.get('object_id') and measured_at >= (person.get('identity_at') or 0):
-        confirmed = bool(oid or _saved_visual_identity(fact))
+        confirmed = bool(oid or (not disputed and binding.get('state') != '待核' and _saved_visual_identity(fact)))
         if confirmed or not person.get('track_key'):
             person.update(object_id=oid, label=_label(name, oid) or _UNKNOWN_PERSON, identity_at=measured_at,
                           confidence='已确认' if confirmed else '待核')

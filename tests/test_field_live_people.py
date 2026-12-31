@@ -180,3 +180,57 @@ def test_camera_downgrade_survives_late_organizer(tmp_path):
         view = journal.view(journal.snapshot(db, 'stone', 'visit'), 2000)
     assert '1人待核' in view['现场清晰度'] and '小林' not in view['现场清晰度']
     assert not view['现场人物']
+
+
+def test_rebinding_fact_retires_only_its_own_placeholder(db):
+    # The organizer briefly loses the interval while retaining an old name.
+    # Next pass identifies the same fact on track 25, in the same frame.
+    fact = {'kind': '人物现况', 'id': 1132, 'owner': 'lux',
+            'details': '{"在场":"可见","视觉身份":{"状态":"已确认","称呼":"lux"}}',
+            'track_binding': '{"state":"待核","segment":null}'}
+    live.sync_person_from_organizer(db, 's', 'visit', fact, 10)
+    placeholder, = people(db, 10)
+    assert not placeholder['object_id'] and placeholder['confidence'] == '待核'
+    # A different person with an identical display name is not involved.
+    track(db, 10, number=2, oid='OBJ-other')
+    live.note_speaker(db, 's', 'visit', 10, 'OBJ-lux', 'lux')
+    bound = dict(fact, track_binding=json.dumps({
+        'state': '本段对应', 'segment': {'run': 'r', 'track': 25, 'start': 4, 'to': 10,
+                                      'confirmed_owner': 'OBJ-lux'}}))
+    live.sync_person_from_organizer(db, 's', 'visit', bound, 10)
+    now = {p['person_key']: p for p in people(db, 10)}
+    assert set(now) == {'OBJ-lux', 'OBJ-other'}
+    assert now['OBJ-lux']['fact_id'] == 1132 and now['OBJ-lux']['speaking']
+    assert not now['OBJ-other']['fact_id']
+    track(db, 12, number=25, present=False)
+    assert [p['person_key'] for p in people(db, 13) if p['presence'] == '可见'] == ['OBJ-other']
+
+
+def test_downgraded_fact_does_not_make_a_speaker_visible_again(db):
+    live.note_speaker(db, 's', 'visit', 8, 'OBJ-lux', 'lux')
+    fact = {'kind': '人物现况', 'id': 12, 'owner': 'lux', 'details': '{"在场":"可见"}',
+            'track_binding': '{"visual_owner":"OBJ-lux"}'}
+    live.sync_person_from_organizer(db, 's', 'visit', fact, 9)
+    track(db, 10, present=False)
+    segment = {'run': 'r', 'track': 3, 'start': 11, 'to': 11,
+               'candidate_owner': 'OBJ-lux', 'identity_pending': True}
+    pending = dict(fact, track_binding=json.dumps({'state': '本段对应', 'segment': segment}))
+    live.sync_person_from_organizer(db, 's', 'visit', pending, 11)
+    current, known = people(db, 11)
+    assert current['presence'] == '可见' and not current['object_id']
+    assert current['confidence'] == '待核'
+    assert known['speaking'] and known['presence'] == '暂不可见'
+    assert known['presence_at'] == 10
+
+
+def test_name_alone_cannot_reveal_an_offscreen_speaker_or_move_a_track(db):
+    live.note_speaker(db, 's', 'visit', 7, 'OBJ-lux', 'lux')
+    description = {'kind': '人物现况', 'owner': 'lux', 'id': 1, 'details': '{"在场":"可见"}'}
+    live.sync_person_from_organizer(db, 's', 'visit', description, 8)
+    participants = {p['person_key']: p for p in people(db, 8)}
+    assert participants['OBJ-lux']['presence'] == '暂不可见'
+    assert participants['fact:1']['object_id'] == ''
+    track(db, 10)
+    live.sync_person_from_organizer(db, 's', 'visit', dict(description, id=2), 12)
+    known = next(p for p in people(db, 12) if p['object_id'])
+    assert known['presence_at'] == 10 and not known['fact_id']

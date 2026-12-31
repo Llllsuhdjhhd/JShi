@@ -20,7 +20,9 @@ from .jev_combined import (COMPACT_DIRECT, can_stream_reply, combined_instructio
                            expand_preparation, explicit_deferral, introduction_invitation, place_confirmed,
                            unfinished_selection, related_tasks)
 from .jev_errors import JEVStaleError, failure_details
-from .interaction import current_place_question, explicit_person_review, requires_visual_grounding, unverified_record_claim
+from .interaction import (current_place_question, explicit_person_review, remember_previous,
+                          requires_visual_grounding, unverified_record_claim)
+from jshi.situation.place_read import room_recall_request
 
 
 def short_reply_people_allowed(short, items, *, allow_unknown=False):
@@ -432,7 +434,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         nonlocal speech_claimed
         if mode == 'combined' and (arrival or not can_stream_reply(gate, batch, snapshot, handoff)):
             return
-        if (not place_lookup and not person_review_refs and not unverified_record_claim(text)
+        if (not place_lookup and not review_refs and not unverified_record_claim(text)
                 and (not visual_check_refs or jev_saw_image)
                 and not output_retry_used and not speech_claimed
                 and snapshot['short_chat'].get('allowed') is True and not overlap
@@ -515,8 +517,17 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         and current_place_question(utterance, names_in_scene))
     place_lookup = asking_place and not (place_confirmed(field) if mode == 'combined' else
                                          field.get('现场清晰度', '').startswith('地点：已确认'))
+    history_refs = {f'I{r["n"]}' for r in batch if r.get('source') != 'visual_environment'
+                    and room_recall_request(r.get('text'))}
+    if history_refs:
+        # A room name alone cannot answer questions about earlier visits.
+        place_refs = history_refs | (place_refs if place_lookup else set())
+        place_lookup = True
+    followup_refs = {f'I{r["n"]}' for r in batch if r.get('source') != 'visual_environment'
+                     and remember_previous(r.get('text'))}
     person_review_refs = {f'I{row["n"]}' for row in batch if row.get('source') != 'visual_environment'
                           and explicit_person_review(row.get('text') or '', names_in_scene)}
+    review_refs = person_review_refs | followup_refs
     visual_check_refs = {f'I{row["n"]}' for row in batch if row.get('source') != 'visual_environment'
                          and not (mode == 'combined' and introduction_invitation(utterance))
                          and not (asking_place and not place_lookup and len(batch) == 1)
@@ -742,8 +753,21 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                         data = {**data, 'work_links': {}}
                         links = {}
                         record['normalization'] = 'independent_answer_during_pause'
+                    whole_question = (chat_mode and not overlap and data.get('interaction') == 'direct'
+                                      and data.get('route') == 'prepare' and data.get('utterance_complete') == 'complete'
+                                      and selected == list(input_refs) and not data.get('pending_refs')
+                                      and isinstance(data.get('decision_refs'), list)
+                                      and all(ref in data['decision_refs'] for ref in input_refs)
+                                      and all(r.get('source') != 'visual_environment' for r in batch))
+                    # A redundant target on a held card is not permission to
+                    # revise it. Only detach it when the whole new question has
+                    # already been explicitly assigned to main cognition.
+                    held_target = (whole_question and not speaking and not coverage
+                                   and isinstance(detail, dict) and detail.get('route') == 'main'
+                                   and isinstance(target, str) and target in cards
+                                   and links == dict.fromkeys(input_refs, target))
                     if (chat_mode and data.get('control') == 'keep' and data.get('interaction') == 'direct'
-                            and data.get('route') in ('prepare', 'wait') and data.get('work_target') == ''
+                            and data.get('route') in ('prepare', 'wait') and (target == '' or held_target)
                             and data.get('work_playback') in (None, 'continue')
                             and isinstance(updates, dict) and updates.keys() == cards.keys()
                             and all(value == 'hold' for value in updates.values())
@@ -755,12 +779,27 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                         # A held answer cannot own new speech. Preserve every hold and the
                         # model's selection of complete/pending speech. Defer any expression
                         # so that it cannot cover an ambiguous old goal.
-                        data = {**data, 'work_links': {}, 'work_coverage': {}}
+                        data = {**data, 'work_target': '', 'work_links': {}, 'work_coverage': {}}
                         if speaking:
                             detail = {**detail, 'route': 'main', 'reply': '', 'waiting_reply': ''}
                             data[detail_key] = detail
                             speaking = False
                         record['normalization'] = 'held_links_returned_to_current_input'
+                    # A fast answer cannot settle a subset of the work without
+                    # accounting for the other cards. Keep the explicit pause
+                    # and owner, but send the input to main without a claim.
+                    if (whole_question and speaking and data.get('control') == 'redirect'
+                            and data.get('work_playback') == 'pause' and '待判断的播放状态' in handoff
+                            and target == '' and isinstance(updates, dict) and updates.keys() == cards.keys()
+                            and isinstance(coverage, dict) and coverage and coverage.keys() < cards.keys()
+                            and all(value == ('keep' if card in coverage else 'hold') for card, value in updates.items())
+                            and isinstance(links, dict) and links.keys() == set(input_refs)
+                            and all(isinstance(card, str) and card in coverage for card in links.values())
+                            and all(value == {'scope': 'full'} for value in coverage.values())):
+                        detail = {**detail, 'route': 'main', 'reply': '', 'waiting_reply': ''}
+                        data = {**data, detail_key: detail, 'work_coverage': {}}
+                        record['normalization'] = 'incomplete_coverage_deferred_to_main'
+                        speaking = False
                     if (speaking and cards and isinstance(updates, dict) and updates.keys() == cards.keys()
                             and all(value in ('keep','hold') for value in updates.values())
                             and data.get('work_target') == '' and not data.get('work_links')
@@ -1352,9 +1391,13 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
         recall_place = place_lookup and (complete_direct or
             bool(place_refs.intersection(process)) and route == 'prepare' and control != 'stop'
             and entry['interaction'] == 'direct' and entry['utterance_complete'] == 'complete' and not overlap)
-        review_person = route == 'prepare' and control != 'stop' and bool(person_review_refs.intersection(process))
+        needs_context_review = route == 'prepare' and control != 'stop' and bool(review_refs.intersection(process))
+        if needs_context_review and len(process) == 1 and process[0] in followup_refs:
+            # Preserve the original verdict in model_raw, but don't prime the next
+            # turn with a potentially invented person or a write receipt.
+            entry['decision_reason'] = '本句省略了要记住的对象，需结合此前原话、已播答复和刚才所见核对。'
         review_claim = unverified_record_claim(reviewed_expression)
-        if preparation and (review_person or review_claim or recall_place and preparation['route'] == 'self_reply'):
+        if preparation and (needs_context_review or review_claim or recall_place and preparation['route'] == 'self_reply'):
             # Do this before publishing the entry. The discarded expression
             # cannot settle earlier work or claim its playback slot.
             coverage, reviewed_expression = {}, ''
@@ -1522,7 +1565,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                 stages.append({'stage':stage,'mode':mode,'status':'accepted','route':preparation['route']})
         if (chat_mode and preparation is None and complete_direct and control == 'keep'
                 and not target and not coverage and not work_error and not reviewed_expression
-                and not (recall_place or review_person or review_claim)
+                and not (recall_place or needs_context_review or review_claim)
                 and links and set(process) == links.keys() and all(updates.get(ref) == 'keep' for ref in links.values())
                 and not handoff.get('仍需重新判断的原话')):
             # These utterances already have a named answer in flight. The host
@@ -1553,7 +1596,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                                'model': result.model, 'ms': result.elapsed_ms, 'answers': dict(result.answers)})
                 if not current(): raise JEVStaleError('JEV准备返回已失效')
                 preparation = decode_prepare(result, config['entry_thresholds'][config['provider']]['address'])
-                if preparation['route'] == 'self_reply' and not (recall_place or review_person):
+                if preparation['route'] == 'self_reply' and not (recall_place or needs_context_review):
                     chosen = [i for i in accepted.items if f'I{i.n}' in selected]
                     short = snapshot['short_chat']
                     if not (short.get('allowed') is True and entry['interaction'] == 'direct'
@@ -1574,7 +1617,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                 preparation = None
         if not current():
             raise JEVStaleError('交接主认知时入口材料已失效')
-        if mode == 'combined' and preparation is None and (recall_place or review_person or needs_visual_check):
+        if mode == 'combined' and preparation is None and (recall_place or needs_context_review or needs_visual_check):
             # Do not lose an independently established visual/identity check
             # when the combined model omitted or malformed the handoff.
             preparation = expand_preparation({'route': 'main', 'level': 1})
@@ -1589,16 +1632,21 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
                            'recall_memory':complete_direct or preparation['recall_memory']}
             stages.append({'stage':'record_claim', 'mode':mode, 'status':'normalized',
                            'reason':'快答无权断言检索结果，交主认知核对原问题'})
-        if review_person:
+        if needs_context_review:
             preparation = {**preparation, 'route': 'main', 'reply': '', 'waiting_reply': '', 'level': 1}
-            stages.append({'stage': 'person_review', 'mode': mode, 'status': 'accepted',
-                           'reason': '人物指认或记人请求交主认知核对，保留原说话人归属'})
+            if person_review_refs.intersection(process):
+                stages.append({'stage': 'person_review', 'mode': mode, 'status': 'accepted',
+                               'reason': '人物指认或记人请求交主认知核对，保留原说话人归属'})
+            if followup_refs.intersection(process):
+                stages.append({'stage': 'context_review', 'mode': mode, 'status': 'accepted',
+                               'reason': '记住的对象省略，交主认知核对前文和刚才所见'})
         if recall_place and (preparation['route'] == 'self_reply' or not preparation['recall_memory'] or (snapshot['availability']['image_available'] and preparation['main_image'] != 'include')):
             preparation = {**preparation, 'route': 'main', 'reply': '', 'recall_memory': True,
                            'main_image': 'include' if snapshot['availability']['image_available'] else preparation['main_image'],
-                           'recall_query': '当前场所的名称、以往确认的地点和可核对的环境特征'}
+                           'recall_query': preparation['recall_query'] if preparation['recall_memory']
+                           and preparation['recall_query'].strip() else '当前场所的名称、以往确认的地点和可核对的环境特征'}
             stages.append({'stage': 'place_recall', 'mode': mode, 'status': 'normalized',
-                           'reason': '当前地点尚未确认，交主认知带图核对地点经验'})
+                           'reason': '当前地点待核或询问房间过往，交主认知核对地点经验'})
         if needs_visual_check and not jev_saw_image and (preparation['route'] == 'self_reply' or (snapshot['availability']['image_available'] and preparation['main_image'] != 'include')):
             preparation = {**preparation, 'route': 'main', 'reply': '', 'waiting_reply': '',
                            'main_image': 'include' if snapshot['availability']['image_available'] else preparation['main_image']}

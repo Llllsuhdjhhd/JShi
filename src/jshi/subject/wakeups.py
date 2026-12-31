@@ -1,5 +1,5 @@
 """Coalesced review opportunities, separate from durable task/delivery state."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import monotonic
 import os
 
@@ -161,6 +161,10 @@ class WakeQueue:
                     # Keep the cooldown for the same failed frame (avoid tight
                     # retry loops), but allow a newer snapshot to re-evaluate immediately.
                     self._aborted_contact_snapshot = signal.snapshot or ''
+                    # Urgency authorizes the first look, not an unlimited
+                    # bypass of the cooldown on retries of this same signal.
+                    signal = replace(signal, urgent=False, presence_change=False)
+                    self.next_contact_allowed = now + 12
                 if signal.source == 'timer' and now - self.last_review < self.interval:
                     continue  # A newer human turn/result has already reset this timer.
                 self.pending.setdefault(signal.source, signal)

@@ -128,6 +128,26 @@ def _all_tiny_unaligned_single_voice(groups, segments, row):
     return True
 
 
+def _weak_lead_in(groups, segments):
+    """An anonymous syllable before brief overlap is weak switch evidence."""
+    if (len(groups) != 3 or groups[0][0] is None or groups[1][0] is not None
+            or groups[2][0] is None):
+        return False
+    prefix, unclear, body = (g[1] for g in groups)
+    lead = segments[groups[0][0]]
+    if (lead.voiceprint_id or not lead.speaker_cluster_id
+            or prefix[-1].end_ms - prefix[0].start_ms > 250
+            or _non_punct_len(''.join(groups[0][2])) > 2
+            or body[-1].end_ms - body[0].start_ms < 1000
+            or body[0].start_ms - prefix[-1].end_ms > 350):
+        return False
+    # A punctuation mark may be attached to the following token.
+    boundary = ''.join(groups[0][2] + groups[1][2]) + groups[2][2][0]
+    return (not any(ch in boundary for ch in '。！？.!?')
+            and any(s.overlap and s.start_ms < unclear[-1].end_ms
+                    and s.end_ms > unclear[0].start_ms for s in segments))
+
+
 def align_words(row, segments):
     segments = tuple(segments)
     if not segments:
@@ -200,18 +220,23 @@ def align_words(row, segments):
             return (replace(whole, identity_note=json.dumps(note, ensure_ascii=False)),)
     provider = row.track_id.strip()
     local_voices = {s.speaker_cluster_id or s.track_id for s in segments if not s.overlap}
+    # Treat only this weak prefix as unassigned, never as part of a
+    # recognized person's voice. Retain the original audio and overlap.
+    weak_prefix = len(local_voices) == 2 and _weak_lead_in(groups, segments)
     if (provider and provider not in {'unknown', '-1'}
             and not provider.startswith(('unidentified-', 'pending-', 'overlap-'))
-            and not row.overlap and len(local_voices) == 1
+            and not row.overlap and (len(local_voices) == 1 or weak_prefix)
             and len(groups) >= 2 and any(g[0] is None for g in groups)):
+        uncertain = ([[first, groups[1][1][-1].end_ms]] if weak_prefix else
+                     [[g[1][0].start_ms, g[1][-1].end_ms] for g in groups if g[0] is None])
+        prefix = weak_prefix or groups[0][0] is None
         note = {'reason': '局部字词本地归属不明，未见明确换人，沿用ASR分组保留原句；不据此确认人物',
                 'person_scope': 'unaligned_cloud_span',
-                'grouping_basis': ('provider_single_local_uncertain_prefix' if groups[0][0] is None
+                'grouping_basis': ('provider_single_local_uncertain_prefix' if prefix
                                    else 'provider_single_local_uncertain_span'),
                 'preserve_utterance': True,
-                'local_uncertain_ranges': [[g[1][0].start_ms, g[1][-1].end_ms] for g in groups if g[0] is None],
-                **({'local_uncertain_prefix_ms': [groups[0][1][0].start_ms, groups[0][1][-1].end_ms]}
-                   if groups[0][0] is None else {}),
+                'local_uncertain_ranges': uncertain,
+                **({'local_uncertain_prefix_ms': uncertain[0]} if prefix else {}),
                 'local_overlap_ranges': [[s.start_ms, s.end_ms] for s in segments if s.overlap]}
         return (replace(row, voiceprint_id='', confidence=None, speaker_cluster_id='',
                         identity_uncertain=True, identity_tentative=False,

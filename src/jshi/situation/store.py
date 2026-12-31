@@ -328,7 +328,8 @@ class SituationStore:
         return context, visible, state
 
     def current(self, subject_id, session_id='', *, people=(), places=(), field_chars=budget.FIELD_CHARS,
-                review_chars=budget.REVIEW_CHARS, interaction_frame=None, visual_initiative=False, evidence_refs=()):
+                review_chars=budget.REVIEW_CHARS, interaction_frame=None, visual_initiative=False,
+                evidence_refs=(), room_history=False):
         """Read the full write baseline and its budgeted model view in one transaction."""
         with self._transaction() as c:
             head = self._head(c, subject_id)
@@ -394,12 +395,14 @@ class SituationStore:
                     if match:
                         matched_frame, observed = match
                 witness = None
+                candidates = None
                 if observed.get('tentative') and not observed.get('held'):
                     # A visual match can retrieve a place's history only while
                     # an independent reference is still eligible. Never let
                     # the matched image serve as its own historical witness.
                     from .place_view_audit import references
-                    witness = next((v for v in references(c, subject_id, profile=observed['room'])
+                    candidates = list(references(c, subject_id, profile=observed['room']))
+                    witness = next((v for v in candidates
                                     if v['profile'] == observed['room'] and not v['reasons']
                                     and v['frame'] != matched_frame), None)
                     if not witness:
@@ -420,6 +423,16 @@ class SituationStore:
                     live['match_invalid'] = True
                 if room:
                     anchors.append(('place', room))
+                    if (room_history and latest and live and live['room_anchor'] == room
+                            and live['segment_id'] == segment['id'] and not live.get('match_invalid')
+                            and not visit.get('conflict') and (recent or live['location_status'] == '已确认')):
+                        from .place_read import past_room_views
+                        from .place_view_audit import references
+                        if candidates is None:
+                            candidates = references(c, subject_id, profile=live['room_id'])
+                        history = past_room_views(c, subject_id, candidates, latest, live['room_id'])
+                        if history:
+                            environment['field_state']['past_room_views'] = history
                     if (recent and witness and witness['grounded'] and not witness['name']
                             and not live['room_name'] and witness['profile'] == live['room_id']
                             and witness['category'] == live['room_category'] and witness['parent'] == live['home_id']):

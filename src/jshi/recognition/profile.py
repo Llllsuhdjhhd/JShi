@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -304,29 +304,19 @@ class ObjectProfileRepository:
         if not object_id or not text or kind not in {"calls_subject", "called_by_others"}:
             return
         now = utc_now().isoformat()
-        with self._connect() as connection:
-            row = connection.execute(
-                "SELECT count FROM object_terms WHERE object_id = ? AND kind = ? AND text = ?",
-                (object_id, kind, text),
-            ).fetchone()
-            if row is None:
-                connection.execute(
-                    """
-                    INSERT INTO object_terms
-                    (object_id, kind, text, count, first_seen, last_seen, source_input_id)
-                    VALUES (?, ?, ?, 1, ?, ?, ?)
-                    """,
-                    (object_id, kind, text, now, now, source_input_id),
-                )
-            else:
-                connection.execute(
-                    """
-                    UPDATE object_terms
-                    SET count = ?, last_seen = ?, source_input_id = ?
-                    WHERE object_id = ? AND kind = ? AND text = ?
-                    """,
-                    (int(row["count"]) + 1, now, source_input_id, object_id, kind, text),
-                )
+        # Concurrent inputs can note the same term. Increment under one write lock.
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                """
+                INSERT INTO object_terms
+                (object_id, kind, text, count, first_seen, last_seen, source_input_id)
+                VALUES (?, ?, ?, 1, ?, ?, ?)
+                ON CONFLICT(object_id, kind, text) DO UPDATE SET
+                    count=object_terms.count+1, last_seen=excluded.last_seen,
+                    source_input_id=excluded.source_input_id
+                """,
+                (object_id, kind, text, now, now, source_input_id),
+            )
 
     def terms_of(self, object_id: str, kind: str, limit: int = 5) -> tuple[str, ...]:
         with self._connect() as connection:

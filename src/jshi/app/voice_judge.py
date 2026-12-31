@@ -1485,7 +1485,7 @@ class VoiceJudgmentMixin:
                          or result.model_error or result.routing_error)):
             from .voice_receipts import WatchRefs
             key = claim['turn_key'] if early_handled else attempt.prompt_activity_id
-            self._watch_turns[key] = WatchRefs(speech_refs, updates, late=early_handled,
+            self._watch_turns[key] = WatchRefs(speech_refs, updates, late=early_handled, conversational=True,
                                                port=judgment.situation.organizer)
         if early_handled:
             self._early_claim = None

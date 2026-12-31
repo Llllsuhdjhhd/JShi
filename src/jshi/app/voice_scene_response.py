@@ -19,9 +19,9 @@ _CONVERSATION_SOURCES = {'microphone', 'voice', 'text', 'web_text'}
 
 
 def _scene_cue(field, wake_context, *, initial=False):
-    # A chosen field question may reuse a snapshot whose original initiative
+    # A chosen question or watch may reuse a snapshot whose original initiative
     # was already handled. Drop the generic review_reason preface, if present.
-    marker = '【环境场待回应处境问题】{'
+    marker = ('【环境场待回应处境问题】{', '【留心事项条件已成熟】{')
     context = wake_context or ''
     question = context if context.startswith(marker) else context.partition('\n')[2]
     if question.startswith(marker):
@@ -507,6 +507,7 @@ class VoiceSceneResponseMixin:
             work = self.slow_work.revision_for(reviewed)
             if work and epoch == self.epoch and not self.closed:
                 work.revision_paused = True
+                work.held_since = work.held_since or monotonic()
                 work.reason = '依据的画面已过期，等待新的现场材料核对此事'
                 self._queue_remaining_work(work)
             return True, ResponsePlan('wait'), envelope
@@ -705,7 +706,9 @@ class VoiceSceneResponseMixin:
             decisions = []
             assignments = []
             proofs = []
-            options = {'on_work': lambda *decision: decisions.append(decision),
+            failures = []
+            options = {'on_failure': failures.append,
+                       'on_work': lambda *decision: decisions.append(decision),
                        'on_assignment': lambda *value: assignments.append(value)} if isinstance(gate, VoiceJEV) else {}
             # Keep playback decisions on their existing low-latency path. The dedicated
             # reviewer opens the two crops locally, never as general conversation media.
@@ -783,7 +786,8 @@ class VoiceSceneResponseMixin:
             observations = material.get('可核对的当前观察', {}) if current else {}
             if not decisions and (cards or isinstance(gate, VoiceJEV) and plan is None):
                 self.record('visual_review_inconclusive', {'input_id': envelope.input_id,
-                            'reason': '本次未取得可以交付的有效判断'})
+                            'watch_id': watch_id,
+                            'reason': failures[-1] if failures else '本次未取得可以交付的有效判断'})
                 if cards:
                     # An invalid review cannot decide what happens to a conversation.
                     hold_updates = {ref: 'hold' for ref in cards if ref not in protected}
@@ -808,8 +812,11 @@ class VoiceSceneResponseMixin:
                 playback_choice = ''
             if playback_choice == 'pause' and playback.get('state') == 'paused':
                 playback_choice = ''
+            # Maintaining an unrelated hold is not a fresh interruption. Do
+            # not overwrite the reason for waiting with a visual encounter.
+            unchanged_holds = {ref for ref in held if updates.get(ref) == 'hold' and ref not in coverage}
             interrupt = (playback_choice in {'pause', 'stop'} or
-                         any(updates.get(ref) in {'hold', 'revise', 'end'} for ref in protected))
+                         any(updates.get(ref) in {'hold', 'revise', 'end'} for ref in protected - unchanged_holds))
             if interrupt and effect != 'interrupt':
                 self.record('visual_interrupt_rejected', {
                     'input_id': envelope.input_id, 'reply_id': playback.get('reply_id'),
@@ -831,7 +838,9 @@ class VoiceSceneResponseMixin:
             reason = (plan.reason if plan else '') or material.get('观察到的互动') or material.get('关注线索') or ''
             cue = _scene_cue(observation.get('field') or {}, envelope.wake_context)
             claim = 'jev-' + envelope.input_id if coverage and plan and plan.verbal_text() else None
-            if not await settle(updates, reason, links={envelope.input_id: links['V1']} if 'V1' in links else {},
+            changed = {ref: action for ref, action in updates.items() if ref not in unchanged_holds}
+            if not await settle(changed, reason, clear_missing=bool(unchanged_holds),
+                                links={envelope.input_id: links['V1']} if 'V1' in links else {},
                                 inputs={envelope.input_id: ('现场', cue)}, coverage=coverage if claim else {},
                                 claim_id=claim, work_target=target, visual_interrupt=interrupt_proof):
                 return True, ResponsePlan('wait'), envelope

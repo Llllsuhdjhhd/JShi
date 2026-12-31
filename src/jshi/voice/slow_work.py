@@ -471,7 +471,9 @@ class SlowWork:
                 work.phase = '新版待重新核对' if work.revision_paused else '已登记修订，等待新版'
             if work.disposition != 'revise' or action in ('revise', 'end'):
                 work.disposition = action
-                work.held_since = (work.held_since or monotonic()) if action == 'hold' else None
+            # A suspended replacement is still 'revise' to prevent the old
+            # answer being played. Age its hold just like an ordinary answer.
+            work.held_since = (work.held_since or monotonic()) if action == 'hold' else None
             if action == 'revise':
                 self._revoke_coverage(work)
                 work.revision_reason = work.reason
@@ -559,7 +561,8 @@ class SlowWork:
         work.remaining = '向仍在等答的人交代原问题的结果，已有交付按受话人保留。'
         work.revision_paused = work.disposition == 'hold'
         work.disposition = work.last_decision = 'revise'
-        work.held_since = None
+        if not work.revision_paused:
+            work.held_since = None
         work.revision_reason = work.reason = work.remaining
         work.revised_by = work.reply_waiters or tuple(work.waiters)
         work.phase = '部分受话人已得到答复，等待续办'
@@ -624,7 +627,8 @@ class SlowWork:
             work.needs_coverage_review = True
             work.revision_paused = work.disposition == 'hold' and work.last_review > claim.review
             work.disposition = work.last_decision = 'revise'
-            work.held_since = None
+            if not work.revision_paused:
+                work.held_since = None
             work.revised_by = claim.sources
             work.revision_reason = work.reason = work.remaining
             work.revision_review = claim.review
@@ -646,8 +650,13 @@ class SlowWork:
         now = monotonic() if now is None else now
         expired = []
         for work in list(self.current.values()):
-            if (not work.closed and work.disposition == 'hold' and not work.pending
-                    and (now - (work.held_since or work.created_at)) >= max_hold_s):
+            if work.closed or work.pending or work.coverage:
+                continue
+            if work.disposition == 'hold' or (work.disposition == 'revise' and work.revision_paused):
+                if work.held_since is None:
+                    work.held_since = now
+                if now - work.held_since < max_hold_s:
+                    continue
                 work.closed = True
                 work.phase = '旧暂放事项已过期自动关闭'
                 expired.append(work)

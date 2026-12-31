@@ -133,6 +133,33 @@ def _originals(db, subject, view, selected):
         yield r
 
 
+def _extra_witness(db, subject, view, rows, ref, overlaps):
+    """Use the pixels of a tentative observation, never the guess as proof.
+
+    A recognizer can run before the conversation worker, leaving just one
+    unassigned witness. A second shot must align directly with both the new
+    angle and the same first-hand historical reference. Never relearn it.
+    """
+    seen = {r['hash'] for r in rows.values()} | {ref['hash']}
+    for row in db.execute("""select o.*,i.meta,f.hash from field_place_observations o
+            join field_inputs i on i.subject=o.subject and i.id=o.input_id
+            join field_frames f on f.subject=o.subject and f.frame=o.frame
+            join field_place_assignments a on a.revision=(select max(revision)
+                from field_place_assignments where subject=o.subject and input_id=o.input_id)
+            where o.subject=? and o.segment=? and o.source='慢看' and o.original<>''
+              and o.capture=? and o.stream=? and o.captured between ? and ?
+              and a.tentative=1 and a.reason='原图复认' and a.profile=?
+            order by o.captured desc limit 6""",
+            (subject, view['segment'], view['capture'], view['stream'], view['captured']-resolution.HORIZON,
+             view['captured']-1.5, ref['profile'])):
+        if (row['hash'] in seen or not independent_view(row['source'], row['frame'], json.loads(row['meta']))
+                or segments.frame_status(db, subject, row['frame'], -1) != 'tentative'
+                or not _continuous(db, subject, view, row['captured'])):
+            continue
+        if overlaps(row, ref) and overlaps(row, view):
+            return row
+
+
 def prepare(db, subject, view, selected):
     """Bound geometry to the statement, never run an all-pairs search or grow recursively."""
     target = view['input_id']
@@ -183,12 +210,18 @@ def prepare(db, subject, view, selected):
         if len(hits) == 1:
             room, keys = next(iter(hits.items()))
             ref = history[room]
+            extra = None
             if any(r['hash']==ref['hash'] for other,r in history.items() if other!=room):
                 proof.conflict = True
-            elif len(keys) >= 2:
+            elif len(keys) == 1:
+                extra = _extra_witness(db, subject, view, rows, ref, overlaps)
+                if extra:
+                    proof.bridge = (extra['input_id'],)
+                    proof.states[extra['input_id']] = _state(db, subject, extra)
+            if not proof.conflict and (len(keys) >= 2 or extra):
                 proof.existing = (room,ref['input_id'])
                 proof.states[ref['input_id']] = _state(db,subject,ref)
-                proof.bridge = tuple(dict.fromkeys(k for i in keys for k in (*witnesses[i],i) if k!=target))
+                proof.bridge += tuple(dict.fromkeys(k for i in keys for k in (*witnesses[i],i) if k!=target))
                 proof.additions.update({i:(ref['input_id'],*witnesses[i]) for i in keys if i!=target})
         elif hits:
             proof.conflict = True
@@ -230,8 +263,15 @@ def verify(db, subject, view, proof):
             raise ValueError(resolution.UNCERTAIN)
         if proof.existing and ident == proof.existing[1]:
             continue
-        if (segments.frame_status(db,subject,row['frame'],-1)!='legacy'
-                or not _continuous(db,subject,view,row['captured'])):
+        status = segments.frame_status(db, subject, row['frame'], -1)
+        if status == 'tentative' and ident in proof.bridge:
+            owner = segments.owner(db, subject, ident)
+            if (owner['held'] or not owner['tentative'] or owner['room'] != proof.existing[0]
+                    or row['segment'] != view['segment']):
+                raise ValueError(resolution.UNCERTAIN)
+        elif status != 'legacy':
+            raise ValueError(resolution.UNCERTAIN)
+        if not _continuous(db, subject, view, row['captured']):
             raise ValueError(resolution.UNCERTAIN)
 
 

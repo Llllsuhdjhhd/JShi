@@ -91,6 +91,16 @@ _INTRODUCTION = re.compile(
     r'(?!很|太|有点|不|这么|那么|什么|怎么|一个)(?:[\u3400-\u9fff]{2,4}|[A-Za-z]{2,24})')
 
 
+_REMEMBER_PREVIOUS = re.compile(
+    r'(?:那|嗯|请|麻烦|你|您|一定|给我|帮我|要|得)*记住(?:了?吗|啊|吧|哦|好吗)?'
+    r'(?:(?:下次|以后)(?:我)?(?:再)?问你(?:时|的时候)?我{0,2}(?:希望)?你(?:要|一定|还|能)*(?:记得|记住)(?:啊|哦|呀|了)?)?')
+
+
+def remember_previous(text):
+    """An omitted referent needs the preceding exchange, not a guessed memory write."""
+    return bool(_REMEMBER_PREVIOUS.fullmatch(re.sub(r'[，。！？、,.!?\s]', '', text or '')))
+
+
 def explicit_person_review(text, names=()):
     """Hold speculative speech for standalone introductions and requests to remember.
 

@@ -522,11 +522,11 @@ class FieldInbox:
     def complete_watch_speech(self, subject, session, reply_id, note):
         return self.settle_watch_speech(subject, session, reply_id, None, note)
 
-    def settle_watch_speech(self, subject, session, reply_id, confirmed_ids, note=''):
+    def settle_watch_speech(self, subject, session, reply_id, confirmed_ids, note='', *, prompted_ids=()):
         with self.store._transaction(write=True) as db:
             ts = time()
             changed = field_watches.complete_speech(
-                db, subject, session, reply_id, note, confirmed_ids=confirmed_ids, now=ts)
+                db, subject, session, reply_id, note, confirmed_ids=confirmed_ids, prompted_ids=prompted_ids, now=ts)
         if changed:
             self._sync_watches_to_sayhello(subject, session, updated_at=ts)
         return changed

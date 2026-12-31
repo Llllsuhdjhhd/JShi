@@ -362,6 +362,47 @@ def _past(db, subject, session, row, ctx, claim, visit, speaker, name):
     return target
 
 
+def _tour_evidence(db, subject, visit, view, walk, words, quote):
+    """Resolve a spoken reference during an uninterrupted guided pan.
+
+    A soft visual cut remains a cut. Only bind the specifically pointed-out
+    angle, with an independent matching shot on its side of the cut.
+    """
+    if (not visit or not visit['room'] or visit['boundary'] or visit['conflict']
+            or not view or not walk or walk.existing or not view['stream'] or not view['capture']
+            or not 0 < view['captured'] - visit['confirmed_at'] <= place_resolution.HORIZON
+            or not re.search(r'(?:就|还)是这(?:个房间|间房间?|间屋子?)[啊呀呢啦哦，,。\s]*$', quote)
+            or not re.search(r'你看|给你看|再看|带你(?:看|转)|转过来', words)
+            or re.search(r'不是|不对|不确定|没说|可能|好像|如果|假如|也许|另|别的|隔壁|换房|换了|门外|走到|进了|还是那', words)
+            or re.match(r'[，,\s]*(?:吗|么|[？?]|对不对|是吧|对吧)', words.partition(quote)[2])):
+        return ()
+    prior = db.execute("""select o.* from field_place_statements s join field_place_observations o
+        on o.subject=s.subject and o.input_id=s.target where s.subject=? and s.input_id=?""",
+        (subject, visit['last_input'])).fetchone()
+    if (not prior or prior['segment'] == view['segment'] or prior['session'] != view['session']
+            or not place_resolution._uninterrupted(db, subject, view, prior)
+            or segments.frame_status(db, subject, prior['frame'], visit['room']) != 'confirmed'):
+        return ()
+    # A series of locally similar images is not evidence of the same room.
+    # Require the speaker's assertion above and veto gaps, restarts, identity
+    # conflicts and suspended observations anywhere along the camera path.
+    last = prior['captured']
+    witness = None
+    for row in db.execute("""select o.*, a.revision, a.profile from field_place_observations o
+            left join field_place_assignments a on a.revision=(select max(revision) from field_place_assignments
+                where subject=o.subject and input_id=o.input_id)
+            where o.subject=? and o.session=? and o.captured between ? and ?
+            order by o.captured, o.input_id""", (subject, view['session'], last, view['captured'])):
+        if (row['captured'] - last > segments.PAN_GAP
+                or any(row[k] != view[k] for k in ('stream', 'capture', 'marker'))
+                or row['revision'] and row['profile'] != visit['room']):
+            return ()
+        if row['segment'] == view['segment'] and walk.additions.get(row['input_id']) == ():
+            witness = row['input_id']
+        last = row['captured']
+    return (visit['last_input'], prior['input_id'], witness) if witness else ()
+
+
 def _apply(db, subject, session, row, ctx, claim, committed):
     key = claim['发言']
     state = ctx.speakers[key]
@@ -523,6 +564,11 @@ def _apply(db, subject, session, row, ctx, claim, committed):
         raise ValueError('等待完整发言')
     walk = state.get('walk')
     place_walkthrough.verify(db, subject, view, walk)
+    if (relation == '本处' and scope == '眼前' and not label and noun in ('房间', '屋子')
+            and claim['住宅'] == '沿用' and not meta.get('more_speech')
+            and (evidence := _tour_evidence(db, subject, visit, view, walk, words, quote))):
+        relation = '同一处'
+        walk.bridge += evidence
     places.record_visit(db, subject, session, speaker, name, ident, at, words,
                         visit=visit, segment=segment, question=q, view=view, stated_home=home,
                         room_stated=relation != '仅住宅', other=relation == '另一处',

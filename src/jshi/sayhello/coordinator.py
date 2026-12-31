@@ -7,7 +7,7 @@ from time import time
 from typing import Any, Sequence
 from uuid import uuid4
 
-from .delivery import DeliveryBinding, DeliverySettlement
+from .delivery import DeliveryBinding, DeliverySettlement, ITEM_CONFIRMED, ITEM_PROMPTED
 from .models import (
     ArbitrationResult,
     AudienceContext,
@@ -520,9 +520,9 @@ class SayHelloCoordinator:
             actual_target_ids=actual_target_ids,
             now=now,
         )
-        # Clean up observation requests for confirmed items.
+        # Both proactive delivery and a later prompted greeting end observation.
         for item in settlement.items:
-            if item.status == "confirmed":
+            if item.status in (ITEM_CONFIRMED, ITEM_PROMPTED):
                 self.observations.remove_for_opportunity(item.opportunity_id, version=item.source_version)
         return settlement
 
@@ -577,7 +577,7 @@ class SayHelloCoordinator:
         version = int(get("revision", 1) or 1)
         # Record terminal rows through the same atomic version check as active
         # ones. Even a cancellation arriving before its original row is durable.
-        closed = status in ("已兑现", "已取消", "已过期", "done", "cancelled", "expired")
+        closed = status in ("已兑现", "已补说", "已取消", "已过期", "done", "cancelled", "expired")
         # Match real field_watches.READY ('待兑现') as well as test aliases.
         ready = status in ("待兑现", "已成熟", "ready")
         goal = str(get("goal", "") or get("condition", "") or source_ref)

@@ -2263,6 +2263,11 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             if term in text:
                 profiles.note_term(speaker.object_id, "calls_subject", term, input_id)
 
+    def _note_input_names(self, speaker, text, input_id):
+        # Both can wait for a SQLite writer. Run in order on the same worker.
+        self.note_address(speaker, text, input_id)
+        self.note_person_names(speaker, text, input_id)
+
     def note_person_names(self, speaker, text, input_id):
         import re
         if speaker.status not in {"introduced", "recognized"}:
@@ -2485,6 +2490,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 next_poll = loop.time() + AUTONOMOUS_POLL_SECONDS
             if self._autonomous_blocked(reviewing_work=True):
                 continue
+            if periodic and self.slow_work.expire_stale_holds():
+                await self.flush_slow_work()
             pending_contact = await self._current_contact()
             return_now = bool(pending_contact and pending_contact.presence_change)
             if (pending_contact and pending_contact.route != 'main' and (self.slow_work.active() or return_now)
@@ -2955,7 +2962,6 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     'independent_basis': item.attribution_basis,
                 }
             if item and item.to_jiangshi == "yes":
-                self.note_address(speaker, utterance.text, utterance.input_id, addressed=True)
                 self.interaction_feedback.incoming(utterance.input_id, speaker.object_id, utterance.text,
                     directed=True, received_at_ms=utterance.received_at_ms)
         by_id = {u.input_id: u for u in updated if u.input_id}
@@ -3127,6 +3133,8 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         marks = {item.n: item for item in items}
         for n, u in enumerate(utterances, 1):
             item = marks.get(n)
+            if item and item.to_jiangshi == 'yes' and u.speaker.method != 'visual_scene':
+                await asyncio.to_thread(self.note_address, u.speaker, u.text, u.input_id, addressed=True)
             completed = bool(record.get("judged") and item and item.speaker_pick)
             if self.input_records.get(u.input_id, {}).get('has_name_claim') and (
                     completed or u.speaker.method in {'score_confirmation', 'manual_annotation', 'user_selected'}):
@@ -3435,8 +3443,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                         self.remembered_voices.add(evidence.object_id)
                         await self.emit('notice', text=f'{evidence.label} 是内部名，还不知道姓名。声音已暂存；得知称呼后，会记在同一个人下面。')
                     utterance = replace(utterance, speaker=evidence)
-                    self.note_address(evidence, transcript.text, transcript.input_id)
-                    await asyncio.to_thread(self.note_person_names, evidence, transcript.text, transcript.input_id)
+                    await asyncio.to_thread(self._note_input_names, evidence, transcript.text, transcript.input_id)
                     input_record["identity_ms"] = round((monotonic() - identity_started) * 1000)
                     pcm = (self.input_records.get(transcript.input_id) or {}).get("pcm")
                     if self.local_speakers is not None and hasattr(self.local_speakers, 'collect_candidate'):
@@ -5695,7 +5702,7 @@ def create_app(process, subject_id: str, config: VoiceConfig, jev=None, local=No
             entry = replace(result, watch_updates=tuple(edits))
             if (not stale and result.judged and not result.model_error and not result.routing_error
                     and result.route == 'self_reply' and result.direct_reply):
-                watch_refs = WatchRefs(versions, actions, port=getattr(reading, 'organizer', None))
+                watch_refs = WatchRefs(versions, actions, port=getattr(reading, 'organizer', None), conversational=True)
         await asyncio.to_thread(apply_entry, reading, entry, 'jev-'+envelope.input_id, stale=stale)
         record = judgment_record(result, input_ids=[envelope.input_id], mode=getattr(judge, 'mode', 'legacy'),
             ms=round((jev_finished-jev_started)*1000, 1), input_prepare_ms=round((jev_started-prepare_started)*1000, 1),

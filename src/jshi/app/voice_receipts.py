@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from jshi.core.tool_handling import parse_tool_handling
 from jshi.sayhello import PrivacyLevel, SayHelloCoordinator
+from jshi.sayhello.delivery import ITEM_CONFIRMED, ITEM_PROMPTED
 from jshi.sayhello.newcomer import greeting_segment, newcomer_greeting
 from jshi.situation.field_watches import parse_watch_id, speech_actions
 
@@ -13,11 +14,12 @@ from jshi.situation.field_watches import parse_watch_id, speech_actions
 class WatchRefs(dict):
     """A wake-up alone is not a claim that the model fulfilled a commitment."""
 
-    def __init__(self, versions, actions=(), *, late=False, port=None, expected=''):
+    def __init__(self, versions, actions=(), *, late=False, port=None, expected='', conversational=False):
         super().__init__((wid, version) for wid, version in versions.items() if wid and version)
         self.port = port
         self.expected = expected
         self.late = late
+        self.conversational = conversational
         self.arrival_at = None
         self.explicit = {parse_watch_id(a.get('编号')) for a in actions or ()
                          if isinstance(a, dict) and str(a.get('操作') or '').strip() == '兑现'}
@@ -33,7 +35,8 @@ class WatchRefs(dict):
         if not refs:
             return cls({})
         words = ''.join(sentences(result.response_plan.verbal_text()))
-        return cls(refs, actions, late=late, port=field_port(process, snap), expected=words)
+        return cls(refs, actions, late=late, port=field_port(process, snap), expected=words,
+                   conversational=envelope.source in {'microphone', 'voice', 'text', 'web_text'})
 
 
 def watch_versions(batch):
@@ -119,13 +122,17 @@ def settle_speech(process, coordinator, subject, session, snapshot, refs, *, web
     texts = snapshot['segment_texts']
     tags = [list(ids) for ids in snapshot.get('segment_matters') or [()] * len(texts)]
     if not refs or not organizer:
-        return _bind_and_settle(coordinator, subject, snapshot, tags)
-    confirmed = []
+        # A late/repeated segment receipt may still have raw watch tags. It no
+        # longer owns a watch revision, so never bind those tags by ID alone.
+        return _bind_and_settle(coordinator, subject, snapshot, tags, watch_refs={})
+    confirmed, prompted = [], []
     try:
         if (web or getattr(refs, 'late', False)) and not organizer.reserve_watch_speech(subject, session, refs, rid):
             return
         rows = organizer.watch_speech_rows(subject, session, refs, rid)
         targets = _targets(snapshot)
+        prompted_opportunities = set()
+        validated = {}
         for wid, row in rows.items():
             # Owner can be a stable id or a display name. Require a unique profile
             # for a name and only attach it to its own recipient's segments.
@@ -141,7 +148,7 @@ def settle_speech(process, coordinator, subject, session, snapshot, refs, *, web
             if not opp or opp.source_version != refs[wid] or opp.session_id != session:
                 continue
             indices = [i for i, ids in enumerate(tags)
-                       if opp.opportunity_id in ids or opp.source_ref in ids]
+                       if opp.opportunity_id in ids or opp.source_ref in ids or str(wid) in ids]
             # The scene has no profile ID for an unnamed newcomer. Authorize
             # this role for one verified greeting segment only. Never map it
             # to the speaker, infer an identity, or widen the actual audience.
@@ -156,14 +163,21 @@ def settle_speech(process, coordinator, subject, session, snapshot, refs, *, web
                         and targets[greetings[0]] == ('scene:' + subject,)):
                     indices = greetings
                     targets[indices[0]] = (*targets[indices[0]], owner)
+            goal = row['goal'].strip().rstrip('。！？!?')
+            is_greeting_watch = bool(re.search(r'招呼|问候|问好$', goal))
+            returning = is_greeting_watch and re.search(r'回来|返回|回到|重新出现|复见', row.get('condition', '') + goal)
+            if returning and row.get('trigger_kinds') == ['视觉'] and getattr(refs, 'conversational', False):
+                # A reply to incoming speech cannot prove that we took the initiative
+                # on a visual return. Even explicit matter tags need a real greeting.
+                if indices and not any(return_greeting(texts[i]) for i in indices):
+                    continue
+                prompted_opportunities.add(opp.opportunity_id)
             if not indices:
                 # A cue is context, never a fulfillment. Accept a complete quoted
                 # goal, or a single explicit model fulfillment covering the reply.
-                goal = row['goal'].strip().rstrip('。！？!?')
                 matches = [i for i, text in enumerate(texts)
                            if goal and text.strip().rstrip('。！？!?') == goal]
-                is_greeting_watch = bool(re.search(r'招呼|问候|问好$', goal))
-                if is_greeting_watch and re.search(r'回来|返回|回到|重新出现|复见', row.get('condition','') + goal):
+                if returning:
                     # Do not let a later "先这样" ACK an earlier, undelivered greeting.
                     greetings = [i for i, text in enumerate(texts) if return_greeting(text)]
                     if len(greetings) == 1 and len(refs) == 1 and wid in getattr(refs, 'explicit', ()):
@@ -188,14 +202,19 @@ def settle_speech(process, coordinator, subject, session, snapshot, refs, *, web
                         ):
                             continue
                     indices = range(len(texts))
+            if indices:
+                validated[wid] = refs[wid]
             for i in indices:
                 tags[i].append(opp.opportunity_id)
-        outcomes = _bind_and_settle(coordinator, subject, dict(snapshot, targets=targets), tags,
-                                    watch_refs={wid: refs[wid] for wid in rows})
-        confirmed = [parse_watch_id(item.source_ref) for item in outcomes
-                     if item.source_kind == 'watch' and item.status == 'confirmed']
+        receipt = dict(snapshot, targets=targets, prompted_opportunities=tuple(prompted_opportunities))
+        outcomes = _bind_and_settle(coordinator, subject, receipt, tags, watch_refs=validated)
+        for item in outcomes:
+            if item.source_kind == 'watch' and item.status in (ITEM_CONFIRMED, ITEM_PROMPTED):
+                ids = prompted if item.status == ITEM_PROMPTED else confirmed
+                ids.append(parse_watch_id(item.source_ref))
     finally:
-        organizer.settle_watch_speech(subject, session, rid, confirmed, snapshot['played_text'][:80])
+        extra = {'prompted_ids': prompted} if prompted else {}
+        organizer.settle_watch_speech(subject, session, rid, confirmed, snapshot['played_text'][:80], **extra)
 
 
 @dataclass(frozen=True)

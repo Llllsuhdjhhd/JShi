@@ -1,5 +1,6 @@
 """Select visual evidence for a question without altering the journal or its identifiers."""
 from datetime import datetime
+import json
 import re
 
 
@@ -44,6 +45,51 @@ _VISUAL_CONDITION = re.compile(
 _REQUEST = re.compile(r'[?？]|吗|么|什么|啥|哪|几|多少|如何|怎样|能否|能不能|有没有|看不看|看得|看一|看看|看下|描述|说说|(?:没(?:有)?|不)[。！!]*$')
 
 
+# Distinguish familiarity with the room from an inventory of what the
+# camera shows. Do not infer either from a bare "还有什么？".
+_ROOM = r'(?:这(?:个|间)房间?|这间屋子?|这里|这儿)'
+_KNOW = r'(?:你|您)?(?:现在|这次)?(?:还|能|还能)?(?:认识|认得|记得|认出|认出来)'
+_ROOM_RECALL = re.compile(
+    rf'(?:那|还有|请问)*(?:{_KNOW}{_ROOM}|{_ROOM}{_KNOW})(?:了)?(?:吗|么|呢|吧)?'
+    rf'|(?:那|还有|请问)*(?:你|您)?(?:还)?(?:知道|记得)?{_ROOM}(?:里|里面)?还(?:有|摆着|放着)'
+    r'(?:些|什么|哪些|啥)?(?:别的|其他的?|别的什么)(?:东西|物件|摆设)?(?:吗|么|呢)?'
+    r'|(?:除了这些)*(?:我)?(?:之前|上次|以前)带你看过(?:别的|其他的)(?:东西|角落)?(?:了|呀|吗)?')
+
+
+def room_recall_request(text):
+    return bool(_ROOM_RECALL.fullmatch(re.sub(r'[，。！？、,.!?\s]', '', text or '')))
+
+
+def past_room_views(db, subject, candidates, latest, room):
+    """Only independently described, confirmed views from the selected room."""
+    frames = {r['frame']: r['hash'] for r in candidates
+              if r['profile'] == room and not r['reasons'] and r['confirmed']
+              and r['frame'] != latest['frame']}
+    if not frames:
+        return []
+    result, texts, photos = [], set(), set()
+    # Slow observations include speech, faces and clothing in the full
+    # description. Only use the environment excerpt from that exact picture.
+    rows = db.execute("""select o.frame,o.captured,i.text,o.source,i.meta
+        from field_place_observations o join field_inputs i on i.id=o.input_id and i.subject=o.subject
+        where o.subject=? and o.frame in (select value from json_each(?))
+        and o.captured>0 and o.captured<? and i.part='所处环境' and instr(o.original,i.text)>0
+        order by o.captured desc, o.source='慢看' desc, o.input_id desc""", (subject, json.dumps(list(frames)), latest['captured']))
+    for item in rows:
+        frame = item['frame']
+        text = item['text'].strip()
+        if (not text or text in texts or frames[frame] in photos
+                or not independent_view(item['source'], frame, json.loads(item['meta']))):
+            continue
+        texts.add(text)
+        photos.add(frames[frame])
+        result.append({'采集': datetime.fromtimestamp(item['captured']).strftime('%Y-%m-%d %H:%M:%S'),
+                       '旧图所见': text if len(text) <= 120 else text[:119] + '…'})
+        if len(result) == 3:
+            break
+    return result
+
+
 def without_visual_condition(text):
     """A greeting or reminder triggered by a future sighting is not a request to look now."""
     return _VISUAL_CONDITION.sub('', text)
@@ -54,7 +100,7 @@ def sight_scope(text):
     text = without_visual_condition(re.sub(r'\s+', '', text or ''))
     text = re.sub(r'转(?:身|过来)之前', '转身前', text)
     recent = _RECENT.search(text)
-    if not _REQUEST.search(text) or _LATER.search(text):
+    if room_recall_request(text) or not _REQUEST.search(text) or _LATER.search(text):
         return ''
     if not _SIGHT.search(text) and not (recent and '见过' in text):
         return ''
@@ -84,6 +130,12 @@ def _observations(rows, frame=None, *, as_of=None):
 def field_for_question(state, scope, frame=''):
     """Keep long-lived spatial summaries and testimony separate from frame evidence."""
     if not scope:
+        history = state.get('past_room_views')
+        if history:
+            from .field_journal import _place_projection
+            _, live = _place_projection(state, state['facts'].items())
+            if live.get('location_status') in ('已确认', '视觉暂认'):
+                return state, {'房间历史参照（非本帧）': {'对应关系': live['location_status'], '旧图': history}}
         return state, {}
     from .field_journal import _ROOM_KINDS
     from .place_segments import is_place_question
@@ -119,6 +171,7 @@ def field_for_question(state, scope, frame=''):
     # The live overlay can include an earlier frame or a multi-frame summary.
     # Scoped sight questions already have their own verified observations above.
     projected.pop('live_space', None)
+    projected.pop('past_room_views', None)
     projected.pop('stated_room', None)
     projected.pop('stated_place', None)
     if scope != 'mixed':

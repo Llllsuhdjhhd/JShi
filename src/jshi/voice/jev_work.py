@@ -137,7 +137,12 @@ def reconcile_wait(data, material, input_refs, *, before=()):
         return data, ''
     complete = data.get('utterance_complete')
     state = material.get('待判断的播放状态')
-    if (state == '已暂停' and data.get('work_playback') == 'pause'
+    # A direct, complete interruption with an explicit pause and only
+    # held owners cannot be waiting for either more speech or a kept answer.
+    taking_floor = (state == '播放中' and data.get('control') == 'redirect'
+                    and pending == list(input_refs) and links.keys() == set(input_refs)
+                    and all(updates[ref] == 'hold' for ref in links.values()))
+    if ((state == '已暂停' or taking_floor) and data.get('work_playback') == 'pause'
             and data.get('control') in ('redirect', 'keep') and complete == 'complete'
             and target == '' and not set(before).intersection(input_refs)
             and all(action in ('keep', 'hold') for action in updates.values())):

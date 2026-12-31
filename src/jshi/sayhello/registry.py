@@ -14,6 +14,7 @@ from .delivery import (
     DeliveryBinding,
     DeliverySettlement,
     ITEM_CONFIRMED,
+    ITEM_PROMPTED,
     ITEM_PARTIAL_UNKNOWN,
     ITEM_UNPLAYED,
     settle_delivery_bindings,
@@ -922,7 +923,7 @@ class SayHelloRegistry:
                         item.opportunity_id,
                     ),
                 )
-                if item.status == ITEM_CONFIRMED:
+                if item.status in (ITEM_CONFIRMED, ITEM_PROMPTED):
                     conn.execute(
                         """
                         update sayhello_opportunities
@@ -932,7 +933,7 @@ class SayHelloRegistry:
                         """,
                         (
                             OpportunityState.RESOLVED.value,
-                            f"confirmed:{delivery_id}",
+                            f"{item.status}:{delivery_id}",
                             ts,
                             item.opportunity_id,
                             int(item.source_version),

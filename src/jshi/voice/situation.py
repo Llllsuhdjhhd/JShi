@@ -326,8 +326,10 @@ def read(process, subject_id, session_id, refs, *, interaction_frame=None, visua
     if store is not None and (refs or session_id):
         targets = tuple(dict.fromkeys(p for row in refs.values() for p in row.people))
         places = {row.place for row in refs.values() if row.place}
+        from jshi.situation.place_read import room_recall_request
         snap = store.current(subject_id, session_id, people=targets, places=places, review_chars=1000,
                              interaction_frame=interaction_frame, visual_initiative=visual_initiative,
+                             room_history=any(room_recall_request(r.text) for k,r in refs.items() if k.startswith('I')),
                              evidence_refs={v for ref in refs.values() for v in (ref.material_id,*ref.related)})
         ledger = getattr(process,'situation_questions',None)
         questions = ledger.read(subject_id,snap['process_id'],targets,

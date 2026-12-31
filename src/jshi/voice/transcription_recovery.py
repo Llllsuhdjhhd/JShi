@@ -92,6 +92,7 @@ class RecoveryIntake:
         self.attempted = deque(maxlen=256)
         self.failed_attempts = {}
         self.interim = deque(maxlen=8)
+        self._partial_span = None
         self.recognized_at = deque()
         # Quota denials never used the provider, so they are not failed attempts.
         self._quota_holds = {}  # acoustic bounds -> last trigger
@@ -108,7 +109,9 @@ class RecoveryIntake:
     def covered_span(self, start, end):
         cursor = start
         for a,b in sorted(self.covered):
-            if a > cursor+100:
+            # Edge tolerance may bridge jitter *inside* this span. The next
+            # speaker's audio cannot own an entire short word just before it.
+            if a >= end or a > cursor+100:
                 break
             if b > cursor:
                 cursor = b
@@ -137,7 +140,11 @@ class RecoveryIntake:
 
     def note_interim(self, transcript):
         """Keep the latest word-timed partial text from the main stream."""
-        if transcript.final or not transcript.words:
+        if transcript.final:
+            return
+        # Timing alone can defer a speculative cut, never supply final text.
+        self._partial_span = None if transcript.overlap else (transcript.start_ms, transcript.end_ms)
+        if not transcript.words:
             return
         for old in list(self.interim):
             if old.start_ms == transcript.start_ms:
@@ -250,6 +257,23 @@ class RecoveryIntake:
                 and not self.closed and not self.final_owns(*guard.scope)):
             return guard
 
+    def _partial_crosses_overlap(self, segment, segments, end):
+        """Let the live stream finish a short, ambiguous local boundary.
+
+        A rolling window can label both sides of a brief overlap as two
+        completed speakers, even as the same timed partial keeps growing.
+        Limit deferral by audio time so a stalled stream still gets recovery.
+        """
+        if (not self._partial_span or segment.voiceprint_id or segment.end_ms - segment.start_ms > 1000
+                or not self.ready_gap_ms <= end - segment.end_ms <= 2500):
+            return False
+        start_ms, end_ms = self._partial_span
+        if (end - end_ms > 700 or start_ms > segment.start_ms + 100
+                or end_ms < segment.end_ms - 100):
+            return False
+        return any(s.overlap and (s.start_ms == segment.end_ms or s.end_ms == segment.start_ms)
+                   and start_ms < s.start_ms and end_ms > s.end_ms for s in segments)
+
     async def offer(self, segments, start, end):
         if self.closed:
             return
@@ -265,6 +289,10 @@ class RecoveryIntake:
                 continue
             # Overlap detection cannot recover a second transcript without separation.
             if s.overlap or s.end_ms-s.start_ms < 160:
+                continue
+            if self._partial_crosses_overlap(s, segments, end):
+                report_safely(self.report, 'recovery_work_timing', {
+                    'stage':'partial_across_overlap', 'start_ms':s.start_ms, 'end_ms':s.end_ms})
                 continue
             # A rolling window is not a new utterance. Remove already submitted
             # acoustic scopes, including their uncertain word-time edges.

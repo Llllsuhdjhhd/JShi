@@ -470,7 +470,7 @@ class VoiceJEV:
         self._unavailable_error = ''
 
     def visual_response(self, subject_id, material, *, input_parts=(), face_review=None, on_request=None,
-                        on_work=None, on_assignment=None, on_interrupt=None):
+                        on_work=None, on_assignment=None, on_interrupt=None, on_failure=None):
         """Review the scene in the configured JEV; None delegates to main cognition."""
         from copy import copy, deepcopy
         from .jev_input import omit_field_attachments
@@ -570,11 +570,15 @@ class VoiceJEV:
             if waiting and route in ('speak','main'):
                 cue = data.get('new_cue')
                 if not isinstance(cue, str) or not cue.strip() or cue.strip() not in waiting.get('问题播完后的现场观察',''):
+                    if on_failure:
+                        on_failure('未找到播完后新增的观察依据')
                     return fallback
             if route in ('quiet', 'main'):
                 expression = ''
             if not isinstance(route,str) or route not in properties['route']['enum'] or not isinstance(expression,str):
                 import logging
+                if on_failure:
+                    on_failure('现场回应的路由或表达格式无效')
                 logging.getLogger(__name__).warning('Visual JEV review invalid decision: route=%r expression_type=%s',
                     route if isinstance(route,str) and route in properties['route']['enum'] else 'missing or invalid',
                     type(expression).__name__)
@@ -643,6 +647,10 @@ class VoiceJEV:
             import logging
             from traceback import extract_tb
             source = extract_tb(exc.__traceback__)[-1]
+            if on_failure:
+                # Keep diagnostics useful without copying provider content.
+                on_failure(str(exc) if source.name == 'read_work' and isinstance(exc, ValueError)
+                           else f'{type(exc).__name__} at {source.name}')
             logging.getLogger(__name__).warning('Visual JEV review failed: %s at %s:%s',
                                                 type(exc).__name__, source.name, source.lineno)
         return fallback

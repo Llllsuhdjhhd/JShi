@@ -10,6 +10,7 @@ from .field_protocol import checked
 OPEN = '留心中'
 READY = '待兑现'
 DONE = '已兑现'
+PROMPTED = '已补说'
 CANCELLED = '已取消'
 EXPIRED = '已过期'
 ACTIVE_STATUSES = (OPEN, READY)
@@ -20,6 +21,7 @@ SIGNAL_TIME = '时间'
 VALID_SIGNALS = (SIGNAL_VISUAL, SIGNAL_DIALOGUE, SIGNAL_TIME)
 
 DEFAULT_TTL_SECONDS = 1800.0
+CURRENT_POINTER_SECONDS = 60.0
 PROMPT_LIMIT = 6
 MAX_PROGRESS_ENTRIES = 6
 
@@ -334,8 +336,8 @@ def prior_closures(db, subject, session, at):
     """Match the historical scene's scope. A legacy DONE is not a playback receipt."""
     rows = db.execute(
         "select owner,goal,condition,status from field_watches where subject=? and session=? "
-        "and status in (?,?) and updated_at<=? order by updated_at desc,id desc limit 6",
-        (subject, session, DONE, CANCELLED, at),
+        "and status in (?,?,?) and updated_at<=? order by updated_at desc,id desc limit 6",
+        (subject, session, DONE, PROMPTED, CANCELLED, at),
     )
     return [{'事项': r['goal'], '结束状态': r['status'],
              **({'当时条件': r['condition']} if r['condition'] else {}),
@@ -409,33 +411,35 @@ def reserve_speech(db, subject, session, refs, reply_id, *, now=None):
     return True
 
 
-def complete_speech(db, subject, session, reply_id, note='', *, confirmed_ids=None, now=None):
+def complete_speech(db, subject, session, reply_id, note='', *, confirmed_ids=None, prompted_ids=(), now=None):
     """Settle a final receipt. A partial reply releases every unconfirmed reservation."""
     if not reply_id:
         return False
     rows = db.execute('select id from field_watches where subject=? and session=? and delivery_id=? '
                       'and status in (?,?)', (subject, session, reply_id, OPEN, READY)).fetchall()
     confirmed = None if confirmed_ids is None else {parse_watch_id(wid) for wid in confirmed_ids}
+    prompted = {parse_watch_id(wid) for wid in prompted_ids}
     changed = False
     for row in rows:
-        if confirmed is not None and row['id'] not in confirmed:
+        status = PROMPTED if row['id'] in prompted else DONE
+        if status == DONE and confirmed is not None and row['id'] not in confirmed:
             db.execute("update field_watches set delivery_id='' where id=?", (row['id'],))
-        elif resolve_watch(db, subject, session, row['id'], note=note, now=now, delivery_id=reply_id):
+        elif resolve_watch(db, subject, session, row['id'], status=status, note=note, now=now, delivery_id=reply_id):
             changed = True
     return changed
 
 
 def resolve_watch(db, subject, session, watch_id, *, status=DONE, note='', now=None, delivery_id=''):
-    """Transition an active watch to 已兑现 or 已取消. Write transaction required."""
+    """Close an active watch. Write transaction required."""
     watch_id = parse_watch_id(watch_id)
-    if not subject or not session or not watch_id or status not in (DONE, CANCELLED):
+    if not subject or not session or not watch_id or status not in (DONE, PROMPTED, CANCELLED):
         return False
     ts = float(time() if now is None else now)
     row = db.execute(
         "select id, progress, delivery_id from field_watches where id=? and subject=? and session=? and status in (?,?)",
         (int(watch_id), subject, session, OPEN, READY),
     ).fetchone()
-    if not row or (status == DONE and row['delivery_id'] != delivery_id):
+    if not row or (status == PROMPTED and not delivery_id) or (status != CANCELLED and row['delivery_id'] != delivery_id):
         return False
     prog = _append_progress(_loads_list(row['progress']), note, ts) if note else _loads_list(row['progress'])
     db.execute(
@@ -443,6 +447,19 @@ def resolve_watch(db, subject, session, watch_id, *, status=DONE, note='', now=N
         (status, _pack(prog), ts, int(watch_id)),
     )
     return True
+
+
+def _watch_expiry(goal, condition, signals, due_at, now, previous=0.):
+    # A pointer to "this side" only survives the current camera demonstration.
+    # Repeated observation notes must not turn it into a renewed promise.
+    if (due_at is None and SIGNAL_VISUAL in signals and SIGNAL_TIME not in signals
+            and re.search(r'这边|那边|这里|那里|哪一侧|哪边', goal + condition)
+            and re.search(r'所指|指向|侧位|指的|指哪', goal)
+            and re.search(r'画面|镜头|转向', goal + condition)
+            and not re.search(r'回来|再次|下次|稍后|待会|过会|以后|明天|提醒|招呼', goal + condition)):
+        deadline = now + CURRENT_POINTER_SECONDS
+        return min(previous, deadline) if previous else deadline
+    return max(previous, now + DEFAULT_TTL_SECONDS, due_at + 300. if due_at else 0.)
 
 
 def apply_actions(db, subject, session, actions, *, origin='', now=None):
@@ -509,7 +526,8 @@ def apply_actions(db, subject, session, actions, *, origin='', now=None):
             )
             changed_terms |= new_due != row['due_at'] or set(new_signals) != set(_loads_list(row['trigger_kinds']))
             prog = _append_progress([] if changed_terms else _loads_list(row['progress']), note, ts)
-            expires_at = max(float(row['expires_at']), ts + DEFAULT_TTL_SECONDS, (new_due + 300.0) if new_due else 0.0)
+            expires_at = _watch_expiry(new_goal, new_cond, new_signals, new_due, ts,
+                                       0. if changed_terms else float(row['expires_at']))
             # When a conversational/visual reviewer updates a READY watch with a
             # note instead of fulfilling/cancelling it, return it to OPEN so live
             # observation continues. Unattributed programmatic updates keep READY.
@@ -548,7 +566,7 @@ def apply_actions(db, subject, session, actions, *, origin='', now=None):
         ).fetchone()
         if dup:
             prog = _append_progress(_loads_list(dup['progress']), note, ts) if note else _loads_list(dup['progress'])
-            expires_at = max(float(dup['expires_at']), ts + DEFAULT_TTL_SECONDS)
+            expires_at = _watch_expiry(goal, condition, signals, dup['due_at'], ts, float(dup['expires_at']))
             db.execute(
                 "update field_watches set progress=?, updated_at=?, expires_at=? where id=?",
                 (_pack(prog), ts, expires_at, dup['id']),
@@ -558,7 +576,7 @@ def apply_actions(db, subject, session, actions, *, origin='', now=None):
 
         status = READY if (due_at is not None and due_at <= ts) else OPEN
         prog = _append_progress([], note, ts) if note else []
-        expires_at = max(ts + DEFAULT_TTL_SECONDS, (due_at + 300.0) if due_at else 0.0)
+        expires_at = _watch_expiry(goal, condition, signals, due_at, ts)
         db.execute(
             "insert into field_watches(subject,session,status,origin,owner,goal,condition,trigger_kinds,due_at,progress,"
             "created_at,updated_at,expires_at) values(?,?,?,?,?,?,?,?,?,?,?,?,?)",

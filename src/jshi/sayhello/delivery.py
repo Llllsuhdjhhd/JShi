@@ -6,6 +6,7 @@ from typing import Any, Sequence
 
 
 ITEM_CONFIRMED = "confirmed"
+ITEM_PROMPTED = "prompted"
 ITEM_PARTIAL_UNKNOWN = "partial_unknown"
 ITEM_UNPLAYED = "unplayed"
 ITEM_VERSION_MISMATCH = "version_mismatch"
@@ -37,7 +38,7 @@ class ItemSettlement:
     source_kind: str
     source_ref: str
     source_version: int
-    status: str  # confirmed | partial_unknown | unplayed | version_mismatch | duplicate_ignored
+    status: str  # confirmed | prompted | partial_unknown | unplayed | version_mismatch | duplicate_ignored
     played_text: str = ""
     partial_text: str = ""
     reason: str = ""
@@ -115,6 +116,8 @@ def settle_delivery_bindings(
                 return result(ITEM_UNPLAYED, "no_played_text")
             if texts and "".join(t for i, t in enumerate(texts) if i in completed) != played:
                 return result(ITEM_UNPLAYED, "played_text_mismatch")
+            if b.source_kind == "watch" and b.opportunity_id in delivery_snapshot.get("prompted_opportunities", ()):
+                return result(ITEM_PROMPTED, "return_greeting_in_reply", text)
             return result(ITEM_CONFIRMED, "all_item_segments_completed", text)
         # An unmarked reply cannot stand in for every pending commitment.
         if state != "completed":
