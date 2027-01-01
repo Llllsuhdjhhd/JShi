@@ -28,6 +28,9 @@ class TranscriptAssembler:
         for word in words:
             if not isinstance(word, dict):return ''
             value = word.get('text')
+            if isinstance(value, str) and value.isspace():
+                pieces.append(value)
+                continue
             a,b = word.get('start_time'),word.get('end_time')
             if (not isinstance(value,str) or not value.strip()
                 or not isinstance(a,(int,float)) or not isinstance(b,(int,float))
@@ -37,7 +40,7 @@ class TranscriptAssembler:
             if pieces and pieces[-1][-1].isascii() and pieces[-1][-1].isalnum() and value[0].isascii() and value[0].isalnum():
                 pieces.append(' ')
             pieces.append(value);previous=b
-        return ''.join(pieces)
+        return ''.join(pieces).strip()
 
     @staticmethod
     def covered(start: int, end: int, ranges) -> bool:
@@ -108,6 +111,10 @@ class TranscriptAssembler:
                     if not isinstance(word, dict):
                         words = []; break
                     a, b, token = word.get('start_time'), word.get('end_time'), word.get('text')
+                    # Formatting spaces may carry sentinel times (-1, -1).
+                    # Keep them in the sentence, never as spoken words.
+                    if isinstance(token, str) and token.isspace():
+                        continue
                     if (not isinstance(a, (int, float)) or not isinstance(b, (int, float))
                             or not isinstance(token, str) or not token.strip()
                             or not start <= a < b <= end or a < previous):
@@ -188,7 +195,7 @@ def same_request_wording(previous, current):
     return normalize(previous) == normalize(current)
 
 
-def equivalent_input_revision(previous, current):
+def equivalent_input_revision(previous, current, *, delivered=False):
     """Only the same input: typography and a vocative comma don't need a reply.
 
     Do not strip all punctuation (1.5 / 15, 不，要 / 不要 can differ), or
@@ -196,6 +203,19 @@ def equivalent_input_revision(previous, current):
     """
     import re
     import unicodedata
+    if delivered:
+        # A second decoding of an answered call can respell the assistant's
+        # name. Require an address boundary and a shared character. Never
+        # fold homophones elsewhere in the request or in other people's names.
+        call = re.compile(r'^(?:(?:[你您]好|哈?[喽啰]|嗨|hello|hi),?)?'
+                          r'(匠[\u4e00-\u9fff]|[\u4e00-\u9fff]石)(?=,|[。.?!]*$)', re.I)
+        left, right = (unicodedata.normalize('NFKC', ''.join(s.split())) for s in (previous, current))
+        a, b = call.match(left), call.match(right)
+        if a and b and a[1] != b[1] and '匠石' in (a[1], b[1]):
+            from pypinyin import lazy_pinyin
+            if lazy_pinyin(a[1]) == lazy_pinyin(b[1]):
+                previous = left[:a.start(1)] + b[1] + left[a.end(1):]
+
     def punctuation_equivalent(a, b):
         # ASR may punctuate an already lexical question only in its final packet.
         # Preserve changes at negation/number/quote boundaries (不，要 vs 不要).

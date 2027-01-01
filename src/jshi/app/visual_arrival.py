@@ -326,6 +326,49 @@ class VisualArrival:
             extend_stale_ttl=True, summary=summary, raw=watch,
         )
 
+    @staticmethod
+    def _person_tracks(observation):
+        """Missing or incomplete detections cannot establish that the audience changed."""
+        for row in observation.get('analysis') or ():
+            if (row.get('module') == 'local_detection' and row.get('status') == 'completed'
+                    and row.get('frame') == observation['frame'] and row.get('observed_at') == observation['captured']):
+                result = row.get('result') or {}
+                tracks = {d['track'] for d in result.get('detections') or ()
+                          if d.get('class') == 'person' and d.get('track') is not None}
+                if len(tracks) == result.get('raw_person_count'):
+                    return tracks
+        return None
+
+    async def _greeting_observation(self, session_id, environment, scope):
+        """A new person can warrant reviewing a promise before the field batch finishes."""
+        from jshi.situation.field_watches import visual_greeting
+        last_live = self._last_live
+        if not last_live or not scope or not session_id:
+            return None
+        previous, previous_scope, _ = last_live
+        stamp = environment['captured']
+        if (not previous_scope or previous_scope['field_stream'] != scope['field_stream']
+                or not 0 <= time() - stamp <= VISUAL_CONTACT_SECONDS
+                or not 0 < stamp - previous['captured'] <= VISUAL_CONTACT_SECONDS):
+            return None
+        current = self._person_tracks(environment)
+        if not current or len(current) != 1:
+            return None
+        earlier = self._person_tracks(previous)
+        if earlier is None or current & earlier:
+            return None
+        # Request a normal visual decision only. The track is neither a name
+        # nor proof that this particular watch has matured.
+        pending = await asyncio.to_thread(self._active_watch_companions, session_id)
+        if self._last_live is not last_live:
+            return None
+        for hint in pending:
+            watch = hint.raw
+            if (watch['updated_at'] <= stamp and not watch['due_at']
+                    and visual_greeting(watch['goal'], watch['trigger_kinds'])):
+                return ('greeting_review', watch['id'], watch['revision'], *current)
+        return None
+
     def _active_watch_companions(self, session_id):
         """Return brief summaries of active '留心中' watches to surface on instant return."""
         organizer = getattr(self.visual, 'field_organizer', None)
@@ -883,7 +926,8 @@ class VisualArrival:
                         or stamp-last[1]>=self.review_interval and (content!=last[2] or compared))):
                     self.offer_scene_observation(environment,conversation,observation.input_id)
                     self.observed_field = coordinate, stamp, content, compared or bool(last and last[0]==coordinate and last[3])
-        presence = (environment.get('field') or {}).get('presence_change')
+        field = environment.get('field') or {}
+        presence = field.get('presence_change')
         candidates = []
         pending_q = (
             conversation.pending_visual_question
@@ -897,6 +941,12 @@ class VisualArrival:
                 cue = '结合新观察再看看上次的疑问'
             conversation = self.conversation()
 
+        greeting = None
+        if (independent and not already_greeted and not presence and space_wakes is not None
+                and not space_wakes.pending_contact() and field.get('people_observation')):
+            greeting = await self._greeting_observation(getattr(conversation, 'session_id', ''), environment, scope)
+            if greeting:
+                cue = cue or field['people_observation']
         if cue:
             instant_text = contact_context(
                 cue, presence_change=presence, initial=environment.get('reason') == 'initial',
@@ -908,9 +958,9 @@ class VisualArrival:
                 else environment['frame']
             )
             candidates.append(FocusItem(
-                kind='instant', priority=100, text=instant_text, fingerprint=instant_fp,
-                urgent=bool(returning), presence_change=bool(presence),
-                allow_observation_only=returning and presence == 'recognized_again',
+                kind='instant', priority=100, text=instant_text, fingerprint=greeting or instant_fp,
+                urgent=bool(returning or greeting), presence_change=bool(presence),
+                allow_observation_only=bool(greeting) or returning and presence == 'recognized_again',
             ))
 
         check_space = independent and not already_greeted and space_wakes is not None

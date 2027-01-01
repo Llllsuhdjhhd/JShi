@@ -20,3 +20,26 @@ def test_final_punctuation_of_lexical_question_is_equivalent(old,new):
 @pytest.mark.parametrize('old,new',[('我买了几本书','我买了几本书？'),('1,234','1234'),('不，要','不要'),('我没有，吃饭','我没有吃饭')])
 def test_semantically_sensitive_punctuation_is_not_discarded(old,new):
     assert not equivalent_input_revision(old,new)
+
+
+@pytest.mark.parametrize('old,new', [
+    ('喽匠石', '喽匠士'),
+    ('哈喽，匠石。', '哈喽匠士'),
+    ('匠石，你在吗？', '蒋石，你在吗'),
+])
+def test_only_an_answered_call_can_ignore_a_spelling_revision(old, new):
+    assert not equivalent_input_revision(old, new)
+    assert equivalent_input_revision(old, new, delivered=True)
+    assert equivalent_input_revision(new, old, delivered=True)
+
+
+@pytest.mark.parametrize('old,new', [
+    ('陆广，睡觉去啦。', '陆光，睡觉去啦。'),
+    ('他说匠石。', '他说匠士。'),
+    ('匠石', '僵尸'),
+    ('匠石，开灯', '匠士，关灯'),
+    ('匠石，不，要', '匠士，不要'),
+    ('匠石，关灯。', '匠士，关灯？'),
+])
+def test_delivered_call_does_not_hide_other_changes(old, new):
+    assert not equivalent_input_revision(old, new, delivered=True)

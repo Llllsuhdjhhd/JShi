@@ -432,7 +432,7 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
 
     def claim_speech(text):
         nonlocal speech_claimed
-        if mode == 'combined' and (arrival or not can_stream_reply(gate, batch, snapshot, handoff)):
+        if other_address or (mode == 'combined' and (arrival or not can_stream_reply(gate, batch, snapshot, handoff))):
             return
         if (not place_lookup and not review_refs and not unverified_record_claim(text)
                 and (not visual_check_refs or jev_saw_image)
@@ -548,6 +548,18 @@ def decide_serial(gate, subject_id, batch, context, delivery, *, overlap=False,
     called = any(isinstance(name, str) and name and re.search(
         r'(?:^|[，,。.!！?？：:、\s])' + re.escape(name) + r'(?:$|[，,。.!！?？：:、\s])', utterance)
         for name in names_in_scene)
+    # A familiar speaker can be addressing somebody else. Wait for the full
+    # interaction decision, without treating a name or a watch as identity proof.
+    other_address = False
+    if chat_mode and utterance and not called and batch[0].get('source') == 'voice':
+        head, _, rest = utterance.replace('，', ',').partition(',')
+        head = head.strip()
+        if head and rest.strip():
+            watches = field.get('当前留心事项') or {}
+            other_address = (head in (delivery.get('named_people') or {}).values()
+                             or any(isinstance(w, dict) and w.get('对象') == head for w in watches.values()))
+            if other_address:
+                snapshot['lines'][0]['句首称呼线索'] = '与已知人名或留心对象同名，核对是在叫对方，还是在向你谈起对方。'
     compact_reply = (chat_mode and called and snapshot['short_chat'].get('allowed') is True
                      and (not visual_check_refs or place_lookup)
                      and delivery.get('state') in ('idle', 'completed', 'stopped')

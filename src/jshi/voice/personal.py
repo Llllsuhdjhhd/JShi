@@ -447,6 +447,10 @@ class PersonalSpeakers:
         config = self.store.settings()
         if not config['enabled'] or not pcm:
             return {'status': 'disabled', 'matched': '', 'ranking': []}
+        # Below the short-hint minimum even an accepting encoder cannot
+        # provide a normal identity score for the original clip.
+        if len(pcm) < 6400:
+            return {'status': 'short_audio', 'matched': '', 'ranking': []}
         model_id = getattr(speakers, 'model_id', '')
         _, epoch = self.store.revision()
         bucket = duration_bucket(len(pcm) / 32000)
@@ -462,7 +466,7 @@ class PersonalSpeakers:
                         self.weights(person.object_id, entry)))
         if not models:
             return {'status': 'no_ready_models', 'matched': '', 'ranking': []}
-        repeated = 6400 <= len(pcm) < 48000 and len(pcm) % 2 == 0
+        repeated = len(pcm) < 48000 and len(pcm) % 2 == 0
         repeats = math.ceil(96000 / len(pcm)) if repeated else 1
         feature_pcm = (pcm * repeats)[:96000] if repeated else pcm
         vectors, durations = self.make_features(feature_pcm, speakers)

@@ -1615,7 +1615,14 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         # older ticket must not release speech on behalf of the combined text.
         regrouped = (len(ids) > 1 and generation == self.input_generation
                      and self.slow_work.withdraw_pending(self.slow_work.ticket(ids)))
-        cosmetic = not regrouped and equivalent_input_revision(''.join(old), transcript.text)
+        source = first['transcript']
+        delivered = (len(ids) == 1 and transcript.start_ms < transcript.end_ms
+                     and (source.start_ms, source.end_ms) == (transcript.start_ms, transcript.end_ms)
+                     and next(self._completed_answers(first_id, first.get('revision_version', 0)), None) is not None)
+        cosmetic = not regrouped and equivalent_input_revision(''.join(old), transcript.text, delivered=delivered)
+        # Freeze ownership with the text change, before archive I/O can
+        # let the initial worker submit this very version.
+        needs_rejudge = not cosmetic and any(row.get('processing_started') for _, row in rows)
         if not cosmetic:
             first['revision_version'] = first.get('revision_version', 0) + 1
             previous = list(first.get('asr_previous', ()))
@@ -1675,7 +1682,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 if self.delivery.stop('asr_revision') and stopping is not None:
                     self._notify_fast_playback(stopping, final=True)
                 await self.emit('stop', reply_id=live, reason_id='asr_revision')
-        if not cosmetic and any(row.get('processing_started') for _, row in rows):
+        if needs_rejudge:
             self.process.note_scene_delivery(self.subject_id, 'asr-revision:'+uuid4().hex, correction)
             self.jev_scene_store.append('asr-revision:'+uuid4().hex,
                 {'text': correction, 'at': time()*1000, 'basis': 'asr_revision'},
@@ -1687,11 +1694,14 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 for u in self.scene if u.input_id not in ids[1:]), maxlen=self.scene.maxlen)
             if generation != self.input_generation:
                 return
+            # A streamed answer can finish before its entry job is released.
+            if delivered and cosmetic:
+                return
             replaced = self.entry_scheduler.replace_source(changed[0], ids[1:])
             if replaced and replaced.model_call is not None and not replaced.model_call.done():
                 self.replaced_jev_calls.add(replaced.model_call)
                 replaced.model_call.add_done_callback(self.replaced_jev_calls.discard)
-            if replaced or (not cosmetic and any(row.get('processing_started') for _, row in rows)):
+            if replaced or needs_rejudge:
                 self.input_idle.clear()
                 if not replaced:
                     self.entry_scheduler.notify(changed)
@@ -3378,7 +3388,6 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     if input_record.get('superseded_by'):
                         continue
                     transcript = input_record.get('transcript', transcript)
-                    input_record['processing_started'] = True
                     report_safely(self.record, 'voice_input_stage', {'stage': 'input_worker_started',
                         'input_ids': [transcript.input_id],
                         'received_to_worker_ms': round((monotonic()-input_record['at'])*1000, 3)})
@@ -3546,18 +3555,24 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     await self.emit("speaker", **asdict(evidence), jev_status="pending")
                 if generation != self.input_generation:
                     continue
+                # Until publication finishes, this worker owns the first judgment.
+                # A revision during archive/UI I/O updates the source in place.
+                current = self._latest_utterances(current)
                 if current:
                     kept = self._retain_repeated_requests(current)
                     repeated = [u.input_id for u in current if u not in kept]
                     if repeated:
+                        for iid in repeated:
+                            self.input_records[iid]['processing_started'] = True
                         await self.settle_slow_work(repeated, {}, clear_missing=True)
-                    current = kept
+                    current = self._latest_utterances(kept) if repeated else kept
                 if current and generation == self.input_generation:
                     # Display never waits for the previous group's entry judgment.
                     # Queue unfinished-task accounting still completes after judgment
                     # so existing tests can await queue.join(); accept backpressure
                     # only waits for free display slots, not for that join.
                     for u in current:
+                        self.input_records[u.input_id]['processing_started'] = True
                         report_safely(self.record, 'voice_input_stage', {
                             'stage': 'jev_input_queued', 'input_ids': [u.input_id]})
                     self.judge_pending.append({'current':current, 'track_id':transcript.track_id,

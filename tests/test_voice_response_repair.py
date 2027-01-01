@@ -124,6 +124,44 @@ def test_late_punctuation_revision_never_requeues_completed_answer(process):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('phase,end,revision,source,review', [
+    ('completed', 32552, '喽匠士', 'call', False),
+    ('completed', 32552, '喽匠士', 'other', True),
+    ('started', 32552, '喽匠士', 'call', True),
+    ('completed', 33000, '喽匠士', 'call', True),
+    ('completed', 32552, '喽匠士，你在吗？', 'call', True),
+])
+def test_redecoded_call_reuses_only_exact_played_input(process, phase, end, revision, source, review):
+    from jshi.voice.entry_scheduler import EntryJob
+
+    async def run():
+        c = VoiceConversation(process, 'stone', FakeCloud(), lambda m: asyncio.sleep(0))
+        try:
+            before = Transcript('喽匠石', 'a', 31852, 32552, True)
+            c.input_records['call'] = {'transcript': before, 'processing_started': True}
+            c.scene.append(replace(speech('call', before.text, start=31852), end_ms=32552))
+            key = 'jev-call'
+            c.reply_input_ids[key] = [source]
+            c._remember_reply_origin(key, '', {source: 0})
+            await c._start_plan((ResponseItem('verbal', '你好呀，我在。', ('person-a',)),),
+                                'person-a', c.epoch, key)
+            await c.tts_task
+            for step in ('started', 'completed'):
+                await c.acknowledge(dict(reply_id=c.delivery.current.reply_id, segment=0, phase=step))
+                if phase == step:
+                    break
+            if not review:
+                # Even if the entry is still open, the audio has fully played.
+                c.entry_scheduler.current = EntryJob(tuple(c.scene))
+            await c._revise_transcript(replace(before, text=revision, end_ms=end, replaces_input_ids=('call',)))
+            assert c.scene[-1].text == revision
+            assert bool(c.judge_pending) == review
+            assert c.input_records['call'].get('revision_version', 0) == int(review)
+        finally:
+            await c.close()
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('original,revised,stale', [
     ('匠石，有人说你笨。', '匠石有人说你笨', False),
     ('匠石，有人说你笨。', '匠石有人说你聪明', True),

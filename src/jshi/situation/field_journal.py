@@ -1763,8 +1763,7 @@ def _clean_fact_text(text):
 
 
 def _quote_already_used(db, subject, session, quotes):
-    snippets = [(q.get('原句') or '').strip() for q in quotes if isinstance(q, dict)]
-    snippets = [s for s in snippets if len(s) >= 4]
+    snippets = [(q.get('input'), q['原句'].strip()) for q in quotes if isinstance(q, dict) and q.get('原句')]
     if not snippets:
         return None
     for row in db.execute(
@@ -1775,10 +1774,12 @@ def _quote_already_used(db, subject, session, quotes):
             previous = json.loads(row['selected_quotes'] or '[]')
         except (TypeError, ValueError):
             continue
-        for snippet in snippets:
+        for source, snippet in snippets:
             for quote in previous:
                 old = (quote.get('原句') or '').strip() if isinstance(quote, dict) else ''
-                if old and (snippet in old or old in snippet):
+                # Short phrases can recur independently in different turns.
+                if old and ((source and source == quote.get('input') and snippet == old)
+                            or len(snippet) >= 4 and (snippet in old or old in snippet)):
                     return row['id'], row['owner']
     return None
 

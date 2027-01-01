@@ -141,7 +141,9 @@ class ParallelIdentity:
                 getattr(self.speakers, 'margin', None))
 
     def _continuous_job(self, track, start, end, lane, version):
-        if not track or self.segment_source is None:
+        # Both windows must qualify on their own. Short finals use the
+        # explicit confirmed-voice context check and their own short hints.
+        if not track or self.segment_source is None or end - start < 1500:
             return None
         for scope in reversed(self.scopes):
             original = scope['segment']

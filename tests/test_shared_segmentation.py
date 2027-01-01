@@ -159,7 +159,8 @@ class VoiceBank:
 
 
 @pytest.mark.parametrize('mode', ['confirmed', 'unknown', 'changed', 'overlap', 'gap'])
-def test_short_final_requires_a_single_enclosing_clean_run(mode):
+@pytest.mark.parametrize('prewarm', [False, True])
+def test_short_final_requires_a_single_enclosing_clean_run(mode, prewarm):
     # ASR word times for the short greeting are inside the audio-only window.
     source = Transcript('哈喽匠', '0', 7772, 8472, True, words=(
         TimedWord('哈', 7772, 7852), TimedWord('喽', 7932, 8092), TimedWord('匠', 8252, 8332)))
@@ -180,6 +181,10 @@ def test_short_final_requires_a_single_enclosing_clean_run(mode):
     analyzer = SpeakerAnalyzer(None, bank)
     analyzer.parallel_identity = ParallelIdentity(bank, None, segments=cache)
     try:
+        # A rolling 2s job can be ready before the 700ms final is aligned.
+        # Only a confirmed contextual match may then name the short final.
+        if prewarm:
+            analyzer.parallel_identity.offer(cache.snapshot(7000, 9000), 10000)
         result, = CloudSpeakerAlignment(audio, analyzer, segments=cache).process(source)
         if mode == 'unknown':
             assert result.track_id == 'unidentified-short' and 'candidates' not in result.identity_note

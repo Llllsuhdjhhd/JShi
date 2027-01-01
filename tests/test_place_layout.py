@@ -107,7 +107,7 @@ def test_grounding_skip_cannot_expand_into_dummy_facts():
     schema = field_protocol.field_schema(batch, {'Q1': {'kind': '疑问'}}, pointing=ctx)['schema']
     for key in batch:
         entries = schema['properties'][key]
-        assert entries['maxItems'] == (1 if key == 'E1' else 2)
+        assert (entries['minItems'], entries['maxItems']) == (1, 8)
         branches = [r['properties'] for r in entries['items']['anyOf']]
         skips = [p for p in branches if '不写' in p['操作']['enum']]
         assert len(skips) == 1 and set(skips[0]) == {'操作', '依据'}
@@ -125,6 +125,11 @@ def test_grounding_skip_cannot_expand_into_dummy_facts():
     clean = field_protocol.coerce_to_schema(raw, schema, schema_name='environment_field')
     validate(clean, schema)
     assert clean['E1'] == [fact]
+    # The limit counts distinct actions, independent of ASR punctuation.
+    raw['E1'].extend(dict(fact, 内容=f'问题{i}') for i in range(7))
+    clean = field_protocol.coerce_to_schema(raw, schema, schema_name='environment_field')
+    validate(clean, schema)
+    assert len(clean['E1']) == 8
     raw['E1'].append(dict(fact, 内容='是否还有另一处？'))
     clean = field_protocol.coerce_to_schema(raw, schema, schema_name='environment_field')
     with pytest.raises(ValueError, match='schema_array'):

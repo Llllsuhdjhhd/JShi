@@ -692,7 +692,15 @@ class VoiceSceneResponseMixin:
                 gate._scene_recipient_ids = visual_recipient_ids(sample, material)
                 gate._scene_address_names = frozenset(self.visual_address_names)
                 if reading:
-                    receipts = (reading.snap.get('field_state') or {}).get('watch_receipts')
+                    from jshi.situation.field_watches import visual_greeting
+                    state = reading.snap.get('field_state') or {}
+                    # A name supplied in an invitation isn't proof of the
+                    # observed person's identity. Keep the neutral alternative.
+                    gate._scene_address_names |= frozenset(
+                        w['对象'] for w in (state.get('watches') or {}).values()
+                        if len(w.get('对象') or '') > 1
+                        and visual_greeting(w.get('要做的事', ''), w.get('关注信号')))
+                    receipts = state.get('watch_receipts')
                     if receipts:
                         material['本场已播完的约定回应'] = receipts
                     material['环境场与本轮依据'] = reading.material(four_sections=True, scene_text=material.get('交往片场',''),

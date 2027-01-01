@@ -132,6 +132,11 @@ def completed_actions(actions, completeness, words, *, continuation_owner=''):
     return normalized
 
 
+def visual_greeting(goal, signals):
+    """Identify a greeting for review, without deciding its condition or recipient."""
+    return signals == [SIGNAL_VISUAL] and any(word in goal for word in ('招呼', '问候', '问好'))
+
+
 def speech_actions(actions, snapshot, wake_context=''):
     """Separate a spoken fulfillment from edits, retaining the version shown to the model."""
     revisions = ((snapshot or {}).get('field_state') or {}).get('watch_revisions', {})
@@ -540,6 +545,10 @@ def apply_actions(db, subject, session, actions, *, origin='', now=None):
             new_status = OPEN if reopen else row['status']
             if new_due is not None and new_due <= ts:
                 new_status = READY
+            # Repeating an unchanged note is not a newer observation. Moving
+            # updated_at here would discard a camera batch still in flight.
+            if not reopen and new_status == row['status'] and prog == _loads_list(row['progress']):
+                continue
             db.execute(
                 "update field_watches set owner=?, goal=?, condition=?, trigger_kinds=?, due_at=?, progress=?, "
                 "status=?, updated_at=?, expires_at=?, revision=revision+?, delivery_id=? where id=?",
@@ -566,7 +575,10 @@ def apply_actions(db, subject, session, actions, *, origin='', now=None):
             (subject, session, OPEN, READY, goal, condition, owner),
         ).fetchone()
         if dup:
-            prog = _append_progress(_loads_list(dup['progress']), note, ts) if note else _loads_list(dup['progress'])
+            old_prog = _loads_list(dup['progress'])
+            prog = _append_progress(old_prog, note, ts)
+            if prog == old_prog:
+                continue
             expires_at = _watch_expiry(goal, condition, signals, dup['due_at'], ts, float(dup['expires_at']))
             db.execute(
                 "update field_watches set progress=?, updated_at=?, expires_at=? where id=?",

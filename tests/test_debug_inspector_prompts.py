@@ -142,6 +142,11 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
             assert ('previous_correction' in variant['condition']) == ('主动' not in variant['label'])
     scene = rows['P10-27.0']['current'][-1]
     assert '用户发言进入判断后让路' in scene['condition']
+    assert '单人新轨迹' in rows['P10-27.0']['current'][0]['condition']
+    for mode in (first, combined):
+        assert '句首称呼线索' in mode['condition']
+        assert any('与已知人名或留心对象同名' in part['text'] for part in mode['parts'])
+        assert any('先看原话叫谁' in part['text'] for part in mode['parts'])
     from jshi.voice.jev import FACE_REVIEW_INSTRUCTION, SCENE_REVIEW, WAITING_FOR_ANSWER
     local = rows['P10-25.0']['current']
     assert len(local) == 2 and local[0]['parts'] == local[1]['parts']
@@ -284,7 +289,7 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
         assert (field_protocol.FIELD + field_protocol.DIALOGUE_PROOF) in variant['parts'][0]['text']
         assert '话号' in variant['condition']
         assert '先选操作再填目标' in variant['condition'] and '本条 E 号依据' in variant['condition']
-        assert '按分句数限制上限' in variant['condition'] and '其他普通材料仍最多八条' in variant['condition']
+        assert '一至八条操作' in variant['condition'] and '分句只作原话引用' in variant['condition']
     assert field_protocol.DIALOGUE_PROOF not in general['parts'][0]['text']
     talk = json.loads(online_talk['parts'][1]['text'])
     online_system, _, retry = online_talk['parts']
@@ -315,7 +320,7 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     online_schema = expand(compact)
     assert online_schema == local_schema['schema']
     for schema in (online_schema, local_schema['schema']):
-        assert schema['properties']['E1']['minItems'] == schema['properties']['E1']['maxItems'] == 1
+        assert schema['properties']['E1']['minItems'] == 1 and schema['properties']['E1']['maxItems'] == 8
         *full, skip = schema['properties']['E1']['items']['anyOf']
         assert all(list(item['properties'])[:2] == ['操作', '目标'] for item in full)
         assert all('不写' not in item['properties']['操作']['enum'] for item in full)

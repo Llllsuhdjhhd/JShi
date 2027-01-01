@@ -21,8 +21,8 @@ def test_split_business_text_matches_approved_revisions():
     docs = Path(__file__).resolve().parents[1] / 'doc' / '提示词'
     assert SPLIT_ENTRY_INSTRUCTION in (docs / 'P10-30.0-快思考.md').read_text(encoding='utf-8')
     assert SPLIT_HANDOFF_INSTRUCTION in (docs / 'P10-35.0-快思考交接.md').read_text(encoding='utf-8')
-    assert len(SPLIT_ENTRY_INSTRUCTION) == 6320
-    assert sha256(SPLIT_ENTRY_INSTRUCTION.encode()).hexdigest() == 'b54062f0d6acbbb7d74ae79ba241322d35ea90a3e15b7040bce6005cb88b151c'
+    assert len(SPLIT_ENTRY_INSTRUCTION) == 6495
+    assert sha256(SPLIT_ENTRY_INSTRUCTION.encode()).hexdigest() == '826b8674b5e7ee69a02a35a55e11c3dec2434fb7485b4fb42b9caf1edbb7cbc7'
     assert len(SPLIT_HANDOFF_INSTRUCTION) == 1323
     assert sha256(SPLIT_HANDOFF_INSTRUCTION.encode()).hexdigest() == 'acc3ff669db8fc201d23ff96233c1b8434e7954975ff288b450fbe3744e8b0c3'
 

@@ -2,7 +2,7 @@
 import json
 import pytest
 
-from jshi.situation import field_places, place_segments, place_view_audit
+from jshi.situation import field_journal, field_places, place_segments, place_view_audit
 from tests.test_field_speaker_attribution import engine, inputs
 from tests.test_place_segments import see, tell, played
 from tests.test_place_recall_independence import picture
@@ -211,6 +211,37 @@ def test_cannot_register_from_regex_or_from_unverified_output(live,case):
         submit(live, *([] if case=='no_model_finding' else [claim]))
     with live.store._transaction() as db:
         assert not db.execute("select * from field_profiles where kind='place'").fetchall()
+
+
+@pytest.mark.parametrize('quote', ['我现在在客厅里面', '没有说过的客厅', ''])
+@pytest.mark.parametrize('source', ['我现在拿拿着手机', '手机'])
+def test_unpunctuated_speech_allows_separate_facts_without_relaxing_place_proof(live, quote, source):
+    target = see(live, 1)
+    words = '我现在拿拿着手机我在我现在在客厅里面啊没有在放放电脑的房间里面'
+    tell(live, 2, words)
+    claim = finding(quote, noun='客厅', name='客厅', home='无关')
+    key = claim.pop('发言')
+
+    def ask(prompt, *, material, response_schema):
+        assert material['新材料'][key]['原描述'] == words
+        fact = dict(操作='新增', 目标='新', 类别='经过', 对象='lux', 依据性质='自述', 依据=[key],
+                    原话作用='说明或确认')
+        return {'地点指认': {key: claim}, key: [
+            dict(fact, 内容='拿着手机', 对方原话=source),
+            dict(fact, 内容='没有在电脑房', 对方原话='没有在放放电脑的房间里面', 原话作用='纠正或否认'),
+            dict(fact, 内容='拿着手机的重复说明', 对方原话=source),
+            dict(fact, 内容='没有原话的说明', 对方原话=''),
+        ]}
+
+    live.ask = ask
+    submit(live)
+    with live.store._transaction() as db:
+        assert bool(place_segments.owner(db, 'stone', target)['room']) == bool(quote and quote in words)
+        receipt = json.loads(db.execute("select receipt from field_inputs where captured=2").fetchone()[0])
+        assert [r['操作'] for r in receipt] == ['新增', '新增', '不写', '不写']
+        assert receipt[2]['原因'] == '对方原话已有对应事实'
+        assert receipt[3]['原因'] == '缺少与本项对应的对方陈述原话'
+        assert not field_journal._quote_already_used(db, 'stone', 's', [{'input': 99, '原句': '手机'}])
 
 
 def test_late_clarification_uses_only_named_original_never_changes_live_view(live):

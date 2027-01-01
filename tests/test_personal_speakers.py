@@ -637,6 +637,35 @@ def test_pending_training_cannot_overwrite_explicit_rollback_or_pause(process, t
         engine.close()
 
 
+def test_short_mlp_never_inherits_a_match_from_a_longer_window(process, tmp_path):
+    from jshi.voice.analysis import ParallelIdentity
+    from jshi.voice.contracts import SpeechSegment
+    engine = PersonalSpeakers(tmp_path/'personal', process.profiles)
+    bank = speakers()
+    bank.identify_timed = lambda samples, **kw: ('pending', '', None)
+    jobs = ParallelIdentity(bank, engine, segments=SimpleNamespace(continuous_voice=lambda *a: True))
+    try:
+        engine.select_targets(['lux-id'])
+        publish(engine, 'lux-id', tmp_path, 6)
+        # A 1974ms rolling window straddles a sentence boundary. The final
+        # covers only 644ms of this voice and the word itself is just 80ms.
+        samples = np.frombuffer(audio(1.974), dtype='<i2').astype('float32') / 32768
+        jobs.start(SpeechSegment(samples, 'a', 0, 1974))
+
+        def score(start, end):
+            return jobs.predict(audio((end - start) / 1000), start, end, track='a').result(timeout=2)
+
+        assert score(0, 1974)['matched'] == 'lux-id'
+        for start in (1330, 1774):  # 644ms and the 200ms short-hint minimum
+            short = score(start, 1974)
+            assert not short['matched'] and short['ranking'][0]['repeated_short_audio']
+        word = score(1830, 1910)
+        assert word == {'status': 'short_audio', 'matched': '', 'ranking': []}
+    finally:
+        jobs.close()
+        engine.close()
+
+
 def test_short_mlp_repeats_only_for_inference_and_never_confirms(process, tmp_path):
     engine = PersonalSpeakers(tmp_path/'personal', process.profiles)
     s = speakers()

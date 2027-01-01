@@ -216,7 +216,7 @@ def field_schema(inputs, targets, predecessors=(), *, pointing=None):
             if kind=='疑问':
                 ops.append('已解决')
             branches.append(variant((kind,), refs, ops, details.get(kind,{})))
-    # A model can decline a material without manufacturing a dummy fact and eight empty fields.
+    # Punctuation locates quotes. It cannot count facts in transcribed speech.
     fields = {}
     for key in inputs:
         skipped = obj({'操作':choices(('不写',)), '依据':array(choices((key,)),1,1)})
@@ -225,9 +225,6 @@ def field_schema(inputs, targets, predecessors=(), *, pointing=None):
         skip = obj({'指向': choices(('无指认', '仅提及', '指物', '描述或提问', '计划或邀请'))})
         decisions = {}
         for key, state in pointing.speakers.items():
-            # Each quoted clause can substantiate one ordinary update. The
-            # separate place decision doesn't consume that allowance.
-            fields[key]['maxItems'] = min(8, max(1, len(state.get('clauses', ()))))
             options = ['待核', '眼前', '口述住宅']
             if state.get('question'):
                 options.append('回答已播问题')
@@ -650,14 +647,6 @@ def visual_enum_hint(parsed, schema):
 def checked(ask, prompt, material, schema):
     answer = ask(prompt, material=material, response_schema=schema)
     contract = schema['schema']
-    if (schema.get('name') == 'environment_field' and '地点指认' in contract['properties']
-            and isinstance(answer, dict) and '地点指认' not in answer):
-        # Pre-grounding adapters have no clause IDs. Keep their original
-        # eight-item limit so every assertion gets its own provenance check
-        # and receipt. Never expand the schema sent to the model.
-        properties = {k: dict(v, maxItems=8) if v.get('type') == 'array' else v
-                      for k, v in contract['properties'].items()}
-        contract = dict(contract, properties=properties)
     answer = coerce_to_schema(answer, contract, schema_name=schema.get('name', ''))
     validate(answer, contract)
     return answer
