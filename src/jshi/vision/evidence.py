@@ -173,6 +173,18 @@ def visible_people(snapshot, *, direct_only=False):
     return people
 
 
+def measured_person_tracks(observation):
+    """Missing or incomplete detections cannot establish that the audience changed."""
+    for row in observation.get('analysis') or ():
+        if (row.get('module') == 'local_detection' and row.get('status') == 'completed'
+                and row.get('frame') == observation['frame'] and row.get('observed_at') == observation['captured']):
+            result = row.get('result') or {}
+            people = [d.get('track') for d in result.get('detections') or () if d.get('class') == 'person']
+            tracks = set(people)
+            if None not in tracks and len(tracks) == len(people) == result.get('raw_person_count'):
+                return tracks
+    return None
+
 def lone_face_track(sample):
     """An unnamed face and a sole tracked body in one measured frame."""
     if not sample.get('field_stream'):

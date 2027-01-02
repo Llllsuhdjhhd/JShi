@@ -154,6 +154,8 @@ def test_visual_requests_and_archive_conditions(monkeypatch, tmp_path):
     visual = {item['label']: item for item in rows['P10-27.0']['current']}
     assert {'本轮人脸复核 · 支持并核对', '本轮人脸复核 · 看不清'} <= visual.keys()
     for label, variant in visual.items():
+        assert ('不重排失效观察' in variant['condition']) == (not label.startswith('本轮人脸复核'))
+        assert ('起播前都要复查现场和约定' in variant['condition']) == ('独立视觉审视' in label or variant is scene)
         system, user = (p['text'] for p in variant['parts'][:2])
         if not label.startswith('本轮人脸复核'):
             assert SCENE_REVIEW in system

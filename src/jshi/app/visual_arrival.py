@@ -326,22 +326,10 @@ class VisualArrival:
             extend_stale_ttl=True, summary=summary, raw=watch,
         )
 
-    @staticmethod
-    def _person_tracks(observation):
-        """Missing or incomplete detections cannot establish that the audience changed."""
-        for row in observation.get('analysis') or ():
-            if (row.get('module') == 'local_detection' and row.get('status') == 'completed'
-                    and row.get('frame') == observation['frame'] and row.get('observed_at') == observation['captured']):
-                result = row.get('result') or {}
-                tracks = {d['track'] for d in result.get('detections') or ()
-                          if d.get('class') == 'person' and d.get('track') is not None}
-                if len(tracks) == result.get('raw_person_count'):
-                    return tracks
-        return None
-
     async def _greeting_observation(self, session_id, environment, scope):
         """A new person can warrant reviewing a promise before the field batch finishes."""
         from jshi.situation.field_watches import visual_greeting
+        from jshi.vision.evidence import measured_person_tracks
         last_live = self._last_live
         if not last_live or not scope or not session_id:
             return None
@@ -351,10 +339,10 @@ class VisualArrival:
                 or not 0 <= time() - stamp <= VISUAL_CONTACT_SECONDS
                 or not 0 < stamp - previous['captured'] <= VISUAL_CONTACT_SECONDS):
             return None
-        current = self._person_tracks(environment)
+        current = measured_person_tracks(environment)
         if not current or len(current) != 1:
             return None
-        earlier = self._person_tracks(previous)
+        earlier = measured_person_tracks(previous)
         if earlier is None or current & earlier:
             return None
         # Request a normal visual decision only. The track is neither a name
@@ -366,7 +354,7 @@ class VisualArrival:
             watch = hint.raw
             if (watch['updated_at'] <= stamp and not watch['due_at']
                     and visual_greeting(watch['goal'], watch['trigger_kinds'])):
-                return ('greeting_review', watch['id'], watch['revision'], *current)
+                return (watch['id'], watch['revision']), next(iter(current))
         return None
 
     def _active_watch_companions(self, session_id):
@@ -958,7 +946,7 @@ class VisualArrival:
                 else environment['frame']
             )
             candidates.append(FocusItem(
-                kind='instant', priority=100, text=instant_text, fingerprint=greeting or instant_fp,
+                kind='instant', priority=100, text=instant_text, fingerprint=('greeting_review', *greeting) if greeting else instant_fp,
                 urgent=bool(returning or greeting), presence_change=bool(presence),
                 allow_observation_only=bool(greeting) or returning and presence == 'recognized_again',
             ))
@@ -1040,6 +1028,8 @@ class VisualArrival:
                 watch_urgent = {'urgent': True} if is_urgent else {}
                 routing = dict(route=primary.route, opportunities=primary.opportunities) if primary.route else {}
                 routing.update(self._place_routing(primary, *merged))
+                if greeting and primary.kind == 'instant' and not merged:
+                    routing['review_watch'] = greeting[0]
                 if returning and conversation and primary.kind == 'instant' and not merged:
                     routing['return_key'] = rkey
                 accepted = _offer_contact(wakes, envelope.input_id, context,

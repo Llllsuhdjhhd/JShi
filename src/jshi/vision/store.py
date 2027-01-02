@@ -314,32 +314,84 @@ class VisionStore:
         with self.db() as c:
             return self._capture_matches(c, subject, capture_id)
 
+    @staticmethod
+    def _contact_bounds(c, subject, snapshot, reviewed_frame, now):
+        """One capture and one time-ordered interval from trigger through review to latest."""
+        return c.execute("""select seen.field_stream,seen.captured,seen.rowid as seq,seen.asset,
+            s.reason,s.field_record,f.id as origin,f.captured as first_at,f.rowid as first_seq,
+            last.id as latest,last.captured as last_at,last.rowid as last_seq,
+            (formed.snapshot=s.id or (s.reason='brief_contact' and
+                (latest_formed.id is null or latest_formed.captured<=s.captured))) as current
+            from snapshots s join frames f on f.id=s.frame and f.subject=s.subject
+            left join completed_current formed on formed.subject=s.subject
+            left join snapshots latest_formed on latest_formed.id=formed.snapshot
+            join live_capture l on l.subject=s.subject and l.capture_id=f.capture_id
+            join sample_current u on u.subject=s.subject join frames last on last.id=u.frame
+            join frames seen on seen.id=coalesce(?,s.frame) and seen.field_stream=f.field_stream
+            where s.subject=? and s.id=? and s.frame=s.description_frame and f.source!='photo'
+            and last.capture_id=f.capture_id and last.source=f.source and last.field_stream=f.field_stream
+            and seen.sample_ready=1 and seen.captured>=?
+            and (seen.captured,seen.rowid) between (f.captured,f.rowid) and (last.captured,last.rowid)""",
+            (reviewed_frame, subject, snapshot, now-VISUAL_CONTACT_SECONDS)).fetchone()
+
     def contact_is_live(self, subject, snapshot, *, reviewed_frame=None):
         """At admission use the trigger's age; after review use only evidence the reviewer saw."""
         with self.db() as c:
             c.execute('begin')
-            row = c.execute("""select seen.field_stream,seen.captured,seen.rowid as seq,seen.asset,
-                s.reason,s.field_record,f.id as origin,last.id as latest,last.captured as last_at,last.rowid as last_seq
-                from snapshots s join frames f on f.id=s.frame
-                left join completed_current formed on formed.subject=s.subject
-                left join snapshots latest_formed on latest_formed.id=formed.snapshot
-                join live_capture l on l.subject=s.subject and l.capture_id=f.capture_id
-                join sample_current u on u.subject=s.subject join frames last on last.id=u.frame
-                join frames seen on seen.id=coalesce(?,s.frame) and seen.field_stream=f.field_stream
-                where s.subject=? and s.id=? and s.frame=s.description_frame and f.source!='photo'
-                and (formed.snapshot=s.id or (s.reason='brief_contact' and
-                    (latest_formed.id is null or latest_formed.captured<=s.captured)))
-                and last.capture_id=f.capture_id and last.source=f.source and last.field_stream=f.field_stream
-                and seen.sample_ready=1 and seen.captured>=?
-                and (seen.captured,seen.rowid) between (f.captured,f.rowid) and (last.captured,last.rowid)""",
-                (reviewed_frame, subject, snapshot, time()-VISUAL_CONTACT_SECONDS)).fetchone()
-            if not row:
+            row = self._contact_bounds(c, subject, snapshot, reviewed_frame, time())
+            if not row or not row['current']:
                 return False
             if not reviewed_frame or reviewed_frame == row['latest']:
                 return True
             if self._samples_unchanged(c, row, row['last_at'], row['last_seq']):
                 return True
             return reviewed_frame == row['origin'] and bool(self._continuous_contact(c, row))
+
+    def greeting_scope(self, subject, snapshot, reviewed_frame, *, public):
+        """Return the remaining evidence: the reviewed scene, just the listener, or neither.
+
+        None means only the latest measurement is pending. A missing earlier
+        sample or any conflict breaks continuity permanently for this review.
+        """
+        from .evidence import lone_face_track, measured_person_tracks
+
+        now = time()
+        with self.db() as c:
+            c.execute('begin')
+            row = self._contact_bounds(c, subject, snapshot, reviewed_frame, now)
+            if not row or row['first_at'] < now - VISUAL_CONTACT_SECONDS or row['last_at'] > now:
+                return ''
+            stream, first, last = row['field_stream'], row['first_seq'], row['last_seq']
+            if c.execute("""select 1 from field_selections where stream=? and start_seq>? and seq<=? limit 1""",
+                         (stream, first, last)).fetchone():
+                return ''
+            if row['current'] and reviewed_frame == row['latest']:
+                return 'scene'
+            if not public or not self.config.face_enabled:
+                return ''
+            samples = c.execute("""select f.rowid, f.id, f.captured, f.sample_ready, d.data, face.data
+                from frames f left join evidence d on d.frame=f.id and d.module='local_detection'
+                left join evidence face on face.frame=f.id and face.module='face'
+                where f.field_stream=? and (f.captured,f.rowid) between (?,?) and (?,?)
+                order by f.captured,f.rowid""", (stream, row['first_at'], first, row['last_at'], last))
+            body = listener = None
+            for seq, frame, captured, ready, detection, face in samples:
+                if not ready or not detection:
+                    return None if seq == last else ''
+                sample = dict(field_stream=stream, field_start=first, frame=frame,
+                              captured=captured, analysis=(json.loads(detection), json.loads(face or '{}')))
+                people = measured_person_tracks(sample)
+                if not people or len(people) != 1 or (body and body != people):
+                    return ''
+                body = people
+                if (captured, seq) >= (row['captured'], row['seq']):
+                    if not face and seq == last:
+                        return None
+                    person = lone_face_track(sample)
+                    if not person or (listener and listener != person):
+                        return ''
+                    listener = person
+            return 'listener' if listener else ''
 
     def delayed_review_sample(self, subject, snapshot, frame=None):
         """Bind a late completion to an independently sampled, still live view."""

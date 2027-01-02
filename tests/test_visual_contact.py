@@ -505,11 +505,11 @@ def test_visual_review_while_main_worker_is_occupied(process, tmp_path, case):
                 await c._next_plan()
                 assert not c.pending_plans and not any(call.args[0]['type'] == 'reply' for call in send.await_args_list)
             await arrival.deliver(observation, {'observation_recorded':True})
+            # No second look at the same frame. Even an inconclusive review
+            # cannot retry this observation before its 12-second TTL runs out.
+            assert 'visual_contact' not in c.wakeups.pending
             if case == 'missing_decision':
-                assert c.wakeups.pending['visual_contact'].snapshot == observation['id']
                 assert not c.wakeups.claim(only_contact=True)
-            else:
-                assert 'visual_contact' not in c.wakeups.pending
             if case == 'expired_handoff':
                 store.set_capture('stone', 'switched')
             release.set()
@@ -1355,3 +1355,26 @@ def test_independent_visual_response_needs_a_model_decision_and_current_evidence
             await c.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['busy', 'stale', 'expired', 'short', 'newer'])
+def test_visual_queue_finishes_claim_without_replaying_obsolete_evidence(case):
+    clock = [10.]
+    queue = WakeQueue(clock=lambda: clock[0])
+    queue.offer('visual_contact', 'old', 'old', snapshot='a', ttl=12 if case == 'short' else 20, urgent=True)
+    batch = queue.claim(only_contact=True)
+    if case == 'newer':
+        queue.offer('visual_contact', 'new', 'new', snapshot='b', ttl=10)
+    if case == 'expired':
+        clock[0] += 20
+    queue.finish(batch, success=False, stale_contact=case in ('stale', 'newer'))
+    if case == 'busy':
+        assert queue.pending_contact().snapshot == 'a'
+        assert not queue.claim(only_contact=True)
+        clock[0] += 12
+        assert queue.claim(only_contact=True)[0].snapshot == 'a'
+        return
+    if case != 'newer':
+        assert 'visual_contact' not in queue.pending
+        queue.offer('visual_contact', 'new', 'new', snapshot='b', ttl=10)
+    assert queue.claim(only_contact=True)[0].snapshot == 'b'

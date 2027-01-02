@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
 from time import monotonic, time
+from typing import NamedTuple
 from jshi.capabilities import available_screen_actions, face_observation
 from jshi.models import ResponsePlan
 from jshi.voice.interruptions import current_observations, reviewed_intervention
@@ -16,6 +17,15 @@ SCENE_PREPARE_TIMEOUT_S = 5.0
 _RETURN_FACE_WAIT_S = 0.45
 _RETURN_FACE_POLL_S = 0.05
 _CONVERSATION_SOURCES = {'microphone', 'voice', 'text', 'web_text'}
+
+
+class _VisualReview(NamedTuple):
+    snapshot: str
+    delayed_anchor: str
+    frame: str
+    revision: int
+    watch: tuple = ()
+    public: bool = False
 
 
 def _scene_cue(field, wake_context, *, initial=False):
@@ -38,6 +48,16 @@ def _scene_cue(field, wake_context, *, initial=False):
 
 def _has_face_evidence(rows, target_frame):
     return any(r.get('module') == 'face' and r.get('frame') == target_frame for r in (rows or ()))
+
+
+async def _await_face_result(read, ready, deadline=float('inf')):
+    """Wait only for in-flight local measurements, never extend a review budget."""
+    limit = min(deadline, monotonic() + _RETURN_FACE_WAIT_S)
+    value = await asyncio.to_thread(read)
+    while not ready(value) and (remaining := limit - monotonic()) > 0:
+        await asyncio.sleep(min(remaining, _RETURN_FACE_POLL_S))
+        value = await asyncio.to_thread(read)
+    return value
 
 
 def _ordinary_contact(batch):
@@ -145,6 +165,30 @@ class VoiceSceneResponseMixin:
         return await asyncio.to_thread(vision.store.contact_is_live, self.subject_id,
                                        snapshot, reviewed_frame=reviewed_frame)
 
+    async def _review_scope(self, vision, proof, deadline=float('inf')):
+        if proof.watch:
+            read = partial(vision.store.greeting_scope, self.subject_id, proof.snapshot,
+                           proof.frame, public=proof.public)
+            return await _await_face_result(read, lambda value: value is not None, deadline)
+        if await self._visual_review_live(vision, proof.snapshot, proof.delayed_anchor, proof.frame):
+            return 'scene'
+        return ''
+
+    def _review_watch_open(self, ref):
+        from jshi.situation.field_watches import OPEN, list_active
+        organizer = getattr(self.process.vision, 'field_organizer', None)
+        if not organizer:
+            return False
+        with organizer.store._transaction() as db:
+            return any((w['id'], w['revision']) == ref and w['status'] == OPEN
+                       for w in list_active(db, self.subject_id, self.session_id))
+
+    def _public_greeting(self, plan):
+        from jshi.sayhello.newcomer import public_greeting
+        return bool(plan and plan.mode == 'respond' and len(plan.items) == 1
+                    and not plan.items[0].target_ids and plan.items[0].channel == 'verbal'
+                    and public_greeting(plan.items[0].text, self.process._subject_display_name(self.subject_id)))
+
     def _stage_face_question(self, question):
         if question is None:
             return
@@ -239,14 +283,8 @@ class VoiceSceneResponseMixin:
                 and getattr(vision, 'people', None) is not None
                 and callable(getattr(vision.store, 'evidence', None))
                 and not _has_face_evidence(sample.get('analysis'), frame)):
-            analysis = await asyncio.to_thread(vision.store.evidence, frame, self.subject_id)
-            if not _has_face_evidence(analysis, frame):
-                wait_deadline = monotonic() + _RETURN_FACE_WAIT_S
-                while monotonic() < wait_deadline:
-                    await asyncio.sleep(_RETURN_FACE_POLL_S)
-                    analysis = await asyncio.to_thread(vision.store.evidence, frame, self.subject_id)
-                    if _has_face_evidence(analysis, frame):
-                        break
+            analysis = await _await_face_result(partial(vision.store.evidence, frame, self.subject_id),
+                                                lambda rows: _has_face_evidence(rows, frame))
             if _has_face_evidence(analysis, frame) or (analysis and analysis != sample.get('analysis')):
                 sample = {**sample, 'analysis': analysis}
         sampled_at = sample.get('captured')
@@ -467,18 +505,9 @@ class VoiceSceneResponseMixin:
             self.record('visual_review_failed', {'input_id': envelope.input_id})
         finally:
             if not queued:
-                self.wake_batches.pop(envelope.input_id, None)
-                self.visual_handoffs.pop(envelope.input_id, None)
-            stale = envelope.input_id in getattr(self, '_stale_visual_reviews', ())
-            if stale:
-                self._stale_visual_reviews.discard(envelope.input_id)
-            # A return can be reviewed while no slow task is active. An empty
-            # assignment map still means the model decided this opportunity.
-            accepted = any('reviewed_work' in c for c in reviewed.jev_calls)
-            retry = [replace(signal, presence_change=False) for signal in batch
-                     if signal.expires > self.wakeups.clock()]
-            if not queued:
-                self.wakeups.finish(retry or batch, success=accepted or stale or not retry or self.closed or epoch != self.epoch)
+                # An empty assignment map is still a completed review.
+                accepted = any('reviewed_work' in c for c in reviewed.jev_calls)
+                self._finish_wakeup(envelope.input_id, accepted or self.closed or epoch != self.epoch)
 
     def _yield_ordinary_contact(self, reason, key=None):
         """Withdraw a pending social observation before it can block a human answer."""
@@ -546,10 +575,9 @@ class VoiceSceneResponseMixin:
             if self.active_turn and self.active_turn.get('visual_review') is review_state:
                 self.active_turn.pop('visual_review')
             if review_state['stale']:
-                stale_set = getattr(self, '_stale_visual_reviews', None)
-                if stale_set is None:
-                    stale_set = self._stale_visual_reviews = set()
-                stale_set.add(envelope.input_id)
+                # Consume the claim once, whichever worker ran the review.
+                # A busy worker may retry. Obsolete evidence must leave the queue.
+                self._finish_wakeup(envelope.input_id, False, stale_contact=True)
             if cards:
                 if not settled:
                     if review_state['aborted']:
@@ -747,17 +775,21 @@ class VoiceSceneResponseMixin:
             model_ms = round((monotonic() - started) * 1000)
             reviewed_frame = anchor if has_current_observation(material.get('视觉观察与新采样')) else observation['frame']
             watch_only = watch_id is not None and not delayed_anchor
-            live = (not watch_only or '可核对的当前观察' in material) and await self._visual_review_live(
-                vision, envelope.visual_snapshot_id, delayed_anchor, reviewed_frame)
-            if not live and not watch_only:
+            batch = self.wake_batches.get(envelope.input_id, ((),))[0]
+            watch = (getattr(batch[0], 'review_watch', ())
+                     if passive and not delayed_anchor and len(batch) == 1 else ())
+            proof = _VisualReview(envelope.visual_snapshot_id, delayed_anchor, reviewed_frame, revision,
+                                  watch, bool(watch) and self._public_greeting(plan))
+            scope = (await self._review_scope(vision, proof, deadline)
+                     if not watch_only or '可核对的当前观察' in material else '')
+            live = scope == 'scene'
+            if not scope and not watch_only:
                 await _abort(stale=True, reason='not_live_after_model')
                 return True, None, envelope
-            batch = self.wake_batches.get(envelope.input_id, ((),))[0]
             if batch and not await self._visual_batch_current(batch):
                 await _abort(stale=True, reason='batch_stale')
                 return True, None, envelope
             current_revision = await asyncio.to_thread(vision.store.annotation_revision, self.subject_id)
-            proof = envelope.visual_snapshot_id, delayed_anchor, reviewed_frame, current_revision
             speech_revised = any(self.input_records.get(iid, {}).get('scene_voice_revision', 0) != version
                                  for iid, version in voice_versions.items())
             if (review_state.get('yielded') or epoch != self.epoch or speech_revised or self.closed or self.speech_active() or self.judging
@@ -785,6 +817,13 @@ class VoiceSceneResponseMixin:
                 return True, None, envelope
             if revision != current_revision:
                 continue
+            if scope == 'listener':
+                # A person is still here, but we cannot commit a reading, act on
+                # an old gesture or bind a face using an outdated scene.
+                call = dict(route='self_reply', source='visual_environment', passive_visual=True,
+                            prompt_activity_id='jev-' + envelope.input_id, visual_delivery_check=proof)
+                await self._direct_reply(plan.verbal_text(), envelope.speaker.object_id, epoch, envelope, (), call)
+                return True, replace(plan, reason='', unsaid=''), envelope
             # A watch can legitimately review an older snapshot. It cannot use
             # that observation to stop a player that started afterwards.
             captured = sample.get('captured')
@@ -914,7 +953,7 @@ class VoiceSceneResponseMixin:
                             'prompt_activity_id':'jev-' + envelope.input_id, 'expression_claim': claim}
                     if passive:
                         call['passive_visual'] = True
-                    if cards and item.channel == 'verbal':
+                    if (cards or proof.watch) and item.channel == 'verbal':
                         call['visual_delivery_check'] = proof
                     recipient = envelope.speaker.object_id
                     if speech_refs and item.channel == 'verbal':
@@ -966,8 +1005,8 @@ class VoiceSceneResponseMixin:
             break
         return False, None, envelope
 
-    async def _visual_review_still_current(self, evidence):
-        snapshot, delayed_anchor, frame, revision = evidence
+    async def _visual_review_still_current(self, proof):
         vision = getattr(self.process, 'vision', None)
-        return (vision and await self._visual_review_live(vision, snapshot, delayed_anchor, frame)
-                and revision == await asyncio.to_thread(vision.store.annotation_revision, self.subject_id))
+        return bool(vision and await self._review_scope(vision, proof)
+                    and (not proof.watch or await asyncio.to_thread(self._review_watch_open, proof.watch))
+                    and proof.revision == await asyncio.to_thread(vision.store.annotation_revision, self.subject_id))

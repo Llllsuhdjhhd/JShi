@@ -1,4 +1,5 @@
 """Shared, bounded acoustic work for rolling recovery and final word alignment."""
+from collections import Counter
 from dataclasses import replace
 from threading import RLock
 from time import monotonic
@@ -165,6 +166,59 @@ class SegmentationCache:
                 result.append(part)
         return tuple(result), gaps
 
+    def _whole_run(self, left, right):
+        """A cache cut is not a speaker change if both windows hear through it.
+
+        Every window must hear one clean run throughout its share of the
+        interval. Require one real sample covering the union, never splice
+        different tracks or infer continuity transitively.
+        """
+        if (left.end_ms != right.start_ms or left.overlap or right.overlap
+                or left.voiceprint_id or right.voiceprint_id or left.track_id == right.track_id):
+            return None
+        start, cut, end = left.start_ms, left.end_ms, right.end_ms
+        tracks = {left.track_id, right.track_id}
+        spanning = set()
+        whole = None
+        for a, b, parts in self.windows:
+            lo, hi = max(a, start), min(b, end)
+            if lo >= hi:
+                continue
+            active = [p for p in parts if p.start_ms < hi and p.end_ms > lo]
+            if len(active) != 1:
+                return None
+            run = active[0]
+            if (run.overlap or run.voiceprint_id or run.track_id not in tracks
+                    or run.start_ms > lo or run.end_ms < hi):
+                return None
+            if lo < cut < hi:
+                spanning.add(run.track_id)
+            if lo == start and hi == end:
+                whole = run
+        if whole is not None and spanning == tracks:
+            return self._clip(whole, start, end)
+        return None
+
+    def _alignment_runs(self, parts):
+        """Choose whole runs for word alignment only. Keep the linked timeline
+        intact for future windows, short-voice checks and identity reuse.
+        """
+        if len(parts) < 2:
+            return parts
+        counts = Counter(p.track_id for p in parts)
+        result = []
+        i = 0
+        while i < len(parts):
+            run = self._whole_run(parts[i], parts[i+1]) if i+1 < len(parts) else None
+            # Reusing a recurring track could join a third turn in align_words.
+            if run is not None and counts[run.track_id] == 1:
+                result.append(run)
+                i += 2
+            else:
+                result.append(parts[i])
+                i += 1
+        return tuple(result)
+
     def for_range(self, start, end):
         """04 reuses covered audio and computes only missing chunks, at most 8 s."""
         with timed_lock(self.lock, 'shared_acoustic_lock_ms'):
@@ -203,4 +257,4 @@ class SegmentationCache:
                 'stage': 'shared_acoustic_reuse', 'source_start_ms': start,
                 'source_end_ms': end, 'reused_ms': actual_end-start-missing_ms,
                 'missing_ms': missing_ms, 'rounded_tail_ms': end-actual_end})
-            return parts
+            return self._alignment_runs(parts)

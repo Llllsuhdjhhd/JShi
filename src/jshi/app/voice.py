@@ -2467,6 +2467,10 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
         if any(signal.expires and self.wakeups.clock() >= signal.expires
                for signal in batch if _instant_contact(signal)):
             return False
+        for signal in batch:
+            ref = getattr(signal, 'review_watch', ())
+            if ref and not await asyncio.to_thread(self._review_watch_open, ref):
+                return False
         items = tuple(item for signal in batch for item in signal.opportunities)
         from jshi.sayhello.visual import question_link
         if not self.sayhello or not any(o.requires_confirmation or question_link(o) for o in items):
@@ -2588,7 +2592,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             finally:
                 raise
 
-    def _finish_wakeup(self, input_id, success, *, quiet=False):
+    def _finish_wakeup(self, input_id, success, *, quiet=False, stale_contact=False):
         self.visual_handoffs.pop(input_id, None)
         value = self.wake_batches.pop(input_id, None)
         if value is None:
@@ -2600,7 +2604,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             if success:
                 self.wakeups.note_activity()
         if batch:
-            self.wakeups.finish(batch, success=success, quiet=quiet)
+            self.wakeups.finish(batch, success=success, quiet=quiet, stale_contact=stale_contact)
             # A silent look at a person does not occupy the floor. A subsequent
             # gesture still needs its own review while it is current. Same-frame
             # deduplication, expiry, busy checks and speech cooldown stay intact.
@@ -4446,7 +4450,7 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                     self._expression_receipt(activity_id)
                     return
             await self._start_plan((ResponseItem('verbal', text, (object_id,)),), object_id, epoch, activity_id)
-            if call.get('passive_visual') and activity_id in self.retired_turns:
+            if (call.get('passive_visual') or call.get('visual_delivery_check')) and activity_id in self.retired_turns:
                 return
             if not call.get('provisional'):
                 await self._record_direct_dialogue(activity_id, envelope, current, object_id, text)
@@ -4814,17 +4818,10 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
             self.slow_work.finish(turn_key, failed=False)
             self._expression_receipt(turn_key)
             return
-        if self._passive_review(turn_key):
-            expired = metrics.get('contact_expires') and self.wakeups.clock() >= metrics['contact_expires']
-            if (expired or self.last_input_at > self.voice_timings[turn_key][0] or self.speech_active()
-                    or not self.input_idle.is_set()):
-                self.retired_turns[turn_key] = 'visual_contact_expired' if expired else 'user_spoke_during_review'
-                # An expired observation owes no answer. Do not leave it in
-                # the failed-work retry queue as an unanswered human request.
-                self.slow_work.finish(turn_key, failed=not expired)
         if metrics.get('route') == 'self_reply':
             call = next(iter(metrics.get('jev_calls', ())), {})
             if call.get('visual_delivery_check') and not await self._visual_review_still_current(call['visual_delivery_check']):
+                self.retired_turns[turn_key] = 'visual_evidence_stale'
                 self.record('jev_reply_withheld', {'reason': '准备起播时已无法核对当时的画面', 'turn_key': turn_key})
                 self._expression_receipt(turn_key)
                 return
@@ -4833,6 +4830,16 @@ class VoiceConversation(VoiceJudgmentMixin, VoiceSceneResponseMixin, VoiceTurnMi
                 self.record('jev_reply_withheld', {'reason': '排队期间认识已更新，旧直接回答不再交付'})
                 self._expression_receipt(turn_key)
                 return
+        # The final camera check can yield while local measurements arrive.
+        # Check user priority and expiry after it, immediately before admission.
+        if self._passive_review(turn_key):
+            expired = metrics.get('contact_expires') and self.wakeups.clock() >= metrics['contact_expires']
+            if (expired or self.last_input_at > self.voice_timings[turn_key][0] or self.speech_active()
+                    or not self.input_idle.is_set()):
+                self.retired_turns[turn_key] = 'visual_contact_expired' if expired else 'user_spoke_during_review'
+                # An expired observation owes no answer. Do not leave it in
+                # the failed-work retry queue as an unanswered human request.
+                self.slow_work.finish(turn_key, failed=not expired)
         if self.closed or epoch != self.epoch or turn_key in self.retired_turns:
             self.record('voice_answer_discarded', {'turn_key': turn_key,
                 'input_ids': self.reply_input_ids.get(turn_key, []),

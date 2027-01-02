@@ -257,3 +257,90 @@ def test_fragmented_short_final_rechecks_only_available_audio_and_preserves_unce
         else:
             assert len(result) == 1 and attribution_scope(result[0]) == 'scene_only'
             assert result[0].identity_uncertain and cache.analyzer.calls == 2
+
+
+def test_window_switch_inside_a_speech_run_is_not_a_new_speaker():
+    # Two independent windows from the same capture, relative to the first.
+    # The second disagrees about the earlier speaker change, not about 7500.
+    timings = {
+        0: [(0, 7118, 'a'), (7118, 7185, 'mixed'), (7185, 8000, 'b')],
+        6000: [(6250, 6672, 'a'), (6672, 8106, 'b')],
+    }
+
+    class Windows:
+        def analyze(self, samples, start):
+            return tuple(SpeechSegment(samples[(a-start)*16:(b-start)*16], label, a, b,
+                                       overlap=label == 'mixed')
+                         for a, b, label in timings[start])
+
+    pcm = np.arange(8540*16, dtype=np.int16)
+    audio = SessionAudio()
+    audio.append(pcm.tobytes())
+    cache = SegmentationCache(audio, Windows())
+    signal = pcm.astype('float32') / 32768
+    cache.analyze(signal[:8000*16], 0)
+    cache.analyze(signal[6000*16:], 6000)
+
+    def intervals(parts):
+        return [(s.start_ms, s.end_ms) for s in parts]
+
+    raw = cache.snapshot(0, 8540)
+    assert intervals(raw) == [(0, 7118), (7118, 7185), (7185, 7500), (7500, 8106)]
+    assert raw[-1].track_id != raw[-2].track_id
+    aligned = cache.for_range(0, 8540)
+    assert intervals(aligned) == [(0, 7118), (7118, 7185), (7185, 8106)]
+    assert aligned[1].overlap
+    np.testing.assert_array_equal(aligned[-1].samples, signal[7185*16:8106*16])
+
+    row = Transcript('甲乙丙', 'provider', 0, 8540, True, words=(
+        TimedWord('甲', 7012, 7092), TimedWord('乙', 7412, 7492), TimedWord('丙', 7572, 7652)))
+    parts = CloudSpeakerAlignment(audio, SpeakerAnalyzer(None, None), segments=cache).process(row)
+    assert [(s.text, s.start_ms, s.end_ms) for s in parts] == [('甲', 7012, 7092), ('乙丙', 7412, 7652)]
+    assert parts[0].speaker_cluster_id != parts[1].speaker_cluster_id
+    assert all(not s.voiceprint_id for s in parts)
+    # Local support for the full phrase creates no new identity evidence.
+    assert intervals(cache.snapshot(0, 8540)) == intervals(raw)
+    assert not cache.continuous_voice(aligned[-1].track_id, 7185, 8106)
+    assert not cache.supports_single_track(7185, 8106, aligned[-1].track_id)
+    assert len(cache.windows) == 2
+
+
+@pytest.mark.parametrize('case', ['change', 'silence', 'overlap', 'other', 'no_cover',
+                                  'one_sided', 'named', 'repeated_track'])
+def test_final_keeps_boundaries_without_unambiguous_whole_run_evidence(case):
+    from dataclasses import replace
+    audio = SessionAudio()
+    audio.append(b'\0\0' * (8540*16))
+    cache = SegmentationCache(audio, None)
+
+    def segment(track, a, b, **kwargs):
+        return SpeechSegment(np.zeros((b-a)*16), track, a, b, speaker_cluster_id=track, **kwargs)
+
+    left = segment('a', 7000, 8000)
+    right = segment('b', 6900, 8300)
+    extra = ()
+    if case == 'change':
+        # A weaker, unselected window saw two distinct speakers.
+        extra = (segment('a', 7300, 7460), segment('b', 7460, 7700))
+    elif case == 'silence':
+        extra = (segment('a', 7300, 7480), segment('b', 7540, 7700))
+    elif case == 'overlap':
+        extra = (segment('a', 7300, 7700, overlap=True),)
+    elif case == 'other':
+        extra = (segment('other', 7300, 7700),)
+    elif case == 'no_cover':
+        right = segment('b', 7200, 8300)
+    elif case == 'one_sided':
+        left = segment('a', 7000, 7500)
+    elif case == 'named':
+        left = replace(left, voiceprint_id='known')
+    first = (segment('b', 6200, 6850), left) if case == 'repeated_track' else (left,)
+    cache.windows = [(0, 8000, first), (6000, 8540, (right,))]
+    if extra:
+        cache.windows.append((7300, 7700, extra))
+    raw = cache.snapshot(0, 8540)
+    assert [(s.track_id, s.start_ms, s.end_ms) for s in raw[-2:]] == [
+        ('a', 7000, 7500), ('b', 7500, 8300)]
+    final = cache.for_range(0, 8540)
+    assert [(s.track_id, s.start_ms, s.end_ms) for s in final] == [
+        (s.track_id, s.start_ms, s.end_ms) for s in raw]

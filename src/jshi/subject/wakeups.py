@@ -19,6 +19,7 @@ class WakeSignal:
     opportunities: tuple = ()
     return_key: tuple = ()
     place_target: tuple = ()
+    review_watch: tuple = ()  # active (id, revision) that prompted a look, not a delivery
 
 class WakeQueue:
     def __init__(self, *, clock=monotonic, seconds=None, notify=None):
@@ -54,7 +55,7 @@ class WakeQueue:
             self.pending.pop('visual_contact')
 
     def offer(self, source, key, description, *, fingerprint=None, snapshot="", ttl=0., scene_scope=(), review_anchor="",
-              presence_change=False, urgent=False, route="", opportunities=(), return_key=(), place_target=()):
+              presence_change=False, urgent=False, route="", opportunities=(), return_key=(), place_target=(), review_watch=()):
         # Evidence itself stays in shared scene; this is only a wakeup marker.
         now = self.clock()
         if return_key and return_key == self.last_spoken_return:
@@ -79,7 +80,7 @@ class WakeQueue:
                 first_snapshot = previous.first_snapshot
         self.pending[source] = WakeSignal(source, key, description, snapshot, now+ttl if ttl else 0.,
                                           first_snapshot, scene_scope, review_anchor, presence_change, urgent,
-                                          route, opportunities, return_key, place_target)
+                                          route, opportunities, return_key, place_target, review_watch)
         if source != 'timer':
             self.quiet_rounds = 0
             self.pending.pop("timer", None)
@@ -145,7 +146,7 @@ class WakeQueue:
             return True
         return False
 
-    def finish(self, batch, *, success, quiet=False):
+    def finish(self, batch, *, success, quiet=False, stale_contact=False):
         now = self.clock()
         self.next_allowed = now + min(30., self.seconds)
         self.next_event_allowed = self.next_allowed
@@ -161,10 +162,14 @@ class WakeQueue:
                     # Keep the cooldown for the same failed frame (avoid tight
                     # retry loops), but allow a newer snapshot to re-evaluate immediately.
                     self._aborted_contact_snapshot = signal.snapshot or ''
+                    self.next_contact_allowed = now + 12
+                    # A retry that cannot run before expiry must not occupy
+                    # the only slot for newer evidence.
+                    if stale_contact or signal.expires <= self.next_contact_allowed:
+                        continue
                     # Urgency authorizes the first look, not an unlimited
                     # bypass of the cooldown on retries of this same signal.
                     signal = replace(signal, urgent=False, presence_change=False)
-                    self.next_contact_allowed = now + 12
                 if signal.source == 'timer' and now - self.last_review < self.interval:
                     continue  # A newer human turn/result has already reset this timer.
                 self.pending.setdefault(signal.source, signal)

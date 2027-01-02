@@ -25,6 +25,14 @@ def greeting_segment(words):
     return bool(_GREETING.fullmatch(words.strip().rstrip('。！!')))
 
 
+def public_greeting(words, subject_name):
+    """A standalone greeting can also include the speaker's own introduction."""
+    text = words.strip().rstrip('。！!')
+    if subject_name and text.endswith('我是' + subject_name):
+        text = text[:-len(subject_name)-2].rstrip('，,。！! ')
+    return greeting_segment(text)
+
+
 def newcomer_greeting(row):
     """Identify a narrowly scoped visual watch. Keep names and IDs exact."""
     owner = row.get('owner') or ''
